@@ -22,6 +22,7 @@ use crate::{
     CipherMembership, CipherNumber, PaymentEvent, PaymentOrder, ProtAccount, ProtContributorPref,
     ProtGoal, ProtLedgerEntry, ProtNotice, ProtPledge, ProtRuntime, ProtTank,
 };
+use crate::{ProtectedChannelBlob, ProtectedChannelStorage};
 use crate::{StaffAuditEntry, TakedownRequest, UploadHashBlock};
 
 database_derived!(
@@ -76,6 +77,11 @@ database_derived!(
         pub channel_entitlements: Arc<Mutex<HashMap<String, ChannelEntitlement>>>,
         pub channel_seats: Arc<Mutex<HashMap<String, ChannelSeat>>>,
         pub channel_seat_lists: Arc<Mutex<HashMap<String, SeatList>>>,
+        // S3 protected-channel files; lock order: models/protected_blobs/mod.rs
+        /// Keyed by `_id` (blob ULID); locked before `protected_channel_storage`
+        pub protected_channel_blobs: Arc<Mutex<HashMap<String, ProtectedChannelBlob>>>,
+        /// Keyed by channel id
+        pub protected_channel_storage: Arc<Mutex<HashMap<String, ProtectedChannelStorage>>>,
         pub server_members: Arc<Mutex<HashMap<MemberCompositeKey, Member>>>,
         pub servers: Arc<Mutex<HashMap<String, Server>>>,
         pub safety_reports: Arc<Mutex<HashMap<String, Report>>>,

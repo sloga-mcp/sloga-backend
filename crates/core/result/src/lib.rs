@@ -499,6 +499,19 @@ pub enum ErrorType {
     ProtReplicaSetRequired,
     /// Prot is not sold in the caller's country
     ProtRegionUnavailable,
+
+    // ? Protected channel file errors
+    /// The upload would take the protected channel's stored files over its
+    /// allowance, or the uploader over their share of it. `used` counts the
+    /// stored and reserved bytes, `allowance` is the channel's allowance;
+    /// nothing was reserved
+    ProtectedStorageFull {
+        used: i64,
+        allowance: i64,
+    },
+    /// A file id is unknown in this channel, not the caller's (user and
+    /// device), not uploaded yet, already attached or deleted; nothing was attached
+    ProtectedBlobInvalid,
 }
 
 #[macro_export]
@@ -864,5 +877,46 @@ mod tests {
             ErrorType::ProtectedClientOutdated { min } => assert_eq!(min, 2),
             other => panic!("unexpected error type {other:?}"),
         }
+    }
+
+    /// S3: the counts the client shows survive a round trip under `used` and
+    /// `allowance`, past the 32-bit range
+    #[cfg(feature = "serde")]
+    #[test]
+    fn protected_storage_full_round_trips() {
+        let error = create_error!(ProtectedStorageFull {
+            used: 4_900_000_000,
+            allowance: 5_000_000_000,
+        });
+
+        let value = serde_json::to_value(&error).unwrap();
+        assert_eq!(
+            value,
+            serde_json::json!({
+                "type": "ProtectedStorageFull",
+                "used": 4_900_000_000_i64,
+                "allowance": 5_000_000_000_i64,
+            })
+        );
+
+        let decoded = serde_json::from_value::<crate::Error>(value).unwrap();
+        match decoded.error_type {
+            ErrorType::ProtectedStorageFull { used, allowance } => {
+                assert_eq!(used, 4_900_000_000);
+                assert_eq!(allowance, 5_000_000_000);
+            }
+            other => panic!("unexpected error type {other:?}"),
+        }
+    }
+
+    /// S3: a refused claim, with no fields
+    #[cfg(feature = "serde")]
+    #[test]
+    fn protected_blob_invalid_round_trips() {
+        let value = serde_json::to_value(create_error!(ProtectedBlobInvalid)).unwrap();
+        assert_eq!(value, serde_json::json!({ "type": "ProtectedBlobInvalid" }));
+
+        let decoded = serde_json::from_value::<crate::Error>(value).unwrap();
+        assert!(matches!(decoded.error_type, ErrorType::ProtectedBlobInvalid));
     }
 }

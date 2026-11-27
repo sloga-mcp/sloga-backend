@@ -212,6 +212,9 @@ impl<'r> Responder<'r, 'static> for Error {
             ErrorType::ProtIdempotencyConflict => Status::Conflict,
             ErrorType::ProtReplicaSetRequired => Status::ServiceUnavailable,
             ErrorType::ProtRegionUnavailable => Status::BadRequest,
+
+            ErrorType::ProtectedStorageFull { .. } => Status::Conflict,
+            ErrorType::ProtectedBlobInvalid => Status::BadRequest,
         };
 
         // The body no longer carries the location, so log it for server
@@ -535,5 +538,56 @@ mod tests {
             body,
             serde_json::json!({ "type": "ProtectedClientOutdated", "min": 2 })
         );
+    }
+
+    /// S3: a full channel is a 409 state refusal (a 413 reads as a body limit
+    /// to proxies), `used` and `allowance` in the body and nothing else;
+    /// `axum.rs` pins the same answer
+    #[rocket::async_test]
+    async fn protected_storage_full_is_conflict_with_counts_in_body() {
+        let client = AsyncClient::untracked(rocket::build())
+            .await
+            .expect("local rocket client");
+        let request = client.get("/");
+        let mut response = crate::create_error!(ProtectedStorageFull {
+            used: 4_900_000_000,
+            allowance: 5_000_000_000,
+        })
+        .respond_to(request.inner())
+        .expect("error responder");
+
+        assert_eq!(response.status(), Status::Conflict);
+        assert_eq!(response.content_type(), Some(ContentType::JSON));
+
+        let body = response.body_mut().to_string().await.expect("body");
+        let body: serde_json::Value = serde_json::from_str(&body).expect("JSON body");
+        assert_eq!(
+            body,
+            serde_json::json!({
+                "type": "ProtectedStorageFull",
+                "used": 4_900_000_000_i64,
+                "allowance": 5_000_000_000_i64,
+            })
+        );
+    }
+
+    /// S3: 400 and a body that is the type alone; `axum.rs` pins the same
+    /// answer
+    #[rocket::async_test]
+    async fn protected_blob_invalid_is_bad_request_with_type_only_body() {
+        let client = AsyncClient::untracked(rocket::build())
+            .await
+            .expect("local rocket client");
+        let request = client.get("/");
+        let mut response = crate::create_error!(ProtectedBlobInvalid)
+            .respond_to(request.inner())
+            .expect("error responder");
+
+        assert_eq!(response.status(), Status::BadRequest);
+        assert_eq!(response.content_type(), Some(ContentType::JSON));
+
+        let body = response.body_mut().to_string().await.expect("body");
+        let body: serde_json::Value = serde_json::from_str(&body).expect("JSON body");
+        assert_eq!(body, serde_json::json!({ "type": "ProtectedBlobInvalid" }));
     }
 }

@@ -1,0 +1,123 @@
+use iso8601_timestamp::Timestamp;
+
+auto_derived!(
+    /// Lifecycle of a protected-channel blob (S3 plan 2.2).
+    /// `Reserved`, `Uploaded` and `Attached` are live: their bytes count
+    /// against the channel's allowance and the uploader's share.
+    pub enum ProtectedBlobState {
+        /// Quota reserved, the object is being written
+        Reserved,
+        /// The object is stored, not yet bound to a message
+        Uploaded,
+        /// Bound to `message_id`
+        Attached,
+        /// Waiting for the sweep to delete the object, then the row
+        Deleted,
+    }
+
+    /// Why a blob went to `Deleted`
+    pub enum ProtectedBlobDeletedReason {
+        /// Never attached in time (reconciler arm (a))
+        Orphan,
+        /// Its message is gone
+        MessageGone,
+        /// Its channel (or server) was deleted
+        ChannelDeleted,
+        /// The channel's protected content was purged (S5)
+        Purged,
+        /// Pruned to fit the allowance (only if the owner keeps that rule, D-2)
+        StorageLimit,
+        /// The upload failed or was abandoned before `Uploaded`
+        Aborted,
+    }
+
+    /// One encrypted file stored for a protected channel
+    /// (`protected_channel_blobs`). The server only ever sees ciphertext;
+    /// name, type and key ride inside the message envelope.
+    pub struct ProtectedChannelBlob {
+        /// Blob id (ULID, minted by the server)
+        #[serde(rename = "_id")]
+        pub id: String,
+        /// Channel the blob belongs to
+        pub channel_id: String,
+        /// Uploading user
+        pub uploader_user_id: String,
+        /// Uploading E2EE device
+        pub uploader_device_id: String,
+        /// Ciphertext length in bytes
+        pub size: i64,
+        /// Storage bucket
+        pub bucket_id: String,
+        /// Object key; every storage access goes through this stored value
+        pub path: String,
+        /// Uploaded through the chunked machinery (S3c)
+        #[serde(default)]
+        pub chunked: bool,
+        /// Lifecycle state
+        pub state: ProtectedBlobState,
+        /// The message this blob is attached to
+        #[serde(skip_serializing_if = "Option::is_none")]
+        pub message_id: Option<String>,
+        /// Why the blob was deleted
+        #[serde(skip_serializing_if = "Option::is_none")]
+        pub deleted_reason: Option<ProtectedBlobDeletedReason>,
+        /// Legal hold (set by S9 only). Every delete, sweep and reconciler
+        /// method skips held rows.
+        #[serde(default)]
+        pub held: bool,
+        /// When the row was created
+        pub created_at: Timestamp,
+        /// Last state change
+        pub updated_at: Timestamp,
+    }
+
+    /// Cached storage counters of one protected channel
+    /// (`protected_channel_storage`). The blob rows are the truth; the
+    /// recount heals this document with a compare-and-set on `version`,
+    /// which every reserve and release bumps.
+    pub struct ProtectedChannelStorage {
+        /// Channel id
+        #[serde(rename = "_id")]
+        pub id: String,
+        /// Bytes of `Uploaded` and `Attached` blobs
+        #[serde(default)]
+        pub used: i64,
+        /// Bytes of `Reserved` blobs
+        #[serde(default)]
+        pub reserved: i64,
+        /// Bought extra storage (S5b follow-up), added to the allowance by the caller
+        #[serde(default)]
+        pub extra_bytes: i64,
+        /// Bumped by every write
+        #[serde(default)]
+        pub version: i64,
+    }
+);
+
+impl ProtectedBlobState {
+    /// Whether the blob's bytes count against the allowance
+    pub fn is_live(&self) -> bool {
+        !matches!(self, ProtectedBlobState::Deleted)
+    }
+}
+
+impl ProtectedChannelBlob {
+    /// The object key of a channel blob. Under the `e2ee_` prefix that the
+    /// file re-key job keeps and never re-keys.
+    pub fn object_path(channel_id: &str, blob_id: &str) -> String {
+        format!("e2ee_pc/{channel_id}/{blob_id}")
+    }
+}
+
+impl ProtectedChannelStorage {
+    /// The counters of a channel with no storage document yet
+    pub fn empty(channel_id: &str) -> ProtectedChannelStorage {
+        ProtectedChannelStorage {
+            id: channel_id.to_string(),
+            used: 0,
+            reserved: 0,
+            extra_bytes: 0,
+            version: 0,
+        }
+    }
+}
