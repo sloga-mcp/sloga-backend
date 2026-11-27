@@ -13,6 +13,7 @@ pub mod payments_reconcile;
 pub mod poll_expiry;
 pub mod prot_cipher_backfill;
 pub mod prot_goals;
+pub mod prot_store_reconcile;
 pub mod prot_tank_clock;
 pub mod protected_access_sweep;
 pub mod prune_audit_log;

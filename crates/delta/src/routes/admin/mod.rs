@@ -16,6 +16,7 @@ use rocket::Route;
 
 mod prot_adjust;
 mod prot_orders;
+mod prot_store;
 mod prot_terminate;
 mod takedown_common;
 mod takedown_holds;
@@ -30,6 +31,11 @@ pub fn routes() -> (Vec<Route>, OpenApi) {
         prot_orders::fetch_prot_order,
         prot_adjust::adjust_prot,
         prot_terminate::terminate_prot_tank,
+        prot_store::fetch_prot_store_purchase,
+        prot_store::list_prot_store_needs_action,
+        prot_store::assign_prot_store_purchase,
+        prot_store::resolve_prot_store_purchase,
+        prot_store::release_prot_store_purchase,
         takedown_queue::list_takedown_requests,
         takedown_queue::fetch_takedown_request,
         takedown_remove::remove_takedown_targets,
