@@ -8,7 +8,10 @@ use serde_json::json;
 use crate::{
     events::client::EventV1,
     util::{
-        email::{email_templates, normalise_email, send_email},
+        email::{
+            email_templates, generate_placeholder_email, is_invalid_tld_address,
+            is_no_email_address, normalise_email, send_email,
+        },
         password::hash_password,
     },
     Database, MFATicket, Session, MFA_TICKET_MAX_ATTEMPTS,
@@ -62,6 +65,25 @@ auto_derived_partial!(
         /// Apple user id (id_token `sub`), if linked to Sign in with Apple
         #[serde(skip_serializing_if = "Option::is_none", default)]
         pub apple_id: Option<String>,
+
+        /// Whether the account has no usable password: it was created with a
+        /// random one (OAuth) and none has been set since
+        ///
+        /// Always serialised: `save_account` writes a `$set`, which can only
+        /// turn this off again if `false` is part of the document
+        #[serde(default)]
+        pub password_absent: bool,
+
+        /// Whether the account has no email address
+        ///
+        /// `email` and `email_normalised` then hold a random stand-in at
+        /// `noemail.invalid` (the unique indexes need a value), and the
+        /// account is stored `Verified`. Read the address through
+        /// [`Account::real_email`], never from the fields.
+        ///
+        /// Always serialised, for the same reason as `password_absent`
+        #[serde(default)]
+        pub email_absent: bool,
     },
     "PartialAccount"
 );
@@ -148,6 +170,8 @@ auto_derived!(
         Password,
         Recovery,
         Totp,
+        // Never returned by `get_methods`, so the login MFA step never offers it
+        Passkey,
     }
 
     #[derive(Default)]
@@ -162,6 +186,27 @@ auto_derived!(
         Enabled { secret: String },
     }
 );
+
+/// What an MFA response is being checked for
+///
+/// Every caller of [`Account::consume_mfa_response`] names one of these, and
+/// the allowed methods follow from it. There is no default: a new caller has
+/// to choose.
+#[derive(Clone, Copy)]
+pub enum MfaPurpose<'a> {
+    /// The second step of a login, authorising this login ticket
+    /// (`routes/session/login.rs`). Allowed methods are
+    /// `account.mfa.get_methods()`, which never offers a passkey. One
+    /// attempt is counted against the ticket, the code stored on it at
+    /// creation is accepted, and a success claims it (single use).
+    LoginStep(&'a MFATicket),
+    /// Minting a validated ticket from a signed-in session, to confirm a
+    /// sensitive action (`PUT /auth/mfa/ticket`,
+    /// `routes/mfa/create_ticket.rs`). Allowed methods are
+    /// [`Account::ticket_methods`]. No ticket exists yet, so none is
+    /// counted or claimed.
+    MintTicket,
+}
 
 impl MultiFactorAuthentication {
     // Check whether MFA is in-use
@@ -287,6 +332,154 @@ impl Account {
         db.save_account(self).await
     }
 
+    /// The account's email address, if it has one
+    ///
+    /// `None` when the account has no email (`email_absent`), when it was
+    /// deleted, or when the stored address is a stand-in at
+    /// `noemail.invalid`. Any other stored address is the account's own,
+    /// another `.invalid` one included: accounts older than the stand-in
+    /// hold such addresses and sign in with them. Together with
+    /// `EmailVerification::Verified` this is the only test for "has a
+    /// confirmed email". Nothing may be mailed to, shown from or looked up by
+    /// the `email` field directly.
+    pub fn real_email(&self) -> Option<&str> {
+        if self.email_absent
+            || matches!(self.deletion, Some(DeletionInfo::Deleted))
+            || is_no_email_address(&self.email)
+        {
+            None
+        } else {
+            Some(&self.email)
+        }
+    }
+
+    /// Whether the account has an email address its owner has confirmed
+    ///
+    /// A real address (never the stand-in of an account with no email, and
+    /// never a deleted account's) that is not waiting for its first
+    /// verification. `Moving` passes: `start_email_move` refuses a `Pending`
+    /// account and one with no email, so an account in `Moving` confirmed
+    /// the address still in `email` before the move began.
+    pub fn has_confirmed_email(&self) -> bool {
+        self.real_email().is_some()
+            && matches!(
+                self.verification,
+                EmailVerification::Verified | EmailVerification::Moving { .. }
+            )
+    }
+
+    /// Whether the account can sign in with something other than a passkey:
+    /// a usable password, or a linked Google or Apple sign-in
+    ///
+    /// A password only counts together with an email address: the password
+    /// login finds the account by email, so an account with no email cannot
+    /// use one.
+    ///
+    /// The rule `delete_passkey_unless_last_way_in` applies, together with
+    /// the count of the account's other passkeys.
+    pub fn can_sign_in_without_passkey(&self) -> bool {
+        (!self.password_absent && self.real_email().is_some())
+            || self.google_id.is_some()
+            || self.apple_id.is_some()
+    }
+
+    /// Find the account that holds this email address
+    ///
+    /// The one lookup by email: it normalises the address itself, and it
+    /// never matches an account that has no email. An address at
+    /// `noemail.invalid` finds nothing without a query; any other address,
+    /// another `.invalid` one included, is looked up as usual.
+    pub async fn fetch_by_email(db: &Database, email: &str) -> Result<Option<Account>> {
+        if is_no_email_address(email) {
+            return Ok(None);
+        }
+
+        let normalised = normalise_email(email.to_string());
+        if is_no_email_address(&normalised) {
+            return Ok(None);
+        }
+
+        Ok(db
+            .fetch_account_by_normalised_email(&normalised)
+            .await?
+            .filter(|account| account.real_email().is_some()))
+    }
+
+    /// Build the account of a brand-new passkey sign-up. Nothing is stored
+    /// and no event is sent: the caller decides when to insert it.
+    ///
+    /// `confirmed_email` is an address the person has already proved they
+    /// read (the code typed into the app), or `None` for an account with no
+    /// email, which gets a stand-in address and `email_absent`. Either way
+    /// the account is `Verified` and has no usable password. A `.invalid`
+    /// address is refused with `IncorrectData`.
+    pub fn new_passkey_signup(confirmed_email: Option<String>) -> Result<Account> {
+        let (email, email_absent) = match confirmed_email {
+            Some(email) if is_invalid_tld_address(&email) => {
+                return Err(create_error!(IncorrectData {
+                    with: "email".to_string()
+                }));
+            }
+            Some(email) => (email, false),
+            None => (generate_placeholder_email(), true),
+        };
+
+        let email_normalised = normalise_email(email.clone());
+
+        // As for an OAuth account: the hash of a random string nobody knows
+        let password = hash_password(nanoid!(64))?;
+
+        Ok(Account {
+            id: ulid::Ulid::new().to_string(),
+
+            email,
+            email_normalised,
+            password,
+
+            disabled: false,
+            verification: EmailVerification::Verified,
+            password_reset: None,
+            deletion: None,
+            lockout: None,
+
+            mfa: Default::default(),
+            google_id: None,
+            apple_id: None,
+            password_absent: true,
+            email_absent,
+        })
+    }
+
+    /// Give an account that has no email its first address
+    ///
+    /// Call only after the person typed the code mailed to `email`. One
+    /// conditional write (see `set_account_email_if_absent`): `Ok(true)`
+    /// and this copy updated if it applied, `Ok(false)` and nothing changed
+    /// if the account already has an email, was deleted, or another account
+    /// holds the address. A `.invalid` address is `Ok(false)` as well.
+    pub async fn set_first_email(&mut self, db: &Database, email: String) -> Result<bool> {
+        if is_invalid_tld_address(&email) {
+            return Ok(false);
+        }
+
+        let email_normalised = normalise_email(email.clone());
+        if is_invalid_tld_address(&email_normalised) {
+            return Ok(false);
+        }
+
+        if !db
+            .set_account_email_if_absent(&self.id, &email, &email_normalised)
+            .await?
+        {
+            return Ok(false);
+        }
+
+        self.email = email;
+        self.email_normalised = email_normalised;
+        self.email_absent = false;
+        Ok(true)
+    }
+
     /// Create a new account
     pub async fn new(
         db: &Database,
@@ -294,14 +487,42 @@ impl Account {
         plaintext_password: String,
         verify_email: bool,
     ) -> Result<Account> {
+        Account::new_with_id(
+            db,
+            ulid::Ulid::new().to_string(),
+            email,
+            plaintext_password,
+            verify_email,
+        )
+        .await
+    }
+
+    /// Create a new account under an id the caller made beforehand
+    ///
+    /// As [`Account::new`]. For a caller that had to name the account
+    /// before it exists (password sign-up claims its invite under the id
+    /// first). When the address already has an account, that account is
+    /// returned and `id` is not used: compare the ids to tell.
+    pub async fn new_with_id(
+        db: &Database,
+        id: String,
+        email: String,
+        plaintext_password: String,
+        verify_email: bool,
+    ) -> Result<Account> {
+        // No new address under `.invalid`: the stand-in of an account with
+        // no email lives there
+        if is_invalid_tld_address(&email) {
+            return Err(create_error!(IncorrectData {
+                with: "email".to_string()
+            }));
+        }
+
         // Get a normalised representation of the user's email
         let email_normalised = normalise_email(email.clone());
 
         // Try to find an existing account
-        if let Some(mut account) = db
-            .fetch_account_by_normalised_email(&email_normalised)
-            .await?
-        {
+        if let Some(mut account) = Account::fetch_by_email(db, &email).await? {
             // Resend account verification or send password reset
             if let EmailVerification::Pending { .. } = &account.verification {
                 account.start_email_verification(db).await?;
@@ -316,7 +537,7 @@ impl Account {
 
             // Create a new account
             let mut account = Account {
-                id: ulid::Ulid::new().to_string(),
+                id,
 
                 email,
                 email_normalised,
@@ -331,6 +552,8 @@ impl Account {
                 mfa: Default::default(),
                 google_id: None,
                 apple_id: None,
+                password_absent: false,
+                email_absent: false,
             };
 
             // Send email verification, then insert the account; the
@@ -379,12 +602,22 @@ impl Account {
     }
 
     /// Shared OAuth account construction
+    ///
+    /// A `.invalid` address is refused with `IncorrectData` and nothing is
+    /// stored, whatever the caller checked beforehand.
     async fn new_from_oauth(
         db: &Database,
         email: String,
         google_id: Option<String>,
         apple_id: Option<String>,
     ) -> Result<Account> {
+        // No new address under `.invalid`, as in `new_with_id`
+        if is_invalid_tld_address(&email) {
+            return Err(create_error!(IncorrectData {
+                with: "email".to_string()
+            }));
+        }
+
         let email_normalised = normalise_email(email.clone());
         let password = hash_password(nanoid!(64))?;
 
@@ -404,6 +637,9 @@ impl Account {
             mfa: Default::default(),
             google_id,
             apple_id,
+            // The hash above is of a random string nobody knows
+            password_absent: true,
+            email_absent: false,
         };
 
         account.save(db).await?;
@@ -510,9 +746,13 @@ impl Account {
             return;
         }
 
+        // An account with no email gets no mail
+        let Some(email) = self.real_email().map(str::to_string) else {
+            return;
+        };
+
         let template = email_templates().await.deletion_cancelled;
         let smtp = config.api.smtp;
-        let email = self.email.clone();
         let account_id = self.id.clone();
 
         tokio::spawn(async move {
@@ -548,7 +788,14 @@ impl Account {
     }
 
     /// Send the verification email and update `verification` in memory
+    ///
+    /// An account with no email is left as it is: there is nothing to mail
+    /// and nothing to verify.
     async fn prepare_email_verification(&mut self) -> Result<()> {
+        let Some(email) = self.real_email().map(str::to_string) else {
+            return Ok(());
+        };
+
         let config = config().await;
 
         if !config.api.smtp.host.is_empty() {
@@ -559,10 +806,10 @@ impl Account {
 
             send_email(
                 &config.api.smtp,
-                self.email.clone(),
+                email.clone(),
                 &templates.verify,
                 json!({
-                    "email": self.email.clone(),
+                    "email": email,
                     "url": url
                 }),
             )?;
@@ -590,6 +837,20 @@ impl Account {
             return Err(create_error!(UnverifiedAccount));
         }
 
+        // An account with no email gets its first address through the code
+        // flow (`Account::set_first_email`), never through a link. Refused
+        // before anything is mailed or written, on the no-SMTP branch too.
+        if self.real_email().is_none() {
+            return Err(create_error!(InvalidOperation));
+        }
+
+        // Nobody moves to a `.invalid` address
+        if is_invalid_tld_address(&new_email) {
+            return Err(create_error!(IncorrectData {
+                with: "email".to_string()
+            }));
+        }
+
         let config = config().await;
 
         if !config.api.smtp.host.is_empty() {
@@ -598,12 +859,13 @@ impl Account {
             let token = nanoid!(32);
             let url = format!("{}{}", templates.verify.url, token);
 
+            // "This email is intended for" names the mailbox it is sent to
             send_email(
                 &config.api.smtp,
                 new_email.clone(),
                 &templates.verify,
                 json!({
-                    "email": self.email.clone(),
+                    "email": new_email.clone(),
                     "url": url
                 }),
             )?;
@@ -637,6 +899,12 @@ impl Account {
         db: &Database,
         existing_account: bool,
     ) -> Result<()> {
+        // An account with no email has nowhere to receive the link, so no
+        // token is stored either. Not an error.
+        let Some(email) = self.real_email().map(str::to_string) else {
+            return Ok(());
+        };
+
         let config = config().await;
 
         if !config.api.smtp.host.is_empty() {
@@ -653,10 +921,10 @@ impl Account {
 
             send_email(
                 &config.api.smtp,
-                self.email.clone(),
+                email.clone(),
                 template,
                 json!({
-                    "email": self.email.clone(),
+                    "email": email,
                     "url": url
                 }),
             )?;
@@ -681,7 +949,15 @@ impl Account {
     /// Begin account deletion process by sending confirmation email
     ///
     /// If email verification is not on, the account will be marked for deletion instantly
+    ///
+    /// An account with no email cannot confirm by link: for it this stores
+    /// nothing, mails nothing and returns `Ok`. Its deletion goes through
+    /// `schedule_deletion`, behind the checks the route makes.
     pub async fn start_account_deletion(&mut self, db: &Database) -> Result<()> {
+        let Some(email) = self.real_email().map(str::to_string) else {
+            return Ok(());
+        };
+
         let config = config().await;
 
         if !config.api.smtp.host.is_empty() {
@@ -712,10 +988,10 @@ impl Account {
 
             send_email(
                 &config.api.smtp,
-                self.email.clone(),
+                email.clone(),
                 &templates.deletion,
                 json!({
-                    "email": self.email.clone(),
+                    "email": email,
                     "url": url
                 }),
             )
@@ -739,11 +1015,84 @@ impl Account {
             .map_err(|_| create_error!(InvalidCredentials))?
     }
 
+    /// The factors that may mint a ticket for this account, that is, confirm
+    /// a sensitive action from a signed-in session
+    ///
+    /// Not the login second step: that keeps `self.mfa.get_methods()`, which
+    /// never offers a passkey (old apps would render a blank row for it).
+    ///
+    /// | account                          | result                          |
+    /// |----------------------------------|---------------------------------|
+    /// | password                         | `[Password]`                    |
+    /// | password + passkey               | `[Password, Passkey]`           |
+    /// | TOTP (+ recovery codes)          | `[Totp, Recovery?]`             |
+    /// | TOTP (+ recovery codes) + passkey| `[Totp, Recovery?, Passkey]`    |
+    /// | no password, no passkey          | `[]`                            |
+    /// | no password + passkey            | `[Passkey]`                     |
+    ///
+    /// A passkey may stand in for the authenticator code. `Passkey` is always
+    /// last. The result MAY BE EMPTY (an account created through OAuth that
+    /// has no passkey): such an account cannot mint a ticket at all.
+    ///
+    /// While passkeys are not usable (`PasskeyFeatures::usable`: switched
+    /// off, or switched on with an invalid relying party or origin list) a
+    /// stored passkey counts for nothing: each "+ passkey" row reads as the
+    /// row without one. The passkey routes refuse on the same predicate.
+    pub async fn ticket_methods(&self, db: &Database) -> Result<Vec<MFAMethod>> {
+        let passkeys_available = config().await.features.passkeys.usable();
+
+        self.ticket_methods_with(db, passkeys_available).await
+    }
+
+    /// [`Account::ticket_methods`] for a given state of the passkey switch.
+    ///
+    /// With the switch off nothing verifies a passkey, so listing one would
+    /// offer a method that can never mint a ticket.
+    async fn ticket_methods_with(
+        &self,
+        db: &Database,
+        passkeys_available: bool,
+    ) -> Result<Vec<MFAMethod>> {
+        let mut methods = self.mfa.get_methods();
+
+        if self.password_absent {
+            methods.retain(|method| method != &MFAMethod::Password);
+        }
+
+        if passkeys_available && db.count_passkeys(&self.id).await? > 0 {
+            methods.push(MFAMethod::Passkey);
+        }
+
+        Ok(methods)
+    }
+
+    /// The methods `verify_mfa_attempt` accepts for this call
+    ///
+    /// The caller states the purpose; nothing is inferred from what else it
+    /// passes. See [`MfaPurpose`].
+    async fn allowed_mfa_methods(
+        &self,
+        db: &Database,
+        purpose: MfaPurpose<'_>,
+    ) -> Result<Vec<MFAMethod>> {
+        match purpose {
+            // Login second step: unchanged, and never a passkey
+            MfaPurpose::LoginStep(_) => Ok(self.mfa.get_methods()),
+            MfaPurpose::MintTicket => self.ticket_methods(db).await,
+        }
+    }
+
     /// Validate an MFA response
     ///
-    /// One ticket attempt (if a ticket is given) and one account lockout
+    /// `purpose` says what the response is for, and with it which methods
+    /// are allowed: `self.mfa.get_methods()` for the login second step,
+    /// `ticket_methods` for minting a ticket (see [`MfaPurpose`]).
+    ///
+    /// One ticket attempt (for the login step) and one account lockout
     /// attempt are counted atomically BEFORE the response is verified, so
-    /// concurrent guesses never share a stale counter. A failure deletes a
+    /// concurrent guesses never share a stale counter. A response that is
+    /// refused outright (see `verify_mfa_attempt`) counts the ticket attempt
+    /// but no lockout attempt. A failure deletes a
     /// ticket that has used its last attempt. A success claims the ticket
     /// (single use), consumes the recovery code if one was used and clears
     /// the lockout. The account document is never saved whole here.
@@ -751,26 +1100,30 @@ impl Account {
         &mut self,
         db: &Database,
         response: v0::MFAResponse,
-        ticket: Option<&MFATicket>,
+        purpose: MfaPurpose<'_>,
     ) -> Result<()> {
         // Count one attempt against the ticket, and check that the driver
-        // returned this ticket and that it belongs to this account
-        let ticket = if let Some(ticket) = ticket {
-            let reserved = db.reserve_ticket_attempt(&ticket.id).await?;
-            if reserved.id != ticket.id || reserved.account_id != self.id {
-                return Err(create_error!(InvalidToken));
-            }
+        // returned this ticket and that it belongs to this account. From
+        // here on the login step works on the ticket as the driver returned
+        // it
+        let reserved;
+        let purpose = match purpose {
+            MfaPurpose::LoginStep(ticket) => {
+                reserved = db.reserve_ticket_attempt(&ticket.id).await?;
+                if reserved.id != ticket.id || reserved.account_id != self.id {
+                    return Err(create_error!(InvalidToken));
+                }
 
-            Some(reserved)
-        } else {
-            None
+                MfaPurpose::LoginStep(&reserved)
+            }
+            MfaPurpose::MintTicket => MfaPurpose::MintTicket,
         };
 
-        let recovery_code = match self.verify_mfa_attempt(db, response, ticket.as_ref()).await {
+        let recovery_code = match self.verify_mfa_attempt(db, response, purpose).await {
             Ok(recovery_code) => recovery_code,
             Err(error) => {
                 // Burn a ticket that has no attempts left
-                if let Some(ticket) = &ticket {
+                if let MfaPurpose::LoginStep(ticket) = purpose {
                     if ticket.attempts >= MFA_TICKET_MAX_ATTEMPTS {
                         let _ = db.delete_ticket(&ticket.id).await;
                     }
@@ -781,7 +1134,7 @@ impl Account {
         };
 
         // Single use: a request that loses the race for the ticket fails here
-        if let Some(ticket) = &ticket {
+        if let MfaPurpose::LoginStep(ticket) = purpose {
             ticket.claim(db).await?;
         }
 
@@ -801,15 +1154,40 @@ impl Account {
     ///
     /// Returns the recovery code to consume if the response used one. Writes
     /// nothing besides the lockout attempt; the caller handles the rest.
+    ///
+    /// Two responses are refused before the lockout attempt is counted, so
+    /// they write nothing at all: a password on an account that has none
+    /// (there is nothing to guess, and counting it would let anyone lock the
+    /// owner out), and a passkey, which is never verified here.
     async fn verify_mfa_attempt(
         &self,
         db: &Database,
         response: v0::MFAResponse,
-        ticket: Option<&MFATicket>,
+        purpose: MfaPurpose<'_>,
     ) -> Result<Option<String>> {
-        db.reserve_lockout_attempt(&self.id).await?;
+        match &response {
+            v0::MFAResponse::Password { .. } if self.password_absent => {
+                return Err(create_error!(DisallowedMFAMethod));
+            }
+            // Refused for both purposes, for good. A passkey that mints a
+            // ticket is verified in delta (`routes/mfa/create_ticket.rs`),
+            // which takes that response itself and never passes it here.
+            // What does arrive here is a passkey offered to the login second
+            // step, and that step must never accept one (plan rule R8). No
+            // lockout attempt is counted for it.
+            v0::MFAResponse::Passkey { .. } => {
+                return Err(create_error!(DisallowedMFAMethod));
+            }
+            v0::MFAResponse::Password { .. }
+            | v0::MFAResponse::Totp { .. }
+            | v0::MFAResponse::Recovery { .. } => {}
+        }
 
-        let allowed_methods = self.mfa.get_methods();
+        // Read before the attempt is counted: if the passkey count cannot be
+        // read, the request fails without costing the account an attempt
+        let allowed_methods = self.allowed_mfa_methods(db, purpose).await?;
+
+        db.reserve_lockout_attempt(&self.id).await?;
 
         match response {
             v0::MFAResponse::Password { password } => {
@@ -828,8 +1206,8 @@ impl Account {
                 }
 
                 // Use TOTP code at generation if applicable
-                if let Some(code) = ticket.and_then(|ticket| ticket.last_totp_code.as_ref()) {
-                    if code == &totp_code {
+                if let MfaPurpose::LoginStep(ticket) = purpose {
+                    if ticket.last_totp_code.as_ref() == Some(&totp_code) {
                         return Ok(None);
                     }
                 }
@@ -853,6 +1231,8 @@ impl Account {
                     Err(create_error!(DisallowedMFAMethod))
                 }
             }
+            // Refused above, before the lockout attempt was counted
+            v0::MFAResponse::Passkey { .. } => Err(create_error!(DisallowedMFAMethod)),
         }
     }
 
@@ -942,6 +1322,8 @@ impl Account {
 
     /// Removes all information from the account and marks it as fully deleted
     pub async fn mark_deleted(&mut self, db: &Database) -> Result<()> {
+        // An account with no email keeps its stand-in in the stored row:
+        // `save_account` does not write the email fields of such a copy
         self.email = format!("Deleted User {}", &self.id);
         self.email_normalised = format!("Deleted User {}", &self.id);
 
@@ -956,6 +1338,13 @@ impl Account {
         self.google_id = None;
         self.apple_id = None;
 
+        // A deleted account keeps no credential. `User::delete` removes the
+        // passkeys too; this covers an account that reaches here another
+        // way. Before `Deleted` is stored, for the same reason as above.
+        // `password_absent` is left as it is: the password hash is not
+        // touched here either, and the flag only describes that hash.
+        db.delete_passkeys_for_user(&self.id).await?;
+
         // `save_account` never writes `deletion`
         db.set_account_deletion(&self.id, Some(DeletionInfo::Deleted))
             .await?;
@@ -968,9 +1357,13 @@ impl Account {
 #[cfg(test)]
 mod tests {
     use iso8601_timestamp::{Duration, Timestamp};
+    use revolt_models::v0;
     use revolt_result::ErrorType;
 
-    use crate::{Account, DeletionInfo, E2EEIdentity, E2EESignedKey, EmailVerification};
+    use crate::{
+        util::password::hash_password, Account, DeletionInfo, E2EEIdentity, E2EESignedKey,
+        EmailVerification, MFAMethod, MFATicket, MfaPurpose, Passkey, Totp,
+    };
 
     /// An identity row for the session bookkeeping below; the keys are never
     /// verified on this path
@@ -1016,6 +1409,8 @@ mod tests {
                 mfa: Default::default(),
                 google_id: None,
                 apple_id: None,
+                password_absent: false,
+                email_absent: false,
             };
 
             let kept = identity(&account.id, "a", "S_current");
@@ -1068,6 +1463,8 @@ mod tests {
             mfa: Default::default(),
             google_id: None,
             apple_id: None,
+            password_absent: false,
+            email_absent: false,
         }
     }
 
@@ -1445,6 +1842,1195 @@ mod tests {
                 due.iter().any(|due| due.id == id),
                 "the purge must still find the account"
             );
+        });
+    }
+
+    fn password_response(password: &str) -> v0::MFAResponse {
+        v0::MFAResponse::Password {
+            password: password.to_string(),
+        }
+    }
+
+    fn passkey_response() -> v0::MFAResponse {
+        v0::MFAResponse::Passkey {
+            passkey_response: v0::PasskeyTicketResponse {
+                challenge_id: "01CHALLENGE".to_string(),
+                credential: serde_json::json!({ "id": "abc", "type": "public-key" }),
+            },
+        }
+    }
+
+    async fn lockout_attempts(db: &crate::Database, id: &str) -> Option<i32> {
+        db.fetch_account(id)
+            .await
+            .unwrap()
+            .lockout
+            .map(|lockout| lockout.attempts)
+    }
+
+    /// The control for the two tests below: a wrong password on an account
+    /// that has one IS counted, so the lockout read can see a write
+    #[tokio::test]
+    async fn a_wrong_password_response_counts_a_lockout_attempt() {
+        database_test!(|db| async move {
+            let id = "01ACCOUNTMFAPASSWORDWRONG0";
+            let mut acct = account(id);
+            db.save_account(&acct).await.unwrap();
+            assert_eq!(lockout_attempts(&db, id).await, None);
+
+            let error = acct
+                .consume_mfa_response(&db, password_response("guess"), MfaPurpose::MintTicket)
+                .await
+                .expect_err("a wrong password must be refused");
+            assert!(
+                matches!(error.error_type, ErrorType::InvalidCredentials),
+                "expected InvalidCredentials, got {:?}",
+                error.error_type
+            );
+            assert_eq!(lockout_attempts(&db, id).await, Some(1));
+        });
+    }
+
+    /// R9: an account without a password refuses a password response
+    /// before anything is counted, however often it is tried
+    #[tokio::test]
+    async fn a_password_response_without_a_password_writes_no_lockout() {
+        database_test!(|db| async move {
+            let id = "01ACCOUNTMFAPASSWORDABSENT";
+            let mut acct = account(id);
+            acct.password_absent = true;
+            db.save_account(&acct).await.unwrap();
+
+            for _ in 0..5 {
+                let error = acct
+                    .consume_mfa_response(&db, password_response("guess"), MfaPurpose::MintTicket)
+                    .await
+                    .expect_err("an account without a password must refuse one");
+                assert!(
+                    matches!(error.error_type, ErrorType::DisallowedMFAMethod),
+                    "expected DisallowedMFAMethod, got {:?}",
+                    error.error_type
+                );
+            }
+
+            assert_eq!(lockout_attempts(&db, id).await, None);
+        });
+    }
+
+    /// A passkey response is always refused here, like any method the
+    /// account does not have, and counts nothing. The passkey ticket factor
+    /// is verified in delta's `mfa/create_ticket.rs`, never by this function
+    #[tokio::test]
+    async fn a_passkey_response_is_refused_and_writes_no_lockout() {
+        database_test!(|db| async move {
+            for (id, password_absent) in [
+                ("01ACCOUNTMFAPASSKEYPASSWD0", false),
+                ("01ACCOUNTMFAPASSKEYABSENT0", true),
+            ] {
+                let mut acct = account(id);
+                acct.password_absent = password_absent;
+                db.save_account(&acct).await.unwrap();
+
+                let error = acct
+                    .consume_mfa_response(&db, passkey_response(), MfaPurpose::MintTicket)
+                    .await
+                    .expect_err("a passkey response is never verified here");
+                assert!(
+                    matches!(error.error_type, ErrorType::DisallowedMFAMethod),
+                    "{id}: expected DisallowedMFAMethod, got {:?}",
+                    error.error_type
+                );
+                assert_eq!(lockout_attempts(&db, id).await, None, "{id}");
+            }
+        });
+    }
+
+    /// The login MFA step keeps offering what it offered before (R8)
+    #[test]
+    fn get_methods_never_offers_a_passkey() {
+        let mut acct = account("01ACCOUNTMFAGETMETHODS0000");
+        acct.password_absent = true;
+        assert_eq!(acct.mfa.get_methods(), vec![crate::MFAMethod::Password]);
+
+        acct.mfa.totp_token = crate::Totp::Enabled {
+            secret: "secret".to_string(),
+        };
+        acct.mfa.recovery_codes = vec!["abcde-fghjk".to_string()];
+        assert_eq!(
+            acct.mfa.get_methods(),
+            vec![crate::MFAMethod::Totp, crate::MFAMethod::Recovery]
+        );
+    }
+
+    /// Only the OAuth constructors store a password nobody knows
+    #[tokio::test]
+    async fn only_oauth_accounts_start_without_a_password() {
+        database_test!(|db| async move {
+            let google = Account::new_from_google(
+                &db,
+                "pk-google@example.test".to_string(),
+                "google-sub-password-absent".to_string(),
+            )
+            .await
+            .unwrap();
+            let apple = Account::new_from_apple(
+                &db,
+                "pk-apple@example.test".to_string(),
+                "apple-sub-password-absent".to_string(),
+            )
+            .await
+            .unwrap();
+            let plain = Account::new(
+                &db,
+                "pk-plain@example.test".to_string(),
+                "password_insecure".to_string(),
+                false,
+            )
+            .await
+            .unwrap();
+
+            for (acct, expected) in [(&google, true), (&apple, true), (&plain, false)] {
+                assert_eq!(acct.password_absent, expected, "{}: in memory", acct.email);
+                assert_eq!(
+                    db.fetch_account(&acct.id).await.unwrap().password_absent,
+                    expected,
+                    "{}: stored",
+                    acct.email
+                );
+            }
+        });
+    }
+
+    /// An account document written before the field existed has a password
+    #[test]
+    fn a_stored_account_without_the_field_has_a_password() {
+        let acct: Account = serde_json::from_value(serde_json::json!({
+            "_id": "01ACCOUNTOLDDOCUMENT000000",
+            "email": "old@example.test",
+            "email_normalised": "old@example.test",
+            "password": "hash",
+            "verification": { "status": "Verified" },
+            "mfa": {}
+        }))
+        .expect("an account document that predates the field");
+        assert!(!acct.password_absent);
+
+        // Written out as `false`, so a `$set` can turn the flag off again
+        assert_eq!(
+            serde_json::to_value(&acct).unwrap()["password_absent"],
+            serde_json::Value::Bool(false)
+        );
+    }
+
+    /// Store passkey `n` of `user_id`; the credential is never verified here
+    async fn add_passkey(db: &crate::Database, user_id: &str, n: u32) {
+        db.insert_passkey(&Passkey::new(
+            user_id.to_string(),
+            format!("credential-{user_id}-{n}"),
+            format!("handle-{user_id}"),
+            "{}".to_string(),
+            format!("Passkey {n}"),
+        ))
+        .await
+        .unwrap();
+    }
+
+    fn with_totp(mut acct: Account, recovery: bool) -> Account {
+        acct.mfa.totp_token = Totp::Enabled {
+            secret: "secret".to_string(),
+        };
+        if recovery {
+            acct.mfa.recovery_codes = vec!["abcde-fghjk".to_string()];
+        }
+        acct
+    }
+
+    fn without_password(mut acct: Account) -> Account {
+        acct.password_absent = true;
+        acct
+    }
+
+    /// The table in the `ticket_methods` doc comment, row by row, for both
+    /// states of the passkey switch. The switch is passed in: this crate's
+    /// tests cannot overwrite the config.
+    ///
+    /// Fails if: `ticket_methods_with` lists a passkey without
+    /// `passkeys_available` (the second assertion of every "+ passkey" row).
+    #[tokio::test]
+    async fn ticket_methods_follow_the_table() {
+        use MFAMethod::{Passkey as PasskeyMethod, Password, Recovery, Totp as TotpMethod};
+
+        database_test!(|db| async move {
+            // Somebody else's passkey, present throughout: it must never
+            // show up in another account's list
+            add_passkey(&db, "01ACCOUNTTICKETOTHER000000", 1).await;
+
+            let cases: Vec<(Account, u32, Vec<MFAMethod>)> = vec![
+                (account("01ACCOUNTTICKETPLAIN00000"), 0, vec![Password]),
+                (
+                    account("01ACCOUNTTICKETPLAINPK000"),
+                    1,
+                    vec![Password, PasskeyMethod],
+                ),
+                // Two passkeys are still one method
+                (
+                    account("01ACCOUNTTICKETPLAINPK2X0"),
+                    2,
+                    vec![Password, PasskeyMethod],
+                ),
+                (
+                    with_totp(account("01ACCOUNTTICKETTOTP000000"), false),
+                    0,
+                    vec![TotpMethod],
+                ),
+                (
+                    with_totp(account("01ACCOUNTTICKETTOTPREC000"), true),
+                    0,
+                    vec![TotpMethod, Recovery],
+                ),
+                (
+                    with_totp(account("01ACCOUNTTICKETTOTPPK0000"), false),
+                    1,
+                    vec![TotpMethod, PasskeyMethod],
+                ),
+                (
+                    with_totp(account("01ACCOUNTTICKETTOTPRECPK0"), true),
+                    1,
+                    vec![TotpMethod, Recovery, PasskeyMethod],
+                ),
+                (
+                    without_password(account("01ACCOUNTTICKETABSENT0000")),
+                    0,
+                    vec![],
+                ),
+                (
+                    without_password(account("01ACCOUNTTICKETABSENTPK00")),
+                    1,
+                    vec![PasskeyMethod],
+                ),
+                // TOTP does not depend on the password
+                (
+                    without_password(with_totp(account("01ACCOUNTTICKETABSENTTOTP"), true)),
+                    1,
+                    vec![TotpMethod, Recovery, PasskeyMethod],
+                ),
+            ];
+
+            for (acct, passkeys, expected) in cases {
+                for n in 0..passkeys {
+                    add_passkey(&db, &acct.id, n).await;
+                }
+
+                assert_eq!(
+                    acct.ticket_methods_with(&db, true).await.unwrap(),
+                    expected,
+                    "{}: passkeys on",
+                    acct.id
+                );
+
+                // Switched off, a stored passkey is not a method, and
+                // nothing else changes
+                let without_passkey: Vec<MFAMethod> = expected
+                    .iter()
+                    .filter(|method| **method != PasskeyMethod)
+                    .cloned()
+                    .collect();
+                assert_eq!(
+                    acct.ticket_methods_with(&db, false).await.unwrap(),
+                    without_passkey,
+                    "{}: passkeys off",
+                    acct.id
+                );
+            }
+        });
+    }
+
+    /// `ticket_methods` takes the switch from `PasskeyFeatures::usable`.
+    ///
+    /// Fails if: `ticket_methods` passes a constant instead of the config
+    /// value. (Seen only while the two states differ from that constant:
+    /// the test config ships with passkeys off, so a hard-coded `true` fails
+    /// here.)
+    #[tokio::test]
+    async fn ticket_methods_read_the_passkey_switch() {
+        database_test!(|db| async move {
+            let acct = account("01ACCOUNTTICKETSWITCH0000");
+            add_passkey(&db, &acct.id, 1).await;
+
+            // The control: for this account the two states differ
+            assert_eq!(
+                acct.ticket_methods_with(&db, true).await.unwrap(),
+                vec![MFAMethod::Password, MFAMethod::Passkey]
+            );
+            assert_eq!(
+                acct.ticket_methods_with(&db, false).await.unwrap(),
+                vec![MFAMethod::Password]
+            );
+
+            let available = revolt_config::config().await.features.passkeys.usable();
+            assert_eq!(
+                acct.ticket_methods(&db).await.unwrap(),
+                acct.ticket_methods_with(&db, available).await.unwrap(),
+                "passkeys available: {available}"
+            );
+            assert_eq!(
+                acct.allowed_mfa_methods(&db, MfaPurpose::MintTicket)
+                    .await
+                    .unwrap(),
+                acct.ticket_methods_with(&db, available).await.unwrap(),
+                "minting a ticket follows the switch too"
+            );
+        });
+    }
+
+    /// R8: the login second step's allowed methods are `get_methods()`
+    /// whatever passkeys exist. The same account minting a ticket is offered
+    /// the passkey, which is the control that the passkey is really stored.
+    #[tokio::test]
+    async fn the_login_step_allows_what_get_methods_offers() {
+        database_test!(|db| async move {
+            let totp = with_totp(account("01ACCOUNTLOGINSTEPTOTPPK0"), true);
+            let absent = without_password(account("01ACCOUNTLOGINSTEPABSENTPK"));
+
+            for acct in [&totp, &absent] {
+                add_passkey(&db, &acct.id, 1).await;
+                let ticket = MFATicket::new(acct.id.clone(), false);
+
+                assert_eq!(
+                    acct.allowed_mfa_methods(&db, MfaPurpose::LoginStep(&ticket))
+                        .await
+                        .unwrap(),
+                    acct.mfa.get_methods(),
+                    "{}: the login step",
+                    acct.id
+                );
+                assert_eq!(
+                    acct.allowed_mfa_methods(&db, MfaPurpose::MintTicket)
+                        .await
+                        .unwrap(),
+                    acct.ticket_methods(&db).await.unwrap(),
+                    "{}: minting a ticket",
+                    acct.id
+                );
+            }
+
+            // The control, with the switch passed in: minting a ticket now
+            // follows `features.passkeys.available`, which is off in this
+            // crate's test config
+            assert_eq!(
+                totp.ticket_methods_with(&db, true).await.unwrap(),
+                vec![MFAMethod::Totp, MFAMethod::Recovery, MFAMethod::Passkey]
+            );
+            assert_eq!(
+                absent.ticket_methods_with(&db, true).await.unwrap(),
+                vec![MFAMethod::Passkey]
+            );
+        });
+    }
+
+    /// The login second step of a TOTP account that also has a passkey
+    /// still passes on the authenticator code, and claims its ticket
+    #[tokio::test]
+    async fn the_login_step_still_verifies_totp_with_a_passkey_stored() {
+        database_test!(|db| async move {
+            let id = "01ACCOUNTLOGINSTEPTOTPOK00";
+            let mut acct = with_totp(account(id), true);
+            db.save_account(&acct).await.unwrap();
+            add_passkey(&db, id, 1).await;
+
+            // As the login route builds it. The code sent is the one stored
+            // on the ticket, so a 30-second boundary cannot fail the test
+            let mut ticket = MFATicket::new(id.to_string(), false);
+            ticket.populate(&acct.mfa).await;
+            ticket.save(&db).await.unwrap();
+            let totp_code = ticket.last_totp_code.clone().expect("a TOTP code");
+
+            // A passkey is not a login second step, and costs the account
+            // nothing
+            let error = acct
+                .consume_mfa_response(&db, passkey_response(), MfaPurpose::LoginStep(&ticket))
+                .await
+                .expect_err("the login step takes no passkey");
+            assert!(
+                matches!(error.error_type, ErrorType::DisallowedMFAMethod),
+                "expected DisallowedMFAMethod, got {:?}",
+                error.error_type
+            );
+            assert_eq!(lockout_attempts(&db, id).await, None);
+
+            acct.consume_mfa_response(
+                &db,
+                v0::MFAResponse::Totp { totp_code },
+                MfaPurpose::LoginStep(&ticket),
+            )
+            .await
+            .expect("the authenticator code must pass");
+
+            assert!(
+                db.fetch_ticket_by_token(&ticket.token).await.is_err(),
+                "the login ticket is single use"
+            );
+            assert_eq!(lockout_attempts(&db, id).await, None);
+            assert_eq!(
+                db.count_passkeys(id).await.unwrap(),
+                1,
+                "the control: the passkey was stored all along"
+            );
+        });
+    }
+
+    /// Adding a passkey takes nothing away: the password still mints a
+    /// ticket on an account without TOTP
+    #[tokio::test]
+    async fn a_password_still_mints_a_ticket_with_a_passkey_stored() {
+        database_test!(|db| async move {
+            let id = "01ACCOUNTMINTPASSWORDPK000";
+            let mut acct = account(id);
+            acct.password = hash_password("password_insecure".to_string()).unwrap();
+            db.save_account(&acct).await.unwrap();
+            add_passkey(&db, id, 1).await;
+            assert_eq!(
+                acct.ticket_methods_with(&db, true).await.unwrap(),
+                vec![MFAMethod::Password, MFAMethod::Passkey]
+            );
+
+            // The control: the password is really checked
+            let error = acct
+                .consume_mfa_response(&db, password_response("guess"), MfaPurpose::MintTicket)
+                .await
+                .expect_err("a wrong password must be refused");
+            assert!(
+                matches!(error.error_type, ErrorType::InvalidCredentials),
+                "expected InvalidCredentials, got {:?}",
+                error.error_type
+            );
+            assert_eq!(lockout_attempts(&db, id).await, Some(1));
+
+            acct.consume_mfa_response(
+                &db,
+                password_response("password_insecure"),
+                MfaPurpose::MintTicket,
+            )
+            .await
+            .expect("the password must still be allowed");
+            assert_eq!(lockout_attempts(&db, id).await, None);
+        });
+    }
+
+    /// A passkey does not bring the password back on a TOTP account
+    #[tokio::test]
+    async fn a_password_mints_no_ticket_on_a_totp_account_with_a_passkey() {
+        database_test!(|db| async move {
+            let id = "01ACCOUNTMINTTOTPPASSWORD0";
+            let mut acct = with_totp(account(id), false);
+            acct.password = hash_password("password_insecure".to_string()).unwrap();
+            db.save_account(&acct).await.unwrap();
+            add_passkey(&db, id, 1).await;
+
+            let error = acct
+                .consume_mfa_response(
+                    &db,
+                    password_response("password_insecure"),
+                    MfaPurpose::MintTicket,
+                )
+                .await
+                .expect_err("TOTP is on, so the password is not a ticket method");
+            assert!(
+                matches!(error.error_type, ErrorType::DisallowedMFAMethod),
+                "expected DisallowedMFAMethod, got {:?}",
+                error.error_type
+            );
+        });
+    }
+
+    /// A deleted account keeps no credential, and nobody else loses theirs
+    #[tokio::test]
+    async fn mark_deleted_removes_the_accounts_passkeys() {
+        database_test!(|db| async move {
+            let id = "01ACCOUNTMARKDELETEDPK0000";
+            let other = "01ACCOUNTMARKDELETEDPKOTHR";
+
+            let mut oauth = without_password(account(id));
+            oauth.google_id = Some("google-sub-mark-deleted-pk".to_string());
+            db.save_account(&oauth).await.unwrap();
+            db.set_account_deletion(id, Some(DeletionInfo::Scheduled { after: long_ago() }))
+                .await
+                .unwrap();
+
+            add_passkey(&db, id, 1).await;
+            add_passkey(&db, id, 2).await;
+            add_passkey(&db, other, 1).await;
+            assert_eq!(
+                db.count_passkeys(id).await.unwrap(),
+                2,
+                "the control: the passkeys are stored"
+            );
+
+            let mut acct = db.fetch_account(id).await.unwrap();
+            acct.mark_deleted(&db).await.unwrap();
+
+            assert_eq!(db.count_passkeys(id).await.unwrap(), 0);
+            assert!(db.fetch_passkeys(id).await.unwrap().is_empty());
+            assert!(
+                db.fetch_passkey_by_credential_id(&format!("credential-{id}-1"))
+                    .await
+                    .unwrap()
+                    .is_none(),
+                "a passkey login must not resolve to the deleted account"
+            );
+            assert_eq!(
+                db.count_passkeys(other).await.unwrap(),
+                1,
+                "another account's passkey was removed"
+            );
+
+            let stored = db.fetch_account(id).await.unwrap();
+            assert_eq!(stored.deletion, Some(DeletionInfo::Deleted));
+            // The password hash is left alone, and so is the flag about it
+            assert_eq!(stored.password, "hash-original");
+            assert!(stored.password_absent);
+            assert!(acct.ticket_methods(&db).await.unwrap().is_empty());
+        });
+    }
+}
+
+#[cfg(test)]
+mod no_email_tests {
+    use revolt_result::ErrorType;
+    use serde_json::json;
+
+    use crate::{util::email::is_no_email_address, Account, DeletionInfo, EmailVerification};
+
+    fn account(id: &str, email: &str, email_normalised: &str) -> Account {
+        Account {
+            id: id.to_string(),
+            email: email.to_string(),
+            email_normalised: email_normalised.to_string(),
+            password: "hash-original".to_string(),
+            disabled: false,
+            verification: EmailVerification::Verified,
+            password_reset: None,
+            deletion: None,
+            lockout: None,
+            mfa: Default::default(),
+            google_id: None,
+            apple_id: None,
+            password_absent: false,
+            email_absent: false,
+        }
+    }
+
+    /// A stored account with no email, as passkey sign-up builds it
+    fn no_email_account(id: &str) -> Account {
+        let mut account = Account::new_passkey_signup(None).expect("an account");
+        account.id = id.to_string();
+        account
+    }
+
+    /// Fails if: `real_email` hands out a stand-in, the address of an account
+    /// flagged as having none, or the tombstone of a deleted account; or
+    /// stops returning the address of an ordinary or deletion-pending one.
+    #[test]
+    fn real_email_is_none_without_an_email_and_after_deletion() {
+        let normal = account(
+            "01ACCOUNTREALEMAIL00000000",
+            "A.b@example.test",
+            "ab@example.test",
+        );
+        assert_eq!(normal.real_email(), Some("A.b@example.test"));
+
+        // Still mailable while a deletion is only requested or scheduled
+        let mut scheduled = normal.clone();
+        scheduled.deletion = Some(DeletionInfo::Scheduled {
+            after: iso8601_timestamp::Timestamp::now_utc(),
+        });
+        assert_eq!(scheduled.real_email(), Some("A.b@example.test"));
+
+        let absent = no_email_account("01ACCOUNTREALEMAIL00000001");
+        assert!(absent.email_absent, "the control: the flag is set");
+        assert_eq!(absent.real_email(), None);
+
+        // The flag alone decides, whatever the fields hold
+        let mut flagged = normal.clone();
+        flagged.email_absent = true;
+        assert_eq!(flagged.real_email(), None);
+
+        // A stand-in is never handed out, flag or no flag
+        let mut unflagged = absent.clone();
+        unflagged.email_absent = false;
+        assert_eq!(unflagged.real_email(), None);
+
+        // Only the stand-in domain: another `.invalid` address stored on an
+        // account is that account's address
+        for stored in ["tester@sloga.invalid", "Someone@Other.INVALID"] {
+            let ordinary = account("01ACCOUNTREALEMAIL00000002", stored, &stored.to_lowercase());
+            assert_eq!(ordinary.real_email(), Some(stored));
+            assert!(ordinary.has_confirmed_email(), "{stored}");
+            assert!(ordinary.can_sign_in_without_passkey(), "{stored}");
+        }
+
+        // Deleted: as `mark_deleted` leaves it, and with the address intact
+        let mut deleted = normal.clone();
+        deleted.deletion = Some(DeletionInfo::Deleted);
+        assert_eq!(deleted.real_email(), None);
+        deleted.email = format!("Deleted User {}", deleted.id);
+        deleted.email_normalised = deleted.email.clone();
+        assert_eq!(deleted.real_email(), None);
+    }
+
+    /// Fails if: a password counts as a way in for an account that has no
+    /// email to sign in with (or a deleted one); a password with an email,
+    /// or a Google or Apple link, stops counting; or an account with none of
+    /// them counts.
+    #[test]
+    fn a_password_is_a_way_in_only_with_an_email() {
+        let with_email = account(
+            "01ACCOUNTWAYIN000000000000",
+            "way.in@example.test",
+            "wayin@example.test",
+        );
+        assert!(!with_email.password_absent, "the control: a password");
+        assert!(with_email.can_sign_in_without_passkey());
+
+        // No usable password and nothing linked
+        let mut no_password = with_email.clone();
+        no_password.password_absent = true;
+        assert!(!no_password.can_sign_in_without_passkey());
+
+        // A password, but no email to sign in with
+        let mut no_email = no_email_account("01ACCOUNTWAYIN000000000001");
+        no_email.password_absent = false;
+        assert!(!no_email.can_sign_in_without_passkey());
+
+        // The flag alone decides, whatever the fields hold
+        let mut flagged = with_email.clone();
+        flagged.email_absent = true;
+        assert!(!flagged.can_sign_in_without_passkey());
+
+        // A stand-in is no email, flag or no flag
+        let mut unflagged = no_email.clone();
+        unflagged.email_absent = false;
+        assert!(!unflagged.can_sign_in_without_passkey());
+
+        let mut deleted = with_email.clone();
+        deleted.deletion = Some(DeletionInfo::Deleted);
+        assert!(!deleted.can_sign_in_without_passkey());
+
+        // A linked sign-in counts with or without an email or a password
+        for base in [&no_password, &no_email, &flagged] {
+            let mut google = base.clone();
+            google.google_id = Some("google-sub".to_string());
+            assert!(google.can_sign_in_without_passkey(), "{}", base.id);
+
+            let mut apple = base.clone();
+            apple.apple_id = Some("apple-sub".to_string());
+            assert!(apple.can_sign_in_without_passkey(), "{}", base.id);
+        }
+
+        // As passkey sign-up builds it: nothing but passkeys
+        assert!(!no_email_account("01ACCOUNTWAYIN000000000002").can_sign_in_without_passkey());
+    }
+
+    /// Fails if: an account with no email, a stand-in address, a deleted
+    /// account or one still waiting for its first verification counts as
+    /// having a confirmed email; or `Verified` or `Moving` with a real
+    /// address stops counting.
+    #[test]
+    fn has_confirmed_email_needs_a_real_address_that_was_verified() {
+        let expiry = iso8601_timestamp::Timestamp::now_utc();
+        let pending = || EmailVerification::Pending {
+            token: "token".to_string(),
+            expiry,
+        };
+        let moving = || EmailVerification::Moving {
+            new_email: "new@example.test".to_string(),
+            token: "token".to_string(),
+            expiry,
+        };
+
+        let with_email = account(
+            "01ACCOUNTCONFIRMED00000000",
+            "confirmed@example.test",
+            "confirmed@example.test",
+        );
+        let no_email = no_email_account("01ACCOUNTCONFIRMED00000001");
+
+        let mut flagged = with_email.clone();
+        flagged.email_absent = true;
+
+        let mut unflagged = no_email.clone();
+        unflagged.email_absent = false;
+
+        let mut deleted = with_email.clone();
+        deleted.deletion = Some(DeletionInfo::Deleted);
+
+        for (base, what, verified, moved) in [
+            (&with_email, "an email", true, true),
+            (&no_email, "no email", false, false),
+            (&flagged, "flagged as no email", false, false),
+            (&unflagged, "a stand-in without the flag", false, false),
+            (&deleted, "deleted", false, false),
+        ] {
+            let mut acct = base.clone();
+            assert_eq!(acct.verification, EmailVerification::Verified);
+            assert_eq!(acct.has_confirmed_email(), verified, "{what}, Verified");
+
+            acct.verification = moving();
+            assert_eq!(acct.has_confirmed_email(), moved, "{what}, Moving");
+
+            acct.verification = pending();
+            assert!(!acct.has_confirmed_email(), "{what}, Pending");
+        }
+    }
+
+    /// Fails if: `email_absent` stops defaulting to false for a document
+    /// written before the field existed, or stops being written when false
+    /// (`save_account` is a `$set`: a key left out could never be cleared).
+    #[test]
+    fn an_account_stored_before_the_field_existed_still_loads() {
+        let old: Account = serde_json::from_value(json!({
+            "_id": "01ACCOUNTOLDDOCUMENT000000",
+            "email": "Old@example.test",
+            "email_normalised": "old@example.test",
+            "password": "hash-original",
+            "verification": { "status": "Verified" },
+            "password_reset": null,
+            "deletion": null,
+            "mfa": {}
+        }))
+        .expect("a document from before the field existed");
+
+        assert!(!old.email_absent);
+        assert!(!old.password_absent);
+        assert_eq!(old.real_email(), Some("Old@example.test"));
+
+        let stored = serde_json::to_value(&old).unwrap();
+        assert_eq!(stored.get("email_absent"), Some(&json!(false)), "{stored}");
+
+        let absent = no_email_account("01ACCOUNTOLDDOCUMENT000001");
+        let stored = serde_json::to_value(&absent).unwrap();
+        assert_eq!(stored.get("email_absent"), Some(&json!(true)), "{stored}");
+        assert_eq!(serde_json::from_value::<Account>(stored).unwrap(), absent);
+    }
+
+    /// The same through the database: a row saved before the field existed
+    /// (MongoDB: the key removed from the stored document) reads as having
+    /// an email, and the lookup still finds it.
+    ///
+    /// Fails if: a missing key reads as `true`, or fails to deserialize.
+    #[tokio::test]
+    async fn a_stored_row_without_the_key_reads_as_having_an_email() {
+        database_test!(|db| async move {
+            let id = "01ACCOUNTOLDROW00000000000";
+            let acct = account(id, "old.row@example.test", "oldrow@example.test");
+            db.save_account(&acct).await.unwrap();
+
+            #[cfg(feature = "mongodb")]
+            {
+                if let crate::Database::MongoDb(mongo) = &db {
+                    let accounts = mongo.col::<bson::Document>("accounts");
+                    accounts
+                        .update_one(
+                            bson::doc! { "_id": id },
+                            bson::doc! { "$unset": { "email_absent": "" } },
+                        )
+                        .await
+                        .unwrap();
+
+                    // Prove the control: the key is gone
+                    let raw = accounts
+                        .find_one(bson::doc! { "_id": id })
+                        .await
+                        .unwrap()
+                        .expect("account exists");
+                    assert!(raw.get("email_absent").is_none());
+                }
+            }
+
+            let stored = db.fetch_account(id).await.unwrap();
+            assert!(!stored.email_absent);
+            assert_eq!(stored.real_email(), Some("old.row@example.test"));
+            assert_eq!(
+                Account::fetch_by_email(&db, "Old.Row@example.test")
+                    .await
+                    .unwrap()
+                    .map(|found| found.id),
+                Some(id.to_string())
+            );
+        });
+    }
+
+    /// Fails if: the constructor stores anything other than a `Verified`
+    /// account with no usable password; gives a no-email account a real or
+    /// repeated address; alters a confirmed address; or accepts `.invalid`.
+    #[test]
+    fn new_passkey_signup_builds_a_verified_account_with_no_usable_password() {
+        let first = Account::new_passkey_signup(None).unwrap();
+        let second = Account::new_passkey_signup(None).unwrap();
+
+        for account in [&first, &second] {
+            assert!(account.email_absent);
+            assert!(account.password_absent);
+            assert_eq!(account.verification, EmailVerification::Verified);
+            assert!(!account.disabled);
+            assert_eq!(account.deletion, None);
+            assert_eq!(account.password_reset, None);
+            assert_eq!(account.lockout, None);
+            assert_eq!(account.google_id, None);
+            assert_eq!(account.apple_id, None);
+            assert!(!account.mfa.is_active());
+            assert!(ulid::Ulid::from_string(&account.id).is_ok());
+
+            // The stand-in fills both fields, unchanged by normalisation
+            assert_eq!(account.email, account.email_normalised);
+            assert!(is_no_email_address(&account.email));
+            assert!(account.email.ends_with("@noemail.invalid"));
+            assert_eq!(account.email.len(), 32 + "@noemail.invalid".len());
+            assert!(!account.email.contains(&account.id.to_lowercase()));
+            assert_eq!(account.real_email(), None);
+
+            // No password a person could know opens it
+            for guess in ["", "password", account.email.as_str(), account.id.as_str()] {
+                assert!(account.verify_password(guess).is_err(), "{guess:?}");
+            }
+        }
+
+        assert_ne!(first.id, second.id);
+        assert_ne!(first.email, second.email);
+        assert_ne!(first.password, second.password);
+
+        let with_email =
+            Account::new_passkey_signup(Some("Some.One+tag@Example.test".to_string())).unwrap();
+        assert!(!with_email.email_absent);
+        assert!(with_email.password_absent);
+        assert_eq!(with_email.verification, EmailVerification::Verified);
+        assert_eq!(with_email.email, "Some.One+tag@Example.test");
+        assert_eq!(with_email.email_normalised, "someone@example.test");
+        assert_eq!(with_email.real_email(), Some("Some.One+tag@Example.test"));
+
+        for refused in [
+            "someone@noemail.invalid",
+            "someone@Other.INVALID",
+            "new@sloga.invalid",
+        ] {
+            let error = Account::new_passkey_signup(Some(refused.to_string()))
+                .expect_err("a .invalid address must be refused");
+            assert!(
+                matches!(error.error_type, ErrorType::IncorrectData { .. }),
+                "{refused}: {:?}",
+                error.error_type
+            );
+        }
+    }
+
+    /// Fails if: the lookup finds an account by its stand-in address (typed
+    /// in full, or reached through the flag being ignored), or stops finding
+    /// an ordinary account by any spelling of its address, an account that
+    /// stores a `.invalid` address outside the stand-in domain included.
+    #[tokio::test]
+    async fn fetch_by_email_never_matches_an_account_with_no_email() {
+        database_test!(|db| async move {
+            let absent = no_email_account("01ACCOUNTLOOKUPABSENT00000");
+            db.save_account(&absent).await.unwrap();
+
+            // Flagged, but its fields hold an ordinary-looking address
+            let mut flagged = account(
+                "01ACCOUNTLOOKUPFLAGGED0000",
+                "flagged@example.test",
+                "flagged@example.test",
+            );
+            flagged.email_absent = true;
+            db.save_account(&flagged).await.unwrap();
+
+            let real = account(
+                "01ACCOUNTLOOKUPREAL0000000",
+                "Real.Person@example.test",
+                "realperson@example.test",
+            );
+            db.save_account(&real).await.unwrap();
+
+            // Older than the stand-in: an ordinary account at `.invalid`
+            let legacy = account(
+                "01ACCOUNTLOOKUPLEGACY00000",
+                "Tester@sloga.invalid",
+                "tester@sloga.invalid",
+            );
+            db.save_account(&legacy).await.unwrap();
+
+            // The control: the plain op does find both, so it is the wrapper
+            // that refuses
+            assert_eq!(
+                db.fetch_account_by_normalised_email(&absent.email_normalised)
+                    .await
+                    .unwrap()
+                    .map(|found| found.id),
+                Some(absent.id.clone())
+            );
+            assert_eq!(
+                db.fetch_account_by_normalised_email("flagged@example.test")
+                    .await
+                    .unwrap()
+                    .map(|found| found.id),
+                Some(flagged.id.clone())
+            );
+
+            for typed in [
+                absent.email.clone(),
+                absent.email.to_uppercase(),
+                format!(" {} ", absent.email),
+                "flagged@example.test".to_string(),
+                "nobody@noemail.invalid".to_string(),
+            ] {
+                assert_eq!(
+                    Account::fetch_by_email(&db, &typed).await.unwrap(),
+                    None,
+                    "{typed:?}"
+                );
+            }
+
+            for typed in [
+                "Real.Person@example.test",
+                "realperson@example.test",
+                "real.person+tag@EXAMPLE.test",
+            ] {
+                assert_eq!(
+                    Account::fetch_by_email(&db, typed)
+                        .await
+                        .unwrap()
+                        .map(|found| found.id),
+                    Some(real.id.clone()),
+                    "{typed}"
+                );
+            }
+
+            for typed in [
+                "Tester@sloga.invalid",
+                "tester@sloga.invalid",
+                "t.ester+tag@SLOGA.invalid",
+            ] {
+                assert_eq!(
+                    Account::fetch_by_email(&db, typed)
+                        .await
+                        .unwrap()
+                        .map(|found| found.id),
+                    Some(legacy.id.clone()),
+                    "{typed}"
+                );
+            }
+
+            // A `.invalid` address nobody stores finds nothing
+            for typed in ["unknown@sloga.invalid", "tester@noemail.invalid"] {
+                assert_eq!(
+                    Account::fetch_by_email(&db, typed).await.unwrap(),
+                    None,
+                    "{typed}"
+                );
+            }
+
+            assert_eq!(
+                Account::fetch_by_email(&db, "unknown@example.test")
+                    .await
+                    .unwrap(),
+                None
+            );
+        });
+    }
+
+    /// Fails if: a mail flow fails, stores a token, or leaves `Verified` for
+    /// an account with no email; or the link-based email change accepts one.
+    #[tokio::test]
+    async fn an_account_with_no_email_gets_no_mail_and_no_token() {
+        database_test!(|db| async move {
+            let id = "01ACCOUNTNOMAIL00000000000";
+            let mut acct = no_email_account(id);
+            db.save_account(&acct).await.unwrap();
+            let before = db.fetch_account(id).await.unwrap();
+
+            acct.start_password_reset(&db, true).await.unwrap();
+            acct.start_password_reset(&db, false).await.unwrap();
+            acct.start_email_verification(&db).await.unwrap();
+            acct.start_account_deletion(&db).await.unwrap();
+
+            let error = acct
+                .start_email_move(&db, "new@example.test".to_string())
+                .await
+                .expect_err("the link flow must refuse an account with no email");
+            assert!(
+                matches!(error.error_type, ErrorType::InvalidOperation),
+                "{:?}",
+                error.error_type
+            );
+
+            assert_eq!(acct.password_reset, None);
+            assert_eq!(acct.verification, EmailVerification::Verified);
+            assert_eq!(acct.deletion, None);
+            assert_eq!(
+                db.fetch_account(id).await.unwrap(),
+                before,
+                "nothing may be written"
+            );
+        });
+    }
+
+    /// Fails if: an account with an email can start a move to a `.invalid`
+    /// address.
+    #[tokio::test]
+    async fn an_email_move_to_a_placeholder_is_refused() {
+        database_test!(|db| async move {
+            let id = "01ACCOUNTMOVEINVALID000000";
+            let mut acct = account(id, "mover@example.test", "mover@example.test");
+            db.save_account(&acct).await.unwrap();
+
+            let error = acct
+                .start_email_move(&db, "someone@noemail.invalid".to_string())
+                .await
+                .expect_err("a .invalid address must be refused");
+            assert!(
+                matches!(error.error_type, ErrorType::IncorrectData { .. }),
+                "{:?}",
+                error.error_type
+            );
+            assert_eq!(db.fetch_account(id).await.unwrap(), acct);
+        });
+    }
+
+    /// Fails if: an account made from a Google or Apple sign-in can be
+    /// stored with a `.invalid` address (the constructor leans on its
+    /// callers to have refused it), in any spelling; or an ordinary address
+    /// is refused.
+    #[tokio::test]
+    async fn an_oauth_account_is_never_made_with_an_invalid_address() {
+        database_test!(|db| async move {
+            for (n, refused) in [
+                "oauth@sloga.invalid",
+                "oauth@noemail.invalid",
+                "oauth@Other.INVALID",
+                "oauth@sloga.\u{FF49}\u{FF4E}\u{FF56}\u{FF41}\u{FF4C}\u{FF49}\u{FF44}",
+                "oauth@noemail\u{3002}invalid",
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let google_id = format!("google-invalid-{n}");
+                let error = Account::new_from_google(&db, refused.to_string(), google_id.clone())
+                    .await
+                    .expect_err("a .invalid address must be refused");
+                assert!(
+                    matches!(error.error_type, ErrorType::IncorrectData { .. }),
+                    "{refused}: {:?}",
+                    error.error_type
+                );
+                assert!(
+                    db.fetch_account_by_google_id(&google_id)
+                        .await
+                        .unwrap()
+                        .is_none(),
+                    "{refused}: no account may be stored"
+                );
+
+                let apple_id = format!("apple-invalid-{n}");
+                let error = Account::new_from_apple(&db, refused.to_string(), apple_id.clone())
+                    .await
+                    .expect_err("a .invalid address must be refused");
+                assert!(
+                    matches!(error.error_type, ErrorType::IncorrectData { .. }),
+                    "{refused}: {:?}",
+                    error.error_type
+                );
+                assert!(
+                    db.fetch_account_by_apple_id(&apple_id)
+                        .await
+                        .unwrap()
+                        .is_none(),
+                    "{refused}: no account may be stored"
+                );
+            }
+
+            // The control: an ordinary address still makes the account
+            let made = Account::new_from_google(
+                &db,
+                "oauth-control@example.test".to_string(),
+                "google-invalid-control".to_string(),
+            )
+            .await
+            .expect("an ordinary address");
+            assert_eq!(
+                db.fetch_account_by_google_id("google-invalid-control")
+                    .await
+                    .unwrap()
+                    .map(|account| account.id),
+                Some(made.id)
+            );
+        });
+    }
+
+    /// Fails if: `set_first_email` writes a `.invalid` address, leaves this
+    /// copy stale after a write, or changes it after a refusal.
+    #[tokio::test]
+    async fn set_first_email_updates_this_copy_only_when_it_applied() {
+        database_test!(|db| async move {
+            let id = "01ACCOUNTFIRSTEMAIL0000000";
+            let mut acct = no_email_account(id);
+            db.save_account(&acct).await.unwrap();
+            let placeholder = acct.email.clone();
+
+            assert!(!acct
+                .set_first_email(&db, "someone@other.invalid".to_string())
+                .await
+                .unwrap());
+            assert!(acct.email_absent);
+            assert_eq!(acct.email, placeholder);
+            assert_eq!(db.fetch_account(id).await.unwrap(), acct);
+
+            assert!(acct
+                .set_first_email(&db, "First.Email@example.test".to_string())
+                .await
+                .unwrap());
+            assert!(!acct.email_absent);
+            assert_eq!(acct.email, "First.Email@example.test");
+            assert_eq!(acct.email_normalised, "firstemail@example.test");
+            assert_eq!(acct.real_email(), Some("First.Email@example.test"));
+            assert_eq!(db.fetch_account(id).await.unwrap(), acct);
+
+            // Once only: the account has an email now
+            assert!(!acct
+                .set_first_email(&db, "second@example.test".to_string())
+                .await
+                .unwrap());
+            assert_eq!(acct.email, "First.Email@example.test");
+            assert_eq!(db.fetch_account(id).await.unwrap(), acct);
+        });
+    }
+
+    /// Fails if: `mark_deleted` on an account with no email fails, leaves
+    /// the row not `Deleted`, overwrites the stored stand-in (the row keeps
+    /// it: `save_account` does not write the email fields of such a copy),
+    /// clears `email_absent`, or the deleted row hands out an address.
+    #[tokio::test]
+    async fn mark_deleted_keeps_the_stand_in_of_a_no_email_account() {
+        database_test!(|db| async move {
+            let id = "01ACCOUNTNOEMAILDELETED000";
+            let mut acct = no_email_account(id);
+            db.save_account(&acct).await.unwrap();
+            let placeholder = acct.email.clone();
+            let placeholder_normalised = acct.email_normalised.clone();
+            assert!(
+                is_no_email_address(&placeholder),
+                "the control: a stand-in is stored"
+            );
+
+            acct.mark_deleted(&db).await.unwrap();
+
+            let stored = db.fetch_account(id).await.unwrap();
+            assert_eq!(stored.deletion, Some(DeletionInfo::Deleted));
+            assert!(stored.email_absent);
+            assert_eq!(stored.email, placeholder);
+            assert_eq!(stored.email_normalised, placeholder_normalised);
+            assert_eq!(stored.real_email(), None);
+
+            // The copy in hand is deleted too, and has no address either
+            assert_eq!(acct.deletion, Some(DeletionInfo::Deleted));
+            assert_eq!(acct.real_email(), None);
         });
     }
 }

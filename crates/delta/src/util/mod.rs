@@ -1,6 +1,9 @@
 pub mod boosts;
 pub mod dice;
+pub mod email_code;
 pub mod interactions;
+pub mod passkey;
+pub mod passkey_signup;
 pub mod polls;
 pub mod prot_gate;
 pub mod ratelimits;
@@ -11,5 +14,7 @@ pub mod threads;
 
 #[cfg(test)]
 mod auth_guard_tests;
+#[cfg(test)]
+pub mod passkey_soft;
 #[cfg(test)]
 pub mod test;

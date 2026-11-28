@@ -3200,10 +3200,42 @@ pub async fn run_migrations(db: &MongoDb, revision: i32) -> i32 {
             .expect("Failed to create Prot store indexes.");
     }
 
-    // Protected channels S3 = 83/84, assigned by the steward: passkeys'
-    // `<= 82` block lands between S6's 81 and this one. A top-level sibling
-    // after every earlier block, so a database at 82 or 83 runs only this
-    // block.
+    // Passkeys. Slot reserved with the merge steward: it follows the
+    // protected-servers chain (S2 78, S5b 79, S4 80, S6 81) as its own
+    // top-level guard, and protected channels S3 (83) follows it. The
+    // number lives in this guard and in the guard-count pin of
+    // `afk_backfill_tests`; the passkeys tests find the block by its content.
+    //
+    // This block creates the passkeys collection and its indexes, nothing
+    // else. It does not mark existing accounts as having no password: the
+    // stored data cannot tell an account created through Google or Apple
+    // from a password account that linked one later, and a wrongly marked
+    // account would have its real password refused. Only accounts created
+    // through OAuth from now on get the flag, at creation.
+    if revision <= 82 {
+        info!("Running migration [passkeys / 22-11-2026]: Create passkeys collection");
+
+        // Same contract as the collection migrations above: every step is
+        // idempotent and a failure panics, so the revision is not advanced
+        // without the unique credential_id index, and the next boot re-runs
+        // the whole block.
+        db.db()
+            .create_collection(super::init::PASSKEYS_COLLECTION)
+            .await
+            .ok();
+
+        db.db()
+            .run_command(doc! {
+                "createIndexes": super::init::PASSKEYS_COLLECTION,
+                "indexes": super::init::passkeys_indexes()
+            })
+            .await
+            .expect("Failed to create passkeys indexes.");
+    }
+
+    // Protected channels S3 = 83/84, assigned by the steward after
+    // passkeys' 82/83. A top-level sibling after every earlier block, so a
+    // database at 83 runs only this block.
     if revision <= 83 {
         info!("Running migration [revision 83 / 27-11-2026]: Create protected_channel_blobs / protected_channel_storage collections (protected channels S3)");
 
@@ -4251,19 +4283,21 @@ mod afk_backfill_tests {
         }
     }
 
+    /// The one literal pin on `LATEST_REVISION`: bumping the constant without
+    /// meaning to fails here. Every other test reads the constant.
     #[test]
-    fn latest_revision_is_84() {
+    fn latest_revision_is_pinned() {
         assert_eq!(
             LATEST_REVISION, 84,
-            "the AFK backfill is revision 72, the ViewAuditLog backfill 73, the payments collections 74, protected channels 75, the Prot collections 76, E2EE removal tombstones 77, protected channels S2 78, the Prot tanks (S5b) 79, protected channels S4 80, the Prot store (S6) 81, passkeys 82 (not yet landed), protected channels S3 83"
+            "the AFK backfill is revision 72, the ViewAuditLog backfill 73, the payments collections 74, protected channels 75, the Prot collections 76, E2EE removal tombstones 77, protected channels S2 78, the Prot tanks (S5b) 79, protected channels S4 80, the Prot store (S6) 81, passkeys 82, protected channels S3 83"
         );
     }
 
-    /// Revision 77 (E2EE removal tombstones): exactly one `if revision <= 77`
-    /// block, at the top level of `run_migrations` after the 76 (Prot) block
-    /// closes (the nesting trap the 72 to 76 pins describe). Protected
-    /// channels S2's 78, the Prot tanks' 79 and protected channels S4's 80
-    /// follow it; 80 is now the last migration (pinned below).
+    /// Revision 77 (E2EE removal tombstones): exactly one
+    /// `if revision <= 77` block, at the top level of `run_migrations` after
+    /// the 76 (Prot) block closes (the nesting trap the 72 to 76 pins
+    /// describe). It was the last migration when it landed; which block is
+    /// last is pinned through `LATEST_REVISION` in `passkeys_migration_tests`.
     #[test]
     fn revision_77_is_one_top_level_block_after_76() {
         let needle_76 = format!("if revision <= 76 {OPEN}");
@@ -4306,10 +4340,10 @@ mod afk_backfill_tests {
         );
     }
 
-    /// The AFK backfill was the last migration when it landed; revision 83
-    /// (protected channels S3) now is. The 72 to 81 and 83 guards are pinned
-    /// to exactly one block each, the last one to `LATEST_REVISION - 1`.
-    /// Passkeys' 82 lands between them and adds its own pin.
+    /// The AFK backfill was the last migration when it landed; so were
+    /// revision 81 (the Prot store, S6) and the passkeys block (82), and
+    /// protected channels S3 (83) now is. The 72 to 83 guards are pinned to
+    /// exactly one block each, and the last guard to `LATEST_REVISION - 1`.
     #[test]
     fn backfill_is_guarded_by_revision_72_and_revision_83_is_the_last_migration() {
         let guards: Vec<i32> = shipping()
@@ -4371,6 +4405,11 @@ mod afk_backfill_tests {
             guards.iter().filter(|guard| **guard == 81).count(),
             1,
             "exactly one `if revision <= 81` block"
+        );
+        assert_eq!(
+            guards.iter().filter(|guard| **guard == 82).count(),
+            1,
+            "exactly one `if revision <= 82` block"
         );
         assert_eq!(
             guards.iter().filter(|guard| **guard == 83).count(),
@@ -6769,13 +6808,14 @@ mod tests {
         guard.disarm();
     }
 
-    /// The end of the chain (S2 78/79, the Prot tanks 79/80, protected
-    /// channels S4 80/81, the Prot store 81/82, protected channels S3 83/84).
-    /// A database already at LATEST_REVISION runs nothing: no collection
-    /// appears. A database at exactly 79 (S2 migrated, the Prot tanks not
-    /// yet) runs the Prot tank block and the later ones, never the S2 block
-    /// (its collections are not created), and ends at LATEST_REVISION. Back
-    /// at 80 the tank block does not run: a dropped tank index stays gone.
+    /// The protected-servers chain (S2 78/79, the Prot tanks 79/80, protected
+    /// channels S4 80/81, the Prot store 81/82; passkeys 82/83 and protected
+    /// channels S3 83/84 follow it). A database already at LATEST_REVISION
+    /// runs nothing: no collection appears. A database at exactly 79 (S2
+    /// migrated, the Prot tanks not yet) runs the Prot tank block and the
+    /// later ones, never the S2 block (its collections are not created), and
+    /// ends at LATEST_REVISION. Back at 80 the tank block does not run: a
+    /// dropped tank index stays gone.
     #[tokio::test]
     async fn revision_79_runs_the_prot_tank_block_and_the_latest_runs_nothing() {
         // Named by hand for the same 63-character reason as above.
@@ -6821,13 +6861,22 @@ mod tests {
             };
 
             // Already at LATEST_REVISION: nothing runs
-            assert_eq!(super::LATEST_REVISION, 84);
             let before = collections().await;
-            assert_eq!(super::run_migrations(&mongo, 84).await, 84);
-            assert_eq!(collections().await, before, "a database at 84 runs nothing");
+            assert_eq!(
+                super::run_migrations(&mongo, super::LATEST_REVISION).await,
+                super::LATEST_REVISION
+            );
+            assert_eq!(
+                collections().await,
+                before,
+                "a database at LATEST_REVISION runs nothing"
+            );
 
             // At exactly 79: the Prot tank block and the later ones, never S2's
-            assert_eq!(super::run_migrations(&mongo, 79).await, 84);
+            assert_eq!(
+                super::run_migrations(&mongo, 79).await,
+                super::LATEST_REVISION
+            );
             let after = collections().await;
             for name in super::PROT_TANK_COLLECTIONS {
                 assert!(
@@ -6878,7 +6927,10 @@ mod tests {
                 )
                 .await
                 .expect("drop a tank index");
-            assert_eq!(super::run_migrations(&mongo, 80).await, 84);
+            assert_eq!(
+                super::run_migrations(&mongo, 80).await,
+                super::LATEST_REVISION
+            );
             assert!(!index_names("prot_tanks")
                 .await
                 .iter()
@@ -7373,6 +7425,163 @@ mod tests {
                 "the unique index must refuse a second tombstone for (U, D)"
             );
             assert_eq!(tombstones.count_documents(doc! {}).await.expect("count"), 1);
+        }
+
+        db.drop_database().await;
+        guard.disarm();
+    }
+
+    /// Every `passkeys` index as listIndexes reports it, by name
+    async fn passkeys_indexes(mongo: &crate::MongoDb) -> Vec<Document> {
+        let listed = mongo
+            .db()
+            .run_command(doc! { "listIndexes": "passkeys" })
+            .await
+            .expect("listIndexes");
+        let mut indexes: Vec<Document> = listed
+            .get_document("cursor")
+            .and_then(|cursor| cursor.get_array("firstBatch"))
+            .expect("a listIndexes first batch")
+            .iter()
+            .filter_map(|index| index.as_document().cloned())
+            .collect();
+        indexes.sort_by(|a, b| a.get_str("name").ok().cmp(&b.get_str("name").ok()));
+        indexes
+    }
+
+    /// The two passkeys indexes, spelled out here rather than read from
+    /// `init::passkeys_indexes()`, so a drift in the shared spec fails
+    fn assert_are_the_passkeys_indexes(indexes: &[Document]) {
+        let names: Vec<&str> = indexes
+            .iter()
+            .map(|index| index.get_str("name").expect("name"))
+            .collect();
+        assert_eq!(names, ["_id_", "credential_id", "user_id"], "{indexes:?}");
+
+        let key = |index: &Document| -> Vec<(String, Bson)> {
+            index
+                .get_document("key")
+                .expect("key")
+                .iter()
+                .map(|(field, order)| (field.clone(), order.clone()))
+                .collect()
+        };
+
+        let credential = &indexes[1];
+        assert_eq!(
+            key(credential),
+            vec![("credential_id".to_string(), Bson::Int32(1))],
+            "{credential:?}"
+        );
+        assert_eq!(
+            credential.get_bool("unique").ok(),
+            Some(true),
+            "one row per credential: {credential:?}"
+        );
+
+        let user = &indexes[2];
+        assert_eq!(
+            key(user),
+            vec![("user_id".to_string(), Bson::Int32(1))],
+            "{user:?}"
+        );
+        assert_ne!(
+            user.get_bool("unique").ok(),
+            Some(true),
+            "an account may hold several passkeys: {user:?}"
+        );
+    }
+
+    /// A fresh database (init.rs) carries the passkeys collection and both
+    /// of its indexes
+    #[tokio::test]
+    async fn init_creates_the_passkeys_indexes() {
+        // Named by hand for the same 63-character reason as above.
+        let db = crate::DatabaseInfo::Test("migration_init_passkeys".to_string())
+            .connect()
+            .await
+            .expect("Database connection failed.");
+        db.drop_database().await;
+        let guard = crate::test_teardown::TestDatabaseGuard::arm(&db).await;
+
+        {
+            #[allow(irrefutable_let_patterns)]
+            let Database::MongoDb(mongo) = db.clone() else {
+                // Indexes exist only on MongoDB.
+                db.drop_database().await;
+                guard.disarm();
+                return;
+            };
+
+            super::super::init::create_database(&mongo).await;
+            assert_are_the_passkeys_indexes(&passkeys_indexes(&mongo).await);
+        }
+
+        db.drop_database().await;
+        guard.disarm();
+    }
+
+    /// The passkeys block takes a database at 77 to LATEST_REVISION, creates
+    /// both indexes, is a no-op when re-run on its own, and the unique index
+    /// then refuses a second row for one credential id
+    #[tokio::test]
+    async fn the_passkeys_migration_creates_the_indexes_and_is_rerunnable() {
+        let db = crate::DatabaseInfo::Test("migration_passkeys_indexes".to_string())
+            .connect()
+            .await
+            .expect("Database connection failed.");
+        db.drop_database().await;
+        let guard = crate::test_teardown::TestDatabaseGuard::arm(&db).await;
+
+        {
+            #[allow(irrefutable_let_patterns)]
+            let Database::MongoDb(mongo) = db.clone() else {
+                // The migration scripts are MongoDB-only.
+                db.drop_database().await;
+                guard.disarm();
+                return;
+            };
+
+            // From 77: S2, the Prot tanks, S4 and the Prot store run
+            // first, then the passkeys block.
+            assert_eq!(
+                super::run_migrations(&mongo, 77).await,
+                super::LATEST_REVISION
+            );
+            assert_are_the_passkeys_indexes(&passkeys_indexes(&mongo).await);
+
+            let passkeys = mongo.col::<Document>("passkeys");
+            passkeys
+                .insert_one(doc! { "_id": "P1", "user_id": "U", "credential_id": "C" })
+                .await
+                .expect("a first passkey");
+
+            // The passkeys block and the S3 block after it: a database at 82
+            assert_eq!(
+                super::run_migrations(&mongo, 82).await,
+                super::LATEST_REVISION,
+                "a re-run"
+            );
+            assert_are_the_passkeys_indexes(&passkeys_indexes(&mongo).await);
+
+            assert!(
+                passkeys
+                    .insert_one(doc! { "_id": "P2", "user_id": "V", "credential_id": "C" })
+                    .await
+                    .is_err(),
+                "the unique index must refuse a second row for credential C"
+            );
+            passkeys
+                .insert_one(doc! { "_id": "P3", "user_id": "U", "credential_id": "D" })
+                .await
+                .expect("a second passkey for the same user");
+            assert_eq!(passkeys.count_documents(doc! {}).await.expect("count"), 2);
+
+            // A database already at the latest revision runs nothing
+            assert_eq!(
+                super::run_migrations(&mongo, super::LATEST_REVISION).await,
+                super::LATEST_REVISION
+            );
         }
 
         db.drop_database().await;
@@ -8419,14 +8628,24 @@ mod prot_migration_tests {
     /// The revision 83 guard carries the same nesting trap: nested inside
     /// the 81 block (or any earlier one), a database already at 82 or 83
     /// would skip the S3 collections and indexes forever. Passkeys' 82 block
-    /// lands between them and pins itself; this test names 80, 81 and 83
-    /// only.
+    /// sits between them, so the 83 guard is also pinned after it closes.
     #[test]
     fn revision_83_guard_is_a_top_level_sibling() {
         let text = shipping(SOURCE);
         let (at_80, open_80) = guard(80);
         let (at_81, open_81) = guard(81);
+        let (at_82, open_82) = guard(82);
         let (at_83, _) = guard(83);
+
+        let block_82 = braced(text, open_82);
+        assert!(
+            !block_82.contains("if revision <= 83"),
+            "the revision 83 guard must not be nested inside the 82 block"
+        );
+        assert!(
+            at_83 > open_82 + block_82.len(),
+            "the revision 83 guard must come after the 82 block closes"
+        );
 
         let block_81 = braced(text, open_81);
         assert!(
@@ -8450,9 +8669,14 @@ mod prot_migration_tests {
         let body_open = body + text[body..].find(OPEN).expect("its body");
         let top_level = depth_at(body_open) + 1;
         assert_eq!(
-            (depth_at(at_80), depth_at(at_81), depth_at(at_83)),
-            (top_level, top_level, top_level),
-            "the 80, 81 and 83 guards must all sit at the top level of run_migrations"
+            (
+                depth_at(at_80),
+                depth_at(at_81),
+                depth_at(at_82),
+                depth_at(at_83)
+            ),
+            (top_level, top_level, top_level, top_level),
+            "the 80, 81, 82 and 83 guards must all sit at the top level of run_migrations"
         );
     }
 
@@ -8493,5 +8717,213 @@ mod prot_migration_tests {
         ] {
             assert!(init.contains(needle), "init.rs must contain {needle}");
         }
+    }
+}
+
+/// The passkeys block is found by its content, never through its own
+/// number: it was found through `LATEST_REVISION - 1` until protected
+/// channels S3 (83) followed it.
+#[cfg(test)]
+mod passkeys_migration_tests {
+    use super::LATEST_REVISION;
+
+    const SOURCE: &str = include_str!("scripts.rs");
+    const INIT: &str = include_str!("init.rs");
+    const OPEN: char = '\u{7b}';
+    const CLOSE: char = '\u{7d}';
+
+    /// Everything above the first test module: the shipping source.
+    fn shipping(source: &'static str) -> &'static str {
+        let end = source.find("#[cfg(test)]").unwrap_or(source.len());
+        &source[..end]
+    }
+
+    /// Text from the brace at `open` through its matching close.
+    fn braced(text: &str, open: usize) -> &str {
+        let mut depth = 0i64;
+        for (i, ch) in text[open..].char_indices() {
+            if ch == OPEN {
+                depth += 1;
+            } else if ch == CLOSE {
+                depth -= 1;
+                if depth == 0 {
+                    return &text[open..=open + i];
+                }
+            }
+        }
+        panic!("unbalanced braces from byte {open}");
+    }
+
+    /// Brace depth of the shipping source at byte `at`.
+    fn depth_at(at: usize) -> i64 {
+        shipping(SOURCE)[..at]
+            .chars()
+            .map(|ch| match ch {
+                OPEN => 1,
+                CLOSE => -1,
+                _ => 0,
+            })
+            .sum()
+    }
+
+    /// Where the one guard for `revision` starts, and its opening brace.
+    fn guard(revision: i32) -> (usize, usize) {
+        let needle = format!("if revision <= {revision} {OPEN}");
+        let text = shipping(SOURCE);
+        assert_eq!(text.matches(&needle).count(), 1, "exactly one `{needle}`");
+        let at = text.find(&needle).expect("the guard");
+        (at, at + needle.len() - 1)
+    }
+
+    /// The passkeys block: the one guarded block that creates the passkeys
+    /// collection, among the guards after 77. Found by its content rather
+    /// than by `LATEST_REVISION - 1`, because protected channels S3 (83)
+    /// follows it.
+    fn passkeys_block() -> &'static str {
+        let blocks: Vec<&str> = guards()
+            .into_iter()
+            .filter(|revision| *revision > 77)
+            .map(|revision| braced(shipping(SOURCE), guard(revision).1))
+            .filter(|block| block.contains(".create_collection(super::init::PASSKEYS_COLLECTION)"))
+            .collect();
+        assert_eq!(
+            blocks.len(),
+            1,
+            "exactly one block creates the passkeys collection"
+        );
+        blocks[0]
+    }
+
+    /// Every numeric revision guard of `run_migrations`, in source order.
+    fn guards() -> Vec<i32> {
+        let text = shipping(SOURCE);
+        text.match_indices("if revision <= ")
+            .map(|(at, needle)| {
+                let digits: String = text[at + needle.len()..]
+                    .chars()
+                    .take_while(char::is_ascii_digit)
+                    .collect();
+                digits.parse().expect("a numeric revision guard")
+            })
+            .collect()
+    }
+
+    /// `LATEST_REVISION` is one past the highest guard, that guard exists
+    /// exactly once, and it is the last one in the source. Holds with the
+    /// reserved gap between 77 and the passkeys block, and after a renumber.
+    #[test]
+    fn latest_revision_is_one_past_the_last_guard() {
+        let guards = guards();
+        assert_eq!(
+            guards.iter().max(),
+            Some(&(LATEST_REVISION - 1)),
+            "LATEST_REVISION MUST BE +1 to the last migration"
+        );
+        assert_eq!(
+            guards.last(),
+            Some(&(LATEST_REVISION - 1)),
+            "the highest guard must be the last block of run_migrations"
+        );
+        assert_eq!(
+            guards
+                .iter()
+                .filter(|guard| **guard == LATEST_REVISION - 1)
+                .count(),
+            1,
+            "exactly one block for the last revision"
+        );
+    }
+
+    /// The nesting trap of the earlier pins, for the last block: nested
+    /// inside the 77 block, a database already past 77 would never create
+    /// the passkeys collection. 77 is named because it is the block this one
+    /// follows in this tree; the last guard itself is read from the constant.
+    #[test]
+    fn the_last_guard_is_a_top_level_sibling_after_the_77_block() {
+        let text = shipping(SOURCE);
+        let (at_77, open_77) = guard(77);
+        let (at_last, _) = guard(LATEST_REVISION - 1);
+        assert!(LATEST_REVISION - 1 > 77, "the passkeys block comes after 77");
+
+        let block_77 = braced(text, open_77);
+        assert!(
+            !block_77.contains("PASSKEYS_COLLECTION"),
+            "the passkeys block must not be nested inside the 77 block"
+        );
+        assert!(
+            at_last > open_77 + block_77.len(),
+            "the last guard must come after the 77 block closes"
+        );
+
+        let body = text
+            .find("pub async fn run_migrations(")
+            .expect("run_migrations");
+        let body_open = body + text[body..].find(OPEN).expect("its body");
+        let top_level = depth_at(body_open) + 1;
+        assert_eq!(
+            (depth_at(at_77), depth_at(at_last)),
+            (top_level, top_level),
+            "the 77 and last guards must both sit at the top level of run_migrations"
+        );
+    }
+
+    /// The block builds the collection and both indexes from the spec
+    /// init.rs uses; a failed createIndexes panics, so the revision is never
+    /// advanced without the unique credential_id index.
+    #[test]
+    fn the_passkeys_block_builds_the_shared_spec() {
+        let block = passkeys_block();
+        let needles = [
+            ".create_collection(super::init::PASSKEYS_COLLECTION)",
+            "\"createIndexes\": super::init::PASSKEYS_COLLECTION",
+            "\"indexes\": super::init::passkeys_indexes()",
+            ".expect(\"Failed to create passkeys indexes.\")",
+        ];
+        let mut from = 0;
+        for needle in needles {
+            let at = block[from..]
+                .find(needle)
+                .unwrap_or_else(|| panic!("the passkeys block must contain, in order: {needle}"));
+            from += at + needle.len();
+        }
+    }
+
+    /// Fresh databases skip the migrations, so init.rs must build the same
+    /// passkeys schema from the same spec.
+    #[test]
+    fn init_builds_the_passkeys_schema_from_the_shared_spec() {
+        let init = shipping(INIT);
+        for needle in [
+            "db.create_collection(PASSKEYS_COLLECTION)",
+            "\"createIndexes\": PASSKEYS_COLLECTION",
+            "\"indexes\": passkeys_indexes()",
+            ".expect(\"Failed to create passkeys indexes.\")",
+        ] {
+            assert!(init.contains(needle), "init.rs must contain {needle}");
+        }
+    }
+
+    /// The block must not mark existing accounts as having no password. The
+    /// stored data cannot tell an account created through Google or Apple
+    /// from a password account that linked one later, and a wrongly marked
+    /// account would have its real password refused. So the block may not
+    /// name the flag or the collection at all, in code or in a comment, and
+    /// no helper elsewhere in the shipping source may name the flag either.
+    #[test]
+    fn the_passkeys_block_never_touches_accounts() {
+        let block = passkeys_block().to_lowercase();
+        for needle in ["password_absent", "accounts"] {
+            assert!(
+                !block.contains(needle),
+                "the passkeys block must only create the passkeys indexes; found {needle}"
+            );
+        }
+
+        // A backfill moved into a helper the block calls would slip past the
+        // scan above; no migration code has a reason to name the flag.
+        assert!(
+            !shipping(SOURCE).to_lowercase().contains("password_absent"),
+            "no migration may write the flag onto existing documents"
+        );
     }
 }
