@@ -41,6 +41,71 @@ pub fn normalise_email(original: String) -> String {
     clean.to_lowercase()
 }
 
+/// Domain of the address stored on an account that has no email
+pub const NO_EMAIL_DOMAIN: &str = "noemail.invalid";
+
+/// A fresh stand-in address for an account that has no email: 32 lower-case
+/// hex characters from 128 random bits, at `NO_EMAIL_DOMAIN`.
+///
+/// Never derived from an id. The local part has no `.` or `+`, so
+/// `normalise_email` leaves it as it is and it fits both unique indexes.
+/// It never leaves the model: nothing is mailed to it and the API never
+/// returns it.
+pub fn generate_placeholder_email() -> String {
+    format!("{:032x}@{}", rand::random::<u128>(), NO_EMAIL_DOMAIN)
+}
+
+/// The characters IDNA reads as the dot between two labels of a domain
+const LABEL_DOTS: [char; 4] = ['.', '\u{3002}', '\u{FF0E}', '\u{FF61}'];
+
+/// A domain in its IDNA to-ASCII form, the form the format check
+/// (`validator::validate_email`) and a mail server read it in: fullwidth
+/// letters become the ASCII letters they stand for, an ideographic full
+/// stop becomes a dot, upper case becomes lower case.
+///
+/// A domain to-ASCII refuses as a whole is taken label by label, and a
+/// label it refuses stays as it was written: one bad label must not hide
+/// the labels next to it from the comparison.
+fn ascii_domain(domain: &str) -> String {
+    if let Ok(ascii) = idna::domain_to_ascii(domain) {
+        return ascii;
+    }
+
+    domain
+        .split(LABEL_DOTS)
+        .map(|label| idna::domain_to_ascii(label).unwrap_or_else(|_| label.to_string()))
+        .collect::<Vec<String>>()
+        .join(".")
+}
+
+/// The domain of an address in the form it is compared in: trimmed, IDNA
+/// to-ASCII (see `ascii_domain`), trailing dot dropped, lower-cased
+fn address_domain(email: &str) -> Option<String> {
+    let (_, domain) = email.trim().rsplit_once('@')?;
+    Some(
+        ascii_domain(domain)
+            .trim_end_matches('.')
+            .to_ascii_lowercase(),
+    )
+}
+
+/// Whether this address is at `NO_EMAIL_DOMAIN`, the stand-in domain of an
+/// account that has no email. Such an address is never looked up or mailed.
+///
+/// Exact: another `.invalid` address stored on an account is an ordinary
+/// address. Use `is_invalid_tld_address` where a new address is taken in.
+pub fn is_no_email_address(email: &str) -> bool {
+    address_domain(email).is_some_and(|domain| domain == NO_EMAIL_DOMAIN)
+}
+
+/// Whether this address is anywhere under the reserved `.invalid` top-level
+/// domain, the stand-in domain included. No such address is ever accepted
+/// as a new address for an account.
+pub fn is_invalid_tld_address(email: &str) -> bool {
+    address_domain(email)
+        .is_some_and(|domain| domain == "invalid" || domain.ends_with(".invalid"))
+}
+
 /// Email template
 #[derive(Clone)]
 pub struct Template {
@@ -77,6 +142,23 @@ pub struct Templates {
     pub deletion_cancelled: Template,
     /// Template for suspention
     pub suspension: Template,
+
+    // Passkey sign-up and recovery. Send these with `send_email_safe`: the
+    // first two go to an address anyone could have typed.
+    /// The 8-digit code that confirms an email address, at passkey sign-up
+    /// and at "add an email". Variables: `username`, `code`, `email` (the
+    /// address being confirmed)
+    pub email_code: Template,
+    /// Sent instead of the code when a passkey sign-up names an address that
+    /// already has an account. Variables: `email`, `url` (this template's
+    /// `url`, the sign-in page)
+    pub signup_existing: Template,
+    /// The lost-passkey recovery link. Variables: `email`, `url` (this
+    /// template's `url` followed by the one-time token)
+    pub passkey_recovery: Template,
+    /// Notice that a passkey was added to the account. Variables: `email`,
+    /// `url` (this template's `url`, the sign-in page)
+    pub passkey_added: Template,
 
     // Take It Down. Send these with `send_email_safe`, which also renders
     // the title. Variables: `reference`, plus `url` (received), `reason`
@@ -195,6 +277,129 @@ fn takedown_sloga_templates(status_url_base: &str) -> TakedownTemplates {
     }
 }
 
+/// The passkey sign-up and recovery templates (see the fields of the same
+/// names on `Templates`)
+struct PasskeyTemplates {
+    email_code: Template,
+    signup_existing: Template,
+    passkey_recovery: Template,
+    passkey_added: Template,
+}
+
+/// Short stand-ins for tests, with the same variables as the real ones. The
+/// code and the recovery token come first in `[[...]]`, where
+/// `TestHarness::assert_email` reads them; the urls stay empty for the same
+/// reason as the deletion ones.
+fn passkey_test_templates() -> PasskeyTemplates {
+    let template = |title: &str, text: &str| Template {
+        title: title.into(),
+        text: text.into(),
+        url: "".into(),
+        html: None,
+    };
+
+    PasskeyTemplates {
+        email_code: template("email_code", "[[{{{code}}}]] {{{username}}} {{{email}}}"),
+        signup_existing: template("signup_existing", "[[{{{url}}}]] {{{email}}}"),
+        passkey_recovery: template("passkey_recovery", "[[{{{url}}}]] {{{email}}}"),
+        passkey_added: template("passkey_added", "[[{{{url}}}]] {{{email}}}"),
+    }
+}
+
+// wording: draft, owner approval pending
+const EMAIL_CODE_TEXT: &str = "Someone is creating or changing a Sloga account named {{{username}}} with this email address.
+
+Confirmation code: {{{code}}}
+
+Type this code into Sloga to confirm the address. It works for 15 minutes.
+
+If this was not you, ignore this email. Nothing happens without the code.
+
+This email is intended for {{{email}}}
+Sent by Sloga
+
+Sloga Technologies LLC
+";
+
+// wording: draft, owner approval pending
+const SIGNUP_EXISTING_TEXT: &str = "Someone tried to create a Sloga account with this email address, but it already has one.
+
+If this was you, sign in instead: {{{url}}}
+
+If this was not you, ignore this email. Nothing was changed.
+
+This email is intended for {{{email}}}
+Sent by Sloga
+
+Sloga Technologies LLC
+";
+
+// wording: draft, owner approval pending
+const PASSKEY_RECOVERY_TEXT: &str = "Someone asked to get back into the Sloga account for this email address because its passkey was lost.
+
+Open this link to create a new passkey. It works once, for 30 minutes:
+
+{{{url}}}
+
+Creating the new passkey removes every other passkey on the account and signs out every device.
+
+If this was not you, ignore this email. Nothing happens unless the link is used.
+
+This email is intended for {{{email}}}
+Sent by Sloga
+
+Sloga Technologies LLC
+";
+
+// wording: draft, owner approval pending
+const PASSKEY_ADDED_TEXT: &str = "A passkey was added to your Sloga account. A passkey can be used to sign in.
+
+If this was you, there is nothing to do.
+
+If this was not you, sign in and remove the passkey under Settings: {{{url}}}
+Then write to support@sloga.gg.
+
+This email is intended for {{{email}}}
+Sent by Sloga
+
+Sloga Technologies LLC
+";
+
+/// The Sloga passkey templates (production and whitelabel share them).
+/// Text only for now. `app` is `hosts.app`.
+fn passkey_sloga_templates(app: &str) -> PasskeyTemplates {
+    PasskeyTemplates {
+        // wording: draft, owner approval pending
+        email_code: Template {
+            title: "Your Sloga confirmation code".into(),
+            text: EMAIL_CODE_TEXT.into(),
+            url: "".into(),
+            html: None,
+        },
+        // wording: draft, owner approval pending
+        signup_existing: Template {
+            title: "You already have a Sloga account".into(),
+            text: SIGNUP_EXISTING_TEXT.into(),
+            url: format!("{}/login", app),
+            html: None,
+        },
+        // wording: draft, owner approval pending
+        passkey_recovery: Template {
+            title: "Create a new passkey for your Sloga account".into(),
+            text: PASSKEY_RECOVERY_TEXT.into(),
+            url: format!("{}/login/passkey/recover/", app),
+            html: None,
+        },
+        // wording: draft, owner approval pending
+        passkey_added: Template {
+            title: "A passkey was added to your Sloga account".into(),
+            text: PASSKEY_ADDED_TEXT.into(),
+            url: format!("{}/login", app),
+            html: None,
+        },
+    }
+}
+
 pub async fn email_templates() -> Templates {
     let config = config().await;
     let status_url_base = &config.features.takedown.status_url_base;
@@ -214,6 +419,7 @@ pub async fn email_templates() -> Templates {
 fn build_templates(test: bool, production: bool, app: &str, status_url_base: &str) -> Templates {
     if test {
         let takedown = takedown_test_templates(status_url_base);
+        let passkey = passkey_test_templates();
 
         Templates {
             verify: Template {
@@ -256,6 +462,10 @@ fn build_templates(test: bool, production: bool, app: &str, status_url_base: &st
                 url: "".into(),
                 html: None,
             },
+            email_code: passkey.email_code,
+            signup_existing: passkey.signup_existing,
+            passkey_recovery: passkey.passkey_recovery,
+            passkey_added: passkey.passkey_added,
             takedown_received: takedown.received,
             takedown_needs_info: takedown.needs_info,
             takedown_removed: takedown.removed,
@@ -267,6 +477,7 @@ fn build_templates(test: bool, production: bool, app: &str, status_url_base: &st
         }
     } else if production {
         let takedown = takedown_sloga_templates(status_url_base);
+        let passkey = passkey_sloga_templates(app);
 
         Templates {
             verify: Template {
@@ -305,6 +516,10 @@ fn build_templates(test: bool, production: bool, app: &str, status_url_base: &st
                 text: include_str!("../../templates/suspension.txt").to_owned(),
                 url: Default::default(),
             },
+            email_code: passkey.email_code,
+            signup_existing: passkey.signup_existing,
+            passkey_recovery: passkey.passkey_recovery,
+            passkey_added: passkey.passkey_added,
             takedown_received: takedown.received,
             takedown_needs_info: takedown.needs_info,
             takedown_removed: takedown.removed,
@@ -316,6 +531,7 @@ fn build_templates(test: bool, production: bool, app: &str, status_url_base: &st
         }
     } else {
         let takedown = takedown_sloga_templates(status_url_base);
+        let passkey = passkey_sloga_templates(app);
 
         Templates {
             verify: Template {
@@ -361,6 +577,10 @@ fn build_templates(test: bool, production: bool, app: &str, status_url_base: &st
                 url: Default::default(),
                 html: None,
             },
+            email_code: passkey.email_code,
+            signup_existing: passkey.signup_existing,
+            passkey_recovery: passkey.passkey_recovery,
+            passkey_added: passkey.passkey_added,
             takedown_received: takedown.received,
             takedown_needs_info: takedown.needs_info,
             takedown_removed: takedown.removed,
@@ -567,9 +787,31 @@ fn deliver_safe(
         })
 }
 
+/// Checks an address that is about to be STORED on an account (sign-up,
+/// change email, add email). Refuses every `.invalid` address.
 pub fn validate_email(email: &str) -> Result<()> {
+    check_email(email, is_invalid_tld_address)
+}
+
+/// Checks an address that is only used to FIND an account (password reset
+/// send, resend verification). Same format and blocklist checks as
+/// `validate_email`, but only the stand-in domain is refused: an account
+/// that already stores another `.invalid` address must still be found.
+pub fn validate_lookup_email(email: &str) -> Result<()> {
+    check_email(email, is_no_email_address)
+}
+
+fn check_email(email: &str, reserved: fn(&str) -> bool) -> Result<()> {
     // Make sure this is an actual email
     if !validator::validate_email(email) {
+        return Err(create_error!(IncorrectData {
+            with: "email".to_string()
+        }));
+    }
+
+    // `noemail.invalid` is where accounts with no email keep their stand-in
+    // address; nobody may type one in
+    if reserved(email) {
         return Err(create_error!(IncorrectData {
             with: "email".to_string()
         }));
@@ -718,6 +960,312 @@ mod tests {
 
         assert!(text.contains("This suspension has no end date."));
         assert!(!text.contains("again in"));
+    }
+}
+
+#[cfg(test)]
+mod placeholder_tests {
+    use std::collections::HashSet;
+
+    use revolt_result::ErrorType;
+
+    use super::{
+        generate_placeholder_email, is_invalid_tld_address, is_no_email_address, normalise_email,
+        validate_email, validate_lookup_email, NO_EMAIL_DOMAIN,
+    };
+
+    /// Fails if: the stand-in address is not 32 lower-case hex characters at
+    /// `noemail.invalid`, is changed by `normalise_email`, or repeats.
+    #[test]
+    fn a_placeholder_is_32_hex_characters_and_never_repeats() {
+        let mut seen = HashSet::new();
+
+        for _ in 0..500 {
+            let placeholder = generate_placeholder_email();
+            let (local, domain) = placeholder.split_once('@').expect("an address");
+
+            assert_eq!(domain, "noemail.invalid", "{placeholder}");
+            assert_eq!(domain, NO_EMAIL_DOMAIN);
+            assert_eq!(local.len(), 32, "{placeholder}");
+            assert!(
+                local
+                    .chars()
+                    .all(|c| c.is_ascii_digit() || ('a'..='f').contains(&c)),
+                "{placeholder}"
+            );
+
+            // Stored in `email` and `email_normalised` alike
+            assert_eq!(normalise_email(placeholder.clone()), placeholder);
+            assert!(is_no_email_address(&placeholder));
+            assert!(is_invalid_tld_address(&placeholder));
+            assert!(seen.insert(placeholder), "a placeholder repeated");
+        }
+    }
+
+    /// Addresses at the stand-in domain, however they are written
+    const AT_THE_STAND_IN_DOMAIN: [&str; 9] = [
+        "0123456789abcdef0123456789abcdef@noemail.invalid",
+        "someone@noemail.invalid",
+        "someone@NoEmail.INVALID",
+        "someone@noemail.invalid.",
+        "  someone@noemail.invalid\n",
+        // Spellings IDNA reads as the stand-in domain: an ideographic full
+        // stop (U+3002) for the dot, in the middle and at the end, a
+        // fullwidth full stop (U+FF0E), fullwidth letters
+        "x@noemail\u{3002}invalid",
+        "x@noemail.invalid\u{3002}",
+        "x@noemail\u{FF0E}invalid",
+        "x@\u{FF4E}\u{FF4F}\u{FF45}\u{FF4D}\u{FF41}\u{FF49}\u{FF4C}.invalid",
+    ];
+
+    /// Addresses under `.invalid` that are not at the stand-in domain
+    const ELSEWHERE_UNDER_INVALID: [&str; 9] = [
+        "someone@other.invalid",
+        "tester@sloga.invalid",
+        "someone@Sloga.INVALID",
+        "someone@invalid",
+        "someone@sub.noemail.invalid",
+        "someone@xnoemail.invalid",
+        // `sloga.invalid` with the top-level domain in fullwidth letters
+        "new@sloga.\u{FF49}\u{FF4E}\u{FF56}\u{FF41}\u{FF4C}\u{FF49}\u{FF44}",
+        "new@sloga\u{3002}invalid",
+        // A label IDNA refuses (it starts with a combining mark) next to
+        // the reserved one
+        "someone@\u{301}bad\u{3002}invalid",
+    ];
+
+    const NOT_UNDER_INVALID: [&str; 12] = [
+        "someone@example.com",
+        "invalid@example.com",
+        "noemail.invalid@example.com",
+        "someone@invalid.example.com",
+        "someone@notinvalid",
+        "someone@example.invalidx",
+        "noemail.invalid",
+        "Deleted User 01ACCOUNT",
+        "",
+        // Real domains outside ASCII, and the reserved word as a label
+        // that is not the last one
+        "someone@b\u{FC}cher.example",
+        "someone@invalid\u{3002}example.com",
+        "someone@\u{FF49}\u{FF4E}\u{FF56}\u{FF41}\u{FF4C}\u{FF49}\u{FF44}.example.com",
+    ];
+
+    /// Fails if: `address_domain` compares the domain as it was typed, so a
+    /// spelling the format check and a mail server read as `.invalid`
+    /// (fullwidth letters, an ideographic full stop) passes for an ordinary
+    /// address; or a plain ASCII domain no longer comes back as it was.
+    #[test]
+    fn the_domain_is_compared_in_its_ascii_form() {
+        use super::address_domain;
+
+        for (address, domain) in [
+            (
+                "new@sloga.\u{FF49}\u{FF4E}\u{FF56}\u{FF41}\u{FF4C}\u{FF49}\u{FF44}",
+                "sloga.invalid",
+            ),
+            ("x@noemail\u{3002}invalid", "noemail.invalid"),
+            ("x@NoEmail\u{FF0E}INVALID\u{3002}", "noemail.invalid"),
+            ("someone@Example.COM.", "example.com"),
+            ("someone@b\u{FC}cher.example", "xn--bcher-kva.example"),
+        ] {
+            assert_eq!(address_domain(address).as_deref(), Some(domain), "{address:?}");
+        }
+
+        assert_eq!(address_domain("no at sign"), None);
+    }
+
+    /// Fails if: the exact predicate matches a `.invalid` address outside
+    /// the stand-in domain (an account storing one would lose its email
+    /// again), is case sensitive, or misses a way of writing the stand-in
+    /// domain, a non-ASCII spelling of it included.
+    #[test]
+    fn the_exact_predicate_matches_the_stand_in_domain_and_nothing_else() {
+        for placeholder in AT_THE_STAND_IN_DOMAIN {
+            assert!(is_no_email_address(placeholder), "{placeholder:?}");
+        }
+
+        for ordinary in ELSEWHERE_UNDER_INVALID.iter().chain(&NOT_UNDER_INVALID) {
+            assert!(!is_no_email_address(ordinary), "{ordinary:?}");
+        }
+    }
+
+    /// Fails if: the broad predicate stops at the exact stand-in domain, is
+    /// case sensitive, or starts matching real domains.
+    #[test]
+    fn the_broad_predicate_matches_every_invalid_address_and_nothing_else() {
+        for reserved in AT_THE_STAND_IN_DOMAIN.iter().chain(&ELSEWHERE_UNDER_INVALID) {
+            assert!(is_invalid_tld_address(reserved), "{reserved:?}");
+        }
+
+        for real in NOT_UNDER_INVALID {
+            assert!(!is_invalid_tld_address(real), "{real:?}");
+        }
+    }
+
+    /// Fails if: `validate_lookup_email` accepts a stand-in address, refuses
+    /// another `.invalid` address (the account storing one could no longer
+    /// ask for a reset mail), or drops the format check.
+    #[test]
+    fn validate_lookup_email_refuses_only_the_stand_in_domain() {
+        for refused in [
+            generate_placeholder_email(),
+            "someone@noemail.invalid".to_string(),
+            "someone@NOEMAIL.INVALID".to_string(),
+            "x@noemail\u{3002}invalid".to_string(),
+            "not an address".to_string(),
+        ] {
+            let error = validate_lookup_email(&refused).expect_err("must be refused");
+            assert!(
+                matches!(error.error_type, ErrorType::IncorrectData { .. }),
+                "{refused}: {:?}",
+                error.error_type
+            );
+        }
+
+        for accepted in ["tester@sloga.invalid", "someone@other.invalid", "someone@sloga.gg"] {
+            validate_lookup_email(accepted).expect(accepted);
+        }
+
+        // The control: the same addresses as new addresses
+        validate_email("tester@sloga.invalid").expect_err("a new .invalid address");
+        validate_email("someone@other.invalid").expect_err("a new .invalid address");
+    }
+
+    /// Fails if: `validate_email` accepts an address nobody may type in.
+    #[test]
+    fn validate_email_refuses_every_invalid_address() {
+        for refused in [
+            generate_placeholder_email(),
+            "someone@noemail.invalid".to_string(),
+            "someone@NOEMAIL.INVALID".to_string(),
+            "someone@other.invalid".to_string(),
+            "new@sloga.\u{FF49}\u{FF4E}\u{FF56}\u{FF41}\u{FF4C}\u{FF49}\u{FF44}".to_string(),
+            "x@noemail\u{3002}invalid".to_string(),
+        ] {
+            let error = validate_email(&refused).expect_err("must be refused");
+            assert!(
+                matches!(error.error_type, ErrorType::IncorrectData { .. }),
+                "{refused}: {:?}",
+                error.error_type
+            );
+        }
+
+        // The control: an ordinary address still passes
+        validate_email("someone@sloga.gg").expect("an ordinary address");
+    }
+}
+
+#[cfg(test)]
+mod passkey_template_tests {
+    use std::collections::BTreeSet;
+
+    use regex::Regex;
+    use serde_json::json;
+
+    use super::{
+        build_templates, passkey_sloga_templates, passkey_test_templates, render_template,
+        PasskeyTemplates, Template,
+    };
+
+    const APP: &str = "https://app.example.test";
+    const STATUS: &str = "https://site.example.test/take-it-down-status.html";
+
+    impl PasskeyTemplates {
+        fn all(&self) -> [&Template; 4] {
+            [
+                &self.email_code,
+                &self.signup_existing,
+                &self.passkey_recovery,
+                &self.passkey_added,
+            ]
+        }
+    }
+
+    fn variable_names(template: &Template) -> BTreeSet<String> {
+        let re = Regex::new(r"\{\{\{?\s*([A-Za-z_]+)\s*\}?\}\}").unwrap();
+        [&template.title, &template.text]
+            .into_iter()
+            .chain(template.html.as_ref())
+            .flat_map(|source| {
+                re.captures_iter(source)
+                    .map(|capture| capture[1].to_string())
+                    .collect::<Vec<_>>()
+            })
+            .collect()
+    }
+
+    /// Fails if: a test stand-in drifts from the variables the real template
+    /// fills, or a template leaves a variable unrendered.
+    #[test]
+    fn test_templates_use_the_real_variables_and_everything_renders() {
+        let real = passkey_sloga_templates(APP);
+        let test = passkey_test_templates();
+        let variables = json!({
+            "username": "alice",
+            "code": "01234567",
+            "email": "alice@example.test",
+            "url": "https://app.example.test/login/passkey/recover/TOKEN",
+        });
+
+        for (real, test) in real.all().into_iter().zip(test.all()) {
+            assert_eq!(variable_names(real), variable_names(test), "{}", test.title);
+            assert!(!variable_names(real).is_empty());
+
+            for template in [real, test] {
+                for source in [&template.title, &template.text] {
+                    let rendered = render_template(source, &variables).unwrap();
+                    assert!(!rendered.contains("{{") && !rendered.contains("}}"));
+                }
+            }
+        }
+    }
+
+    /// Fails if: the code mail loses the code, the username or the address,
+    /// or stops saying what to do when it was not you.
+    #[test]
+    fn the_code_mail_names_the_username_the_code_and_the_address() {
+        let template = passkey_sloga_templates(APP).email_code;
+        let text = render_template(
+            &template.text,
+            &json!({ "username": "alice", "code": "01234567", "email": "a+b@example.test" }),
+        )
+        .unwrap();
+
+        assert!(text.contains("named alice"), "{text}");
+        assert!(text.contains("Confirmation code: 01234567"), "{text}");
+        assert!(text.contains("intended for a+b@example.test"), "{text}");
+        assert!(text.contains("If this was not you, ignore this email."), "{text}");
+        // The code is not in the subject, where a lock screen would show it
+        assert!(!template.title.contains("{{"), "{}", template.title);
+    }
+
+    /// Fails if: the links move, or the TEST_DB stand-ins gain a url prefix
+    /// (`TestHarness::assert_email` reads a bare token out of `[[...]]`).
+    #[test]
+    fn the_links_point_at_the_app_and_test_urls_stay_empty() {
+        for production in [true, false] {
+            let templates = build_templates(false, production, APP, STATUS);
+            assert_eq!(templates.email_code.url, "");
+            assert_eq!(templates.signup_existing.url, format!("{APP}/login"));
+            assert_eq!(
+                templates.passkey_recovery.url,
+                format!("{APP}/login/passkey/recover/")
+            );
+            assert_eq!(templates.passkey_added.url, format!("{APP}/login"));
+        }
+
+        let templates = build_templates(true, false, APP, STATUS);
+        for template in [
+            &templates.email_code,
+            &templates.signup_existing,
+            &templates.passkey_recovery,
+            &templates.passkey_added,
+        ] {
+            assert_eq!(template.url, "", "{}", template.title);
+            assert!(template.text.starts_with("[["), "{}", template.title);
+        }
+        assert_eq!(templates.email_code.title, "email_code");
     }
 }
 
