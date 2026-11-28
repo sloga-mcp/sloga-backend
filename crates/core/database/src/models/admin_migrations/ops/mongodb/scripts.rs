@@ -26,7 +26,7 @@ struct MigrationInfo {
     revision: i32,
 }
 
-pub const LATEST_REVISION: i32 = 82; // MUST BE +1 to last migration
+pub const LATEST_REVISION: i32 = 84; // MUST BE +1 to last migration
 
 pub async fn migrate_database(db: &MongoDb) {
     let migrations = db.col::<Document>("migrations");
@@ -3200,6 +3200,38 @@ pub async fn run_migrations(db: &MongoDb, revision: i32) -> i32 {
             .expect("Failed to create Prot store indexes.");
     }
 
+    // Protected channels S3 = 83/84, assigned by the steward: passkeys'
+    // `<= 82` block lands between S6's 81 and this one. A top-level sibling
+    // after every earlier block, so a database at 82 or 83 runs only this
+    // block.
+    if revision <= 83 {
+        info!("Running migration [revision 83 / 27-11-2026]: Create protected_channel_blobs / protected_channel_storage collections (protected channels S3)");
+
+        // Collections and indexes only: no existing document changes. The
+        // collections are created up front because every blob write runs in
+        // a multi-document transaction. An earlier run of this block may have
+        // created either, so only NamespaceExists is tolerated; any other
+        // failure panics, so the revision is not advanced. The indexes come
+        // from the same helper as init.rs; a re-run is a no-op, and a
+        // same-named index with another spec fails createIndexes and panics.
+        for collection in PROTECTED_BLOB_COLLECTIONS {
+            if let Err(error) = db.db().create_collection(collection).await {
+                // 48 = NamespaceExists.
+                let exists = matches!(
+                    *error.kind,
+                    crate::mongodb::error::ErrorKind::Command(ref command) if command.code == 48
+                );
+                if !exists {
+                    panic!("Failed to create {collection} collection: {error}");
+                }
+            }
+        }
+
+        create_protected_blob_indexes(&db.db())
+            .await
+            .expect("Failed to create protected channel blob indexes.");
+    }
+
     // Reminder to update LATEST_REVISION when adding new migrations.
     LATEST_REVISION.max(revision)
 }
@@ -3233,6 +3265,11 @@ pub const PROT_STORE_COLLECTIONS: [&str; 3] = [
     "prot_store_purchases",
     "prot_store_cursors",
 ];
+
+/// The protected channel file collections (revision 83). Created by both the migration and
+/// `init.rs`.
+pub const PROTECTED_BLOB_COLLECTIONS: [&str; 2] =
+    ["protected_channel_blobs", "protected_channel_storage"];
 
 /// Revision 76: the Prot indexes, shared by the migration and `init.rs` (same shape as
 /// create_payment_indexes). Re-running is a no-op.
@@ -3606,6 +3643,59 @@ pub async fn create_prot_store_indexes(
                 "partialFilterExpression": {
                     "environment": "Sandbox"
                 }
+            }
+        ]
+    })
+    .await?;
+
+    Ok(())
+}
+
+/// Revision 83: the protected channel file indexes, shared by the migration and `init.rs` (same
+/// shape as create_prot_store_indexes). Re-running is a no-op.
+///
+/// `protected_channel_storage` needs nothing beyond `_id`: each document is keyed by its channel
+/// id and only ever read and written by it.
+pub async fn create_protected_blob_indexes(
+    db: &crate::mongodb::Database,
+) -> Result<(), crate::mongodb::error::Error> {
+    db.run_command(doc! {
+        "createIndexes": "protected_channel_blobs",
+        "indexes": [
+            // Serves a channel's blobs in a state (channel delete, recount).
+            {
+                "key": {
+                    "channel_id": 1_i32,
+                    "state": 1_i32
+                },
+                "name": "protected_channel_blobs_channel_state"
+            },
+            // Serves the blobs of one message (claim, message delete).
+            // Sparse: a blob has no message until it is attached.
+            {
+                "key": {
+                    "message_id": 1_i32
+                },
+                "name": "protected_channel_blobs_message",
+                "sparse": true
+            },
+            // Serves the sweep and the reconciler: blobs in a state, oldest
+            // update first.
+            {
+                "key": {
+                    "state": 1_i32,
+                    "updated_at": 1_i32
+                },
+                "name": "protected_channel_blobs_state_updated"
+            },
+            // Serves the share cap: one uploader's live bytes in a channel.
+            {
+                "key": {
+                    "channel_id": 1_i32,
+                    "uploader_user_id": 1_i32,
+                    "state": 1_i32
+                },
+                "name": "protected_channel_blobs_channel_uploader_state"
             }
         ]
     })
@@ -4162,10 +4252,10 @@ mod afk_backfill_tests {
     }
 
     #[test]
-    fn latest_revision_is_82() {
+    fn latest_revision_is_84() {
         assert_eq!(
-            LATEST_REVISION, 82,
-            "the AFK backfill is revision 72, the ViewAuditLog backfill 73, the payments collections 74, protected channels 75, the Prot collections 76, E2EE removal tombstones 77, protected channels S2 78, the Prot tanks (S5b) 79, protected channels S4 80, the Prot store (S6) 81"
+            LATEST_REVISION, 84,
+            "the AFK backfill is revision 72, the ViewAuditLog backfill 73, the payments collections 74, protected channels 75, the Prot collections 76, E2EE removal tombstones 77, protected channels S2 78, the Prot tanks (S5b) 79, protected channels S4 80, the Prot store (S6) 81, passkeys 82 (not yet landed), protected channels S3 83"
         );
     }
 
@@ -4216,11 +4306,12 @@ mod afk_backfill_tests {
         );
     }
 
-    /// The AFK backfill was the last migration when it landed; revision 81
-    /// (the Prot store, S6) now is. The 72 to 81 guards are pinned to
-    /// exactly one block each, the last one to `LATEST_REVISION - 1`.
+    /// The AFK backfill was the last migration when it landed; revision 83
+    /// (protected channels S3) now is. The 72 to 81 and 83 guards are pinned
+    /// to exactly one block each, the last one to `LATEST_REVISION - 1`.
+    /// Passkeys' 82 lands between them and adds its own pin.
     #[test]
-    fn backfill_is_guarded_by_revision_72_and_revision_81_is_the_last_migration() {
+    fn backfill_is_guarded_by_revision_72_and_revision_83_is_the_last_migration() {
         let guards: Vec<i32> = shipping()
             .match_indices("if revision <= ")
             .map(|(at, needle)| {
@@ -4280,6 +4371,11 @@ mod afk_backfill_tests {
             guards.iter().filter(|guard| **guard == 81).count(),
             1,
             "exactly one `if revision <= 81` block"
+        );
+        assert_eq!(
+            guards.iter().filter(|guard| **guard == 83).count(),
+            1,
+            "exactly one `if revision <= 83` block"
         );
         assert_eq!(
             guards.iter().max(),
@@ -6674,12 +6770,12 @@ mod tests {
     }
 
     /// The end of the chain (S2 78/79, the Prot tanks 79/80, protected
-    /// channels S4 80/81, the Prot store 81/82). A database already at LATEST_REVISION
-    /// runs nothing: no collection appears. A database at exactly 79 (S2
-    /// migrated, the Prot tanks not yet) runs the Prot tank block and the
-    /// later ones, never the S2 block (its collections are not created), and
-    /// ends at LATEST_REVISION. Back at 80 the tank block does not run: a
-    /// dropped tank index stays gone.
+    /// channels S4 80/81, the Prot store 81/82, protected channels S3 83/84).
+    /// A database already at LATEST_REVISION runs nothing: no collection
+    /// appears. A database at exactly 79 (S2 migrated, the Prot tanks not
+    /// yet) runs the Prot tank block and the later ones, never the S2 block
+    /// (its collections are not created), and ends at LATEST_REVISION. Back
+    /// at 80 the tank block does not run: a dropped tank index stays gone.
     #[tokio::test]
     async fn revision_79_runs_the_prot_tank_block_and_the_latest_runs_nothing() {
         // Named by hand for the same 63-character reason as above.
@@ -6725,13 +6821,13 @@ mod tests {
             };
 
             // Already at LATEST_REVISION: nothing runs
-            assert_eq!(super::LATEST_REVISION, 82);
+            assert_eq!(super::LATEST_REVISION, 84);
             let before = collections().await;
-            assert_eq!(super::run_migrations(&mongo, 82).await, 82);
-            assert_eq!(collections().await, before, "a database at 82 runs nothing");
+            assert_eq!(super::run_migrations(&mongo, 84).await, 84);
+            assert_eq!(collections().await, before, "a database at 84 runs nothing");
 
             // At exactly 79: the Prot tank block and the later ones, never S2's
-            assert_eq!(super::run_migrations(&mongo, 79).await, 82);
+            assert_eq!(super::run_migrations(&mongo, 79).await, 84);
             let after = collections().await;
             for name in super::PROT_TANK_COLLECTIONS {
                 assert!(
@@ -6782,7 +6878,7 @@ mod tests {
                 )
                 .await
                 .expect("drop a tank index");
-            assert_eq!(super::run_migrations(&mongo, 80).await, 82);
+            assert_eq!(super::run_migrations(&mongo, 80).await, 84);
             assert!(!index_names("prot_tanks")
                 .await
                 .iter()
@@ -7602,6 +7698,279 @@ mod tests {
         db.drop_database().await;
         guard.disarm();
     }
+
+    /// One index as listIndexes reports it: name, key fields in order, and
+    /// every option besides `v`, `key`, `name` and `ns`.
+    type IndexSpec = (String, Vec<(String, Bson)>, Document);
+
+    /// Every index of `collection`, sorted by name.
+    async fn index_specs(mongo: &crate::MongoDb, collection: &str) -> Vec<IndexSpec> {
+        let reply = mongo
+            .db()
+            .run_command(doc! { "listIndexes": collection })
+            .await
+            .expect("listIndexes");
+        let mut specs: Vec<IndexSpec> = reply
+            .get_document("cursor")
+            .and_then(|cursor| cursor.get_array("firstBatch"))
+            .expect("the first batch")
+            .iter()
+            .map(|index| {
+                let index = index.as_document().expect("an index document");
+                let mut options = index.clone();
+                for field in ["v", "key", "name", "ns"] {
+                    options.remove(field);
+                }
+                (
+                    index.get_str("name").expect("name").to_string(),
+                    index
+                        .get_document("key")
+                        .expect("key")
+                        .iter()
+                        .map(|(field, order)| (field.clone(), order.clone()))
+                        .collect(),
+                    options,
+                )
+            })
+            .collect();
+        specs.sort_by(|a, b| a.0.cmp(&b.0));
+        specs
+    }
+
+    /// The S3 schema: `protected_channel_blobs` carrying exactly `_id_` and
+    /// the four pinned indexes, and `protected_channel_storage` keyed by
+    /// `_id` only. Spelled out here rather than read from
+    /// `create_protected_blob_indexes()`, so a drift in the shared spec
+    /// fails. Only `{ message_id: 1 }` carries an option (sparse).
+    async fn assert_has_the_s3_schema(mongo: &crate::MongoDb) {
+        let collections = collection_names(mongo).await;
+        for name in ["protected_channel_blobs", "protected_channel_storage"] {
+            assert!(
+                collections.iter().any(|collection| collection == name),
+                "{name} missing from {collections:?}"
+            );
+        }
+
+        let spec = |name: &str, key: &[&str], options: Document| -> IndexSpec {
+            (
+                name.to_string(),
+                key.iter()
+                    .map(|field| (field.to_string(), Bson::Int32(1)))
+                    .collect(),
+                options,
+            )
+        };
+        assert_eq!(
+            index_specs(mongo, "protected_channel_blobs").await,
+            vec![
+                spec("_id_", &["_id"], doc! {}),
+                spec(
+                    "protected_channel_blobs_channel_state",
+                    &["channel_id", "state"],
+                    doc! {}
+                ),
+                spec(
+                    "protected_channel_blobs_channel_uploader_state",
+                    &["channel_id", "uploader_user_id", "state"],
+                    doc! {}
+                ),
+                spec(
+                    "protected_channel_blobs_message",
+                    &["message_id"],
+                    doc! { "sparse": true }
+                ),
+                spec(
+                    "protected_channel_blobs_state_updated",
+                    &["state", "updated_at"],
+                    doc! {}
+                ),
+            ],
+            "protected_channel_blobs indexes"
+        );
+        assert_eq!(
+            index_specs(mongo, "protected_channel_storage").await,
+            vec![spec("_id_", &["_id"], doc! {})],
+            "protected_channel_storage indexes"
+        );
+    }
+
+    /// A fresh database (init.rs) carries the two S3 collections and the
+    /// four blob indexes.
+    #[tokio::test]
+    async fn init_creates_the_s3_collections_and_indexes() {
+        // Named by hand for the same 63-character reason as above.
+        let db = crate::DatabaseInfo::Test("migration_init_s3_blobs".to_string())
+            .connect()
+            .await
+            .expect("Database connection failed.");
+        db.drop_database().await;
+        let guard = crate::test_teardown::TestDatabaseGuard::arm(&db).await;
+
+        {
+            #[allow(irrefutable_let_patterns)]
+            let Database::MongoDb(mongo) = db.clone() else {
+                // Indexes exist only on MongoDB.
+                db.drop_database().await;
+                guard.disarm();
+                return;
+            };
+
+            super::super::init::create_database(&mongo).await;
+            assert_has_the_s3_schema(&mongo).await;
+        }
+
+        db.drop_database().await;
+        guard.disarm();
+    }
+
+    /// Revision 83 on a database stored at 82 (no S3 collection present)
+    /// creates the two collections and the four indexes and returns
+    /// LATEST_REVISION. A second run (the stored revision unadvanced after a
+    /// crash) is a no-op over them and their rows, and a database at
+    /// LATEST_REVISION does not run the block: a dropped index stays gone.
+    #[tokio::test]
+    async fn revision_83_creates_the_s3_schema_and_is_rerunnable() {
+        // Named by hand for the same 63-character reason as above.
+        let db = crate::DatabaseInfo::Test("migration_rev83_s3_blobs".to_string())
+            .connect()
+            .await
+            .expect("Database connection failed.");
+        db.drop_database().await;
+        let guard = crate::test_teardown::TestDatabaseGuard::arm(&db).await;
+
+        {
+            #[allow(irrefutable_let_patterns)]
+            let Database::MongoDb(mongo) = db.clone() else {
+                // The migration scripts are MongoDB-only.
+                db.drop_database().await;
+                guard.disarm();
+                return;
+            };
+
+            assert_eq!(
+                super::run_migrations(&mongo, 82).await,
+                super::LATEST_REVISION
+            );
+            assert_has_the_s3_schema(&mongo).await;
+
+            let blobs = mongo.col::<Document>("protected_channel_blobs");
+            let storage = mongo.col::<Document>("protected_channel_storage");
+            blobs
+                .insert_many(vec![
+                    doc! { "_id": "B1", "channel_id": "C1", "state": "Reserved" },
+                    doc! { "_id": "B2", "channel_id": "C1", "state": "Attached", "message_id": "M1" },
+                ])
+                .await
+                .expect("two blob rows");
+            storage
+                .insert_one(doc! { "_id": "C1", "used": 0_i64, "reserved": 1_i64 })
+                .await
+                .expect("a storage row");
+
+            // Re-running over populated collections changes nothing.
+            assert_eq!(
+                super::run_migrations(&mongo, 83).await,
+                super::LATEST_REVISION,
+                "a re-run"
+            );
+            assert_has_the_s3_schema(&mongo).await;
+            assert_eq!(blobs.count_documents(doc! {}).await.expect("count"), 2);
+            assert_eq!(storage.count_documents(doc! {}).await.expect("count"), 1);
+
+            // At LATEST_REVISION the block does not run.
+            mongo
+                .db()
+                .run_command(doc! {
+                    "dropIndexes": "protected_channel_blobs",
+                    "index": "protected_channel_blobs_message"
+                })
+                .await
+                .expect("drop a blob index");
+            assert_eq!(
+                super::run_migrations(&mongo, super::LATEST_REVISION).await,
+                super::LATEST_REVISION
+            );
+            assert!(!index_specs(&mongo, "protected_channel_blobs")
+                .await
+                .iter()
+                .any(|(name, _, _)| name == "protected_channel_blobs_message"));
+        }
+
+        db.drop_database().await;
+        guard.disarm();
+    }
+
+    /// A same-named blob index with another spec makes revision 83 panic
+    /// from its index step, so the revision is never advanced over an index
+    /// that is not the S3 one.
+    #[tokio::test]
+    async fn revision_83_refuses_a_conflicting_blob_index() {
+        use futures::FutureExt;
+
+        let db = crate::DatabaseInfo::Test("migration_rev83_s3_conflict".to_string())
+            .connect()
+            .await
+            .expect("Database connection failed.");
+        db.drop_database().await;
+        let guard = crate::test_teardown::TestDatabaseGuard::arm(&db).await;
+
+        {
+            #[allow(irrefutable_let_patterns)]
+            let Database::MongoDb(mongo) = db.clone() else {
+                // The migration scripts are MongoDB-only.
+                db.drop_database().await;
+                guard.disarm();
+                return;
+            };
+
+            // The S3 name without `sparse`.
+            mongo
+                .db()
+                .run_command(doc! {
+                    "createIndexes": "protected_channel_blobs",
+                    "indexes": [
+                        { "key": { "message_id": 1_i32 }, "name": "protected_channel_blobs_message" }
+                    ]
+                })
+                .await
+                .expect("create the conflicting index");
+
+            let migration = std::panic::AssertUnwindSafe(super::run_migrations(&mongo, 83))
+                .catch_unwind()
+                .await;
+            let Err(payload) = migration else {
+                panic!("revision 83 must refuse a conflicting blob index");
+            };
+            let message = payload
+                .downcast_ref::<String>()
+                .map(String::as_str)
+                .or_else(|| payload.downcast_ref::<&str>().copied())
+                .unwrap_or_default()
+                .to_string();
+            assert!(
+                message.starts_with("Failed to create protected channel blob indexes."),
+                "the panic must come from the index step: {message}"
+            );
+
+            // With the conflict gone, the block runs.
+            mongo
+                .db()
+                .run_command(doc! {
+                    "dropIndexes": "protected_channel_blobs",
+                    "index": "protected_channel_blobs_message"
+                })
+                .await
+                .expect("drop the conflicting index");
+            assert_eq!(
+                super::run_migrations(&mongo, 83).await,
+                super::LATEST_REVISION
+            );
+            assert_has_the_s3_schema(&mongo).await;
+        }
+
+        db.drop_database().await;
+        guard.disarm();
+    }
 }
 
 #[cfg(test)]
@@ -8042,6 +8411,85 @@ mod prot_migration_tests {
             "in PROT_STORE_COLLECTIONS",
             "create_prot_store_indexes(&db)",
             ".expect(\"Failed to create Prot store indexes.\")",
+        ] {
+            assert!(init.contains(needle), "init.rs must contain {needle}");
+        }
+    }
+
+    /// The revision 83 guard carries the same nesting trap: nested inside
+    /// the 81 block (or any earlier one), a database already at 82 or 83
+    /// would skip the S3 collections and indexes forever. Passkeys' 82 block
+    /// lands between them and pins itself; this test names 80, 81 and 83
+    /// only.
+    #[test]
+    fn revision_83_guard_is_a_top_level_sibling() {
+        let text = shipping(SOURCE);
+        let (at_80, open_80) = guard(80);
+        let (at_81, open_81) = guard(81);
+        let (at_83, _) = guard(83);
+
+        let block_81 = braced(text, open_81);
+        assert!(
+            !block_81.contains("if revision <= 83"),
+            "the revision 83 guard must not be nested inside the 81 block"
+        );
+        assert!(
+            at_83 > open_81 + block_81.len(),
+            "the revision 83 guard must come after the 81 block closes"
+        );
+
+        let block_80 = braced(text, open_80);
+        assert!(
+            !block_80.contains("if revision <= 83"),
+            "the revision 83 guard must not be nested inside the 80 block"
+        );
+
+        let body = text
+            .find("pub async fn run_migrations(")
+            .expect("run_migrations");
+        let body_open = body + text[body..].find(OPEN).expect("its body");
+        let top_level = depth_at(body_open) + 1;
+        assert_eq!(
+            (depth_at(at_80), depth_at(at_81), depth_at(at_83)),
+            (top_level, top_level, top_level),
+            "the 80, 81 and 83 guards must all sit at the top level of run_migrations"
+        );
+    }
+
+    /// Same contract as revision 80: the block creates the S3 collections
+    /// (tolerating only NamespaceExists) and the indexes through the shared
+    /// helper, and a failure panics so the revision is never advanced
+    /// without them.
+    #[test]
+    fn the_protected_blob_block_runs_the_shared_helpers() {
+        let (_, open) = guard(83);
+        let block = braced(shipping(SOURCE), open);
+        for needle in [
+            "in PROTECTED_BLOB_COLLECTIONS",
+            "command.code == 48",
+            "create_protected_blob_indexes(&db.db())",
+            ".expect(\"Failed to create protected channel blob indexes.\")",
+        ] {
+            assert!(
+                block.contains(needle),
+                "the revision 83 block must contain {needle}"
+            );
+        }
+        assert!(
+            !block.contains(".ok()"),
+            "the revision 83 block must not swallow a failure"
+        );
+    }
+
+    /// Fresh databases skip the migrations, so init.rs must build the same
+    /// S3 schema through the same helpers.
+    #[test]
+    fn init_builds_the_protected_blob_schema_through_the_shared_helpers() {
+        let init = shipping(INIT);
+        for needle in [
+            "in PROTECTED_BLOB_COLLECTIONS",
+            "create_protected_blob_indexes(&db)",
+            ".expect(\"Failed to create protected channel blob indexes.\")",
         ] {
             assert!(init.contains(needle), "init.rs must contain {needle}");
         }

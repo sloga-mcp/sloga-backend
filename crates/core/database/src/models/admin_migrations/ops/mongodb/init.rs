@@ -1,7 +1,8 @@
 use super::scripts::{
     create_payment_indexes, create_prot_indexes, create_prot_store_indexes,
-    create_prot_tank_indexes, seed_cipher_numbers_table, LATEST_REVISION, PAYMENT_COLLECTIONS,
-    PROT_COLLECTIONS, PROT_STORE_COLLECTIONS, PROT_TANK_COLLECTIONS,
+    create_prot_tank_indexes, create_protected_blob_indexes, seed_cipher_numbers_table,
+    LATEST_REVISION, PAYMENT_COLLECTIONS, PROTECTED_BLOB_COLLECTIONS, PROT_COLLECTIONS,
+    PROT_STORE_COLLECTIONS, PROT_TANK_COLLECTIONS,
 };
 
 use crate::mongodb::bson::doc;
@@ -392,6 +393,12 @@ pub async fn create_database(db: &MongoDb) {
     }
     // Prot in-app purchases (revision 81).
     for collection in PROT_STORE_COLLECTIONS {
+        db.create_collection(collection)
+            .await
+            .unwrap_or_else(|error| panic!("Failed to create {collection} collection: {error}"));
+    }
+    // Protected channel files (revision 83).
+    for collection in PROTECTED_BLOB_COLLECTIONS {
         db.create_collection(collection)
             .await
             .unwrap_or_else(|error| panic!("Failed to create {collection} collection: {error}"));
@@ -1554,6 +1561,11 @@ pub async fn create_database(db: &MongoDb) {
     create_prot_store_indexes(&db)
         .await
         .expect("Failed to create Prot store indexes.");
+
+    // Protected channel files. The same helper revision 83 runs.
+    create_protected_blob_indexes(&db)
+        .await
+        .expect("Failed to create protected channel blob indexes.");
 
     info!("Created database.");
 }
