@@ -1,4 +1,7 @@
-use revolt_database::{util::reference::Reference, Database, Member, User};
+use revolt_database::{
+    util::{noemail_guard, reference::Reference},
+    Database, Member, User,
+};
 use revolt_models::v0::{self, InviteJoinResponse};
 use revolt_result::{create_error, Result};
 use rocket::{serde::json::Json, State};
@@ -29,6 +32,9 @@ pub async fn join(
         return Err(create_error!(NotFound));
     }
 
+    // The welcome server takes only accounts with a confirmed email
+    noemail_guard::welcome_join_allowed(db, &user, &server.id).await?;
+
     let (_, channels) = Member::create(db, &server, &user, None).await?;
 
     Ok(Json(InviteJoinResponse::Server {
@@ -39,6 +45,9 @@ pub async fn join(
 
 #[cfg(test)]
 mod test {
+    use crate::routes::onboard::complete::welcome_fixtures::{
+        assert_email_required, is_member, new_welcome_id, store_server_as,
+    };
     use crate::util::test::TestHarness;
     use revolt_database::{PartialServer, Server, ServerBan, Session};
     use revolt_models::v0;
@@ -193,5 +202,64 @@ mod test {
             harness.db.fetch_server_count(&joiner.id).await.unwrap(),
             limit
         );
+    }
+
+    /// Status and parsed body (`Null` when empty or not JSON)
+    async fn join_answer(
+        harness: &TestHarness,
+        server_id: &str,
+        session: &Session,
+    ) -> (Status, serde_json::Value) {
+        let response = harness
+            .client
+            .post(format!("/servers/{}/join", server_id))
+            .header(Header::new("x-session-token", session.token.to_string()))
+            .dispatch()
+            .await;
+        let status = response.status();
+        let body = response.into_string().await.unwrap_or_default();
+        (status, serde_json::from_str(&body).unwrap_or_default())
+    }
+
+    #[test]
+    fn welcome_server_discover_join_needs_a_confirmed_email() {
+        crate::util::test::rt().block_on(async {
+            let welcome_id = new_welcome_id();
+            let configured = welcome_id.clone();
+            revolt_config::overwrite_config(move |settings| {
+                settings.features.welcome_server = Some(configured);
+            })
+            .await;
+            welcome_server_discover_join_needs_a_confirmed_email_case(welcome_id).await
+        })
+    }
+
+    /// With `welcome_id` as the welcome server, listed (nextest only: the
+    /// override is per process).
+    ///
+    /// Fails if: an account with no email joins the welcome server from
+    /// discover, is refused with anything but `EmailRequired` /
+    /// `join_server`, or is refused another listed server; or an account
+    /// with a confirmed email is refused the welcome server.
+    async fn welcome_server_discover_join_needs_a_confirmed_email_case(welcome_id: String) {
+        let harness = TestHarness::new().await;
+        let (_, _, owner) = harness.new_user().await;
+        let (_, no_email_session, no_email) = harness.new_no_email_user().await;
+        let (_, session, confirmed) = harness.new_user().await;
+
+        let welcome = store_server_as(&harness, &owner, &welcome_id, true).await;
+        let other = store_server_as(&harness, &owner, &new_welcome_id(), true).await;
+
+        let (status, body) = join_answer(&harness, &welcome.id, &no_email_session).await;
+        assert_email_required(status, &body, "join_server");
+        assert!(!is_member(&harness, &welcome.id, &no_email.id).await);
+
+        let (status, body) = join_answer(&harness, &other.id, &no_email_session).await;
+        assert_eq!(status, Status::Ok, "{body}");
+        assert!(is_member(&harness, &other.id, &no_email.id).await);
+
+        let (status, body) = join_answer(&harness, &welcome.id, &session).await;
+        assert_eq!(status, Status::Ok, "{body}");
+        assert!(is_member(&harness, &welcome.id, &confirmed.id).await);
     }
 }

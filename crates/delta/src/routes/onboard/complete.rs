@@ -158,7 +158,12 @@ pub(crate) async fn create_onboarded_user(
 impl OnboardedUser {
     /// The writes that follow a new user: the referral row and the
     /// welcome-server join. Both are best-effort and never fail onboarding.
-    pub(crate) async fn settle(self, db: &Database) -> User {
+    ///
+    /// The welcome-server join runs only when `has_confirmed_email` is true
+    /// (`Account::has_confirmed_email` of the account this user belongs to).
+    /// An account without one joins once it confirms an email
+    /// (`email_add_finish`).
+    pub(crate) async fn settle(self, db: &Database, has_confirmed_email: bool) -> User {
         let OnboardedUser { user, referral } = self;
 
         // Best-effort: a pending flag left without a referral is cleared by
@@ -172,16 +177,16 @@ impl OnboardedUser {
             }
         }
 
-        // Auto-join the configured welcome / landing-spot server, if one is set.
+        // Auto-join the configured welcome / landing-spot server, if one is set
+        // and the account has a confirmed email (no join without one).
         // Best-effort: onboarding must never fail because of this. We ignore a
         // missing/misconfigured server id, an existing membership, a ban, etc.
-        if let Some(welcome_id) = config()
-            .await
-            .features
-            .welcome_server
-            .as_deref()
-            .filter(|id| !id.is_empty())
-        {
+        let welcome_server = if has_confirmed_email {
+            config().await.features.welcome_server
+        } else {
+            None
+        };
+        if let Some(welcome_id) = welcome_server.as_deref().filter(|id| !id.is_empty()) {
             match db.fetch_server(welcome_id).await {
                 Ok(server) => {
                     if let Err(err) = Member::create(db, &server, &user, None).await {
@@ -224,19 +229,99 @@ pub async fn complete(
 
     // The same three steps a passkey sign-up runs (`routes/passkey/signup.rs`)
     let valid = validate_onboarding(db, data.into_inner()).await?;
-    let user = create_onboarded_user(db, session.user_id, valid)
-        .await?
-        .settle(db)
-        .await;
+    let onboarded = create_onboarded_user(db, session.user_id, valid).await?;
+
+    // The welcome-server join needs a confirmed email. A failed read counts
+    // as none: the join is best effort and onboarding never fails on it
+    let has_confirmed_email = match db.fetch_account(&onboarded.user.id).await {
+        Ok(account) => account.has_confirmed_email(),
+        Err(err) => {
+            log::warn!(
+                "Could not read the account of {} at onboarding; skipping the welcome-server join: {:?}",
+                onboarded.user.id,
+                err.error_type
+            );
+            false
+        }
+    };
+    let user = onboarded.settle(db, has_confirmed_email).await;
 
     Ok(Json(user.into_self(false).await))
 }
 
+/// The welcome server in the route tests (`features.welcome_server`).
+///
+/// The config can be set once per process, before the harness exists, so
+/// the test picks the welcome id first (`new_welcome_id`), puts it in the
+/// config, and stores a server under it once the harness is up
+/// (`store_server_as`).
+#[cfg(test)]
+pub(crate) mod welcome_fixtures {
+    use revolt_database::{Server, User};
+    use revolt_models::v0;
+    use rocket::http::Status;
+    use serde_json::Value;
+
+    use crate::util::test::TestHarness;
+
+    /// An id for a server that does not exist yet
+    pub fn new_welcome_id() -> String {
+        ulid::Ulid::new().to_string()
+    }
+
+    /// A server owned by `owner`, stored under `id`, with no channels and no
+    /// members (`Server::create` picks its own id, so its row is copied)
+    pub async fn store_server_as(
+        harness: &TestHarness,
+        owner: &User,
+        id: &str,
+        discoverable: bool,
+    ) -> Server {
+        let (server, _) = Server::create(
+            &harness.db,
+            v0::DataCreateServer {
+                name: "Welcome".to_string(),
+                ..Default::default()
+            },
+            owner,
+            false,
+        )
+        .await
+        .expect("`Server`");
+
+        let stored = Server {
+            id: id.to_string(),
+            channels: vec![],
+            discoverable,
+            ..server
+        };
+        harness
+            .db
+            .insert_server(&stored)
+            .await
+            .expect("the server under its chosen id");
+        stored
+    }
+
+    pub async fn is_member(harness: &TestHarness, server_id: &str, user_id: &str) -> bool {
+        harness.db.fetch_member(server_id, user_id).await.is_ok()
+    }
+
+    /// The refusal for an account without a confirmed email: 403, type
+    /// `EmailRequired` and this `action`
+    pub fn assert_email_required(status: Status, body: &Value, action: &str) {
+        assert_eq!(status, Status::Forbidden, "{body}");
+        assert_eq!(body["type"], "EmailRequired", "{body}");
+        assert_eq!(body["action"], action, "{body}");
+    }
+}
+
 #[cfg(test)]
 mod test {
+    use super::welcome_fixtures::{is_member, new_welcome_id, store_server_as};
     use crate::{rocket, util::test::TestHarness};
     use revolt_database::{
-        Bot, Invite, PartialUser, Referral, ReferralSource, ReferralStatus, User,
+        Account, Bot, Invite, PartialUser, Referral, ReferralSource, ReferralStatus, User,
     };
     use revolt_models::v0::UserFlags;
     use revolt_result::{Error, ErrorType};
@@ -457,5 +542,79 @@ mod test {
 
         let unchanged = harness.db.fetch_user(&user.id).await.expect("user");
         assert_eq!(unchanged.username, user.username);
+    }
+
+    /// The config with `welcome_id` as the welcome server, then a harness
+    /// (nextest only: the override is per process)
+    async fn harness_with_welcome(welcome_id: &str) -> TestHarness {
+        let welcome_id = welcome_id.to_string();
+        revolt_config::overwrite_config(move |settings| {
+            settings.features.welcome_server = Some(welcome_id);
+        })
+        .await;
+
+        TestHarness::new().await
+    }
+
+    #[test]
+    fn onboarding_with_a_confirmed_email_joins_the_welcome_server() {
+        crate::util::test::rt()
+            .block_on(onboarding_with_a_confirmed_email_joins_the_welcome_server_case())
+    }
+
+    /// Fails if: onboarding an account with a confirmed email stops joining
+    /// the welcome server (the control for the test below).
+    async fn onboarding_with_a_confirmed_email_joins_the_welcome_server_case() {
+        let welcome_id = new_welcome_id();
+        let harness = harness_with_welcome(&welcome_id).await;
+        let (_, _, owner) = harness.new_user().await;
+        store_server_as(&harness, &owner, &welcome_id, false).await;
+
+        let (id, token) = signed_up(&harness).await;
+        let response = onboard(
+            &harness,
+            &token,
+            json!({ "username": TestHarness::rand_string() }),
+        )
+        .await;
+        assert_eq!(response.status(), Status::Ok);
+
+        assert!(is_member(&harness, &welcome_id, &id).await);
+    }
+
+    #[test]
+    fn onboarding_without_a_confirmed_email_skips_the_welcome_server() {
+        crate::util::test::rt()
+            .block_on(onboarding_without_a_confirmed_email_skips_the_welcome_server_case())
+    }
+
+    /// Fails if: `complete` joins the welcome server for an account that has
+    /// no email, or refuses its onboarding.
+    async fn onboarding_without_a_confirmed_email_skips_the_welcome_server_case() {
+        let welcome_id = new_welcome_id();
+        let harness = harness_with_welcome(&welcome_id).await;
+        let (_, _, owner) = harness.new_user().await;
+        store_server_as(&harness, &owner, &welcome_id, false).await;
+
+        // An account with no email and a session, no user yet
+        let account = Account::new_passkey_signup(None).expect("`Account`");
+        harness.db.save_account(&account).await.expect("`Account`");
+        let session = account
+            .create_session(&harness.db, String::new())
+            .await
+            .expect("`Session`");
+        assert!(!account.has_confirmed_email(), "the control: no email");
+
+        let response = onboard(
+            &harness,
+            &session.token,
+            json!({ "username": TestHarness::rand_string() }),
+        )
+        .await;
+        assert_eq!(response.status(), Status::Ok);
+
+        harness.db.fetch_user(&account.id).await.expect("user");
+        assert!(harness.db.fetch_server(&welcome_id).await.is_ok());
+        assert!(!is_member(&harness, &welcome_id, &account.id).await);
     }
 }
