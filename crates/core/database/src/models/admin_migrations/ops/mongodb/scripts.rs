@@ -3237,15 +3237,17 @@ pub async fn run_migrations(db: &MongoDb, revision: i32) -> i32 {
     // passkeys' 82/83. A top-level sibling after every earlier block, so a
     // database at 83 runs only this block.
     if revision <= 83 {
-        info!("Running migration [revision 83 / 27-11-2026]: Create protected_channel_blobs / protected_channel_storage collections (protected channels S3)");
+        info!("Running migration [revision 83 / 27-11-2026]: Create protected_channel_blobs / protected_channel_storage / protected_channel_egress collections (protected channels S3)");
 
         // Collections and indexes only: no existing document changes. The
         // collections are created up front because every blob write runs in
-        // a multi-document transaction. An earlier run of this block may have
-        // created either, so only NamespaceExists is tolerated; any other
-        // failure panics, so the revision is not advanced. The indexes come
-        // from the same helper as init.rs; a re-run is a no-op, and a
-        // same-named index with another spec fails createIndexes and panics.
+        // a multi-document transaction. `protected_channel_egress` carries a
+        // TTL index, so its day counters expire on their own. An earlier run
+        // of this block may have created any of them, so only NamespaceExists
+        // is tolerated; any other failure panics, so the revision is not
+        // advanced. The indexes come from the same helpers as init.rs; a
+        // re-run is a no-op, and a same-named index with another spec fails
+        // createIndexes and panics.
         for collection in PROTECTED_BLOB_COLLECTIONS {
             if let Err(error) = db.db().create_collection(collection).await {
                 // 48 = NamespaceExists.
@@ -3262,6 +3264,10 @@ pub async fn run_migrations(db: &MongoDb, revision: i32) -> i32 {
         create_protected_blob_indexes(&db.db())
             .await
             .expect("Failed to create protected channel blob indexes.");
+
+        create_protected_egress_indexes(&db.db())
+            .await
+            .expect("Failed to create protected channel egress indexes.");
     }
 
     // Reminder to update LATEST_REVISION when adding new migrations.
@@ -3300,8 +3306,11 @@ pub const PROT_STORE_COLLECTIONS: [&str; 3] = [
 
 /// The protected channel file collections (revision 83). Created by both the migration and
 /// `init.rs`.
-pub const PROTECTED_BLOB_COLLECTIONS: [&str; 2] =
-    ["protected_channel_blobs", "protected_channel_storage"];
+pub const PROTECTED_BLOB_COLLECTIONS: [&str; 3] = [
+    "protected_channel_blobs",
+    "protected_channel_storage",
+    "protected_channel_egress",
+];
 
 /// Revision 76: the Prot indexes, shared by the migration and `init.rs` (same shape as
 /// create_payment_indexes). Re-running is a no-op.
@@ -3728,6 +3737,33 @@ pub async fn create_protected_blob_indexes(
                     "state": 1_i32
                 },
                 "name": "protected_channel_blobs_channel_uploader_state"
+            }
+        ]
+    })
+    .await?;
+
+    Ok(())
+}
+
+/// Revision 83: the protected channel egress index, shared by the migration and `init.rs` (same
+/// shape as create_protected_blob_indexes). Re-running is a no-op.
+///
+/// Each `protected_channel_egress` document is one channel's served bytes for one UTC day, keyed
+/// `<channel_id>:<yyyymmdd>` and read and written only by that id. The TTL index removes a day
+/// once its `expires_at` (the end of the day plus two days) has passed. MongoDB only expires a
+/// document whose `expires_at` is a BSON date.
+pub async fn create_protected_egress_indexes(
+    db: &crate::mongodb::Database,
+) -> Result<(), crate::mongodb::error::Error> {
+    db.run_command(doc! {
+        "createIndexes": "protected_channel_egress",
+        "indexes": [
+            {
+                "key": {
+                    "expires_at": 1_i32
+                },
+                "name": "protected_channel_egress_expires",
+                "expireAfterSeconds": 0_i32
             }
         ]
     })
@@ -7947,13 +7983,19 @@ mod tests {
     }
 
     /// The S3 schema: `protected_channel_blobs` carrying exactly `_id_` and
-    /// the four pinned indexes, and `protected_channel_storage` keyed by
-    /// `_id` only. Spelled out here rather than read from
-    /// `create_protected_blob_indexes()`, so a drift in the shared spec
-    /// fails. Only `{ message_id: 1 }` carries an option (sparse).
+    /// the four pinned indexes, `protected_channel_storage` keyed by `_id`
+    /// only, and `protected_channel_egress` carrying `_id_` and the TTL
+    /// index. Spelled out here rather than read from
+    /// `create_protected_blob_indexes()` / `create_protected_egress_indexes()`,
+    /// so a drift in a shared spec fails. Only `{ message_id: 1 }` (sparse)
+    /// and `{ expires_at: 1 }` (expireAfterSeconds 0) carry an option.
     async fn assert_has_the_s3_schema(mongo: &crate::MongoDb) {
         let collections = collection_names(mongo).await;
-        for name in ["protected_channel_blobs", "protected_channel_storage"] {
+        for name in [
+            "protected_channel_blobs",
+            "protected_channel_storage",
+            "protected_channel_egress",
+        ] {
             assert!(
                 collections.iter().any(|collection| collection == name),
                 "{name} missing from {collections:?}"
@@ -8001,10 +8043,22 @@ mod tests {
             vec![spec("_id_", &["_id"], doc! {})],
             "protected_channel_storage indexes"
         );
+        assert_eq!(
+            index_specs(mongo, "protected_channel_egress").await,
+            vec![
+                spec("_id_", &["_id"], doc! {}),
+                spec(
+                    "protected_channel_egress_expires",
+                    &["expires_at"],
+                    doc! { "expireAfterSeconds": 0_i32 }
+                ),
+            ],
+            "protected_channel_egress indexes"
+        );
     }
 
-    /// A fresh database (init.rs) carries the two S3 collections and the
-    /// four blob indexes.
+    /// A fresh database (init.rs) carries the three S3 collections, the
+    /// four blob indexes and the egress TTL index.
     #[tokio::test]
     async fn init_creates_the_s3_collections_and_indexes() {
         // Named by hand for the same 63-character reason as above.
@@ -8033,10 +8087,11 @@ mod tests {
     }
 
     /// Revision 83 on a database stored at 82 (no S3 collection present)
-    /// creates the two collections and the four indexes and returns
-    /// LATEST_REVISION. A second run (the stored revision unadvanced after a
-    /// crash) is a no-op over them and their rows, and a database at
-    /// LATEST_REVISION does not run the block: a dropped index stays gone.
+    /// creates the three collections, the four blob indexes and the egress
+    /// TTL index and returns LATEST_REVISION. A second run (the stored
+    /// revision unadvanced after a crash) is a no-op over them and their
+    /// rows, and a database at LATEST_REVISION does not run the block: a
+    /// dropped index stays gone.
     #[tokio::test]
     async fn revision_83_creates_the_s3_schema_and_is_rerunnable() {
         // Named by hand for the same 63-character reason as above.
@@ -8075,6 +8130,18 @@ mod tests {
                 .insert_one(doc! { "_id": "C1", "used": 0_i64, "reserved": 1_i64 })
                 .await
                 .expect("a storage row");
+            // Expires in 2100, so the TTL monitor leaves it alone.
+            let egress = mongo.col::<Document>("protected_channel_egress");
+            egress
+                .insert_one(doc! {
+                    "_id": "C1:20261128",
+                    "channel_id": "C1",
+                    "day": 20261128_i32,
+                    "bytes": 1_i64,
+                    "expires_at": crate::mongodb::bson::DateTime::from_millis(4_102_444_800_000)
+                })
+                .await
+                .expect("an egress row");
 
             // Re-running over populated collections changes nothing.
             assert_eq!(
@@ -8085,6 +8152,7 @@ mod tests {
             assert_has_the_s3_schema(&mongo).await;
             assert_eq!(blobs.count_documents(doc! {}).await.expect("count"), 2);
             assert_eq!(storage.count_documents(doc! {}).await.expect("count"), 1);
+            assert_eq!(egress.count_documents(doc! {}).await.expect("count"), 1);
 
             // At LATEST_REVISION the block does not run.
             mongo
@@ -8167,6 +8235,78 @@ mod tests {
                 .run_command(doc! {
                     "dropIndexes": "protected_channel_blobs",
                     "index": "protected_channel_blobs_message"
+                })
+                .await
+                .expect("drop the conflicting index");
+            assert_eq!(
+                super::run_migrations(&mongo, 83).await,
+                super::LATEST_REVISION
+            );
+            assert_has_the_s3_schema(&mongo).await;
+        }
+
+        db.drop_database().await;
+        guard.disarm();
+    }
+
+    /// The same for the egress index: the S3 name on `expires_at` without
+    /// the TTL makes revision 83 panic from the egress index step, because
+    /// day counters that never expire are not the S3 collection.
+    #[tokio::test]
+    async fn revision_83_refuses_a_conflicting_egress_index() {
+        use futures::FutureExt;
+
+        let db = crate::DatabaseInfo::Test("migration_rev83_s3_egress".to_string())
+            .connect()
+            .await
+            .expect("Database connection failed.");
+        db.drop_database().await;
+        let guard = crate::test_teardown::TestDatabaseGuard::arm(&db).await;
+
+        {
+            #[allow(irrefutable_let_patterns)]
+            let Database::MongoDb(mongo) = db.clone() else {
+                // The migration scripts are MongoDB-only.
+                db.drop_database().await;
+                guard.disarm();
+                return;
+            };
+
+            // The S3 name without `expireAfterSeconds`.
+            mongo
+                .db()
+                .run_command(doc! {
+                    "createIndexes": "protected_channel_egress",
+                    "indexes": [
+                        { "key": { "expires_at": 1_i32 }, "name": "protected_channel_egress_expires" }
+                    ]
+                })
+                .await
+                .expect("create the conflicting index");
+
+            let migration = std::panic::AssertUnwindSafe(super::run_migrations(&mongo, 83))
+                .catch_unwind()
+                .await;
+            let Err(payload) = migration else {
+                panic!("revision 83 must refuse a conflicting egress index");
+            };
+            let message = payload
+                .downcast_ref::<String>()
+                .map(String::as_str)
+                .or_else(|| payload.downcast_ref::<&str>().copied())
+                .unwrap_or_default()
+                .to_string();
+            assert!(
+                message.starts_with("Failed to create protected channel egress indexes."),
+                "the panic must come from the egress index step: {message}"
+            );
+
+            // With the conflict gone, the block runs.
+            mongo
+                .db()
+                .run_command(doc! {
+                    "dropIndexes": "protected_channel_egress",
+                    "index": "protected_channel_egress_expires"
                 })
                 .await
                 .expect("drop the conflicting index");
@@ -8693,6 +8833,8 @@ mod prot_migration_tests {
             "command.code == 48",
             "create_protected_blob_indexes(&db.db())",
             ".expect(\"Failed to create protected channel blob indexes.\")",
+            "create_protected_egress_indexes(&db.db())",
+            ".expect(\"Failed to create protected channel egress indexes.\")",
         ] {
             assert!(
                 block.contains(needle),
@@ -8714,6 +8856,8 @@ mod prot_migration_tests {
             "in PROTECTED_BLOB_COLLECTIONS",
             "create_protected_blob_indexes(&db)",
             ".expect(\"Failed to create protected channel blob indexes.\")",
+            "create_protected_egress_indexes(&db)",
+            ".expect(\"Failed to create protected channel egress indexes.\")",
         ] {
             assert!(init.contains(needle), "init.rs must contain {needle}");
         }
@@ -8835,15 +8979,16 @@ mod passkeys_migration_tests {
     }
 
     /// The nesting trap of the earlier pins, for the last block: nested
-    /// inside the 77 block, a database already past 77 would never create
-    /// the passkeys collection. 77 is named because it is the block this one
-    /// follows in this tree; the last guard itself is read from the constant.
+    /// inside the 77 block, a database already past 77 would never run it
+    /// (nor create the passkeys collection, pinned separately). 77 is named
+    /// because the passkeys block and every later one follow it in this
+    /// tree; the last guard itself is read from the constant.
     #[test]
     fn the_last_guard_is_a_top_level_sibling_after_the_77_block() {
         let text = shipping(SOURCE);
         let (at_77, open_77) = guard(77);
         let (at_last, _) = guard(LATEST_REVISION - 1);
-        assert!(LATEST_REVISION - 1 > 77, "the passkeys block comes after 77");
+        assert!(LATEST_REVISION - 1 > 77, "the last guard comes after 77");
 
         let block_77 = braced(text, open_77);
         assert!(

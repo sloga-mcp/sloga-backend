@@ -23,7 +23,7 @@ use crate::{
     ProtGoal, ProtLedgerEntry, ProtNotice, ProtPledge, ProtRuntime, ProtTank,
 };
 use crate::{ProtStoreCursor, ProtStoreIntent, ProtStorePurchase};
-use crate::{ProtectedChannelBlob, ProtectedChannelStorage};
+use crate::{ProtectedChannelBlob, ProtectedChannelEgress, ProtectedChannelStorage};
 use crate::{StaffAuditEntry, TakedownRequest, UploadHashBlock};
 
 database_derived!(
@@ -83,6 +83,10 @@ database_derived!(
         pub protected_channel_blobs: Arc<Mutex<HashMap<String, ProtectedChannelBlob>>>,
         /// Keyed by channel id
         pub protected_channel_storage: Arc<Mutex<HashMap<String, ProtectedChannelStorage>>>,
+        /// Keyed by `<channel_id>:<yyyymmdd>`; locked after
+        /// `protected_channel_storage` (no TTL here: the reference store
+        /// keeps every day)
+        pub protected_channel_egress: Arc<Mutex<HashMap<String, ProtectedChannelEgress>>>,
         pub server_members: Arc<Mutex<HashMap<MemberCompositeKey, Member>>>,
         pub servers: Arc<Mutex<HashMap<String, Server>>>,
         pub safety_reports: Arc<Mutex<HashMap<String, Report>>>,

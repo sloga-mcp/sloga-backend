@@ -24,16 +24,18 @@ use serde::Serialize;
 
 use crate::{
     MongoDb, ProtectedBlobDeletedReason, ProtectedBlobState, ProtectedChannelBlob,
-    ProtectedChannelStorage,
+    ProtectedChannelEgress, ProtectedChannelStorage,
 };
 
 use super::{
-    check_quota, check_reservable, claim_ids, recount_window, releases, single_delete_verdict,
-    AbstractProtectedChannelBlobs, Release, RECOUNT_ATTEMPTS,
+    check_egress, check_quota, check_reservable, check_share_pct, claim_ids, is_corrupt,
+    recount_window, releases, single_delete_verdict, AbstractProtectedChannelBlobs, Release,
+    RECOUNT_ATTEMPTS,
 };
 
 static BLOBS: &str = "protected_channel_blobs";
 static STORAGE: &str = "protected_channel_storage";
+static EGRESS: &str = "protected_channel_egress";
 
 /// How long one call keeps retrying its transaction
 const TRANSACTION_RETRY_BUDGET: std::time::Duration = std::time::Duration::from_secs(10);
@@ -49,7 +51,7 @@ const RETRY_BACKOFF_BASE_MS: u64 = 20;
 const RETRY_BACKOFF_CAP_MS: u64 = 320;
 
 /// Why one transaction attempt stopped
-enum TxnFail {
+pub(crate) enum TxnFail {
     /// A driver error. Retried when it carries `TransientTransactionError`.
     Mongo {
         error: mongodb::error::Error,
@@ -72,7 +74,27 @@ impl From<revolt_result::Error> for TxnFail {
     }
 }
 
-type Attempt<T> = std::result::Result<T, TxnFail>;
+impl TxnFail {
+    /// The error a caller returns once it stops retrying this attempt (a
+    /// refusal as-is, anything else a database error). Crate-visible for a
+    /// transaction in another model that runs `mark_deleted_in_session`.
+    pub(crate) fn into_error(self) -> revolt_result::Error {
+        match self {
+            TxnFail::Refuse(error) => error,
+            TxnFail::Retry {
+                operation,
+                collection,
+            }
+            | TxnFail::Mongo {
+                operation,
+                collection,
+                ..
+            } => create_database_error!(operation, collection),
+        }
+    }
+}
+
+pub(crate) type Attempt<T> = std::result::Result<T, TxnFail>;
 
 fn db_err(
     operation: &'static str,
@@ -123,10 +145,17 @@ fn is_transient(error: &mongodb::error::Error) -> bool {
 /// hand-built `$set` or `$lt` must use the same encoding (`bson::to_bson`
 /// would emit a string, and a `$lt` across BSON types matches nothing)
 fn timestamp_bson(at: &Timestamp) -> Bson {
-    Bson::Int64(
-        at.duration_since(Timestamp::UNIX_EPOCH)
-            .whole_milliseconds() as i64,
-    )
+    Bson::Int64(timestamp_millis(at))
+}
+
+fn timestamp_millis(at: &Timestamp) -> i64 {
+    at.duration_since(Timestamp::UNIX_EPOCH)
+        .whole_milliseconds() as i64
+}
+
+/// A BSON date, for a field a TTL index reads (a TTL index ignores Int64)
+fn date_bson(at: &Timestamp) -> Bson {
+    Bson::DateTime(bson::DateTime::from_millis(timestamp_millis(at)))
 }
 
 /// A unit enum as its stored string
@@ -140,7 +169,9 @@ fn states_bson(states: &[ProtectedBlobState]) -> Result<Bson> {
     ))
 }
 
-fn live_states() -> Result<Bson> {
+/// The live states as a `$in` list (also for callers of
+/// `mark_deleted_in_session` in other models)
+pub(crate) fn live_states() -> Result<Bson> {
     states_bson(&[
         ProtectedBlobState::Reserved,
         ProtectedBlobState::Uploaded,
@@ -235,30 +266,16 @@ macro_rules! run_transaction {
                 Err(fail) => {
                     // The server may already have aborted it
                     let _ = $session.abort_transaction().await;
-                    match fail {
-                        TxnFail::Refuse(error) => break Err(error),
-                        TxnFail::Retry {
-                            operation,
-                            collection,
-                        } => {
-                            if may_retry(attempt_no, started) {
-                                retry_backoff(attempt_no).await;
-                                continue;
-                            }
-                            break Err(create_database_error!(operation, collection));
-                        }
-                        TxnFail::Mongo {
-                            error,
-                            operation,
-                            collection,
-                        } => {
-                            if is_transient(&error) && may_retry(attempt_no, started) {
-                                retry_backoff(attempt_no).await;
-                                continue;
-                            }
-                            break Err(create_database_error!(operation, collection));
-                        }
+                    let retry = match &fail {
+                        TxnFail::Refuse(_) => false,
+                        TxnFail::Retry { .. } => true,
+                        TxnFail::Mongo { error, .. } => is_transient(error),
+                    };
+                    if retry && may_retry(attempt_no, started) {
+                        retry_backoff(attempt_no).await;
+                        continue;
                     }
+                    break Err(fail.into_error());
                 }
             }
         }
@@ -381,9 +398,13 @@ async fn adjust_storage(
     Ok(())
 }
 
-/// Mark the live, unheld rows matching `filter` `Deleted { reason }` and
-/// release their bytes, inside `session`. Returns how many moved.
-async fn mark_deleted_in_session(
+/// Mark the unheld rows matching `filter` whose state is in `from` (a
+/// `$in` list of live states, e.g. `live_states()`) `Deleted { reason }`
+/// and release their bytes, inside `session`. Returns how many moved.
+/// Crate-visible so a message delete can run it inside its own transaction;
+/// that caller aborts on any error and maps the final one with
+/// `TxnFail::into_error`.
+pub(crate) async fn mark_deleted_in_session(
     db: &MongoDb,
     session: &mut ClientSession,
     mut filter: Document,
@@ -548,13 +569,8 @@ async fn recount_once(db: &MongoDb, channel_id: &str) -> Result<bool> {
             let _ = session.abort_transaction().await;
             match fail {
                 TxnFail::Retry { .. } => Ok(false),
-                TxnFail::Mongo { error, .. } if is_transient(&error) => Ok(false),
-                TxnFail::Mongo {
-                    operation,
-                    collection,
-                    ..
-                } => Err(create_database_error!(operation, collection)),
-                TxnFail::Refuse(error) => Err(error),
+                TxnFail::Mongo { ref error, .. } if is_transient(error) => Ok(false),
+                fail => Err(fail.into_error()),
             }
         }
     }
@@ -587,32 +603,52 @@ impl AbstractProtectedChannelBlobs for MongoDb {
         &self,
         blob: &ProtectedChannelBlob,
         allowance: i64,
-        max_share: i64,
+        max_share_pct: u8,
     ) -> Result<()> {
         check_reservable(blob)?;
+        check_share_pct(max_share_pct)?;
 
         run_transaction!(self, |session| async {
             let storage = read_storage(self, &mut session, &blob.channel_id).await?;
+            let mut counters = storage
+                .clone()
+                .unwrap_or_else(|| ProtectedChannelStorage::empty(&blob.channel_id));
+            // A negative counter is corrupt: decide on the rows instead
+            let healed = is_corrupt(&counters);
+            if healed {
+                log::warn!(
+                    "PROTECTED_STORAGE_NEGATIVE_COUNTER channel={} used={} reserved={}",
+                    blob.channel_id,
+                    counters.used,
+                    counters.reserved
+                );
+                let totals = channel_live_totals(self, &mut session, &blob.channel_id).await?;
+                counters.used = totals.used;
+                counters.reserved = totals.reserved;
+            }
             let live =
                 uploader_live_bytes(self, &mut session, &blob.channel_id, &blob.uploader_user_id)
                     .await?;
-            check_quota(
-                storage
-                    .as_ref()
-                    .unwrap_or(&ProtectedChannelStorage::empty(&blob.channel_id)),
-                live,
-                blob.size,
-                allowance,
-                max_share,
-            )?;
+            check_quota(&counters, live, blob.size, allowance, max_share_pct)?;
 
             match storage {
                 Some(storage) => {
+                    let update = if healed {
+                        doc! {
+                            "$set": {
+                                "used": counters.used,
+                                "reserved": counters.reserved.saturating_add(blob.size)
+                            },
+                            "$inc": { "version": 1_i64 }
+                        }
+                    } else {
+                        doc! { "$inc": { "reserved": blob.size, "version": 1_i64 } }
+                    };
                     let result = self
                         .col::<Document>(STORAGE)
                         .update_one(
                             doc! { "_id": &blob.channel_id, "version": storage.version },
-                            doc! { "$inc": { "reserved": blob.size, "version": 1_i64 } },
+                            update,
                         )
                         .session(&mut session)
                         .await
@@ -894,5 +930,53 @@ impl AbstractProtectedChannelBlobs for MongoDb {
             .await
             .map_err(|_| create_database_error!("find_one", STORAGE))?
             .unwrap_or_else(|| ProtectedChannelStorage::empty(channel_id)))
+    }
+
+    async fn add_protected_channel_egress(
+        &self,
+        channel_id: &str,
+        day: i32,
+        bytes: i64,
+        budget: i64,
+        expires_at: Timestamp,
+    ) -> Result<bool> {
+        check_egress(day, bytes)?;
+        // The most the day may hold before this add
+        let room = match budget.checked_sub(bytes) {
+            Some(room) if room >= 0 => room,
+            _ => return Ok(false),
+        };
+
+        // One conditional upsert, atomic on the one document. When the
+        // filter misses, the upsert tries to insert the existing id and
+        // fails on the duplicate key: over the budget. A duplicate on the
+        // first attempt can also be a lost race to create the day's
+        // document, so it is tried once more; the document exists by then.
+        let id = ProtectedChannelEgress::key(channel_id, day);
+        for _ in 0..2 {
+            let outcome = self
+                .col::<Document>(EGRESS)
+                .update_one(
+                    doc! { "_id": &id, "bytes": { "$lte": room } },
+                    doc! {
+                        "$inc": { "bytes": bytes },
+                        "$setOnInsert": {
+                            "channel_id": channel_id,
+                            "day": day,
+                            "expires_at": date_bson(&expires_at)
+                        }
+                    },
+                )
+                .upsert(true)
+                .await;
+            match outcome {
+                Ok(result) => {
+                    return Ok(result.matched_count == 1 || result.upserted_id.is_some())
+                }
+                Err(error) if is_duplicate_key(&error) => continue,
+                Err(_) => return Err(create_database_error!("update_one", EGRESS)),
+            }
+        }
+        Ok(false)
     }
 }

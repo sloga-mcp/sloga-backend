@@ -511,12 +511,18 @@ pub enum ErrorType {
 
     // ? Protected channel file errors
     /// The upload would take the protected channel's stored files over its
-    /// allowance, or the uploader over their share of it. `used` counts the
-    /// stored and reserved bytes, `allowance` is the channel's allowance;
-    /// nothing was reserved
+    /// allowance. `used` counts the stored and reserved bytes, `allowance` is
+    /// the channel's allowance; nothing was reserved
     ProtectedStorageFull {
         used: i64,
         allowance: i64,
+    },
+    /// The upload would take the uploader over their share of the protected
+    /// channel's allowance. `used` is the uploader's live bytes, `max_share`
+    /// their share of the channel's allowance; nothing was reserved
+    ProtectedStorageShareFull {
+        used: i64,
+        max_share: i64,
     },
     /// A file id is unknown in this channel, not the caller's (user and
     /// device), not uploaded yet, already attached or deleted; nothing was attached
@@ -939,6 +945,36 @@ mod tests {
             ErrorType::ProtectedStorageFull { used, allowance } => {
                 assert_eq!(used, 4_900_000_000);
                 assert_eq!(allowance, 5_000_000_000);
+            }
+            other => panic!("unexpected error type {other:?}"),
+        }
+    }
+
+    /// S3: the uploader's live bytes and their share survive a round trip
+    /// under `used` and `max_share`, past the 32-bit range
+    #[cfg(feature = "serde")]
+    #[test]
+    fn protected_storage_share_full_round_trips() {
+        let error = create_error!(ProtectedStorageShareFull {
+            used: 4_400_000_000,
+            max_share: 4_500_000_000,
+        });
+
+        let value = serde_json::to_value(&error).unwrap();
+        assert_eq!(
+            value,
+            serde_json::json!({
+                "type": "ProtectedStorageShareFull",
+                "used": 4_400_000_000_i64,
+                "max_share": 4_500_000_000_i64,
+            })
+        );
+
+        let decoded = serde_json::from_value::<crate::Error>(value).unwrap();
+        match decoded.error_type {
+            ErrorType::ProtectedStorageShareFull { used, max_share } => {
+                assert_eq!(used, 4_400_000_000);
+                assert_eq!(max_share, 4_500_000_000);
             }
             other => panic!("unexpected error type {other:?}"),
         }

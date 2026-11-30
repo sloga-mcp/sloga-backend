@@ -7,7 +7,8 @@
 //! `channels -> messages -> channel_entitlements -> servers ->
 //!  server_members -> channel_seat_lists -> channel_seats -> mls_groups
 //!  -> mls_commits -> mls_history_links -> mls_join_intents ->
-//!  e2ee_identities -> e2ee_queue`
+//!  e2ee_identities -> e2ee_queue -> protected_channel_blobs ->
+//!  protected_channel_storage -> protected_channel_egress`
 //!
 //! `e2ee_queue` is APPENDED (A6, W2 audit: the M9 eviction deletes the
 //! squat's queued envelopes); every other Reference path takes that lock

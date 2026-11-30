@@ -16,6 +16,9 @@ const USER_A: &str = "01USERA0000000000000000000";
 const USER_B: &str = "01USERB0000000000000000000";
 const DEVICE_1: &str = "00000000000000000000000000000001";
 const DEVICE_2: &str = "00000000000000000000000000000002";
+const SERVER: &str = "01PROTSERVER0000000000000A";
+const DAY: i32 = 2026_11_28;
+const NEXT_DAY: i32 = 2026_11_29;
 
 /// Plenty, where a test is not about the allowance or the share
 const LOTS: i64 = 1_000_000;
@@ -50,6 +53,7 @@ fn blob_at(
         path: ProtectedChannelBlob::object_path(channel_id, &id),
         id,
         channel_id: channel_id.to_string(),
+        server_id: SERVER.to_string(),
         uploader_user_id: user_id.to_string(),
         uploader_device_id: device_id.to_string(),
         size,
@@ -82,7 +86,7 @@ fn later(seconds: i64) -> Timestamp {
 
 /// Reserve and upload `blob`; returns its id
 async fn uploaded(db: &Database, blob: ProtectedChannelBlob) -> String {
-    db.insert_protected_blob_reserved(&blob, LOTS, LOTS)
+    db.insert_protected_blob_reserved(&blob, LOTS, 100)
         .await
         .unwrap();
     db.mark_protected_blob_uploaded(&blob.id).await.unwrap();
@@ -97,6 +101,14 @@ fn is_storage_full(error: &revolt_result::Error, used: i64, allowance: i64) -> b
     matches!(
         error.error_type,
         ErrorType::ProtectedStorageFull { used: u, allowance: a } if u == used && a == allowance
+    )
+}
+
+fn is_share_full(error: &revolt_result::Error, used: i64, max_share: i64) -> bool {
+    matches!(
+        error.error_type,
+        ErrorType::ProtectedStorageShareFull { used: u, max_share: m }
+            if u == used && m == max_share
     )
 }
 
@@ -159,6 +171,81 @@ async fn corrupt_storage(db: &Database, channel_id: &str, used: Option<i64>) {
     }
 }
 
+/// Write one counter of the storage document directly (`used`,
+/// `reserved` or `extra_bytes`; the document must exist)
+async fn set_storage_field(db: &Database, channel_id: &str, field: &str, value: i64) {
+    match db {
+        Database::Reference(reference) => {
+            let mut storage = reference.protected_channel_storage.lock().await;
+            let row = storage.get_mut(channel_id).unwrap();
+            match field {
+                "used" => row.used = value,
+                "reserved" => row.reserved = value,
+                "extra_bytes" => row.extra_bytes = value,
+                _ => panic!("no storage field {field}"),
+            }
+        }
+        #[cfg(feature = "mongodb")]
+        Database::MongoDb(mongo) => {
+            let mut set = bson::Document::new();
+            set.insert(field, value);
+            let result = mongo
+                .col::<bson::Document>("protected_channel_storage")
+                .update_one(doc! { "_id": channel_id }, doc! { "$set": set })
+                .await
+                .unwrap();
+            assert_eq!(result.matched_count, 1);
+        }
+    }
+}
+
+/// The stored egress day of `channel_id`: `(bytes, channel_id, day,
+/// expires_at in unix ms)`. On Mongo it also asserts that `expires_at` is
+/// a BSON date, the only type the TTL index expires.
+async fn egress_row(db: &Database, channel_id: &str, day: i32) -> Option<(i64, String, i32, i64)> {
+    let id = crate::ProtectedChannelEgress::key(channel_id, day);
+    match db {
+        Database::Reference(reference) => {
+            reference
+                .protected_channel_egress
+                .lock()
+                .await
+                .get(&id)
+                .map(|row| {
+                    (
+                        row.bytes,
+                        row.channel_id.clone(),
+                        row.day,
+                        millis(&row.expires_at),
+                    )
+                })
+        }
+        #[cfg(feature = "mongodb")]
+        Database::MongoDb(mongo) => {
+            let row = mongo
+                .col::<bson::Document>("protected_channel_egress")
+                .find_one(doc! { "_id": &id })
+                .await
+                .unwrap()?;
+            let expires_at = match row.get("expires_at") {
+                Some(bson::Bson::DateTime(at)) => at.timestamp_millis(),
+                other => panic!("expires_at must be a BSON date for the TTL index: {other:?}"),
+            };
+            Some((
+                row.get_i64("bytes").unwrap(),
+                row.get_str("channel_id").unwrap().to_string(),
+                row.get_i32("day").unwrap(),
+                expires_at,
+            ))
+        }
+    }
+}
+
+fn millis(at: &Timestamp) -> i64 {
+    at.duration_since(Timestamp::UNIX_EPOCH)
+        .whole_milliseconds() as i64
+}
+
 // ---------------------------------------------------------------------------
 // Model
 // ---------------------------------------------------------------------------
@@ -190,6 +277,48 @@ fn stored_shape_defaults_and_skips() {
     assert!(!read.chunked);
 }
 
+#[test]
+fn egress_key_is_channel_and_day() {
+    assert_eq!(
+        crate::ProtectedChannelEgress::key("C1", 2026_11_28),
+        "C1:20261128"
+    );
+}
+
+#[test]
+fn quota_checks_never_overflow_into_a_pass() {
+    use super::ops::{check_quota, max_share_of};
+
+    let storage = |used: i64, reserved: i64, extra_bytes: i64| ProtectedChannelStorage {
+        used,
+        reserved,
+        extra_bytes,
+        ..ProtectedChannelStorage::empty(CHANNEL)
+    };
+
+    // committed + size overflows: refused, not saturated to i64::MAX
+    let error = check_quota(&storage(300, 0, 0), 0, i64::MAX - 100, i64::MAX, 100).unwrap_err();
+    assert!(is_storage_full(&error, 300, i64::MAX), "{error:?}");
+    // used + reserved overflows
+    let error = check_quota(&storage(i64::MAX, 1, 0), 0, 1, i64::MAX, 100).unwrap_err();
+    assert!(is_storage_full(&error, i64::MAX, i64::MAX), "{error:?}");
+    // allowance + extra_bytes overflows
+    let error = check_quota(&storage(0, 0, i64::MAX), 0, 1, 1, 100).unwrap_err();
+    assert!(is_storage_full(&error, 0, i64::MAX), "{error:?}");
+    // the uploader's live bytes + size overflows
+    let error = check_quota(&storage(0, 0, 0), i64::MAX, 1, i64::MAX, 100).unwrap_err();
+    assert!(is_share_full(&error, i64::MAX, i64::MAX), "{error:?}");
+
+    // The share is taken of the whole allowance, rounded down, without
+    // overflowing on a huge one
+    assert_eq!(max_share_of(1_001, 50), 500);
+    assert_eq!(max_share_of(i64::MAX, 100), i64::MAX);
+    assert_eq!(max_share_of(i64::MAX, 50), i64::MAX / 2);
+    assert!(check_quota(&storage(0, 0, 1_000), 999, 1, 1_000, 50).is_ok());
+    let error = check_quota(&storage(0, 0, 1_000), 1_000, 1, 1_000, 50).unwrap_err();
+    assert!(is_share_full(&error, 1_000, 1_000), "{error:?}");
+}
+
 // ---------------------------------------------------------------------------
 // Database: both drivers
 // ---------------------------------------------------------------------------
@@ -204,7 +333,7 @@ async fn reserve_then_upload_moves_the_counters() {
         );
 
         let row = blob(CHANNEL, USER_A, DEVICE_1, 100);
-        db.insert_protected_blob_reserved(&row, 1_000, 1_000)
+        db.insert_protected_blob_reserved(&row, 1_000, 100)
             .await
             .unwrap();
         let storage = db.fetch_protected_storage(CHANNEL).await.unwrap();
@@ -241,7 +370,7 @@ async fn reserve_then_upload_moves_the_counters() {
 
         // A deleted row is not uploaded later
         let late = blob(CHANNEL, USER_A, DEVICE_1, 10);
-        db.insert_protected_blob_reserved(&late, 1_000, 1_000)
+        db.insert_protected_blob_reserved(&late, 1_000, 100)
             .await
             .unwrap();
         db.mark_protected_blob_deleted(&late.id, ProtectedBlobDeletedReason::Aborted)
@@ -272,13 +401,25 @@ async fn reserve_refuses_rows_that_are_not_fresh_reservations() {
         attached.message_id = Some("01MESSAGE".to_string());
         let mut held = blob(CHANNEL, USER_A, DEVICE_1, 10);
         held.held = true;
+        let mut no_server = blob(CHANNEL, USER_A, DEVICE_1, 10);
+        no_server.server_id = String::new();
 
-        for row in [wrong_path, empty, not_reserved, attached, held] {
+        for row in [wrong_path, empty, not_reserved, attached, held, no_server] {
             let error = db
-                .insert_protected_blob_reserved(&row, LOTS, LOTS)
+                .insert_protected_blob_reserved(&row, LOTS, 100)
                 .await
                 .unwrap_err();
             assert!(matches!(error.error_type, ErrorType::InvalidOperation));
+            assert!(db.fetch_protected_blob(CHANNEL, &row.id).await.is_err());
+        }
+        // A share percentage outside 1..=100
+        for pct in [0_u8, 101, u8::MAX] {
+            let row = blob(CHANNEL, USER_A, DEVICE_1, 10);
+            let error = db
+                .insert_protected_blob_reserved(&row, LOTS, pct)
+                .await
+                .unwrap_err();
+            assert!(matches!(error.error_type, ErrorType::InvalidOperation), "{pct}");
             assert!(db.fetch_protected_blob(CHANNEL, &row.id).await.is_err());
         }
         assert_eq!(
@@ -288,11 +429,11 @@ async fn reserve_refuses_rows_that_are_not_fresh_reservations() {
 
         // A taken id
         let row = blob(CHANNEL, USER_A, DEVICE_1, 10);
-        db.insert_protected_blob_reserved(&row, LOTS, LOTS)
+        db.insert_protected_blob_reserved(&row, LOTS, 100)
             .await
             .unwrap();
         let error = db
-            .insert_protected_blob_reserved(&row, LOTS, LOTS)
+            .insert_protected_blob_reserved(&row, LOTS, 100)
             .await
             .unwrap_err();
         assert!(matches!(error.error_type, ErrorType::InvalidOperation));
@@ -306,56 +447,155 @@ async fn allowance_and_share_refusals() {
         // 300 stored + 100 reserved of 1000
         uploaded(&db, blob(CHANNEL, USER_A, DEVICE_1, 300)).await;
         let pending = blob(CHANNEL, USER_B, DEVICE_1, 100);
-        db.insert_protected_blob_reserved(&pending, 1_000, LOTS)
+        db.insert_protected_blob_reserved(&pending, 1_000, 100)
             .await
             .unwrap();
 
         // Allowance: 400 + 601 > 1000; refused with used + reserved
         let error = db
-            .insert_protected_blob_reserved(&blob(CHANNEL, USER_B, DEVICE_1, 601), 1_000, LOTS)
+            .insert_protected_blob_reserved(&blob(CHANNEL, USER_B, DEVICE_1, 601), 1_000, 100)
             .await
             .unwrap_err();
         assert!(is_storage_full(&error, 400, 1_000), "{error:?}");
         // Exactly at the allowance passes
         let fits = blob(CHANNEL, USER_B, DEVICE_2, 600);
-        db.insert_protected_blob_reserved(&fits, 1_000, LOTS)
+        db.insert_protected_blob_reserved(&fits, 1_000, 100)
             .await
             .unwrap();
         let error = db
-            .insert_protected_blob_reserved(&blob(CHANNEL, USER_B, DEVICE_1, 1), 1_000, LOTS)
+            .insert_protected_blob_reserved(&blob(CHANNEL, USER_B, DEVICE_1, 1), 1_000, 100)
             .await
             .unwrap_err();
         assert!(is_storage_full(&error, 1_000, 1_000));
+        db.mark_protected_blob_deleted(&fits.id, ProtectedBlobDeletedReason::Aborted)
+            .await
+            .unwrap();
 
-        // Share: A holds 300 (live), cap 400
+        // Share alone: 50% of 1000 is 500. A holds 300 (live); the channel
+        // has room (400 + 201 <= 1000) but A's share does not
         let error = db
-            .insert_protected_blob_reserved(&blob(CHANNEL, USER_A, DEVICE_2, 101), LOTS, 400)
+            .insert_protected_blob_reserved(&blob(CHANNEL, USER_A, DEVICE_2, 201), 1_000, 50)
             .await
             .unwrap_err();
-        assert!(is_storage_full(&error, 1_000, LOTS), "{error:?}");
-        db.insert_protected_blob_reserved(&blob(CHANNEL, USER_A, DEVICE_2, 100), LOTS, 400)
+        assert!(is_share_full(&error, 300, 500), "{error:?}");
+        db.insert_protected_blob_reserved(&blob(CHANNEL, USER_A, DEVICE_2, 200), 1_000, 50)
             .await
             .unwrap();
 
         // The share counts the user over every device, in this channel only
-        db.insert_protected_blob_reserved(&blob(OTHER_CHANNEL, USER_A, DEVICE_1, 400), LOTS, 400)
+        db.insert_protected_blob_reserved(&blob(OTHER_CHANNEL, USER_A, DEVICE_1, 500), 1_000, 50)
+            .await
+            .unwrap();
+
+        // Both broken (600 + 401 > 1000, B's 100 + 401 > 500): the channel
+        // refusal wins
+        let error = db
+            .insert_protected_blob_reserved(&blob(CHANNEL, USER_B, DEVICE_1, 401), 1_000, 50)
+            .await
+            .unwrap_err();
+        assert!(is_storage_full(&error, 600, 1_000), "{error:?}");
+
+        // The share rounds down: 50% of 1001 is 500
+        let error = db
+            .insert_protected_blob_reserved(&blob(CHANNEL, USER_A, DEVICE_2, 1), 1_001, 50)
+            .await
+            .unwrap_err();
+        assert!(is_share_full(&error, 500, 500), "{error:?}");
+
+        // Bought extra storage joins the allowance and the share is taken
+        // of the total: 1000 + 1000 = 2000, 50% = 1000
+        set_storage_field(&db, CHANNEL, "extra_bytes", 1_000).await;
+        db.insert_protected_blob_reserved(&blob(CHANNEL, USER_A, DEVICE_2, 500), 1_000, 50)
+            .await
+            .unwrap();
+        let error = db
+            .insert_protected_blob_reserved(&blob(CHANNEL, USER_A, DEVICE_2, 1), 1_000, 50)
+            .await
+            .unwrap_err();
+        assert!(is_share_full(&error, 1_000, 1_000), "{error:?}");
+        let error = db
+            .insert_protected_blob_reserved(&blob(CHANNEL, USER_B, DEVICE_1, 901), 1_000, 100)
+            .await
+            .unwrap_err();
+        assert!(is_storage_full(&error, 1_100, 2_000), "{error:?}");
+        db.insert_protected_blob_reserved(&blob(CHANNEL, USER_B, DEVICE_1, 900), 1_000, 100)
             .await
             .unwrap();
 
         // Deleted bytes free the share and the allowance
         let storage = db.fetch_protected_storage(CHANNEL).await.unwrap();
-        assert_eq!((storage.used, storage.reserved), (300, 800));
-        db.mark_protected_blob_deleted(
-            &fits.id,
-            ProtectedBlobDeletedReason::Aborted,
-        )
-        .await
-        .unwrap();
-        db.insert_protected_blob_reserved(&blob(CHANNEL, USER_B, DEVICE_1, 500), 1_000, 600)
+        assert_eq!((storage.used, storage.reserved), (300, 1_700));
+        db.mark_protected_blob_deleted(&pending.id, ProtectedBlobDeletedReason::Aborted)
+            .await
+            .unwrap();
+        db.insert_protected_blob_reserved(&blob(CHANNEL, USER_B, DEVICE_1, 100), 1_000, 100)
             .await
             .unwrap();
         let storage = db.fetch_protected_storage(CHANNEL).await.unwrap();
-        assert_eq!((storage.used, storage.reserved), (300, 700));
+        assert_eq!((storage.used, storage.reserved), (300, 1_700));
+    });
+}
+
+#[tokio::test]
+async fn reservation_overflow_refuses() {
+    database_test!(|db| async move {
+        uploaded(&db, blob(CHANNEL, USER_A, DEVICE_1, 300)).await;
+        // 300 + (i64::MAX - 100) overflows: refused, nothing written
+        let huge = blob(CHANNEL, USER_B, DEVICE_1, i64::MAX - 100);
+        let error = db
+            .insert_protected_blob_reserved(&huge, i64::MAX, 100)
+            .await
+            .unwrap_err();
+        assert!(is_storage_full(&error, 300, i64::MAX), "{error:?}");
+        assert!(db.fetch_protected_blob(CHANNEL, &huge.id).await.is_err());
+        let storage = db.fetch_protected_storage(CHANNEL).await.unwrap();
+        assert_eq!((storage.used, storage.reserved), (300, 0));
+    });
+}
+
+#[tokio::test]
+async fn negative_counters_are_recounted_inside_the_reservation() {
+    database_test!(|db| async move {
+        // 900 stored; the cached `used` is then corrupted far below zero
+        uploaded(&db, blob(CHANNEL, USER_A, DEVICE_1, 900)).await;
+        set_storage_field(&db, CHANNEL, "used", -1_000_000).await;
+        let corrupted = db.fetch_protected_storage(CHANNEL).await.unwrap();
+
+        // Trusting the counter, 200 more would fit in 1000; the rows say 900
+        let error = db
+            .insert_protected_blob_reserved(&blob(CHANNEL, USER_B, DEVICE_1, 200), 1_000, 100)
+            .await
+            .unwrap_err();
+        assert!(is_storage_full(&error, 900, 1_000), "{error:?}");
+        // A refusal writes nothing
+        assert_eq!(db.fetch_protected_storage(CHANNEL).await.unwrap(), corrupted);
+
+        // An accepted reservation writes the recounted values back
+        let fits = blob(CHANNEL, USER_B, DEVICE_1, 100);
+        db.insert_protected_blob_reserved(&fits, 1_000, 100)
+            .await
+            .unwrap();
+        let storage = db.fetch_protected_storage(CHANNEL).await.unwrap();
+        assert_eq!(
+            (storage.used, storage.reserved, storage.version),
+            (900, 100, corrupted.version + 1)
+        );
+
+        // A negative `reserved` is corrupt too
+        set_storage_field(&db, CHANNEL, "reserved", -5_000).await;
+        let error = db
+            .insert_protected_blob_reserved(&blob(CHANNEL, USER_B, DEVICE_1, 1), 1_000, 100)
+            .await
+            .unwrap_err();
+        assert!(is_storage_full(&error, 1_000, 1_000), "{error:?}");
+        db.mark_protected_blob_deleted(&fits.id, ProtectedBlobDeletedReason::Aborted)
+            .await
+            .unwrap();
+        db.insert_protected_blob_reserved(&blob(CHANNEL, USER_B, DEVICE_1, 100), 1_000, 100)
+            .await
+            .unwrap();
+        let storage = db.fetch_protected_storage(CHANNEL).await.unwrap();
+        assert_eq!((storage.used, storage.reserved), (900, 100));
     });
 }
 
@@ -368,7 +608,7 @@ async fn racing_reservations_never_exceed_the_allowance() {
             .collect();
         let results = futures::future::join_all(
             rows.iter()
-                .map(|row| db.insert_protected_blob_reserved(row, 500, LOTS)),
+                .map(|row| db.insert_protected_blob_reserved(row, 500, 100)),
         )
         .await;
 
@@ -392,19 +632,19 @@ async fn racing_reservations_never_exceed_the_allowance() {
         }
         assert_eq!(stored, 5);
 
-        // One user racing 8 uploads against a share of 3
+        // One user racing 8 uploads against a share of 3 (30% of 1000)
         let rows: Vec<ProtectedChannelBlob> = (0..8)
             .map(|_| blob(OTHER_CHANNEL, USER_A, DEVICE_1, 100))
             .collect();
         let results = futures::future::join_all(
             rows.iter()
-                .map(|row| db.insert_protected_blob_reserved(row, LOTS, 300)),
+                .map(|row| db.insert_protected_blob_reserved(row, 1_000, 30)),
         )
         .await;
         let won = results.iter().filter(|result| result.is_ok()).count();
         assert!(results.iter().all(|result| match result {
             Ok(()) => true,
-            Err(error) => matches!(error.error_type, ErrorType::ProtectedStorageFull { .. }),
+            Err(error) => is_share_full(error, 300, 300),
         }));
         assert_eq!(won, 3);
         assert_eq!(
@@ -423,7 +663,7 @@ async fn claim_is_all_or_nothing() {
         let other_user = uploaded(&db, blob(CHANNEL, USER_B, DEVICE_1, 10)).await;
         let other_channel = uploaded(&db, blob(OTHER_CHANNEL, USER_A, DEVICE_1, 10)).await;
         let not_uploaded = blob(CHANNEL, USER_A, DEVICE_1, 10);
-        db.insert_protected_blob_reserved(&not_uploaded, LOTS, LOTS)
+        db.insert_protected_blob_reserved(&not_uploaded, LOTS, 100)
             .await
             .unwrap();
         let attached = uploaded(&db, blob(CHANNEL, USER_A, DEVICE_1, 10)).await;
@@ -528,11 +768,11 @@ async fn deletes_release_bytes_skip_held_rows_and_are_idempotent() {
         .unwrap();
         let loose = uploaded(&db, blob(CHANNEL, USER_A, DEVICE_1, 40)).await;
         let pending = blob(CHANNEL, USER_A, DEVICE_1, 80);
-        db.insert_protected_blob_reserved(&pending, LOTS, LOTS)
+        db.insert_protected_blob_reserved(&pending, LOTS, 100)
             .await
             .unwrap();
         let held_pending = blob(CHANNEL, USER_A, DEVICE_1, 160);
-        db.insert_protected_blob_reserved(&held_pending, LOTS, LOTS)
+        db.insert_protected_blob_reserved(&held_pending, LOTS, 100)
             .await
             .unwrap();
         let elsewhere = uploaded(&db, blob(OTHER_CHANNEL, USER_A, DEVICE_1, 5)).await;
@@ -625,7 +865,7 @@ async fn deletes_release_bytes_skip_held_rows_and_are_idempotent() {
 async fn single_delete_releases_its_bytes_once() {
     database_test!(|db| async move {
         let pending = blob(CHANNEL, USER_A, DEVICE_1, 7);
-        db.insert_protected_blob_reserved(&pending, LOTS, LOTS)
+        db.insert_protected_blob_reserved(&pending, LOTS, 100)
             .await
             .unwrap();
         let stored = uploaded(&db, blob(CHANNEL, USER_A, DEVICE_1, 300)).await;
@@ -714,7 +954,7 @@ async fn sweep_and_reconciler_listings_skip_held_rows() {
         let held_reserved = blob_at(CHANNEL, USER_A, DEVICE_1, 1, ago(5 * 3600));
         let fresh_reserved = blob(CHANNEL, USER_A, DEVICE_1, 1);
         for row in [&old_reserved, &older_reserved, &held_reserved, &fresh_reserved] {
-            db.insert_protected_blob_reserved(row, LOTS, LOTS)
+            db.insert_protected_blob_reserved(row, LOTS, 100)
                 .await
                 .unwrap();
         }
@@ -827,7 +1067,7 @@ async fn recount_heals_the_counters() {
         );
 
         uploaded(&db, blob(CHANNEL, USER_A, DEVICE_1, 100)).await;
-        db.insert_protected_blob_reserved(&blob(CHANNEL, USER_A, DEVICE_1, 50), LOTS, LOTS)
+        db.insert_protected_blob_reserved(&blob(CHANNEL, USER_A, DEVICE_1, 50), LOTS, 100)
             .await
             .unwrap();
         let gone = uploaded(&db, blob(CHANNEL, USER_A, DEVICE_1, 1_000)).await;
@@ -886,7 +1126,7 @@ async fn recount_loses_to_a_concurrent_reservation() {
                         db.insert_protected_blob_reserved(
                             &blob(CHANNEL, USER_B, DEVICE_1, 25),
                             LOTS,
-                            LOTS,
+                            100,
                         )
                         .await
                         .unwrap();
@@ -916,7 +1156,7 @@ async fn recount_loses_to_a_concurrent_reservation() {
                     db.insert_protected_blob_reserved(
                         &blob(CHANNEL, USER_B, DEVICE_1, 1),
                         LOTS,
-                        LOTS,
+                        100,
                     )
                     .await
                     .unwrap();
@@ -934,5 +1174,201 @@ async fn recount_loses_to_a_concurrent_reservation() {
         db.recount_protected_storage(CHANNEL).await.unwrap();
         let storage = db.fetch_protected_storage(CHANNEL).await.unwrap();
         assert_eq!((storage.used, storage.reserved), (100, 28));
+    });
+}
+
+#[tokio::test]
+async fn claim_races_an_orphan_delete() {
+    database_test!(|db| async move {
+        let (mut claims, mut orphans) = (0, 0);
+        for round in 0..16 {
+            let id = uploaded(&db, blob(CHANNEL, USER_A, DEVICE_1, 10)).await;
+            let message = format!("01RACEMESSAGE{round:013}");
+            let ids = vec![id.clone()];
+            let claim = db.claim_protected_blobs(CHANNEL, USER_A, DEVICE_1, &message, &ids);
+            let orphan = db.mark_protected_blob_deleted(&id, ProtectedBlobDeletedReason::Orphan);
+            // Alternate which one is polled first
+            let (claim, orphan) = if round % 2 == 0 {
+                futures::future::join(claim, orphan).await
+            } else {
+                let (orphan, claim) = futures::future::join(orphan, claim).await;
+                (claim, orphan)
+            };
+
+            // Exactly one wins; the loser is refused and changes nothing
+            let row = state_of(&db, CHANNEL, &id).await;
+            match (claim, orphan) {
+                (Ok(()), Err(error)) => {
+                    assert!(is_blob_invalid(&error), "round {round}: {error:?}");
+                    assert_eq!(row.state, ProtectedBlobState::Attached);
+                    assert_eq!(row.message_id.as_deref(), Some(message.as_str()));
+                    assert_eq!(row.deleted_reason, None);
+                    claims += 1;
+                }
+                (Err(error), Ok(())) => {
+                    assert!(is_blob_invalid(&error), "round {round}: {error:?}");
+                    assert_eq!(row.state, ProtectedBlobState::Deleted);
+                    assert_eq!(row.message_id, None);
+                    assert_eq!(row.deleted_reason, Some(ProtectedBlobDeletedReason::Orphan));
+                    orphans += 1;
+                }
+                other => panic!("round {round}: not exactly one winner: {other:?}"),
+            }
+        }
+
+        // Only the attached blobs still count
+        let storage = db.fetch_protected_storage(CHANNEL).await.unwrap();
+        assert_eq!((storage.used, storage.reserved), (10 * claims, 0));
+        assert_eq!(claims + orphans, 16);
+        // The Reference driver serialises on its lock, so the poll order
+        // decides and both outcomes must have been seen
+        if matches!(db, Database::Reference(_)) {
+            assert!(claims > 0 && orphans > 0, "claims {claims}, orphans {orphans}");
+        }
+    });
+}
+
+#[tokio::test]
+async fn upload_races_an_orphan_delete() {
+    database_test!(|db| async move {
+        let (mut uploaded_first, mut orphaned_first) = (0, 0);
+        for round in 0..16 {
+            let row = blob(CHANNEL, USER_A, DEVICE_1, 10);
+            db.insert_protected_blob_reserved(&row, LOTS, 100)
+                .await
+                .unwrap();
+            let upload = db.mark_protected_blob_uploaded(&row.id);
+            let orphan =
+                db.mark_protected_blob_deleted(&row.id, ProtectedBlobDeletedReason::Orphan);
+            let (upload, orphan) = if round % 2 == 0 {
+                futures::future::join(upload, orphan).await
+            } else {
+                let (orphan, upload) = futures::future::join(orphan, upload).await;
+                (upload, orphan)
+            };
+
+            // The orphan always lands; the upload either lands first (and
+            // its bytes are then released from `used`) or finds the row gone
+            orphan.unwrap_or_else(|error| panic!("round {round}: {error:?}"));
+            match upload {
+                Ok(()) => uploaded_first += 1,
+                Err(error) => {
+                    assert!(
+                        matches!(error.error_type, ErrorType::NotFound),
+                        "round {round}: {error:?}"
+                    );
+                    orphaned_first += 1;
+                }
+            }
+            let stored = state_of(&db, CHANNEL, &row.id).await;
+            assert_eq!(stored.state, ProtectedBlobState::Deleted, "round {round}");
+            assert_eq!(stored.deleted_reason, Some(ProtectedBlobDeletedReason::Orphan));
+
+            // Released exactly once, from wherever the bytes were
+            let storage = db.fetch_protected_storage(CHANNEL).await.unwrap();
+            assert_eq!((storage.used, storage.reserved), (0, 0), "round {round}");
+        }
+        if matches!(db, Database::Reference(_)) {
+            assert!(
+                uploaded_first > 0 && orphaned_first > 0,
+                "uploaded first {uploaded_first}, orphaned first {orphaned_first}"
+            );
+        }
+    });
+}
+
+#[tokio::test]
+async fn egress_budget_is_enforced_per_channel_and_day() {
+    database_test!(|db| async move {
+        let expires = later(3 * 86_400);
+        assert_eq!(egress_row(&db, CHANNEL, DAY).await, None);
+
+        // Up to the budget, exactly
+        assert!(db
+            .add_protected_channel_egress(CHANNEL, DAY, 600, 1_000, expires)
+            .await
+            .unwrap());
+        assert_eq!(
+            egress_row(&db, CHANNEL, DAY).await,
+            Some((600, CHANNEL.to_string(), DAY, millis(&expires)))
+        );
+        assert!(db
+            .add_protected_channel_egress(CHANNEL, DAY, 400, 1_000, later(9 * 86_400))
+            .await
+            .unwrap());
+
+        // Over it: false and nothing changes (`expires_at` stays the first)
+        assert!(!db
+            .add_protected_channel_egress(CHANNEL, DAY, 1, 1_000, expires)
+            .await
+            .unwrap());
+        assert_eq!(
+            egress_row(&db, CHANNEL, DAY).await,
+            Some((1_000, CHANNEL.to_string(), DAY, millis(&expires)))
+        );
+
+        // A first add larger than the budget creates nothing
+        assert!(!db
+            .add_protected_channel_egress(OTHER_CHANNEL, DAY, 1_001, 1_000, expires)
+            .await
+            .unwrap());
+        assert_eq!(egress_row(&db, OTHER_CHANNEL, DAY).await, None);
+
+        // Another day and another channel count apart
+        assert!(db
+            .add_protected_channel_egress(CHANNEL, NEXT_DAY, 1_000, 1_000, expires)
+            .await
+            .unwrap());
+        assert!(db
+            .add_protected_channel_egress(OTHER_CHANNEL, DAY, 1_000, 1_000, expires)
+            .await
+            .unwrap());
+
+        // An overflowing total is over the budget, never wrapped
+        assert!(!db
+            .add_protected_channel_egress(CHANNEL, NEXT_DAY, i64::MAX, i64::MAX, expires)
+            .await
+            .unwrap());
+        assert_eq!(egress_row(&db, CHANNEL, NEXT_DAY).await.unwrap().0, 1_000);
+
+        // Not positive bytes, not a yyyymmdd day
+        let bad = [
+            (DAY, 0),
+            (DAY, -1),
+            (2026_13_01, 1),
+            (2026_11_00, 1),
+            (1, 1),
+            (-DAY, 1),
+        ];
+        for (day, bytes) in bad {
+            let error = db
+                .add_protected_channel_egress(CHANNEL, day, bytes, 1_000, expires)
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(error.error_type, ErrorType::InvalidOperation),
+                "{day} {bytes}"
+            );
+        }
+        assert_eq!(egress_row(&db, CHANNEL, DAY).await.unwrap().0, 1_000);
+    });
+}
+
+#[tokio::test]
+async fn racing_egress_adds_never_exceed_the_budget() {
+    database_test!(|db| async move {
+        // 12 fetches race for a fresh day with room for 5
+        let expires = later(3 * 86_400);
+        let results = futures::future::join_all(
+            (0..12).map(|_| db.add_protected_channel_egress(CHANNEL, DAY, 100, 500, expires)),
+        )
+        .await;
+        let won = results
+            .into_iter()
+            .map(|result| result.unwrap())
+            .filter(|added| *added)
+            .count();
+        assert_eq!(won, 5);
+        assert_eq!(egress_row(&db, CHANNEL, DAY).await.unwrap().0, 500);
     });
 }

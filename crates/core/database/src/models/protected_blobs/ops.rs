@@ -7,9 +7,11 @@ use crate::{
     ProtectedBlobDeletedReason, ProtectedBlobState, ProtectedChannelBlob, ProtectedChannelStorage,
 };
 
+// Crate-visible so a send or a message delete can run the claim and the
+// release inside its own transaction / under its own locks (B3)
 #[cfg(feature = "mongodb")]
-mod mongodb;
-mod reference;
+pub(crate) mod mongodb;
+pub(crate) mod reference;
 
 /// How many times a recount tries its version compare-and-set before it
 /// gives up until the next tick
@@ -27,19 +29,36 @@ pub(super) const RECOUNT_ATTEMPTS: u32 = 3;
 /// for the reconciler.
 #[async_trait]
 pub trait AbstractProtectedChannelBlobs: Sync + Send {
-    /// Reserve quota for `blob` and insert it as `Reserved`, atomically:
-    /// the channel's `used + reserved + size <= allowance` and the
-    /// uploader's live bytes (`Reserved | Uploaded | Attached`) plus `size`
-    /// `<= max_share`, then `reserved += size, version += 1`. Either refusal
-    /// is `ProtectedStorageFull { used: used + reserved, allowance }` and
-    /// nothing is written. A row that is not a fresh reservation (state,
-    /// message, held, non-positive size, a path other than
-    /// `object_path(channel_id, id)`) is `InvalidOperation`.
+    /// Reserve quota for `blob` and insert it as `Reserved`, atomically.
+    /// `allowance` is the per-slot allowance (`per_slot x slot_cap`); the
+    /// full allowance is `allowance + extra_bytes`, with `extra_bytes` read
+    /// from the storage document in the same transaction, and the
+    /// uploader's share is `max_share = full allowance x max_share_pct /
+    /// 100` (rounded down).
+    ///
+    /// First the channel: `used + reserved + size <= full allowance`, or
+    /// `ProtectedStorageFull { used: used + reserved, allowance: full
+    /// allowance }`. Then the share: the uploader's live bytes (`Reserved |
+    /// Uploaded | Attached`) plus `size` `<= max_share`, or
+    /// `ProtectedStorageShareFull { used: uploader's live bytes, max_share }`.
+    /// When both are broken the channel refusal wins. An addition that
+    /// overflows refuses the same way. Then `reserved += size, version +=
+    /// 1`. Nothing is written on a refusal.
+    ///
+    /// A negative `used` or `reserved` is corruption: both are recounted
+    /// from the channel's live rows inside the same transaction (or lock),
+    /// the decision uses the recounted values, and an accepted reservation
+    /// writes them back.
+    ///
+    /// A row that is not a fresh reservation (state, message, held,
+    /// non-positive size, empty `server_id`, a path other than
+    /// `object_path(channel_id, id)`) or a `max_share_pct` outside
+    /// `1..=100` is `InvalidOperation`.
     async fn insert_protected_blob_reserved(
         &self,
         blob: &ProtectedChannelBlob,
         allowance: i64,
-        max_share: i64,
+        max_share_pct: u8,
     ) -> Result<()>;
 
     /// `Reserved -> Uploaded`; the storage counters move the bytes from
@@ -126,6 +145,21 @@ pub trait AbstractProtectedChannelBlobs: Sync + Send {
 
     /// The storage counters of `channel_id`; a missing document is zeros
     async fn fetch_protected_storage(&self, channel_id: &str) -> Result<ProtectedChannelStorage>;
+
+    /// Count `bytes` served from `channel_id` on UTC `day` (`yyyymmdd`),
+    /// atomically and only if the day's total stays `<= budget`: `true`
+    /// once added (the day's document is created on first use, with
+    /// `expires_at`), `false` over the budget or on overflow, with nothing
+    /// changed. Non-positive `bytes` or a `day` that is not a `yyyymmdd`
+    /// is `InvalidOperation`.
+    async fn add_protected_channel_egress(
+        &self,
+        channel_id: &str,
+        day: i32,
+        bytes: i64,
+        budget: i64,
+        expires_at: Timestamp,
+    ) -> Result<bool>;
 }
 
 /// Refuse a row that is not a fresh reservation
@@ -135,6 +169,7 @@ pub(super) fn check_reservable(blob: &ProtectedChannelBlob) -> Result<()> {
         || blob.deleted_reason.is_some()
         || blob.held
         || blob.size <= 0
+        || blob.server_id.is_empty()
         || blob.path != ProtectedChannelBlob::object_path(&blob.channel_id, &blob.id)
     {
         return Err(create_error!(InvalidOperation));
@@ -142,21 +177,78 @@ pub(super) fn check_reservable(blob: &ProtectedChannelBlob) -> Result<()> {
     Ok(())
 }
 
-/// The allowance and share checks of a reservation
+/// Whether the cached counters cannot be true: no release ever takes them
+/// below zero, so a negative one was corrupted and must not be trusted
+pub(super) fn is_corrupt(storage: &ProtectedChannelStorage) -> bool {
+    storage.used < 0 || storage.reserved < 0
+}
+
+/// Refuse a share percentage outside `1..=100` (config validates the
+/// same range; this keeps the driver from trusting it)
+pub(super) fn check_share_pct(max_share_pct: u8) -> Result<()> {
+    if !(1..=100).contains(&max_share_pct) {
+        return Err(create_error!(InvalidOperation));
+    }
+    Ok(())
+}
+
+/// `max_share_pct` percent of `total_allowance`, rounded down. Computed
+/// in i128, where it cannot overflow; with `max_share_pct <= 100` the
+/// result never exceeds `total_allowance`, so it fits back in i64.
+pub(super) fn max_share_of(total_allowance: i64, max_share_pct: u8) -> i64 {
+    let share = i128::from(total_allowance) * i128::from(max_share_pct) / 100;
+    i64::try_from(share).unwrap_or(if share < 0 { i64::MIN } else { i64::MAX })
+}
+
+/// The allowance and share checks of a reservation, the channel first.
+/// `allowance` is the caller's per-slot allowance; the document's
+/// `extra_bytes` is added here and the share is taken of that total.
+/// Every addition is checked: an overflow refuses, it never saturates
+/// into a pass.
 pub(super) fn check_quota(
     storage: &ProtectedChannelStorage,
     uploader_live: i64,
     size: i64,
     allowance: i64,
-    max_share: i64,
+    max_share_pct: u8,
 ) -> Result<()> {
-    let committed = storage.used.saturating_add(storage.reserved);
-    if committed.saturating_add(size) > allowance || uploader_live.saturating_add(size) > max_share
+    let committed = storage.used.checked_add(storage.reserved);
+    let total_allowance = match (committed, allowance.checked_add(storage.extra_bytes)) {
+        (Some(committed), Some(total))
+            if committed.checked_add(size).is_some_and(|after| after <= total) =>
+        {
+            total
+        }
+        (_, total) => {
+            return Err(create_error!(ProtectedStorageFull {
+                used: committed.unwrap_or(i64::MAX),
+                allowance: total.unwrap_or(i64::MAX)
+            }))
+        }
+    };
+
+    let max_share = max_share_of(total_allowance, max_share_pct);
+    if !uploader_live
+        .checked_add(size)
+        .is_some_and(|after| after <= max_share)
     {
-        return Err(create_error!(ProtectedStorageFull {
-            used: committed,
-            allowance
+        return Err(create_error!(ProtectedStorageShareFull {
+            used: uploader_live,
+            max_share
         }));
+    }
+    Ok(())
+}
+
+/// Refuse an egress add that is not positive bytes on a `yyyymmdd` day
+pub(super) fn check_egress(day: i32, bytes: i64) -> Result<()> {
+    let (month, day_of_month) = ((day / 100) % 100, day % 100);
+    if bytes <= 0
+        || !(10_000_000..=99_999_999).contains(&day)
+        || !(1..=12).contains(&month)
+        || !(1..=31).contains(&day_of_month)
+    {
+        return Err(create_error!(InvalidOperation));
     }
     Ok(())
 }

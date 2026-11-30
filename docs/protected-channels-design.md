@@ -68,6 +68,13 @@ in 1.1, 1.3 (R35, R36), 2.6, 2.7, 3.6, 7.1, 7.3 and 7.6. Native and client detai
 the plan (sections 2.3, 2.4, 2.7 and the "Pinned signatures" table); this document records only
 what the server and the envelope must agree on. Nothing of S3 is landed or enabled.
 
+**S3 fix round BE-FR1 (2026-11-28, #339 to #343).** The B0+B1 wave audit accepted #327,
+#330, #331, #333 and #334, and #332 except "zeroes the storage doc" (overturned, #339). The
+fix round adds `ProtectedStorageShareFull` (#340), the per-channel egress budget (#341) and
+`server_id` on the blob row, which amends R36 (#342), and corrects the drift the audit found
+(#343). Text it changes is rewritten in place and marked "BE-FR1"; the amendments are in 1.3
+(R36), 2.7, 7.1, 7.6 and 7.7 (7.7.12 is new).
+
 How to read it:
 
 - **MUST / MUST NOT / SHOULD** are normative.
@@ -803,11 +810,14 @@ the existing passphrase-sealed backup (8.5). Visible history WIDENS R1 and R3 (S
   a colluding server could hand them old blobs. Sloga stops serving them at once (live
   access, 7.7.3). Copy: "Removing someone stops them getting new messages and files. Files
   they already opened stay on their devices."
-- **R36. A legal hold does not survive a channel delete (S3-B0, #333).** The server legal
-  hold (2.9) is keyed by server, and the blob sweep finds a row's server through its channel
-  (7.7.6). Once the channel row is gone, the sweep cannot name the server, so the files of a
-  channel deleted while its server is held are swept like any other. Evidence that must
-  outlive a channel delete needs S9's per-row `held` flag set before the delete (7.7.1); a
+- **R36. A legal hold does not survive a server delete (S3-B0, #333; amended BE-FR1, #342).**
+  The server legal hold (2.9) is keyed by server. As B0 wrote it, the blob sweep found a row's
+  server through its channel, so a hold did not survive a CHANNEL delete. BE-FR1 replaces
+  that: every blob row carries the `server_id` it was reserved under (7.7.1), and the sweep
+  reads the hold of that id (7.7.6), so the files of a channel deleted while its server is
+  held now wait for the hold to clear. What remains: server deletion deletes the hold row
+  itself (2.9), so the files of a deleted server are swept like any other. Evidence that must
+  outlive a server delete needs S9's per-row `held` flag set before the delete (7.7.1); a
   system-wide hold is S9b's.
 
 ---
@@ -1536,6 +1546,10 @@ four indexes on `protected_channel_blobs`: `{ channel_id: 1, state: 1 }`, `{ mes
 the Reference driver registers both maps (lane B1b), and the revision asserts in `scripts.rs`
 move to 84. A re-merge onto the mainline tips before READY re-checks the number; any
 renumber is the steward's call.
+**BE-FR1 (#341, lane FC).** The same block also creates `protected_channel_egress` (7.7.12)
+with one TTL index, `protected_channel_egress_expires` on `{ expires_at: 1 }` with
+`expireAfterSeconds: 0`, from a helper `init.rs` shares; the tests pin the spec literally.
+Still indexes only, no data change.
 
 ### 2.8 `mls_history_links` (S4-D6; new collection, both drivers)
 
@@ -6336,11 +6350,17 @@ storage_per_slot_bytes = 5000000000  # D-3: pooled allowance per paid slot (i64,
 storage_max_share_pct = 50           # D-5: one uploader's live bytes, percent of the allowance (u8, 1 ..= 100)
 blob_orphan_hours = 6                # reconciler arm (a): Reserved/Uploaded rows older than this become Deleted{Orphan}
 blob_reconcile_grace_minutes = 10    # reconciler arm (b): grace before an Attached row without its message is Deleted{MessageGone}
+channel_egress_bytes_per_day = 50000000000  # BE-FR1: served bytes per channel per UTC day (i64, > 0); over it = 429, never a delete (7.7.12)
 ```
 
-- **Validation (lane B1e).** `storage_per_slot_bytes > 0` and `storage_max_share_pct` in
-  `1 ..= 100`; an invalid value must fail closed (no upload is ever admitted against an
-  allowance computed from it).
+- **Validation (lane B1e; BE-FR1 lists all five bounds).** `storage_per_slot_bytes > 0`,
+  `storage_max_share_pct` in `1 ..= 100`, `blob_orphan_hours >= 1` (0 would reap an upload
+  still streaming), `blob_reconcile_grace_minutes >= 1` (0 would judge a claim whose message
+  insert is still in flight or not yet on the replica) and `channel_egress_bytes_per_day > 0`
+  (0 or less would refuse every fetch while reading as configured). As built, each is a
+  `deserialize_with` on the field: an invalid value fails the configuration at load, so
+  every service refuses to start, and no upload, fetch or reconciler arm ever runs against
+  it (fails closed).
 - **Gates.** The upload and fetch routes: the available gate (`require_protected_available()`)
   AND `attachments` (7.7.3 steps 1 and 1b). Never the growth gate: uploads follow the
   entitlement's `allows_text_traffic()` (D-4), like sends. The send's claim, the reconciler,
@@ -7265,6 +7285,7 @@ refusal placement above):
 | `ProtectedClientOutdated` (S4, the minimum text protocol; As built, S4-W2, #313) | `min: u32` (`2` today, `MIN_TEXT_PROTOCOL_V2`) | 400 |
 | `ProtectedStorageFull` (S3, #337) | `used: i64` (the channel's `used + reserved`), `allowance: i64` | 409 |
 | `ProtectedBlobInvalid` (S3, #337) | none | 400 |
+| `ProtectedStorageShareFull` (S3 BE-FR1, #340) | `used: i64` (the uploader's live bytes in the channel, before this upload), `max_share: i64` | 409 |
 
 `DuplicateNonce` (409, existing, `util/idempotency.rs`) is reused for a protected `cid`
 replay (3.10, #153). `MlsCallFull { max }` (existing) is reused for the Text 100-leaf cap
@@ -7299,7 +7320,8 @@ existing variants (7.2 "S4", 6.1 "S4").
 **S3 (S3-B0, #337; addendum "Pinned names", lane B1d).** Two variants, appended after the
 last existing one. `ProtectedStorageFull { used, allowance }` (409, a state refusal; not 413,
 which proxies read as a body limit): a reservation that would take the channel past its
-allowance or the uploader past their share (7.7.7). `ProtectedBlobInvalid` (400): a
+allowance (7.7.7; BE-FR1: no longer the share, which has its own variant, below).
+`ProtectedBlobInvalid` (400): a
 malformed `blob_ids` (2.6 "S3") or a failed claim (7.7.4: an id that is not this caller's
 device's `Uploaded`, unbound blob in this channel, i.e. another user's or device's, another
 channel's, already attached or deleted). Reused, not new: `ProtTankFrozen` (403, S5b) for
@@ -7308,6 +7330,16 @@ Frozen, Settling, Deleted and Terminated; `FeatureDisabled`, `NotAuthenticated`,
 and `DuplicateNonce`. The `status` tables in `rocket.rs` and `axum.rs` pin both new
 statuses; their tests compile only under `--all-features`. Both join stoat.js's error lists and
 need the frontend `ErrorType` cast (plan lane F1l).
+**BE-FR1 (#340, lane FB).** A third variant, appended after `ProtectedBlobInvalid`:
+`ProtectedStorageShareFull { used, max_share }` (409, a state refusal like
+`ProtectedStorageFull`), a reservation that would take the uploader past their share
+(7.7.7); `used` is the uploader's live bytes (`Reserved | Uploaded | Attached`) in the
+channel before this upload. `ProtectedStorageFull` now answers only the channel allowance.
+The share refusal names the
+uploader's own bytes, never another member's, and comes only after the seat checks (7.7.3
+step 8), so it is no oracle. It too pins its status in both tables, joins stoat.js's error
+lists and needs the frontend `ErrorType` cast. The egress refusal (7.7.12) is no new
+variant.
 
 ### 7.7 S3 channel files (S3-B0, #326 to #338)
 
@@ -7327,6 +7359,7 @@ existence or permission oracle (every pre-entitlement refusal of 7.7.3 is the sa
 |---|---|---|
 | `_id` (`id`) | String | ULID minted by the upload route |
 | `channel_id` | String | the protected channel that owns the blob |
+| `server_id` | String | BE-FR1 (#342): the channel's server, set at reservation and never changed; `insert_protected_blob_reserved` refuses an empty one. The sweep reads the legal hold of this id, so a hold outlives a channel delete (7.7.6, R36) |
 | `uploader_user_id`, `uploader_device_id` | String | the caller and its session-bound device |
 | `size` | i64 | ciphertext bytes |
 | `bucket_id`, `path` | String | `path = ProtectedChannelBlob::object_path(channel_id, blob_id)` = `format!("e2ee_pc/{channel_id}/{blob_id}")`; stored on the row, and EVERY S3 access (write, read, delete, the S3c reaper) uses the stored `path`, never a recomputed one (Phase 4 F2) |
@@ -7370,12 +7403,20 @@ and the S5 purge, on both drivers.
 **Driver trait `AbstractProtectedChannelBlobs`** (both drivers; the addendum's signatures are
 normative): `insert_protected_blob_reserved`, `mark_protected_blob_uploaded`,
 `fetch_protected_blob`, `claim_protected_blobs`, `mark_protected_blobs_deleted_for_message`,
-`mark_protected_blobs_deleted_for_channel`, `fetch_protected_blobs_to_sweep`,
-`delete_protected_blob_row`, `fetch_stale_protected_blobs`,
-`fetch_attached_protected_blobs_page`, `recount_protected_storage`,
-`fetch_protected_storage`. Mongo uses one transaction where a method moves a row and the
-storage doc together; Reference does it under its lock, and lane B1b places the two maps in
-the 2.5 (d) lock order.
+`mark_protected_blobs_deleted_for_channel`, `mark_protected_blob_deleted` (added 11-27 from
+B0's gap note, 7.7.3), `fetch_protected_blobs_to_sweep`, `delete_protected_blob_row`,
+`fetch_stale_protected_blobs`, `fetch_attached_protected_blobs_page`,
+`recount_protected_storage`, `fetch_protected_storage` and, from BE-FR1 (#341),
+`add_protected_channel_egress` (7.7.12). Mongo uses one transaction where a method moves a
+row and the storage doc together; Reference does it under its lock.
+**Reference lock order (BE-FR1, #343).** The three S3 maps come LAST, after every map of
+the 2.5 (d) order and the Prot maps: `... -> e2ee_queue -> ... -> prot_store_cursors ->
+protected_channel_blobs -> protected_channel_storage -> protected_channel_egress`. The two
+order lists in code (`models/protected_channels/ops/reference.rs` and `models/prot/mod.rs`)
+carry the same tail. B1a's methods take `protected_channel_blobs` then
+`protected_channel_storage`; a path that adds the egress map takes it after both, and a
+path that holds an S3 map with an earlier one (the S3 cascade and purge of 7.7.5) takes
+the earlier one first.
 
 **Stored raw.** No server-key wrap and no `key_id` (Phase 4 5.3), under the `e2ee_` prefix.
 `rekey_files` keeps every `e2ee_` key (`orphan_verdict`) and its `distinct` over `key_id`
@@ -7420,7 +7461,7 @@ and M-6).** In this one order:
 | 6 | the entitlement exists and `allows_text_traffic()` (Active or Grace, D-4); a missing entitlement fails closed | `ProtTankFrozen` (403) |
 | 6b | `pending_removals` and `pending_device_removals` are empty (the send would be refused anyway) | `ProtectedChannelResecuring { reason: "pending_removal" }` |
 | 7 | the ciphertext length is `>= 1` and at most the slice cap's ciphertext length (AE2A formula over the scope's `max_plaintext()`: 20 MB plaintext in S3a, 90 MB in S3b) | `FileTooSmall` / `FileTooLarge { max }` (the one-shot E2EE route's answers) |
-| 8 | `insert_protected_blob_reserved(blob, allowance, max_share)` (7.7.7): the pool AND the uploader's share, atomically, then the row is inserted `Reserved` | `ProtectedStorageFull { used, allowance }` (409) |
+| 8 | `insert_protected_blob_reserved(blob, allowance, max_share)` (7.7.7): the pool AND the uploader's share, atomically, then the row is inserted `Reserved` (with the channel's `server_id`, 7.7.1) | the pool: `ProtectedStorageFull { used, allowance }` (409); the share (BE-FR1, #340): `ProtectedStorageShareFull { used, max_share }` (409) |
 | 9 | stream to the row's `path`; exactly `size` bytes -> `mark_protected_blob_uploaded(id)` | stream or store failure: the row goes `Deleted { Aborted }` (releasing the reservation) and the answer is `InternalError`; a byte count other than the reserved `size`: the same, answered `FailedValidation` |
 
 - Steps 3 to 5 answer the SAME `NotFound` body, and nothing before step 6 reads the blob
@@ -7430,10 +7471,14 @@ and M-6).** In this one order:
 - **Open for lane B2a (not fixed here):** how the client declares the ciphertext length
   before the body is streamed (step 8 reserves before step 9 streams). Whatever B2a pins, the
   streamed count must equal the reserved `size`, or step 9 refuses.
-- **Gap for lanes B1a, B2a and B4a:** the pinned trait has no per-row move of a `Reserved` or
-  `Uploaded` row to `Deleted` (step 9's `Aborted`, arm (a)'s `Orphan`). It must be a CAS on
-  the row's current state that releases the storage the same way as the pinned delete
-  methods, skips `held`, and is idempotent; its name is for the B1 lane that adds it.
+- **Gap closed (BE-FR1, #343).** B0 noted that the pinned trait had no per-row move of a
+  `Reserved` or `Uploaded` row to `Deleted` (step 9's `Aborted`, arm (a)'s `Orphan`). B1a
+  added it (addendum 11-27): `mark_protected_blob_deleted(id, reason)`, a CAS on one
+  unheld `Reserved | Uploaded` row -> `Deleted { reason }` that releases `reserved` or
+  `used` and bumps `version`; an already `Deleted` row is an `Ok` no-op, an `Attached` or
+  `held` row is `ProtectedBlobInvalid` with nothing changed (a claim that landed first
+  wins), an unknown id `NotFound`. Step 9 and arm (a) use it. It is unscoped by channel, so
+  only ids from the same request (step 9) or the reconciler's own reads reach it.
 - No mime sniff, no blocklist, no head sniff: the name and the mime ride inside the envelope.
 
 **DECISION (S3-B0), #330: fetch check order.** Steps 1, 1b, 2, 3, 4 and 5 as above (the
@@ -7444,6 +7489,7 @@ kill switch for the file plane, and turning it off deletes nothing), then:
 |---|---|---|
 | 6 | the entitlement exists and `allows_text_traffic()`; checked only AFTER steps 1 to 5, so only seated members, who already see the stage, learn it | `ProtTankFrozen` (403) |
 | 7 | `fetch_protected_blob(channel_id, blob_id)`: the row's `channel_id` equals the path's; its state is `Attached`, or `Uploaded` with the caller as the uploader user AND device | `NotFound` (another channel's row, `Reserved`, `Deleted`, another device's `Uploaded`, no row, no object in the store) |
+| 7b | BE-FR1 (#341): `add_protected_channel_egress` for the bytes this response will serve (7.7.12) | over the channel's daily budget: `InSlowmode { retry_after }` (429), nothing written, nothing deleted |
 | 8 | serve from the row's `path` | |
 
 - **Serve.** Range-capable streaming built in autumn's `download.rs` style (`serve_v2`
@@ -7456,7 +7502,9 @@ kill switch for the file plane, and turning it off deletes nothing), then:
 - **Rate limits (lane B2c).** An explicit resolver arm for each route in `ratelimits.rs`
   (an unmatched path falls to the unmetered `("any", u32::MAX)` arm, and `[_, "upload", ..]`
   matches any prefix), plus a per-user fetch-bytes budget per hour (channel blobs have no
-  ack cap). Each S3c route of 4 or 6 segments needs its own arm.
+  ack cap). Each S3c route of 4 or 6 segments needs its own arm. BE-FR1 (#341): the
+  per-user hourly budget lives in the autumn rate limiter, not in the database; the
+  per-channel daily budget is a database counter (7.7.12). They are independent.
 - **OpenAPI (lane B2e).** Both routes in autumn `main.rs`'s utoipa `paths(...)` and
   components.
 
@@ -7518,9 +7566,18 @@ every path. **DECISION (S3-B0), #332.**
 - Every arm runs with any flag in any state (7.1 "S3"), like pruning.
 - **S5 purge (S5b amendment, lane B3d).** `purge_protected_channel_content` (`models/prot/
   tanks/{mongodb,reference}.rs`) also calls `mark_protected_blobs_deleted_for_channel(channel,
-  Purged)` and zeroes the channel's `protected_channel_storage` doc (a later recount restores
-  the bytes of any `held` row, which the purge leaves live). Mark the blobs BEFORE the message
-  delete, so a purge cut short has already queued its objects; the purge is idempotent, and
+  Purged)`, and touches the storage doc no other way. **BE-FR1 (#339) replaces B0's "and
+  zeroes the channel's `protected_channel_storage` doc"** (the wave audit overturned it):
+  the mark already releases exactly the bytes of every row it moves, so a zero adds nothing
+  but harm. A `held` row stays live through the purge and keeps counting; a zeroed doc
+  would forget it, and the release that later moves it out of a live state (once the hold
+  clears), or any release racing the zero, subtracts from a counter that no longer holds
+  it and drives `used` or `reserved` below zero. A negative counter makes the check
+  `used + reserved + size <= allowance` admit more than the allowance until a recount
+  (fails open). The zero would also be a write outside the `version` compare-and-set every
+  other writer keeps (7.7.7). The counters move only by reserve, commit, release and
+  recount. Mark the blobs BEFORE the message delete, so a purge cut short has already
+  queued its objects; the purge is idempotent, and
   its next pass re-marks nothing. It runs only behind the Deleted tombstone (as built: it
   refuses without one) and covers Terminated the same way. The sweep removes the objects.
   `ProtPurgeCounts` may gain a blob count; that is lane B3d's call.
@@ -7537,18 +7594,23 @@ every path. **DECISION (S3-B0), #332.**
 The S4 legal-hold stub (2.9, `server_legal_holds`) pauses the blob sweep the way it pauses the
 `history_wipes` job (7.5 "S4"). **DECISION (S3-B0):**
 
-- Before arm (c) deletes the object of a row, it resolves the row's channel to its server and
-  reads `fetch_server_legal_hold(server_id)` (at most once per server per tick). While a hold
-  is set, it deletes nothing of that server's channels: no object, no row. A failed read
+- Before arm (c) deletes the object of a row, it reads `fetch_server_legal_hold(server_id)`
+  (at most once per server per tick) for the row's own `server_id` (BE-FR1, #342; B0 had it
+  resolve the row's channel to its server, which a channel delete defeats). While a hold
+  is set, it deletes nothing of that server's rows: no object, no row. A failed read
   deletes nothing for that server this tick (fails closed).
 - Only the destructive arm reads the hold. Arms (a), (b) and (d), the fast paths and the
   purge's marking still run: marking `Deleted` destroys no byte, and the objects wait for the
   hold to clear. A hold set after a batch began lets that batch finish, as in the wipe job.
-- A row whose channel no longer exists has no server to read, so no server hold applies and it
-  is swept (residual R36). Evidence that must outlive a channel delete is S9's per-row
-  `held`, which every arm skips.
+- **BE-FR1 (#342) replaces B0's "a row whose channel no longer exists has no server to read,
+  so no server hold applies and it is swept".** The sweep never reads the channel: a row of
+  a deleted channel is held while its `server_id` is, so a hold survives a channel delete.
+  A server delete deletes the hold row (2.9), so those rows are then swept (residual R36).
+  Evidence that must outlive a server delete is S9's per-row `held`, which every arm skips.
 - Test (both drivers): with a hold on the server, a `Deleted` row keeps its object and its row
   across a tick; after the hold is cleared, the next tick removes both.
+- Test (both drivers, BE-FR1): the same for the `Deleted` rows of a DELETED channel of that
+  server: kept across a tick while the hold is set, removed by the next tick after it clears.
 
 #### 7.7.7 Storage allowance (plan 2.5; D-2, D-3, D-5, D-6)
 
@@ -7570,8 +7632,17 @@ The S4 legal-hold stub (2.9, `server_legal_holds`) pauses the blob sweep the way
   the `version` read at the start, retried at most 3 times, then left for the next tick, so a
   recount never erases a reservation in flight (S3-PA MINOR-7). The rows are the truth; the
   doc is a cache.
+- **A negative counter is corruption (BE-FR1, #339, lane FA).** A reservation that reads
+  `used < 0` or `reserved < 0` does not trust the doc: it recounts the channel from its rows
+  inside the same transaction (Reference: under the same locks) and decides on the
+  recounted totals, on both drivers. A sum that overflows refuses the reservation
+  (`checked_add`), never wraps. The driver adds the in-transaction `extra_bytes` to the
+  allowance its caller passes (`storage_per_slot_bytes * slot_cap`), so an add-on write
+  racing the route is never missed.
 - **Over the allowance: refuse, never prune (D-2, spec change).** A new upload past the
-  allowance or the share is `ProtectedStorageFull { used: used + reserved, allowance }`. If the
+  allowance is `ProtectedStorageFull { used: used + reserved, allowance }`; past the share it
+  is `ProtectedStorageShareFull { used: <the uploader's live bytes>, max_share }` (BE-FR1,
+  #340; B0 answered both with `ProtectedStorageFull`). If the
   allowance shrinks (fewer paid slots, extra storage lapses), the channel is over quota and
   refuses uploads; nothing is deleted. `Deleted { StorageLimit }` stays unwritten unless the
   owner reverses D-2.
@@ -7654,7 +7725,53 @@ share cap; a recount heals a corrupted counter and loses to a concurrent reserva
 missing storage doc reads as zeros; held rows survive every delete path and the sweep; a
 legal hold pauses the sweep (7.7.6); every delete path ends with the object gone; the rekey
 tool keeps `e2ee_pc/*`; the non-protected floor refuses `blob_ids`; pushd excludes `blob_ids`;
-a rate arm exists for every new route.
+a rate arm exists for every new route. BE-FR1 adds: the share refusal is
+`ProtectedStorageShareFull` and the pool refusal `ProtectedStorageFull`; a negative counter
+is recounted inside the reservation; the S5 purge leaves a held row counted (no zero); a
+legal hold keeps the rows of a deleted channel (7.7.6); the egress cases of 7.7.12.
+
+#### 7.7.12 Egress budget (S3 BE-FR1, #341; audit M2, D-13 re-check)
+
+Channel blobs are fetched by every member, any number of times, with no ack cap, so one
+seated member (or a few colluding accounts) could make a 5 GB file cost terabytes of
+egress. Two independent budgets bound that:
+
+- **Per user, per hour: the autumn rate limiter** (lane B2c, 7.7.3 "Rate limits"). A
+  fetch-bytes budget per user in autumn's rate limiter; no database state.
+- **Per channel, per UTC day: a database counter** (both drivers), collection
+  `protected_channel_egress`, Rust `ProtectedChannelEgress { id: "<channel_id>:<yyyymmdd>",
+  channel_id, day: i32, bytes: i64, expires_at: Timestamp }`. `day` is the UTC date as
+  `yyyymmdd`; `expires_at` is the end of that UTC day plus 2 days, and the TTL index
+  `protected_channel_egress_expires` (`expireAfterSeconds: 0`, 2.7 "BE-FR1") removes old
+  days. Reference: a map locked after `protected_channel_storage` (7.7.1).
+- **The method.** `add_protected_channel_egress(channel_id, day, bytes, budget, expires_at)
+  -> Result<bool>` on `AbstractProtectedChannelBlobs`: atomically, if the day's `bytes` so
+  far plus `bytes` is at most `budget`, add them (upserting the day doc) and return `true`;
+  otherwise change nothing and return `false`. `budget` is
+  `channel_egress_bytes_per_day` (7.1; default 50 GB, `> 0`).
+- **DECISION (BE-FR1), #341: where it runs and what it answers.** Fetch step 7b (7.7.3):
+  after every access check and the row lookup, before the first byte is served, so only a
+  seated member with a fetchable blob ever sees it (no oracle for outsiders). It charges
+  the bytes this response will serve: the row's `size` for a `200`, the range length for a
+  `206`. Charged up front and never refunded: a stream cut short still counts (fails
+  closed, never over budget). Over budget, the fetch answers `InSlowmode { retry_after }`
+  (429, the existing variant S2's successor limit already reuses, 7.6 "S2"), with
+  `retry_after` the seconds until the next UTC midnight; no new error variant. A request
+  larger than what is left of the day is refused whole, never served in part; clients fetch
+  big files by `Range`, so a later, smaller range can still fit.
+- **Nothing is deleted.** Over budget is a pause, never a prune: no blob, row or counter is
+  touched, uploads are unaffected, and the next UTC day starts a new doc.
+- **What it does not do.** The counter is per channel, not per member, so members who
+  exhaust it pause the channel's downloads for everyone until the next UTC day; the per-user
+  hourly budget is what spreads it. The upload route never reads it. The reconciler and
+  the sweep never read it. A file larger than the daily budget (an S3c tier above 50 GB,
+  7.7.9) cannot reach one member in full within one UTC day; the S3c tier review weighs
+  that against the budget.
+- **Verification (both drivers):** racing adds never exceed the budget; an add over budget
+  returns `false` and writes nothing; a new `day` starts from zero; the fetch answers 429
+  with `retry_after` up to the next UTC midnight and serves no byte; a `206` is charged its
+  range length; with the budget exhausted the blob, its row and the storage doc are
+  unchanged; the TTL index exists with the pinned name.
 
 ---
 
@@ -10808,11 +10925,12 @@ S3 is landed or enabled.
      transaction) plus the crond `prune_protected_blobs` arms (a) orphans after
      `blob_orphan_hours`, (b) the anti-join after `blob_reconcile_grace_minutes`, (c) the
      sweep, store object first then row, (d) the recount; the S5 purge marks blobs `Purged`
-     before deleting messages and zeroes the storage doc; S4's wipe never touches blobs
-     (7.7.5).
+     before deleting messages; S4's wipe never touches blobs (7.7.5). (BE-FR1: B0's "and
+     zeroes the storage doc" is dropped, #339.)
 333. DECISION (S3-B0): `server_legal_holds` pauses only the destructive sweep arm, read per
      server per tick, a failed read deletes nothing; a channel already deleted has no server
-     to read and is swept (residual R36) (1.3, 2.9, 7.7.6).
+     to read and is swept (residual R36) (1.3, 2.9, 7.7.6). (BE-FR1: the last clause is
+     superseded by the row's `server_id`, #342.)
 334. DECISION (S3-B0): allowance `storage_per_slot_bytes * slot_cap + extra_bytes` with
      checked i64 math; the share cap `allowance * storage_max_share_pct / 100`, rounded down;
      refuse over quota and never prune (D-2); `StorageLimit` unwritten; no developer bypass;
@@ -10829,6 +10947,32 @@ S3 is landed or enabled.
 338. S3 residual R35 (metadata incl. per-device fetch timing and exact sizes; removed members
      keep opened files; D-12) and the seams with S2, S4, S5b, S9 and S3c (1.3, 7.7.2,
      7.7.10).
+339. S3 BE-FR1 (wave audit M1, overturns part of #332): the S5 purge no longer zeroes the
+     storage doc; the mark already releases what it moves, a zero forgets `held` rows and
+     lets a later or racing release drive a counter negative, which over-admits (fails
+     open), and it bypasses the `version` CAS; a reservation that reads a negative counter
+     recounts from the rows in the same transaction or lock; overflow refuses; the driver
+     adds the in-transaction `extra_bytes` (7.7.5, 7.7.7).
+340. S3 BE-FR1 (m1): `ProtectedStorageShareFull { used, max_share }` 409, appended, for the
+     uploader's share (`used` = their live bytes before this upload); `ProtectedStorageFull`
+     keeps only the channel allowance (7.6, 7.7.3, 7.7.7).
+341. DECISION (BE-FR1, M2): the per-channel daily egress budget: `protected_channel_egress`
+     (`<channel_id>:<yyyymmdd>`, UTC, TTL `expires_at` = day end + 2 days),
+     `add_protected_channel_egress` (atomic add-if-fits, `false` over budget),
+     `channel_egress_bytes_per_day` (50 GB, `> 0`); fetch step 7b charges the bytes to serve
+     before the first byte, never refunded; over budget `InSlowmode { retry_after }` 429 until
+     the next UTC day, nothing deleted; the per-user hourly fetch budget lives in the autumn
+     rate limiter (2.7, 7.1, 7.7.3, 7.7.12).
+342. S3 BE-FR1 (m8): `server_id` on the blob row, set at reservation, never empty; the sweep
+     reads the legal hold of the row's `server_id`, so a hold survives a channel delete; R36
+     amended: only a server delete (which deletes the hold row) ends it (1.3, 7.7.1,
+     7.7.6).
+343. S3 BE-FR1 (m3, m6): drift fixed: the 7.7.3 gap closed by `mark_protected_blob_deleted`;
+     the full 7.7.1 trait list; the 7.1 configuration block with
+     `channel_egress_bytes_per_day` and all five bounds; the Reference lock order ends
+     `-> protected_channel_blobs -> protected_channel_storage -> protected_channel_egress`
+     (after `prot_store_cursors`), in the doc and as the tail of both code lists (7.1,
+     7.7.1, 7.7.3).
 
 ---
 

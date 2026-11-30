@@ -40,6 +40,9 @@ auto_derived!(
         pub id: String,
         /// Channel the blob belongs to
         pub channel_id: String,
+        /// Server of the channel, set at reservation, so the sweep can
+        /// honour a server legal hold after the channel is gone
+        pub server_id: String,
         /// Uploading user
         pub uploader_user_id: String,
         /// Uploading E2EE device
@@ -85,12 +88,32 @@ auto_derived!(
         /// Bytes of `Reserved` blobs
         #[serde(default)]
         pub reserved: i64,
-        /// Bought extra storage (S5b follow-up), added to the allowance by the caller
+        /// Bought extra storage (S5b follow-up); the reservation adds it to
+        /// the allowance its caller passes
         #[serde(default)]
         pub extra_bytes: i64,
         /// Bumped by every write
         #[serde(default)]
         pub version: i64,
+    }
+
+    /// Ciphertext bytes served from one protected channel on one UTC day
+    /// (`protected_channel_egress`), against the channel's daily budget
+    pub struct ProtectedChannelEgress {
+        /// `<channel_id>:<yyyymmdd>` (`ProtectedChannelEgress::key`)
+        #[serde(rename = "_id")]
+        pub id: String,
+        /// Channel id
+        pub channel_id: String,
+        /// UTC day as `yyyymmdd`
+        pub day: i32,
+        /// Bytes served that day
+        pub bytes: i64,
+        /// End of the day plus two days. The Mongo driver stores it as a
+        /// BSON date, which the TTL index needs; it never writes this
+        /// struct with a typed insert (that would store Int64 milliseconds
+        /// and the document would never expire).
+        pub expires_at: Timestamp,
     }
 );
 
@@ -119,5 +142,12 @@ impl ProtectedChannelStorage {
             extra_bytes: 0,
             version: 0,
         }
+    }
+}
+
+impl ProtectedChannelEgress {
+    /// The document id of `channel_id` on `day`
+    pub fn key(channel_id: &str, day: i32) -> String {
+        format!("{channel_id}:{day}")
     }
 }

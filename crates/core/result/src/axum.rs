@@ -213,6 +213,7 @@ impl IntoResponse for Error {
             ErrorType::ProtStoreUnavailable => StatusCode::SERVICE_UNAVAILABLE,
 
             ErrorType::ProtectedStorageFull { .. } => StatusCode::CONFLICT,
+            ErrorType::ProtectedStorageShareFull { .. } => StatusCode::CONFLICT,
             ErrorType::ProtectedBlobInvalid => StatusCode::BAD_REQUEST,
         };
 
@@ -578,6 +579,38 @@ mod tests {
                 "type": "ProtectedStorageFull",
                 "used": 4_900_000_000_i64,
                 "allowance": 5_000_000_000_i64,
+            })
+        );
+    }
+
+    /// S3: an uploader over their share is a 409 like a full channel, `used`
+    /// and `max_share` in the body and nothing else; `rocket.rs` pins the same
+    /// answer
+    #[test]
+    fn protected_storage_share_full_is_conflict_with_counts_in_body() {
+        let response = crate::create_error!(ProtectedStorageShareFull {
+            used: 4_400_000_000,
+            max_share: 4_500_000_000,
+        })
+        .into_response();
+
+        assert_eq!(response.status(), StatusCode::CONFLICT);
+        assert_eq!(
+            response
+                .headers()
+                .get(header::CONTENT_TYPE)
+                .map(|value| value.as_bytes()),
+            Some(&b"application/json"[..])
+        );
+
+        let body = ready(axum::body::to_bytes(response.into_body(), usize::MAX)).expect("body");
+        let body: serde_json::Value = serde_json::from_slice(&body).expect("JSON body");
+        assert_eq!(
+            body,
+            serde_json::json!({
+                "type": "ProtectedStorageShareFull",
+                "used": 4_400_000_000_i64,
+                "max_share": 4_500_000_000_i64,
             })
         );
     }

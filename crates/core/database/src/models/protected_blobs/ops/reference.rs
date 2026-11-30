@@ -1,6 +1,7 @@
 //! Reference driver for protected-channel files. Every write holds
 //! `protected_channel_blobs` then `protected_channel_storage` for its whole
-//! duration (the lock order in `models/protected_blobs/mod.rs`).
+//! duration (the lock order in `models/protected_blobs/mod.rs`). The
+//! egress counter takes `protected_channel_egress` alone.
 
 use std::collections::HashMap;
 
@@ -8,13 +9,14 @@ use iso8601_timestamp::Timestamp;
 use revolt_result::Result;
 
 use crate::{
-    ProtectedBlobDeletedReason, ProtectedBlobState, ProtectedChannelBlob, ProtectedChannelStorage,
-    ReferenceDb,
+    ProtectedBlobDeletedReason, ProtectedBlobState, ProtectedChannelBlob, ProtectedChannelEgress,
+    ProtectedChannelStorage, ReferenceDb,
 };
 
 use super::{
-    check_quota, check_reservable, claim_ids, is_claimable, live_totals, recount_window,
-    releases, single_delete_verdict, AbstractProtectedChannelBlobs, Release, RECOUNT_ATTEMPTS,
+    check_egress, check_quota, check_reservable, check_share_pct, claim_ids, is_claimable,
+    is_corrupt, live_totals, recount_window, releases, single_delete_verdict,
+    AbstractProtectedChannelBlobs, Release, RECOUNT_ATTEMPTS,
 };
 
 /// Move bytes in a channel's counters and bump its version; a missing
@@ -64,7 +66,9 @@ fn claim_locked(
 
 /// Mark the live, unheld rows matching `select` whose state is in `from`
 /// `Deleted { reason }` and release their bytes. Returns how many moved.
-fn mark_deleted_locked(
+/// Crate-visible so a message delete can run it under its own hold of
+/// `protected_channel_blobs` then `protected_channel_storage`.
+pub(crate) fn mark_deleted_locked(
     blobs: &mut HashMap<String, ProtectedChannelBlob>,
     storage: &mut HashMap<String, ProtectedChannelStorage>,
     select: impl Fn(&ProtectedChannelBlob) -> bool,
@@ -127,9 +131,10 @@ impl AbstractProtectedChannelBlobs for ReferenceDb {
         &self,
         blob: &ProtectedChannelBlob,
         allowance: i64,
-        max_share: i64,
+        max_share_pct: u8,
     ) -> Result<()> {
         check_reservable(blob)?;
+        check_share_pct(max_share_pct)?;
 
         let mut blobs = self.protected_channel_blobs.lock().await;
         let mut storage = self.protected_channel_storage.lock().await;
@@ -137,10 +142,24 @@ impl AbstractProtectedChannelBlobs for ReferenceDb {
             return Err(create_error!(InvalidOperation));
         }
 
-        let counters = storage
+        let mut counters = storage
             .get(&blob.channel_id)
             .cloned()
             .unwrap_or_else(|| ProtectedChannelStorage::empty(&blob.channel_id));
+        // A negative counter is corrupt: decide on the rows instead
+        let healed = is_corrupt(&counters);
+        if healed {
+            log::warn!(
+                "PROTECTED_STORAGE_NEGATIVE_COUNTER channel={} used={} reserved={}",
+                blob.channel_id,
+                counters.used,
+                counters.reserved
+            );
+            let totals =
+                live_totals(blobs.values().filter(|row| row.channel_id == blob.channel_id));
+            counters.used = totals.used;
+            counters.reserved = totals.reserved;
+        }
         let live = blobs
             .values()
             .filter(|row| {
@@ -149,8 +168,14 @@ impl AbstractProtectedChannelBlobs for ReferenceDb {
                     && row.state.is_live()
             })
             .fold(0_i64, |sum, row| sum.saturating_add(row.size));
-        check_quota(&counters, live, blob.size, allowance, max_share)?;
+        check_quota(&counters, live, blob.size, allowance, max_share_pct)?;
 
+        if healed {
+            if let Some(row) = storage.get_mut(&blob.channel_id) {
+                row.used = counters.used;
+                row.reserved = counters.reserved;
+            }
+        }
         adjust_storage(&mut storage, &blob.channel_id, 0, blob.size);
         blobs.insert(blob.id.clone(), blob.clone());
         Ok(())
@@ -378,5 +403,35 @@ impl AbstractProtectedChannelBlobs for ReferenceDb {
             .get(channel_id)
             .cloned()
             .unwrap_or_else(|| ProtectedChannelStorage::empty(channel_id)))
+    }
+
+    async fn add_protected_channel_egress(
+        &self,
+        channel_id: &str,
+        day: i32,
+        bytes: i64,
+        budget: i64,
+        expires_at: Timestamp,
+    ) -> Result<bool> {
+        check_egress(day, bytes)?;
+        let id = ProtectedChannelEgress::key(channel_id, day);
+        let mut egress = self.protected_channel_egress.lock().await;
+        let so_far = egress.get(&id).map_or(0, |row| row.bytes);
+        let total = match so_far.checked_add(bytes) {
+            Some(total) if total <= budget => total,
+            _ => return Ok(false),
+        };
+
+        egress
+            .entry(id.clone())
+            .or_insert_with(|| ProtectedChannelEgress {
+                id,
+                channel_id: channel_id.to_string(),
+                day,
+                bytes: 0,
+                expires_at,
+            })
+            .bytes = total;
+        Ok(true)
     }
 }

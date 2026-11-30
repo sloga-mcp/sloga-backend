@@ -1,8 +1,8 @@
 use super::scripts::{
     create_payment_indexes, create_prot_indexes, create_prot_store_indexes,
-    create_prot_tank_indexes, create_protected_blob_indexes, seed_cipher_numbers_table,
-    LATEST_REVISION, PAYMENT_COLLECTIONS, PROTECTED_BLOB_COLLECTIONS, PROT_COLLECTIONS,
-    PROT_STORE_COLLECTIONS, PROT_TANK_COLLECTIONS,
+    create_prot_tank_indexes, create_protected_blob_indexes, create_protected_egress_indexes,
+    seed_cipher_numbers_table, LATEST_REVISION, PAYMENT_COLLECTIONS, PROTECTED_BLOB_COLLECTIONS,
+    PROT_COLLECTIONS, PROT_STORE_COLLECTIONS, PROT_TANK_COLLECTIONS,
 };
 
 use crate::mongodb::bson::doc;
@@ -1602,10 +1602,15 @@ pub async fn create_database(db: &MongoDb) {
         .await
         .expect("Failed to create Prot store indexes.");
 
-    // Protected channel files. The same helper revision 83 runs.
+    // Protected channel files and their egress counters. The same helpers
+    // revision 83 runs.
     create_protected_blob_indexes(&db)
         .await
         .expect("Failed to create protected channel blob indexes.");
+
+    create_protected_egress_indexes(&db)
+        .await
+        .expect("Failed to create protected channel egress indexes.");
 
     info!("Created database.");
 }
