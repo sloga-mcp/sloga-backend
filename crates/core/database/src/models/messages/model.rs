@@ -22,7 +22,7 @@ use crate::{
         idempotency::IdempotencyKey,
         permissions::DatabasePermissionQuery,
     },
-    Channel, Database, Emoji, File, MessageInteraction, User, AMQP,
+    AttachmentExpiry, Channel, Database, Emoji, File, MessageInteraction, User, AMQP,
 };
 
 #[cfg(feature = "tasks")]
@@ -1577,8 +1577,11 @@ impl Message {
         // stored shape (design 2.6) itself; no caller snapshot is trusted
         db.insert_message(self).await?;
 
-        // Fan out events
-        EventV1::Message(self.clone().into_model(user, member))
+        // Fan out events. The deadline context resolves the server itself
+        // (from the caller's channel when it has one, else by reading the
+        // message's channel) and never fails: the message is already stored
+        let expiry = AttachmentExpiry::for_message(db, self, known).await;
+        EventV1::Message(self.clone().into_model(user, member, expiry))
             .p(self.channel.to_string())
             .await;
 
@@ -1761,7 +1764,12 @@ impl Message {
                             messages: vec![(
                                 Some(
                                     PushNotification::from(
-                                        self.clone().into_model(user, member),
+                                        // A push payload carries no deadline
+                                        self.clone().into_model(
+                                            user,
+                                            member,
+                                            AttachmentExpiry::none(),
+                                        ),
                                         Some(author.clone()),
                                         channel.to_owned().into(),
                                     )
@@ -1843,16 +1851,73 @@ impl Message {
         db.update_message(&self.id, &partial, remove.clone())
             .await?;
 
+        // No caller sends `attachments` or `forwarded` through here today,
+        // so this is `none()` with no lookup. Should one start to, its files
+        // keep their deadline instead of losing it
+        let expiry = if partial.attachments.is_some() || partial.forwarded.is_some() {
+            AttachmentExpiry::for_message(db, self, None).await
+        } else {
+            AttachmentExpiry::none()
+        };
+
         EventV1::MessageUpdate {
             id: self.id.clone(),
             channel: self.channel.clone(),
-            data: partial.into(),
+            data: partial.into_model(expiry),
             clear: remove.into_iter().map(|field| field.into()).collect(),
         }
         .p(self.channel.clone())
         .await;
 
         Ok(())
+    }
+
+    /// The channel that serves this message, when its read view does
+    /// (design 7.5 "S4"; a thread is judged by its parent). `None` when it
+    /// does not, or when either channel read fails.
+    async fn served_channel(&self, db: &Database) -> Option<Channel> {
+        let channel = db.fetch_channel(&self.channel).await.ok()?;
+        let served = {
+            let target = channel.permission_target(db).await.ok()?;
+            self.is_servable(&ProtectedReadView::of_read_target(&channel, &target))
+        };
+        served.then_some(channel)
+    }
+
+    /// Tell clients which attachments this message holds now, after some
+    /// were taken from it (a takedown, the large-attachment cleanup)
+    ///
+    /// Call it on the row as re-read after the strip. Publishes a
+    /// `MessageUpdate` with the remaining `attachments` and `forwarded`,
+    /// each remaining large file keeping its `expires_at`.
+    ///
+    /// Publishes nothing for a row its channel no longer serves (S4: a
+    /// stray, or a row a requested wipe is deleting), nor when the channel
+    /// cannot be read: clients must not see such a row again.
+    ///
+    /// Best effort and infallible: it returns nothing. A failed channel
+    /// read skips the event silently, a failed deadline lookup is logged
+    /// and the files go out without a deadline, and a publish failure is
+    /// handled inside `EventV1::p`.
+    pub async fn publish_attachments_changed(&self, db: &Database) {
+        let Some(channel) = self.served_channel(db).await else {
+            return;
+        };
+
+        let expiry = AttachmentExpiry::for_message(db, self, Some(&channel)).await;
+        EventV1::MessageUpdate {
+            id: self.id.clone(),
+            channel: self.channel.clone(),
+            data: PartialMessage {
+                attachments: Some(self.attachments.clone().unwrap_or_default()),
+                forwarded: self.forwarded.clone(),
+                ..Default::default()
+            }
+            .into_model(expiry),
+            clear: vec![],
+        }
+        .p(self.channel.clone())
+        .await;
     }
 
     /// User ids to fetch alongside these messages: the `author` of every message
@@ -1942,9 +2007,15 @@ impl Message {
             None
         };
 
+        // One user lookup for the authors of large files on this page, and
+        // one channel read for their server; neither on a page without one
+        let expiries = AttachmentExpiry::for_messages(db, &messages, &[]).await;
         let messages: Vec<v0::Message> = messages
             .into_iter()
-            .map(|msg| msg.into_model(None, None))
+            .map(|msg| {
+                let expiry = expiries.get(&msg);
+                msg.into_model(None, None, expiry)
+            })
             .collect();
 
         if let Some(user_ids) = user_ids {

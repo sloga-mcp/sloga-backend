@@ -25,10 +25,9 @@ use redis_kiss::{
 use revolt_result::{Error, ErrorType, Result};
 
 use crate::{
-    events::client::EventV1, upload_hash_block_key, AuditLogAction, AuditLogChange, AuditLogDraft,
-    AuditLogEntry, AuditValue, Database, EmojiParent, FieldsServer, FieldsUser, File,
-    FileUsedForType, HeldFile, Message, PartialMessage, PartialServer, PartialUser,
-    ProtectedReadView, TakedownRequest, TakedownTarget, UploadHashBlock,
+    upload_hash_block_key, AuditLogAction, AuditLogChange, AuditLogDraft, AuditLogEntry,
+    AuditValue, Database, EmojiParent, FieldsServer, FieldsUser, File, FileUsedForType, HeldFile,
+    Message, PartialServer, PartialUser, TakedownRequest, TakedownTarget, UploadHashBlock,
 };
 
 /// What a reviewer chose to remove
@@ -1013,18 +1012,6 @@ async fn record_system_delete(db: &Database, message_id: &str, channel_id: &str,
     .await;
 }
 
-/// Whether `message` is served by its channel's read view (design 7.5 "S4";
-/// a thread is judged by its parent). False when either channel read fails.
-async fn is_served(db: &Database, message: &Message) -> bool {
-    let Ok(channel) = db.fetch_channel(&message.channel).await else {
-        return false;
-    };
-    let Ok(target) = channel.permission_target(db).await else {
-        return false;
-    };
-    message.is_servable(&ProtectedReadView::of_read_target(&channel, &target))
-}
-
 /// After files left a message: delete it when asked to or when nothing is
 /// left of it, otherwise tell clients what it shows now. `lost_files` is
 /// false for a target message nothing was taken from. True when deleted.
@@ -1049,21 +1036,10 @@ async fn finish_message(db: &Database, id: &str, whole: bool, lost_files: bool) 
     }
 
     // No update for a row its channel no longer serves (S4: a stray, or a
-    // row a requested wipe is deleting); clients must not see it again
-    if lost_files && is_served(db, &message).await {
-        EventV1::MessageUpdate {
-            id: message.id.clone(),
-            channel: message.channel.clone(),
-            data: PartialMessage {
-                attachments: Some(message.attachments.clone().unwrap_or_default()),
-                forwarded: message.forwarded.clone(),
-                ..Default::default()
-            }
-            .into(),
-            clear: vec![],
-        }
-        .p(message.channel.clone())
-        .await;
+    // row a requested wipe is deleting); clients must not see it again.
+    // `publish_attachments_changed` holds that check (`served_channel`)
+    if lost_files {
+        message.publish_attachments_changed(db).await;
     }
 
     Ok(false)
@@ -1910,7 +1886,8 @@ mod tests {
     /// before: that is the positive control, which also proves the
     /// subscription receives. Needs Redis at `REDIS_URI`.
     ///
-    /// Control: the `is_served` check dropped -> two extra updates.
+    /// Control: the served check in `Message::publish_attachments_changed`
+    /// dropped -> two extra updates.
     #[tokio::test]
     async fn removal_publishes_no_update_for_a_row_its_channel_does_not_serve() {
         database_test!(|db| async move {

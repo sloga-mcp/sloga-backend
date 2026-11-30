@@ -1,3 +1,5 @@
+use iso8601_timestamp::Timestamp;
+
 auto_derived!(
     /// File
     pub struct File {
@@ -35,6 +37,14 @@ auto_derived!(
         /// Id of the object this file is associated with
         #[cfg_attr(feature = "serde", serde(skip_serializing_if = "Option::is_none"))]
         pub object_id: Option<String>,
+
+        /// When this file will be deleted automatically
+        ///
+        /// Set by the server on large message attachments only, rounded up
+        /// to the whole minute. Absent means the file is not auto-deleted.
+        /// Output only: a value sent by a client is discarded.
+        #[cfg_attr(feature = "serde", serde(skip_serializing_if = "Option::is_none"))]
+        pub expires_at: Option<Timestamp>,
     }
 
     /// Metadata associated with a file
