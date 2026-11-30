@@ -205,7 +205,7 @@ impl OnboardedUser {
 
 /// # Complete Onboarding
 ///
-/// This sets a new username, completes onboarding and allows a user to start using Revolt.
+/// This sets a new username, completes onboarding and allows a user to start using Sloga.
 #[openapi(tag = "Onboarding")]
 #[post("/complete", data = "<data>")]
 pub async fn complete(
