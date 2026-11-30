@@ -287,13 +287,13 @@ auto_derived!(
 
         // Whether this server is age-restricted
         // nsfw: Option<bool>,
-        /// Whether this server is public and should show up on [Revolt Discover](https://rvlt.gg)
+        /// Whether this server is public and should show up on [Sloga Discover](https://sloga.gg/discover/)
         pub discoverable: Option<bool>,
         /// Whether the owner requests a public discovery listing (owner-only; admin approves via `discoverable`)
         pub discovery_requested: Option<bool>,
         /// Whether analytics should be collected for this server
         ///
-        /// Must be enabled in order to show up on [Revolt Discover](https://rvlt.gg).
+        /// Must be enabled in order to show up on [Sloga Discover](https://sloga.gg/discover/).
         pub analytics: Option<bool>,
 
         /// Preferred voice node (a name advertised under `features.livekit.nodes`).
