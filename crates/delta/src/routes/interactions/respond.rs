@@ -210,7 +210,9 @@ pub async fn interaction_respond(
 
         message.update(db, partial, remove).await?;
 
-        return Ok(Json(message.into_model(None, None)));
+        let expiry =
+            revolt_database::AttachmentExpiry::for_message(db, &message, Some(&channel)).await;
+        return Ok(Json(message.into_model(None, None, expiry)));
     }
 
     // Build author objects for the event fan-out
@@ -276,7 +278,9 @@ pub async fn interaction_respond(
         // exists solely as this one event on the invoker's private topic.
         // The slot claim above still applies: one response per interaction
         // regardless of visibility.
-        let model = message.into_model(Some(model_user), model_member);
+        let expiry =
+            revolt_database::AttachmentExpiry::for_message(db, &message, Some(&channel)).await;
+        let model = message.into_model(Some(model_user), model_member, expiry);
         EventV1::InteractionEphemeralMessage {
             message: model.clone(),
         }
@@ -298,7 +302,12 @@ pub async fn interaction_respond(
         )
         .await?;
 
-    Ok(Json(message.into_model(Some(model_user), model_member)))
+    let expiry = revolt_database::AttachmentExpiry::for_message(db, &message, Some(&channel)).await;
+    Ok(Json(message.into_model(
+        Some(model_user),
+        model_member,
+        expiry,
+    )))
 }
 
 #[cfg(test)]

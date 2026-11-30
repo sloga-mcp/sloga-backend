@@ -51,7 +51,8 @@ pub async fn fetch(
         return Err(create_error!(NotFound));
     }
 
-    Ok(Json(message.into_model(None, None)))
+    let expiry = revolt_database::AttachmentExpiry::for_message(db, &message, Some(&channel)).await;
+    Ok(Json(message.into_model(None, None, expiry)))
 }
 
 #[cfg(test)]

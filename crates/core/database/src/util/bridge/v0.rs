@@ -726,10 +726,14 @@ impl From<crate::File> for File {
             user_id: value.user_id,
             server_id: value.server_id,
             object_id: value.object_id,
+            // Only a message attachment has one; see `File::into_attachment`
+            expires_at: None,
         }
     }
 }
 
+// `expires_at` is output only: it is not read here, so a value a client
+// sent never reaches the stored file.
 impl From<File> for crate::File {
     fn from(value: File) -> crate::File {
         crate::File {
@@ -804,7 +808,18 @@ impl From<Metadata> for crate::Metadata {
 }
 
 impl crate::Message {
-    pub fn into_model(self, user: Option<User>, member: Option<Member>) -> Message {
+    /// Convert to the wire form.
+    ///
+    /// `expiry` decides the `expires_at` of this message's attachments and
+    /// of its forwarded snapshot's; build it with
+    /// [`crate::AttachmentExpiry::for_message`] (or `for_messages`) for
+    /// anything a client will render.
+    pub fn into_model(
+        self,
+        user: Option<User>,
+        member: Option<Member>,
+        expiry: crate::AttachmentExpiry,
+    ) -> Message {
         Message {
             id: self.id,
             nonce: self.nonce,
@@ -817,7 +832,7 @@ impl crate::Message {
             system: self.system.map(Into::into),
             attachments: self
                 .attachments
-                .map(|v| v.into_iter().map(|f| f.into()).collect()),
+                .map(|v| v.into_iter().map(|f| f.into_attachment(expiry)).collect()),
             edited: self.edited,
             embeds: self.embeds,
             mentions: self.mentions,
@@ -834,7 +849,7 @@ impl crate::Message {
             sticker_ids: self.sticker_ids,
             poll: self.poll,
             softres: self.softres,
-            forwarded: self.forwarded.map(Into::into),
+            forwarded: self.forwarded.map(|forwarded| forwarded.into_model(expiry)),
             crosspost: self.crosspost,
             encrypted: self.encrypted.map(Into::into),
         }
@@ -871,8 +886,11 @@ impl From<EncryptedPayload> for crate::EncryptedPayload {
     }
 }
 
-impl From<crate::ForwardedSnapshot> for ForwardedSnapshot {
-    fn from(value: crate::ForwardedSnapshot) -> Self {
+impl crate::ForwardedSnapshot {
+    /// Convert to the wire form. `expiry` is the context of the message
+    /// that carries this snapshot (the forwarder's, not the origin's).
+    pub fn into_model(self, expiry: crate::AttachmentExpiry) -> ForwardedSnapshot {
+        let value = self;
         ForwardedSnapshot {
             message_id: value.message_id,
             channel_id: value.channel_id,
@@ -882,15 +900,21 @@ impl From<crate::ForwardedSnapshot> for ForwardedSnapshot {
             attachments: value
                 .attachments
                 .into_iter()
-                .map(Into::into)
+                .map(|file| file.into_attachment(expiry))
                 .collect(),
             original_sent_at: value.original_sent_at,
         }
     }
 }
 
-impl From<crate::PartialMessage> for PartialMessage {
-    fn from(value: crate::PartialMessage) -> Self {
+impl crate::PartialMessage {
+    /// Convert to the wire form.
+    ///
+    /// A partial that carries `attachments` or `forwarded` takes the
+    /// context from [`crate::AttachmentExpiry::for_message`]; with
+    /// `none()` the update would erase the countdown on the files it lists.
+    pub fn into_model(self, expiry: crate::AttachmentExpiry) -> PartialMessage {
+        let value = self;
         PartialMessage {
             id: value.id,
             nonce: value.nonce,
@@ -903,7 +927,7 @@ impl From<crate::PartialMessage> for PartialMessage {
             system: value.system.map(Into::into),
             attachments: value
                 .attachments
-                .map(|v| v.into_iter().map(|f| f.into()).collect()),
+                .map(|v| v.into_iter().map(|f| f.into_attachment(expiry)).collect()),
             edited: value.edited,
             embeds: value.embeds,
             mentions: value.mentions,
@@ -920,7 +944,9 @@ impl From<crate::PartialMessage> for PartialMessage {
             sticker_ids: value.sticker_ids,
             poll: value.poll,
             softres: value.softres,
-            forwarded: value.forwarded.map(Into::into),
+            forwarded: value
+                .forwarded
+                .map(|forwarded| forwarded.into_model(expiry)),
             crosspost: value.crosspost,
             encrypted: value.encrypted.map(Into::into),
         }
@@ -1049,15 +1075,21 @@ impl crate::Snapshot {
                     leading_context,
                     message,
                 } => SnapshotContent::Message {
+                    // A report snapshot is a frozen copy for staff: no
+                    // deadline, and no lookup per snapshot
                     prior_context: prior_context
                         .into_iter()
-                        .map(|message| message.into_model(None, None))
+                        .map(|message| {
+                            message.into_model(None, None, crate::AttachmentExpiry::none())
+                        })
                         .collect(),
                     leading_context: leading_context
                         .into_iter()
-                        .map(|message| message.into_model(None, None))
+                        .map(|message| {
+                            message.into_model(None, None, crate::AttachmentExpiry::none())
+                        })
                         .collect(),
-                    message: message.into_model(None, None),
+                    message: message.into_model(None, None, crate::AttachmentExpiry::none()),
                 },
                 crate::SnapshotContent::Server(server) => SnapshotContent::Server(server.into()),
                 crate::SnapshotContent::User(user) => {

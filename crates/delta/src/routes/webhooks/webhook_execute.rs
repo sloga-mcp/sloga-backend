@@ -80,23 +80,25 @@ pub async fn webhook_execute(
         permissions.throw_if_lacking_channel_permission(ChannelPermission::React)?;
     }
 
-    Ok(Json(
-        Message::create_from_api(
-            db,
-            Some(amqp),
-            channel,
-            data,
-            v0::MessageAuthor::Webhook(&webhook.into()),
-            None,
-            None,
-            config().await.features.limits.default,
-            idempotency,
-            true,
-            true,
-        )
-        .await?
-        .into_model(None, None),
-    ))
+    let message = Message::create_from_api(
+        db,
+        Some(amqp),
+        channel,
+        data,
+        v0::MessageAuthor::Webhook(&webhook.into()),
+        None,
+        None,
+        config().await.features.limits.default,
+        idempotency,
+        true,
+        true,
+    )
+    .await?;
+
+    // The channel was handed to the send; it is read again only when the
+    // message holds a large file
+    let expiry = revolt_database::AttachmentExpiry::for_message(db, &message, None).await;
+    Ok(Json(message.into_model(None, None, expiry)))
 }
 
 #[cfg(test)]
