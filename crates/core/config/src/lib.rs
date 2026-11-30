@@ -1780,6 +1780,10 @@ pub struct AntispamFeatures {
     pub dm_dupe_pause: bool,
     /// Distinct non-friend DMs with the same text that trigger a flag
     pub dm_dupe_threshold: usize,
+    /// The same for accounts younger than `[features.passkeys]
+    /// noemail_guard_days` with no confirmed email (2 to `dm_dupe_threshold`;
+    /// read through `noemail_threshold()`)
+    pub dm_dupe_noemail_threshold: usize,
     /// How long a fingerprint is remembered per author
     pub dm_dupe_window_hours: u64,
     /// Normalized texts shorter than this are exempt (invite / link only)
@@ -1825,6 +1829,7 @@ impl Default for AntispamFeatures {
             dm_dupe_enabled: false,
             dm_dupe_pause: true,
             dm_dupe_threshold: 3,
+            dm_dupe_noemail_threshold: 2,
             dm_dupe_window_hours: 24,
             dm_dupe_min_chars: 30,
             dm_dupe_rearm_days: 30,
@@ -1850,6 +1855,14 @@ impl AntispamFeatures {
     /// Flag threshold, never below 2 (1 would flag every stranger DM)
     pub fn threshold(&self) -> usize {
         self.dm_dupe_threshold.max(2)
+    }
+
+    /// Flag threshold for an account younger than `[features.passkeys]
+    /// noemail_guard_days` with no confirmed email: never below 2 and never
+    /// above `threshold()`, so it is never looser than the normal threshold.
+    /// `threshold()` is at least 2, so the clamp cannot panic.
+    pub fn noemail_threshold(&self) -> usize {
+        self.dm_dupe_noemail_threshold.clamp(2, self.threshold())
     }
 
     /// Minimum normalized length, never below 10
@@ -2316,7 +2329,8 @@ impl E2EEFeatures {
 /// a key, keeps that part off. Prod sets it in Revolt.overrides.toml under
 /// an explicit `[features.passkeys]` header (env form
 /// `REVOLT__FEATURES__PASSKEYS__...`, double underscores), then RESTARTS
-/// delta.
+/// delta AND crond (crond's scheduled DMs run the copy-paste detector, which
+/// reads `noemail_guard_days`).
 #[derive(Deserialize, Debug, Clone)]
 pub struct PasskeyFeatures {
     /// Passkey sign-in, add/remove, and the passkey ticket factor
@@ -2360,6 +2374,11 @@ pub struct PasskeyFeatures {
     /// whatever `signup_without_email` and the hourly cap say
     #[serde(default = "PasskeyFeatures::default_signup_without_email_per_day")]
     pub signup_without_email_per_day: u32,
+
+    /// How many days an account without a confirmed email counts as new for
+    /// the no-email rules. Read through `noemail_guard_days()`, which caps it
+    #[serde(default = "PasskeyFeatures::default_noemail_guard_days")]
+    pub noemail_guard_days: u32,
 }
 
 impl Default for PasskeyFeatures {
@@ -2373,6 +2392,7 @@ impl Default for PasskeyFeatures {
             origins: Self::default_origins(),
             signup_without_email_per_hour: Self::default_signup_without_email_per_hour(),
             signup_without_email_per_day: Self::default_signup_without_email_per_day(),
+            noemail_guard_days: Self::default_noemail_guard_days(),
         }
     }
 }
@@ -2408,6 +2428,19 @@ impl PasskeyFeatures {
 
     fn default_signup_without_email_per_day() -> u32 {
         0
+    }
+
+    fn default_noemail_guard_days() -> u32 {
+        7
+    }
+
+    /// Days an account without a confirmed email counts as new, at most 365.
+    /// 0 switches off the new-account rules for such accounts (the lower
+    /// copy-paste DM threshold, `[features.antispam]
+    /// dm_dupe_noemail_threshold`, and the block on friend-request notes to
+    /// strangers). The welcome-server rule does not depend on it.
+    pub fn noemail_guard_days(&self) -> u32 {
+        self.noemail_guard_days.min(365)
     }
 
     /// Why `rp_id` / `origins` cannot be used, whatever `available` says;
@@ -3082,6 +3115,7 @@ mod antispam_config_tests {
     fn assert_defaults_except_enabled(antispam: &AntispamFeatures) {
         assert!(antispam.dm_dupe_pause);
         assert_eq!(antispam.dm_dupe_threshold, 3);
+        assert_eq!(antispam.dm_dupe_noemail_threshold, 2);
         assert_eq!(antispam.dm_dupe_window_hours, 24);
         assert_eq!(antispam.dm_dupe_min_chars, 30);
         assert_eq!(antispam.dm_dupe_rearm_days, 30);
@@ -3236,6 +3270,74 @@ mod antispam_config_tests {
         let antispam = AntispamFeatures::default();
         assert_eq!(antispam.threshold(), 3);
         assert_eq!(antispam.min_chars(), 30);
+    }
+
+    /// The no-email threshold stays within 2..=threshold(): 1 would flag
+    /// every stranger DM, and a new account is never held to a looser
+    /// threshold than an older one
+    #[test]
+    fn noemail_threshold_clamps_to_two_and_the_normal_threshold() {
+        assert_eq!(AntispamFeatures::default().noemail_threshold(), 2);
+
+        for (configured, expected) in [(0, 2), (1, 2), (2, 2), (3, 3), (9, 3)] {
+            let antispam = AntispamFeatures {
+                dm_dupe_threshold: 3,
+                dm_dupe_noemail_threshold: configured,
+                ..Default::default()
+            };
+            assert_eq!(
+                antispam.noemail_threshold(),
+                expected,
+                "dm_dupe_noemail_threshold={configured}"
+            );
+        }
+
+        // A misconfigured normal threshold (clamped up to 2) still bounds it
+        let antispam = AntispamFeatures {
+            dm_dupe_threshold: 0,
+            dm_dupe_noemail_threshold: 9,
+            ..Default::default()
+        };
+        assert_eq!(antispam.noemail_threshold(), 2);
+
+        // A raised normal threshold lets the no-email one rise with it
+        let antispam = AntispamFeatures {
+            dm_dupe_threshold: 6,
+            dm_dupe_noemail_threshold: 4,
+            ..Default::default()
+        };
+        assert_eq!(antispam.noemail_threshold(), 4);
+    }
+
+    /// The env form reaches the no-email threshold, and leaves the normal
+    /// one alone
+    #[test]
+    fn environment_override_reaches_the_noemail_threshold() {
+        let vars = HashMap::from([(
+            "REVOLT__FEATURES__ANTISPAM__DM_DUPE_NOEMAIL_THRESHOLD".to_owned(),
+            "3".to_owned(),
+        )]);
+
+        let settings: Settings = Config::builder()
+            .add_source(File::from_str(
+                include_str!("../Revolt.toml"),
+                FileFormat::Toml,
+            ))
+            .add_source(
+                Environment::with_prefix("REVOLT")
+                    .separator("__")
+                    .source(Some(vars)),
+            )
+            .build()
+            .expect("the config builds")
+            .try_deserialize()
+            .expect("the config deserializes");
+
+        let antispam = &settings.features.antispam;
+        assert_eq!(antispam.dm_dupe_noemail_threshold, 3);
+        assert_eq!(antispam.noemail_threshold(), 3);
+        assert_eq!(antispam.dm_dupe_threshold, 3);
+        assert!(!antispam.dm_dupe_enabled);
     }
 
     #[test]
@@ -3948,6 +4050,8 @@ mod passkey_features_tests {
         assert_eq!(passkeys.origins, ["https://app.sloga.gg"]);
         assert_eq!(passkeys.signup_without_email_per_hour, 0);
         assert_eq!(passkeys.signup_without_email_per_day, 0);
+        assert_eq!(passkeys.noemail_guard_days, 7);
+        assert_eq!(passkeys.noemail_guard_days(), 7);
     }
 
     #[test]
@@ -4114,6 +4218,72 @@ mod passkey_features_tests {
             .features
             .passkeys;
         assert!(passkeys.origins.is_empty());
+    }
+
+    /// The key alone is read, turns nothing on, and 0 (rules off) is kept
+    /// as 0
+    #[test]
+    fn noemail_guard_days_is_read_from_the_table() {
+        for (line, expected) in [
+            ("noemail_guard_days = 14", 14),
+            ("noemail_guard_days = 0", 0),
+        ] {
+            let toml = format!("{}\n{TABLE}{line}\n", embedded_without_the_table());
+            let passkeys = build(&toml, &[]).features.passkeys;
+            assert_eq!(passkeys.noemail_guard_days, expected, "{line}");
+            assert_eq!(passkeys.noemail_guard_days(), expected, "{line}");
+            assert!(!passkeys.available, "{line}");
+            assert!(!passkeys.signup_without_email, "{line}");
+            assert_eq!(passkeys.signup_without_email_per_hour, 0, "{line}");
+        }
+    }
+
+    /// The getter caps the days at 365 and passes the rest through
+    #[test]
+    fn noemail_guard_days_is_capped_at_a_year() {
+        for (configured, expected) in [
+            (0, 0),
+            (1, 1),
+            (7, 7),
+            (365, 365),
+            (366, 365),
+            (1000, 365),
+            (u32::MAX, 365),
+        ] {
+            let passkeys = PasskeyFeatures {
+                noemail_guard_days: configured,
+                ..Default::default()
+            };
+            assert_eq!(
+                passkeys.noemail_guard_days(),
+                expected,
+                "noemail_guard_days={configured}"
+            );
+        }
+    }
+
+    /// The documented environment form (double underscores), on the
+    /// embedded config and on one without the table
+    #[test]
+    fn the_noemail_guard_days_environment_override_is_read() {
+        let passkeys = build(
+            EMBEDDED,
+            &[("REVOLT__FEATURES__PASSKEYS__NOEMAIL_GUARD_DAYS", "1000")],
+        )
+        .features
+        .passkeys;
+        assert_eq!(passkeys.noemail_guard_days, 1000);
+        assert_eq!(passkeys.noemail_guard_days(), 365);
+        assert!(!passkeys.available);
+
+        let passkeys = build(
+            &embedded_without_the_table(),
+            &[("REVOLT__FEATURES__PASSKEYS__NOEMAIL_GUARD_DAYS", "0")],
+        )
+        .features
+        .passkeys;
+        assert_eq!(passkeys.noemail_guard_days(), 0);
+        assert_eq!(passkeys.rp_id, "app.sloga.gg");
     }
 }
 
