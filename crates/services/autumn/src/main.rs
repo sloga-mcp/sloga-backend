@@ -24,6 +24,7 @@ mod e2ee;
 pub mod exif;
 pub mod metadata;
 pub mod mime_type;
+mod protected_blobs;
 mod ratelimits;
 mod upload;
 mod utils;
@@ -62,7 +63,9 @@ async fn main() -> Result<(), std::io::Error> {
             upload::complete_upload,
             upload::abort_upload,
             e2ee::upload_blob,
-            e2ee::fetch_blob
+            e2ee::fetch_blob,
+            protected_blobs::upload_protected_blob,
+            protected_blobs::fetch_protected_blob
         ),
         components(
             schemas(
@@ -76,7 +79,9 @@ async fn main() -> Result<(), std::io::Error> {
                 upload::CreateUploadResponse,
                 upload::UploadSessionStatus,
                 e2ee::BlobUploadPayload,
-                e2ee::BlobUploadResponse
+                e2ee::BlobUploadResponse,
+                protected_blobs::ProtectedBlobUploadPayload,
+                protected_blobs::ProtectedBlobUploadResponse
             )
         ),
         tags(

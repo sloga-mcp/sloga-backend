@@ -8,9 +8,10 @@ pub use sanitize::{sanitize_image, ImageLimits, SanitizeError, SanitizedImage};
 
 use std::io::{BufRead, Read, Seek};
 
+use futures::{Stream, StreamExt};
 use image::DynamicImage;
 use revolt_config::{report_internal_error, Files, FilesLimit, FilesS3};
-use revolt_result::Result;
+use revolt_result::{create_error, Result};
 
 use tempfile::NamedTempFile;
 
@@ -147,6 +148,275 @@ pub async fn fetch_range_from_s3(
             .fetch_range(bucket_id, path, start, end_inclusive)
             .await
     )
+}
+
+/// Size of each part of a raw streamed upload
+///
+/// S3 requires every part except the last to be at least 5 MiB. One part,
+/// plus the chunk being read, is the most a raw streamed upload holds at a time.
+pub const RAW_STREAM_PART_SIZE: usize = 8 * 1024 * 1024;
+
+/// The storage calls a raw streamed upload makes
+#[async_trait::async_trait]
+trait RawUploadTarget: Send + Sync {
+    async fn create(&self, bucket_id: &str, path: &str) -> anyhow::Result<String>;
+
+    async fn put_part(
+        &self,
+        bucket_id: &str,
+        path: &str,
+        upload_id: &str,
+        part_number: i32,
+        body: Vec<u8>,
+    ) -> anyhow::Result<String>;
+
+    async fn complete(
+        &self,
+        bucket_id: &str,
+        path: &str,
+        upload_id: &str,
+        parts: &[(i32, String)],
+    ) -> anyhow::Result<()>;
+
+    async fn abort(&self, bucket_id: &str, path: &str, upload_id: &str) -> anyhow::Result<()>;
+
+    async fn delete(&self, bucket_id: &str, path: &str) -> anyhow::Result<()>;
+}
+
+#[async_trait::async_trait]
+impl RawUploadTarget for S3Storage<EncryptionKey> {
+    async fn create(&self, bucket_id: &str, path: &str) -> anyhow::Result<String> {
+        self.create_multipart(bucket_id, path).await
+    }
+
+    async fn put_part(
+        &self,
+        bucket_id: &str,
+        path: &str,
+        upload_id: &str,
+        part_number: i32,
+        body: Vec<u8>,
+    ) -> anyhow::Result<String> {
+        self.upload_part(bucket_id, path, upload_id, part_number, body)
+            .await
+    }
+
+    async fn complete(
+        &self,
+        bucket_id: &str,
+        path: &str,
+        upload_id: &str,
+        parts: &[(i32, String)],
+    ) -> anyhow::Result<()> {
+        self.complete_multipart(bucket_id, path, upload_id, parts)
+            .await
+    }
+
+    async fn abort(&self, bucket_id: &str, path: &str, upload_id: &str) -> anyhow::Result<()> {
+        self.abort_multipart(bucket_id, path, upload_id).await
+    }
+
+    async fn delete(&self, bucket_id: &str, path: &str) -> anyhow::Result<()> {
+        self.delete_file(bucket_id, path).await
+    }
+}
+
+/// Stream raw bytes into an object: no at-rest encryption, no whole-buffer read
+///
+/// The stream must yield exactly `declared_len` bytes, and `declared_len` must
+/// be within `max_len`. Bytes are counted as they arrive, so nothing past
+/// `declared_len` is buffered or sent on, and at most one part of
+/// [`RAW_STREAM_PART_SIZE`] bytes is held at a time.
+///
+/// - `FileTooSmall`: `declared_len` is 0, or the stream ended early
+/// - `FileTooLarge`: `declared_len` is over `max_len` (`max` = `max_len`), or
+///   the stream ran past `declared_len` (`max` = `declared_len`)
+/// - an `Err` from the stream is returned as it is
+/// - `InternalError`: the store failed
+///
+/// The object only appears once every byte has arrived. On any failure the
+/// upload is aborted, and the object is deleted if it may have been written,
+/// so nothing is left at `path`. `path` must not name an existing object.
+pub async fn upload_raw_stream_to_s3<S, B>(
+    bucket_id: &str,
+    path: &str,
+    stream: S,
+    declared_len: u64,
+    max_len: u64,
+) -> Result<()>
+where
+    S: Stream<Item = Result<B>>,
+    B: AsRef<[u8]>,
+{
+    upload_raw_stream(
+        &storage().await,
+        bucket_id,
+        path,
+        stream,
+        declared_len,
+        max_len,
+        RAW_STREAM_PART_SIZE,
+    )
+    .await
+}
+
+async fn upload_raw_stream<T, S, B>(
+    target: &T,
+    bucket_id: &str,
+    path: &str,
+    stream: S,
+    declared_len: u64,
+    max_len: u64,
+    part_size: usize,
+) -> Result<()>
+where
+    T: RawUploadTarget,
+    S: Stream<Item = Result<B>>,
+    B: AsRef<[u8]>,
+{
+    if declared_len == 0 {
+        return Err(create_error!(FileTooSmall));
+    }
+
+    if declared_len > max_len {
+        return Err(create_error!(FileTooLarge {
+            max: usize::try_from(max_len).unwrap_or(usize::MAX)
+        }));
+    }
+
+    let upload_id = report_internal_error!(target.create(bucket_id, path).await)?;
+
+    let parts = match send_raw_parts(
+        target,
+        bucket_id,
+        path,
+        &upload_id,
+        stream,
+        declared_len,
+        part_size,
+    )
+    .await
+    {
+        Ok(parts) => parts,
+        Err(error) => {
+            // Nothing was assembled, so dropping the parts is enough
+            abort_raw_upload(target, bucket_id, path, &upload_id).await;
+            return Err(error);
+        }
+    };
+
+    if let Err(error) =
+        report_internal_error!(target.complete(bucket_id, path, &upload_id, &parts).await)
+    {
+        // The store may have assembled the object before the call failed
+        abort_raw_upload(target, bucket_id, path, &upload_id).await;
+        if let Err(delete_error) = target.delete(bucket_id, path).await {
+            tracing::error!("failed to delete raw upload at {path} in {bucket_id}: {delete_error}");
+        }
+
+        return Err(error);
+    }
+
+    Ok(())
+}
+
+/// Read the stream into parts and send each one as it fills
+async fn send_raw_parts<T, S, B>(
+    target: &T,
+    bucket_id: &str,
+    path: &str,
+    upload_id: &str,
+    stream: S,
+    declared_len: u64,
+    part_size: usize,
+) -> Result<Vec<(i32, String)>>
+where
+    T: RawUploadTarget,
+    S: Stream<Item = Result<B>>,
+    B: AsRef<[u8]>,
+{
+    futures::pin_mut!(stream);
+
+    let mut parts: Vec<(i32, String)> = Vec::new();
+    let mut part = Vec::with_capacity(raw_part_capacity(declared_len, part_size));
+    let mut received: u64 = 0;
+    let mut sent: u64 = 0;
+
+    while let Some(chunk) = stream.next().await {
+        let chunk = chunk?;
+        let mut rest = chunk.as_ref();
+
+        // Checked before the chunk is kept: this is the size cap, as
+        // `declared_len` is already within `max_len`
+        received = received.saturating_add(rest.len() as u64);
+        if received > declared_len {
+            return Err(create_error!(FileTooLarge {
+                max: usize::try_from(declared_len).unwrap_or(usize::MAX)
+            }));
+        }
+
+        while !rest.is_empty() {
+            let take = usize::min(part_size - part.len(), rest.len());
+            part.extend_from_slice(&rest[..take]);
+            rest = &rest[take..];
+
+            if part.len() == part_size {
+                let body = std::mem::take(&mut part);
+                send_raw_part(target, bucket_id, path, upload_id, &mut parts, body).await?;
+
+                sent += part_size as u64;
+                part = Vec::with_capacity(raw_part_capacity(declared_len - sent, part_size));
+            }
+        }
+    }
+
+    if received < declared_len {
+        return Err(create_error!(FileTooSmall));
+    }
+
+    if !part.is_empty() {
+        send_raw_part(target, bucket_id, path, upload_id, &mut parts, part).await?;
+    }
+
+    Ok(parts)
+}
+
+/// Send one part and record its `(part_number, etag)`
+async fn send_raw_part<T: RawUploadTarget>(
+    target: &T,
+    bucket_id: &str,
+    path: &str,
+    upload_id: &str,
+    parts: &mut Vec<(i32, String)>,
+    body: Vec<u8>,
+) -> Result<()> {
+    // S3 part numbers are 1-based
+    let part_number = parts.len() as i32 + 1;
+    let e_tag = report_internal_error!(
+        target
+            .put_part(bucket_id, path, upload_id, part_number, body)
+            .await
+    )?;
+    parts.push((part_number, e_tag));
+
+    Ok(())
+}
+
+/// Abort a raw upload; a failure is logged, the caller keeps its own error
+async fn abort_raw_upload<T: RawUploadTarget>(
+    target: &T,
+    bucket_id: &str,
+    path: &str,
+    upload_id: &str,
+) {
+    if let Err(abort_error) = target.abort(bucket_id, path, upload_id).await {
+        tracing::error!("failed to abort raw upload at {path} in {bucket_id}: {abort_error}");
+    }
+}
+
+/// Buffer size for the next part: never more than is still expected
+fn raw_part_capacity(remaining: u64, part_size: usize) -> usize {
+    usize::try_from(remaining).map_or(part_size, |remaining| remaining.min(part_size))
 }
 
 /// Idempotently apply the abort-incomplete-multipart lifecycle rule to a bucket
@@ -344,4 +614,283 @@ pub fn is_valid_image<R: Read + BufRead + Seek>(reader: &mut R, mime: &str) -> b
 pub async fn create_thumbnail(image: DynamicImage, tag: &str) -> Vec<u8> {
     let media = MediaImpl::from_config().await;
     media.create_thumbnail(image, tag)
+}
+
+#[cfg(test)]
+mod raw_stream_tests {
+    use std::cell::Cell;
+    use std::collections::HashMap;
+    use std::sync::Mutex;
+
+    use futures::executor::block_on;
+    use futures::stream;
+    use revolt_result::{Error, ErrorType};
+
+    use super::*;
+
+    const BUCKET: &str = "bucket";
+    const PATH: &str = "e2ee_pc/channel/blob";
+
+    /// In-memory stand-in for the store's multipart calls
+    #[derive(Default)]
+    struct MemoryTarget {
+        state: Mutex<MemoryState>,
+    }
+
+    #[derive(Default)]
+    struct MemoryState {
+        open: HashMap<String, Vec<(i32, Vec<u8>)>>,
+        objects: HashMap<String, Vec<u8>>,
+        part_sizes: Vec<usize>,
+        creates: usize,
+        aborts: usize,
+        deletes: usize,
+        /// Refuse this part number
+        fail_part: Option<i32>,
+        /// Assemble the object, then report a failure
+        fail_complete: bool,
+    }
+
+    #[async_trait::async_trait]
+    impl RawUploadTarget for MemoryTarget {
+        async fn create(&self, _bucket_id: &str, _path: &str) -> anyhow::Result<String> {
+            let mut state = self.state.lock().unwrap();
+            state.creates += 1;
+            let upload_id = format!("upload-{}", state.creates);
+            state.open.insert(upload_id.clone(), Vec::new());
+            Ok(upload_id)
+        }
+
+        async fn put_part(
+            &self,
+            _bucket_id: &str,
+            _path: &str,
+            upload_id: &str,
+            part_number: i32,
+            body: Vec<u8>,
+        ) -> anyhow::Result<String> {
+            let mut state = self.state.lock().unwrap();
+            if state.fail_part == Some(part_number) {
+                anyhow::bail!("part {part_number} refused");
+            }
+
+            state.part_sizes.push(body.len());
+            state
+                .open
+                .get_mut(upload_id)
+                .ok_or_else(|| anyhow::anyhow!("no such upload"))?
+                .push((part_number, body));
+            Ok(format!("etag-{part_number}"))
+        }
+
+        async fn complete(
+            &self,
+            _bucket_id: &str,
+            path: &str,
+            upload_id: &str,
+            parts: &[(i32, String)],
+        ) -> anyhow::Result<()> {
+            let mut state = self.state.lock().unwrap();
+            let stored = state
+                .open
+                .remove(upload_id)
+                .ok_or_else(|| anyhow::anyhow!("no such upload"))?;
+
+            let mut object = Vec::new();
+            for (part_number, e_tag) in parts {
+                anyhow::ensure!(e_tag == &format!("etag-{part_number}"), "wrong etag");
+                let (_, body) = stored
+                    .iter()
+                    .find(|(stored_number, _)| stored_number == part_number)
+                    .ok_or_else(|| anyhow::anyhow!("no such part"))?;
+                object.extend_from_slice(body);
+            }
+            anyhow::ensure!(parts.len() == stored.len(), "part count differs");
+
+            state.objects.insert(path.to_owned(), object);
+            if state.fail_complete {
+                anyhow::bail!("complete timed out");
+            }
+
+            Ok(())
+        }
+
+        async fn abort(
+            &self,
+            _bucket_id: &str,
+            _path: &str,
+            upload_id: &str,
+        ) -> anyhow::Result<()> {
+            let mut state = self.state.lock().unwrap();
+            state.aborts += 1;
+            state.open.remove(upload_id);
+            Ok(())
+        }
+
+        async fn delete(&self, _bucket_id: &str, path: &str) -> anyhow::Result<()> {
+            let mut state = self.state.lock().unwrap();
+            state.deletes += 1;
+            state.objects.remove(path);
+            Ok(())
+        }
+    }
+
+    /// Run an upload with 4-byte parts; returns the result and how many
+    /// chunks were pulled from the stream
+    fn run(
+        target: &MemoryTarget,
+        chunks: Vec<Result<Vec<u8>>>,
+        declared_len: u64,
+        max_len: u64,
+    ) -> (Result<()>, usize) {
+        let pulled = Cell::new(0);
+        let chunks = stream::iter(chunks).inspect(|_| pulled.set(pulled.get() + 1));
+        let result = block_on(upload_raw_stream(
+            target,
+            BUCKET,
+            PATH,
+            chunks,
+            declared_len,
+            max_len,
+            4,
+        ));
+
+        (result, pulled.get())
+    }
+
+    fn ok_chunks(chunks: &[&[u8]]) -> Vec<Result<Vec<u8>>> {
+        chunks.iter().map(|chunk| Ok(chunk.to_vec())).collect()
+    }
+
+    fn error_type(result: Result<()>) -> ErrorType {
+        result.expect_err("upload should be refused").error_type
+    }
+
+    /// Nothing stored and no upload left open
+    fn assert_nothing_left(target: &MemoryTarget) {
+        let state = target.state.lock().unwrap();
+        assert!(state.objects.is_empty(), "an object was left behind");
+        assert!(state.open.is_empty(), "an upload was left open");
+    }
+
+    #[test]
+    fn exact_length_is_stored_part_by_part() {
+        let target = MemoryTarget::default();
+        let chunks = ok_chunks(&[b"a", b"", b"bcdefgh", b"ijk"]);
+
+        let (result, pulled) = run(&target, chunks, 11, 11);
+        result.unwrap();
+        assert_eq!(pulled, 4);
+
+        let state = target.state.lock().unwrap();
+        assert_eq!(state.objects.get(PATH).unwrap(), b"abcdefghijk");
+        assert_eq!(state.part_sizes, vec![4, 4, 3]);
+        assert!(state.open.is_empty());
+        assert_eq!((state.creates, state.aborts, state.deletes), (1, 0, 0));
+    }
+
+    #[test]
+    fn whole_parts_send_no_empty_tail() {
+        let target = MemoryTarget::default();
+
+        let (result, _) = run(&target, ok_chunks(&[b"abcdefgh"]), 8, 100);
+        result.unwrap();
+
+        let state = target.state.lock().unwrap();
+        assert_eq!(state.objects.get(PATH).unwrap(), b"abcdefgh");
+        assert_eq!(state.part_sizes, vec![4, 4]);
+    }
+
+    #[test]
+    fn overrun_stops_reading_and_leaves_nothing() {
+        let target = MemoryTarget::default();
+        // 4 + 3 = 7 bytes against a declared 6: refused at the second chunk
+        let chunks = ok_chunks(&[b"abcd", b"efg", b"hijkl", b"mnopq"]);
+
+        let (result, pulled) = run(&target, chunks, 6, 100);
+        assert!(matches!(
+            error_type(result),
+            ErrorType::FileTooLarge { max: 6 }
+        ));
+        assert_eq!(pulled, 2, "kept reading past the overrun");
+
+        assert_nothing_left(&target);
+        let state = target.state.lock().unwrap();
+        // The first part had gone out; the abort dropped it
+        assert_eq!(state.part_sizes, vec![4]);
+        assert_eq!((state.aborts, state.deletes), (1, 0));
+    }
+
+    #[test]
+    fn declared_length_over_the_cap_never_reaches_the_store() {
+        let target = MemoryTarget::default();
+
+        let (result, pulled) = run(&target, ok_chunks(&[b"abcd"]), 101, 100);
+        assert!(matches!(
+            error_type(result),
+            ErrorType::FileTooLarge { max: 100 }
+        ));
+        assert_eq!(pulled, 0);
+        assert_eq!(target.state.lock().unwrap().creates, 0);
+    }
+
+    #[test]
+    fn short_stream_is_refused_and_leaves_nothing() {
+        let target = MemoryTarget::default();
+
+        let (result, _) = run(&target, ok_chunks(&[b"abcd", b"efg"]), 10, 100);
+        assert!(matches!(error_type(result), ErrorType::FileTooSmall));
+
+        assert_nothing_left(&target);
+        assert_eq!(target.state.lock().unwrap().aborts, 1);
+    }
+
+    #[test]
+    fn empty_declared_length_never_reaches_the_store() {
+        let target = MemoryTarget::default();
+
+        let (result, pulled) = run(&target, ok_chunks(&[]), 0, 100);
+        assert!(matches!(error_type(result), ErrorType::FileTooSmall));
+        assert_eq!(pulled, 0);
+        assert_eq!(target.state.lock().unwrap().creates, 0);
+    }
+
+    #[test]
+    fn stream_error_is_returned_and_leaves_nothing() {
+        let target = MemoryTarget::default();
+        let failure: Error = create_error!(PayloadTooLarge);
+        let chunks = vec![Ok(b"abcd".to_vec()), Err(failure), Ok(b"ef".to_vec())];
+
+        let (result, pulled) = run(&target, chunks, 6, 100);
+        assert!(matches!(error_type(result), ErrorType::PayloadTooLarge));
+        assert_eq!(pulled, 2);
+
+        assert_nothing_left(&target);
+        assert_eq!(target.state.lock().unwrap().aborts, 1);
+    }
+
+    #[test]
+    fn failed_part_aborts_the_upload() {
+        let target = MemoryTarget::default();
+        target.state.lock().unwrap().fail_part = Some(2);
+
+        let (result, _) = run(&target, ok_chunks(&[b"abcdefghij"]), 10, 100);
+        assert!(matches!(error_type(result), ErrorType::InternalError));
+
+        assert_nothing_left(&target);
+        assert_eq!(target.state.lock().unwrap().aborts, 1);
+    }
+
+    #[test]
+    fn failed_complete_deletes_an_object_that_landed() {
+        let target = MemoryTarget::default();
+        target.state.lock().unwrap().fail_complete = true;
+
+        let (result, _) = run(&target, ok_chunks(&[b"abcdef"]), 6, 100);
+        assert!(matches!(error_type(result), ErrorType::InternalError));
+
+        assert_nothing_left(&target);
+        let state = target.state.lock().unwrap();
+        assert_eq!((state.aborts, state.deletes), (1, 1));
+    }
 }

@@ -103,3 +103,112 @@ async fn test_list_objects_with_and_without_prefix() {
 
     assert!(s3.list_objects(&bucket_id, None).await.unwrap().is_empty());
 }
+
+fn raw_chunks(
+    data: &[u8],
+    chunk_size: usize,
+) -> impl futures::Stream<Item = revolt_result::Result<Vec<u8>>> {
+    let chunks: Vec<revolt_result::Result<Vec<u8>>> = data
+        .chunks(chunk_size)
+        .map(|chunk| Ok(chunk.to_vec()))
+        .collect();
+    futures::stream::iter(chunks)
+}
+
+/// A raw streamed upload is stored byte for byte and reads back through the
+/// raw stream and range helpers. The payload is one byte over a part, so it
+/// takes the two-part path.
+#[tokio::test]
+async fn test_raw_stream_round_trip() {
+    use revolt_files::{
+        delete_from_s3, fetch_range_from_s3, fetch_stream_from_s3, object_exists_in_s3,
+        upload_raw_stream_to_s3, RAW_STREAM_PART_SIZE,
+    };
+
+    let s3 = S3Storage::from_config(EncryptionKey::from_config().await).await;
+    let bucket_id = uuid::Uuid::new_v4().to_string();
+    let path = "e2ee_pc/channel/blob";
+    s3.create_bucket(&bucket_id).await.unwrap();
+
+    let data: Vec<u8> = (0..RAW_STREAM_PART_SIZE + 1)
+        .map(|index| (index % 251) as u8)
+        .collect();
+    let len = data.len() as u64;
+
+    upload_raw_stream_to_s3(&bucket_id, path, raw_chunks(&data, 1_000_003), len, len)
+        .await
+        .unwrap();
+
+    let stored = fetch_stream_from_s3(&bucket_id, path)
+        .await
+        .unwrap()
+        .collect()
+        .await
+        .unwrap()
+        .into_bytes();
+    assert_eq!(stored.len(), data.len());
+    assert!(
+        stored[..] == data[..],
+        "stored bytes differ from the upload"
+    );
+
+    // A range across the part boundary
+    let start = RAW_STREAM_PART_SIZE - 10;
+    let range = fetch_range_from_s3(&bucket_id, path, start as u64, len - 1)
+        .await
+        .unwrap()
+        .collect()
+        .await
+        .unwrap()
+        .into_bytes();
+    assert!(range[..] == data[start..], "range differs from the upload");
+
+    delete_from_s3(&bucket_id, path).await.unwrap();
+    assert!(!object_exists_in_s3(&bucket_id, path).await.unwrap());
+}
+
+/// A refused raw upload leaves no object: overrun, short stream, over the cap
+#[tokio::test]
+async fn test_raw_stream_refusals_leave_nothing() {
+    use revolt_files::{object_exists_in_s3, upload_raw_stream_to_s3};
+    use revolt_result::ErrorType;
+
+    let s3 = S3Storage::from_config(EncryptionKey::from_config().await).await;
+    let bucket_id = uuid::Uuid::new_v4().to_string();
+    s3.create_bucket(&bucket_id).await.unwrap();
+
+    let data = vec![7u8; 1200];
+
+    // 1200 bytes against a declared 1000
+    let error = upload_raw_stream_to_s3(&bucket_id, "overrun", raw_chunks(&data, 600), 1000, 5000)
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        error.error_type,
+        ErrorType::FileTooLarge { max: 1000 }
+    ));
+    assert!(!object_exists_in_s3(&bucket_id, "overrun").await.unwrap());
+
+    // 1200 bytes against a declared 2000
+    let error = upload_raw_stream_to_s3(&bucket_id, "short", raw_chunks(&data, 600), 2000, 5000)
+        .await
+        .unwrap_err();
+    assert!(matches!(error.error_type, ErrorType::FileTooSmall));
+    assert!(!object_exists_in_s3(&bucket_id, "short").await.unwrap());
+
+    // Declared length over the cap
+    let error = upload_raw_stream_to_s3(&bucket_id, "capped", raw_chunks(&data, 600), 1200, 1000)
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        error.error_type,
+        ErrorType::FileTooLarge { max: 1000 }
+    ));
+    assert!(!object_exists_in_s3(&bucket_id, "capped").await.unwrap());
+
+    // Control: the same bucket does take an exact upload
+    upload_raw_stream_to_s3(&bucket_id, "exact", raw_chunks(&data, 600), 1200, 5000)
+        .await
+        .unwrap();
+    assert!(object_exists_in_s3(&bucket_id, "exact").await.unwrap());
+}

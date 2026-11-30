@@ -41,6 +41,7 @@ serde = { workspace = true }
 
 # Async runtime
 tokio = { workspace = true, features = ["full"] }
+futures = { workspace = true }
 
 # Logging
 tracing = { workspace = true }

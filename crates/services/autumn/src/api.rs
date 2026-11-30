@@ -110,6 +110,21 @@ pub async fn router() -> Router<AppState> {
                 .layer(DefaultBodyLimit::max(crate::e2ee::E2EE_BLOB_BODY_LIMIT)),
         )
         .route("/e2ee/:blob_id", get(crate::e2ee::fetch_blob))
+        // Protected channel blobs: the literal `protected` and `blobs`
+        // segments win over the tag routes below. The upload carries its own
+        // body limit, one blob plus multipart slack.
+        .route(
+            "/protected/:channel_id/blobs",
+            post(crate::protected_blobs::upload_protected_blob)
+                .options(options)
+                .layer(DefaultBodyLimit::max(
+                    crate::protected_blobs::PROTECTED_BLOB_BODY_LIMIT,
+                )),
+        )
+        .route(
+            "/protected/:channel_id/blobs/:blob_id",
+            get(crate::protected_blobs::fetch_protected_blob),
+        )
         // Take It Down evidence, reviewers only; static segments win over
         // the tag routes below
         .route("/takedown/evidence/:file_id", get(evidence::fetch_evidence))
@@ -1207,5 +1222,96 @@ async fn fetch_file(
             let data = retrieve_file_by_hash(&hash).await?;
             crate::download::serve_legacy_buffer(&hash, data, range)
         }
+    }
+}
+
+#[cfg(test)]
+mod router_tests {
+    use std::{net::SocketAddr, time::Duration};
+
+    use axum::{http::StatusCode, Router};
+    use revolt_database::Database;
+    use revolt_ratelimits::axum::RatelimitStorage;
+    use tokio::{
+        io::{AsyncReadExt, AsyncWriteExt},
+        net::{TcpListener, TcpStream},
+    };
+
+    use crate::{ratelimits::AutumnRatelimits, AppState};
+
+    /// Serve the real router on a loopback port. Building it panics if two
+    /// routes overlap, so every test here also covers that.
+    async fn serve() -> SocketAddr {
+        let app: Router = super::router().await.with_state(AppState {
+            database: Database::Reference(Default::default()),
+            ratelimit_storage: RatelimitStorage::new(AutumnRatelimits),
+        });
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let address = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app.into_make_service()).await });
+        address
+    }
+
+    /// Status of one request sent with no credentials and no body
+    async fn status(address: SocketAddr, method: &str, path: &str) -> StatusCode {
+        let exchange = async {
+            let mut stream = TcpStream::connect(address).await.unwrap();
+            let request = format!(
+                "{method} {path} HTTP/1.1\r\nHost: localhost\r\n\
+                 Content-Length: 0\r\nConnection: close\r\n\r\n"
+            );
+            stream.write_all(request.as_bytes()).await.unwrap();
+            let mut response = Vec::new();
+            let _ = stream.read_to_end(&mut response).await;
+            response
+        };
+        let response = tokio::time::timeout(Duration::from_secs(10), exchange)
+            .await
+            .expect("no response from the router");
+        let text = String::from_utf8_lossy(&response);
+        let code = text
+            .split(' ')
+            .nth(1)
+            .unwrap_or_else(|| panic!("{method} {path}: no status line in {text:?}"));
+        StatusCode::from_bytes(code.as_bytes()).unwrap()
+    }
+
+    /// Both protected blob paths reach their own handler: with no credentials
+    /// the handler's first extractor answers 401. Without the routes the
+    /// upload path falls to the tag routes (405) and the fetch path matches
+    /// nothing (404).
+    #[tokio::test]
+    async fn protected_blob_routes_resolve() {
+        let address = serve().await;
+
+        assert_eq!(
+            status(address, "POST", "/protected/01CHN/blobs").await,
+            StatusCode::UNAUTHORIZED
+        );
+        assert_eq!(
+            status(address, "GET", "/protected/01CHN/blobs/01BLOB").await,
+            StatusCode::UNAUTHORIZED
+        );
+    }
+
+    /// The literal segments win over `/:tag/:file_id/:file_name`: a method
+    /// the protected paths do not take is refused there, never handed to the
+    /// tag routes. The neighbouring E2EE blob route still resolves.
+    #[tokio::test]
+    async fn protected_blob_paths_do_not_fall_through() {
+        let address = serve().await;
+
+        assert_eq!(
+            status(address, "GET", "/protected/01CHN/blobs").await,
+            StatusCode::METHOD_NOT_ALLOWED
+        );
+        assert_eq!(
+            status(address, "POST", "/protected/01CHN/blobs/01BLOB").await,
+            StatusCode::METHOD_NOT_ALLOWED
+        );
+        assert_eq!(
+            status(address, "GET", "/e2ee/01BLOB").await,
+            StatusCode::UNAUTHORIZED
+        );
     }
 }
