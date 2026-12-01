@@ -2220,6 +2220,18 @@ impl Message {
                 .await?;
         }
 
+        // Cascade: a protected message's files are marked Deleted BEFORE the
+        // row goes, so a crash in between leaves marked blobs and never a
+        // live blob whose message is gone. The reconciler removes the
+        // objects. Gated on the field to keep ordinary deletes query-free.
+        if self.blob_ids.is_some() {
+            db.mark_protected_blobs_deleted_for_message(
+                &self.id,
+                crate::ProtectedBlobDeletedReason::MessageGone,
+            )
+            .await?;
+        }
+
         db.delete_message(&self.id).await?;
 
         EventV1::MessageDelete {
@@ -2233,11 +2245,26 @@ impl Message {
 
     /// Bulk delete messages
     pub async fn bulk_delete(db: &Database, channel: &str, ids: Vec<String>) -> Result<()> {
-        let valid_ids = db
+        let messages = db
             .fetch_messages_by_id(&ids)
             .await?
             .into_iter()
             .filter(|msg| msg.channel == channel)
+            .collect::<Vec<Message>>();
+
+        // Cascade: the files of the messages that carry any are marked
+        // Deleted BEFORE the rows go (see `Message::delete`). The rows are
+        // already in hand, so only those messages cost a write.
+        for message in messages.iter().filter(|msg| msg.blob_ids.is_some()) {
+            db.mark_protected_blobs_deleted_for_message(
+                &message.id,
+                crate::ProtectedBlobDeletedReason::MessageGone,
+            )
+            .await?;
+        }
+
+        let valid_ids = messages
+            .into_iter()
             .map(|msg| msg.id)
             .collect::<Vec<String>>();
 
@@ -4634,6 +4661,506 @@ mod encrypted_payload_tests {
                     "the stored row is untouched"
                 );
             }
+        });
+    }
+
+    /// Sending device of the 5.6 payload every `protected_message` carries
+    const FILES_DEVICE: &str = "ffeeddccbbaa99887766554433221100";
+    const FILES_OTHER_DEVICE: &str = "00112233445566778899aabbccddeeff";
+    /// Author of `protected_message`
+    const FILES_AUTHOR: &str = "01HZXBBBBBBBBBBBBBBBBBBBBB";
+    const FILES_OTHER_USER: &str = "01HZXCCCCCCCCCCCCCCCCCCCCC";
+    const FILES_OTHER_CHANNEL: &str = "01J9Z3K4M5N6P7Q8R9S0T1V2W7";
+    const FILE_SIZE: i64 = 1000;
+
+    /// A fresh reservation row
+    fn channel_blob(
+        channel_id: &str,
+        user_id: &str,
+        device_id: &str,
+    ) -> crate::ProtectedChannelBlob {
+        let id = Ulid::new().to_string();
+        let now = Timestamp::now_utc();
+        crate::ProtectedChannelBlob {
+            path: crate::ProtectedChannelBlob::object_path(channel_id, &id),
+            id,
+            channel_id: channel_id.to_string(),
+            server_id: SERVER.to_string(),
+            uploader_user_id: user_id.to_string(),
+            uploader_device_id: device_id.to_string(),
+            size: FILE_SIZE,
+            bucket_id: "attachments".to_string(),
+            chunked: false,
+            state: crate::ProtectedBlobState::Reserved,
+            message_id: None,
+            deleted_reason: None,
+            held: false,
+            created_at: now,
+            updated_at: now,
+        }
+    }
+
+    /// Reserve a blob; returns its id
+    async fn reserved_blob(
+        db: &Database,
+        channel_id: &str,
+        user_id: &str,
+        device_id: &str,
+    ) -> String {
+        let blob = channel_blob(channel_id, user_id, device_id);
+        db.insert_protected_blob_reserved(&blob, 1_000_000, 100)
+            .await
+            .expect("reserved blob");
+        blob.id
+    }
+
+    /// Reserve and upload a blob; returns its id
+    async fn uploaded_blob(
+        db: &Database,
+        channel_id: &str,
+        user_id: &str,
+        device_id: &str,
+    ) -> String {
+        let id = reserved_blob(db, channel_id, user_id, device_id).await;
+        db.mark_protected_blob_uploaded(&id)
+            .await
+            .expect("uploaded blob");
+        id
+    }
+
+    /// A blob `protected_message` may claim: its channel, author and device
+    async fn own_blob(db: &Database) -> String {
+        uploaded_blob(db, PROTECTED_CHANNEL, FILES_AUTHOR, FILES_DEVICE).await
+    }
+
+    /// State and message of the blob row, None when there is no such row
+    async fn blob_binding(
+        db: &Database,
+        channel_id: &str,
+        id: &str,
+    ) -> Option<(crate::ProtectedBlobState, Option<String>)> {
+        db.fetch_protected_blob(channel_id, id)
+            .await
+            .ok()
+            .map(|row| (row.state, row.message_id))
+    }
+
+    async fn assert_blob_attached(db: &Database, channel_id: &str, id: &str, message_id: &str) {
+        assert_eq!(
+            blob_binding(db, channel_id, id).await,
+            Some((
+                crate::ProtectedBlobState::Attached,
+                Some(message_id.to_string())
+            )),
+            "blob {id} is attached to {message_id}"
+        );
+    }
+
+    async fn assert_blob_unclaimed(db: &Database, id: &str) {
+        assert_eq!(
+            blob_binding(db, PROTECTED_CHANNEL, id).await,
+            Some((crate::ProtectedBlobState::Uploaded, None)),
+            "blob {id} is still uploaded and unattached"
+        );
+    }
+
+    async fn assert_blob_message_gone(db: &Database, channel_id: &str, id: &str) {
+        let row = db
+            .fetch_protected_blob(channel_id, id)
+            .await
+            .expect("blob row");
+        assert_eq!(row.state, crate::ProtectedBlobState::Deleted, "blob {id}");
+        assert_eq!(
+            row.deleted_reason,
+            Some(crate::ProtectedBlobDeletedReason::MessageGone),
+            "blob {id}"
+        );
+    }
+
+    async fn used_bytes(db: &Database, channel_id: &str) -> i64 {
+        let storage = db
+            .fetch_protected_storage(channel_id)
+            .await
+            .expect("storage counters");
+        assert_eq!(storage.reserved, 0);
+        storage.used
+    }
+
+    /// A protected message under a fresh id and nonce carrying `ids`
+    fn files_message(ids: &[String]) -> Message {
+        Message {
+            id: Ulid::new().to_string(),
+            nonce: Some(Ulid::new().to_string()),
+            blob_ids: Some(ids.to_vec()),
+            ..protected_message()
+        }
+    }
+
+    fn assert_blob_invalid(result: Result<()>, case: &str) -> String {
+        let error = result.expect_err(case);
+        assert!(
+            matches!(error.error_type, ErrorType::ProtectedBlobInvalid),
+            "{case}: expected ProtectedBlobInvalid, got {:?}",
+            error.error_type
+        );
+        format!("{:?}", error.error_type)
+    }
+
+    /// A test database has no replay index until one is built (Mongo); the
+    /// Reference driver checks the nonce itself
+    async fn ensure_nonce_index(db: &Database) {
+        match db {
+            Database::Reference(_) => {}
+            #[cfg(feature = "mongodb")]
+            Database::MongoDb(mongo) => {
+                mongo
+                    .db()
+                    .run_command(doc! {
+                        "createIndexes": "messages",
+                        "indexes": [crate::models::admin_migrations::protected_nonce_index()]
+                    })
+                    .await
+                    .expect("create the replay index");
+            }
+        }
+    }
+
+    /// B3: a message with `blob_ids` claims them in its own insert. Run
+    /// under REFERENCE and MONGODB.
+    #[tokio::test]
+    async fn insert_message_claims_its_blobs() {
+        database_test!(|db| async move {
+            db.insert_channel(&text_channel(PROTECTED_CHANNEL, true))
+                .await
+                .expect("protected channel");
+            let ids = vec![own_blob(&db).await, own_blob(&db).await];
+
+            let message = files_message(&ids);
+            db.insert_message(&message)
+                .await
+                .expect("a message with its own files");
+
+            let stored = db.fetch_message(&message.id).await.expect("stored");
+            assert_eq!(stored.blob_ids, Some(ids.clone()));
+            for id in &ids {
+                assert_blob_attached(&db, PROTECTED_CHANNEL, id, &message.id).await;
+            }
+            // A claim moves no bytes
+            assert_eq!(used_bytes(&db, PROTECTED_CHANNEL).await, 2 * FILE_SIZE);
+        });
+    }
+
+    /// B3: every claim miss refuses the insert with the one error, stores
+    /// no message, changes no blob and does not use up the nonce
+    #[tokio::test]
+    async fn insert_message_with_a_claim_miss_stores_nothing() {
+        database_test!(|db| async move {
+            ensure_nonce_index(&db).await;
+            db.insert_channel(&text_channel(PROTECTED_CHANNEL, true))
+                .await
+                .expect("protected channel");
+
+            let good = own_blob(&db).await;
+            let other_uploader =
+                uploaded_blob(&db, PROTECTED_CHANNEL, FILES_OTHER_USER, FILES_DEVICE).await;
+            let other_device =
+                uploaded_blob(&db, PROTECTED_CHANNEL, FILES_AUTHOR, FILES_OTHER_DEVICE).await;
+            let other_channel =
+                uploaded_blob(&db, FILES_OTHER_CHANNEL, FILES_AUTHOR, FILES_DEVICE).await;
+            let not_uploaded =
+                reserved_blob(&db, PROTECTED_CHANNEL, FILES_AUTHOR, FILES_DEVICE).await;
+            let deleted = own_blob(&db).await;
+            db.mark_protected_blob_deleted(&deleted, crate::ProtectedBlobDeletedReason::Aborted)
+                .await
+                .expect("deleted blob");
+            let attached = own_blob(&db).await;
+            let holder = files_message(std::slice::from_ref(&attached));
+            db.insert_message(&holder).await.expect("the holder");
+            let unknown = Ulid::new().to_string();
+
+            let cases: Vec<(&str, String, &str)> = vec![
+                ("other uploader", other_uploader, PROTECTED_CHANNEL),
+                ("other device", other_device, PROTECTED_CHANNEL),
+                ("other channel", other_channel, FILES_OTHER_CHANNEL),
+                ("not uploaded", not_uploaded, PROTECTED_CHANNEL),
+                ("deleted", deleted, PROTECTED_CHANNEL),
+                ("attached to another message", attached, PROTECTED_CHANNEL),
+                ("unknown id", unknown, PROTECTED_CHANNEL),
+            ];
+
+            // One nonce for every refused attempt: none of them may use it up
+            let nonce = Ulid::new().to_string();
+            let mut errors = HashSet::new();
+            for (case, bad, home) in &cases {
+                let before = blob_binding(&db, home, bad).await;
+                // Alone, and beside a good id: all or nothing
+                for ids in [vec![bad.clone()], vec![good.clone(), bad.clone()]] {
+                    let mut message = files_message(&ids);
+                    message.nonce = Some(nonce.clone());
+                    errors.insert(assert_blob_invalid(db.insert_message(&message).await, case));
+                    assert!(
+                        db.fetch_message(&message.id).await.is_err(),
+                        "{case}: no message is stored"
+                    );
+                }
+                assert_eq!(
+                    blob_binding(&db, home, bad).await,
+                    before,
+                    "{case}: the blob is untouched"
+                );
+                assert_blob_unclaimed(&db, &good).await;
+            }
+            assert_eq!(errors.len(), 1, "one indistinguishable error: {errors:?}");
+
+            let stored = db
+                .fetch_messages(channel_query(PROTECTED_CHANNEL))
+                .await
+                .expect("channel messages");
+            assert_eq!(
+                stored.iter().map(|m| m.id.as_str()).collect::<Vec<_>>(),
+                vec![holder.id.as_str()],
+                "only the holder is stored"
+            );
+
+            // The nonce is still free, and so is the good blob
+            let mut message = files_message(std::slice::from_ref(&good));
+            message.nonce = Some(nonce);
+            db.insert_message(&message)
+                .await
+                .expect("the nonce was not consumed");
+            assert_blob_attached(&db, PROTECTED_CHANNEL, &good, &message.id).await;
+        });
+    }
+
+    /// B3: the device a claim is checked against is the payload's sending
+    /// device, the one the send gate binds the session to
+    #[tokio::test]
+    async fn insert_message_refuses_a_blob_of_another_device() {
+        database_test!(|db| async move {
+            db.insert_channel(&text_channel(PROTECTED_CHANNEL, true))
+                .await
+                .expect("protected channel");
+            let blob =
+                uploaded_blob(&db, PROTECTED_CHANNEL, FILES_AUTHOR, FILES_OTHER_DEVICE).await;
+
+            let message = files_message(std::slice::from_ref(&blob));
+            assert_eq!(
+                message
+                    .encrypted
+                    .as_ref()
+                    .map(|payload| payload.sender_device_id.as_str()),
+                Some(FILES_DEVICE)
+            );
+            assert_blob_invalid(db.insert_message(&message).await, "other device");
+            assert!(db.fetch_message(&message.id).await.is_err());
+            assert_blob_unclaimed(&db, &blob).await;
+
+            // The same blob, sent from the device that uploaded it
+            let mut message = files_message(std::slice::from_ref(&blob));
+            if let Some(payload) = &mut message.encrypted {
+                payload.sender_device_id = FILES_OTHER_DEVICE.to_string();
+            }
+            db.insert_message(&message)
+                .await
+                .expect("the uploading device");
+            assert_blob_attached(&db, PROTECTED_CHANNEL, &blob, &message.id).await;
+        });
+    }
+
+    /// B3: a message without `blob_ids` touches no blob, protected or not
+    #[tokio::test]
+    async fn insert_message_without_blob_ids_leaves_blobs_alone() {
+        database_test!(|db| async move {
+            db.insert_channel(&text_channel(PROTECTED_CHANNEL, true))
+                .await
+                .expect("protected channel");
+            db.insert_channel(&text_channel(OPEN_CHANNEL, false))
+                .await
+                .expect("open channel");
+            let blob = own_blob(&db).await;
+            let version = db
+                .fetch_protected_storage(PROTECTED_CHANNEL)
+                .await
+                .expect("storage counters")
+                .version;
+
+            let message = protected_message();
+            assert_eq!(message.blob_ids, None);
+            db.insert_message(&message).await.expect("ciphertext row");
+            db.insert_message(&plaintext_message(
+                "01JA0000000000000000000P20",
+                OPEN_CHANNEL,
+            ))
+            .await
+            .expect("plaintext row");
+
+            assert_blob_unclaimed(&db, &blob).await;
+            assert_eq!(
+                db.fetch_protected_storage(PROTECTED_CHANNEL)
+                    .await
+                    .expect("storage counters")
+                    .version,
+                version
+            );
+        });
+    }
+
+    /// B3: a replayed nonce is `DuplicateNonce` with files as without, and
+    /// claims nothing: the stored message keeps its blobs, a fresh blob
+    /// stays free
+    #[tokio::test]
+    async fn a_replayed_nonce_with_blob_ids_is_a_duplicate_and_claims_nothing() {
+        database_test!(|db| async move {
+            ensure_nonce_index(&db).await;
+            db.insert_channel(&text_channel(PROTECTED_CHANNEL, true))
+                .await
+                .expect("protected channel");
+            let first = own_blob(&db).await;
+            let fresh = own_blob(&db).await;
+
+            let message = files_message(std::slice::from_ref(&first));
+            db.insert_message(&message).await.expect("the first send");
+
+            for ids in [vec![first.clone()], vec![fresh.clone()]] {
+                let mut retry = files_message(&ids);
+                retry.nonce = message.nonce.clone();
+                let error = db
+                    .insert_message(&retry)
+                    .await
+                    .expect_err("a replayed nonce");
+                assert!(
+                    matches!(error.error_type, ErrorType::DuplicateNonce),
+                    "expected DuplicateNonce, got {:?}",
+                    error.error_type
+                );
+                assert!(db.fetch_message(&retry.id).await.is_err());
+            }
+
+            assert_blob_attached(&db, PROTECTED_CHANNEL, &first, &message.id).await;
+            assert_blob_unclaimed(&db, &fresh).await;
+        });
+    }
+
+    /// B3: deleting a message marks its blobs `Deleted { MessageGone }` and
+    /// releases their bytes; other messages' blobs stay attached. A blob
+    /// already marked is left as it is and the delete still goes through.
+    #[tokio::test]
+    async fn delete_marks_the_blobs_of_the_message_deleted() {
+        database_test!(|db| async move {
+            db.insert_channel(&text_channel(PROTECTED_CHANNEL, true))
+                .await
+                .expect("protected channel");
+
+            let ids = vec![own_blob(&db).await, own_blob(&db).await];
+            let message = files_message(&ids);
+            db.insert_message(&message).await.expect("with files");
+            let kept_blob = own_blob(&db).await;
+            let kept = files_message(std::slice::from_ref(&kept_blob));
+            db.insert_message(&kept).await.expect("another message");
+            let free_blob = own_blob(&db).await;
+            assert_eq!(used_bytes(&db, PROTECTED_CHANNEL).await, 4 * FILE_SIZE);
+
+            message.clone().delete(&db).await.expect("delete");
+            assert!(db.fetch_message(&message.id).await.is_err());
+            for id in &ids {
+                assert_blob_message_gone(&db, PROTECTED_CHANNEL, id).await;
+            }
+            assert_blob_attached(&db, PROTECTED_CHANNEL, &kept_blob, &kept.id).await;
+            assert_blob_unclaimed(&db, &free_blob).await;
+            assert_eq!(used_bytes(&db, PROTECTED_CHANNEL).await, 2 * FILE_SIZE);
+
+            // Already marked (a delete that crashed after its mark): the
+            // retry marks nothing twice and removes the row
+            db.mark_protected_blobs_deleted_for_message(
+                &kept.id,
+                crate::ProtectedBlobDeletedReason::MessageGone,
+            )
+            .await
+            .expect("mark ahead of the delete");
+            assert_eq!(used_bytes(&db, PROTECTED_CHANNEL).await, FILE_SIZE);
+            kept.clone().delete(&db).await.expect("delete after the mark");
+            assert!(db.fetch_message(&kept.id).await.is_err());
+            assert_blob_message_gone(&db, PROTECTED_CHANNEL, &kept_blob).await;
+            assert_eq!(used_bytes(&db, PROTECTED_CHANNEL).await, FILE_SIZE);
+
+            // A message without files deletes as before
+            let plain = protected_message();
+            db.insert_message(&plain).await.expect("ciphertext row");
+            plain.clone().delete(&db).await.expect("delete");
+            assert_blob_unclaimed(&db, &free_blob).await;
+        });
+    }
+
+    /// B3: a bulk delete marks the blobs of exactly the messages it removes
+    #[tokio::test]
+    async fn bulk_delete_marks_the_blobs_of_the_deleted_messages() {
+        database_test!(|db| async move {
+            db.insert_channel(&text_channel(PROTECTED_CHANNEL, true))
+                .await
+                .expect("protected channel");
+            db.insert_channel(&text_channel(FILES_OTHER_CHANNEL, true))
+                .await
+                .expect("another protected channel");
+
+            let first_ids = vec![own_blob(&db).await, own_blob(&db).await];
+            let first = files_message(&first_ids);
+            let second_blob = own_blob(&db).await;
+            let second = files_message(std::slice::from_ref(&second_blob));
+            let bare = Message {
+                id: Ulid::new().to_string(),
+                nonce: Some(Ulid::new().to_string()),
+                ..protected_message()
+            };
+            // Not in the list
+            let kept_blob = own_blob(&db).await;
+            let kept = files_message(std::slice::from_ref(&kept_blob));
+            // In the list, but a message of another channel
+            let foreign_blob =
+                uploaded_blob(&db, FILES_OTHER_CHANNEL, FILES_AUTHOR, FILES_DEVICE).await;
+            let foreign = Message {
+                channel: FILES_OTHER_CHANNEL.to_string(),
+                ..files_message(std::slice::from_ref(&foreign_blob))
+            };
+            for message in [&first, &second, &bare, &kept, &foreign] {
+                db.insert_message(message).await.expect("message");
+            }
+            // Marked ahead of the delete: left as it is
+            db.mark_protected_blobs_deleted_for_message(
+                &second.id,
+                crate::ProtectedBlobDeletedReason::MessageGone,
+            )
+            .await
+            .expect("mark ahead of the delete");
+
+            Message::bulk_delete(
+                &db,
+                PROTECTED_CHANNEL,
+                vec![
+                    first.id.clone(),
+                    second.id.clone(),
+                    bare.id.clone(),
+                    foreign.id.clone(),
+                ],
+            )
+            .await
+            .expect("bulk delete");
+
+            for message in [&first, &second, &bare] {
+                assert!(db.fetch_message(&message.id).await.is_err());
+            }
+            for id in first_ids.iter().chain([&second_blob]) {
+                assert_blob_message_gone(&db, PROTECTED_CHANNEL, id).await;
+            }
+
+            db.fetch_message(&kept.id).await.expect("not in the list");
+            assert_blob_attached(&db, PROTECTED_CHANNEL, &kept_blob, &kept.id).await;
+            assert_eq!(used_bytes(&db, PROTECTED_CHANNEL).await, FILE_SIZE);
+
+            db.fetch_message(&foreign.id)
+                .await
+                .expect("another channel's message");
+            assert_blob_attached(&db, FILES_OTHER_CHANNEL, &foreign_blob, &foreign.id).await;
+            assert_eq!(used_bytes(&db, FILES_OTHER_CHANNEL).await, FILE_SIZE);
         });
     }
 

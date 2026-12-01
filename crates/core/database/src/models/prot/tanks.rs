@@ -3006,6 +3006,52 @@ mod tests {
         });
     }
 
+    /// A fresh reservation of `size` bytes in `channel_id`, by A's device
+    fn channel_blob(channel_id: &str, size: i64) -> crate::ProtectedChannelBlob {
+        let id = nonce();
+        let now = Timestamp::now_utc();
+        crate::ProtectedChannelBlob {
+            path: crate::ProtectedChannelBlob::object_path(channel_id, &id),
+            id,
+            channel_id: channel_id.to_string(),
+            server_id: SERVER.to_string(),
+            uploader_user_id: A.to_string(),
+            uploader_device_id: OWNER_DEVICE.to_string(),
+            size,
+            bucket_id: "attachments".to_string(),
+            chunked: false,
+            state: crate::ProtectedBlobState::Reserved,
+            message_id: None,
+            deleted_reason: None,
+            held: false,
+            created_at: now,
+            updated_at: now,
+        }
+    }
+
+    /// Reserve and upload a blob of `size` bytes in `channel_id`; its id
+    async fn uploaded_blob(db: &Database, channel_id: &str, size: i64) -> String {
+        let blob = channel_blob(channel_id, size);
+        db.insert_protected_blob_reserved(&blob, 1_000_000, 100)
+            .await
+            .unwrap();
+        db.mark_protected_blob_uploaded(&blob.id).await.unwrap();
+        blob.id
+    }
+
+    /// An uploaded blob claimed by `message_id`; its id
+    async fn attached_blob(db: &Database, channel_id: &str, size: i64, message_id: &str) -> String {
+        let id = uploaded_blob(db, channel_id, size).await;
+        db.claim_protected_blobs(channel_id, A, OWNER_DEVICE, message_id, &[id.clone()])
+            .await
+            .unwrap();
+        id
+    }
+
+    async fn blob_row(db: &Database, channel_id: &str, id: &str) -> crate::ProtectedChannelBlob {
+        db.fetch_protected_blob(channel_id, id).await.unwrap()
+    }
+
     /// Text-plane rows written directly (their own routes need a full MLS
     /// handshake); `kind` decides the group's plane
     async fn insert_group_rows(
@@ -3190,6 +3236,12 @@ mod tests {
                 ),
                 (3, 2, 1, 1, 1)
             );
+            // No blobs: none marked, and no storage document appears
+            assert_eq!(counts.blobs, 0);
+            assert_eq!(
+                db.fetch_protected_storage(CHANNEL).await.unwrap(),
+                crate::ProtectedChannelStorage::empty(CHANNEL)
+            );
 
             // Kept: the flag, the tombstone, the seats, the list, the Call
             // plane and every other channel's messages
@@ -3217,6 +3269,108 @@ mod tests {
                 ),
                 (0, 0, 0, 0, 0)
             );
+        });
+    }
+
+    /// S3: the purge marks the channel's live blobs `Deleted { Purged }` and
+    /// releases their bytes; a second pass marks none and releases nothing
+    #[tokio::test]
+    async fn purge_marks_the_channels_live_blobs_purged_and_counts_them() {
+        database_test!(|db| async move {
+            setup(&db).await;
+            let rules = rules();
+            let tank = frozen_tank(&db, &rules).await;
+
+            let message = ciphertext_message(CHANNEL, A, 1);
+            db.insert_message(&message).await.unwrap();
+            let attached = attached_blob(&db, CHANNEL, 50, &message.id).await;
+            let loose = uploaded_blob(&db, CHANNEL, 300).await;
+            let pending = channel_blob(CHANNEL, 7);
+            db.insert_protected_blob_reserved(&pending, 1_000_000, 100)
+                .await
+                .unwrap();
+            let elsewhere = uploaded_blob(&db, CHANNEL_2, 5).await;
+            let storage = db.fetch_protected_storage(CHANNEL).await.unwrap();
+            assert_eq!((storage.used, storage.reserved), (350, 7));
+
+            db.begin_prot_settlement(&tank.id, ProtSettleCause::Expiry, at(36, 1))
+                .await
+                .unwrap();
+            db.settle_prot_tank(&tank.id, at(36, 2)).await.unwrap();
+
+            let counts = db.purge_protected_channel_content(CHANNEL).await.unwrap();
+            assert_eq!((counts.blobs, counts.messages), (3, 1));
+            for id in [&attached, &loose, &pending.id] {
+                let row = blob_row(&db, CHANNEL, id).await;
+                assert_eq!(row.state, crate::ProtectedBlobState::Deleted, "{id}");
+                assert_eq!(
+                    row.deleted_reason,
+                    Some(crate::ProtectedBlobDeletedReason::Purged),
+                    "{id}"
+                );
+            }
+            let released = db.fetch_protected_storage(CHANNEL).await.unwrap();
+            assert_eq!((released.used, released.reserved), (0, 0));
+
+            // Another channel's blob and bytes are untouched
+            assert_eq!(
+                blob_row(&db, CHANNEL_2, &elsewhere).await.state,
+                crate::ProtectedBlobState::Uploaded
+            );
+            assert_eq!(
+                db.fetch_protected_storage(CHANNEL_2).await.unwrap().used,
+                5
+            );
+
+            // The second pass marks nothing and does not release twice
+            let counts = db.purge_protected_channel_content(CHANNEL).await.unwrap();
+            assert_eq!((counts.blobs, counts.messages), (0, 0));
+            assert_eq!(
+                db.fetch_protected_storage(CHANNEL).await.unwrap(),
+                released
+            );
+        });
+    }
+
+    /// S3: a purge refused for want of a Deleted tombstone marks no blob
+    #[tokio::test]
+    async fn refused_purge_marks_no_blobs() {
+        database_test!(|db| async move {
+            setup(&db).await;
+            let rules = rules();
+            insert_server(&db, SERVER).await;
+            launched(
+                &db,
+                SERVER,
+                CHANNEL,
+                10,
+                &[(A, 600), (B, 600)],
+                at(0, 13),
+                &rules,
+            )
+            .await;
+            let message = ciphertext_message(CHANNEL, OWNER, 1);
+            db.insert_message(&message).await.unwrap();
+            let attached = attached_blob(&db, CHANNEL, 50, &message.id).await;
+            let loose = uploaded_blob(&db, CHANNEL, 300).await;
+            let storage = db.fetch_protected_storage(CHANNEL).await.unwrap();
+            assert_eq!((storage.used, storage.reserved), (350, 0));
+
+            let refused = db.purge_protected_channel_content(CHANNEL).await;
+            assert!(is_error(&refused, "InvalidOperation"), "{refused:?}");
+
+            let row = blob_row(&db, CHANNEL, &attached).await;
+            assert_eq!(
+                (row.state, row.deleted_reason),
+                (crate::ProtectedBlobState::Attached, None)
+            );
+            let row = blob_row(&db, CHANNEL, &loose).await;
+            assert_eq!(
+                (row.state, row.deleted_reason),
+                (crate::ProtectedBlobState::Uploaded, None)
+            );
+            assert_eq!(db.fetch_protected_storage(CHANNEL).await.unwrap(), storage);
+            assert!(db.fetch_message(&message.id).await.is_ok());
         });
     }
 

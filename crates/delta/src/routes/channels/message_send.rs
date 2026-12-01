@@ -8,7 +8,7 @@ use revolt_database::{
     util::antispam, util::e2ee_only, util::idempotency::IdempotencyKey, util::reference::Reference,
     Database, User,
 };
-use revolt_database::{validate_protected_send, MlsGroupKind, Session};
+use revolt_database::{validate_protected_send_with, MlsGroupKind, Session};
 use revolt_database::{Channel, Interactions, Message, Referral, ReferralActivity, AMQP};
 use revolt_models::v0;
 use revolt_permissions::PermissionQuery;
@@ -159,8 +159,9 @@ pub async fn message_send(
         permissions.throw_if_lacking_channel_permission(ChannelPermission::SendEmbeds)?;
     }
 
-    // Check permissions for files
-    if data.attachments.as_ref().is_some_and(|v| !v.is_empty()) {
+    // Check permissions for files: plain attachments, or the files of a
+    // protected channel (`blob_ids`, S3)
+    if data.attachments.as_ref().is_some_and(|v| !v.is_empty()) || data.blob_ids.is_some() {
         permissions.throw_if_lacking_channel_permission(ChannelPermission::UploadFiles)?;
     }
 
@@ -300,7 +301,8 @@ fn resecuring(reason: &str) -> Error {
 }
 
 /// The protected-channel send checks of design 7.3, steps 0 to 7, in that
-/// order. Slowmode (step 8) and `create_from_api` follow in the route.
+/// order. The `UploadFiles` check for `blob_ids`, slowmode (step 8) and
+/// `create_from_api` follow in the route.
 async fn check_protected_send(
     db: &Database,
     user: &User,
@@ -322,7 +324,15 @@ async fn check_protected_send(
     }
 
     let author: v0::User = user.clone().into(db, Some(user)).await;
-    validate_protected_send(true, &v0::MessageAuthor::User(&author), data, false)?;
+    // `blob_ids` (S3) passes the allowlist only while the rollout gate is on
+    let attachments_enabled = config().await.features.protected_channels.attachments;
+    validate_protected_send_with(
+        true,
+        &v0::MessageAuthor::User(&author),
+        data,
+        false,
+        attachments_enabled,
+    )?;
     let Some(encrypted) = &data.encrypted else {
         // Unreachable: the allowlist refuses a send without a payload
         return Err(create_error!(ChannelProtected));
@@ -2214,14 +2224,17 @@ mod protected_tests {
     use iso8601_timestamp::Timestamp;
     use revolt_database::{
         Bot, Channel, MessageFilter, MessageQuery, MessageTimePeriod, MlsCommit, MlsCommitOutcome,
-        MlsGroup, MlsMemberDevice, PartialChannel, Session, User,
+        MlsGroup, MlsMemberDevice, PartialChannel, ProtectedBlobState, ProtectedChannelBlob,
+        Session, User,
     };
     use revolt_models::v0;
     use revolt_permissions::{ChannelPermission, OverrideField};
+    use revolt_result::ErrorType;
     use rocket::http::{ContentType, Header, Status};
     use serde_json::{json, Value};
     use ulid::Ulid;
 
+    use super::{check_protected_send, IdempotencyHeader};
     use crate::routes::mls::text::text_group_id;
     use crate::util::test::{ProtectedChannel, TestE2EEDevice, TestHarness, MEMBER_DEVICE_SEED};
 
@@ -3368,5 +3381,414 @@ mod protected_tests {
             "InSlowmode",
             "the second accepted send",
         );
+    }
+
+    // S3 channel files (`blob_ids`). The rollout gate is
+    // `[features.protected_channels] attachments`, off in the test config.
+
+    async fn attachments_on() {
+        revolt_config::overwrite_config(|settings| {
+            settings.features.protected_channels.attachments = true;
+        })
+        .await;
+    }
+
+    fn with_blobs(mut body: Value, ids: &[String]) -> Value {
+        body["blob_ids"] = json!(ids);
+        body
+    }
+
+    fn new_ids(count: usize) -> Vec<String> {
+        (0..count).map(|_| Ulid::new().to_string()).collect()
+    }
+
+    /// An `Uploaded` file of the protected channel from `device`, written
+    /// through the database primitives. Returns its id.
+    async fn uploaded_blob(
+        harness: &TestHarness,
+        protected: &ProtectedChannel,
+        device: &TestE2EEDevice,
+    ) -> String {
+        let id = Ulid::new().to_string();
+        let channel_id = protected.channel.id();
+        let now = Timestamp::now_utc();
+        let blob = ProtectedChannelBlob {
+            path: ProtectedChannelBlob::object_path(channel_id, &id),
+            id: id.clone(),
+            channel_id: channel_id.to_string(),
+            server_id: protected.server.id.clone(),
+            uploader_user_id: device.user_id.clone(),
+            uploader_device_id: device.device_id.clone(),
+            size: 64,
+            bucket_id: "attachments".to_string(),
+            chunked: false,
+            state: ProtectedBlobState::Reserved,
+            message_id: None,
+            deleted_reason: None,
+            held: false,
+            created_at: now,
+            updated_at: now,
+        };
+        harness
+            .db
+            .insert_protected_blob_reserved(&blob, 1_000_000, 100)
+            .await
+            .expect("the reservation");
+        harness
+            .db
+            .mark_protected_blob_uploaded(&id)
+            .await
+            .expect("the upload");
+        id
+    }
+
+    async fn deny_upload(harness: &TestHarness, channel: &Channel) {
+        channel
+            .clone()
+            .update(
+                &harness.db,
+                PartialChannel {
+                    default_permissions: Some(OverrideField {
+                        a: 0,
+                        d: ChannelPermission::UploadFiles as i64,
+                    }),
+                    ..Default::default()
+                },
+                vec![],
+            )
+            .await
+            .expect("deny upload");
+    }
+
+    async fn stored_in(harness: &TestHarness, channel_id: &str) -> usize {
+        harness
+            .db
+            .fetch_messages(MessageQuery {
+                limit: Some(10),
+                filter: MessageFilter {
+                    channel: Some(channel_id.to_string()),
+                    ..Default::default()
+                },
+                time_period: MessageTimePeriod::Absolute {
+                    before: None,
+                    after: None,
+                    sort: None,
+                },
+            })
+            .await
+            .expect("the channel's messages")
+            .len()
+    }
+
+    /// `check_protected_send` alone for `body`, with no `Idempotency-Key`:
+    /// the 7.3 checks without the route around them or the insert after
+    async fn gate(
+        harness: &TestHarness,
+        user: &User,
+        session: &Session,
+        channel: &Channel,
+        body: &Value,
+    ) -> revolt_result::Result<()> {
+        let data: v0::DataMessageSend =
+            serde_json::from_value(body.clone()).expect("a send body");
+        check_protected_send(
+            &harness.db,
+            user,
+            Some(session),
+            channel,
+            &data,
+            &IdempotencyHeader { present: false },
+        )
+        .await
+    }
+
+    fn assert_gate_refuses(result: revolt_result::Result<()>, refused: &str, case: &str) {
+        match result {
+            Ok(()) => panic!("{case}: the gate let the send through"),
+            Err(error) => assert!(
+                matches!(
+                    &error.error_type,
+                    ErrorType::ProtectedFieldRefused { field } if field == refused
+                ),
+                "{case}: {:?}",
+                error.error_type
+            ),
+        }
+    }
+
+    fn assert_missing_upload(answer: &(Status, Value), case: &str) {
+        assert_refused(answer, Status::Forbidden, "MissingPermission", case);
+        assert_eq!(answer.1["permission"], "UploadFiles", "{case}: {}", answer.1);
+    }
+
+    /// Flag on: a seated member's `blob_ids` pass every 7.3 check. The gate
+    /// alone, so this holds whatever the insert then does with the ids.
+    #[test]
+    fn protected_send_blob_ids_pass_the_gate_with_attachments_on() {
+        crate::util::test::rt().block_on(async {
+            attachments_on().await;
+            Box::pin(protected_send_blob_ids_pass_the_gate_with_attachments_on_case()).await
+        })
+    }
+
+    async fn protected_send_blob_ids_pass_the_gate_with_attachments_on_case() {
+        let f = fixture().await;
+        let h = &f.harness;
+        let channel = &f.protected.channel;
+        let valid = || encrypted_send(f.member_device.encrypted_payload(&f.group));
+
+        for count in [1, 5] {
+            let body = with_blobs(valid(), &new_ids(count));
+            let result = gate(h, &f.member, &f.member_session, channel, &body).await;
+            assert!(
+                result.is_ok(),
+                "{count} ids: {:?}",
+                result.err().map(|error| error.error_type)
+            );
+        }
+
+        // The shape check and the rest of the allowlist still answer
+        let empty = with_blobs(valid(), &[]);
+        assert_gate_refuses(
+            gate(h, &f.member, &f.member_session, channel, &empty).await,
+            "blob_ids",
+            "an empty list",
+        );
+        let mut with_content = with_blobs(valid(), &new_ids(1));
+        with_content["content"] = json!("x");
+        assert_gate_refuses(
+            gate(h, &f.member, &f.member_session, channel, &with_content).await,
+            "content",
+            "content beside the ids",
+        );
+    }
+
+    /// Flag on, through the route: a file the sending device uploaded rides
+    /// the send and is stored on the message
+    #[test]
+    fn protected_send_with_an_uploaded_blob_is_stored() {
+        crate::util::test::rt().block_on(async {
+            attachments_on().await;
+            Box::pin(protected_send_with_an_uploaded_blob_is_stored_case()).await
+        })
+    }
+
+    async fn protected_send_with_an_uploaded_blob_is_stored_case() {
+        let f = fixture().await;
+        let h = &f.harness;
+        let blob = uploaded_blob(h, &f.protected, &f.member_device).await;
+        let body = with_blobs(
+            encrypted_send(f.member_device.encrypted_payload(&f.group)),
+            std::slice::from_ref(&blob),
+        );
+
+        let answer = send(
+            h,
+            session_auth(&f.member_session),
+            f.protected.channel.id(),
+            &body,
+            false,
+        )
+        .await;
+        assert_sent(&answer, "a send with one file");
+        let message =
+            h.db.fetch_message(answer.1["_id"].as_str().expect("an id"))
+                .await
+                .expect("the stored message");
+        assert!(message.encrypted.is_some());
+        assert_eq!(message.blob_ids, Some(vec![blob]));
+    }
+
+    /// Flag off: `blob_ids` is refused at the allowlist (step 1), before the
+    /// seat and before the files permission, and nothing is stored
+    #[test]
+    fn protected_send_blob_ids_refused_with_attachments_off() {
+        crate::util::test::rt().block_on(Box::pin(
+            protected_send_blob_ids_refused_with_attachments_off_case(),
+        ))
+    }
+
+    async fn protected_send_blob_ids_refused_with_attachments_off_case() {
+        let f = fixture().await;
+        let h = &f.harness;
+        let channel_id = f.protected.channel.id();
+        let member = session_auth(&f.member_session);
+        let blob = uploaded_blob(h, &f.protected, &f.member_device).await;
+        let ids = std::slice::from_ref(&blob);
+        let body = with_blobs(
+            encrypted_send(f.member_device.encrypted_payload(&f.group)),
+            ids,
+        );
+
+        assert_gate_refuses(
+            gate(h, &f.member, &f.member_session, &f.protected.channel, &body).await,
+            "blob_ids",
+            "the gate",
+        );
+        assert_field(
+            &send(h, member.clone(), channel_id, &body, false).await,
+            "blob_ids",
+            "a seated member",
+        );
+
+        // Before the seat
+        let unseated = with_blobs(
+            encrypted_send(f.outsider_device.encrypted_payload(&f.group)),
+            ids,
+        );
+        assert_field(
+            &send(
+                h,
+                session_auth(&f.outsider_session),
+                channel_id,
+                &unseated,
+                false,
+            )
+            .await,
+            "blob_ids",
+            "unseated",
+        );
+
+        // Before the files permission
+        deny_upload(h, &f.protected.channel).await;
+        assert_field(
+            &send(h, member, channel_id, &body, false).await,
+            "blob_ids",
+            "no UploadFiles",
+        );
+
+        assert_eq!(stored_in(h, channel_id).await, 0);
+    }
+
+    /// Flag on: `blob_ids` needs `UploadFiles`, checked after the protected
+    /// checks; a send without files does not need it
+    #[test]
+    fn protected_send_blob_ids_need_upload_files() {
+        crate::util::test::rt().block_on(async {
+            attachments_on().await;
+            Box::pin(protected_send_blob_ids_need_upload_files_case()).await
+        })
+    }
+
+    async fn protected_send_blob_ids_need_upload_files_case() {
+        let f = fixture().await;
+        let h = &f.harness;
+        let channel_id = f.protected.channel.id();
+        let member = session_auth(&f.member_session);
+        let blob = uploaded_blob(h, &f.protected, &f.member_device).await;
+        let ids = std::slice::from_ref(&blob);
+        let valid = || encrypted_send(f.member_device.encrypted_payload(&f.group));
+        deny_upload(h, &f.protected.channel).await;
+
+        assert_missing_upload(
+            &send(
+                h,
+                member.clone(),
+                channel_id,
+                &with_blobs(valid(), ids),
+                false,
+            )
+            .await,
+            "a seated member without UploadFiles",
+        );
+
+        // The protected checks answer first
+        let unseated = with_blobs(
+            encrypted_send(f.outsider_device.encrypted_payload(&f.group)),
+            ids,
+        );
+        assert_refused(
+            &send(
+                h,
+                session_auth(&f.outsider_session),
+                channel_id,
+                &unseated,
+                false,
+            )
+            .await,
+            Status::Forbidden,
+            "NotSeated",
+            "unseated without UploadFiles",
+        );
+        let mut stale_epoch = f.member_device.encrypted_payload(&f.group);
+        stale_epoch.epoch = 0;
+        assert_resecuring(
+            &send(
+                h,
+                member.clone(),
+                channel_id,
+                &with_blobs(encrypted_send(stale_epoch), ids),
+                false,
+            )
+            .await,
+            "stale_epoch",
+            "a stale epoch without UploadFiles",
+        );
+        assert_eq!(stored_in(h, channel_id).await, 0);
+
+        // Text alone needs no files permission
+        assert_sent(
+            &send(h, member, channel_id, &valid(), false).await,
+            "no files",
+        );
+    }
+
+    /// `blob_ids` on a channel that is not protected is refused whatever the
+    /// flag says, and stores nothing
+    async fn blob_ids_refused_on_an_unprotected_channel_case() {
+        let f = fixture().await;
+        let h = &f.harness;
+        let member = session_auth(&f.member_session);
+        let thread = thread_under(&f.ordinary, &f.protected.server.id, &f.owner);
+        h.db.insert_channel(&thread).await.expect("thread");
+        let blob = uploaded_blob(h, &f.protected, &f.member_device).await;
+        let body = json!({ "content": "x", "blob_ids": [blob] });
+
+        for (channel_id, case) in [
+            (f.ordinary.id(), "an ordinary channel"),
+            (thread.id(), "a thread under an ordinary channel"),
+        ] {
+            assert_field(
+                &send(h, member.clone(), channel_id, &body, false).await,
+                "blob_ids",
+                case,
+            );
+            assert_eq!(stored_in(h, channel_id).await, 0, "{case}");
+        }
+
+        // The same send without the ids goes through
+        assert_sent(
+            &send(
+                h,
+                member.clone(),
+                f.ordinary.id(),
+                &json!({ "content": "x" }),
+                false,
+            )
+            .await,
+            "no ids",
+        );
+
+        // The files permission is checked for `blob_ids` as for `attachments`
+        deny_upload(h, &f.ordinary).await;
+        assert_missing_upload(
+            &send(h, member, f.ordinary.id(), &body, false).await,
+            "no UploadFiles",
+        );
+    }
+
+    #[test]
+    fn blob_ids_refused_on_an_unprotected_channel() {
+        crate::util::test::rt().block_on(Box::pin(
+            blob_ids_refused_on_an_unprotected_channel_case(),
+        ))
+    }
+
+    #[test]
+    fn blob_ids_refused_on_an_unprotected_channel_with_attachments_on() {
+        crate::util::test::rt().block_on(async {
+            attachments_on().await;
+            Box::pin(blob_ids_refused_on_an_unprotected_channel_case()).await
+        })
     }
 }

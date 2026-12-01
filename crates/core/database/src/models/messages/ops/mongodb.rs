@@ -10,12 +10,13 @@ use std::time::SystemTime;
 use ulid::Ulid;
 
 use crate::models::admin_migrations::PROTECTED_NONCE_INDEX_NAME;
+use crate::models::protected_blobs::ops::mongodb::insert_message_claiming;
 use crate::{
     AbstractChannels, AppendMessage, Channel, DocumentId, FieldsMessage, IntoDocumentPath, Message,
     MessageQuery, MessageTimePeriod, MongoDb, PartialMessage, ProtectedReadView,
 };
 
-use super::{AbstractMessages, ThreadStats, UnreadSummary, UNREAD_SCAN_WINDOW};
+use super::{blob_claim_device, AbstractMessages, ThreadStats, UnreadSummary, UNREAD_SCAN_WINDOW};
 
 static COL: &str = "messages";
 static COL_CHANNELS: &str = "channels";
@@ -192,6 +193,14 @@ impl AbstractMessages for MongoDb {
     ///
     /// The same channel read refuses a row that is not a system message in a
     /// group marked encrypted-only (`Message::validate_e2ee_only_insert`).
+    ///
+    /// A message with `blob_ids` (S3) is the one case that IS a transaction:
+    /// the insert and the claim of its blobs commit together or not at all
+    /// (`insert_message_claiming`). Only a protected channel takes
+    /// `blob_ids`, and a protected channel has no hold to write, so those
+    /// sends share no document with each other. A claim miss is
+    /// `ProtectedBlobInvalid` and stores nothing; a replayed nonce is
+    /// `DuplicateNonce` as below and claims nothing.
     async fn insert_message(&self, message: &Message) -> Result<()> {
         let channel = self.fetch_channel(&message.channel).await;
         message.validate_e2ee_only_insert(&channel).await?;
@@ -211,6 +220,22 @@ impl AbstractMessages for MongoDb {
             _ => None,
         };
         message.validate_protected_insert(channel, parent)?;
+
+        // With files: insert and claim in one transaction. The shape check
+        // above passed `blob_ids` only for a protected channel, so `guard`
+        // is false and no step below is skipped.
+        if let Some(blob_ids) = &message.blob_ids {
+            let device_id = blob_claim_device(message)?;
+            return insert_message_claiming(
+                self,
+                COL,
+                message,
+                device_id,
+                blob_ids,
+                is_protected_nonce_duplicate,
+            )
+            .await;
+        }
 
         self.insert_one(COL, &message).await.map_err(|error| {
             if is_protected_nonce_duplicate(&error) {

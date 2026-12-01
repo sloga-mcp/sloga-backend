@@ -10,6 +10,18 @@ use crate::{
 mod mongodb;
 mod reference;
 
+/// The device the files of `message` must have been uploaded from: the
+/// sending device of its ciphertext payload. The send gate binds the
+/// caller's session to that device before the message is built, and a
+/// protected row always carries a payload. One without it claims nothing.
+fn blob_claim_device(message: &Message) -> Result<&str> {
+    message
+        .encrypted
+        .as_ref()
+        .map(|payload| payload.sender_device_id.as_str())
+        .ok_or_else(|| create_error!(ProtectedBlobInvalid))
+}
+
 /// How far past the read pointer an unread summary looks before it gives up.
 /// The reader's own messages are skipped, so without this bound a channel
 /// full of them would be walked to its end on every connect. Ten caps' worth

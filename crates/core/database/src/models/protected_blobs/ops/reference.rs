@@ -67,7 +67,7 @@ fn add_egress_locked(
 
 /// The claim CAS on locked rows (also the shape a send's `insert_message`
 /// needs under its locks): every id is checked before any row changes
-fn claim_locked(
+pub(crate) fn claim_locked(
     blobs: &mut HashMap<String, ProtectedChannelBlob>,
     channel_id: &str,
     uploader_user_id: &str,

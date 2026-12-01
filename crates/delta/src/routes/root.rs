@@ -1,5 +1,5 @@
 use revolt_config::{config, ProtectionFeatures, Settings};
-use revolt_database::{ProtTankRules, PROT_SLOT_TIERS};
+use revolt_database::{ProtTankRules, MAX_FILES_PER_PROTECTED_MESSAGE, PROT_SLOT_TIERS};
 use revolt_models::v0;
 use revolt_payments::settings::ProtStoreSettings;
 use revolt_payments::settings::{PaymentsSettings, ProtSalesSettings};
@@ -358,6 +358,12 @@ pub fn prot_feature(config: &Settings) -> ProtFeature {
         .clone()
 }
 
+/// Largest plaintext of a channel file, in bytes (20 MiB). Must equal
+/// autumn's `MAX_PROTECTED_BLOB_PLAINTEXT`
+/// (`crates/services/autumn/src/protected_blobs.rs`): delta cannot depend on
+/// the autumn crate, so the two move together by hand
+const PROTECTED_ATTACHMENT_MAX_SIZE: u64 = 20 * 1024 * 1024;
+
 /// # Protected Channels Configuration
 #[derive(Serialize, JsonSchema, Debug)]
 pub struct ProtectedChannelsFeature {
@@ -377,6 +383,18 @@ pub struct ProtectedChannelsFeature {
     /// iPhone-only server off switch for protected channels (S8-O5): while
     /// false, iPhone clients keep protected channels closed
     pub ios: bool,
+    /// Whether the server accepts channel files (S3). The effective value:
+    /// true only when `enabled` is true as well. Clients offer files only
+    /// while this is true
+    pub attachments: bool,
+    /// Largest plaintext file a client may attach, in bytes. Absent while
+    /// `attachments` is false
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub attachment_max_size: Option<u64>,
+    /// Most files one message may carry. Absent while `attachments` is
+    /// false
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub attachments_per_message: Option<usize>,
 }
 
 /// # E2EE Capabilities
@@ -667,6 +685,13 @@ pub fn root_config(config: Settings, passkeys_usable: bool) -> RevoltConfig {
     let prot = prot_feature(&config);
     let passkeys = passkeys_feature(&config.features.passkeys, passkeys_usable);
 
+    // The effective flag, like `enabled` below: channel files are offered
+    // only where protected channels are, and the limits ride with it
+    let protected_channels_on =
+        config.features.e2ee_enabled && config.features.protected_channels.enabled;
+    let protected_attachments =
+        protected_channels_on && config.features.protected_channels.attachments;
+
     RevoltConfig {
         revolt: env!("CARGO_PKG_VERSION").to_string(),
         features: RevoltFeatures {
@@ -776,6 +801,10 @@ pub fn root_config(config: Settings, passkeys_usable: bool) -> RevoltConfig {
                 // As configured: the iPhone client gate combines it with
                 // `enabled` itself
                 ios: config.features.protected_channels.ios,
+                attachments: protected_attachments,
+                attachment_max_size: protected_attachments.then_some(PROTECTED_ATTACHMENT_MAX_SIZE),
+                attachments_per_message: protected_attachments
+                    .then_some(MAX_FILES_PER_PROTECTED_MESSAGE),
             },
             e2ee: E2EEFeature {
                 // A capability of this build, not a setting
@@ -1098,12 +1127,19 @@ mod test {
             settings.features.protected_channels.formats_v2 = formats_v2;
             settings.features.protected_channels.history_setting = history_setting;
             settings.features.protected_channels.ios = ios;
+            settings.features.protected_channels.attachments = false;
         })
         .await;
 
         let advert = fetch_protected_channels_advert().await;
 
-        assert_eq!(advert.len(), 5, "advert fields: {advert:?}");
+        // `attachments` is always sent; its two limits only while it is true
+        assert_eq!(advert.len(), 6, "advert fields: {advert:?}");
+        assert_eq!(
+            advert["attachments"].as_bool(),
+            Some(false),
+            "advert: {advert:?}"
+        );
         assert_eq!(
             advert["formats_v2"].as_bool(),
             Some(formats_v2),
@@ -1129,7 +1165,7 @@ mod test {
     fn protected_channels_advert_defaults_history_setting_and_ios_off() {
         crate::util::test::rt().block_on(async {
             let advert = fetch_protected_channels_advert().await;
-            assert_eq!(advert.len(), 5, "advert fields: {advert:?}");
+            assert_eq!(advert.len(), 6, "advert fields: {advert:?}");
             assert_eq!(
                 advert["history_setting"].as_bool(),
                 Some(false),
@@ -1209,6 +1245,97 @@ mod test {
         crate::util::test::rt().block_on(protected_channels_advert_case(
             false, false, false, true, false, false,
         ))
+    }
+
+    /// Sets both flags and `attachments` explicitly, then fetches the
+    /// protected channels advert. Every case is its own `#[test]`:
+    /// `overwrite_config` runs once per process (nextest)
+    async fn protected_channels_attachments_advert(
+        e2ee: bool,
+        enabled: bool,
+        attachments: bool,
+    ) -> serde_json::Map<String, serde_json::Value> {
+        revolt_config::overwrite_config(|settings| {
+            settings.features.e2ee_enabled = e2ee;
+            settings.features.protected_channels.enabled = enabled;
+            settings.features.protected_channels.attachments = attachments;
+        })
+        .await;
+
+        fetch_protected_channels_advert().await
+    }
+
+    /// `attachments` false, and neither limit on the wire
+    fn assert_no_attachments_advertised(advert: &serde_json::Map<String, serde_json::Value>) {
+        assert_eq!(
+            advert["attachments"].as_bool(),
+            Some(false),
+            "advert: {advert:?}"
+        );
+        assert!(
+            !advert.contains_key("attachment_max_size"),
+            "advert: {advert:?}"
+        );
+        assert!(
+            !advert.contains_key("attachments_per_message"),
+            "advert: {advert:?}"
+        );
+        assert_eq!(advert.len(), 6, "advert fields: {advert:?}");
+    }
+
+    /// S3-B0: with the flag off the advert says so and names no limits
+    #[test]
+    fn protected_channels_advert_attachments_off() {
+        crate::util::test::rt().block_on(async {
+            let advert = protected_channels_attachments_advert(true, true, false).await;
+            assert_eq!(advert["enabled"].as_bool(), Some(true));
+            assert_no_attachments_advertised(&advert);
+        })
+    }
+
+    /// S3-B0: with the flag on the advert carries it and both limits
+    #[test]
+    fn protected_channels_advert_attachments_on() {
+        crate::util::test::rt().block_on(async {
+            let advert = protected_channels_attachments_advert(true, true, true).await;
+            assert_eq!(advert["enabled"].as_bool(), Some(true));
+            assert_eq!(
+                advert["attachments"].as_bool(),
+                Some(true),
+                "advert: {advert:?}"
+            );
+            assert_eq!(
+                advert["attachment_max_size"].as_u64(),
+                Some(20_971_520),
+                "advert: {advert:?}"
+            );
+            assert_eq!(
+                advert["attachments_per_message"].as_u64(),
+                Some(5),
+                "advert: {advert:?}"
+            );
+            assert_eq!(advert.len(), 8, "advert fields: {advert:?}");
+        })
+    }
+
+    /// The flag alone is not enough: with growth off no files are offered
+    #[test]
+    fn protected_channels_advert_attachments_on_with_growth_off() {
+        crate::util::test::rt().block_on(async {
+            let advert = protected_channels_attachments_advert(true, false, true).await;
+            assert_eq!(advert["enabled"].as_bool(), Some(false));
+            assert_no_attachments_advertised(&advert);
+        })
+    }
+
+    /// Nor with E2EE off, which turns the effective `enabled` off
+    #[test]
+    fn protected_channels_advert_attachments_on_with_e2ee_off() {
+        crate::util::test::rt().block_on(async {
+            let advert = protected_channels_attachments_advert(false, true, true).await;
+            assert_eq!(advert["enabled"].as_bool(), Some(false));
+            assert_no_attachments_advertised(&advert);
+        })
     }
 
     /// The node's own config with every Prot switch on and a valid sale

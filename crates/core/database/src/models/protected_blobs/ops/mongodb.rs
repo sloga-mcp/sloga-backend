@@ -23,7 +23,7 @@ use revolt_result::Result;
 use serde::Serialize;
 
 use crate::{
-    MongoDb, ProtectedBlobDeletedReason, ProtectedBlobState, ProtectedChannelBlob,
+    Message, MongoDb, ProtectedBlobDeletedReason, ProtectedBlobState, ProtectedChannelBlob,
     ProtectedChannelEgress, ProtectedChannelStorage,
 };
 
@@ -559,6 +559,52 @@ async fn claim_in_session(
         return Err(TxnFail::Refuse(create_error!(ProtectedBlobInvalid)));
     }
     Ok(())
+}
+
+/// A send's insert and its blob claim as ONE transaction (B3), for
+/// `insert_message` in `messages/ops/mongodb.rs`: both commit or neither.
+/// Lives here because `run_transaction!` resolves its helpers in this module.
+///
+/// The message row is written first, so a replayed nonce answers
+/// `DuplicateNonce` (told by `is_nonce_duplicate`) before the claim is
+/// tried, and the stored message keeps its blobs. A claim miss is
+/// `ProtectedBlobInvalid`; the abort takes the message row back with it.
+/// The claim binds the blobs to `message.channel`, `message.author` and
+/// `uploader_device_id`.
+pub(crate) async fn insert_message_claiming(
+    db: &MongoDb,
+    collection: &'static str,
+    message: &Message,
+    uploader_device_id: &str,
+    ids: &[String],
+    is_nonce_duplicate: fn(&mongodb::error::Error) -> bool,
+) -> Result<()> {
+    run_transaction!(db, |session| async {
+        db.col::<Message>(collection)
+            .insert_one(message)
+            .session(&mut session)
+            .await
+            .map_err(|error| {
+                if is_nonce_duplicate(&error) {
+                    TxnFail::Refuse(create_error!(DuplicateNonce))
+                } else {
+                    db_err("insert_one", collection)(error)
+                }
+            })?;
+
+        let claim = claim_in_session(
+            db,
+            &mut session,
+            &message.channel,
+            &message.author,
+            uploader_device_id,
+            &message.id,
+            ids,
+        )
+        .await;
+        claim?;
+        Ok(())
+    })
 }
 
 /// One recount attempt: `Ok(true)` once written (or nothing to write),
