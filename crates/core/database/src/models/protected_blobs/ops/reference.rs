@@ -1,7 +1,7 @@
 //! Reference driver for protected-channel files. Every write holds
 //! `protected_channel_blobs` then `protected_channel_storage` for its whole
 //! duration (the lock order in `models/protected_blobs/mod.rs`). The
-//! egress counter takes `protected_channel_egress` alone.
+//! egress counters take `protected_channel_egress` alone.
 
 use std::collections::HashMap;
 
@@ -14,8 +14,8 @@ use crate::{
 };
 
 use super::{
-    check_egress, check_quota, check_reservable, check_share_pct, claim_ids, is_claimable,
-    is_corrupt, live_totals, recount_window, releases, single_delete_verdict,
+    check_egress, check_quota, check_reservable, check_share_pct, claim_ids, egress_fits,
+    is_claimable, is_corrupt, live_totals, recount_window, releases, single_delete_verdict,
     AbstractProtectedChannelBlobs, Release, RECOUNT_ATTEMPTS,
 };
 
@@ -33,6 +33,36 @@ fn adjust_storage(
     row.used = row.used.saturating_add(used);
     row.reserved = row.reserved.saturating_add(reserved);
     row.version += 1;
+}
+
+/// Add `bytes` to the locked counter `id` if it then stays `<= budget`;
+/// `false` with nothing changed otherwise. The row is created on first use.
+fn add_egress_locked(
+    egress: &mut HashMap<String, ProtectedChannelEgress>,
+    id: String,
+    channel_id: &str,
+    day: i32,
+    bytes: i64,
+    budget: i64,
+    expires_at: Timestamp,
+) -> bool {
+    let so_far = egress.get(&id).map_or(0, |row| row.bytes);
+    let total = match so_far.checked_add(bytes) {
+        Some(total) if total <= budget => total,
+        _ => return false,
+    };
+
+    egress
+        .entry(id.clone())
+        .or_insert_with(|| ProtectedChannelEgress {
+            id,
+            channel_id: channel_id.to_string(),
+            day,
+            bytes: 0,
+            expires_at,
+        })
+        .bytes = total;
+    true
 }
 
 /// The claim CAS on locked rows (also the shape a send's `insert_message`
@@ -416,22 +446,56 @@ impl AbstractProtectedChannelBlobs for ReferenceDb {
         check_egress(day, bytes)?;
         let id = ProtectedChannelEgress::key(channel_id, day);
         let mut egress = self.protected_channel_egress.lock().await;
-        let so_far = egress.get(&id).map_or(0, |row| row.bytes);
-        let total = match so_far.checked_add(bytes) {
-            Some(total) if total <= budget => total,
-            _ => return Ok(false),
-        };
+        Ok(add_egress_locked(
+            &mut egress,
+            id,
+            channel_id,
+            day,
+            bytes,
+            budget,
+            expires_at,
+        ))
+    }
 
-        egress
-            .entry(id.clone())
-            .or_insert_with(|| ProtectedChannelEgress {
-                id,
-                channel_id: channel_id.to_string(),
-                day,
-                bytes: 0,
-                expires_at,
-            })
-            .bytes = total;
-        Ok(true)
+    async fn add_protected_channel_egress_for_user(
+        &self,
+        channel_id: &str,
+        user_id: &str,
+        day: i32,
+        bytes: i64,
+        user_budget: i64,
+        channel_budget: i64,
+        expires_at: Timestamp,
+    ) -> Result<bool> {
+        check_egress(day, bytes)?;
+        // Never fits: refuse before either counter is written
+        if !egress_fits(user_budget, bytes) || !egress_fits(channel_budget, bytes) {
+            return Ok(false);
+        }
+
+        // Both counters under the one lock, the user's first. A channel
+        // refusal keeps the user's charge, as the Mongo driver does.
+        let mut egress = self.protected_channel_egress.lock().await;
+        let charged = add_egress_locked(
+            &mut egress,
+            ProtectedChannelEgress::user_key(channel_id, user_id, day),
+            channel_id,
+            day,
+            bytes,
+            user_budget,
+            expires_at,
+        );
+        if !charged {
+            return Ok(false);
+        }
+        Ok(add_egress_locked(
+            &mut egress,
+            ProtectedChannelEgress::key(channel_id, day),
+            channel_id,
+            day,
+            bytes,
+            channel_budget,
+            expires_at,
+        ))
     }
 }

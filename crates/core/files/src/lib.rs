@@ -237,6 +237,16 @@ impl RawUploadTarget for S3Storage<EncryptionKey> {
 /// The object only appears once every byte has arrived. On any failure the
 /// upload is aborted, and the object is deleted if it may have been written,
 /// so nothing is left at `path`. `path` must not name an existing object.
+///
+/// Nothing is opened on the store until the stream has yielded its first
+/// non-empty chunk: a stream that ends, or fails, before any byte never
+/// reaches the store.
+///
+/// The returned future must be driven to completion. Do not drop it, cancel
+/// it, or wrap it in a timeout: the abort runs inside the future, so dropping
+/// it mid-flight skips the abort and leaves the parts sent so far on the
+/// store until its stale-upload expiry. To enforce a deadline, make `stream`
+/// yield an `Err`, which takes the normal abort path.
 pub async fn upload_raw_stream_to_s3<S, B>(
     bucket_id: &str,
     path: &str,
@@ -284,7 +294,23 @@ where
         }));
     }
 
+    futures::pin_mut!(stream);
+
+    // The upload is only opened once a byte has arrived, so a request that
+    // declares a length and then sends nothing leaves nothing to abort
+    let first = loop {
+        match stream.next().await {
+            Some(Ok(chunk)) if chunk.as_ref().is_empty() => continue,
+            Some(Ok(chunk)) => break chunk,
+            Some(Err(error)) => return Err(error),
+            None => return Err(create_error!(FileTooSmall)),
+        }
+    };
+
     let upload_id = report_internal_error!(target.create(bucket_id, path).await)?;
+
+    let first: Result<B> = Ok(first);
+    let stream = futures::stream::once(futures::future::ready(first)).chain(stream);
 
     let parts = match send_raw_parts(
         target,
@@ -773,6 +799,19 @@ mod raw_stream_tests {
         assert!(state.open.is_empty(), "an upload was left open");
     }
 
+    /// No call of any kind reached the store
+    fn assert_store_untouched(target: &MemoryTarget) {
+        let state = target.state.lock().unwrap();
+        assert_eq!(
+            (state.creates, state.aborts, state.deletes),
+            (0, 0, 0),
+            "the store was called"
+        );
+        assert!(state.part_sizes.is_empty(), "a part was sent");
+        assert!(state.open.is_empty(), "an upload was left open");
+        assert!(state.objects.is_empty(), "an object was left behind");
+    }
+
     #[test]
     fn exact_length_is_stored_part_by_part() {
         let target = MemoryTarget::default();
@@ -867,6 +906,74 @@ mod raw_stream_tests {
 
         assert_nothing_left(&target);
         assert_eq!(target.state.lock().unwrap().aborts, 1);
+    }
+
+    #[test]
+    fn stream_that_ends_at_once_never_reaches_the_store() {
+        let target = MemoryTarget::default();
+
+        let (result, pulled) = run(&target, ok_chunks(&[]), 4, 100);
+        assert!(matches!(error_type(result), ErrorType::FileTooSmall));
+        assert_eq!(pulled, 0);
+
+        assert_store_untouched(&target);
+    }
+
+    #[test]
+    fn empty_chunks_alone_never_reach_the_store() {
+        let target = MemoryTarget::default();
+
+        let (result, pulled) = run(&target, ok_chunks(&[b"", b"", b""]), 4, 100);
+        assert!(matches!(error_type(result), ErrorType::FileTooSmall));
+        assert_eq!(pulled, 3);
+
+        assert_store_untouched(&target);
+    }
+
+    #[test]
+    fn stream_error_before_any_byte_never_reaches_the_store() {
+        let target = MemoryTarget::default();
+        let failure: Error = create_error!(PayloadTooLarge);
+        let chunks = vec![Ok(Vec::new()), Err(failure), Ok(b"abcd".to_vec())];
+
+        let (result, pulled) = run(&target, chunks, 4, 100);
+        assert!(matches!(error_type(result), ErrorType::PayloadTooLarge));
+        assert_eq!(pulled, 2, "kept reading past the error");
+
+        assert_store_untouched(&target);
+    }
+
+    #[test]
+    fn stream_error_after_some_bytes_aborts_exactly_once() {
+        let target = MemoryTarget::default();
+        let failure: Error = create_error!(PayloadTooLarge);
+        // Two bytes: less than a part, so nothing has been sent when it fails
+        let chunks = vec![Ok(b"ab".to_vec()), Err(failure), Ok(b"cdef".to_vec())];
+
+        let (result, pulled) = run(&target, chunks, 6, 100);
+        assert!(matches!(error_type(result), ErrorType::PayloadTooLarge));
+        assert_eq!(pulled, 2);
+
+        assert_nothing_left(&target);
+        let state = target.state.lock().unwrap();
+        assert!(state.part_sizes.is_empty());
+        assert_eq!((state.creates, state.aborts, state.deletes), (1, 1, 0));
+    }
+
+    #[test]
+    fn leading_empty_chunks_open_one_upload_and_store_every_byte() {
+        let target = MemoryTarget::default();
+        let chunks = ok_chunks(&[b"", b"", b"abcde", b"", b"f"]);
+
+        let (result, pulled) = run(&target, chunks, 6, 6);
+        result.unwrap();
+        assert_eq!(pulled, 5);
+
+        let state = target.state.lock().unwrap();
+        assert_eq!(state.objects.get(PATH).unwrap(), b"abcdef");
+        assert_eq!(state.part_sizes, vec![4, 2]);
+        assert!(state.open.is_empty());
+        assert_eq!((state.creates, state.aborts, state.deletes), (1, 0, 0));
     }
 
     #[test]

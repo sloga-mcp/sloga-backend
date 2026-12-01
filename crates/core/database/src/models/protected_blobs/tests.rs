@@ -241,6 +241,72 @@ async fn egress_row(db: &Database, channel_id: &str, day: i32) -> Option<(i64, S
     }
 }
 
+/// The stored egress day of `user_id` in `channel_id`, as `egress_row`.
+/// On Mongo it also asserts the document's shape: an embedded-document
+/// `_id`, the `user_id` field and a BSON date `expires_at`.
+async fn user_egress_row(
+    db: &Database,
+    channel_id: &str,
+    user_id: &str,
+    day: i32,
+) -> Option<(i64, String, i32, i64)> {
+    match db {
+        Database::Reference(reference) => {
+            let id = crate::ProtectedChannelEgress::user_key(channel_id, user_id, day);
+            reference
+                .protected_channel_egress
+                .lock()
+                .await
+                .get(&id)
+                .map(|row| {
+                    assert_eq!(row.id, id);
+                    (
+                        row.bytes,
+                        row.channel_id.clone(),
+                        row.day,
+                        millis(&row.expires_at),
+                    )
+                })
+        }
+        #[cfg(feature = "mongodb")]
+        Database::MongoDb(mongo) => {
+            let id = doc! { "channel_id": channel_id, "user_id": user_id, "day": day };
+            let row = mongo
+                .col::<bson::Document>("protected_channel_egress")
+                .find_one(doc! { "_id": id.clone() })
+                .await
+                .unwrap()?;
+            assert_eq!(row.get("_id"), Some(&bson::Bson::Document(id)));
+            assert_eq!(row.get_str("user_id").unwrap(), user_id);
+            let expires_at = match row.get("expires_at") {
+                Some(bson::Bson::DateTime(at)) => at.timestamp_millis(),
+                other => panic!("expires_at must be a BSON date for the TTL index: {other:?}"),
+            };
+            Some((
+                row.get_i64("bytes").unwrap(),
+                row.get_str("channel_id").unwrap().to_string(),
+                row.get_i32("day").unwrap(),
+                expires_at,
+            ))
+        }
+    }
+}
+
+/// How many egress counters are stored, channel and user ones together
+async fn egress_count(db: &Database) -> u64 {
+    match db {
+        Database::Reference(reference) => {
+            reference.protected_channel_egress.lock().await.len() as u64
+        }
+        #[cfg(feature = "mongodb")]
+        Database::MongoDb(mongo) => mongo
+            .col::<bson::Document>("protected_channel_egress")
+            .count_documents(doc! {})
+            .await
+            .unwrap(),
+    }
+}
+
 fn millis(at: &Timestamp) -> i64 {
     at.duration_since(Timestamp::UNIX_EPOCH)
         .whole_milliseconds() as i64
@@ -283,6 +349,45 @@ fn egress_key_is_channel_and_day() {
         crate::ProtectedChannelEgress::key("C1", 2026_11_28),
         "C1:20261128"
     );
+}
+
+#[test]
+fn egress_user_key_is_never_a_channel_key() {
+    use crate::ProtectedChannelEgress as Egress;
+
+    assert_eq!(
+        Egress::user_key("C1", "U1", 2026_11_28),
+        "u:2:C1:2:U1:20261128#"
+    );
+
+    // A channel named like a user key still gets another key: every
+    // channel key ends in a digit of the day, every user key in `#`
+    let lookalike = "u:2:C1:2:U1";
+    assert_eq!(Egress::key(lookalike, DAY), "u:2:C1:2:U1:20261128");
+    assert_ne!(
+        Egress::key(lookalike, DAY),
+        Egress::user_key("C1", "U1", DAY)
+    );
+    for day in [DAY, NEXT_DAY, 0, -1, i32::MAX, i32::MIN] {
+        assert!(Egress::key("C1#", day).ends_with(|last: char| last.is_ascii_digit()));
+        assert!(Egress::user_key("C1", "U1", day).ends_with('#'));
+    }
+
+    // Ids that share their joined text never share a key
+    let keys = [
+        Egress::user_key("A:1", "B", DAY),
+        Egress::user_key("A", "1:B", DAY),
+        Egress::user_key("A:1:B", "", DAY),
+        Egress::user_key("", "A:1:B", DAY),
+        Egress::user_key("A", "B", DAY),
+        Egress::user_key("B", "A", DAY),
+        Egress::user_key("A", "B", NEXT_DAY),
+        Egress::user_key("3:A:1", "B", DAY),
+        Egress::user_key("3", "A:1:B", DAY),
+        Egress::user_key("A", "B:20261128#", DAY),
+    ];
+    let distinct: std::collections::BTreeSet<&String> = keys.iter().collect();
+    assert_eq!(distinct.len(), keys.len(), "{keys:?}");
 }
 
 #[test]
@@ -1370,5 +1475,359 @@ async fn racing_egress_adds_never_exceed_the_budget() {
             .count();
         assert_eq!(won, 5);
         assert_eq!(egress_row(&db, CHANNEL, DAY).await.unwrap().0, 500);
+    });
+}
+
+#[tokio::test]
+async fn user_egress_refusal_leaves_the_channel_counter_unchanged() {
+    database_test!(|db| async move {
+        let expires = later(3 * 86_400);
+        assert_eq!(user_egress_row(&db, CHANNEL, USER_A, DAY).await, None);
+
+        // Up to the user's budget, exactly; both counters move
+        assert!(db
+            .add_protected_channel_egress_for_user(CHANNEL, USER_A, DAY, 600, 1_000, LOTS, expires)
+            .await
+            .unwrap());
+        assert!(db
+            .add_protected_channel_egress_for_user(
+                CHANNEL,
+                USER_A,
+                DAY,
+                400,
+                1_000,
+                LOTS,
+                later(9 * 86_400)
+            )
+            .await
+            .unwrap());
+        let full = Some((1_000, CHANNEL.to_string(), DAY, millis(&expires)));
+        assert_eq!(user_egress_row(&db, CHANNEL, USER_A, DAY).await, full);
+        assert_eq!(egress_row(&db, CHANNEL, DAY).await, full);
+
+        // Over the user's budget: false, and neither counter changes,
+        // though the channel has room
+        assert!(!db
+            .add_protected_channel_egress_for_user(CHANNEL, USER_A, DAY, 1, 1_000, LOTS, expires)
+            .await
+            .unwrap());
+        assert_eq!(user_egress_row(&db, CHANNEL, USER_A, DAY).await, full);
+        assert_eq!(egress_row(&db, CHANNEL, DAY).await, full);
+
+        // A first add over the user's budget creates nothing
+        assert!(!db
+            .add_protected_channel_egress_for_user(
+                CHANNEL, USER_B, DAY, 1_001, 1_000, LOTS, expires
+            )
+            .await
+            .unwrap());
+        assert_eq!(user_egress_row(&db, CHANNEL, USER_B, DAY).await, None);
+        assert_eq!(egress_row(&db, CHANNEL, DAY).await, full);
+        assert_eq!(egress_count(&db).await, 2);
+
+        // Bytes that can never fit the channel's budget write nothing,
+        // not even the user's counter
+        assert!(!db
+            .add_protected_channel_egress_for_user(
+                OTHER_CHANNEL,
+                USER_A,
+                DAY,
+                300,
+                1_000,
+                299,
+                expires
+            )
+            .await
+            .unwrap());
+        assert_eq!(egress_count(&db).await, 2);
+
+        // The channel refuses (1 000 + 500 > 1 200): false, the channel
+        // counter is unchanged and the user's keeps the refused bytes
+        assert!(!db
+            .add_protected_channel_egress_for_user(CHANNEL, USER_B, DAY, 500, 1_000, 1_200, expires)
+            .await
+            .unwrap());
+        assert_eq!(egress_row(&db, CHANNEL, DAY).await, full);
+        assert_eq!(
+            user_egress_row(&db, CHANNEL, USER_B, DAY).await.unwrap().0,
+            500
+        );
+        assert!(db
+            .add_protected_channel_egress_for_user(CHANNEL, USER_B, DAY, 200, 1_000, 1_200, expires)
+            .await
+            .unwrap());
+        assert_eq!(egress_row(&db, CHANNEL, DAY).await.unwrap().0, 1_200);
+        assert_eq!(
+            user_egress_row(&db, CHANNEL, USER_B, DAY).await.unwrap().0,
+            700
+        );
+        assert_eq!(egress_count(&db).await, 3);
+    });
+}
+
+#[tokio::test]
+async fn users_within_their_share_succeed_until_the_channel_budget() {
+    database_test!(|db| async move {
+        // Each user may take 400 of a channel budget of 700
+        let expires = later(3 * 86_400);
+        assert!(db
+            .add_protected_channel_egress_for_user(CHANNEL, USER_A, DAY, 400, 400, 700, expires)
+            .await
+            .unwrap());
+        assert!(db
+            .add_protected_channel_egress_for_user(CHANNEL, USER_B, DAY, 300, 400, 700, expires)
+            .await
+            .unwrap());
+        assert_eq!(egress_row(&db, CHANNEL, DAY).await.unwrap().0, 700);
+
+        // B is within its share, the channel is not
+        assert!(!db
+            .add_protected_channel_egress_for_user(CHANNEL, USER_B, DAY, 100, 400, 700, expires)
+            .await
+            .unwrap());
+        // A is over its share
+        assert!(!db
+            .add_protected_channel_egress_for_user(CHANNEL, USER_A, DAY, 1, 400, 700, expires)
+            .await
+            .unwrap());
+        assert_eq!(egress_row(&db, CHANNEL, DAY).await.unwrap().0, 700);
+        assert_eq!(
+            user_egress_row(&db, CHANNEL, USER_A, DAY).await.unwrap().0,
+            400
+        );
+
+        // The plain method counts against the same channel document
+        assert!(!db
+            .add_protected_channel_egress(CHANNEL, DAY, 1, 700, expires)
+            .await
+            .unwrap());
+        assert!(db
+            .add_protected_channel_egress(CHANNEL, DAY, 1, 701, expires)
+            .await
+            .unwrap());
+        assert_eq!(egress_row(&db, CHANNEL, DAY).await.unwrap().0, 701);
+
+        // The next day starts over for both
+        assert!(db
+            .add_protected_channel_egress_for_user(
+                CHANNEL, USER_A, NEXT_DAY, 400, 400, 700, expires
+            )
+            .await
+            .unwrap());
+        assert_eq!(egress_row(&db, CHANNEL, NEXT_DAY).await.unwrap().0, 400);
+    });
+}
+
+#[tokio::test]
+async fn racing_user_egress_adds_never_exceed_the_user_budget() {
+    database_test!(|db| async move {
+        // 12 fetches by one user race for a fresh day; the user's share
+        // has room for 5, the channel for all
+        let expires = later(3 * 86_400);
+        let results = futures::future::join_all((0..12).map(|_| {
+            db.add_protected_channel_egress_for_user(CHANNEL, USER_A, DAY, 100, 500, LOTS, expires)
+        }))
+        .await;
+        let won = results
+            .into_iter()
+            .map(|result| result.unwrap())
+            .filter(|added| *added)
+            .count();
+        assert_eq!(won, 5);
+        assert_eq!(
+            user_egress_row(&db, CHANNEL, USER_A, DAY).await.unwrap().0,
+            500
+        );
+        assert_eq!(egress_row(&db, CHANNEL, DAY).await.unwrap().0, 500);
+
+        // Two users race on another channel: 5 each pass their share, the
+        // channel has room for 7 of those 10
+        let results = futures::future::join_all((0..24).map(|i| {
+            let user = if i % 2 == 0 { USER_A } else { USER_B };
+            db.add_protected_channel_egress_for_user(
+                OTHER_CHANNEL,
+                user,
+                DAY,
+                100,
+                500,
+                700,
+                expires,
+            )
+        }))
+        .await;
+        let won = results
+            .into_iter()
+            .map(|result| result.unwrap())
+            .filter(|added| *added)
+            .count();
+        assert_eq!(won, 7);
+        assert_eq!(egress_row(&db, OTHER_CHANNEL, DAY).await.unwrap().0, 700);
+        for user in [USER_A, USER_B] {
+            assert_eq!(
+                user_egress_row(&db, OTHER_CHANNEL, user, DAY)
+                    .await
+                    .unwrap()
+                    .0,
+                500,
+                "{user}"
+            );
+        }
+    });
+}
+
+#[tokio::test]
+async fn user_egress_documents_do_not_collide() {
+    database_test!(|db| async move {
+        let expires = later(3 * 86_400);
+        let adds = [
+            (CHANNEL, USER_A, DAY, 1),
+            (CHANNEL, USER_B, DAY, 2),
+            (OTHER_CHANNEL, USER_A, DAY, 4),
+            (CHANNEL, USER_A, NEXT_DAY, 8),
+        ];
+        for (channel, user, day, bytes) in adds {
+            assert!(db
+                .add_protected_channel_egress_for_user(
+                    channel, user, day, bytes, LOTS, LOTS, expires
+                )
+                .await
+                .unwrap());
+        }
+
+        // Every user counter holds its own bytes only, and expires
+        for (channel, user, day, bytes) in adds {
+            assert_eq!(
+                user_egress_row(&db, channel, user, day).await,
+                Some((bytes, channel.to_string(), day, millis(&expires))),
+                "{channel} {user} {day}"
+            );
+        }
+        // Every channel counter holds the sum of its users, in the same
+        // document the plain method writes
+        for (channel, day, bytes) in [
+            (CHANNEL, DAY, 3),
+            (OTHER_CHANNEL, DAY, 4),
+            (CHANNEL, NEXT_DAY, 8),
+        ] {
+            assert_eq!(
+                egress_row(&db, channel, day).await,
+                Some((bytes, channel.to_string(), day, millis(&expires))),
+                "{channel} {day}"
+            );
+        }
+        assert_eq!(egress_count(&db).await, 7);
+
+        // Ids built to look like each other's keys: a channel named like
+        // the user key of ("X", "Y"), and a user named like a day suffix
+        let lookalike = "u:1:X:1:Y";
+        assert!(db
+            .add_protected_channel_egress(lookalike, DAY, 16, LOTS, expires)
+            .await
+            .unwrap());
+        assert!(db
+            .add_protected_channel_egress_for_user("X", "Y", DAY, 32, LOTS, LOTS, expires)
+            .await
+            .unwrap());
+        assert!(db
+            .add_protected_channel_egress_for_user("X", "Y:20261128", DAY, 64, LOTS, LOTS, expires)
+            .await
+            .unwrap());
+        assert_eq!(egress_row(&db, lookalike, DAY).await.unwrap().0, 16);
+        assert_eq!(user_egress_row(&db, "X", "Y", DAY).await.unwrap().0, 32);
+        assert_eq!(
+            user_egress_row(&db, "X", "Y:20261128", DAY)
+                .await
+                .unwrap()
+                .0,
+            64
+        );
+        assert_eq!(egress_row(&db, "X", DAY).await.unwrap().0, 96);
+        assert_eq!(egress_count(&db).await, 11);
+    });
+}
+
+#[tokio::test]
+async fn user_egress_refuses_what_the_channel_method_refuses() {
+    database_test!(|db| async move {
+        let expires = later(3 * 86_400);
+
+        // Not positive bytes, not a yyyymmdd day
+        let bad = [
+            (DAY, 0),
+            (DAY, -1),
+            (2026_13_01, 1),
+            (2026_11_00, 1),
+            (1, 1),
+            (-DAY, 1),
+        ];
+        for (day, bytes) in bad {
+            let error = db
+                .add_protected_channel_egress_for_user(
+                    CHANNEL, USER_A, day, bytes, 1_000, 1_000, expires,
+                )
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(error.error_type, ErrorType::InvalidOperation),
+                "{day} {bytes}"
+            );
+        }
+
+        // A budget the bytes can never fit is over the budget, as there
+        let never = [
+            (0, LOTS),
+            (-1, LOTS),
+            (LOTS, 0),
+            (LOTS, -1),
+            (i64::MIN, i64::MIN),
+        ];
+        for (user_budget, channel_budget) in never {
+            assert!(
+                !db.add_protected_channel_egress_for_user(
+                    CHANNEL,
+                    USER_A,
+                    DAY,
+                    1,
+                    user_budget,
+                    channel_budget,
+                    expires
+                )
+                .await
+                .unwrap(),
+                "{user_budget} {channel_budget}"
+            );
+        }
+        assert_eq!(egress_count(&db).await, 0);
+
+        // An overflowing total is over the budget, never wrapped
+        assert!(db
+            .add_protected_channel_egress_for_user(
+                CHANNEL,
+                USER_A,
+                DAY,
+                1_000,
+                i64::MAX,
+                i64::MAX,
+                expires
+            )
+            .await
+            .unwrap());
+        assert!(!db
+            .add_protected_channel_egress_for_user(
+                CHANNEL,
+                USER_A,
+                DAY,
+                i64::MAX,
+                i64::MAX,
+                i64::MAX,
+                expires
+            )
+            .await
+            .unwrap());
+        assert_eq!(
+            user_egress_row(&db, CHANNEL, USER_A, DAY).await.unwrap().0,
+            1_000
+        );
+        assert_eq!(egress_row(&db, CHANNEL, DAY).await.unwrap().0, 1_000);
     });
 }

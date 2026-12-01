@@ -28,9 +28,9 @@ use crate::{
 };
 
 use super::{
-    check_egress, check_quota, check_reservable, check_share_pct, claim_ids, is_corrupt,
-    recount_window, releases, single_delete_verdict, AbstractProtectedChannelBlobs, Release,
-    RECOUNT_ATTEMPTS,
+    check_egress, check_quota, check_reservable, check_share_pct, claim_ids, egress_fits,
+    is_corrupt, recount_window, releases, single_delete_verdict, AbstractProtectedChannelBlobs,
+    Release, RECOUNT_ATTEMPTS,
 };
 
 static BLOBS: &str = "protected_channel_blobs";
@@ -156,6 +156,60 @@ fn timestamp_millis(at: &Timestamp) -> i64 {
 /// A BSON date, for a field a TTL index reads (a TTL index ignores Int64)
 fn date_bson(at: &Timestamp) -> Bson {
     Bson::DateTime(bson::DateTime::from_millis(timestamp_millis(at)))
+}
+
+/// Add `bytes` to the egress counter document `id` if it then stays
+/// `<= budget`; `false` with nothing changed otherwise. `on_insert` is
+/// what the document gets besides `bytes` when this add creates it.
+async fn add_egress(
+    db: &MongoDb,
+    id: Bson,
+    on_insert: Document,
+    bytes: i64,
+    budget: i64,
+) -> Result<bool> {
+    // The most the counter may hold before this add
+    let room = match budget.checked_sub(bytes) {
+        Some(room) if room >= 0 => room,
+        _ => return Ok(false),
+    };
+
+    // One conditional upsert, atomic on the one document. When the
+    // filter misses, the upsert tries to insert the existing id and
+    // fails on the duplicate key: over the budget. A duplicate on the
+    // first attempt can also be a lost race to create the counter's
+    // document, so it is tried once more; the document exists by then.
+    for _ in 0..2 {
+        let outcome = db
+            .col::<Document>(EGRESS)
+            .update_one(
+                doc! { "_id": &id, "bytes": { "$lte": room } },
+                doc! {
+                    "$inc": { "bytes": bytes },
+                    "$setOnInsert": on_insert.clone()
+                },
+            )
+            .upsert(true)
+            .await;
+        match outcome {
+            Ok(result) => return Ok(result.matched_count == 1 || result.upserted_id.is_some()),
+            Err(error) if is_duplicate_key(&error) => continue,
+            Err(_) => return Err(create_database_error!("update_one", EGRESS)),
+        }
+    }
+    Ok(false)
+}
+
+/// The `_id` of `user_id`'s egress counter in `channel_id` on `day`: an
+/// embedded document. A channel's counter has a string `_id`, and no
+/// string equals a document, so the two kinds never meet whatever the
+/// ids contain; the fields keep different users, channels and days apart.
+fn user_egress_id(channel_id: &str, user_id: &str, day: i32) -> Bson {
+    Bson::Document(doc! {
+        "channel_id": channel_id,
+        "user_id": user_id,
+        "day": day
+    })
 }
 
 /// A unit enum as its stored string
@@ -941,42 +995,56 @@ impl AbstractProtectedChannelBlobs for MongoDb {
         expires_at: Timestamp,
     ) -> Result<bool> {
         check_egress(day, bytes)?;
-        // The most the day may hold before this add
-        let room = match budget.checked_sub(bytes) {
-            Some(room) if room >= 0 => room,
-            _ => return Ok(false),
-        };
+        add_egress(
+            self,
+            Bson::String(ProtectedChannelEgress::key(channel_id, day)),
+            doc! {
+                "channel_id": channel_id,
+                "day": day,
+                "expires_at": date_bson(&expires_at)
+            },
+            bytes,
+            budget,
+        )
+        .await
+    }
 
-        // One conditional upsert, atomic on the one document. When the
-        // filter misses, the upsert tries to insert the existing id and
-        // fails on the duplicate key: over the budget. A duplicate on the
-        // first attempt can also be a lost race to create the day's
-        // document, so it is tried once more; the document exists by then.
-        let id = ProtectedChannelEgress::key(channel_id, day);
-        for _ in 0..2 {
-            let outcome = self
-                .col::<Document>(EGRESS)
-                .update_one(
-                    doc! { "_id": &id, "bytes": { "$lte": room } },
-                    doc! {
-                        "$inc": { "bytes": bytes },
-                        "$setOnInsert": {
-                            "channel_id": channel_id,
-                            "day": day,
-                            "expires_at": date_bson(&expires_at)
-                        }
-                    },
-                )
-                .upsert(true)
-                .await;
-            match outcome {
-                Ok(result) => {
-                    return Ok(result.matched_count == 1 || result.upserted_id.is_some())
-                }
-                Err(error) if is_duplicate_key(&error) => continue,
-                Err(_) => return Err(create_database_error!("update_one", EGRESS)),
-            }
+    async fn add_protected_channel_egress_for_user(
+        &self,
+        channel_id: &str,
+        user_id: &str,
+        day: i32,
+        bytes: i64,
+        user_budget: i64,
+        channel_budget: i64,
+        expires_at: Timestamp,
+    ) -> Result<bool> {
+        check_egress(day, bytes)?;
+        // Never fits: refuse before either counter is written
+        if !egress_fits(user_budget, bytes) || !egress_fits(channel_budget, bytes) {
+            return Ok(false);
         }
-        Ok(false)
+
+        // The user's counter first; a refusal there never reaches the
+        // channel's. The two are separate atomic writes: a channel refusal
+        // keeps the user's charge.
+        let charged = add_egress(
+            self,
+            user_egress_id(channel_id, user_id, day),
+            doc! {
+                "channel_id": channel_id,
+                "user_id": user_id,
+                "day": day,
+                "expires_at": date_bson(&expires_at)
+            },
+            bytes,
+            user_budget,
+        )
+        .await?;
+        if !charged {
+            return Ok(false);
+        }
+        self.add_protected_channel_egress(channel_id, day, bytes, channel_budget, expires_at)
+            .await
     }
 }

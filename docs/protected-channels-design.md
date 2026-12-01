@@ -75,6 +75,16 @@ fix round adds `ProtectedStorageShareFull` (#340), the per-channel egress budget
 (#343). Text it changes is rewritten in place and marked "BE-FR1"; the amendments are in 1.3
 (R36), 2.7, 7.1, 7.6 and 7.7 (7.7.12 is new).
 
+**S3 wave B2 and fix round BE-FR2 (2026-11-30, #344 to #351).** The two autumn routes are
+built (branch commit `1fee9e4a`) and the B2 wave audit's fix round is applied on top.
+Section 7.7 now describes them as built: the upload contract (#344), the upload check order
+with `SendMessage` and the lost signer (#345), the spawned task and the upload deadlines
+(#346), the per-member egress share, which replaces the per-user hourly budget of #341
+(#347), the fetch order (#348), the sentences owed from BE-FR1 and the re-key rule (#349),
+the accepted residuals (#350) and the client-facing answers (#351). Text it changes is
+rewritten in place and marked "B2" or "BE-FR2"; the amendments are in 7.1, 7.6 and 7.7
+(7.7.13 and 7.7.14 are new). Nothing of S3 is deployed or enabled.
+
 How to read it:
 
 - **MUST / MUST NOT / SHOULD** are normative.
@@ -6351,13 +6361,17 @@ storage_max_share_pct = 50           # D-5: one uploader's live bytes, percent o
 blob_orphan_hours = 6                # reconciler arm (a): Reserved/Uploaded rows older than this become Deleted{Orphan}
 blob_reconcile_grace_minutes = 10    # reconciler arm (b): grace before an Attached row without its message is Deleted{MessageGone}
 channel_egress_bytes_per_day = 50000000000  # BE-FR1: served bytes per channel per UTC day (i64, > 0); over it = 429, never a delete (7.7.12)
+channel_egress_user_share_pct = 25   # BE-FR2: one member's share of that daily budget, in percent (u8, 1 ..= 100) (7.7.12)
 ```
 
-- **Validation (lane B1e; BE-FR1 lists all five bounds).** `storage_per_slot_bytes > 0`,
+- **Validation (lane B1e; BE-FR1 lists all five bounds; BE-FR2 adds a sixth).**
+  `storage_per_slot_bytes > 0`,
   `storage_max_share_pct` in `1 ..= 100`, `blob_orphan_hours >= 1` (0 would reap an upload
   still streaming), `blob_reconcile_grace_minutes >= 1` (0 would judge a claim whose message
   insert is still in flight or not yet on the replica) and `channel_egress_bytes_per_day > 0`
-  (0 or less would refuse every fetch while reading as configured). As built, each is a
+  (0 or less would refuse every fetch while reading as configured); BE-FR2 (#347, lane
+  FR2-B): `channel_egress_user_share_pct` in `1 ..= 100` (0 would refuse every fetch, and
+  above 100 the member cap caps nothing; no clamp). As built, each is a
   `deserialize_with` on the field: an invalid value fails the configuration at load, so
   every service refuses to start, and no upload, fetch or reconciler arm ever runs against
   it (fails closed).
@@ -7340,6 +7354,13 @@ uploader's own bytes, never another member's, and comes only after the seat chec
 step 8), so it is no oracle. It too pins its status in both tables, joins stoat.js's error
 lists and needs the frontend `ErrorType` cast. The egress refusal (7.7.12) is no new
 variant.
+**B2 and BE-FR2 (#344, #345, #347).** No new variant. `ProtectedBlobInvalid` (400) gains a
+third use: an upload whose length header is missing or malformed, or whose body is not
+exactly the declared ciphertext, in length or in time (7.7.3 steps 7 and 9). The upload
+route also reuses `MissingPermission { permission: "SendMessage" }` (403, step 5b) and
+`ProtectedChannelResecuring { reason: "owner_device_lost" }` (409, step 6b). The fetch
+route answers the one `InSlowmode { retry_after }` (429) for the member's share and for
+the channel's budget (7.7.12). The client-facing table is 7.7.14.
 
 ### 7.7 S3 channel files (S3-B0, #326 to #338)
 
@@ -7386,7 +7407,8 @@ to `Deleted` (`Aborted`, `Orphan`, `ChannelDeleted`, `Purged`). Live states are
 `Reserved | Uploaded | Attached`; they count toward the allowance and the share cap.
 
 **Deleted reasons.** `Aborted`: the upload route failed after the reservation (stream error,
-length mismatch). `Orphan`: reconciler arm (a). `MessageGone`: a message delete fast path or
+length mismatch, a wrong field, a body that stalled or ran past its deadline; 7.7.3).
+`Orphan`: reconciler arm (a). `MessageGone`: a message delete fast path or
 arm (b). `ChannelDeleted`: the channel and server delete cascade. `Purged`: the S5 purge,
 Terminated included. `StorageLimit`: reserved for the spec's prune-on-quota, which D-2
 rejected; nothing writes it while D-2 stands (7.7.7).
@@ -7406,8 +7428,10 @@ normative): `insert_protected_blob_reserved`, `mark_protected_blob_uploaded`,
 `mark_protected_blobs_deleted_for_channel`, `mark_protected_blob_deleted` (added 11-27 from
 B0's gap note, 7.7.3), `fetch_protected_blobs_to_sweep`, `delete_protected_blob_row`,
 `fetch_stale_protected_blobs`, `fetch_attached_protected_blobs_page`,
-`recount_protected_storage`, `fetch_protected_storage` and, from BE-FR1 (#341),
-`add_protected_channel_egress` (7.7.12). Mongo uses one transaction where a method moves a
+`recount_protected_storage`, `fetch_protected_storage`, from BE-FR1 (#341)
+`add_protected_channel_egress` and, from BE-FR2 (#347),
+`add_protected_channel_egress_for_user` (7.7.12).
+Mongo uses one transaction where a method moves a
 row and the storage doc together; Reference does it under its lock.
 **Reference lock order (BE-FR1, #343).** The three S3 maps come LAST, after every map of
 the 2.5 (d) order and the Prot maps: `... -> e2ee_queue -> ... -> prot_store_cursors ->
@@ -7419,10 +7443,18 @@ path that holds an S3 map with an earlier one (the S3 cascade and purge of 7.7.5
 the earlier one first.
 
 **Stored raw.** No server-key wrap and no `key_id` (Phase 4 5.3), under the `e2ee_` prefix.
-`rekey_files` keeps every `e2ee_` key (`orphan_verdict`) and its `distinct` over `key_id`
-cannot find a raw row, so this is a regression TEST, not a code change (lane B2f; S3-PA
-MINOR-1): `e2ee_pc/*` objects are kept and never re-keyed, and the tool knows the
-collection.
+`rekey_files` keeps every `e2ee_` key (`orphan_verdict`), so `e2ee_pc/*` objects are never
+deleted as orphans. This is a regression TEST, not a code change (lane B2f; S3-PA
+MINOR-1).
+**B2 (#349) corrects B0's reason for "never re-keyed"** (B0: the tool's `distinct` over
+`key_id` cannot find a raw row, "and the tool knows the collection"). The tool's `migrate`
+pass selects legacy rows by `{ key_id: null, iv != "" }`, and a raw row, which has neither
+field, WOULD match that filter. Channel blobs are safe only because the tool never reads
+`protected_channel_blobs`: it reads `attachment_hashes`, `e2ee_blobs` and `upload_sessions`
+(and its own journal). **Rule, for every later slice (S3c and Phase 4 included): never
+store a protected row in a collection the re-key tool reads.** Two tests pin it
+(`protected_channel_blobs_are_kept`, `raw_protected_rows_are_never_selected_for_rekeying`;
+the second also scans the tool's source for the collection name).
 
 #### 7.7.2 Threat model (plan 2.1)
 
@@ -7439,13 +7471,20 @@ Two autumn routes, kept apart from the evidence routes (`autumn/src/api/evidence
 
 - `POST /protected/{channel_id}/blobs` (S3a and S3b; one-shot). Multipart field `file`,
   constant filename `blob`, content type `application/octet-stream` (nothing about the file
-  leaves the envelope). Its own `DefaultBodyLimit` sized to the slice cap (the `api.rs`
-  pattern). Streams to the store; never reads the whole body into memory (a raw streaming PUT
-  helper in the `files` crate, lane B2d, since `upload_to_s3` wraps and takes `&[u8]`).
-  Answers `201 { id, size }` (`size` = ciphertext bytes).
-- `GET /protected/{channel_id}/blobs/{blob_id}`. Optional `Range`; `200` or `206` with the
-  raw ciphertext. The channel id is in the path so the seat and view checks run before the
-  row lookup (no blob-id timing oracle).
+  leaves the envelope; the server reads only the field NAME). Its own `DefaultBodyLimit`
+  (`PROTECTED_BLOB_BODY_LIMIT`: the slice cap plus 64 KiB of multipart slack; the `api.rs`
+  pattern). Streams to the store; never reads the whole body into memory (the raw streaming
+  helper `upload_raw_stream_to_s3` in the `files` crate, lane B2d, since `upload_to_s3`
+  wraps and takes `&[u8]`).
+  **As built (B2, #344; replaces B0's `201 { id, size }`).** The request MUST carry the
+  header `x-blob-length`: the exact ciphertext length in bytes, decimal digits only. The
+  quota is reserved from it before the body is read, and the body must be exactly that
+  long. Success answers `201 { "id" }` and nothing else (the client already knows the
+  size).
+- `GET /protected/{channel_id}/blobs/{blob_id}`, and `HEAD` on the same path (B2). Optional
+  single `Range`; `200` or `206` with the raw ciphertext, `416` for a `Range` the route does
+  not take ("Range", below). The channel id is in the path so the seat and view checks run
+  before the row lookup (no blob-id timing oracle).
 
 **DECISION (S3-B0), #330: upload check order and exact answers (plan 2.2, S3-PA MINOR-5
 and M-6).** In this one order:
@@ -7455,22 +7494,65 @@ and M-6).** In this one order:
 | 1 | `require_protected_available()` (`e2ee_enabled`) | `FeatureDisabled { feature: "e2ee" }` |
 | 1b | `[features.protected_channels] attachments` | `FeatureDisabled { feature: "protected_attachments" }` |
 | 2 | a session bound to an E2EE device (a bot or an unbound session fails; as `autumn/src/e2ee.rs`) | `NotAuthenticated` |
-| 3 | the channel exists, is a server `TextChannel`, the caller has ViewChannel, and it is protected | `NotFound` |
-| 4 | the caller holds an active seat AND `seat_holder_lacks_access(db, Some(&user), Some(&member), &channel, &server)` is false (S2's predicate, `crates/core/database/src/util/protected_access.rs`) | `NotFound` |
+| 3 | the channel exists, is a protected server `TextChannel`, and its server row exists (as built: ViewChannel is not read here, it is part of step 4) | `NotFound` |
+| 4 | the caller is a member of the server, `seat_holder_lacks_access(db, Some(&user), Some(&member), &channel, &server)` is false (S2's predicate, `crates/core/database/src/util/protected_access.rs`: not a bot, not `privileged`, has ViewChannel on the channel), AND the caller holds an active seat | `NotFound` |
 | 5 | the caller's device is a current member of the channel's open Text group (as the 7.3 step 7 check) | `NotFound` |
+| 5b | BE-FR2 (#345): the caller has `SendMessage` on the channel, by the permission calculus the send route uses (`calculate_channel_permissions`) | `MissingPermission { permission: "SendMessage" }` (403) |
 | 6 | the entitlement exists and `allows_text_traffic()` (Active or Grace, D-4); a missing entitlement fails closed | `ProtTankFrozen` (403) |
-| 6b | `pending_removals` and `pending_device_removals` are empty (the send would be refused anyway) | `ProtectedChannelResecuring { reason: "pending_removal" }` |
-| 7 | the ciphertext length is `>= 1` and at most the slice cap's ciphertext length (AE2A formula over the scope's `max_plaintext()`: 20 MB plaintext in S3a, 90 MB in S3b) | `FileTooSmall` / `FileTooLarge { max }` (the one-shot E2EE route's answers) |
-| 8 | `insert_protected_blob_reserved(blob, allowance, max_share)` (7.7.7): the pool AND the uploader's share, atomically, then the row is inserted `Reserved` (with the channel's `server_id`, 7.7.1) | the pool: `ProtectedStorageFull { used, allowance }` (409); the share (BE-FR1, #340): `ProtectedStorageShareFull { used, max_share }` (409) |
-| 9 | stream to the row's `path`; exactly `size` bytes -> `mark_protected_blob_uploaded(id)` | stream or store failure: the row goes `Deleted { Aborted }` (releasing the reservation) and the answer is `InternalError`; a byte count other than the reserved `size`: the same, answered `FailedValidation` |
+| 6b | the open Text group's `signer_lost` is unset (BE-FR2, #345), then `pending_removals` and `pending_device_removals` are empty (the send would be refused anyway; the send gate's order) | `ProtectedChannelResecuring { reason: "owner_device_lost" }`, then `ProtectedChannelResecuring { reason: "pending_removal" }` (409) |
+| 7 | B2 (#344): the header `x-blob-length` is present and all decimal digits; the declared ciphertext length is `>= 1` and at most the slice cap's ciphertext length (AE2A formula over the scope's `max_plaintext()`; S3a as built: 20 MiB plaintext = 20,971,852 bytes, `MAX_PROTECTED_BLOB_SIZE`; 90 MB plaintext in S3b) | missing, empty or not all digits: `ProtectedBlobInvalid` (400); `0`: `FileTooSmall`; over the cap, or a digit string past u64: `FileTooLarge { max }` (422, `max` = the cap) |
+| 8 | `insert_protected_blob_reserved(blob, allowance, max_share_pct)` (7.7.7; BE-FR1 signature, #349): `allowance` = `storage_per_slot_bytes * slot_cap` (checked; the driver adds `extra_bytes`), `max_share_pct` = `storage_max_share_pct`. The pool AND the uploader's share, atomically, then the row is inserted `Reserved` (with the channel's `server_id`, 7.7.1) | the pool: `ProtectedStorageFull { used, allowance }` (409); the share (BE-FR1, #340): `ProtectedStorageShareFull { used, max_share }` (409, `max_share` in bytes); both broken: the pool refusal answers |
+| 9 | read the one multipart field, which must be named `file`, and stream it to the row's `path`; exactly `size` bytes -> `mark_protected_blob_uploaded(id)` | B2 (#344; replaces B0's `FailedValidation`): another field or none, a broken multipart body, a body shorter or longer than the declared length, or one that stalls or runs past its deadline (below): the row goes `Deleted { Aborted }` (releasing the reservation) and the answer is `ProtectedBlobInvalid` (400). A store failure or a failed commit: the same release, answered `InternalError` |
 
 - Steps 3 to 5 answer the SAME `NotFound` body, and nothing before step 6 reads the blob
   collection or the storage doc, so an outsider learns nothing. Bots, staff (`privileged`) and
-  users without ViewChannel fail step 4 through the same predicate the send uses, so the file
-  routes can never diverge from sends (S3-PA M-6). S3 writes no access helper of its own.
-- **Open for lane B2a (not fixed here):** how the client declares the ciphertext length
-  before the body is streamed (step 8 reserves before step 9 streams). Whatever B2a pins, the
-  streamed count must equal the reserved `size`, or step 9 refuses.
+  users without ViewChannel fail step 4 inside S2's predicate. S3 writes no access helper of
+  its own.
+- **BE-FR2 (#345) corrects B0's "the same predicate the send uses, so the file routes can
+  never diverge from sends".** The send route does not call `seat_holder_lacks_access`; the
+  seat reconciler, the seat validation and `GET .../seats` do. The send has its own gate
+  (7.3). So the file routes and the send are two gates, kept in step by repeating the
+  send's refusals in steps 5b, 6 and 6b and by test (7.7.11), not by sharing one predicate
+  (S3-PA M-6 stays an obligation).
+- **Step 5b (BE-FR2, #345; B2 audit MINOR 1).** A file is part of a send, so an upload needs
+  `SendMessage`. It is a typed 403, not the 404: it runs only after steps 3 to 5, so only a
+  seated member with access ever sees it. It answers BEFORE Frozen (step 6), as the send
+  route checks the permission before the tank. Fetch has no step 5b: reading needs no
+  `SendMessage`.
+- **Step 6b (BE-FR2, #345; B2 audit MINOR 2).** A lost list signer answers first, as in the
+  send gate: `owner_device_lost` before `pending_removal`. B2 did not read `signer_lost`,
+  so an upload could succeed in a channel where no send could claim it.
+- **Closed (B2, #344): how the length is declared.** B0 left this open for lane B2a. The
+  client sends `x-blob-length` (step 7); step 8 reserves exactly that many bytes, and step
+  9 refuses a body of any other length. The header is read only at step 7, so a caller
+  without access gets the same 404 with or without it.
+- **The reservation runs in a spawned task (B2, #346).** Steps 8 and 9 run in a task of
+  their own, not in the request future. A client that goes away cannot leave a reservation
+  unreleased or a store upload half done: the task sees the broken body, the store upload
+  is aborted and the row is released. If the task itself fails (a panic), the handler
+  releases the row and answers `InternalError`.
+- **Upload deadlines (BE-FR2, #346; B2 audit M2).** `UPLOAD_IDLE_TIMEOUT` = 30 s: the
+  longest wait for the next piece of the body, and for the field header before it. Only
+  the wait on the client counts, not the time the store takes between two reads.
+  `UPLOAD_TOTAL_TIMEOUT` = 10 min: from just before the reservation to the last byte of the
+  body (the store's completion call and the commit after it are under neither clock). A
+  body that breaks either is a broken body: `ProtectedBlobInvalid`, the row `Deleted {
+  Aborted }`, nothing left in the store. The deadlines work by making the body stream
+  yield an error; nothing times out the store helper. Before BE-FR2 a trickled upload held
+  its reservation until arm (a), hours later.
+- **The store helper (lanes B2d and FR2-D).** `upload_raw_stream_to_s3(bucket_id, path,
+  stream, declared_len, max_len)` writes a multipart upload, so the object exists only
+  once every byte has arrived, and it aborts the upload itself on any failure. BE-FR2: it
+  opens nothing on the store until the stream yields its first non-empty chunk, so a
+  request that declares a length and sends nothing never reaches the store. Its future
+  MUST be driven to completion: never drop it, cancel it or wrap it in a timeout, because
+  the abort runs inside it (a dropped future leaves its parts on the store, 7.7.13). Its
+  size errors (`FileTooSmall`, `FileTooLarge`) are remapped to `ProtectedBlobInvalid` at
+  step 9; only step 7 answers those two to the client.
+- **A driver `InvalidOperation` at step 8 is a server bug (BE-FR1, #349).** The driver
+  answers it for a row that is not a fresh reservation and for a `max_share_pct` outside
+  `1 ..= 100` (which the configuration already refuses at load). The route answers
+  `InternalError`, never a quota refusal.
 - **Gap closed (BE-FR1, #343).** B0 noted that the pinned trait had no per-row move of a
   `Reserved` or `Uploaded` row to `Deleted` (step 9's `Aborted`, arm (a)'s `Orphan`). B1a
   added it (addendum 11-27): `mark_protected_blob_deleted(id, reason)`, a CAS on one
@@ -7488,23 +7570,49 @@ kill switch for the file plane, and turning it off deletes nothing), then:
 | Step | Check | Refusal |
 |---|---|---|
 | 6 | the entitlement exists and `allows_text_traffic()`; checked only AFTER steps 1 to 5, so only seated members, who already see the stage, learn it | `ProtTankFrozen` (403) |
-| 7 | `fetch_protected_blob(channel_id, blob_id)`: the row's `channel_id` equals the path's; its state is `Attached`, or `Uploaded` with the caller as the uploader user AND device | `NotFound` (another channel's row, `Reserved`, `Deleted`, another device's `Uploaded`, no row, no object in the store) |
-| 7b | BE-FR1 (#341): `add_protected_channel_egress` for the bytes this response will serve (7.7.12) | over the channel's daily budget: `InSlowmode { retry_after }` (429), nothing written, nothing deleted |
-| 8 | serve from the row's `path` | |
+| 7 | `fetch_protected_blob(channel_id, blob_id)`: the row's `channel_id` equals the path's; its state is `Attached`, or `Uploaded` with the caller as the uploader user AND device | `NotFound` (another channel's row, `Reserved`, `Deleted`, another device's `Uploaded`, no row) |
+| 7a | B2 (#344): the `Range` header, if there is one, is a single `bytes=` range inside the blob ("Range", below). A `HEAD` answers here, with headers only | `416` with `Content-Range: bytes */<size>`; nothing charged, the store not read |
+| 8 | BE-FR2 (#348): the object exists at the row's `path` (`object_exists_in_s3`), then it is opened, whole or the range | no object: `NotFound`, the same 404 as step 7, nothing charged; a store failure: `InternalError`, nothing charged |
+| 7b | BE-FR1 (#341), BE-FR2 (#347): `add_protected_channel_egress_for_user` for the bytes this response will serve (7.7.12) | over the member's share or over the channel's daily budget: the same `InSlowmode { retry_after }` (429); nothing served, nothing deleted |
+| 8, cont. | stream the opened object to the client | |
 
+- **Order (BE-FR2, #348; B2 audit MINOR 3): probe, open, charge, stream.** The step labels
+  7b and 8 are BE-FR1's and the code's; the order is this table's. B2 charged before it
+  opened, so a row whose object was missing charged the member and the channel for bytes
+  never served and then failed. Now the probe and the open come first: a row without an
+  object is the single 404 and charges nothing, and a store failure is a 500 that charges
+  nothing. The cost: a fetch refused at 7b has already opened one store GET, which is
+  dropped unread (7.7.13).
+- **Range (B2, #344).** Strict, because served bytes are charged: exactly one of
+  `bytes=a-b`, `bytes=a-` and `bytes=-n`, digits only. `a-b` needs `a <= b` and `a` inside
+  the blob, and `b` is cut to the last byte; `-n` needs `n > 0` and serves the final `n`
+  bytes (the whole blob when `n` is larger). Everything else is `416`: another unit,
+  several ranges, a sign or a space, a start at or past the end, a header that is not
+  text. It never falls back to the whole blob, as the plain download route does.
+- **`HEAD` (B2).** The same steps 1 to 7 and the same `Range` parse; it answers the headers
+  of the `200`, `206` or `416` with no body. It is charged no bytes and never reads the
+  store. So a `HEAD` for a row whose object is missing still answers `200` where the `GET`
+  answers 404: a `HEAD` is not proof that the bytes exist. It does count in the
+  `protected_fetch` request bucket.
 - **Serve.** Range-capable streaming built in autumn's `download.rs` style (`serve_v2`
   minus the decrypt) on the raw `fetch_stream` / `fetch_range` helpers of the `files` crate
   (S3-PA MINOR-2); `Content-Type: application/octet-stream`, `Content-Disposition:
-  attachment`, `Cache-Control: private, no-store`. No mark-on-GET, no TTL while funded, never
-  deleted on fetch.
+  attachment`, `Cache-Control: private, no-store`, `Accept-Ranges: bytes` and, from BE-FR2,
+  `X-Content-Type-Options: nosniff`, on every blob response, the `416` included. No
+  mark-on-GET, no TTL while funded, never deleted on fetch.
 - **No pending-removal check on fetch:** a fetch adds nothing to the channel. Removal still
   revokes at once, because steps 4 and 5 are live.
-- **Rate limits (lane B2c).** An explicit resolver arm for each route in `ratelimits.rs`
-  (an unmatched path falls to the unmetered `("any", u32::MAX)` arm, and `[_, "upload", ..]`
-  matches any prefix), plus a per-user fetch-bytes budget per hour (channel blobs have no
-  ack cap). Each S3c route of 4 or 6 segments needs its own arm. BE-FR1 (#341): the
-  per-user hourly budget lives in the autumn rate limiter, not in the database; the
-  per-channel daily budget is a database counter (7.7.12). They are independent.
+- **Rate limits (lane B2c; BE-FR2, #347).** An explicit resolver arm for each route in
+  `ratelimits.rs` (an unmatched path falls to the unmetered `("any", u32::MAX)` arm, and
+  `[_, "upload", ..]` matches any prefix). As built: bucket `protected_upload`, 10 requests
+  per 10 s, for the `POST`; bucket `protected_fetch`, 100 requests per 10 s, for `GET` and
+  `HEAD`. Both are per user, mirror `e2ee_upload` and `e2ee_fetch`, and share no accounting
+  with them; each arm pins the literal segments and the exact segment count. Each S3c route
+  of 4 or 6 segments needs its own arm.
+  **BE-FR2 replaces "a per-user fetch-bytes budget per hour" (B0) "in the autumn rate
+  limiter" (BE-FR1).** It was never built: the limiter counts requests, not bytes. What
+  bounds one member's bytes is that member's share of the channel's daily egress budget,
+  a database counter like the channel's (7.7.12).
 - **OpenAPI (lane B2e).** Both routes in autumn `main.rs`'s utoipa `paths(...)` and
   components.
 
@@ -7623,6 +7731,12 @@ The S4 legal-hold stub (2.9, `server_legal_holds`) pauses the blob sweep the way
 - **Share cap** (D-5) = `allowance * storage_max_share_pct / 100`, rounded down: one
   uploader's live bytes in the channel (`Reserved | Uploaded | Attached`, summed over the
   `{channel_id, uploader_user_id, state}` index) plus the new `size` must not exceed it.
+  As built (BE-FR1, #349): the route passes the PERCENTAGE, `insert_protected_blob_reserved(
+  blob, allowance, max_share_pct)`, with `allowance` = `storage_per_slot_bytes * slot_cap`;
+  the driver adds `extra_bytes` and takes the share of that total. A percentage outside
+  `1 ..= 100` is `InvalidOperation` (the driver does not trust the configuration's check).
+  When one upload would break both limits, the channel refusal (`ProtectedStorageFull`)
+  wins: the pool is checked first.
 - **Reserve, commit, release.** `insert_protected_blob_reserved` checks
   `used + reserved + size <= allowance` AND the share, then `reserved += size`, `version += 1`
   and inserts the row, atomically (Mongo: one transaction; Reference: under its lock); racing
@@ -7714,6 +7828,10 @@ The S4 legal-hold stub (2.9, `server_legal_holds`) pauses the blob sweep the way
   `ProtectedChannelBlob` row own this object" probe. Production storage is Cloudflare R2, so
   the reaper must not rely on a lifecycle backstop (Cloudflare R2 rejects autumn's
   abort-incomplete-multipart call; gates still run on local MinIO).
+  **Open for S3c (B2, #349).** Chunked sessions live in `upload_sessions`, a collection
+  `rekey_files` reads. That collides with the rule of 7.7.1 "Stored raw". S3c must settle
+  it before it ships: keep `ProtectedChannel` sessions out of that collection, or make the
+  tool skip the kind and pin that in its tests. Not decided here.
 
 #### 7.7.11 Verification obligations (S3)
 
@@ -7729,49 +7847,168 @@ a rate arm exists for every new route. BE-FR1 adds: the share refusal is
 `ProtectedStorageShareFull` and the pool refusal `ProtectedStorageFull`; a negative counter
 is recounted inside the reservation; the S5 purge leaves a held row counted (no zero); a
 legal hold keeps the rows of a deleted channel (7.7.6); the egress cases of 7.7.12.
+B2 and BE-FR2 add, in autumn (`protected_blobs.rs`): the length header cases; a wrong
+field and a short, long, silent or late body leave no object and no reservation;
+`SendMessage` is refused after the 404 steps and before Frozen; a lost signer refuses the
+upload, not the fetch; the strict `Range`; each member is held to their share and one
+member cannot drain the channel's egress; a row without an object is the same 404 and
+charges nothing. **Owed before READY (B2 audit MINOR 4; not part of BE-FR2):** one seeded
+router-level test in `api.rs` and one `TEST_DB=MONGODB` upload-then-fetch smoke. Until
+then the handler wrappers, the store-outage 500 path and the total deadline end to end
+through the upload are untested, and the autumn route tests run on the Reference driver.
 
-#### 7.7.12 Egress budget (S3 BE-FR1, #341; audit M2, D-13 re-check)
+#### 7.7.12 Egress budget (S3 BE-FR1, #341; audit M2, D-13 re-check; BE-FR2, #347)
 
 Channel blobs are fetched by every member, any number of times, with no ack cap, so one
 seated member (or a few colluding accounts) could make a 5 GB file cost terabytes of
-egress. Two independent budgets bound that:
+egress. Two byte budgets bound that. Both are database counters in one collection, charged
+by one call. **BE-FR2 (#347) replaces BE-FR1's "two independent budgets"**: its per-user
+half, an hourly fetch-bytes budget in autumn's rate limiter, was never built (the limiter
+counts requests, 7.7.3 "Rate limits"), and without it one member could spend the whole
+channel's day.
 
-- **Per user, per hour: the autumn rate limiter** (lane B2c, 7.7.3 "Rate limits"). A
-  fetch-bytes budget per user in autumn's rate limiter; no database state.
 - **Per channel, per UTC day: a database counter** (both drivers), collection
   `protected_channel_egress`, Rust `ProtectedChannelEgress { id: "<channel_id>:<yyyymmdd>",
   channel_id, day: i32, bytes: i64, expires_at: Timestamp }`. `day` is the UTC date as
   `yyyymmdd`; `expires_at` is the end of that UTC day plus 2 days, and the TTL index
   `protected_channel_egress_expires` (`expireAfterSeconds: 0`, 2.7 "BE-FR1") removes old
-  days. Reference: a map locked after `protected_channel_storage` (7.7.1).
-- **The method.** `add_protected_channel_egress(channel_id, day, bytes, budget, expires_at)
-  -> Result<bool>` on `AbstractProtectedChannelBlobs`: atomically, if the day's `bytes` so
-  far plus `bytes` is at most `budget`, add them (upserting the day doc) and return `true`;
-  otherwise change nothing and return `false`. `budget` is
+  days. Reference: a map locked after `protected_channel_storage` (7.7.1). The budget is
   `channel_egress_bytes_per_day` (7.1; default 50 GB, `> 0`).
-- **DECISION (BE-FR1), #341: where it runs and what it answers.** Fetch step 7b (7.7.3):
-  after every access check and the row lookup, before the first byte is served, so only a
-  seated member with a fetchable blob ever sees it (no oracle for outsiders). It charges
-  the bytes this response will serve: the row's `size` for a `200`, the range length for a
-  `206`. Charged up front and never refunded: a stream cut short still counts (fails
-  closed, never over budget). Over budget, the fetch answers `InSlowmode { retry_after }`
-  (429, the existing variant S2's successor limit already reuses, 7.6 "S2"), with
-  `retry_after` the seconds until the next UTC midnight; no new error variant. A request
-  larger than what is left of the day is refused whole, never served in part; clients fetch
-  big files by `Range`, so a later, smaller range can still fit.
-- **Nothing is deleted.** Over budget is a pause, never a prune: no blob, row or counter is
-  touched, uploads are unaffected, and the next UTC day starts a new doc.
-- **What it does not do.** The counter is per channel, not per member, so members who
-  exhaust it pause the channel's downloads for everyone until the next UTC day; the per-user
-  hourly budget is what spreads it. The upload route never reads it. The reconciler and
-  the sweep never read it. A file larger than the daily budget (an S3c tier above 50 GB,
-  7.7.9) cannot reach one member in full within one UTC day; the S3c tier review weighs
-  that against the budget.
+- **Per member, per channel, per UTC day (BE-FR2, #347; B2 audit M1).** One member's share
+  of the channel's budget: `user_budget = channel_egress_bytes_per_day *
+  channel_egress_user_share_pct / 100`, rounded down (computed in i128). The key is
+  `channel_egress_user_share_pct` (7.1): u8, default 25, valid `1 ..= 100`; any other value
+  fails the configuration at load (no clamp). No minimum is applied, so 0 is allowed as a
+  result: a budget of a few bytes rounds to a share of 0, and such a channel serves no
+  file. What it closes: a seated member could fetch their own `Uploaded` blob, drop the
+  connection and repeat, and spend the default 50 GB in about 250 s at the request limit,
+  pausing the channel's files for everyone until the next UTC day.
+- **The per-member document.** A document of its own in `protected_channel_egress`, with
+  the same `expires_at` and under the same TTL index; no migration change. Mongo: `_id` is
+  the embedded document `{ channel_id, user_id, day }` (a channel's doc has a string
+  `_id`), with the fields `channel_id`, `user_id`, `day`, `bytes` and `expires_at` (a BSON
+  date). Reference: the same map, under the key `u:<len>:<channel_id>:<len>:<user_id>:<day>#`
+  (`ProtectedChannelEgress::user_key`); it ends in `#` where a channel's key ends in a
+  digit, and both ids carry their length, so no two counters share a key. Mongo MUST NOT
+  read this collection through a typed struct (`expires_at` is a BSON date, and a
+  per-member `_id` is not a string); no fetch method exists, and B4 must keep to that.
+- **The methods**, on `AbstractProtectedChannelBlobs`. BE-FR1's
+  `add_protected_channel_egress(channel_id, day, bytes, budget, expires_at) -> Result<bool>`
+  is unchanged: atomically, if the day's `bytes` so far plus `bytes` is at most `budget`,
+  add them (upserting the day doc) and return `true`; otherwise change nothing and return
+  `false`. BE-FR2 adds `add_protected_channel_egress_for_user(channel_id, user_id, day,
+  bytes, user_budget, channel_budget, expires_at) -> Result<bool>`, which the fetch route
+  calls instead. In this exact order:
+  1. validate: non-positive `bytes`, or a `day` that is not a `yyyymmdd`, is
+     `InvalidOperation` (the same cases as the first method);
+  2. `bytes` alone is over `user_budget` or over `channel_budget`: `false`, nothing
+     written (an oversized request can never fit, so it charges no one);
+  3. the member's counter: add if the total stays within `user_budget`; otherwise `false`,
+     and the channel's counter is not touched;
+  4. the channel's counter, as the first method: add if the total stays within
+     `channel_budget` and return `true`; otherwise `false`, and the member's counter KEEPS
+     the bytes charged at step 3. There is no refund: the two are separate atomic writes
+     on Mongo (one lock on Reference, same result). It can only over-count the member,
+     never under-count the channel, and the document expires with the others.
+- **DECISION (BE-FR1), #341, amended by BE-FR2 (#347, #348): where it runs and what it
+  answers.** Fetch step 7b (7.7.3): after every access check, the row lookup, the `Range`
+  parse and the open of the object, before the first byte is served, so only a seated
+  member with a fetchable blob that exists ever sees it (no oracle for outsiders). It
+  charges the bytes this response will serve: the row's `size` for a `200`, the range
+  length for a `206`. A `HEAD` and a `416` are charged nothing. Charged up front and never
+  refunded: a stream cut short still counts (fails closed, never over budget). `day`,
+  `retry_after` and `expires_at` come from one clock read. Over either budget, the fetch
+  answers `InSlowmode { retry_after }` (429, the existing variant S2's successor limit
+  already reuses, 7.6 "S2"), with `retry_after` the seconds until the next UTC midnight; no
+  new error variant. **The member's refusal and the channel's are the same answer**: same
+  status, same type, same `retry_after`, and a client cannot tell them apart (both end at
+  the same midnight, so the client rule is one). A request larger than what is left of
+  the day is refused whole, never served in part; clients fetch big files by `Range`, so a
+  later, smaller range can still fit. An `InvalidOperation` from the method is a server
+  bug and answers `InternalError`, never 429.
+- **Nothing is deleted.** Over budget is a pause, never a prune: no blob and no row is
+  touched, uploads are unaffected, and the next UTC day starts new documents. What a
+  refusal writes: an oversized request and a member refusal write nothing; a channel
+  refusal leaves the member's counter charged (step 4).
+- **What it does not do.** The channel's counter is shared, so members together can still
+  exhaust it and pause the channel's downloads for everyone until the next UTC day; the
+  share only stops one member doing it alone (at the default 25 it takes four). A member
+  who keeps fetching in an exhausted channel spends their own share on refusals. The
+  upload route never reads either counter. The reconciler and the sweep never read them. A
+  file larger than a member's share (at the defaults 12.5 GB a day; an S3c tier above
+  that, 7.7.9) cannot reach one member in full within one UTC day; the S3c tier review
+  weighs that against the two keys.
 - **Verification (both drivers):** racing adds never exceed the budget; an add over budget
   returns `false` and writes nothing; a new `day` starts from zero; the fetch answers 429
   with `retry_after` up to the next UTC midnight and serves no byte; a `206` is charged its
   range length; with the budget exhausted the blob, its row and the storage doc are
-  unchanged; the TTL index exists with the pinned name.
+  unchanged; the TTL index exists with the pinned name. BE-FR2 adds: racing adds never
+  exceed a member's share; a member refusal leaves the channel's counter as it was; a
+  channel refusal leaves the member's counter charged; an oversized request writes
+  neither; one member at their share does not stop a second member; a share of 0 serves
+  nothing.
+
+#### 7.7.13 Accepted residuals (S3 B2 and BE-FR2, #350)
+
+Known and accepted in this round, not fixed. Each names what would close it.
+
+- **Multipart uploads left dangling by a restart or a task panic (B2 audit MINOR 5).** The
+  store helper aborts its own upload on every failure it sees (7.7.3). An autumn restart,
+  or a panic inside the upload task, ends it mid-flight with parts already on the store.
+  No object exists, because the upload never completed, and the row is released (by the
+  handler after a panic; by arm (a) after a restart, once `blob_orphan_hours` have passed).
+  The parts stay, and the reconciler cannot see them: it works from rows and objects, and
+  an unfinished multipart upload is neither. The backstop is the store's own stale-upload
+  expiry. Production is Cloudflare R2, which rejects autumn's abort-incomplete-multipart
+  call (7.7.10), so what R2 expires by itself must be confirmed before the flag goes on.
+  What would close it: a B4 sweep that lists unfinished multipart uploads under the
+  `e2ee_pc/` prefix and aborts the old ones. B4 decides.
+- **Response timing can tell a non-member that an id is a protected channel (B2 audit
+  NIT).** The refusals of steps 3 to 5 have identical bodies (7.7.3) but not identical
+  work: an unknown id ends after one read, a protected channel goes on to the server, the
+  membership, the permissions and the seats. With enough requests a caller without access
+  can tell "this id is a protected channel" from "no such channel". It learns nothing
+  about any blob (nothing before step 6 reads the blob collection), and the request bucket
+  slows the measurement. What would close it: the same reads on every miss, or a response
+  delayed to a fixed floor. Not planned.
+- **An over-budget fetch opens one store GET that is dropped (BE-FR2, #348).** The order
+  is probe, open, charge (7.7.3), so a fetch refused at step 7b has already opened the
+  object; the handle is dropped unread and no byte reaches the client. The cost is store
+  requests, at most the `protected_fetch` bucket's 100 per 10 s per member. What would
+  close it: a read-only "would it fit" check before the open, which needs a read of the
+  egress counters that does not exist today (7.7.12). Left for the BE-FR2 re-review to
+  rule.
+
+#### 7.7.14 Client-facing answers of the file routes (S3 B2 and BE-FR2, #351)
+
+What a client sees and what it must do. Every body is the usual `{ "type": ... }` error
+body, except the `416`. The request buckets of 7.7.3 answer the rate limiter's own 429,
+whose `retry_after` is in milliseconds; `InSlowmode` is in seconds (4.9).
+
+| Route | Case | Status | `type` | Client rule |
+|---|---|---|---|---|
+| upload | the body stalled (30 s), was incomplete or late (10 min), was not exactly `x-blob-length` bytes, or the field was not `file` | 400 | `ProtectedBlobInvalid` | re-send the SAME encrypted bytes; never encrypt the file again (one key, one artifact) |
+| upload | `x-blob-length` missing, empty or not all digits | 400 | `ProtectedBlobInvalid` | a client bug; a blind retry cannot help |
+| upload | no `SendMessage` in the channel | 403 | `MissingPermission { permission: "SendMessage" }` | not allowed to send here; do not retry |
+| upload | the list signer's device is lost | 409 | `ProtectedChannelResecuring { reason: "owner_device_lost" }` | as the send's refusal (6.1) |
+| upload | a removal is pending | 409 | `ProtectedChannelResecuring { reason: "pending_removal" }` | as the send's refusal (6.1) |
+| upload | declared length 0 | 422 | `FileTooSmall` | do not retry |
+| upload | declared length over the cap, or a digit string past u64 | 422 | `FileTooLarge { max }` | do not retry; `max` is the ciphertext cap (S3a: 20971852) |
+| upload | the channel is over its allowance | 409 | `ProtectedStorageFull { used, allowance }` | 7.7.7; nothing is pruned |
+| upload | the uploader is over their share | 409 | `ProtectedStorageShareFull { used, max_share }` | 7.7.7 |
+| fetch | over the member's share OR over the channel's daily budget (the two cannot be told apart) | 429 | `InSlowmode { retry_after }` | wait `retry_after` seconds, which run to the next UTC midnight; do not retry sooner |
+| fetch | no row, a row the caller may not see, or a row whose object is missing | 404 | `NotFound` | show the file as unavailable |
+| fetch | a `Range` the route does not take | 416 | none (`Content-Range: bytes */<size>`) | a client bug; send one `bytes=` range |
+| both | any access miss (steps 3 to 5) | 404 | `NotFound` | the same 404 as above |
+| both | Frozen, Settling, Deleted, Terminated, or no entitlement | 403 | `ProtTankFrozen` | 7.7.8 |
+| both | `e2ee_enabled` or `attachments` off | 400 | `FeatureDisabled { feature }` | hide the file plane (7.1 "S3") |
+| both | a bot, or a session bound to no E2EE device | 401 | `NotAuthenticated` | |
+| both | a store or server failure | 500 | `InternalError` | retry later; an upload re-sends the same bytes |
+
+- A plaintext fallback is never a client rule: a refused upload is never sent as an Autumn
+  upload (7.7).
+- The first row is the one retry that matters. A retried upload gets a new blob id; the
+  failed one was released (`Deleted { Aborted }`) and counts against nothing.
 
 ---
 
@@ -10917,7 +11154,8 @@ S3 is landed or enabled.
      the reconciler and the purge read no flag; `FileTooSmall` / `FileTooLarge { max }` reused
      for the size step; a stream failure is `Deleted { Aborted }`; the root advert carries
      `attachments`; open for B2a: how the length is declared before streaming; gap: no pinned
-     per-row delete for `Aborted` / `Orphan` (7.1, 7.7.3, 7.7.8).
+     per-row delete for `Aborted` / `Orphan` (7.1, 7.7.3, 7.7.8). (B2: the length
+     declaration is closed, #344; BE-FR2: "S2's predicate" is not the send's, #345.)
 331. DECISION (S3-B0): the claim runs inside the driver's `insert_message` with the id from
      `create_from_api_with_id`, after slowmode and `consume_nonce`; the CAS predicate; all or
      nothing; `ProtectedBlobInvalid` on any miss (7.3, 7.7.4).
@@ -10962,7 +11200,9 @@ S3 is landed or enabled.
      `channel_egress_bytes_per_day` (50 GB, `> 0`); fetch step 7b charges the bytes to serve
      before the first byte, never refunded; over budget `InSlowmode { retry_after }` 429 until
      the next UTC day, nothing deleted; the per-user hourly fetch budget lives in the autumn
-     rate limiter (2.7, 7.1, 7.7.3, 7.7.12).
+     rate limiter (2.7, 7.1, 7.7.3, 7.7.12). (BE-FR2: the hourly budget was never built; a
+     per-member share of the daily budget replaces it, and step 7b now runs after the
+     object is opened, #347, #348.)
 342. S3 BE-FR1 (m8): `server_id` on the blob row, set at reservation, never empty; the sweep
      reads the legal hold of the row's `server_id`, so a hold survives a channel delete; R36
      amended: only a server delete (which deletes the hold row) ends it (1.3, 7.7.1,
@@ -10973,6 +11213,47 @@ S3 is landed or enabled.
      `-> protected_channel_blobs -> protected_channel_storage -> protected_channel_egress`
      (after `prot_store_cursors`), in the doc and as the tail of both code lists (7.1,
      7.7.1, 7.7.3).
+344. S3 B2 as built (closes "open for B2a" of #330; replaces `201 { id, size }` and step
+     9's `FailedValidation`): the upload needs the header `x-blob-length` (the exact
+     ciphertext length, decimal digits) and the multipart field `file`, and answers
+     `201 { "id" }`; a missing or malformed header, and any body that is not exactly that
+     length, are `ProtectedBlobInvalid`; a digit string past u64 is `FileTooLarge`; the S3a
+     cap is 20 MiB plaintext, 20,971,852 ciphertext bytes; fetch takes one strict `Range`
+     (416 otherwise), serves `HEAD` uncharged and sends `nosniff` (7.6, 7.7.3).
+345. S3 BE-FR2 (B2 audit MINOR 1, 2): upload step 5b `MissingPermission { permission:
+     "SendMessage" }` 403, after the 404 steps and before Frozen; step 6b answers
+     `ProtectedChannelResecuring { reason: "owner_device_lost" }` for a lost signer before
+     `pending_removal`; corrected: ViewChannel is read inside step 4's
+     `seat_holder_lacks_access`, which the send route does not call (7.7.3).
+346. S3 BE-FR2 (B2 audit M2): the reservation and the stream run in a spawned task;
+     `UPLOAD_IDLE_TIMEOUT` 30 s (the field header too; only waiting on the client counts)
+     and `UPLOAD_TOTAL_TIMEOUT` 10 min, enforced by the body stream yielding an error; a
+     late body is `ProtectedBlobInvalid` and `Deleted { Aborted }`; the store helper opens
+     its multipart upload at the first non-empty chunk and must never be cancelled (7.7.3).
+347. DECISION (BE-FR2, B2 audit M1; replaces the per-user hourly budget of #341, never
+     built): a per-member share of the channel's daily egress,
+     `channel_egress_user_share_pct` (25, `1 ..= 100`, fails at load otherwise),
+     `user_budget` = budget * pct / 100 rounded down, 0 allowed;
+     `add_protected_channel_egress_for_user` (validate; an oversized request writes
+     nothing; the member's counter; then the channel's, whose refusal keeps the member's
+     charge); the per-member document; both refusals are the same `InSlowmode`; the request
+     buckets `protected_upload` 10 per 10 s and `protected_fetch` 100 per 10 s (7.1, 7.7.3,
+     7.7.12).
+348. S3 BE-FR2 (B2 audit MINOR 3): fetch order probe, open, charge, stream; a row whose
+     object is missing is the one 404 with nothing charged; a `HEAD` never reads the store,
+     so it still answers 200 for such a row (7.7.3).
+349. S3 sentences owed from BE-FR1, and the re-key rule: step 8 is
+     `insert_protected_blob_reserved(blob, allowance, max_share_pct)` with `allowance` =
+     `storage_per_slot_bytes * slot_cap`; a percentage outside `1 ..= 100` is
+     `InvalidOperation`; the channel refusal wins when both limits are broken; channel
+     blobs are never re-keyed only because `rekey_files` never reads
+     `protected_channel_blobs`, so no protected row may live in a collection that tool
+     reads; open for S3c: `upload_sessions` (7.7.1, 7.7.3, 7.7.7, 7.7.10).
+350. S3 accepted residuals: multipart uploads left by a restart or a task panic are
+     invisible to the reconciler (the store's stale-upload expiry; a possible B4 sweep
+     under `e2ee_pc/`); response timing can tell a non-member that an id is a protected
+     channel; an over-budget fetch opens one store GET that is dropped (7.7.13).
+351. S3 client-facing answers of the file routes: status, type and client rule (7.7.14).
 
 ---
 

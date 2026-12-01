@@ -18,15 +18,19 @@ use futures::{Stream, StreamExt};
 use revolt_config::{config, report_internal_error};
 use revolt_database::{
     iso8601_timestamp::{Duration, Timestamp},
-    util::protected_access::seat_holder_lacks_access,
+    util::{permissions::DatabasePermissionQuery, protected_access::seat_holder_lacks_access},
     Channel, ChannelEntitlement, Database, MlsGroup, MlsGroupKind, ProtectedBlobDeletedReason,
     ProtectedBlobState, ProtectedChannelBlob, Session, User,
 };
 use revolt_files::{
-    delete_from_s3, fetch_range_from_s3, fetch_stream_from_s3, upload_raw_stream_to_s3,
+    delete_from_s3, fetch_range_from_s3, fetch_stream_from_s3, object_exists_in_s3,
+    upload_raw_stream_to_s3,
 };
+use revolt_permissions::{calculate_channel_permissions, ChannelPermission};
 use revolt_result::{create_error, Error, ErrorType, Result};
 use serde::Serialize;
+use std::time::Duration as StdDuration;
+use tokio::time::Instant;
 use utoipa::ToSchema;
 
 /// Largest plaintext of a channel file in this slice (S3a). Equals the
@@ -61,6 +65,13 @@ pub const BLOB_FIELD_NAME: &str = "file";
 /// reserved before the body is read, and the body must be exactly this long.
 pub const BLOB_LENGTH_HEADER: &str = "x-blob-length";
 
+/// Longest wait for the next piece of an upload body. Only the wait on the
+/// client counts, not the time the store takes between two reads.
+pub const UPLOAD_IDLE_TIMEOUT: StdDuration = StdDuration::from_secs(30);
+
+/// Longest an upload may take, from its reservation to its last byte
+pub const UPLOAD_TOTAL_TIMEOUT: StdDuration = StdDuration::from_secs(10 * 60);
+
 const SECONDS_PER_DAY: i64 = 86_400;
 
 /// Upload body, for the API schema only: the handler reads the multipart
@@ -88,6 +99,7 @@ struct Settings {
     storage_per_slot_bytes: i64,
     storage_max_share_pct: u8,
     egress_bytes_per_day: i64,
+    egress_user_share_pct: u8,
 }
 
 impl Settings {
@@ -101,6 +113,7 @@ impl Settings {
             storage_per_slot_bytes: protected.storage_per_slot_bytes,
             storage_max_share_pct: protected.storage_max_share_pct,
             egress_bytes_per_day: protected.channel_egress_bytes_per_day,
+            egress_user_share_pct: protected.channel_egress_user_share_pct,
         }
     }
 }
@@ -219,6 +232,16 @@ async fn authorize(
     Ok((device_id, access))
 }
 
+/// Step 5b (upload only): a file is part of a send, so the caller needs
+/// `SendMessage`, computed as the send route computes it. It runs after
+/// steps 3 to 5, so a caller without access still gets the 404.
+async fn require_send_message(db: &Database, user: &User, channel: &Channel) -> Result<()> {
+    let mut query = DatabasePermissionQuery::new(db, user).channel(channel);
+    calculate_channel_permissions(&mut query)
+        .await
+        .throw_if_lacking_channel_permission(ChannelPermission::SendMessage)
+}
+
 /// Step 6: files need an entitlement that allows text traffic (Active or
 /// Grace). A missing entitlement refuses.
 fn entitlement_allows_files(
@@ -230,9 +253,15 @@ fn entitlement_allows_files(
     }
 }
 
-/// Step 6b (upload only): a send is refused while a removal is pending, so
-/// its files are too
+/// Step 6b (upload only): a send is refused while the list signer's device
+/// is lost or a removal is pending, so its files are too. In the send
+/// gate's order: the lost signer answers first.
 fn refuse_if_resecuring(group: &MlsGroup) -> Result<()> {
+    if group.signer_lost.is_some() {
+        return Err(create_error!(ProtectedChannelResecuring {
+            reason: "owner_device_lost".to_string()
+        }));
+    }
     if !group.pending_removals.is_empty() || !group.pending_device_removals.is_empty() {
         return Err(create_error!(ProtectedChannelResecuring {
             reason: "pending_removal".to_string()
@@ -244,10 +273,11 @@ fn refuse_if_resecuring(group: &MlsGroup) -> Result<()> {
 
 /// Step 7: the declared ciphertext length
 fn declared_blob_len(header: Option<&str>) -> Result<u64> {
-    let declared = header
+    let digits = header
         .filter(|value| !value.is_empty() && value.bytes().all(|byte| byte.is_ascii_digit()))
-        .and_then(|value| value.parse::<u64>().ok())
         .ok_or_else(|| create_error!(ProtectedBlobInvalid))?;
+    // Digits only, so a failed parse is a number past u64: too large
+    let declared = digits.parse::<u64>().unwrap_or(u64::MAX);
 
     if declared == 0 {
         return Err(create_error!(FileTooSmall));
@@ -291,6 +321,46 @@ fn stream_failure(error: Error) -> Error {
         }
         _ => error,
     }
+}
+
+/// How long the next read of an upload body may wait: the idle limit, cut
+/// to what is left until `deadline`. `None` once the deadline has passed.
+fn upload_wait(idle: StdDuration, deadline: Instant, now: Instant) -> Option<StdDuration> {
+    let left = deadline
+        .checked_duration_since(now)
+        .filter(|left| !left.is_zero())?;
+    Some(idle.min(left))
+}
+
+/// Bound an upload body in time. The stream yields one error and ends when
+/// a chunk is awaited for longer than `idle`, or once `deadline` has
+/// passed. A body that is late is a broken body: the error is the one a
+/// short body gets, and it takes the store helper's own abort path. The
+/// helper's future is never timed out or dropped.
+///
+/// The idle clock runs only while a chunk is awaited, so the time the
+/// store takes between two reads counts toward the deadline alone.
+fn with_upload_deadlines<S, B>(
+    stream: S,
+    idle: StdDuration,
+    deadline: Instant,
+) -> impl Stream<Item = Result<B>>
+where
+    S: Stream<Item = Result<B>>,
+{
+    futures::stream::unfold(Some(Box::pin(stream)), move |state| async move {
+        let mut stream = state?;
+        let Some(wait) = upload_wait(idle, deadline, Instant::now()) else {
+            return Some((Err(create_error!(ProtectedBlobInvalid)), None));
+        };
+
+        let next = tokio::time::timeout(wait, stream.next()).await;
+        match next {
+            Ok(Some(chunk)) => Some((chunk, Some(stream))),
+            Ok(None) => None,
+            Err(_) => Some((Err(create_error!(ProtectedBlobInvalid)), None)),
+        }
+    })
 }
 
 /// Mark a blob of THIS request `Deleted { Aborted }`, releasing its bytes.
@@ -373,6 +443,9 @@ async fn upload(
     // 2 to 5
     let (device_id, access) = authorize(db, user, session, channel_id).await?;
 
+    // 5b
+    require_send_message(db, user, &access.channel).await?;
+
     // 6, 6b
     let entitlement = db.fetch_channel_entitlement(access.channel.id()).await?;
     let entitlement = entitlement_allows_files(entitlement.as_ref())?;
@@ -408,19 +481,33 @@ async fn upload(
     let task_db = db.clone();
     let max_share_pct = settings.storage_max_share_pct;
     let task = tokio::spawn(async move {
+        // The reservation is held no longer than this
+        let deadline = Instant::now() + UPLOAD_TOTAL_TIMEOUT;
+
         // 8. Reserve the quota and insert the row
         task_db
             .insert_protected_blob_reserved(&blob, allowance, max_share_pct)
             .await
             .map_err(reservation_refusal)?;
 
-        // 9. Stream the one field to the row's path, then commit the row
-        match multipart.next_field().await {
-            Ok(Some(field)) if field.name() == Some(BLOB_FIELD_NAME) => {
-                let stream =
-                    field.map(|chunk| chunk.map_err(|_| create_error!(ProtectedBlobInvalid)));
+        // 9. The one field, its header read against the clock like its
+        // bytes; then stream it to the row's path and commit the row
+        let next = match upload_wait(UPLOAD_IDLE_TIMEOUT, deadline, Instant::now()) {
+            Some(wait) => tokio::time::timeout(wait, multipart.next_field())
+                .await
+                .ok(),
+            None => None,
+        };
+        match next {
+            Some(Ok(Some(field))) if field.name() == Some(BLOB_FIELD_NAME) => {
+                let stream = with_upload_deadlines(
+                    field.map(|chunk| chunk.map_err(|_| create_error!(ProtectedBlobInvalid))),
+                    UPLOAD_IDLE_TIMEOUT,
+                    deadline,
+                );
                 store_reserved_blob(&task_db, &blob, stream, MAX_PROTECTED_BLOB_SIZE as u64).await
             }
+            // Another field, a broken body, or one that did not come in time
             _ => {
                 let _ = release_reservation(&task_db, &blob.id).await;
                 Err(create_error!(ProtectedBlobInvalid))
@@ -444,8 +531,10 @@ async fn upload(
 ///
 /// Accepts one opaque ciphertext blob for a protected channel, as the
 /// multipart field `file`, with its exact length in `x-blob-length`. The
-/// caller must hold a seat in the channel and call from a device in its
-/// text group. Nothing about the file is stored except its size.
+/// caller must hold a seat in the channel, call from a device in its text
+/// group and be allowed to send messages there. Nothing about the file is
+/// stored except its size. A body that stalls for 30 seconds, or is not
+/// complete after 10 minutes, is refused.
 #[utoipa::path(
     post,
     path = "/protected/{channel_id}/blobs",
@@ -648,28 +737,49 @@ fn egress_verdict(charged: Result<bool>, retry_after: u64) -> Result<()> {
     }
 }
 
-/// Fetch step 7b: count `bytes` against the channel's daily budget.
-///
-/// Seam: a per-user share of the channel budget is an open question for
-/// the wave audit. It would be charged here, which is why the caller is
-/// passed in; today only the channel counter exists.
+/// A member's share of the channel's daily egress budget: `share_pct`
+/// percent of it, rounded down. No minimum is applied: a budget of a few
+/// bytes rounds to a share of 0, and such a channel serves no file. A
+/// budget or a percentage the config refuses at load is a server bug.
+fn user_egress_budget(channel_budget: i64, share_pct: u8) -> Result<i64> {
+    if channel_budget <= 0 || !(1..=100).contains(&share_pct) {
+        return Err(create_error!(InternalError));
+    }
+
+    i64::try_from(i128::from(channel_budget) * i128::from(share_pct) / 100)
+        .map_err(|_| create_error!(InternalError))
+}
+
+/// Fetch step 7b: count `bytes` against the caller's share of the channel's
+/// daily budget, then against the budget itself. Both refusals are the
+/// same 429, and a refused caller leaves the channel's counter as it was.
 async fn charge_channel_egress(
     db: &Database,
     channel_id: &str,
-    _user_id: &str,
+    user_id: &str,
     bytes: u64,
     now_secs: i64,
     budget: i64,
+    user_share_pct: u8,
 ) -> Result<()> {
     let window = egress_window(now_secs).ok_or_else(|| create_error!(InternalError))?;
     let bytes = i64::try_from(bytes).map_err(|_| create_error!(InternalError))?;
     let expires_at = Timestamp::UNIX_EPOCH
         .checked_add(Duration::seconds(window.expires_at_secs))
         .ok_or_else(|| create_error!(InternalError))?;
+    let user_budget = user_egress_budget(budget, user_share_pct)?;
 
     egress_verdict(
-        db.add_protected_channel_egress(channel_id, window.day, bytes, budget, expires_at)
-            .await,
+        db.add_protected_channel_egress_for_user(
+            channel_id,
+            user_id,
+            window.day,
+            bytes,
+            user_budget,
+            budget,
+            expires_at,
+        )
+        .await,
         window.retry_after,
     )
 }
@@ -678,13 +788,15 @@ fn blob_response() -> axum::http::response::Builder {
     Response::builder()
         .header(header::CONTENT_TYPE, "application/octet-stream")
         .header(header::CONTENT_DISPOSITION, "attachment")
+        .header(header::X_CONTENT_TYPE_OPTIONS, "nosniff")
         // Ciphertext for seated members only: never cached, never stored
         .header(header::CACHE_CONTROL, "private, no-store")
         .header(header::ACCEPT_RANGES, "bytes")
 }
 
-/// Fetch steps 7b and 8: charge the bytes this response serves, then stream
-/// them from the row's path. A `HEAD` serves and charges nothing.
+/// Fetch steps 7b and 8: open the object at the row's path, charge the
+/// bytes this response serves, then stream them. A `HEAD` and a 416 serve
+/// nothing, are charged nothing and never reach the store.
 async fn serve_blob(
     db: &Database,
     blob: &ProtectedChannelBlob,
@@ -692,7 +804,7 @@ async fn serve_blob(
     head: bool,
     range: Option<&str>,
     now_secs: i64,
-    budget: i64,
+    settings: &Settings,
 ) -> Result<Response> {
     let size = u64::try_from(blob.size)
         .ok()
@@ -722,14 +834,29 @@ async fn serve_blob(
         return report_internal_error!(builder.body(Body::empty()));
     }
 
-    // Charged up front and never refunded
-    charge_channel_egress(db, &blob.channel_id, user_id, length, now_secs, budget).await?;
-
+    // 8. The object comes before the charge. A row without one is a miss
+    // like any other, and a store that fails is a 500; neither is charged.
+    if !object_exists_in_s3(&blob.bucket_id, &blob.path).await? {
+        return Err(not_found());
+    }
     let object = if status == StatusCode::PARTIAL_CONTENT {
         fetch_range_from_s3(&blob.bucket_id, &blob.path, start, end).await?
     } else {
         fetch_stream_from_s3(&blob.bucket_id, &blob.path).await?
     };
+
+    // 7b. Charged before the first byte and never refunded
+    charge_channel_egress(
+        db,
+        &blob.channel_id,
+        user_id,
+        length,
+        now_secs,
+        settings.egress_bytes_per_day,
+        settings.egress_user_share_pct,
+    )
+    .await?;
+
     let stream = futures::stream::unfold(object, |mut object| async move {
         object.next().await.map(|chunk| (chunk, object))
     });
@@ -765,23 +892,15 @@ async fn fetch(
 
     // 7b, 8
     let now_secs = now.duration_since(Timestamp::UNIX_EPOCH).whole_seconds();
-    serve_blob(
-        db,
-        &blob,
-        &user.id,
-        head,
-        range,
-        now_secs,
-        settings.egress_bytes_per_day,
-    )
-    .await
+    serve_blob(db, &blob, &user.id, head, range, now_secs, settings).await
 }
 
 /// Fetch a channel file
 ///
 /// Serves the ciphertext exactly as uploaded, whole or as one byte range.
 /// The caller must hold a seat in the channel and call from a device in its
-/// text group. Served bytes count against the channel's daily budget.
+/// text group. Served bytes count against the channel's daily budget and
+/// against the caller's share of it.
 #[utoipa::path(
     get,
     path = "/protected/{channel_id}/blobs/{blob_id}",
@@ -847,6 +966,10 @@ mod tests {
     const MEMBER: &str = "01HZXBBBBBBBBBBBBBBBBBBBBB";
     const DEVICE: &str = "00112233445566778899aabbccddeeff";
     const OTHER_DEVICE: &str = "ffeeddccbbaa99887766554433221100";
+    /// A second member, seated by `World::seat_second`
+    const SECOND: &str = "01HZXCCCCCCCCCCCCCCCCCCCCC";
+    const SECOND_DEVICE: &str = "0123456789abcdef0123456789abcdef";
+    const SECOND_SESSION: &str = "01HZXSECONDSESS10NSECONDSE";
     const SESSION: &str = "01HZXSESS10NSESS10NSESS10N";
     const WEB_SESSION: &str = "01HZXWEBSESS10NWEBSESS10NW";
     const GROUP: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
@@ -871,6 +994,7 @@ mod tests {
             storage_per_slot_bytes: 1_000,
             storage_max_share_pct: 100,
             egress_bytes_per_day: 10_000,
+            egress_user_share_pct: 100,
         }
     }
 
@@ -976,6 +1100,16 @@ mod tests {
         serde_json::json!([
             { "user_id": OWNER, "created_at": serde_json::to_value(Timestamp::now_utc()).unwrap() }
         ])
+    }
+
+    /// A lost list signer, as the group stores it
+    fn signer_lost() -> serde_json::Value {
+        serde_json::json!({
+            "user_id": OWNER,
+            "device_id": OTHER_DEVICE,
+            "cause": "device_revoked",
+            "at": serde_json::to_value(Timestamp::now_utc()).unwrap(),
+        })
     }
 
     fn at(secs: i64) -> Timestamp {
@@ -1095,6 +1229,71 @@ mod tests {
             .await
         }
 
+        async fn fetch_as(
+            &self,
+            user: &User,
+            session: &Session,
+            blob_id: &str,
+            range: Option<&str>,
+            settings: &Settings,
+        ) -> Result<Response> {
+            fetch(
+                &self.db,
+                user,
+                session,
+                CHANNEL,
+                blob_id,
+                false,
+                range,
+                at(NOW_SECS),
+                settings,
+            )
+            .await
+        }
+
+        /// Seat `SECOND` beside `MEMBER`: a member with an active seat and
+        /// a bound device in the group
+        async fn seat_second(&self) -> (User, Session) {
+            self.db.insert_user(&user(SECOND)).await.unwrap();
+            self.db
+                .insert_or_merge_member(&Member {
+                    id: MemberCompositeKey {
+                        server: SERVER.to_string(),
+                        user: SECOND.to_string(),
+                    },
+                    ..Default::default()
+                })
+                .await
+                .unwrap();
+
+            let reference = reference!(self.db);
+            reference.channel_seats.lock().await.insert(
+                ChannelSeat::composite_id(CHANNEL, SECOND),
+                ChannelSeat {
+                    id: ChannelSeat::composite_id(CHANNEL, SECOND),
+                    channel_id: CHANNEL.to_string(),
+                    user_id: SECOND.to_string(),
+                    seated_at: Timestamp::now_utc(),
+                    released_at: None,
+                    cooldown_until: None,
+                    release_cause: None,
+                    keys_received_at: None,
+                },
+            );
+            let bound = identity(SECOND, SECOND_DEVICE, SECOND_SESSION);
+            reference
+                .e2ee_identities
+                .lock()
+                .await
+                .insert(bound.id.clone(), bound);
+            reference.mls_groups.lock().await.insert(
+                GROUP.to_string(),
+                group(&[(MEMBER, DEVICE), (SECOND, SECOND_DEVICE)]),
+            );
+
+            (user(SECOND), session(SECOND_SESSION, SECOND))
+        }
+
         async fn set_state(&self, state: Option<ChannelEntitlementState>) {
             let mut entitlements = reference!(self.db).channel_entitlements.lock().await;
             entitlements.clear();
@@ -1142,6 +1341,16 @@ mod tests {
                 .map_or(0, |row| row.bytes)
         }
 
+        /// Bytes counted against `user_id`'s share of `CHANNEL` today
+        async fn user_egress(&self, user_id: &str) -> i64 {
+            reference!(self.db)
+                .protected_channel_egress
+                .lock()
+                .await
+                .get(&ProtectedChannelEgress::user_key(CHANNEL, user_id, TODAY))
+                .map_or(0, |row| row.bytes)
+        }
+
         /// `(used, reserved)` of `CHANNEL`
         async fn storage(&self) -> (i64, i64) {
             let storage = self.db.fetch_protected_storage(CHANNEL).await.unwrap();
@@ -1173,6 +1382,13 @@ mod tests {
         match result {
             Ok(_) => panic!("expected a refusal"),
             Err(error) => error.error_type,
+        }
+    }
+
+    fn refused<T>(result: Result<T>) -> Error {
+        match result {
+            Ok(_) => panic!("expected a refusal"),
+            Err(error) => error,
         }
     }
 
@@ -1222,6 +1438,47 @@ mod tests {
     /// A body no test expects to be read
     async fn unread_body() -> Multipart {
         multipart(BLOB_FIELD_NAME, b"unread").await
+    }
+
+    /// The opening of a `file` field, up to its first byte
+    const FIELD_HEADER: &str = "--blobboundary\r\nContent-Disposition: form-data; name=\"file\"; filename=\"blob\"\r\nContent-Type: application/octet-stream\r\n\r\n";
+
+    /// A body that sends `sent` and then nothing more, without ending
+    async fn stalled_multipart(sent: &str) -> Multipart {
+        let sent: Vec<std::result::Result<Vec<u8>, std::io::Error>> = if sent.is_empty() {
+            vec![]
+        } else {
+            vec![Ok(sent.as_bytes().to_vec())]
+        };
+        let body = futures::stream::iter(sent).chain(futures::stream::pending());
+
+        let request = axum::http::Request::builder()
+            .header(
+                header::CONTENT_TYPE,
+                "multipart/form-data; boundary=blobboundary",
+            )
+            .body(Body::from_stream(body))
+            .unwrap();
+        Multipart::from_request(request, &()).await.unwrap()
+    }
+
+    /// One-byte chunks, each after its own wait in seconds
+    fn timed_chunks(waits: Vec<u64>) -> impl Stream<Item = Result<Vec<u8>>> {
+        futures::stream::iter(waits).then(|secs| async move {
+            if secs > 0 {
+                tokio::time::sleep(StdDuration::from_secs(secs)).await;
+            }
+            Ok::<Vec<u8>, Error>(vec![1u8])
+        })
+    }
+
+    /// Paused time moves in whole timer ticks: within a second of `secs`
+    fn assert_took(started: Instant, secs: u64) {
+        let took = started.elapsed();
+        assert!(
+            took >= StdDuration::from_secs(secs) && took < StdDuration::from_secs(secs + 1),
+            "took {took:?}, expected {secs} s"
+        );
     }
 
     // -----------------------------------------------------------------
@@ -1293,7 +1550,6 @@ mod tests {
             Some("5 "),
             Some("0x10"),
             Some("1e3"),
-            Some("99999999999999999999999999"),
         ] {
             assert!(
                 matches!(
@@ -1301,6 +1557,17 @@ mod tests {
                     ErrorType::ProtectedBlobInvalid
                 ),
                 "{bad:?}"
+            );
+        }
+
+        // Digits past u64 are still a length, and too large
+        for huge in ["18446744073709551616", "99999999999999999999999999"] {
+            assert!(
+                matches!(
+                    kind(declared_blob_len(Some(huge))),
+                    ErrorType::FileTooLarge { max } if max == MAX_PROTECTED_BLOB_SIZE
+                ),
+                "{huge}"
             );
         }
     }
@@ -1358,6 +1625,191 @@ mod tests {
             }
             other => panic!("{other:?}"),
         }
+
+        // A lost signer answers first, as in the send gate, and alone too
+        text_group.signer_lost = serde_json::from_value(signer_lost()).unwrap();
+        for pending in [true, false] {
+            if !pending {
+                text_group.pending_removals.clear();
+            }
+            match kind(refuse_if_resecuring(&text_group)) {
+                ErrorType::ProtectedChannelResecuring { reason } => {
+                    assert_eq!(reason, "owner_device_lost", "pending {pending}")
+                }
+                other => panic!("{other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn user_share_of_the_egress_budget() {
+        assert_eq!(
+            user_egress_budget(50_000_000_000, 25).unwrap(),
+            12_500_000_000
+        );
+        assert_eq!(user_egress_budget(10_000, 100).unwrap(), 10_000);
+        assert_eq!(user_egress_budget(10_000, 1).unwrap(), 100);
+
+        // Rounded down, to 0 for a budget of a few bytes; no minimum
+        assert_eq!(user_egress_budget(999, 25).unwrap(), 249);
+        assert_eq!(user_egress_budget(3, 25).unwrap(), 0);
+        assert_eq!(user_egress_budget(1, 99).unwrap(), 0);
+        assert_eq!(user_egress_budget(1, 100).unwrap(), 1);
+
+        // Nothing wraps at the top, and a share never passes the budget
+        assert_eq!(user_egress_budget(i64::MAX, 100).unwrap(), i64::MAX);
+        assert_eq!(user_egress_budget(i64::MAX, 50).unwrap(), i64::MAX / 2);
+        for pct in 1..=100u8 {
+            let share = user_egress_budget(1_000_003, pct).unwrap();
+            assert!((0..=1_000_003).contains(&share), "{pct}");
+        }
+
+        // What the config refuses at load is a bug here
+        for (budget, pct) in [(0, 25), (-1, 25), (10_000, 0), (10_000, 101), (10_000, 255)] {
+            assert!(
+                matches!(
+                    kind(user_egress_budget(budget, pct)),
+                    ErrorType::InternalError
+                ),
+                "{budget} at {pct}%"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn upload_wait_is_the_idle_limit_cut_to_the_deadline() {
+        let now = Instant::now();
+        let secs = StdDuration::from_secs;
+
+        assert_eq!(upload_wait(secs(30), now + secs(600), now), Some(secs(30)));
+        assert_eq!(upload_wait(secs(30), now + secs(30), now), Some(secs(30)));
+        // Less than the idle limit is left
+        assert_eq!(upload_wait(secs(30), now + secs(20), now), Some(secs(20)));
+        // At the deadline and after it there is no wait at all
+        assert_eq!(upload_wait(secs(30), now, now), None);
+        assert_eq!(upload_wait(secs(30), now, now + secs(1)), None);
+
+        assert_eq!(UPLOAD_IDLE_TIMEOUT, secs(30));
+        assert_eq!(UPLOAD_TOTAL_TIMEOUT, secs(600));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn upload_stream_fails_after_an_idle_gap() {
+        let started = Instant::now();
+        let stream = with_upload_deadlines(
+            timed_chunks(vec![29, 29, 31, 0]),
+            UPLOAD_IDLE_TIMEOUT,
+            started + UPLOAD_TOTAL_TIMEOUT,
+        );
+        futures::pin_mut!(stream);
+
+        assert_eq!(stream.next().await.unwrap().unwrap(), vec![1u8]);
+        assert_eq!(stream.next().await.unwrap().unwrap(), vec![1u8]);
+        assert_took(started, 58);
+
+        // 31 s of nothing: the broken-body error, 30 s after the last chunk
+        assert!(matches!(
+            kind(stream.next().await.unwrap()),
+            ErrorType::ProtectedBlobInvalid
+        ));
+        assert_took(started, 88);
+
+        // One error, then the end
+        assert!(stream.next().await.is_none());
+        assert_took(started, 88);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn upload_stream_fails_at_the_total_deadline() {
+        let started = Instant::now();
+        // A byte every 20 s: never idle, never done
+        let stream = with_upload_deadlines(
+            timed_chunks(vec![20; 100]),
+            UPLOAD_IDLE_TIMEOUT,
+            started + UPLOAD_TOTAL_TIMEOUT,
+        );
+        futures::pin_mut!(stream);
+
+        let mut chunks = 0;
+        let error = loop {
+            match stream.next().await.expect("an error before the end") {
+                Ok(_) => chunks += 1,
+                Err(error) => break error,
+            }
+        };
+        assert!(matches!(error.error_type, ErrorType::ProtectedBlobInvalid));
+        assert_took(started, 600);
+        assert!((29..=30).contains(&chunks), "{chunks}");
+        assert!(stream.next().await.is_none());
+
+        // A chunk that is ready after the deadline is not taken either
+        let started = Instant::now();
+        let stream = with_upload_deadlines(
+            timed_chunks(vec![0, 0]),
+            UPLOAD_IDLE_TIMEOUT,
+            started + UPLOAD_TOTAL_TIMEOUT,
+        );
+        futures::pin_mut!(stream);
+        assert!(stream.next().await.unwrap().is_ok());
+        tokio::time::sleep(UPLOAD_TOTAL_TIMEOUT).await;
+        assert!(matches!(
+            kind(stream.next().await.unwrap()),
+            ErrorType::ProtectedBlobInvalid
+        ));
+        assert!(stream.next().await.is_none());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn upload_stream_passes_a_steady_body() {
+        // A chunk every 29 s for 580 s: slow, inside both limits
+        let started = Instant::now();
+        let stream = with_upload_deadlines(
+            timed_chunks(vec![29; 20]),
+            UPLOAD_IDLE_TIMEOUT,
+            started + UPLOAD_TOTAL_TIMEOUT,
+        );
+        futures::pin_mut!(stream);
+        let mut chunks = 0;
+        while let Some(chunk) = stream.next().await {
+            assert_eq!(chunk.unwrap(), vec![1u8]);
+            chunks += 1;
+        }
+        assert_eq!(chunks, 20);
+        assert_took(started, 580);
+
+        // The time the reader takes between two chunks is not idle time
+        let started = Instant::now();
+        let stream = with_upload_deadlines(
+            timed_chunks(vec![0, 0, 0]),
+            UPLOAD_IDLE_TIMEOUT,
+            started + UPLOAD_TOTAL_TIMEOUT,
+        );
+        futures::pin_mut!(stream);
+        for _ in 0..3 {
+            assert!(stream.next().await.unwrap().is_ok());
+            tokio::time::sleep(StdDuration::from_secs(120)).await;
+        }
+        assert!(stream.next().await.is_none());
+
+        // An error of the body itself passes through as it is
+        let body = futures::stream::iter(vec![
+            Ok(vec![1u8]),
+            Err(create_error!(InternalError)),
+            Ok(vec![2u8]),
+        ]);
+        let stream = with_upload_deadlines(
+            body,
+            UPLOAD_IDLE_TIMEOUT,
+            Instant::now() + UPLOAD_TOTAL_TIMEOUT,
+        );
+        futures::pin_mut!(stream);
+        assert!(stream.next().await.unwrap().is_ok());
+        assert!(matches!(
+            kind(stream.next().await.unwrap()),
+            ErrorType::InternalError
+        ));
+        assert_eq!(stream.next().await.unwrap().unwrap(), vec![2u8]);
+        assert!(stream.next().await.is_none());
     }
 
     #[test]
@@ -1947,16 +2399,16 @@ mod tests {
         let world = world().await;
         let db = &world.db;
 
-        charge_channel_egress(db, CHANNEL, MEMBER, 600, NOW_SECS, 1_000)
+        charge_channel_egress(db, CHANNEL, MEMBER, 600, NOW_SECS, 1_000, 100)
             .await
             .unwrap();
-        charge_channel_egress(db, CHANNEL, MEMBER, 400, NOW_SECS, 1_000)
+        charge_channel_egress(db, CHANNEL, MEMBER, 400, NOW_SECS, 1_000, 100)
             .await
             .unwrap();
         assert_eq!(world.egress().await, 1_000);
 
         // Over the budget: 429 until the next UTC midnight, nothing added
-        match kind(charge_channel_egress(db, CHANNEL, MEMBER, 1, NOW_SECS, 1_000).await) {
+        match kind(charge_channel_egress(db, CHANNEL, MEMBER, 1, NOW_SECS, 1_000, 100).await) {
             ErrorType::InSlowmode { retry_after } => assert_eq!(retry_after, 32_155),
             other => panic!("{other:?}"),
         }
@@ -1977,17 +2429,202 @@ mod tests {
             1_796_169_600
         );
 
-        // The next day starts from zero
-        charge_channel_egress(db, CHANNEL, MEMBER, 1_000, NOW_SECS + 86_400, 1_000)
+        // The next day starts from zero, under its own key
+        charge_channel_egress(db, CHANNEL, MEMBER, 1_000, NOW_SECS + 86_400, 1_000, 100)
             .await
             .unwrap();
+        let tomorrow = reference!(world.db)
+            .protected_channel_egress
+            .lock()
+            .await
+            .get(&ProtectedChannelEgress::key(CHANNEL, TODAY + 1))
+            .map_or(0, |row| row.bytes);
+        assert_eq!(tomorrow, 1_000);
         assert_eq!(world.egress().await, 1_000);
 
         // The route never sends zero bytes to the driver; if it did, the
         // driver's refusal is a 500 and never a 429
         assert!(matches!(
-            kind(charge_channel_egress(db, CHANNEL, MEMBER, 0, NOW_SECS, 1_000).await),
+            kind(charge_channel_egress(db, CHANNEL, MEMBER, 0, NOW_SECS, 1_000, 100).await),
             ErrorType::InternalError
+        ));
+    }
+
+    #[tokio::test]
+    async fn each_member_is_held_to_their_share_of_the_egress() {
+        let world = world().await;
+        let db = &world.db;
+
+        // 1 000 a day for the channel, a quarter of it for each member
+        charge_channel_egress(db, CHANNEL, MEMBER, 250, NOW_SECS, 1_000, 25)
+            .await
+            .unwrap();
+        assert_eq!(world.egress().await, 250);
+        assert_eq!(world.user_egress(MEMBER).await, 250);
+
+        // One byte past the share: refused, and the channel's counter does
+        // not move
+        let user_refusal =
+            refused(charge_channel_egress(db, CHANNEL, MEMBER, 1, NOW_SECS, 1_000, 25).await);
+        match &user_refusal.error_type {
+            ErrorType::InSlowmode { retry_after } => assert_eq!(*retry_after, 32_155),
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(world.egress().await, 250);
+        assert_eq!(world.user_egress(MEMBER).await, 250);
+
+        // Another member is not held back by it
+        charge_channel_egress(db, CHANNEL, SECOND, 250, NOW_SECS, 1_000, 25)
+            .await
+            .unwrap();
+        assert_eq!(world.egress().await, 500);
+        assert_eq!(world.user_egress(SECOND).await, 250);
+        assert_eq!(world.user_egress(MEMBER).await, 250);
+
+        // A spent channel budget gives a third member the very same answer
+        let channel_refusal =
+            refused(charge_channel_egress(db, CHANNEL, OWNER, 1, NOW_SECS, 500, 100).await);
+        let user_refusal = wire(user_refusal).await;
+        assert_eq!(user_refusal.0, 429);
+        assert_eq!(user_refusal, wire(channel_refusal).await);
+        assert_eq!(world.egress().await, 500);
+
+        // A new day, a new share
+        charge_channel_egress(db, CHANNEL, MEMBER, 250, NOW_SECS + 86_400, 1_000, 25)
+            .await
+            .unwrap();
+        assert_eq!(world.user_egress(MEMBER).await, 250);
+
+        // A share that rounds to 0 serves nothing
+        assert!(matches!(
+            kind(charge_channel_egress(db, OTHER_CHANNEL, MEMBER, 1, NOW_SECS, 3, 25).await),
+            ErrorType::InSlowmode { .. }
+        ));
+    }
+
+    #[tokio::test]
+    async fn upload_needs_send_message() {
+        let denied = (
+            403,
+            serde_json::json!({ "type": "MissingPermission", "permission": "SendMessage" }),
+        );
+
+        // Denied on the channel
+        let case = world().await;
+        case.put_row(blob_row("attached", CHANNEL, ProtectedBlobState::Attached))
+            .await;
+        reference!(case.db).channels.lock().await.insert(
+            CHANNEL.to_string(),
+            channel(
+                CHANNEL,
+                true,
+                Some(OverrideField {
+                    a: 0,
+                    d: ChannelPermission::SendMessage as i64,
+                }),
+            ),
+        );
+        let refusal = refused(case.upload(Some("5"), unread_body().await).await);
+        match &refusal.error_type {
+            ErrorType::MissingPermission { permission } => assert_eq!(permission, "SendMessage"),
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(wire(refusal).await, denied);
+        // Nothing was reserved
+        assert_eq!(case.rows().await.len(), 1);
+        assert_eq!(case.storage().await, (0, 0));
+
+        // The fetch is not held to it: it gets as far as its Range check
+        let response = case
+            .fetch("attached", false, Some("bytes=100-"))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 416);
+
+        // It answers before the frozen stage, as it does for a send
+        case.set_state(Some(ChannelEntitlementState::Frozen)).await;
+        assert!(matches!(
+            kind(case.upload(Some("5"), unread_body().await).await),
+            ErrorType::MissingPermission { .. }
+        ));
+
+        // Without a seat it is the 404, never the permission
+        reference!(case.db).channel_seats.lock().await.clear();
+        assert_eq!(
+            wire(refused(case.upload(Some("5"), unread_body().await).await)).await,
+            wire(not_found()).await
+        );
+
+        // A member in timeout keeps the seat and the view, not the send
+        let case = world().await;
+        for member in reference!(case.db).server_members.lock().await.values_mut() {
+            member.timeout = Some(
+                Timestamp::now_utc()
+                    .checked_add(Duration::minutes(5))
+                    .unwrap(),
+            );
+        }
+        assert!(case.authorize(CHANNEL).await.is_ok());
+        assert_eq!(
+            wire(refused(case.upload(Some("5"), unread_body().await).await)).await,
+            denied
+        );
+        assert!(case.rows().await.is_empty());
+
+        reference!(case.db).channel_seats.lock().await.clear();
+        assert_eq!(
+            wire(refused(case.upload(Some("5"), unread_body().await).await)).await,
+            wire(not_found()).await
+        );
+    }
+
+    #[tokio::test]
+    async fn lost_signer_refuses_the_upload_not_the_fetch() {
+        let case = world().await;
+        case.put_row(blob_row("attached", CHANNEL, ProtectedBlobState::Attached))
+            .await;
+        {
+            let mut groups = reference!(case.db).mls_groups.lock().await;
+            let text_group = groups.get_mut(GROUP).unwrap();
+            text_group.signer_lost = serde_json::from_value(signer_lost()).unwrap();
+            // With a removal pending as well, the lost signer answers
+            text_group.pending_removals = serde_json::from_value(pending_removal()).unwrap();
+        }
+
+        let refusal = refused(case.upload(Some("5"), unread_body().await).await);
+        assert_eq!(
+            wire(refusal).await,
+            (
+                409,
+                serde_json::json!({
+                    "type": "ProtectedChannelResecuring",
+                    "reason": "owner_device_lost"
+                })
+            )
+        );
+        assert_eq!(case.rows().await.len(), 1);
+        assert_eq!(case.storage().await, (0, 0));
+
+        // The fetch gets as far as its Range check
+        let response = case
+            .fetch("attached", false, Some("bytes=100-"))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 416);
+
+        // A frozen channel answers before it
+        case.set_state(Some(ChannelEntitlementState::Frozen)).await;
+        assert!(matches!(
+            kind(case.upload(Some("5"), unread_body().await).await),
+            ErrorType::ProtTankFrozen
+        ));
+
+        // Without a seat it is the 404
+        case.set_state(Some(ChannelEntitlementState::Active)).await;
+        reference!(case.db).channel_seats.lock().await.clear();
+        assert!(matches!(
+            kind(case.upload(Some("5"), unread_body().await).await),
+            ErrorType::NotFound
         ));
     }
 
@@ -2059,6 +2696,10 @@ mod tests {
             Some("attachment")
         );
         assert_eq!(
+            header_of(&response, header::X_CONTENT_TYPE_OPTIONS).as_deref(),
+            Some("nosniff")
+        );
+        assert_eq!(
             header_of(&response, header::CACHE_CONTROL).as_deref(),
             Some("private, no-store")
         );
@@ -2105,6 +2746,10 @@ mod tests {
             assert_eq!(
                 header_of(&response, header::CONTENT_RANGE).as_deref(),
                 Some("bytes */200")
+            );
+            assert_eq!(
+                header_of(&response, header::X_CONTENT_TYPE_OPTIONS).as_deref(),
+                Some("nosniff")
             );
             assert!(body_of(response).await.is_empty());
         }
@@ -2273,5 +2918,237 @@ mod tests {
         assert!(object_exists(&blob).await);
 
         let _ = delete_from_s3(&blob.bucket_id, &blob.path).await;
+    }
+
+    #[tokio::test]
+    async fn one_member_cannot_drain_the_channels_egress() {
+        ensure_bucket().await;
+        let world = world().await;
+        let (second, second_session) = world.seat_second().await;
+        // 10 000 a day for the channel, a quarter of it for each member
+        let shared = Settings {
+            egress_user_share_pct: 25,
+            ..settings()
+        };
+        let data = vec![9u8; 1_000];
+
+        let id = world
+            .upload(Some("1000"), multipart(BLOB_FIELD_NAME, &data).await)
+            .await
+            .unwrap();
+        // Attached: every seated member may read it
+        reference!(world.db)
+            .protected_channel_blobs
+            .lock()
+            .await
+            .get_mut(&id)
+            .unwrap()
+            .state = ProtectedBlobState::Attached;
+        let row = world.row(&id).await.unwrap();
+
+        for _ in 0..2 {
+            let response = world
+                .fetch_as(&world.user, &world.session, &id, None, &shared)
+                .await
+                .unwrap();
+            assert_eq!(body_of(response).await, data);
+        }
+        assert_eq!(world.egress().await, 2_000);
+        assert_eq!(world.user_egress(MEMBER).await, 2_000);
+
+        // A third download would pass the member's 2 500: refused, and the
+        // channel's counter does not move
+        let user_refusal = refused(
+            world
+                .fetch_as(&world.user, &world.session, &id, None, &shared)
+                .await,
+        );
+        match &user_refusal.error_type {
+            ErrorType::InSlowmode { retry_after } => assert_eq!(*retry_after, 32_155),
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(world.egress().await, 2_000);
+        assert_eq!(world.user_egress(MEMBER).await, 2_000);
+
+        // What is left of the share still serves, and not a byte more
+        let response = world
+            .fetch_as(
+                &world.user,
+                &world.session,
+                &id,
+                Some("bytes=0-499"),
+                &shared,
+            )
+            .await
+            .unwrap();
+        assert_eq!(body_of(response).await, data[..500].to_vec());
+        assert_eq!(world.user_egress(MEMBER).await, 2_500);
+        assert!(matches!(
+            kind(
+                world
+                    .fetch_as(&world.user, &world.session, &id, Some("bytes=0-0"), &shared)
+                    .await
+            ),
+            ErrorType::InSlowmode { .. }
+        ));
+        assert_eq!(world.egress().await, 2_500);
+
+        // Another member of the channel still downloads
+        let response = world
+            .fetch_as(&second, &second_session, &id, None, &shared)
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 200);
+        assert_eq!(body_of(response).await, data);
+        assert_eq!(world.egress().await, 3_500);
+        assert_eq!(world.user_egress(SECOND).await, 1_000);
+
+        // A spent channel budget answers that member the very same way
+        reference!(world.db)
+            .protected_channel_egress
+            .lock()
+            .await
+            .get_mut(&ProtectedChannelEgress::key(CHANNEL, TODAY))
+            .unwrap()
+            .bytes = 9_500;
+        let channel_refusal = refused(
+            world
+                .fetch_as(&second, &second_session, &id, None, &shared)
+                .await,
+        );
+        let user_refusal = wire(user_refusal).await;
+        assert_eq!(user_refusal.0, 429);
+        assert_eq!(user_refusal, wire(channel_refusal).await);
+        assert_eq!(world.egress().await, 9_500);
+
+        let _ = delete_from_s3(&row.bucket_id, &row.path).await;
+    }
+
+    #[tokio::test]
+    async fn row_without_an_object_is_the_same_404_and_charges_nothing() {
+        ensure_bucket().await;
+        let world = world().await;
+        // A fresh id: nothing was ever stored at its path
+        let id = ulid::Ulid::new().to_string();
+        world
+            .put_row(blob_row(&id, CHANNEL, ProtectedBlobState::Attached))
+            .await;
+        assert!(!object_exists(&world.row(&id).await.unwrap()).await);
+
+        for range in [None, Some("bytes=0-9")] {
+            let refusal = refused(world.fetch(&id, false, range).await);
+            assert!(
+                matches!(refusal.error_type, ErrorType::NotFound),
+                "{range:?}: {refusal:?}"
+            );
+            assert_eq!(wire(refusal).await, wire(not_found()).await, "{range:?}");
+        }
+        assert_eq!(world.egress().await, 0);
+        assert_eq!(world.user_egress(MEMBER).await, 0);
+
+        // HEAD and 416 never reach the store, and charge nothing either
+        let response = world.fetch(&id, true, None).await.unwrap();
+        assert_eq!(response.status(), 200);
+        let response = world.fetch(&id, false, Some("bytes=100-")).await.unwrap();
+        assert_eq!(response.status(), 416);
+        assert_eq!(world.egress().await, 0);
+        assert_eq!(world.user_egress(MEMBER).await, 0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn silent_upload_is_dropped_after_the_idle_timeout() {
+        let mut dropped = vec![];
+
+        for (case, sent) in [
+            ("nothing sent", ""),
+            ("the field header only", FIELD_HEADER),
+        ] {
+            let world = world().await;
+            let started = Instant::now();
+            let refusal = kind(
+                world
+                    .upload(Some("50"), stalled_multipart(sent).await)
+                    .await,
+            );
+            assert!(
+                matches!(refusal, ErrorType::ProtectedBlobInvalid),
+                "{case}: {refusal:?}"
+            );
+            assert_took(started, 30);
+
+            // The reservation is gone
+            let rows = world.rows().await;
+            assert_eq!(rows.len(), 1, "{case}");
+            assert_eq!(rows[0].state, ProtectedBlobState::Deleted, "{case}");
+            assert_eq!(
+                rows[0].deleted_reason,
+                Some(ProtectedBlobDeletedReason::Aborted),
+                "{case}"
+            );
+            assert_eq!(world.storage().await, (0, 0), "{case}");
+            dropped.push((case, rows[0].clone()));
+        }
+
+        // Nothing reached the store. Checked on the real clock: the store
+        // client keeps timers of its own.
+        tokio::time::resume();
+        ensure_bucket().await;
+        for (case, row) in dropped {
+            assert!(!object_exists(&row).await, "{case}");
+        }
+    }
+
+    #[tokio::test]
+    async fn timed_out_upload_leaves_no_object_and_no_reservation() {
+        ensure_bucket().await;
+        let short = StdDuration::from_millis(300);
+        let long = StdDuration::from_secs(60);
+
+        // 60 bytes of the 100, then nothing: the idle limit
+        let first = world().await;
+        let blob = reserved(&first).await;
+        let body = futures::stream::iter(vec![Ok::<Vec<u8>, Error>(vec![1u8; 60])])
+            .chain(futures::stream::pending());
+        let started = Instant::now();
+        let stream = with_upload_deadlines(body, short, started + long);
+        let refusal = kind(store_reserved_blob(&first.db, &blob, stream, 1_000).await);
+        assert!(
+            matches!(refusal, ErrorType::ProtectedBlobInvalid),
+            "{refusal:?}"
+        );
+        // Stopped by the idle limit, long before the deadline
+        assert!(started.elapsed() < long / 2, "{:?}", started.elapsed());
+
+        let row = first.row(&blob.id).await.unwrap();
+        assert_eq!(row.state, ProtectedBlobState::Deleted);
+        assert_eq!(
+            row.deleted_reason,
+            Some(ProtectedBlobDeletedReason::Aborted)
+        );
+        assert_eq!(first.storage().await, (0, 0));
+        assert!(!object_exists(&blob).await);
+
+        // A byte every 50 ms, never idle: the deadline
+        let world = world().await;
+        let blob = reserved(&world).await;
+        let body = futures::stream::unfold((), |()| async {
+            tokio::time::sleep(StdDuration::from_millis(50)).await;
+            Some((Ok::<Vec<u8>, Error>(vec![2u8]), ()))
+        });
+        let stream = with_upload_deadlines(body, long, Instant::now() + short);
+        let refusal = kind(store_reserved_blob(&world.db, &blob, stream, 1_000).await);
+        assert!(
+            matches!(refusal, ErrorType::ProtectedBlobInvalid),
+            "{refusal:?}"
+        );
+
+        let row = world.row(&blob.id).await.unwrap();
+        assert_eq!(row.state, ProtectedBlobState::Deleted);
+        assert_eq!(
+            row.deleted_reason,
+            Some(ProtectedBlobDeletedReason::Aborted)
+        );
+        assert_eq!(world.storage().await, (0, 0));
+        assert!(!object_exists(&blob).await);
     }
 }

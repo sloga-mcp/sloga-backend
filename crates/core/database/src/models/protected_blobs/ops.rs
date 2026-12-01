@@ -160,6 +160,34 @@ pub trait AbstractProtectedChannelBlobs: Sync + Send {
         budget: i64,
         expires_at: Timestamp,
     ) -> Result<bool>;
+
+    /// `add_protected_channel_egress` behind a per-user share: count
+    /// `bytes` against `user_id`'s own counter for `channel_id` on `day`
+    /// first (a document of its own in the same collection, with the same
+    /// `expires_at`), then against the channel's.
+    ///
+    /// `false` with NOTHING changed when `bytes` alone is over either
+    /// budget, or when the user's total would pass `user_budget`: the
+    /// channel counter is not touched by a user refusal. `false` as well
+    /// when the channel's total would pass `channel_budget`; the two
+    /// counters are separate atomic writes, so that refusal leaves the
+    /// user's counter charged with the refused bytes (it only ever
+    /// over-counts the user, never under-counts, and the day's document
+    /// expires with the others). `true` once both are added.
+    ///
+    /// The same arguments are `InvalidOperation` as for
+    /// `add_protected_channel_egress`.
+    #[allow(clippy::too_many_arguments)]
+    async fn add_protected_channel_egress_for_user(
+        &self,
+        channel_id: &str,
+        user_id: &str,
+        day: i32,
+        bytes: i64,
+        user_budget: i64,
+        channel_budget: i64,
+        expires_at: Timestamp,
+    ) -> Result<bool>;
 }
 
 /// Refuse a row that is not a fresh reservation
@@ -251,6 +279,11 @@ pub(super) fn check_egress(day: i32, bytes: i64) -> Result<()> {
         return Err(create_error!(InvalidOperation));
     }
     Ok(())
+}
+
+/// Whether `bytes` on an empty counter stays within `budget`
+pub(super) fn egress_fits(budget: i64, bytes: i64) -> bool {
+    budget.checked_sub(bytes).is_some_and(|room| room >= 0)
 }
 
 /// Validate a claim's id list: no repeats. Returns the ids as a set.

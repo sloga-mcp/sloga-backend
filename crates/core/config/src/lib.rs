@@ -2207,6 +2207,14 @@ pub struct ProtectedChannelFeatures {
         deserialize_with = "protected_channel_egress_bytes_per_day"
     )]
     pub channel_egress_bytes_per_day: i64,
+    /// Largest share of a channel's daily download budget
+    /// (`channel_egress_bytes_per_day`) one member may use per UTC day, in
+    /// percent. Must be 1 to 100; anything else fails the config at load
+    #[serde(
+        default = "ProtectedChannelFeatures::default_channel_egress_user_share_pct",
+        deserialize_with = "protected_channel_egress_user_share_pct"
+    )]
+    pub channel_egress_user_share_pct: u8,
 }
 
 /// `blob_reconcile_grace_minutes` at least 1: 0 would let the reconciler
@@ -2236,6 +2244,20 @@ fn protected_channel_egress_bytes_per_day<'de, D: serde::Deserializer<'de>>(
         )));
     }
     Ok(bytes)
+}
+
+/// `channel_egress_user_share_pct` in 1..=100: 0 would refuse every fetch,
+/// and above 100 the per-member cap no longer caps anything
+fn protected_channel_egress_user_share_pct<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<u8, D::Error> {
+    let pct = u8::deserialize(deserializer)?;
+    if !(1..=100).contains(&pct) {
+        return Err(serde::de::Error::custom(format!(
+            "features.protected_channels.channel_egress_user_share_pct must be 1 to 100, not {pct}"
+        )));
+    }
+    Ok(pct)
 }
 
 /// `storage_per_slot_bytes` above 0: a zero or negative allowance would
@@ -2301,6 +2323,7 @@ impl Default for ProtectedChannelFeatures {
             blob_orphan_hours: Self::default_blob_orphan_hours(),
             blob_reconcile_grace_minutes: Self::default_blob_reconcile_grace_minutes(),
             channel_egress_bytes_per_day: Self::default_channel_egress_bytes_per_day(),
+            channel_egress_user_share_pct: Self::default_channel_egress_user_share_pct(),
         }
     }
 }
@@ -2362,6 +2385,10 @@ impl ProtectedChannelFeatures {
 
     fn default_channel_egress_bytes_per_day() -> i64 {
         50_000_000_000
+    }
+
+    fn default_channel_egress_user_share_pct() -> u8 {
+        25
     }
 }
 
@@ -4582,6 +4609,7 @@ mod protected_channels_config_tests {
         assert_eq!(protected.blob_orphan_hours, 6);
         assert_eq!(protected.blob_reconcile_grace_minutes, 10);
         assert_eq!(protected.channel_egress_bytes_per_day, 50_000_000_000);
+        assert_eq!(protected.channel_egress_user_share_pct, 25);
     }
 
     /// The embedded Revolt.toml with an overrides file on top, without
@@ -4634,7 +4662,7 @@ mod protected_channels_config_tests {
     #[test]
     fn a_toml_override_sets_each_s3_key() {
         let protected = layered(
-            "[features.protected_channels]\nattachments = true\nstorage_per_slot_bytes = 1048576\nstorage_max_share_pct = 100\nblob_orphan_hours = 1\nblob_reconcile_grace_minutes = 1\nchannel_egress_bytes_per_day = 4096\n",
+            "[features.protected_channels]\nattachments = true\nstorage_per_slot_bytes = 1048576\nstorage_max_share_pct = 100\nblob_orphan_hours = 1\nblob_reconcile_grace_minutes = 1\nchannel_egress_bytes_per_day = 4096\nchannel_egress_user_share_pct = 100\n",
         );
         assert!(protected.attachments);
         assert_eq!(protected.storage_per_slot_bytes, 1048576);
@@ -4642,6 +4670,7 @@ mod protected_channels_config_tests {
         assert_eq!(protected.blob_orphan_hours, 1);
         assert_eq!(protected.blob_reconcile_grace_minutes, 1);
         assert_eq!(protected.channel_egress_bytes_per_day, 4096);
+        assert_eq!(protected.channel_egress_user_share_pct, 100);
         // The keys it does not name keep theirs
         assert!(!protected.enabled);
         assert_s2_defaults(&protected);
@@ -4655,32 +4684,41 @@ mod protected_channels_config_tests {
         assert_eq!(protected.blob_orphan_hours, 6);
         assert_eq!(protected.blob_reconcile_grace_minutes, 10);
         assert_eq!(protected.channel_egress_bytes_per_day, 50_000_000_000);
+        assert_eq!(protected.channel_egress_user_share_pct, 25);
         let protected = layered("[features.protected_channels]\nstorage_max_share_pct = 1\n");
         assert_eq!(protected.storage_max_share_pct, 1);
         assert!(!protected.attachments);
         assert_eq!(protected.storage_per_slot_bytes, 5_000_000_000);
+        assert_eq!(protected.channel_egress_user_share_pct, 25);
+        let protected =
+            layered("[features.protected_channels]\nchannel_egress_user_share_pct = 1\n");
+        assert_eq!(protected.channel_egress_user_share_pct, 1);
+        assert_eq!(protected.storage_max_share_pct, 50);
+        assert_eq!(protected.channel_egress_bytes_per_day, 50_000_000_000);
     }
 
     /// The validated keys accept their boundary values
     #[test]
     fn the_s3_bounds_accept_their_edges() {
         let protected = layered(
-            "[features.protected_channels]\nstorage_per_slot_bytes = 1\nstorage_max_share_pct = 1\nblob_orphan_hours = 1\nblob_reconcile_grace_minutes = 1\nchannel_egress_bytes_per_day = 1\n",
+            "[features.protected_channels]\nstorage_per_slot_bytes = 1\nstorage_max_share_pct = 1\nblob_orphan_hours = 1\nblob_reconcile_grace_minutes = 1\nchannel_egress_bytes_per_day = 1\nchannel_egress_user_share_pct = 1\n",
         );
         assert_eq!(protected.storage_per_slot_bytes, 1);
         assert_eq!(protected.storage_max_share_pct, 1);
         assert_eq!(protected.blob_orphan_hours, 1);
         assert_eq!(protected.blob_reconcile_grace_minutes, 1);
         assert_eq!(protected.channel_egress_bytes_per_day, 1);
+        assert_eq!(protected.channel_egress_user_share_pct, 1);
 
         let protected = layered(
-            "[features.protected_channels]\nstorage_per_slot_bytes = 9223372036854775807\nstorage_max_share_pct = 100\nblob_orphan_hours = 4294967295\nblob_reconcile_grace_minutes = 4294967295\nchannel_egress_bytes_per_day = 9223372036854775807\n",
+            "[features.protected_channels]\nstorage_per_slot_bytes = 9223372036854775807\nstorage_max_share_pct = 100\nblob_orphan_hours = 4294967295\nblob_reconcile_grace_minutes = 4294967295\nchannel_egress_bytes_per_day = 9223372036854775807\nchannel_egress_user_share_pct = 100\n",
         );
         assert_eq!(protected.storage_per_slot_bytes, i64::MAX);
         assert_eq!(protected.storage_max_share_pct, 100);
         assert_eq!(protected.blob_orphan_hours, u32::MAX);
         assert_eq!(protected.blob_reconcile_grace_minutes, u32::MAX);
         assert_eq!(protected.channel_egress_bytes_per_day, i64::MAX);
+        assert_eq!(protected.channel_egress_user_share_pct, 100);
     }
 
     #[test]
@@ -4729,6 +4767,43 @@ mod protected_channels_config_tests {
         }
     }
 
+    /// One member may use a quarter of the channel's daily budget unless
+    /// the operator says otherwise
+    #[test]
+    fn the_user_egress_share_defaults_to_25() {
+        assert_eq!(
+            ProtectedChannelFeatures::default().channel_egress_user_share_pct,
+            25
+        );
+        // The embedded Revolt.toml does not move it
+        let protected = layered("[features.protected_channels]\nattachments = true\n");
+        assert_eq!(protected.channel_egress_user_share_pct, 25);
+    }
+
+    #[test]
+    fn the_user_egress_share_accepts_1_and_100() {
+        for value in [1u8, 100] {
+            let protected = layered(&format!(
+                "[features.protected_channels]\nchannel_egress_user_share_pct = {value}\n"
+            ));
+            assert_eq!(protected.channel_egress_user_share_pct, value);
+            // The uploader share cap is a separate key
+            assert_eq!(protected.storage_max_share_pct, 50);
+        }
+    }
+
+    #[test]
+    fn a_user_egress_share_outside_1_to_100_is_refused() {
+        for value in ["0", "101", "255"] {
+            assert_refused(
+                &format!(
+                    "[features.protected_channels]\nchannel_egress_user_share_pct = {value}\n"
+                ),
+                "channel_egress_user_share_pct",
+            );
+        }
+    }
+
     /// The documented env form (double underscores) reaches the S3 keys, and
     /// the bounds hold for it too
     #[test]
@@ -4771,6 +4846,10 @@ mod protected_channels_config_tests {
                 "REVOLT__FEATURES__PROTECTED_CHANNELS__CHANNEL_EGRESS_BYTES_PER_DAY",
                 "7000000000",
             ),
+            (
+                "REVOLT__FEATURES__PROTECTED_CHANNELS__CHANNEL_EGRESS_USER_SHARE_PCT",
+                "40",
+            ),
         ])
         .expect("the config deserializes");
         let protected = &settings.features.protected_channels;
@@ -4780,6 +4859,7 @@ mod protected_channels_config_tests {
         assert_eq!(protected.blob_orphan_hours, 12);
         assert_eq!(protected.blob_reconcile_grace_minutes, 30);
         assert_eq!(protected.channel_egress_bytes_per_day, 7_000_000_000);
+        assert_eq!(protected.channel_egress_user_share_pct, 40);
         assert!(!protected.enabled);
 
         for (name, value, key) in [
@@ -4812,6 +4892,16 @@ mod protected_channels_config_tests {
                 "REVOLT__FEATURES__PROTECTED_CHANNELS__CHANNEL_EGRESS_BYTES_PER_DAY",
                 "0",
                 "channel_egress_bytes_per_day",
+            ),
+            (
+                "REVOLT__FEATURES__PROTECTED_CHANNELS__CHANNEL_EGRESS_USER_SHARE_PCT",
+                "0",
+                "channel_egress_user_share_pct",
+            ),
+            (
+                "REVOLT__FEATURES__PROTECTED_CHANNELS__CHANNEL_EGRESS_USER_SHARE_PCT",
+                "101",
+                "channel_egress_user_share_pct",
             ),
         ] {
             match build(&[(name, value)]) {

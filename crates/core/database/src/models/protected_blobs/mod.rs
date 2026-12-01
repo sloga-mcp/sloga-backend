@@ -1,6 +1,7 @@
 //! Protected-channel files (S3): the `protected_channel_blobs` rows, the
 //! per-channel `protected_channel_storage` counters (S3 plan 2.2, 2.5) and
-//! the per-channel daily `protected_channel_egress` counters.
+//! the daily `protected_channel_egress` counters (one per channel, and one
+//! per user in a channel).
 //!
 //! Reference lock order: `protected_channel_blobs -> protected_channel_storage
 //! -> protected_channel_egress`, taken after any of the protected-channel

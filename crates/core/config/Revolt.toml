@@ -755,9 +755,12 @@ restore_enabled = false
 # the envelope v2 decoder. channel_egress_bytes_per_day is the served-bytes
 # budget per protected channel per UTC day: above it, file fetches for that
 # channel answer 429 until the next UTC day, and nothing is ever deleted; it
-# gets priced before attachments is flipped on. storage_per_slot_bytes and
-# channel_egress_bytes_per_day must be above 0, storage_max_share_pct 1 to
-# 100, blob_orphan_hours and blob_reconcile_grace_minutes at least 1: any
+# gets priced before attachments is flipped on. channel_egress_user_share_pct
+# is the share of that daily budget one member may use per UTC day, so one
+# member cannot spend the whole channel's budget. storage_per_slot_bytes and
+# channel_egress_bytes_per_day must be above 0, storage_max_share_pct and
+# channel_egress_user_share_pct 1 to 100, blob_orphan_hours and
+# blob_reconcile_grace_minutes at least 1: any
 # other value fails the config at load, so every service refuses to start. The env
 # form needs the double underscore, e.g.
 # REVOLT__FEATURES__PROTECTED_CHANNELS__STORAGE_PER_SLOT_BYTES=2000000000.
@@ -781,6 +784,7 @@ restore_enabled = false
 # blob_orphan_hours = 6                    # S3: crond reaps Reserved/Uploaded blobs idle this long; >= 1
 # blob_reconcile_grace_minutes = 10        # S3: crond reaps an Attached blob whose message is gone only after this; >= 1
 # channel_egress_bytes_per_day = 50000000000  # S3: served bytes per channel per UTC day (50 GB); over it = 429, never a delete; > 0
+# channel_egress_user_share_pct = 25          # S3: share of that daily budget one member may use per UTC day; 1 to 100
 
 [features.limits]
 

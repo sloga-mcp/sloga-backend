@@ -67,5 +67,6 @@ utoipa-scalar = { workspace = true, features = ["axum"] }
 utoipa = { workspace = true, features = ["axum_extras", "ulid"] }
 
 [dev-dependencies]
+tokio = { workspace = true, features = ["full", "test-util"] }
 # Used to build well-formed PNG chunks for the metadata stripping tests
 crc32fast = { workspace = true }

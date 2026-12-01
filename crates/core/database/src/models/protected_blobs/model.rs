@@ -98,7 +98,13 @@ auto_derived!(
     }
 
     /// Ciphertext bytes served from one protected channel on one UTC day
-    /// (`protected_channel_egress`), against the channel's daily budget
+    /// (`protected_channel_egress`), against the channel's daily budget.
+    ///
+    /// The same collection also holds one counter per user, channel and
+    /// day, against that user's share of the budget. Mongo keys those by
+    /// an embedded document, `_id: { channel_id, user_id, day }`, never a
+    /// string, and adds a `user_id` field; the Reference driver keeps them
+    /// in the same map under `ProtectedChannelEgress::user_key`.
     pub struct ProtectedChannelEgress {
         /// `<channel_id>:<yyyymmdd>` (`ProtectedChannelEgress::key`)
         #[serde(rename = "_id")]
@@ -149,5 +155,17 @@ impl ProtectedChannelEgress {
     /// The document id of `channel_id` on `day`
     pub fn key(channel_id: &str, day: i32) -> String {
         format!("{channel_id}:{day}")
+    }
+
+    /// The Reference map key of `user_id`'s counter in `channel_id` on
+    /// `day`. It ends in `#` where every `key` ends in a digit of the
+    /// day, so it is never a channel's key, and both ids carry their
+    /// length, so two different (channel, user, day) never share one.
+    pub fn user_key(channel_id: &str, user_id: &str, day: i32) -> String {
+        format!(
+            "u:{}:{channel_id}:{}:{user_id}:{day}#",
+            channel_id.len(),
+            user_id.len()
+        )
     }
 }
