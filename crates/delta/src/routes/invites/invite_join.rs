@@ -1,6 +1,6 @@
 use revolt_database::{
-    util::reference::Reference, Channel, Database, Invite, Member, Referral, ReferralActivity,
-    User, AMQP,
+    util::{noemail_guard, reference::Reference},
+    Channel, Database, Invite, Member, Referral, ReferralActivity, User, AMQP,
 };
 use revolt_models::v0::{self, InviteJoinResponse};
 use revolt_result::{create_error, Result};
@@ -29,6 +29,10 @@ pub async fn join(
             server, creator, ..
         } => {
             let server = db.fetch_server(server).await?;
+
+            // The welcome server takes only accounts with a confirmed email
+            noemail_guard::welcome_join_allowed(db, &user, &server.id).await?;
+
             let (_, channels) = Member::create(db, &server, &user, None).await?;
 
             Referral::record_activity(db, &user, ReferralActivity::InviteJoin { creator }).await;
@@ -57,11 +61,14 @@ pub async fn join(
 
 #[cfg(test)]
 mod test {
+    use crate::routes::onboard::complete::welcome_fixtures::{
+        assert_email_required, is_member as server_member, new_welcome_id, store_server_as,
+    };
     use crate::{
         rocket,
         util::test::{TestHarness, MEMBER_DEVICE_SEED},
     };
-    use revolt_database::{Channel, Invite, PartialUser, Session, User};
+    use revolt_database::{Channel, Invite, PartialUser, Server, Session, User};
     use revolt_models::v0;
     use rocket::http::{Header, Status};
     use rocket::local::asynchronous::LocalResponse;
@@ -237,5 +244,77 @@ mod test {
         assert_eq!(response.status(), Status::Ok);
         drop(response);
         assert!(is_member(&harness, &plain, &only).await);
+    }
+
+    /// An invite to `server` from `creator`: its code
+    async fn server_invite(harness: &TestHarness, server: &Server, creator: &User) -> String {
+        let code = TestHarness::rand_string();
+        harness
+            .db
+            .insert_invite(&Invite::Server {
+                code: code.clone(),
+                server: server.id.clone(),
+                creator: creator.id.clone(),
+                channel: "channel".to_string(),
+            })
+            .await
+            .expect("invite");
+        code
+    }
+
+    /// Status and parsed body (`Null` when empty or not JSON)
+    async fn join_answer(
+        harness: &TestHarness,
+        session: &Session,
+        code: &str,
+    ) -> (Status, serde_json::Value) {
+        let response = join(harness, session, code).await;
+        let status = response.status();
+        let body = response.into_string().await.unwrap_or_default();
+        (status, serde_json::from_str(&body).unwrap_or_default())
+    }
+
+    #[test]
+    fn welcome_server_invite_needs_a_confirmed_email() {
+        crate::util::test::rt().block_on(async {
+            let welcome_id = new_welcome_id();
+            let configured = welcome_id.clone();
+            revolt_config::overwrite_config(move |settings| {
+                settings.features.welcome_server = Some(configured);
+            })
+            .await;
+            welcome_server_invite_needs_a_confirmed_email_case(welcome_id).await
+        })
+    }
+
+    /// With `welcome_id` as the welcome server (nextest only: the override
+    /// is per process).
+    ///
+    /// Fails if: an account with no email joins the welcome server by
+    /// invite, is refused with anything but `EmailRequired` / `join_server`,
+    /// or is refused another server; or an account with a confirmed email is
+    /// refused the welcome server.
+    async fn welcome_server_invite_needs_a_confirmed_email_case(welcome_id: String) {
+        let harness = TestHarness::new().await;
+        let (_, _, owner) = harness.new_user().await;
+        let (_, no_email_session, no_email) = harness.new_no_email_user().await;
+        let (_, session, confirmed) = harness.new_user().await;
+
+        let welcome = store_server_as(&harness, &owner, &welcome_id, false).await;
+        let (other, _) = harness.new_server(&owner).await;
+        let welcome_code = server_invite(&harness, &welcome, &owner).await;
+        let other_code = server_invite(&harness, &other, &owner).await;
+
+        let (status, body) = join_answer(&harness, &no_email_session, &welcome_code).await;
+        assert_email_required(status, &body, "join_server");
+        assert!(!server_member(&harness, &welcome.id, &no_email.id).await);
+
+        let (status, body) = join_answer(&harness, &no_email_session, &other_code).await;
+        assert_eq!(status, Status::Ok, "{body}");
+        assert!(server_member(&harness, &other.id, &no_email.id).await);
+
+        let (status, body) = join_answer(&harness, &session, &welcome_code).await;
+        assert_eq!(status, Status::Ok, "{body}");
+        assert!(server_member(&harness, &welcome.id, &confirmed.id).await);
     }
 }

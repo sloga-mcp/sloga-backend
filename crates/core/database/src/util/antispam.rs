@@ -8,6 +8,10 @@
 //! no reply from any of them, the account gets a [`DmGuard`] (pausing its DMs
 //! to strangers when configured to) and staff get an automated report.
 //!
+//! The threshold is `dm_dupe_threshold`, or the lower
+//! `dm_dupe_noemail_threshold` for a new account without a confirmed email
+//! (see [`noemail_guard::is_guarded_new_account`]).
+//!
 //! Only server-readable messages are ever looked at. End-to-end encrypted DMs
 //! never reach [`observe_dm_message`]; the routes that deliver them only ask
 //! [`dm_send_allowed`]-style metadata questions.
@@ -43,8 +47,8 @@ use sha2::{Digest, Sha256};
 use ulid::Ulid;
 
 use crate::{
-    Channel, Database, DmGuard, Message, MessageFilter, MessageQuery, MessageTimePeriod,
-    RelationshipStatus, Report, User,
+    util::noemail_guard, Channel, Database, DmGuard, Message, MessageFilter, MessageQuery,
+    MessageTimePeriod, RelationshipStatus, Report, User,
 };
 
 /// Peers looked at (newest first) when a fingerprint reaches the threshold
@@ -269,15 +273,43 @@ fn capture(context: String) {
     revolt_config::capture_message(&context, revolt_config::Level::Error);
 }
 
+/// The copy-paste threshold for `author`: `noemail_threshold()` while it is
+/// a new account without a confirmed email
+/// ([`noemail_guard::is_guarded_new_account`]), else `threshold()`.
+///
+/// Never fails: when that check fails, the normal threshold applies (fail
+/// open, as everywhere in the detector), with a warning that names no id.
+async fn dm_threshold(db: &Database, cfg: &AntispamFeatures, author: &User, now_ms: i64) -> usize {
+    match noemail_guard::is_guarded_new_account(db, author, now_ms).await {
+        Ok(true) => cfg.noemail_threshold(),
+        Ok(false) => cfg.threshold(),
+        Err(err) => {
+            warn!(
+                "Anti-spam DM observation: the new-account check failed, the normal threshold applies: {:?}",
+                err.error_type
+            );
+            cfg.threshold()
+        }
+    }
+}
+
 /// Record a plaintext DM from `author` to `peer_id` and flag the author once
 /// the same text has reached enough strangers who never replied.
+///
+/// Enough is `dm_dupe_threshold` (`threshold()`), or the lower
+/// `dm_dupe_noemail_threshold` (`noemail_threshold()`, 2 by default and
+/// never above the other) while the author is younger than
+/// `[features.passkeys] noemail_guard_days` and has no confirmed email. That
+/// is one read of the author's account, only for an account inside those
+/// days. One observation uses one threshold throughout.
 ///
 /// Call it after the message is stored, off the request path (spawned).
 /// It never fails: every Redis failure fails open with a warning (like
 /// slowmode, so a Redis outage does not flood Sentry), and database failures
-/// are logged and captured. Skips bots, privileged accounts, friends, exempt
-/// (short or link-only) texts, replies in a DM the peer has written in, and
-/// authors whose guard cannot re-arm yet.
+/// are logged and captured; a failed account read falls back to the normal
+/// threshold. Skips bots, privileged accounts, friends, exempt (short or
+/// link-only) texts, replies in a DM the peer has written in, and authors
+/// whose guard cannot re-arm yet.
 pub async fn observe_dm_message(
     db: &Database,
     cfg: &AntispamFeatures,
@@ -323,6 +355,10 @@ pub async fn observe_dm_message(
         }
     }
 
+    // Chosen once, after every early return, so all the comparisons of this
+    // observation use the same number
+    let threshold = dm_threshold(db, cfg, author, now_ms()).await;
+
     if let Err(failure) = observe_fingerprint(
         db,
         cfg,
@@ -332,6 +368,7 @@ pub async fn observe_dm_message(
         &message.id,
         &fingerprint,
         rearm_before,
+        threshold,
     )
     .await
     {
@@ -358,13 +395,13 @@ async fn observe_fingerprint(
     message_id: &str,
     fingerprint: &str,
     rearm_before: Timestamp,
+    threshold: usize,
 ) -> std::result::Result<(), ObserveFailure> {
     let Ok(mut conn) = get_connection().await else {
         warn!("Anti-spam DM observation skipped: no Redis connection");
         return Ok(());
     };
 
-    let threshold = cfg.threshold();
     let window_hours = cfg.dm_dupe_window_hours.clamp(1, MAX_WINDOW_HOURS);
     let window_secs = window_hours * 3600;
     let window_ms = window_secs as i64 * 1000;
@@ -1584,14 +1621,25 @@ mod tests {
         (0..count).map(|_| Ulid::new().to_string()).collect()
     }
 
+    /// A stored new author (friends with `friends`) whose account has a
+    /// confirmed email, so the standard threshold applies. A new author with
+    /// no account at all would be held to the lower no-email threshold.
+    async fn stored_author_with_email(db: &Database, friends: &[&str]) -> User {
+        let author = user(friends);
+        db.insert_user(&author).await.unwrap();
+        db.save_account(&account_with_email(&author.id))
+            .await
+            .unwrap();
+        author
+    }
+
     /// Requires Redis (local default URI)
     #[test]
     fn observe_flags_three_silent_strangers_once() {
         rt().block_on(async {
             let db = Database::Reference(Default::default());
             let cfg = enabled();
-            let author = user(&[]);
-            db.insert_user(&author).await.unwrap();
+            let author = stored_author_with_email(&db, &[]).await;
 
             let peers = strangers(3);
             send_to_all(&db, &cfg, &author, &peers[..2], TIFFANY).await;
@@ -1659,8 +1707,7 @@ mod tests {
             let db = Database::Reference(Default::default());
             let cfg = enabled();
             let friend = Ulid::new().to_string();
-            let author = user(&[&friend]);
-            db.insert_user(&author).await.unwrap();
+            let author = stored_author_with_email(&db, &[&friend]).await;
 
             // Two strangers and a friend: only two count
             let mut peers = strangers(2);
@@ -1679,8 +1726,7 @@ mod tests {
         rt().block_on(async {
             let db = Database::Reference(Default::default());
             let cfg = enabled();
-            let author = user(&[]);
-            db.insert_user(&author).await.unwrap();
+            let author = stored_author_with_email(&db, &[]).await;
 
             let peers = strangers(3);
             send_to_all(&db, &cfg, &author, &peers[..2], TIFFANY).await;
@@ -1737,8 +1783,7 @@ mod tests {
         rt().block_on(async {
             let db = Database::Reference(Default::default());
             let cfg = enabled();
-            let author = user(&[]);
-            db.insert_user(&author).await.unwrap();
+            let author = stored_author_with_email(&db, &[]).await;
 
             // The second stranger answers in their DM AFTER the author's send
             // was counted, so only the re-check at the threshold catches it
@@ -1785,8 +1830,7 @@ mod tests {
         rt().block_on(async {
             let db = Database::Reference(Default::default());
             let cfg = enabled();
-            let author = user(&[]);
-            db.insert_user(&author).await.unwrap();
+            let author = stored_author_with_email(&db, &[]).await;
             assert!(fp(POLITE_REPLY).is_some(), "the reply must be long enough");
 
             for peer in strangers(3) {
@@ -1814,8 +1858,7 @@ mod tests {
         rt().block_on(async {
             let db = Database::Reference(Default::default());
             let cfg = enabled();
-            let author = user(&[]);
-            db.insert_user(&author).await.unwrap();
+            let author = stored_author_with_email(&db, &[]).await;
 
             let mut openers = Vec::new();
             for peer in strangers(2) {
@@ -1848,8 +1891,7 @@ mod tests {
     fn observe_ignores_invites_and_disabled_config() {
         rt().block_on(async {
             let db = Database::Reference(Default::default());
-            let author = user(&[]);
-            db.insert_user(&author).await.unwrap();
+            let author = stored_author_with_email(&db, &[]).await;
 
             send_to_all(
                 &db,
@@ -1870,6 +1912,145 @@ mod tests {
 
             assert!(db.fetch_user(&author.id).await.unwrap().dm_guard.is_none());
             assert_eq!(system_reports_about(&db, &author.id).await, 0);
+        })
+    }
+
+    // ---- Lower copy-paste threshold for new accounts without an email ----
+
+    /// The copy-paste guard `author` holds; panics with `why` when none
+    async fn dm_guard_of(db: &Database, author: &User, why: &str) -> DmGuard {
+        db.fetch_user(&author.id)
+            .await
+            .unwrap()
+            .dm_guard
+            .unwrap_or_else(|| panic!("{why}"))
+    }
+
+    /// The two thresholds these tests rely on, and the guard being on
+    async fn assert_tier_defaults(cfg: &AntispamFeatures) -> u32 {
+        assert_eq!(cfg.threshold(), 3, "the standard threshold");
+        assert_eq!(cfg.noemail_threshold(), 2, "the no-email threshold");
+        let days = revolt_config::config()
+            .await
+            .features
+            .passkeys
+            .noemail_guard_days();
+        assert!(days > 0, "the no-email guard is on by default");
+        days
+    }
+
+    /// Fails if: a new account without a confirmed email (none at all, an
+    /// address never confirmed, or no account row) is held to the standard
+    /// threshold of three instead of two, or one stranger already flags it.
+    /// Requires Redis (local default URI) and `TEST_DB` (both drivers).
+    #[test]
+    fn observe_flags_a_new_account_without_email_at_two_strangers() {
+        rt().block_on(async {
+            database_test!(|db| async move {
+                let cfg = enabled();
+                assert_tier_defaults(&cfg).await;
+
+                // Signed up without an email today
+                let no_email = stored_user_aged_no_email(&db, 0).await;
+                assert!(
+                    noemail_guard::is_guarded_new_account(&db, &no_email, now_ms())
+                        .await
+                        .unwrap(),
+                    "a new account without an email is guarded"
+                );
+                let peers = strangers(2);
+                send_to_all(&db, &cfg, &no_email, &peers[..1], TIFFANY).await;
+                assert_not_flagged(&db, &no_email, "one stranger is below two").await;
+
+                send_to_all(&db, &cfg, &no_email, &peers[1..], TIFFANY).await;
+                let guard = dm_guard_of(&db, &no_email, "the second stranger flags it").await;
+                assert!(guard.paused);
+                assert_eq!(guard.recipients, 2);
+                assert_eq!(guard.fingerprint, fp(TIFFANY).unwrap());
+                assert_eq!(system_reports_about(&db, &no_email.id).await, 1);
+
+                // An address that was never confirmed counts as none
+                let pending = stored_user_aged_without_account(&db, 0).await;
+                db.save_account(&Account {
+                    verification: EmailVerification::Pending {
+                        token: "token".to_string(),
+                        expiry: Timestamp::now_utc(),
+                    },
+                    ..account_with_email(&pending.id)
+                })
+                .await
+                .unwrap();
+                send_to_all(&db, &cfg, &pending, &strangers(2), TIFFANY).await;
+                let guard = dm_guard_of(&db, &pending, "an unconfirmed email is no email").await;
+                assert_eq!(guard.recipients, 2);
+
+                // No account row at all counts as none too
+                let orphan = stored_user_aged_without_account(&db, 0).await;
+                send_to_all(&db, &cfg, &orphan, &strangers(2), TIFFANY).await;
+                let guard = dm_guard_of(&db, &orphan, "no account is no email").await;
+                assert_eq!(guard.recipients, 2);
+            });
+        })
+    }
+
+    /// Fails if: a new account WITH a confirmed email is held to the lower
+    /// threshold, or is not flagged at the standard one. Requires Redis
+    /// (local default URI) and `TEST_DB` (both drivers).
+    #[test]
+    fn observe_holds_a_new_account_with_email_to_three_strangers() {
+        rt().block_on(async {
+            database_test!(|db| async move {
+                let cfg = enabled();
+                assert_tier_defaults(&cfg).await;
+
+                let author = stored_user_aged(&db, 0).await;
+                assert!(
+                    !noemail_guard::is_guarded_new_account(&db, &author, now_ms())
+                        .await
+                        .unwrap(),
+                    "a confirmed email lifts the guard"
+                );
+
+                let peers = strangers(3);
+                send_to_all(&db, &cfg, &author, &peers[..2], TIFFANY).await;
+                assert_not_flagged(&db, &author, "two strangers are below three").await;
+
+                send_to_all(&db, &cfg, &author, &peers[2..], TIFFANY).await;
+                let guard = dm_guard_of(&db, &author, "the third stranger flags it").await;
+                assert_eq!(guard.recipients, 3);
+                assert_eq!(system_reports_about(&db, &author.id).await, 1);
+            });
+        })
+    }
+
+    /// Fails if: an account without an email that is older than
+    /// `noemail_guard_days` is still held to the lower threshold, or is not
+    /// flagged at the standard one. Requires Redis (local default URI) and
+    /// `TEST_DB` (both drivers).
+    #[test]
+    fn observe_holds_an_older_account_without_email_to_three_strangers() {
+        rt().block_on(async {
+            database_test!(|db| async move {
+                let cfg = enabled();
+                let days = assert_tier_defaults(&cfg).await;
+
+                let author = stored_user_aged_no_email(&db, u64::from(days) + 1).await;
+                assert!(
+                    !noemail_guard::is_guarded_new_account(&db, &author, now_ms())
+                        .await
+                        .unwrap(),
+                    "past the guard days"
+                );
+
+                let peers = strangers(3);
+                send_to_all(&db, &cfg, &author, &peers[..2], TIFFANY).await;
+                assert_not_flagged(&db, &author, "two strangers are below three").await;
+
+                send_to_all(&db, &cfg, &author, &peers[2..], TIFFANY).await;
+                let guard = dm_guard_of(&db, &author, "the third stranger flags it").await;
+                assert_eq!(guard.recipients, 3);
+                assert_eq!(system_reports_about(&db, &author.id).await, 1);
+            });
         })
     }
 

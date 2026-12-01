@@ -111,7 +111,8 @@ pub async fn webhook_edit_message(
         queue(message.channel.to_string(), message.id.to_string(), content).await;
     }
 
-    Ok(Json(message.into_model(None, None)))
+    let expiry = revolt_database::AttachmentExpiry::for_message(db, &message, Some(&channel)).await;
+    Ok(Json(message.into_model(None, None, expiry)))
 }
 
 #[cfg(test)]

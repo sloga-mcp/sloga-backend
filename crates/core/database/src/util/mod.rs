@@ -13,6 +13,7 @@ pub mod idempotency;
 pub mod import_challenge;
 pub mod ip;
 pub mod name_filter;
+pub mod noemail_guard;
 pub mod password;
 pub mod permissions;
 pub mod prot_email;

@@ -290,7 +290,14 @@ pub async fn message_send(
         }
     }
 
-    Ok(Json(message.into_model(Some(model_user), model_member)))
+    // The channel was handed to the send; it is read again only when the
+    // message holds a large file
+    let expiry = revolt_database::AttachmentExpiry::for_message(db, &message, None).await;
+    Ok(Json(message.into_model(
+        Some(model_user),
+        model_member,
+        expiry,
+    )))
 }
 
 fn resecuring(reason: &str) -> Error {

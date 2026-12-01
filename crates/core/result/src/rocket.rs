@@ -177,6 +177,7 @@ impl<'r> Responder<'r, 'static> for Error {
             ErrorType::E2EEDeviceRemoved => Status::Forbidden,
             ErrorType::E2EEDeviceHeldElsewhere => Status::Forbidden,
             ErrorType::EncryptionRequired { .. } => Status::Forbidden,
+            ErrorType::EmailRequired { .. } => Status::Forbidden,
 
             ErrorType::PaymentsDisabled => Status::BadRequest,
             ErrorType::CipherSalesClosed => Status::Forbidden,
@@ -335,6 +336,31 @@ mod tests {
         assert_eq!(
             body,
             serde_json::json!({ "type": "EncryptionRequired", "side": "sender" })
+        );
+    }
+
+    /// A refused email-less action is a 403 with the action in the body and
+    /// nothing else; `axum.rs` pins the same answer
+    #[rocket::async_test]
+    async fn email_required_is_forbidden_with_action_in_body() {
+        let client = AsyncClient::untracked(rocket::build())
+            .await
+            .expect("local rocket client");
+        let request = client.get("/");
+        let mut response = crate::create_error!(EmailRequired {
+            action: "join_server".to_string(),
+        })
+        .respond_to(request.inner())
+        .expect("error responder");
+
+        assert_eq!(response.status(), Status::Forbidden);
+        assert_eq!(response.content_type(), Some(ContentType::JSON));
+
+        let body = response.body_mut().to_string().await.expect("body");
+        let body: serde_json::Value = serde_json::from_str(&body).expect("JSON body");
+        assert_eq!(
+            body,
+            serde_json::json!({ "type": "EmailRequired", "action": "join_server" })
         );
     }
 

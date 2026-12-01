@@ -130,8 +130,8 @@ fn custom_openapi_spec() -> OpenApi {
     extensions.insert(
         "x-logo".to_owned(),
         json!({
-            "url": "https://stoat.chat/header.png",
-            "altText": "Acutest Header"
+            "url": "https://sloga.gg/assets/logo-mark.svg",
+            "altText": "Sloga logo"
         }),
     );
 
@@ -139,7 +139,7 @@ fn custom_openapi_spec() -> OpenApi {
         "x-tagGroups".to_owned(),
         json!([
           {
-            "name": "Acutest",
+            "name": "Sloga",
             "tags": [
               "Core"
             ]
@@ -239,19 +239,22 @@ fn custom_openapi_spec() -> OpenApi {
     OpenApi {
         openapi: OpenApi::default_version(),
         info: Info {
-            title: "Acutest API".to_owned(),
-            description: Some("Open source user-first chat platform.".to_owned()),
-            terms_of_service: Some("https://stoat.chat/terms".to_owned()),
+            title: "Sloga API".to_owned(),
+            description: Some(
+                "Sloga chat platform API. Built on the open source Stoat (formerly Revolt) backend."
+                    .to_owned(),
+            ),
+            terms_of_service: Some("https://sloga.gg/legal/terms.html".to_owned()),
             contact: Some(Contact {
-                name: Some("Acutest".to_owned()),
-                url: Some("https://stoat.chat".to_owned()),
-                email: Some("contact@stoat.chat".to_owned()),
+                name: Some("Sloga".to_owned()),
+                url: Some("https://sloga.gg/legal/contact.html".to_owned()),
+                email: Some("support@sloga.gg".to_owned()),
                 ..Default::default()
             }),
             license: Some(License {
                 name: "AGPLv3".to_owned(),
                 url: Some(
-                    "https://github.com/stoatchat/stoatchat/blob/main/crates/delta/LICENSE"
+                    "https://github.com/sloga-mcp/sloga-backend/blob/acutest/crates/delta/LICENSE"
                         .to_owned(),
                 ),
                 ..Default::default()
@@ -259,21 +262,14 @@ fn custom_openapi_spec() -> OpenApi {
             version: env!("CARGO_PKG_VERSION").to_string(),
             ..Default::default()
         },
-        servers: vec![
-            Server {
-                url: "https://api.stoat.chat".to_owned(),
-                description: Some("Acutest Production".to_owned()),
-                ..Default::default()
-            },
-            Server {
-                url: "https://beta.stoat.chat/api".to_owned(),
-                description: Some("Acutest Beta".to_owned()),
-                ..Default::default()
-            },
-        ],
+        servers: vec![Server {
+            url: "https://app.sloga.gg/api".to_owned(),
+            description: Some("Sloga".to_owned()),
+            ..Default::default()
+        }],
         external_docs: Some(ExternalDocs {
-            url: "https://developers.stoat.chat".to_owned(),
-            description: Some("Acutest Developer Documentation".to_owned()),
+            url: "https://github.com/sloga-mcp/sloga-backend".to_owned(),
+            description: Some("Source code".to_owned()),
             ..Default::default()
         }),
         extensions,
@@ -281,19 +277,19 @@ fn custom_openapi_spec() -> OpenApi {
             Tag {
                 name: "Core".to_owned(),
                 description: Some(
-                    "Use in your applications to determine information about the Acutest node"
+                    "Use in your applications to determine information about the Sloga node"
                         .to_owned(),
                 ),
                 ..Default::default()
             },
             Tag {
                 name: "User Information".to_owned(),
-                description: Some("Query and fetch users on Acutest".to_owned()),
+                description: Some("Query and fetch users on Sloga".to_owned()),
                 ..Default::default()
             },
             Tag {
                 name: "Direct Messaging".to_owned(),
-                description: Some("Direct message other users on Acutest".to_owned()),
+                description: Some("Direct message other users on Sloga".to_owned()),
                 ..Default::default()
             },
             Tag {
@@ -310,7 +306,7 @@ fn custom_openapi_spec() -> OpenApi {
             },
             Tag {
                 name: "Channel Information".to_owned(),
-                description: Some("Query and fetch channels on Acutest".to_owned()),
+                description: Some("Query and fetch channels on Sloga".to_owned()),
                 ..Default::default()
             },
             Tag {
@@ -340,7 +336,7 @@ fn custom_openapi_spec() -> OpenApi {
             },
             Tag {
                 name: "Server Information".to_owned(),
-                description: Some("Query and fetch servers on Acutest".to_owned()),
+                description: Some("Query and fetch servers on Sloga".to_owned()),
                 ..Default::default()
             },
             Tag {
@@ -393,7 +389,7 @@ fn custom_openapi_spec() -> OpenApi {
             Tag {
                 name: "Onboarding".to_owned(),
                 description: Some(
-                    "After signing up to Acutest, users must pick a unique username".to_owned(),
+                    "After signing up to Sloga, users must pick a unique username".to_owned(),
                 ),
                 ..Default::default()
             },
@@ -405,7 +401,7 @@ fn custom_openapi_spec() -> OpenApi {
             Tag {
                 name: "Web Push".to_owned(),
                 description: Some(
-                    "Subscribe to and receive Acutest push notifications while offline".to_owned(),
+                    "Subscribe to and receive Sloga push notifications while offline".to_owned(),
                 ),
                 ..Default::default()
             },
@@ -459,6 +455,24 @@ fn custom_openapi_spec() -> OpenApi {
             },
         ],
         ..Default::default()
+    }
+}
+
+#[cfg(test)]
+mod spec_brand_tests {
+    /// The header of the served API spec names Sloga and points at Sloga, not
+    /// at the project it was forked from. Upstream is credited in the
+    /// description only.
+    #[test]
+    fn spec_header_is_sloga() {
+        let spec = super::custom_openapi_spec();
+        assert_eq!(spec.info.title, "Sloga API");
+        assert_eq!(spec.servers.len(), 1);
+        assert_eq!(spec.servers[0].url, "https://app.sloga.gg/api");
+
+        let text = serde_json::to_string(&spec).unwrap();
+        assert!(!text.contains("Acutest"));
+        assert!(!text.contains("stoat.chat"));
     }
 }
 
