@@ -167,6 +167,81 @@
         file_server
     }
 
+    # On-device translation language packs, downloaded by the client at
+    # runtime from /translate-models/<version>/<name>. Public and immutable:
+    # the name carries a hash prefix and a bad file is replaced by a new
+    # version directory, never overwritten, so a hit can be cached forever.
+    #
+    # The one thing this block must never do is answer a pack URL with
+    # anything but the pack or a 404. Without it the SPA fallback below
+    # serves index.html with a 200 for every unknown path, and an edge or
+    # browser cache would then hold a page under a model URL. So every
+    # outcome is decided here and nothing falls through.
+    #
+    # handle_path (NOT handle, unlike /emoji above): the packs sit directly
+    # under their own directory as <root>/<version>/<name>, so stripping the
+    # prefix lets the root be that directory. Lining the path up with plain
+    # `handle` would mean a root of /home/mcp, and then one loosened matcher
+    # is all that separates the home directory from the internet. The
+    # matchers below therefore see the STRIPPED path; the full form of the
+    # name pattern, as the client pins it, is
+    #   ^/translate-models/v[0-9]+/[a-z]{4}\.(model|lex|vocab)\.[0-9a-f]{12}\.bin$
+    handle_path /translate-models/* {
+        root * /home/mcp/translate-models
+
+        # Read-only. The client's fetch is a plain GET with no custom headers
+        # and no credentials, which never triggers a CORS preflight, so
+        # OPTIONS is refused like any other method.
+        @tm_method not method GET HEAD
+        handle @tm_method {
+            header Allow "GET, HEAD"
+            header Cache-Control "no-store"
+            respond 405
+        }
+
+        # A pack is a well-formed name AND a file that exists. Testing
+        # existence in the matcher, not leaving the miss to file_server, is
+        # what keeps the cache-forever header off a 404: `header` applies to
+        # whatever the block ends up sending, a file_server miss included.
+        # The pattern also keeps out everything else in the directory: the
+        # .gz sidecars asked for by name, PROVENANCE, dotfiles, listings.
+        @tm_pack {
+            path_regexp ^/v[0-9]+/[a-z]{4}\.(model|lex|vocab)\.[0-9a-f]{12}\.bin$
+            file {path}
+        }
+        handle @tm_pack {
+            header {
+                # The desktop shells load from their own origins
+                # (tauri://localhost and the like), so the read is
+                # cross-origin there. A wildcard is safe: the files are
+                # public and the request carries no credentials.
+                Access-Control-Allow-Origin "*"
+                Cross-Origin-Resource-Policy "cross-origin"
+                # Opaque bytes, never to be sniffed into a document or script
+                # on this origin.
+                Content-Type "application/octet-stream"
+                X-Content-Type-Options "nosniff"
+                Cache-Control "public, max-age=31536000, immutable"
+            }
+
+            # Each file X has a sidecar X.gz (gzip -n -9), sent in its place
+            # when the client accepts gzip; the client hashes the decoded
+            # body. No `encode` here on purpose: compressing a 31 MB model
+            # per request would burn CPU the sidecar already spent once.
+            file_server {
+                precompressed gzip
+            }
+        }
+
+        # Everything else, a well-formed name that is not there included. A
+        # plain `respond` rather than an error, so a probe for a missing pack
+        # writes nothing to the error log.
+        handle {
+            header Cache-Control "no-store"
+            respond 404
+        }
+    }
+
     # Frontend — SPA static files (dist)
     handle {
         root * /home/mcp/frontend/packages/client/dist
