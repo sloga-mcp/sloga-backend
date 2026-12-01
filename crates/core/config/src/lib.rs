@@ -2190,9 +2190,11 @@ pub struct ProtectedChannelFeatures {
     )]
     pub blob_orphan_hours: u32,
     /// crond marks an `Attached` blob whose message is gone only once the
-    /// row is this many minutes old (S3 2.2 arm (b)): the grace covers the
-    /// claim and insert window and replica lag. Must be at least 1 (0
-    /// would race a fresh claim); anything else fails the config at load
+    /// row is this many minutes old (S3 2.2 arm (b)). The claim commits in
+    /// the message insert's own transaction, so there is no window between
+    /// the two: the grace covers a stale read in an election and clock skew.
+    /// Must be at least 1 (0 leaves a fresh claim no margin for either);
+    /// anything else fails the config at load
     #[serde(
         default = "ProtectedChannelFeatures::default_blob_reconcile_grace_minutes",
         deserialize_with = "protected_blob_reconcile_grace_minutes"
@@ -2217,9 +2219,9 @@ pub struct ProtectedChannelFeatures {
     pub channel_egress_user_share_pct: u8,
 }
 
-/// `blob_reconcile_grace_minutes` at least 1: 0 would let the reconciler
-/// mark a blob whose message insert is still in flight, or not yet on the
-/// replica it reads, as `message_gone`
+/// `blob_reconcile_grace_minutes` at least 1: 0 would leave a freshly
+/// attached blob no margin against a stale read in an election, or a clock
+/// that is off, so the reconciler could take its message for gone
 fn protected_blob_reconcile_grace_minutes<'de, D: serde::Deserializer<'de>>(
     deserializer: D,
 ) -> Result<u32, D::Error> {

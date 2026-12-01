@@ -72,6 +72,16 @@ pub const UPLOAD_IDLE_TIMEOUT: StdDuration = StdDuration::from_secs(30);
 /// Longest an upload may take, from its reservation to its last byte
 pub const UPLOAD_TOTAL_TIMEOUT: StdDuration = StdDuration::from_secs(10 * 60);
 
+/// `UPLOAD_TOTAL_TIMEOUT`, or what a test put in its place
+fn upload_total_timeout() -> StdDuration {
+    #[cfg(test)]
+    if let Some(total) = tests::total_timeout_override() {
+        return total;
+    }
+
+    UPLOAD_TOTAL_TIMEOUT
+}
+
 const SECONDS_PER_DAY: i64 = 86_400;
 
 /// Upload body, for the API schema only: the handler reads the multipart
@@ -487,7 +497,7 @@ async fn upload(
     let max_share_pct = settings.storage_max_share_pct;
     let task = tokio::spawn(async move {
         // The reservation is held no longer than this
-        let deadline = Instant::now() + UPLOAD_TOTAL_TIMEOUT;
+        let deadline = Instant::now() + upload_total_timeout();
 
         // 8. Reserve the quota and insert the row
         task_db
@@ -865,6 +875,8 @@ async fn serve_blob(
     let stream = futures::stream::unfold(object, |mut object| async move {
         object.next().await.map(|chunk| (chunk, object))
     });
+    #[cfg(test)]
+    let stream = tests::metered(stream);
 
     report_internal_error!(builder.body(Body::from_stream(stream)))
 }
@@ -1026,6 +1038,87 @@ pub(crate) mod tests {
     pub(crate) fn override_settings(attachments: bool) -> SettingsOverride {
         SETTINGS_OVERRIDE.set(Some(if attachments { settings } else { settings_off }));
         SettingsOverride(())
+    }
+
+    /// Run the routes of this thread under settings with room for a file of
+    /// the largest size, until the guard is dropped
+    pub(crate) fn override_settings_for_large_files() -> SettingsOverride {
+        SETTINGS_OVERRIDE.set(Some(settings_large));
+        SettingsOverride(())
+    }
+
+    /// `settings` with room for a file of the largest size, and for a
+    /// hundred fetches of it
+    fn settings_large() -> Settings {
+        Settings {
+            storage_per_slot_bytes: MAX_PROTECTED_BLOB_SIZE as i64,
+            egress_bytes_per_day: 100 * MAX_PROTECTED_BLOB_SIZE as i64,
+            ..settings()
+        }
+    }
+
+    thread_local! {
+        /// What `upload_total_timeout` returns on this thread instead of
+        /// `UPLOAD_TOTAL_TIMEOUT`
+        static TOTAL_TIMEOUT_OVERRIDE: std::cell::Cell<Option<StdDuration>> =
+            const { std::cell::Cell::new(None) };
+
+        /// Bytes each fetch of this thread has taken from the store
+        static STORE_READS: std::cell::RefCell<Vec<usize>> =
+            const { std::cell::RefCell::new(Vec::new()) };
+    }
+
+    /// Called by `upload_total_timeout` (`#[cfg(test)]` only)
+    pub(super) fn total_timeout_override() -> Option<StdDuration> {
+        TOTAL_TIMEOUT_OVERRIDE.get()
+    }
+
+    /// Puts the total timeout back when dropped
+    pub(crate) struct TotalTimeoutOverride(());
+
+    impl Drop for TotalTimeoutOverride {
+        fn drop(&mut self) {
+            TOTAL_TIMEOUT_OVERRIDE.set(None);
+        }
+    }
+
+    /// Give the uploads of this thread `total` instead of
+    /// `UPLOAD_TOTAL_TIMEOUT`, until the guard is dropped
+    pub(crate) fn override_total_timeout(total: StdDuration) -> TotalTimeoutOverride {
+        TOTAL_TIMEOUT_OVERRIDE.set(Some(total));
+        TotalTimeoutOverride(())
+    }
+
+    /// Put around the store stream of a fetch by `serve_blob`
+    /// (`#[cfg(test)]` only): counts what is taken from it
+    pub(super) fn metered<S, B, E>(stream: S) -> impl Stream<Item = std::result::Result<B, E>>
+    where
+        S: Stream<Item = std::result::Result<B, E>>,
+        B: AsRef<[u8]>,
+    {
+        let fetch = STORE_READS.with_borrow_mut(|reads| {
+            reads.push(0);
+            reads.len() - 1
+        });
+        stream.inspect(move |chunk| {
+            if let Ok(chunk) = chunk {
+                STORE_READS.with_borrow_mut(|reads| {
+                    if let Some(read) = reads.get_mut(fetch) {
+                        *read += chunk.as_ref().len();
+                    }
+                });
+            }
+        })
+    }
+
+    /// Bytes each fetch since `forget_store_reads` has taken from the store,
+    /// in the order the fetches were opened
+    pub(crate) fn store_reads() -> Vec<usize> {
+        STORE_READS.with_borrow(Vec::clone)
+    }
+
+    pub(crate) fn forget_store_reads() {
+        STORE_READS.with_borrow_mut(Vec::clear);
     }
 
     /// `settings` with the files flag off

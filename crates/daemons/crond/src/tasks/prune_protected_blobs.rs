@@ -7,16 +7,25 @@
 //!
 //! - (a) orphans: `Reserved` and `Uploaded` rows idle for longer than
 //!   `blob_orphan_hours` become `Deleted { Orphan }`. A claim that landed
-//!   first wins. An upload runs for at most 10 minutes (autumn), far inside
-//!   the limit, whose minimum is an hour.
+//!   first wins. Autumn reads an upload's body for at most 10 minutes; that
+//!   bounds the body only, and the store call after it can end later. The
+//!   limit is at least an hour, and a row marked here still waits
+//!   `SWEEP_MIN_AGE` before its object goes.
 //! - (b) anti-join: an `Attached` row older than
 //!   `blob_reconcile_grace_minutes` whose message, channel or entitlement is
-//!   gone (`Cause`) is marked through its message id, never by channel. It
-//!   is judged again right before the mark.
+//!   gone (`Cause`) is marked `Deleted { Reconciled }` through its message
+//!   id, never by channel. It is judged again right before the mark, and the
+//!   cause is logged. A run that judges an unusually large share gone raises
+//!   one alert and goes on: a ban or an account deletion may empty a page.
 //! - (c) sweep: the object of a `Deleted` row is deleted FIRST, then the row.
 //!   A crash in between leaves a row whose next sweep succeeds, since
-//!   deleting a missing object is a success. A legal hold on the row's
-//!   server, or a failed read of it, deletes nothing of that server.
+//!   deleting a missing object is a success. A row waits `SWEEP_MIN_AGE`
+//!   after its mark, and `RECONCILED_SWEEP_AGE` when arm (b) marked it or its
+//!   reason is missing, so nothing is marked and destroyed in one tick. A row
+//!   whose reason does not decode is never listed, so never deleted. A legal
+//!   hold on the row's server, or a failed read of it, deletes nothing of
+//!   that server; it is read again for every page, and again right before an
+//!   object delete once the answer is `Limits::hold_age` old.
 //! - (d) recount: the storage counters are rebuilt from the rows.
 //!
 //! Held rows (S9) are skipped by every arm: the driver never lists them, and
@@ -25,9 +34,10 @@
 //! Why the grace is enough for (b): a send inserts its message and claims its
 //! files in ONE transaction, on a channel whose entitlement and `protected`
 //! flag it checked first, and the claim sets `updated_at`. So there is no
-//! moment when a row is `Attached` and its message is not stored yet; the
+//! moment when a row is `Attached` and its message is not stored yet. The
 //! grace only has to outlast a read served by a primary that just lost an
-//! election. An entitlement is written before its channel can be protected,
+//! election, and the clock skew between the host that set `updated_at` and
+//! this one. An entitlement is written before its channel can be protected,
 //! replaced in place by a new grant, and removed only with its channel or
 //! (a launch that never happened) while the channel is not protected, so
 //! protecting a channel never leaves `Attached` rows without one. `Deleted`
@@ -44,12 +54,15 @@
 //!
 //! Work per tick is capped per arm. An arm that hits its cap goes on from its
 //! cursor next tick, so rows that cannot be deleted (held servers, a failing
-//! object) never pin the ones behind them. The task reads no feature flag:
-//! removal always works.
+//! object) never pin the ones behind them. Rows the sweep passes over, held
+//! or too young, take nothing from its cap; how many it lists is capped apart
+//! (`Limits::listed`). Arms (a), (b) and (c) stop for the tick after
+//! `DB_FAILURES` failed database calls in a row. The task reads no feature
+//! flag: removal always works.
 
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
-    time::Duration as StdDuration,
+    time::{Duration as StdDuration, Instant},
 };
 
 use iso8601_timestamp::{Duration, Timestamp};
@@ -60,8 +73,8 @@ use revolt_database::{
     ProtectedBlobDeletedReason, ProtectedBlobState, ProtectedChannelBlob, ServerLegalHold, AMQP,
 };
 use revolt_files::delete_from_s3;
-use revolt_result::{Error, ErrorType, Result};
-use tokio::time::sleep;
+use revolt_result::{create_error, Error, ErrorType, Result};
+use tokio::time::{sleep, timeout};
 
 /// Time between two ticks
 const TICK: StdDuration = StdDuration::from_secs(10 * 60);
@@ -69,29 +82,63 @@ const TICK: StdDuration = StdDuration::from_secs(10 * 60);
 /// Every object of a channel file lives under this prefix
 const OBJECT_PREFIX: &str = "e2ee_pc/";
 
+/// How long a row is `Deleted` before the sweep may destroy its object,
+/// whatever the reason. It outlasts a mark an election rolls back and a store
+/// call that ends after the mark.
+pub(super) const SWEEP_MIN_AGE: Duration = Duration::minutes(15);
+
+/// The same for a row arm (b) marked, or whose reason is missing: nobody
+/// asked for that file to go, so somebody gets a day to notice that the
+/// database is wrong (a partial restore, a clone)
+pub(super) const RECONCILED_SWEEP_AGE: Duration = Duration::hours(24);
+
 /// The most message ids one mark takes
 const MARK_BATCH: usize = 20;
 
-/// Failed marks in a row before a failed batch is no longer tried message by
-/// message: a database that is down must not multiply the work. A mark that
-/// lands starts the count again.
+/// Failed marks in a row, within one page, before a failed batch is no longer
+/// tried message by message: a database that is down must not multiply the
+/// work. A mark that lands starts the count again.
 const MARK_FAILURES: u32 = 5;
 
+/// Failed database calls of one kind (reads, writes) in a row before an arm
+/// stops for the tick. A call to a database that is down can take 30 seconds,
+/// so this is some 5 minutes of waiting per kind.
+const DB_FAILURES: u32 = 10;
+
+/// Arm (b) alerts when a run judges at least this many rows gone, and at
+/// least one in `ALERT_SHARE` of those it judged. Most delete paths mark
+/// their own files, so arm (b) normally finds a handful (a send that raced a
+/// delete). 100 is far above that; a tenth, and not a half, because the rows
+/// come in id order: a restore that lost its newest messages shows up as one
+/// piece at the end of a run of up to 5,000.
+const ALERT_GONE: u64 = 100;
+const ALERT_SHARE: u64 = 10;
+
 /// How much one arm does per tick
-struct Limits {
+pub(super) struct Limits {
     /// Rows read per page
-    page: i64,
-    /// Rows looked at per tick
-    cap: i64,
+    pub(super) page: i64,
+    /// Rows acted on per tick
+    pub(super) cap: i64,
+    /// Rows the sweep lists per tick, the held and too young ones it passes
+    /// over included
+    pub(super) listed: i64,
     /// Object deletes failing in a row before the sweep takes the store to be
     /// down and waits for the next tick (it goes on after them)
-    failures: u32,
+    pub(super) failures: u32,
+    /// How long one object delete may take
+    pub(super) object_timeout: StdDuration,
+    /// How old the answer of a legal hold read may be at an object delete
+    pub(super) hold_age: StdDuration,
 }
 
-const LIMITS: Limits = Limits {
+pub(super) const LIMITS: Limits = Limits {
     page: 200,
     cap: 5_000,
+    listed: 50_000,
     failures: 25,
+    object_timeout: StdDuration::from_secs(30),
+    hold_age: StdDuration::from_secs(30),
 };
 
 impl Limits {
@@ -100,30 +147,42 @@ impl Limits {
         let left = self.cap - seen;
         (left > 0).then(|| left.min(self.page))
     }
+
+    /// The same for the sweep's listing, after `listed` rows
+    fn next_listing(&self, listed: i64) -> Option<i64> {
+        let left = self.listed - listed;
+        (left > 0).then(|| left.min(self.page))
+    }
 }
 
 /// Where each arm goes on next tick; `None` starts over
 #[derive(Default)]
-struct Cursors {
+pub(super) struct Cursors {
     orphans: Option<(Timestamp, String)>,
     attached: Option<String>,
     sweep: Option<(Timestamp, String)>,
     recount: Option<String>,
+    /// How many walks arm (b) has ended. It marks the gone rows of a page
+    /// from this one on, so message ids that can never be marked do not use
+    /// up the tries of the ones behind them on every walk.
+    turn: usize,
 }
 
 /// What one arm did in one tick
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
-struct Counts {
+pub(super) struct Counts {
     /// Rows (or channels) looked at
-    seen: i64,
+    pub(super) seen: i64,
     /// Rows marked, swept, or channels recounted
-    done: u64,
+    pub(super) done: u64,
     /// Rows a legal hold kept
-    held: u64,
+    pub(super) held: u64,
+    /// Rows deleted too recently to sweep
+    pub(super) young: u64,
     /// Rows that do not add up; left alone
-    corrupt: u64,
+    pub(super) corrupt: u64,
     /// Failed reads, writes and object deletes
-    failed: u64,
+    pub(super) failed: u64,
 }
 
 impl Counts {
@@ -140,12 +199,13 @@ impl Counts {
             seen,
             done,
             held,
+            young,
             corrupt,
             failed,
         } = self;
         let summary = format!(
-            "protected blobs, {arm}: {seen} seen, {done} done, {held} held, {corrupt} corrupt, \
-             {failed} failed"
+            "protected blobs, {arm}: {seen} seen, {done} done, {held} held, {young} young, \
+             {corrupt} corrupt, {failed} failed"
         );
         if *failed > 0 || *corrupt > 0 {
             error!("{summary}");
@@ -159,11 +219,59 @@ impl Counts {
 
 /// What one tick did
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
-struct Report {
-    orphans: Counts,
-    attached: Counts,
-    sweep: Counts,
-    recount: Counts,
+pub(super) struct Report {
+    pub(super) orphans: Counts,
+    pub(super) attached: Counts,
+    pub(super) sweep: Counts,
+    pub(super) recount: Counts,
+}
+
+/// Database calls of one kind that failed in a row
+#[derive(Default)]
+struct Breaker(u32);
+
+impl Breaker {
+    /// A call answered, whatever the answer
+    fn ok(&mut self) {
+        self.0 = 0;
+    }
+
+    fn failed(&mut self) {
+        self.0 += 1;
+    }
+
+    /// Whether the arm stops for the tick
+    fn open(&self) -> bool {
+        self.0 >= DB_FAILURES
+    }
+}
+
+/// What one arm carries through one tick. Reads and writes fail apart: a
+/// database that answers reads and refuses writes stops an arm as well.
+#[derive(Default)]
+struct Run {
+    counts: Counts,
+    reads: Breaker,
+    writes: Breaker,
+}
+
+impl Run {
+    fn read_failed(&mut self, error: &Error) {
+        self.reads.failed();
+        self.counts.fail(error);
+    }
+
+    fn write_failed(&mut self, error: &Error) {
+        self.writes.failed();
+        self.counts.fail(error);
+    }
+}
+
+fn log_stopped(arm: &str) {
+    error!(
+        "PROTECTED_BLOB_DATABASE_PAUSED arm={arm}: {DB_FAILURES} database calls failed in a row; \
+         the rest waits for the next tick"
+    );
 }
 
 /// `NotFound` is an answer; every other error stays an error
@@ -176,8 +284,18 @@ fn found<T>(read: Result<T>) -> Result<Option<T>> {
 }
 
 /// Everything the arms read and write. Tests override single calls.
-trait Backend {
+pub(super) trait Backend {
     fn db(&self) -> &Database;
+
+    fn now(&self) -> Timestamp {
+        Timestamp::now_utc()
+    }
+
+    /// Raise an error report
+    fn alert(&self, message: &str) {
+        error!("{message}");
+        revolt_config::capture_message(message, revolt_config::Level::Error);
+    }
 
     async fn stale_page(
         &self,
@@ -212,6 +330,12 @@ trait Backend {
     async fn storage_page(&self, after: Option<String>, limit: i64) -> Result<Vec<String>> {
         self.db()
             .fetch_protected_storage_channels_page(after, limit)
+            .await
+    }
+
+    async fn mark_orphan(&self, id: &str) -> Result<()> {
+        self.db()
+            .mark_protected_blob_deleted(id, ProtectedBlobDeletedReason::Orphan)
             .await
     }
 
@@ -253,14 +377,18 @@ trait Backend {
         delete_from_s3(bucket_id, path).await
     }
 
+    async fn delete_row(&self, id: &str) -> Result<()> {
+        self.db().delete_protected_blob_row(id).await
+    }
+
     async fn recount(&self, channel_id: &str) -> Result<()> {
         self.db().recount_protected_storage(channel_id).await
     }
 }
 
 /// Production
-struct Live<'a> {
-    db: &'a Database,
+pub(super) struct Live<'a> {
+    pub(super) db: &'a Database,
 }
 
 impl Backend for Live<'_> {
@@ -288,13 +416,15 @@ pub async fn task(db: Database, _: AMQP) -> Result<()> {
 
 /// Run the four arms. Every failure is logged here; nothing propagates out of
 /// the loop.
-async fn tick<B: Backend>(
+pub(super) async fn tick<B: Backend>(
     backend: &B,
     features: &ProtectedChannelFeatures,
     limits: &Limits,
     cursors: &mut Cursors,
 ) -> Report {
-    let now = Timestamp::now_utc();
+    // One time for the whole tick: a row marked in it is never old enough to
+    // be swept in it, however long the tick takes
+    let now = backend.now();
     let orphan_age = Duration::hours(i64::from(features.blob_orphan_hours));
     let grace = Duration::minutes(i64::from(features.blob_reconcile_grace_minutes));
     let mut report = Report::default();
@@ -304,9 +434,13 @@ async fn tick<B: Backend>(
         report.orphans = reap_orphans(backend, older_than, limits, &mut cursors.orphans).await;
     }
     if let Some(older_than) = now.checked_sub(grace) {
-        report.attached = anti_join(backend, older_than, limits, &mut cursors.attached).await;
+        let turn = cursors.turn;
+        report.attached = anti_join(backend, older_than, limits, &mut cursors.attached, turn).await;
+        if cursors.attached.is_none() {
+            cursors.turn = turn.wrapping_add(1);
+        }
     }
-    report.sweep = sweep(backend, limits, &mut cursors.sweep).await;
+    report.sweep = sweep(backend, now, limits, &mut cursors.sweep).await;
     report.recount = recount(backend, limits, &mut cursors.recount).await;
 
     report.orphans.log("orphans");
@@ -323,28 +457,27 @@ async fn reap_orphans<B: Backend>(
     limits: &Limits,
     cursor: &mut Option<(Timestamp, String)>,
 ) -> Counts {
-    let mut counts = Counts::default();
+    let mut run = Run::default();
 
-    while let Some(limit) = limits.next(counts.seen) {
+    while let Some(limit) = limits.next(run.counts.seen) {
         let page = match backend.stale_page(older_than, cursor.clone(), limit).await {
             Ok(page) => page,
             Err(error) => {
                 error!("PROTECTED_BLOB_ORPHAN_PAGE_FAILED: {error:?}");
-                counts.fail(&error);
+                run.read_failed(&error);
                 *cursor = None;
-                return counts;
+                return run.counts;
             }
         };
         let last_page = (page.len() as i64) < limit;
 
         for row in page {
-            counts.seen += 1;
-            let marked = backend
-                .db()
-                .mark_protected_blob_deleted(&row.id, ProtectedBlobDeletedReason::Orphan)
-                .await;
-            match marked {
-                Ok(()) => counts.done += 1,
+            run.counts.seen += 1;
+            match backend.mark_orphan(&row.id).await {
+                Ok(()) => {
+                    run.counts.done += 1;
+                    run.writes.ok();
+                }
                 // Claimed, held or gone since it was listed
                 Err(error)
                     if matches!(
@@ -352,17 +485,23 @@ async fn reap_orphans<B: Backend>(
                         ErrorType::ProtectedBlobInvalid | ErrorType::NotFound
                     ) =>
                 {
-                    debug!("protected blob {} is no orphan any more", row.id)
+                    debug!("protected blob {} is no orphan any more", row.id);
+                    run.writes.ok();
                 }
                 Err(error) => {
                     error!(
                         "PROTECTED_BLOB_ORPHAN_FAILED blob={}, retrying next tick: {error:?}",
                         row.id
                     );
-                    counts.fail(&error);
+                    run.write_failed(&error);
                 }
             }
             *cursor = Some((row.updated_at, row.id));
+
+            if run.writes.open() {
+                log_stopped("orphans");
+                return run.counts;
+            }
         }
 
         if last_page {
@@ -371,10 +510,11 @@ async fn reap_orphans<B: Backend>(
         }
     }
 
-    counts
+    run.counts
 }
 
-/// Why an `Attached` row is gone (#358)
+/// Why an `Attached` row is gone (#358). The row's reason is `Reconciled`
+/// whatever the cause; the cause is in the log and in the alert.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum Cause {
     /// Its message does not exist
@@ -385,16 +525,6 @@ enum Cause {
     NoEntitlement,
     /// Its channel's entitlement is the Deleted tombstone
     EntitlementDeleted,
-}
-
-impl Cause {
-    fn reason(self) -> ProtectedBlobDeletedReason {
-        match self {
-            Cause::NoMessage => ProtectedBlobDeletedReason::MessageGone,
-            Cause::NoChannel | Cause::NoEntitlement => ProtectedBlobDeletedReason::ChannelDeleted,
-            Cause::EntitlementDeleted => ProtectedBlobDeletedReason::Purged,
-        }
-    }
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -440,18 +570,35 @@ async fn judge<B: Backend>(backend: &B, row: &ProtectedChannelBlob) -> Result<Ve
     })
 }
 
+/// What `gone_rows` found
+struct Judged<'a> {
+    gone: Vec<(&'a ProtectedChannelBlob, Cause)>,
+    /// Rows with a verdict
+    known: u64,
+    /// The row at which the database failed too often; the rows after it
+    /// were not judged
+    stopped_at: Option<&'a ProtectedChannelBlob>,
+}
+
 /// The rows of `rows` that are gone. The mark works by message id, so a row
 /// that was not judged gone keeps every other row of its message too.
 async fn gone_rows<'a, B: Backend>(
     backend: &B,
     rows: &[&'a ProtectedChannelBlob],
-    counts: &mut Counts,
-) -> Vec<(&'a ProtectedChannelBlob, Cause)> {
+    run: &mut Run,
+) -> Judged<'a> {
     let mut gone = Vec::new();
     let mut kept = HashSet::new();
+    let mut known = 0;
+    let mut stopped_at = None;
 
-    for row in rows.iter().copied() {
-        match judge(backend, row).await {
+    for (index, row) in rows.iter().copied().enumerate() {
+        let verdict = judge(backend, row).await;
+        if verdict.is_ok() {
+            run.reads.ok();
+            known += 1;
+        }
+        match verdict {
             Ok(Verdict::Gone(cause)) => {
                 gone.push((row, cause));
                 continue;
@@ -463,7 +610,7 @@ async fn gone_rows<'a, B: Backend>(
                      blob or is in another channel; left alone",
                     row.id, row.message_id
                 );
-                counts.corrupt += 1;
+                run.counts.corrupt += 1;
             }
             Err(error) => {
                 error!(
@@ -471,14 +618,59 @@ async fn gone_rows<'a, B: Backend>(
                      {error:?}",
                     row.id, row.message_id
                 );
-                counts.fail(&error);
+                run.read_failed(&error);
             }
         }
         kept.insert(row.message_id.as_deref());
+
+        if run.reads.open() {
+            // Not judged, so not gone, and they keep their messages
+            kept.extend(rows[index..].iter().map(|row| row.message_id.as_deref()));
+            stopped_at = Some(row);
+            break;
+        }
     }
 
     gone.retain(|(row, _)| !kept.contains(&row.message_id.as_deref()));
-    gone
+    Judged {
+        gone,
+        known,
+        stopped_at,
+    }
+}
+
+/// What one run of arm (b) judged, for the alert
+#[derive(Default)]
+struct Verdicts {
+    judged: u64,
+    gone: BTreeMap<Cause, u64>,
+}
+
+impl Verdicts {
+    fn add(&mut self, judged: &Judged) {
+        self.judged += judged.known;
+        for (_, cause) in &judged.gone {
+            *self.gone.entry(*cause).or_default() += 1;
+        }
+    }
+
+    /// Whether `gone` of `judged` rows is more than a run should find
+    fn is_unusual(gone: u64, judged: u64) -> bool {
+        gone >= ALERT_GONE && gone.saturating_mul(ALERT_SHARE) >= judged
+    }
+
+    /// No brake: a ban or an account deletion can empty a page for good
+    /// reason, and the sweep waits a day for somebody to look
+    fn alert<B: Backend>(&self, backend: &B) {
+        let gone: u64 = self.gone.values().sum();
+        if Verdicts::is_unusual(gone, self.judged) {
+            backend.alert(&format!(
+                "PROTECTED_BLOB_MASS_GONE: {gone} of {} files judged gone in one run ({:?}). Is \
+                 the database whole? They are destroyed in 24 hours unless crond is stopped",
+                self.judged, self.gone
+            ));
+        }
+    }
 }
 
 /// Arm (b)
@@ -487,11 +679,34 @@ async fn anti_join<B: Backend>(
     older_than: Timestamp,
     limits: &Limits,
     cursor: &mut Option<String>,
+    turn: usize,
 ) -> Counts {
-    let mut counts = Counts::default();
-    let mut failures_in_a_row = 0;
+    let mut run = Run::default();
+    let mut verdicts = Verdicts::default();
+    walk_attached(
+        backend,
+        older_than,
+        limits,
+        cursor,
+        turn,
+        &mut run,
+        &mut verdicts,
+    )
+    .await;
+    verdicts.alert(backend);
+    run.counts
+}
 
-    while let Some(limit) = limits.next(counts.seen) {
+async fn walk_attached<B: Backend>(
+    backend: &B,
+    older_than: Timestamp,
+    limits: &Limits,
+    cursor: &mut Option<String>,
+    turn: usize,
+    run: &mut Run,
+    verdicts: &mut Verdicts,
+) {
+    while let Some(limit) = limits.next(run.counts.seen) {
         let page = match backend
             .attached_page(older_than, cursor.clone(), limit)
             .await
@@ -499,52 +714,85 @@ async fn anti_join<B: Backend>(
             Ok(page) => page,
             Err(error) => {
                 error!("PROTECTED_BLOB_ATTACHED_PAGE_FAILED: {error:?}");
-                counts.fail(&error);
+                run.read_failed(&error);
                 *cursor = None;
-                return counts;
+                return;
             }
         };
+        run.reads.ok();
         let last_page = (page.len() as i64) < limit;
-        counts.seen += page.len() as i64;
+        run.counts.seen += page.len() as i64;
 
         let rows: Vec<&ProtectedChannelBlob> = page.iter().collect();
-        let candidates: Vec<&ProtectedChannelBlob> = gone_rows(backend, &rows, &mut counts)
-            .await
-            .into_iter()
-            .map(|(row, _)| row)
-            .collect();
+        let judged = gone_rows(backend, &rows, run).await;
+        verdicts.add(&judged);
 
+        let mut candidates: Vec<&ProtectedChannelBlob> =
+            judged.gone.iter().map(|(row, _)| *row).collect();
+        // Another one first on every walk (`Cursors::turn`)
+        let first = turn.checked_rem(candidates.len()).unwrap_or_default();
+        candidates.rotate_left(first);
+
+        let mut stopped = judged.stopped_at.is_some();
+        let mut failures_in_a_row = 0;
         for batch in candidates.chunks(MARK_BATCH) {
             // Read it all again right before the mark
-            let gone = gone_rows(backend, batch, &mut counts).await;
-            mark_gone(backend, &gone, &mut failures_in_a_row, &mut counts).await;
+            let again = gone_rows(backend, batch, run).await;
+            mark_gone(backend, &again.gone, &mut failures_in_a_row, run).await;
+            if again.stopped_at.is_some() || run.writes.open() {
+                stopped = true;
+                break;
+            }
         }
 
-        if let Some(row) = page.last() {
+        // A read that stopped the page goes on behind its row next tick
+        if let Some(row) = judged.stopped_at.or(page.last()) {
             *cursor = Some(row.id.clone());
         }
-        if last_page {
+        if last_page && judged.stopped_at.is_none() {
             *cursor = None;
-            break;
+        }
+        if stopped {
+            log_stopped("anti-join");
+            return;
+        }
+        if last_page {
+            return;
         }
     }
-
-    counts
 }
 
-/// Mark the messages of at most `MARK_BATCH` gone rows, one call per cause.
-/// The mark reads its rows strictly, so one row that does not decode fails
-/// the whole call: a failed call is made again message by message.
+/// A message arm (b) marks, and the gone rows it was found by
+struct GoneMessage<'a> {
+    id: &'a str,
+    cause: Cause,
+    rows: Vec<&'a ProtectedChannelBlob>,
+}
+
+impl GoneMessage<'_> {
+    /// The only record of the cause: the row says `Reconciled`
+    fn log_marked(&self) {
+        for row in &self.rows {
+            info!(
+                "PROTECTED_BLOB_RECONCILED cause={:?} message={} channel={} blob={}",
+                self.cause, self.id, row.channel_id, row.id
+            );
+        }
+    }
+}
+
+/// Mark the messages of at most `MARK_BATCH` gone rows, in that order. The
+/// mark reads its rows strictly, so one row that does not decode fails the
+/// whole call: a failed call is made again message by message.
 async fn mark_gone<B: Backend>(
     backend: &B,
     gone: &[(&ProtectedChannelBlob, Cause)],
     failures_in_a_row: &mut u32,
-    counts: &mut Counts,
+    run: &mut Run,
 ) {
-    let mut by_cause: BTreeMap<Cause, BTreeMap<String, Vec<&ProtectedChannelBlob>>> =
-        BTreeMap::new();
+    let mut messages: Vec<GoneMessage> = Vec::new();
     for (row, cause) in gone.iter().copied() {
-        let Some(message_id) = &row.message_id else {
+        let Some(id) = row.message_id.as_deref() else {
             continue;
         };
         if cause == Cause::NoEntitlement {
@@ -553,36 +801,47 @@ async fn mark_gone<B: Backend>(
                 row.channel_id, row.id
             );
         }
-        by_cause
-            .entry(cause)
-            .or_default()
-            .entry(message_id.clone())
-            .or_default()
-            .push(row);
+        match messages.iter_mut().find(|message| message.id == id) {
+            Some(message) => message.rows.push(row),
+            None => messages.push(GoneMessage {
+                id,
+                cause,
+                rows: vec![row],
+            }),
+        }
+    }
+    if messages.is_empty() {
+        return;
     }
 
-    for (cause, messages) in by_cause {
-        let message_ids: Vec<String> = messages.keys().cloned().collect();
-        match backend.mark(&message_ids, cause.reason()).await {
-            Ok(moved) => {
-                counts.done += moved;
-                *failures_in_a_row = 0;
+    let message_ids: Vec<String> = messages
+        .iter()
+        .map(|message| message.id.to_string())
+        .collect();
+    let causes: BTreeMap<&str, Cause> = messages
+        .iter()
+        .map(|message| (message.id, message.cause))
+        .collect();
+    match backend
+        .mark(&message_ids, ProtectedBlobDeletedReason::Reconciled)
+        .await
+    {
+        Ok(moved) => {
+            run.counts.done += moved;
+            run.writes.ok();
+            *failures_in_a_row = 0;
+            for message in &messages {
+                message.log_marked();
             }
-            Err(error) if message_ids.len() > 1 && *failures_in_a_row < MARK_FAILURES => {
-                warn!(
-                    "PROTECTED_BLOB_MARK_FAILED cause={cause:?} messages={message_ids:?}, marking \
-                     one by one: {error:?}"
-                );
-                mark_one_by_one(backend, &messages, failures_in_a_row, counts).await;
-            }
-            Err(error) => {
-                error!(
-                    "PROTECTED_BLOB_MARK_FAILED cause={cause:?} messages={message_ids:?}, \
-                     retrying next tick: {error:?}"
-                );
-                counts.fail(&error);
-                *failures_in_a_row += 1;
-            }
+        }
+        Err(error) if message_ids.len() > 1 && *failures_in_a_row < MARK_FAILURES => {
+            warn!("PROTECTED_BLOB_MARK_FAILED {causes:?}, marking one by one: {error:?}");
+            mark_one_by_one(backend, &messages, failures_in_a_row, run).await;
+        }
+        Err(error) => {
+            error!("PROTECTED_BLOB_MARK_FAILED {causes:?}, retrying next walk: {error:?}");
+            run.write_failed(&error);
+            *failures_in_a_row += 1;
         }
     }
 }
@@ -591,35 +850,50 @@ async fn mark_gone<B: Backend>(
 /// judged once more, since the failed call may have taken a while.
 async fn mark_one_by_one<B: Backend>(
     backend: &B,
-    messages: &BTreeMap<String, Vec<&ProtectedChannelBlob>>,
+    messages: &[GoneMessage<'_>],
     failures_in_a_row: &mut u32,
-    counts: &mut Counts,
+    run: &mut Run,
 ) {
-    for (message_id, rows) in messages {
-        let gone = gone_rows(backend, rows, counts).await;
-        let Some((_, cause)) = gone.first() else {
+    for message in messages {
+        let again = gone_rows(backend, &message.rows, run).await;
+        let Some((_, cause)) = again.gone.first() else {
+            if again.stopped_at.is_some() {
+                return;
+            }
             continue;
         };
+        let message = GoneMessage {
+            id: message.id,
+            cause: *cause,
+            rows: again.gone.iter().map(|(row, _)| *row).collect(),
+        };
+        let message_ids = [message.id.to_string()];
         match backend
-            .mark(std::slice::from_ref(message_id), cause.reason())
+            .mark(&message_ids, ProtectedBlobDeletedReason::Reconciled)
             .await
         {
             Ok(moved) => {
-                counts.done += moved;
+                run.counts.done += moved;
+                run.writes.ok();
                 *failures_in_a_row = 0;
+                message.log_marked();
             }
             Err(error) => {
                 error!(
-                    "PROTECTED_BLOB_MARK_FAILED cause={cause:?} message={message_id}, retrying \
-                     next tick: {error:?}"
+                    "PROTECTED_BLOB_MARK_FAILED cause={cause:?} message={}, retrying next walk: \
+                     {error:?}",
+                    message.id
                 );
-                counts.fail(&error);
+                run.write_failed(&error);
                 *failures_in_a_row += 1;
                 if *failures_in_a_row >= MARK_FAILURES {
                     error!(
                         "PROTECTED_BLOB_MARK_PAUSED: {failures_in_a_row} marks failed in a row; \
-                         the rest of the batch waits for the next tick"
+                         the rest of the batch waits for the next walk"
                     );
+                    return;
+                }
+                if run.writes.open() {
                     return;
                 }
             }
@@ -627,42 +901,91 @@ async fn mark_one_by_one<B: Backend>(
     }
 }
 
-/// Whether a server is under legal hold, as read once per tick
+/// Whether a server is under legal hold
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Hold {
     Clear,
     Set,
-    /// The read failed: nothing of the server is deleted this tick
+    /// The read failed: nothing of the server is deleted on this answer
     Unreadable,
 }
+
+/// The answers of one page, with the time each read began
+type Holds = HashMap<String, (Hold, Instant)>;
 
 async fn server_hold<B: Backend>(
     backend: &B,
     server_id: &str,
-    holds: &mut HashMap<String, Hold>,
-    counts: &mut Counts,
+    limits: &Limits,
+    holds: &mut Holds,
+    run: &mut Run,
 ) -> Hold {
-    if let Some(hold) = holds.get(server_id) {
-        return *hold;
+    if let Some((hold, read_at)) = holds.get(server_id) {
+        if read_at.elapsed() < limits.hold_age {
+            return *hold;
+        }
     }
 
+    let read_at = Instant::now();
     let hold = if server_id.is_empty() {
         error!("PROTECTED_BLOB_WITHOUT_SERVER: no hold can be read, nothing is deleted");
-        counts.corrupt += 1;
+        run.counts.corrupt += 1;
         Hold::Unreadable
     } else {
         match backend.legal_hold(server_id).await {
-            Ok(None) => Hold::Clear,
-            Ok(Some(_)) => Hold::Set,
+            Ok(hold) => {
+                run.reads.ok();
+                hold.map_or(Hold::Clear, |_| Hold::Set)
+            }
             Err(error) => {
                 error!("PROTECTED_BLOB_HOLD_UNREADABLE server={server_id}: {error:?}");
-                counts.fail(&error);
+                run.read_failed(&error);
                 Hold::Unreadable // fail closed
             }
         }
     };
-    holds.insert(server_id.to_string(), hold);
+    holds.insert(server_id.to_string(), (hold, read_at));
     hold
+}
+
+/// Whether nothing of the server may be deleted now
+async fn is_held<B: Backend>(
+    backend: &B,
+    server_id: &str,
+    limits: &Limits,
+    holds: &mut Holds,
+    run: &mut Run,
+) -> bool {
+    let hold = server_hold(backend, server_id, limits, holds, run).await;
+    hold != Hold::Clear
+}
+
+/// How long a `Deleted` row waits. A reason nobody has thought about does
+/// not compile here.
+fn sweep_age(row: &ProtectedChannelBlob) -> Duration {
+    match &row.deleted_reason {
+        None => RECONCILED_SWEEP_AGE,
+        Some(ProtectedBlobDeletedReason::Reconciled) => RECONCILED_SWEEP_AGE,
+        Some(
+            ProtectedBlobDeletedReason::Orphan
+            | ProtectedBlobDeletedReason::MessageGone
+            | ProtectedBlobDeletedReason::ChannelDeleted
+            | ProtectedBlobDeletedReason::Purged
+            | ProtectedBlobDeletedReason::StorageLimit
+            | ProtectedBlobDeletedReason::Aborted,
+        ) => SWEEP_MIN_AGE,
+    }
+}
+
+/// How long ago the row was marked: nothing changes a `Deleted` row after
+/// that. Negative when the clock that marked it is ahead, which reads as
+/// young.
+fn deleted_for(row: &ProtectedChannelBlob, now: Timestamp) -> Duration {
+    now.duration_since(row.updated_at)
+}
+
+fn old_enough(row: &ProtectedChannelBlob, now: Timestamp) -> bool {
+    deleted_for(row, now) >= sweep_age(row)
 }
 
 /// What the sweep did with one row
@@ -670,14 +993,18 @@ enum Swept {
     Deleted,
     /// A legal hold covers it, or could not be read
     Held,
+    /// Deleted too recently
+    Young,
     /// Its path is not its own object's
     Corrupt,
     /// Not the row that was listed any more (swept by another replica, held)
     Changed,
-    /// The object was not deleted; the row stays
+    /// The object was not deleted, or not in time; the row stays
     ObjectFailed(Error),
-    /// A database call failed; the row stays
-    Failed(Error),
+    /// The row could not be read again; it stays
+    ReadFailed(Error),
+    /// The object is gone and the row could not be removed; it stays
+    RowFailed(Error),
 }
 
 /// Whether the row's path is the one object it may delete
@@ -686,18 +1013,47 @@ fn owns_its_object(row: &ProtectedChannelBlob) -> bool {
         && row.path == ProtectedChannelBlob::object_path(&row.channel_id, &row.id)
 }
 
-/// Arm (c) for one row: the legal hold, then the object, then the row
+/// Delete the row's object, within `limits.object_timeout`.
+///
+/// Dropping the delete at the timeout is safe: it is one idempotent request
+/// with nothing to finish or undo (no lock, no session, no multipart upload),
+/// made on a client of its own. The row is still `Deleted`, so a later sweep
+/// asks again. Should the store carry the request out after all, it removes
+/// an object nothing may read any more: `Deleted` is terminal, and a blob id,
+/// so a path, is never used twice. A hold set in between comes too late for
+/// it, as for any delete already on its way.
+async fn delete_object<B: Backend>(
+    backend: &B,
+    row: &ProtectedChannelBlob,
+    limits: &Limits,
+) -> Result<()> {
+    let delete = backend.delete_object(&row.bucket_id, &row.path);
+    match timeout(limits.object_timeout, delete).await {
+        Ok(result) => result,
+        Err(_) => {
+            error!("PROTECTED_BLOB_OBJECT_DELETE_TIMEOUT blob={}", row.id);
+            Err(create_error!(InternalError))
+        }
+    }
+}
+
+/// Arm (c) for one row: its age, the legal hold, the row again, then the
+/// object, then the row
 async fn sweep_row<B: Backend>(
     backend: &B,
     row: &ProtectedChannelBlob,
-    holds: &mut HashMap<String, Hold>,
-    counts: &mut Counts,
+    now: Timestamp,
+    limits: &Limits,
+    holds: &mut Holds,
+    run: &mut Run,
 ) -> Swept {
+    if !old_enough(row, now) {
+        return Swept::Young;
+    }
     if !owns_its_object(row) {
         return Swept::Corrupt;
     }
-    let hold = server_hold(backend, &row.server_id, holds, counts).await;
-    if hold != Hold::Clear {
+    if is_held(backend, &row.server_id, limits, holds, run).await {
         return Swept::Held;
     }
 
@@ -705,58 +1061,86 @@ async fn sweep_row<B: Backend>(
     // have put this row under hold since.
     let current = match backend.blob(row).await {
         Ok(current) => current,
-        Err(error) => return Swept::Failed(error),
+        Err(error) => return Swept::ReadFailed(error),
     };
+    run.reads.ok();
     if row.state != ProtectedBlobState::Deleted || current.as_ref() != Some(row) {
         return Swept::Changed;
     }
+    if !current.is_some_and(|current| old_enough(&current, now)) {
+        return Swept::Young;
+    }
 
-    if let Err(error) = backend.delete_object(&row.bucket_id, &row.path).await {
+    // Reads again only when the answer above is `hold_age` old
+    let held_now = is_held(backend, &row.server_id, limits, holds, run).await;
+    if held_now {
+        return Swept::Held;
+    }
+    if let Err(error) = delete_object(backend, row, limits).await {
         return Swept::ObjectFailed(error);
     }
-    match backend.db().delete_protected_blob_row(&row.id).await {
+    match backend.delete_row(&row.id).await {
         Ok(()) => Swept::Deleted,
-        Err(error) => Swept::Failed(error),
+        Err(error) => Swept::RowFailed(error),
     }
 }
 
 /// Arm (c)
 async fn sweep<B: Backend>(
     backend: &B,
+    now: Timestamp,
     limits: &Limits,
     cursor: &mut Option<(Timestamp, String)>,
 ) -> Counts {
-    let mut counts = Counts::default();
-    let mut holds = HashMap::new();
+    let mut run = Run::default();
+    let mut holds = Holds::new();
     let mut failures_in_a_row = 0;
+    // Rows acted on; those passed over are not
+    let mut acted = 0;
 
-    while let Some(limit) = limits.next(counts.seen) {
+    while let Some(limit) = limits.next_listing(run.counts.seen) {
         let page = match backend.sweep_page(cursor.clone(), limit).await {
             Ok(page) => page,
             Err(error) => {
                 error!("PROTECTED_BLOB_SWEEP_PAGE_FAILED: {error:?}");
-                counts.fail(&error);
+                run.read_failed(&error);
                 *cursor = None;
-                return counts;
+                return run.counts;
             }
         };
+        run.reads.ok();
         let last_page = (page.len() as i64) < limit;
+        // A hold set since the last page counts
+        holds.clear();
 
         for row in page {
-            counts.seen += 1;
-            match sweep_row(backend, &row, &mut holds, &mut counts).await {
+            run.counts.seen += 1;
+            // Oldest first: every row behind this one is too young as well
+            if deleted_for(&row, now) < SWEEP_MIN_AGE {
+                run.counts.young += 1;
+                *cursor = None;
+                return run.counts;
+            }
+
+            let swept = sweep_row(backend, &row, now, limits, &mut holds, &mut run).await;
+            if !matches!(swept, Swept::Held | Swept::Young) {
+                acted += 1;
+            }
+            match swept {
                 Swept::Deleted => {
-                    counts.done += 1;
+                    run.counts.done += 1;
+                    run.writes.ok();
                     failures_in_a_row = 0;
                 }
-                Swept::Held => counts.held += 1,
+                Swept::Held => run.counts.held += 1,
+                Swept::Young => run.counts.young += 1,
                 Swept::Corrupt => {
                     error!(
                         "PROTECTED_BLOB_PATH_MISMATCH blob={} channel={}: the path is not the \
                          row's own object; nothing deleted",
                         row.id, row.channel_id
                     );
-                    counts.corrupt += 1;
+                    run.counts.corrupt += 1;
                 }
                 Swept::Changed => {}
                 Swept::ObjectFailed(error) => {
@@ -764,15 +1148,22 @@ async fn sweep<B: Backend>(
                         "PROTECTED_BLOB_OBJECT_DELETE_FAILED blob={}, the row stays: {error:?}",
                         row.id
                     );
-                    counts.fail(&error);
+                    run.counts.fail(&error);
                     failures_in_a_row += 1;
                 }
-                Swept::Failed(error) => {
+                Swept::ReadFailed(error) => {
+                    error!(
+                        "PROTECTED_BLOB_SWEEP_FAILED blob={}, nothing deleted: {error:?}",
+                        row.id
+                    );
+                    run.read_failed(&error);
+                }
+                Swept::RowFailed(error) => {
                     error!(
                         "PROTECTED_BLOB_SWEEP_FAILED blob={}, the row stays: {error:?}",
                         row.id
                     );
-                    counts.fail(&error);
+                    run.write_failed(&error);
                 }
             }
             *cursor = Some((row.updated_at, row.id));
@@ -782,7 +1173,14 @@ async fn sweep<B: Backend>(
                     "PROTECTED_BLOB_SWEEP_PAUSED: {failures_in_a_row} object deletes failed in a \
                      row; the rest waits for the next tick"
                 );
-                return counts;
+                return run.counts;
+            }
+            if run.reads.open() || run.writes.open() {
+                log_stopped("sweep");
+                return run.counts;
+            }
+            if acted >= limits.cap {
+                return run.counts;
             }
         }
 
@@ -792,7 +1190,7 @@ async fn sweep<B: Backend>(
         }
     }
 
-    counts
+    run.counts
 }
 
 /// Arm (d)
@@ -841,14 +1239,13 @@ mod tests {
     //! MONGODB (never without it: `DatabaseInfo::Test` panics rather than
     //! reach the configured database). No test reaches an object store.
 
-    use std::cell::RefCell;
+    use std::cell::{Cell, RefCell};
 
     use revolt_database::{
         mongodb::bson::{doc, Document},
         test_teardown::TestDatabaseGuard,
         ChannelEntitlementSource, DatabaseInfo, ProtectedChannelStorage,
     };
-    use revolt_result::create_error;
 
     use super::*;
 
@@ -868,8 +1265,14 @@ mod tests {
     const SMALL: Limits = Limits {
         page: 2,
         cap: 1_000,
-        failures: 25,
+        ..LIMITS
     };
+
+    /// One page holds every row
+    const WIDE: Limits = Limits { page: 50, ..SMALL };
+
+    /// Past every age of the sweep
+    const LATER: Duration = Duration::hours(25);
 
     /// A fresh test database on the driver `TEST_DB` names, in the harness
     /// name shape the guard drops when the test ends, panics included
@@ -891,6 +1294,24 @@ mod tests {
 
     fn new_id() -> String {
         ulid::Ulid::new().to_string()
+    }
+
+    /// `row` with the id `n`, which puts it at that place of the walk
+    fn numbered(n: usize, row: ProtectedChannelBlob) -> ProtectedChannelBlob {
+        let id = format!("01PCBROW{n:018}");
+        ProtectedChannelBlob {
+            path: ProtectedChannelBlob::object_path(&row.channel_id, &id),
+            id,
+            ..row
+        }
+    }
+
+    /// A `Deleted` row with this reason, deleted `age` minutes ago
+    fn deleted(reason: Option<ProtectedBlobDeletedReason>, age: i64) -> ProtectedChannelBlob {
+        ProtectedChannelBlob {
+            deleted_reason: reason,
+            ..blob(CHANNEL, ProtectedBlobState::Deleted, age)
+        }
     }
 
     /// A row of `channel_id` in `state`, last changed `age` minutes ago
@@ -1129,10 +1550,27 @@ mod tests {
         }
     }
 
-    /// The database as it is, an object store that records, and failures on
-    /// demand
+    /// What happens once an object is deleted
+    enum AfterObject {
+        /// This server goes under legal hold
+        Hold(&'static str),
+        /// The hold of this server cannot be read any more
+        HoldUnreadable(&'static str),
+    }
+
+    /// The database as it is, an object store that records, a clock to set,
+    /// and failures on demand
     struct Fake<'a> {
         live: Live<'a>,
+        /// How far the clock is ahead
+        ahead: Cell<Duration>,
+        /// Every alert raised
+        alerts: RefCell<Vec<String>>,
+        /// Objects whose delete never returns
+        hung: RefCell<HashSet<String>>,
+        after_object: Option<AfterObject>,
+        /// This server goes under legal hold when a row is read again
+        hold_on_read: Option<&'static str>,
         /// Calls that fail, as `<call>:<id>`
         bad: RefCell<HashSet<String>>,
         /// Calls that fail the first time only
@@ -1159,6 +1597,11 @@ mod tests {
         fn new(db: &'a Database) -> Fake<'a> {
             Fake {
                 live: Live { db },
+                ahead: Cell::new(Duration::ZERO),
+                alerts: Default::default(),
+                hung: Default::default(),
+                after_object: None,
+                hold_on_read: None,
                 bad: Default::default(),
                 bad_once: Default::default(),
                 absent_once: Default::default(),
@@ -1178,6 +1621,11 @@ mod tests {
 
         fn heal(&self) {
             self.bad.borrow_mut().clear();
+        }
+
+        /// Set the clock this far ahead of the real one
+        fn later(&self, by: Duration) {
+            self.ahead.set(by);
         }
 
         fn check(&self, call: String) -> Result<()> {
@@ -1208,6 +1656,16 @@ mod tests {
     impl Backend for Fake<'_> {
         fn db(&self) -> &Database {
             self.live.db
+        }
+
+        fn now(&self) -> Timestamp {
+            Timestamp::now_utc()
+                .checked_add(self.ahead.get())
+                .expect("timestamp")
+        }
+
+        fn alert(&self, message: &str) {
+            self.alerts.borrow_mut().push(message.to_string());
         }
 
         async fn stale_page(
@@ -1266,6 +1724,11 @@ mod tests {
             Ok(page)
         }
 
+        async fn mark_orphan(&self, id: &str) -> Result<()> {
+            self.check(format!("orphan:{id}"))?;
+            self.live.mark_orphan(id).await
+        }
+
         /// Fails whole when one of its messages is bad, as the driver does
         async fn mark(
             &self,
@@ -1288,6 +1751,9 @@ mod tests {
 
         async fn blob(&self, row: &ProtectedChannelBlob) -> Result<Option<ProtectedChannelBlob>> {
             self.check(format!("blob:{}", row.id))?;
+            if let Some(server_id) = self.hold_on_read {
+                hold(self.db(), server_id).await;
+            }
             self.live.blob(row).await
         }
 
@@ -1318,12 +1784,28 @@ mod tests {
         async fn delete_object(&self, bucket_id: &str, path: &str) -> Result<()> {
             assert_eq!(bucket_id, "test-bucket");
             self.check(format!("object:{path}"))?;
+            let hung = self.hung.borrow().contains(path);
+            if hung {
+                std::future::pending::<()>().await;
+            }
             let id = path.rsplit('/').next().unwrap_or_default();
             let row_stored = stored(self.db(), id).await.is_some();
             self.objects
                 .borrow_mut()
                 .push((path.to_string(), row_stored));
+            match self.after_object {
+                Some(AfterObject::Hold(server_id)) => hold(self.db(), server_id).await,
+                Some(AfterObject::HoldUnreadable(server_id)) => {
+                    self.fail(format!("hold:{server_id}"))
+                }
+                None => {}
+            }
             Ok(())
+        }
+
+        async fn delete_row(&self, id: &str) -> Result<()> {
+            self.check(format!("row:{id}"))?;
+            self.live.delete_row(id).await
         }
 
         async fn recount(&self, channel_id: &str) -> Result<()> {
@@ -1393,6 +1875,11 @@ mod tests {
         assert_eq!(kept.state, ProtectedBlobState::Attached);
         assert_eq!(kept.message_id, Some(message_id));
         assert_eq!(kept.deleted_reason, None);
+
+        // Nor is it taken once the sweep could
+        fake.claim_listed = None;
+        fake.later(LATER);
+        fake.tick().await;
         assert!(fake.deleted().is_empty());
     }
 
@@ -1418,9 +1905,9 @@ mod tests {
         );
     }
 
-    /// Arm (b): each cause, with its reason
+    /// Arm (b): each cause, and one reason for all of them
     #[tokio::test]
-    async fn each_gone_cause_marks_with_its_reason() {
+    async fn each_gone_cause_marks_as_reconciled() {
         let (db, _guard) = test_db().await;
         live_channel(&db).await;
         let (no_entitlement, tombstone) = (new_id(), new_id());
@@ -1428,22 +1915,16 @@ mod tests {
         channel(&db, &tombstone).await;
         entitlement(&db, &tombstone, ChannelEntitlementState::Deleted).await;
 
-        let mut rows = vec![(
-            attached(CHANNEL, &new_id(), OLD),
-            ProtectedBlobDeletedReason::MessageGone,
-        )];
-        for (channel_id, expected) in [
-            (GONE_CHANNEL, ProtectedBlobDeletedReason::ChannelDeleted),
-            (
-                no_entitlement.as_str(),
-                ProtectedBlobDeletedReason::ChannelDeleted,
-            ),
-            (tombstone.as_str(), ProtectedBlobDeletedReason::Purged),
+        let mut rows = vec![(attached(CHANNEL, &new_id(), OLD), Cause::NoMessage)];
+        for (channel_id, cause) in [
+            (GONE_CHANNEL, Cause::NoChannel),
+            (no_entitlement.as_str(), Cause::NoEntitlement),
+            (tombstone.as_str(), Cause::EntitlementDeleted),
         ] {
             let message_id = new_id();
             let row = attached(channel_id, &message_id, OLD);
             message(&db, &message_id, channel_id, &[&row.id]).await;
-            rows.push((row, expected));
+            rows.push((row, cause));
         }
         let message_id = new_id();
         let kept = attached(CHANNEL, &message_id, OLD);
@@ -1455,13 +1936,20 @@ mod tests {
 
         let fake = Fake::new(&db);
         fake.fail("page:sweep");
+        for (row, cause) in &rows {
+            let verdict = judge(&fake, row).await.expect("a verdict");
+            assert_eq!(verdict, Verdict::Gone(*cause));
+        }
         let report = fake.tick().await;
 
         assert_eq!((report.attached.seen, report.attached.done), (5, 4));
         assert_eq!((report.attached.failed, report.attached.corrupt), (0, 0));
-        for (row, expected) in rows {
-            assert_eq!(state(&db, &row).await, Some(ProtectedBlobState::Deleted));
-            assert_eq!(reason(&db, &row).await, Some(expected));
+        for (row, _) in &rows {
+            assert_eq!(state(&db, row).await, Some(ProtectedBlobState::Deleted));
+            assert_eq!(
+                reason(&db, row).await,
+                Some(ProtectedBlobDeletedReason::Reconciled)
+            );
         }
         assert_eq!(state(&db, &kept).await, Some(ProtectedBlobState::Attached));
     }
@@ -1494,6 +1982,9 @@ mod tests {
         for row in &rows {
             assert_eq!(state(&db, row).await, Some(ProtectedBlobState::Attached));
         }
+
+        fake.later(LATER);
+        fake.tick().await;
         assert!(fake.deleted().is_empty());
     }
 
@@ -1568,6 +2059,9 @@ mod tests {
         assert_eq!(state(&db, &gone).await, Some(ProtectedBlobState::Deleted));
 
         fake.heal();
+        fake.tick().await;
+        assert_eq!(state(&db, &unread).await, Some(ProtectedBlobState::Deleted));
+        fake.later(LATER);
         fake.tick().await;
         assert_eq!(state(&db, &unread).await, None);
     }
@@ -1672,8 +2166,7 @@ mod tests {
         let fake = Fake::new(&db);
         fake.fail("page:sweep");
         fake.fail(format!("mark:{}", message_of(&rows[1])));
-        let limits = Limits { page: 50, ..SMALL };
-        let report = fake.tick_from(&limits, &mut Cursors::default()).await;
+        let report = fake.tick_from(&WIDE, &mut Cursors::default()).await;
 
         assert_eq!((report.attached.done, report.attached.failed), (3, 1));
         for (index, row) in rows.iter().enumerate() {
@@ -1682,6 +2175,8 @@ mod tests {
                 _ => ProtectedBlobState::Deleted,
             };
             assert_eq!(state(&db, row).await, Some(expected), "row {index}");
+            let why = (index != 1).then_some(ProtectedBlobDeletedReason::Reconciled);
+            assert_eq!(reason(&db, row).await, why, "row {index}");
         }
         let sizes: Vec<usize> = fake.marks.borrow().iter().map(Vec::len).collect();
         assert_eq!(sizes, [4, 1, 1, 1, 1]);
@@ -1701,8 +2196,7 @@ mod tests {
         for row in &rows {
             fake.fail(format!("mark:{}", message_of(row)));
         }
-        let limits = Limits { page: 50, ..SMALL };
-        let report = fake.tick_from(&limits, &mut Cursors::default()).await;
+        let report = fake.tick_from(&WIDE, &mut Cursors::default()).await;
 
         let sizes: Vec<usize> = fake.marks.borrow().iter().map(Vec::len).collect();
         assert_eq!(sizes, [MARK_BATCH, 1, 1, 1, 1, 1, 3]);
@@ -1778,6 +2272,12 @@ mod tests {
 
         assert_eq!(report.orphans, Counts::default());
         assert_eq!((report.attached.seen, report.attached.done), (1, 1));
+        fake.later(LATER);
+        let report = fake.tick().await;
+
+        assert_eq!(report.orphans, Counts::default());
+        assert_eq!(report.attached, Counts::default());
+        assert_eq!((report.sweep.seen, report.sweep.done), (1, 1));
         for row in rows.iter().chain([&held]) {
             let kept = stored(&db, &row.id).await.expect("a held row stays");
             assert_eq!(kept.state, row.state);
@@ -1842,6 +2342,7 @@ mod tests {
         }
 
         let fake = Fake::new(&db);
+        fake.later(Duration::minutes(15));
         let report = fake.tick().await;
 
         assert_eq!((report.sweep.seen, report.sweep.done), (3, 3));
@@ -1857,7 +2358,8 @@ mod tests {
     }
 
     /// 7.7.6: a hold keeps the objects and rows of its server, the rows of a
-    /// deleted channel included, until it is cleared. One read per server.
+    /// deleted channel included, until it is cleared. One read per server and
+    /// page.
     #[tokio::test]
     async fn a_legal_hold_pauses_the_sweep_of_its_server() {
         let (db, _guard) = test_db().await;
@@ -1877,6 +2379,7 @@ mod tests {
         hold(&db, SERVER).await;
 
         let fake = Fake::new(&db);
+        fake.later(Duration::minutes(15));
         let report = fake.tick().await;
 
         assert_eq!((report.sweep.held, report.sweep.done), (3, 1));
@@ -1886,7 +2389,8 @@ mod tests {
         }
         let mut reads = fake.hold_reads.borrow().clone();
         reads.sort();
-        assert_eq!(reads, [SERVER, OTHER_SERVER]);
+        // Pages of two: two of the held rows, then the third and the free one
+        assert_eq!(reads, [SERVER, SERVER, OTHER_SERVER]);
 
         db.clear_server_legal_hold(SERVER).await.expect("clear");
         let report = fake.tick().await;
@@ -1913,6 +2417,8 @@ mod tests {
         let report = fake.tick().await;
 
         assert_eq!((report.orphans.done, report.attached.done), (1, 1));
+        fake.later(LATER);
+        let report = fake.tick().await;
         assert_eq!((report.sweep.held, report.sweep.done), (2, 0));
         for row in [&orphan, &gone] {
             assert_eq!(state(&db, row).await, Some(ProtectedBlobState::Deleted));
@@ -1942,6 +2448,7 @@ mod tests {
         }
 
         let fake = Fake::new(&db);
+        fake.later(Duration::minutes(15));
         fake.fail(format!("hold:{SERVER}"));
         let report = fake.tick().await;
 
@@ -2028,6 +2535,7 @@ mod tests {
         }
 
         let fake = Fake::new(&db);
+        fake.later(Duration::minutes(15));
         let report = fake.tick().await;
 
         assert_eq!((report.sweep.corrupt, report.sweep.done), (5, 1));
@@ -2037,7 +2545,8 @@ mod tests {
         }
     }
 
-    /// The second of two ticks finds nothing to do
+    /// The second of two ticks at one time finds nothing to do, and so does
+    /// the one after the sweep has taken the marked rows
     #[tokio::test]
     async fn two_ticks_back_to_back_are_idempotent() {
         let (db, _guard) = test_db().await;
@@ -2057,13 +2566,22 @@ mod tests {
         let fake = Fake::new(&db);
         let first = fake.tick().await;
         assert_eq!((first.orphans.done, first.attached.done), (1, 1));
-        assert_eq!(first.sweep.done, 3);
+        assert_eq!(first.sweep.done, 1);
         let before = db.fetch_protected_storage(CHANNEL).await.expect("storage");
 
         let second = fake.tick().await;
         assert_eq!(second.orphans, Counts::default());
         assert_eq!((second.attached.seen, second.attached.done), (1, 0));
-        assert_eq!(second.sweep, Counts::default());
+        assert_eq!((second.sweep.done, second.sweep.failed), (0, 0));
+        assert_eq!(fake.deleted().len(), 1);
+
+        fake.later(LATER);
+        assert_eq!(fake.tick().await.sweep.done, 2);
+
+        let last = fake.tick().await;
+        assert_eq!(last.orphans, Counts::default());
+        assert_eq!((last.attached.seen, last.attached.done), (1, 0));
+        assert_eq!(last.sweep, Counts::default());
         assert_eq!(fake.deleted().len(), 3);
         assert_eq!(state(&db, &kept).await, Some(ProtectedBlobState::Attached));
         let after = db.fetch_protected_storage(CHANNEL).await.expect("storage");
@@ -2124,6 +2642,7 @@ mod tests {
 
         // (a) and (b) fail, (c) and (d) run
         fake.heal();
+        fake.later(LATER);
         fake.fail("page:stale");
         fake.fail("page:attached");
         let report = fake.tick().await;
@@ -2145,11 +2664,7 @@ mod tests {
         for row in &rows {
             put(&db, row).await;
         }
-        let limits = Limits {
-            page: 2,
-            cap: 3,
-            failures: 25,
-        };
+        let limits = Limits { cap: 3, ..SMALL };
 
         let fake = Fake::new(&db);
         for row in &rows[..3] {
@@ -2185,11 +2700,7 @@ mod tests {
             ..attached(CHANNEL, &new_id(), OLD)
         };
         put(&db, &gone).await;
-        let limits = Limits {
-            page: 2,
-            cap: 3,
-            failures: 25,
-        };
+        let limits = Limits { cap: 3, ..SMALL };
 
         let fake = Fake::new(&db);
         fake.fail("page:sweep");
@@ -2214,9 +2725,8 @@ mod tests {
             put(&db, row).await;
         }
         let limits = Limits {
-            page: 2,
-            cap: 1_000,
             failures: 3,
+            ..SMALL
         };
 
         let fake = Fake::new(&db);
@@ -2232,5 +2742,633 @@ mod tests {
         let second = fake.tick_from(&limits, &mut cursors).await;
         assert_eq!((second.sweep.seen, second.sweep.done), (1, 1));
         assert_eq!(fake.deleted(), vec![rows[3].path.clone()]);
+    }
+
+    /// The numbers the safety of this job rests on
+    #[test]
+    fn the_production_bounds() {
+        assert_eq!(SWEEP_MIN_AGE, Duration::seconds(15 * 60));
+        assert_eq!(RECONCILED_SWEEP_AGE, Duration::seconds(24 * 60 * 60));
+        assert_eq!((MARK_FAILURES, DB_FAILURES), (5, 10));
+        assert_eq!((ALERT_GONE, ALERT_SHARE), (100, 10));
+        assert_eq!((LIMITS.page, LIMITS.cap), (200, 5_000));
+        assert_eq!((LIMITS.listed, LIMITS.failures), (50_000, 25));
+        assert_eq!(LIMITS.object_timeout, StdDuration::from_secs(30));
+        assert_eq!(LIMITS.hold_age, StdDuration::from_secs(30));
+    }
+
+    /// `n` rows of `SERVER` old enough to sweep, oldest first
+    async fn put_deleted(db: &Database, n: i64) -> Vec<ProtectedChannelBlob> {
+        let rows: Vec<_> = (0..n)
+            .map(|n| blob(CHANNEL, ProtectedBlobState::Deleted, OLD - n))
+            .collect();
+        for row in &rows {
+            put(db, row).await;
+        }
+        rows
+    }
+
+    /// A hold set during the sweep stops it at the next page, however fresh
+    /// the last answer is
+    #[tokio::test]
+    async fn a_hold_set_mid_sweep_is_seen_at_the_next_page() {
+        let (db, _guard) = test_db().await;
+        let rows = put_deleted(&db, 3).await;
+
+        let mut fake = Fake::new(&db);
+        fake.after_object = Some(AfterObject::Hold(SERVER));
+        let limits = Limits {
+            hold_age: StdDuration::from_secs(60 * 60),
+            ..SMALL
+        };
+        let report = fake.tick_from(&limits, &mut Cursors::default()).await;
+
+        assert_eq!((report.sweep.done, report.sweep.held), (2, 1));
+        assert_eq!(fake.deleted(), [rows[0].path.clone(), rows[1].path.clone()]);
+        let kept = state(&db, &rows[2]).await;
+        assert_eq!(kept, Some(ProtectedBlobState::Deleted));
+    }
+
+    /// Within a page, an answer that is too old is read again
+    #[tokio::test]
+    async fn an_old_hold_answer_is_read_again_before_the_delete() {
+        for after in [
+            AfterObject::Hold(SERVER),
+            AfterObject::HoldUnreadable(SERVER),
+        ] {
+            let (db, _guard) = test_db().await;
+            let rows = put_deleted(&db, 3).await;
+
+            let mut fake = Fake::new(&db);
+            fake.after_object = Some(after);
+            let limits = Limits {
+                hold_age: StdDuration::ZERO,
+                ..WIDE
+            };
+            let report = fake.tick_from(&limits, &mut Cursors::default()).await;
+
+            assert_eq!((report.sweep.done, report.sweep.held), (1, 2));
+            assert_eq!(fake.deleted(), [rows[0].path.clone()]);
+            for row in &rows[1..] {
+                assert_eq!(state(&db, row).await, Some(ProtectedBlobState::Deleted));
+            }
+        }
+    }
+
+    /// The last thing before the delete is the hold, not the row
+    #[tokio::test]
+    async fn a_hold_set_while_the_row_is_read_again_stops_the_delete() {
+        let (db, _guard) = test_db().await;
+        let rows = put_deleted(&db, 3).await;
+
+        let mut fake = Fake::new(&db);
+        fake.hold_on_read = Some(SERVER);
+        let limits = Limits {
+            hold_age: StdDuration::ZERO,
+            ..WIDE
+        };
+        let report = fake.tick_from(&limits, &mut Cursors::default()).await;
+
+        assert_eq!((report.sweep.done, report.sweep.held), (0, 3));
+        assert!(fake.deleted().is_empty());
+        for row in &rows {
+            assert_eq!(state(&db, row).await, Some(ProtectedBlobState::Deleted));
+        }
+    }
+
+    /// An object delete that never returns is a failed one: the sweep goes on
+    /// to the next row, the pause counts it, and the last arm runs. In real
+    /// time: the driver's own timers would race a paused clock.
+    #[tokio::test]
+    async fn a_hung_object_delete_times_out() {
+        let (db, _guard) = test_db().await;
+        live_channel(&db).await;
+        let rows = put_deleted(&db, 5).await;
+        corrupt_storage(&db, CHANNEL, 999).await;
+
+        let fake = Fake::new(&db);
+        for index in [0, 2, 3] {
+            fake.hung.borrow_mut().insert(rows[index].path.clone());
+        }
+        let limits = Limits {
+            failures: 2,
+            object_timeout: StdDuration::from_millis(50),
+            ..WIDE
+        };
+        let mut cursors = Cursors::default();
+        let report = timeout(
+            StdDuration::from_secs(30),
+            fake.tick_from(&limits, &mut cursors),
+        )
+        .await
+        .expect("the tick ends");
+
+        // Paused behind row 3, the second failure in a row
+        assert_eq!((report.sweep.seen, report.sweep.done), (4, 1));
+        assert_eq!(report.sweep.failed, 3);
+        assert_eq!(fake.deleted(), [rows[1].path.clone()]);
+        for index in [0, 2, 3, 4] {
+            let kept = state(&db, &rows[index]).await;
+            assert_eq!(kept, Some(ProtectedBlobState::Deleted));
+        }
+        assert_eq!(report.recount.done, 1);
+        assert_eq!(counters(&db, CHANNEL).await, (0, 0));
+
+        // They go once the store answers
+        fake.hung.borrow_mut().clear();
+        fake.tick_from(&WIDE, &mut cursors).await;
+        fake.tick_from(&WIDE, &mut cursors).await;
+        for row in &rows {
+            assert_eq!(state(&db, row).await, None);
+        }
+    }
+
+    /// 15 minutes between the mark and the sweep for every ordinary reason
+    #[tokio::test]
+    async fn a_young_row_is_kept_and_an_old_one_is_swept() {
+        for why in [
+            ProtectedBlobDeletedReason::Orphan,
+            ProtectedBlobDeletedReason::MessageGone,
+            ProtectedBlobDeletedReason::ChannelDeleted,
+            ProtectedBlobDeletedReason::Purged,
+            ProtectedBlobDeletedReason::StorageLimit,
+            ProtectedBlobDeletedReason::Aborted,
+        ] {
+            let (db, _guard) = test_db().await;
+            let old = deleted(Some(why.clone()), 16);
+            let young = deleted(Some(why.clone()), 13);
+            let ahead = deleted(Some(why), -60);
+            for row in [&old, &young, &ahead] {
+                put(&db, row).await;
+            }
+
+            let fake = Fake::new(&db);
+            let report = fake.tick().await;
+            assert_eq!((report.sweep.done, report.sweep.young), (1, 1));
+            assert_eq!(fake.deleted(), [old.path.clone()]);
+            assert!(stored(&db, &young.id).await.is_some());
+
+            // The young one has aged. One marked by a clock ahead waits too.
+            fake.later(Duration::minutes(3));
+            let report = fake.tick().await;
+            assert_eq!((report.sweep.done, report.sweep.young), (1, 1));
+            assert_eq!(state(&db, &young).await, None);
+            assert!(stored(&db, &ahead.id).await.is_some());
+        }
+    }
+
+    /// A day for a row arm (b) marked, and for one with no reason
+    #[tokio::test]
+    async fn a_reconciled_row_waits_a_day() {
+        waits_a_day(Some(ProtectedBlobDeletedReason::Reconciled)).await;
+    }
+
+    #[tokio::test]
+    async fn a_row_with_no_reason_waits_a_day() {
+        waits_a_day(None).await;
+    }
+
+    async fn waits_a_day(why: Option<ProtectedBlobDeletedReason>) {
+        let (db, _guard) = test_db().await;
+        let kept = deleted(why.clone(), 23 * 60);
+        let swept = deleted(why, 24 * 60 + 1);
+        put(&db, &kept).await;
+        put(&db, &swept).await;
+
+        let fake = Fake::new(&db);
+        let report = fake.tick().await;
+        assert_eq!((report.sweep.done, report.sweep.young), (1, 1));
+        assert_eq!(fake.deleted(), [swept.path.clone()]);
+        assert!(stored(&db, &kept.id).await.is_some());
+
+        fake.later(Duration::minutes(61));
+        assert_eq!(fake.tick().await.sweep.done, 1);
+        assert_eq!(state(&db, &kept).await, None);
+    }
+
+    /// A reason that does not decode: the row is never listed, so it outlasts
+    /// the day as well (Mongo only, the Reference rows are typed)
+    #[tokio::test]
+    async fn a_row_with_an_unreadable_reason_is_never_swept() {
+        let (db, _guard) = test_db().await;
+        let rows = put_deleted(&db, 2).await;
+        let Database::MongoDb(mongo) = &db else {
+            return;
+        };
+        let stored_rows = mongo.col::<Document>("protected_channel_blobs");
+        stored_rows
+            .update_one(
+                doc! { "_id": &rows[0].id },
+                doc! { "$set": { "deleted_reason": "SomethingElse" } },
+            )
+            .await
+            .expect("reason");
+
+        let fake = Fake::new(&db);
+        fake.later(Duration::days(30));
+        fake.tick().await;
+
+        assert_eq!(fake.deleted(), [rows[1].path.clone()]);
+        let left = stored_rows.count_documents(doc! {}).await.expect("count");
+        assert_eq!(left, 1);
+    }
+
+    /// Nothing is marked and destroyed in one tick: an orphan waits 15
+    /// minutes, a row arm (b) marked a day
+    #[tokio::test]
+    async fn a_marked_row_is_not_swept_in_its_tick() {
+        let (db, _guard) = test_db().await;
+        live_channel(&db).await;
+        let orphan = blob(CHANNEL, ProtectedBlobState::Uploaded, OLD);
+        let gone = attached(CHANNEL, &new_id(), OLD);
+        put(&db, &orphan).await;
+        put(&db, &gone).await;
+
+        let fake = Fake::new(&db);
+        let report = fake.tick().await;
+        assert_eq!((report.orphans.done, report.attached.done), (1, 1));
+        for minutes in [0, 14] {
+            fake.later(Duration::minutes(minutes));
+            fake.tick().await;
+            assert!(fake.deleted().is_empty(), "at {minutes} minutes");
+        }
+        assert_eq!(
+            reason(&db, &gone).await,
+            Some(ProtectedBlobDeletedReason::Reconciled)
+        );
+
+        for (hours, swept) in [(1, 1), (23, 1), (24, 2)] {
+            fake.later(Duration::hours(hours));
+            fake.tick().await;
+            assert_eq!(fake.deleted().len(), swept, "at {hours} hours");
+            assert_eq!(fake.deleted()[0], orphan.path);
+        }
+        assert_eq!(state(&db, &gone).await, None);
+    }
+
+    /// The alert looks at the number and at the share
+    #[test]
+    fn an_unusual_run_is_a_number_and_a_share() {
+        for (gone, judged, unusual) in [
+            (0, 0, false),
+            (99, 99, false),
+            (100, 100, true),
+            (100, 1_000, true),
+            (100, 1_001, false),
+            (500, 5_000, true),
+            (499, 5_000, false),
+            (u64::MAX, u64::MAX, true),
+        ] {
+            let found = Verdicts::is_unusual(gone, judged);
+            assert_eq!(found, unusual, "{gone} of {judged}");
+        }
+    }
+
+    /// A run that judges 100 rows gone raises one alert with the causes, and
+    /// every row is marked all the same
+    #[tokio::test]
+    async fn a_mass_of_gone_rows_alerts_once_and_is_marked() {
+        let (db, _guard) = test_db().await;
+        let few = gone_messages(&db, 99).await;
+
+        let fake = Fake::new(&db);
+        fake.fail("page:sweep");
+        let report = fake.tick_from(&WIDE, &mut Cursors::default()).await;
+        assert_eq!(report.attached.done, 99);
+        assert!(fake.alerts.borrow().is_empty(), "99 are no alert");
+
+        // One more than that, on two pages, of two causes
+        let mut mass = Vec::new();
+        for _ in 0..97 {
+            mass.push(attached(CHANNEL, &new_id(), OLD));
+        }
+        for _ in 0..3 {
+            let message_id = new_id();
+            let row = attached(GONE_CHANNEL, &message_id, OLD);
+            message(&db, &message_id, GONE_CHANNEL, &[&row.id]).await;
+            mass.push(row);
+        }
+        for row in &mass {
+            put(&db, row).await;
+        }
+        let report = fake.tick_from(&WIDE, &mut Cursors::default()).await;
+
+        assert_eq!((report.attached.done, report.attached.failed), (100, 0));
+        for row in few.iter().chain(&mass) {
+            assert_eq!(state(&db, row).await, Some(ProtectedBlobState::Deleted));
+        }
+        let alerts = fake.alerts.borrow().clone();
+        assert_eq!(alerts.len(), 1, "{alerts:?}");
+        for part in ["100 of 100", "NoMessage: 97", "NoChannel: 3"] {
+            assert!(alerts[0].contains(part), "{part}: {alerts:?}");
+        }
+
+        // Nothing new, no new alert
+        fake.tick_from(&WIDE, &mut Cursors::default()).await;
+        assert_eq!(fake.alerts.borrow().len(), 1);
+    }
+
+    /// Rows the sweep passes over take nothing from its cap
+    #[tokio::test]
+    async fn held_and_young_rows_do_not_starve_the_others() {
+        let (db, _guard) = test_db().await;
+        hold(&db, SERVER).await;
+        put_deleted(&db, 5).await;
+        let elsewhere = |row: ProtectedChannelBlob| ProtectedChannelBlob {
+            server_id: OTHER_SERVER.to_string(),
+            ..row
+        };
+        for _ in 0..3 {
+            let reconciled = Some(ProtectedBlobDeletedReason::Reconciled);
+            put(&db, &elsewhere(deleted(reconciled, 23 * 60))).await;
+        }
+        let free: Vec<_> = (0..3)
+            .map(|n| elsewhere(blob(OTHER_CHANNEL, ProtectedBlobState::Deleted, 100 - n)))
+            .collect();
+        for row in &free {
+            put(&db, row).await;
+        }
+        let limits = Limits { cap: 2, ..SMALL };
+
+        let fake = Fake::new(&db);
+        let mut cursors = Cursors::default();
+        let first = fake.tick_from(&limits, &mut cursors).await;
+        assert_eq!((first.sweep.held, first.sweep.young), (5, 3));
+        assert_eq!(first.sweep.done, 2);
+
+        // The cap kept its place
+        let second = fake.tick_from(&limits, &mut cursors).await;
+        assert_eq!((second.sweep.seen, second.sweep.done), (1, 1));
+        let paths: Vec<_> = free.iter().map(|row| row.path.clone()).collect();
+        assert_eq!(fake.deleted(), paths);
+        assert!(cursors.sweep.is_none());
+    }
+
+    /// A tick of nothing but held rows ends, and the next one goes on
+    #[tokio::test]
+    async fn the_listing_of_a_tick_is_bounded() {
+        let (db, _guard) = test_db().await;
+        hold(&db, SERVER).await;
+        put_deleted(&db, 5).await;
+        let free = ProtectedChannelBlob {
+            server_id: OTHER_SERVER.to_string(),
+            ..blob(OTHER_CHANNEL, ProtectedBlobState::Deleted, 100)
+        };
+        put(&db, &free).await;
+        let limits = Limits { listed: 3, ..SMALL };
+
+        let fake = Fake::new(&db);
+        let mut cursors = Cursors::default();
+        let first = fake.tick_from(&limits, &mut cursors).await;
+        assert_eq!((first.sweep.seen, first.sweep.held), (3, 3));
+        assert!(cursors.sweep.is_some());
+
+        let second = fake.tick_from(&limits, &mut cursors).await;
+        assert_eq!((second.sweep.seen, second.sweep.held), (3, 2));
+        assert_eq!(second.sweep.done, 1);
+        assert_eq!(fake.deleted(), [free.path.clone()]);
+    }
+
+    /// An answer starts the count again
+    #[test]
+    fn a_breaker_counts_failures_in_a_row() {
+        let mut breaker = Breaker::default();
+        for _ in 0..3 {
+            for _ in 0..9 {
+                breaker.failed();
+                assert!(!breaker.open());
+            }
+            breaker.ok();
+        }
+        for _ in 0..10 {
+            assert!(!breaker.open());
+            breaker.failed();
+        }
+        assert!(breaker.open());
+    }
+
+    /// Arm (a) stops after 10 failed marks in a row, the last arm runs, and
+    /// the next tick goes on behind them
+    #[tokio::test]
+    async fn arm_a_stops_on_a_failing_database() {
+        let (db, _guard) = test_db().await;
+        live_channel(&db).await;
+        let rows: Vec<_> = (0..15)
+            .map(|n| blob(CHANNEL, ProtectedBlobState::Uploaded, OLD - n))
+            .collect();
+        for row in &rows {
+            put(&db, row).await;
+        }
+        corrupt_storage(&db, CHANNEL, 999).await;
+
+        let fake = Fake::new(&db);
+        for row in &rows {
+            fake.fail(format!("orphan:{}", row.id));
+        }
+        let mut cursors = Cursors::default();
+        let first = fake.tick_from(&SMALL, &mut cursors).await;
+        assert_eq!((first.orphans.seen, first.orphans.failed), (10, 10));
+        assert_eq!(first.recount.done, 1);
+        assert_eq!(counters(&db, CHANNEL).await, (150, 0));
+
+        let second = fake.tick_from(&SMALL, &mut cursors).await;
+        assert_eq!((second.orphans.seen, second.orphans.failed), (5, 5));
+
+        fake.heal();
+        let third = fake.tick_from(&SMALL, &mut cursors).await;
+        assert_eq!((third.orphans.done, third.orphans.failed), (15, 0));
+    }
+
+    /// `n` gone rows of `CHANNEL` at the places 0 to `n` of the walk
+    async fn numbered_gone(db: &Database, n: usize) -> Vec<ProtectedChannelBlob> {
+        live_channel(db).await;
+        let rows: Vec<_> = (0..n)
+            .map(|n| numbered(n, attached(CHANNEL, &new_id(), OLD)))
+            .collect();
+        for row in &rows {
+            put(db, row).await;
+        }
+        rows
+    }
+
+    /// Arm (b) stops after 10 rows in a row it cannot read
+    #[tokio::test]
+    async fn arm_b_stops_on_failing_reads() {
+        let (db, _guard) = test_db().await;
+        let rows = numbered_gone(&db, 15).await;
+        corrupt_storage(&db, CHANNEL, 999).await;
+
+        let fake = Fake::new(&db);
+        for row in &rows[..12] {
+            fake.fail(format!("message:{}", message_of(row)));
+        }
+        let mut cursors = Cursors::default();
+        let first = fake.tick_from(&WIDE, &mut cursors).await;
+        assert_eq!((first.attached.done, first.attached.failed), (0, 10));
+        assert_eq!(first.recount.done, 1);
+        for row in &rows {
+            assert_eq!(state(&db, row).await, Some(ProtectedBlobState::Attached));
+        }
+
+        // Behind them: two more that cannot be read, and three gone ones
+        let second = fake.tick_from(&WIDE, &mut cursors).await;
+        assert_eq!((second.attached.seen, second.attached.failed), (5, 2));
+        assert_eq!(second.attached.done, 3);
+
+        fake.heal();
+        let third = fake.tick_from(&WIDE, &mut cursors).await;
+        assert_eq!((third.attached.done, third.attached.failed), (12, 0));
+    }
+
+    /// A row the stopped arm did not come to is not gone, so it keeps the
+    /// others of its message; a gone row with a message of its own goes
+    #[tokio::test]
+    async fn a_row_behind_the_stop_keeps_its_message() {
+        let (db, _guard) = test_db().await;
+        let rows = numbered_gone(&db, 12).await;
+        let shared = ProtectedChannelBlob {
+            message_id: rows[0].message_id.clone(),
+            ..numbered(20, attached(CHANNEL, &new_id(), OLD))
+        };
+        put(&db, &shared).await;
+
+        let fake = Fake::new(&db);
+        for row in &rows[2..] {
+            fake.fail(format!("message:{}", message_of(row)));
+        }
+        let report = fake.tick_from(&WIDE, &mut Cursors::default()).await;
+
+        assert_eq!((report.attached.done, report.attached.failed), (1, 10));
+        for row in [&rows[0], &shared] {
+            assert_eq!(state(&db, row).await, Some(ProtectedBlobState::Attached));
+        }
+        let alone = state(&db, &rows[1]).await;
+        assert_eq!(alone, Some(ProtectedBlobState::Deleted));
+    }
+
+    /// Arm (b) stops after 10 marks in a row that fail, whatever its reads do
+    #[tokio::test]
+    async fn arm_b_stops_on_failing_marks() {
+        let (db, _guard) = test_db().await;
+        let rows = numbered_gone(&db, 14).await;
+
+        let fake = Fake::new(&db);
+        for row in &rows {
+            fake.fail(format!("mark:{}", message_of(row)));
+        }
+        let mut cursors = Cursors::default();
+        let first = fake.tick_from(&SMALL, &mut cursors).await;
+
+        // Five pages of two
+        assert_eq!((first.attached.seen, first.attached.failed), (10, 10));
+        let sizes: Vec<usize> = fake.marks.borrow().iter().map(Vec::len).collect();
+        assert_eq!(sizes, [2, 1, 1].repeat(5));
+
+        let second = fake.tick_from(&SMALL, &mut cursors).await;
+        assert_eq!((second.attached.seen, second.attached.failed), (4, 4));
+
+        fake.heal();
+        let third = fake.tick_from(&SMALL, &mut cursors).await;
+        assert_eq!((third.attached.done, third.attached.failed), (14, 0));
+    }
+
+    /// The sweep stops after 10 rows in a row it cannot read again
+    #[tokio::test]
+    async fn the_sweep_stops_on_failing_reads() {
+        let (db, _guard) = test_db().await;
+        live_channel(&db).await;
+        let rows = put_deleted(&db, 15).await;
+        corrupt_storage(&db, CHANNEL, 999).await;
+
+        let fake = Fake::new(&db);
+        for row in &rows[..12] {
+            fake.fail(format!("blob:{}", row.id));
+        }
+        let mut cursors = Cursors::default();
+        let first = fake.tick_from(&WIDE, &mut cursors).await;
+        assert_eq!((first.sweep.seen, first.sweep.failed), (10, 10));
+        assert_eq!(first.recount.done, 1);
+        assert!(fake.deleted().is_empty());
+
+        let second = fake.tick_from(&WIDE, &mut cursors).await;
+        assert_eq!((second.sweep.seen, second.sweep.failed), (5, 2));
+        assert_eq!(second.sweep.done, 3);
+
+        fake.heal();
+        let third = fake.tick_from(&WIDE, &mut cursors).await;
+        assert_eq!((third.sweep.done, third.sweep.failed), (12, 0));
+    }
+
+    /// And after 10 rows in a row it cannot remove, though it can read them
+    #[tokio::test]
+    async fn the_sweep_stops_on_failing_row_deletes() {
+        let (db, _guard) = test_db().await;
+        let rows = put_deleted(&db, 15).await;
+
+        let fake = Fake::new(&db);
+        for row in &rows {
+            fake.fail(format!("row:{}", row.id));
+        }
+        let mut cursors = Cursors::default();
+        let first = fake.tick_from(&WIDE, &mut cursors).await;
+        assert_eq!((first.sweep.seen, first.sweep.failed), (10, 10));
+        assert_eq!(fake.deleted().len(), 10);
+        for row in &rows {
+            assert_eq!(state(&db, row).await, Some(ProtectedBlobState::Deleted));
+        }
+
+        // The rows of the objects that are gone go as well
+        fake.heal();
+        fake.tick_from(&WIDE, &mut cursors).await;
+        fake.tick_from(&WIDE, &mut cursors).await;
+        for row in &rows {
+            assert_eq!(state(&db, row).await, None);
+        }
+    }
+
+    /// Message ids that can never be marked, first in the page, use up the
+    /// tries of one tick. Another one is first on the next walk, so the good
+    /// ones behind them are marked all the same.
+    #[tokio::test]
+    async fn bad_ids_first_do_not_starve_the_good_ones() {
+        let (db, _guard) = test_db().await;
+        let rows = numbered_gone(&db, 9).await;
+        let (bad, good) = rows.split_at(7);
+
+        let fake = Fake::new(&db);
+        for row in bad {
+            fake.fail(format!("mark:{}", message_of(row)));
+        }
+        let mut cursors = Cursors::default();
+        let first = fake.tick_from(&WIDE, &mut cursors).await;
+        assert_eq!((first.attached.done, first.attached.failed), (0, 5));
+
+        for _ in &rows {
+            fake.tick_from(&WIDE, &mut cursors).await;
+        }
+        for row in good {
+            assert_eq!(state(&db, row).await, Some(ProtectedBlobState::Deleted));
+        }
+        for row in bad {
+            assert_eq!(state(&db, row).await, Some(ProtectedBlobState::Attached));
+        }
+    }
+
+    /// Each page has tries of its own
+    #[tokio::test]
+    async fn a_page_of_bad_ids_does_not_starve_the_next_page() {
+        let (db, _guard) = test_db().await;
+        let rows = numbered_gone(&db, 8).await;
+
+        let fake = Fake::new(&db);
+        for row in &rows[..7] {
+            fake.fail(format!("mark:{}", message_of(row)));
+        }
+        let limits = Limits { page: 6, ..SMALL };
+        let report = fake.tick_from(&limits, &mut Cursors::default()).await;
+
+        assert_eq!((report.attached.done, report.attached.failed), (1, 6));
+        let good = state(&db, &rows[7]).await;
+        assert_eq!(good, Some(ProtectedBlobState::Deleted));
     }
 }

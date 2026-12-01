@@ -1231,22 +1231,26 @@ mod router_tests {
 
     use axum::{http::StatusCode, Router};
     use futures::FutureExt;
-    use revolt_database::{Database, DatabaseInfo, ProtectedBlobState};
-    use revolt_files::delete_from_s3;
+    use revolt_database::{
+        Database, DatabaseInfo, ProtectedBlobDeletedReason, ProtectedBlobState,
+        ProtectedChannelBlob,
+    };
+    use revolt_files::{delete_from_s3, object_exists_in_s3};
     use revolt_ratelimits::axum::RatelimitStorage;
     use tokio::{
         io::{AsyncReadExt, AsyncWriteExt},
-        net::{TcpListener, TcpStream},
+        net::{TcpListener, TcpSocket, TcpStream},
     };
 
     use crate::{
         protected_blobs::{
             tests::{
-                channel_egress, ensure_bucket, files_message, override_settings, seed, token,
-                CHANNEL, MEMBER, OUTSIDER_SESSION, SECOND_SESSION, SESSION, TEST_BUCKET,
-                UNKNOWN_CHANNEL,
+                channel_egress, ensure_bucket, files_message, forget_store_reads,
+                override_settings, override_settings_for_large_files, override_total_timeout,
+                seed, store_reads, token, CHANNEL, MEMBER, OUTSIDER_SESSION, SECOND_SESSION,
+                SESSION, TEST_BUCKET, UNKNOWN_CHANNEL,
             },
-            MAX_PROTECTED_BLOB_SIZE, PROTECTED_BLOB_BODY_LIMIT,
+            MAX_PROTECTED_BLOB_SIZE, PROTECTED_BLOB_BODY_LIMIT, UPLOAD_IDLE_TIMEOUT,
         },
         ratelimits::AutumnRatelimits,
         AppState,
@@ -1256,9 +1260,15 @@ mod router_tests {
         serve_with(Database::Reference(Default::default())).await
     }
 
-    /// Serve the real router on a loopback port. Building it panics if two
-    /// routes overlap, so every test here also covers that.
+    /// Serve the real router on a loopback port
     async fn serve_with(database: Database) -> SocketAddr {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        serve_on(listener, database).await
+    }
+
+    /// Serve the real router on `listener`. Building it panics if two routes
+    /// overlap, so every test here also covers that.
+    async fn serve_on(listener: TcpListener, database: Database) -> SocketAddr {
         // The config is read once per process: under `cargo test` a test here
         // may be the one that reads it, and the S3 tests need this bucket
         std::env::set_var("REVOLT__FILES__S3__DEFAULT_BUCKET", TEST_BUCKET);
@@ -1267,7 +1277,6 @@ mod router_tests {
             database,
             ratelimit_storage: RatelimitStorage::new(AutumnRatelimits),
         });
-        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
         let address = listener.local_addr().unwrap();
         tokio::spawn(async move { axum::serve(listener, app.into_make_service()).await });
         address
@@ -1758,6 +1767,216 @@ mod router_tests {
         assert_eq!(storage(&db).await, (5, 0));
 
         discard(&db, json["id"].as_str().unwrap()).await;
+    }
+
+    /// Socket buffer asked for on both ends of a stalled fetch, so the
+    /// kernel cannot take in a whole file by itself
+    const SOCKET_BUFFER: u32 = 256 * 1024;
+
+    /// The most a fetch may take from the store ahead of a client that does
+    /// not read. What can be in between is the server's write buffer (about
+    /// 400 KiB), one chunk of the store (about as much) and the two socket
+    /// buffers (the kernel doubles them): under 2 MiB.
+    const STALL_WINDOW: usize = 4 * 1024 * 1024;
+
+    /// Ask for a blob of `CHANNEL` and read no further than the response
+    /// head. Returns the open connection and what came over it so far.
+    async fn stalled_fetch(address: SocketAddr, blob_id: &str) -> (TcpStream, Vec<u8>) {
+        let socket = TcpSocket::new_v4().unwrap();
+        socket.set_recv_buffer_size(SOCKET_BUFFER).unwrap();
+        let mut stream = socket.connect(address).await.unwrap();
+        let request = format!(
+            "GET /protected/{CHANNEL}/blobs/{blob_id} HTTP/1.1\r\nHost: localhost\r\n\
+             x-session-token: {}\r\nConnection: close\r\n\r\n",
+            token(SESSION)
+        );
+        stream.write_all(request.as_bytes()).await.unwrap();
+
+        let mut received = Vec::new();
+        while !received.windows(4).any(|window| window == b"\r\n\r\n") {
+            let mut piece = [0u8; 1024];
+            let read = tokio::time::timeout(Duration::from_secs(60), stream.read(&mut piece))
+                .await
+                .expect("no response head")
+                .unwrap();
+            assert_ne!(read, 0, "closed inside the response head");
+            received.extend_from_slice(&piece[..read]);
+        }
+        assert!(
+            received.starts_with(b"HTTP/1.1 200 "),
+            "{:?}",
+            String::from_utf8_lossy(&received)
+        );
+        (stream, received)
+    }
+
+    /// The bytes each of `fetches` fetches has taken from the store, once
+    /// all have taken some and none has taken more for a second
+    async fn settled_store_reads(fetches: usize) -> Vec<usize> {
+        let mut last = store_reads();
+        let mut quiet = 0;
+        for _ in 0..600 {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            let now = store_reads();
+            let started = now.len() == fetches && now.iter().all(|read| *read > 0);
+            quiet = if started && now == last { quiet + 1 } else { 0 };
+            last = now;
+            if quiet == 20 {
+                return last;
+            }
+        }
+        panic!("the fetches never settled: {last:?}");
+    }
+
+    /// Several fetches of a file of the largest size at once, none of whose
+    /// clients reads: each takes a small window of the file from the store
+    /// and waits there. A client that reads on gets the whole file, and the
+    /// others still take no more.
+    #[tokio::test]
+    async fn concurrent_fetches_do_not_read_ahead_of_stalled_clients() {
+        const FETCHES: usize = 8;
+
+        let _settings = override_settings_for_large_files();
+        let db = Database::Reference(Default::default());
+        seed(&db).await;
+        // An accepted connection has the send buffer of its listener
+        let socket = TcpSocket::new_v4().unwrap();
+        socket.set_send_buffer_size(SOCKET_BUFFER).unwrap();
+        socket.bind(SocketAddr::from(([127, 0, 0, 1], 0))).unwrap();
+        let address = serve_on(socket.listen(64).unwrap(), db.clone()).await;
+        ensure_bucket().await;
+
+        let data: Vec<u8> = (0..MAX_PROTECTED_BLOB_SIZE)
+            .map(|n| (n % 251) as u8)
+            .collect();
+        let id = uploaded(address, &data).await;
+
+        forget_store_reads();
+        let mut clients =
+            futures::future::join_all((0..FETCHES).map(|_| stalled_fetch(address, &id))).await;
+        let reads = settled_store_reads(FETCHES).await;
+        eprintln!("taken from the store by stalled fetches: {reads:?}");
+        for read in &reads {
+            assert!(*read <= STALL_WINDOW, "{reads:?}");
+        }
+
+        // One client reads on
+        let (mut stream, mut response) = clients.pop().unwrap();
+        tokio::time::timeout(Duration::from_secs(60), stream.read_to_end(&mut response))
+            .await
+            .expect("the file never ended")
+            .unwrap();
+        let end = response
+            .windows(4)
+            .position(|window| window == b"\r\n\r\n")
+            .unwrap();
+        // Not `assert_eq`, which would print both
+        assert!(response[end + 4..] == data[..], "not the file");
+
+        // The meter saw that fetch whole, and the others wait where they were
+        let mut reads = settled_store_reads(FETCHES).await;
+        reads.sort_unstable();
+        assert_eq!(reads.pop(), Some(MAX_PROTECTED_BLOB_SIZE));
+        for read in &reads {
+            assert!(*read <= STALL_WINDOW, "{reads:?}");
+        }
+
+        drop(clients);
+        discard(&db, &id).await;
+    }
+
+    /// Every blob row of a reference database
+    async fn blob_rows(db: &Database) -> Vec<ProtectedChannelBlob> {
+        match db {
+            Database::Reference(reference) => reference
+                .protected_channel_blobs
+                .lock()
+                .await
+                .values()
+                .cloned()
+                .collect(),
+            _ => panic!("a test of the reference database"),
+        }
+    }
+
+    /// A client that sends a byte every 50 ms is never idle: the total
+    /// deadline ends its upload. It is answered, nothing is left at the
+    /// object's path, the reservation is released and the row is aborted.
+    #[tokio::test]
+    async fn trickled_upload_is_ended_by_the_total_deadline() {
+        const DECLARED: usize = 5_000;
+        let total = Duration::from_secs(2);
+        // Longer than the deadline, too short for the body to be completed
+        // and shorter than the idle limit
+        let patience = Duration::from_secs(20);
+        assert!(patience < UPLOAD_IDLE_TIMEOUT);
+
+        let _settings = override_settings(true);
+        let _total = override_total_timeout(total);
+        let (db, address) = seeded().await;
+
+        let mut request = format!(
+            "POST /protected/{CHANNEL}/blobs HTTP/1.1\r\nHost: localhost\r\n\
+             x-session-token: {}\r\nx-blob-length: {DECLARED}\r\n\
+             Content-Type: multipart/form-data; boundary={BOUNDARY}\r\n\
+             Content-Length: {}\r\nConnection: close\r\n\r\n",
+            token(SESSION),
+            multipart(&[7u8; DECLARED]).len()
+        )
+        .into_bytes();
+        request.extend_from_slice(&field_head(0));
+
+        let started = tokio::time::Instant::now();
+        let stream = TcpStream::connect(address).await.unwrap();
+        let (mut reader, mut writer) = stream.into_split();
+        writer.write_all(&request).await.unwrap();
+
+        // Ends when the server has closed the connection
+        let trickle = async {
+            let mut sent = 0_usize;
+            let mut held = false;
+            while writer.write_all(&[7u8]).await.is_ok() {
+                sent += 1;
+                held |= storage(&db).await == (0, DECLARED as i64);
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            (sent, held)
+        };
+        let answer = async {
+            let mut response = Vec::new();
+            let _ = reader.read_to_end(&mut response).await;
+            response
+        };
+        let (response, (sent, held)) =
+            tokio::time::timeout(patience, async { tokio::join!(answer, trickle) })
+                .await
+                .expect("the upload was not ended by its total deadline");
+        let took = started.elapsed();
+
+        let text = String::from_utf8_lossy(&response);
+        assert!(text.starts_with("HTTP/1.1 400 "), "{text:?}");
+        let (_, body) = text.split_once("\r\n\r\n").expect("a response head");
+        let body: serde_json::Value = serde_json::from_str(body).expect("a JSON body");
+        assert_eq!(body, serde_json::json!({ "type": "ProtectedBlobInvalid" }));
+        assert!(took >= total, "{took:?}");
+        // Some of the body came, far from all of it, with its bytes reserved
+        assert!((2..DECLARED / 2).contains(&sent), "{sent}");
+        assert!(held, "the reservation was never seen");
+
+        // The row is given up and its bytes are released
+        let rows = blob_rows(&db).await;
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].size, DECLARED as i64);
+        assert_eq!(rows[0].state, ProtectedBlobState::Deleted);
+        assert_eq!(
+            rows[0].deleted_reason,
+            Some(ProtectedBlobDeletedReason::Aborted)
+        );
+        assert_eq!(storage(&db).await, (0, 0));
+        // No object is left
+        assert!(!object_exists_in_s3(&rows[0].bucket_id, &rows[0].path)
+            .await
+            .unwrap());
     }
 
     /// Drop the throwaway database of a smoke test

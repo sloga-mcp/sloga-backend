@@ -1612,6 +1612,54 @@ async fn sweep_and_reconciler_listings_skip_held_rows() {
     });
 }
 
+/// The reconciler's reason is stored by name, reads back, releases the bytes
+/// like any other mark, and its row is listed for the sweep
+#[tokio::test]
+async fn a_reconciled_mark_round_trips_and_is_listed_for_the_sweep() {
+    database_test!(|db| async move {
+        let gone = attached(&db, blob(CHANNEL, USER_A, DEVICE_1, 7), "01MESSAGE1").await;
+        let kept = attached(&db, blob(CHANNEL, USER_A, DEVICE_1, 5), "01MESSAGE2").await;
+
+        let moved = db
+            .mark_protected_blobs_deleted_for_messages(
+                &["01MESSAGE1".to_string()],
+                ProtectedBlobDeletedReason::Reconciled,
+            )
+            .await
+            .unwrap();
+        assert_eq!(moved, 1);
+
+        let row = state_of(&db, CHANNEL, &gone).await;
+        assert_eq!(row.state, ProtectedBlobState::Deleted);
+        assert_eq!(
+            row.deleted_reason,
+            Some(ProtectedBlobDeletedReason::Reconciled)
+        );
+        assert_eq!(state_of(&db, CHANNEL, &kept).await.deleted_reason, None);
+        assert_eq!(db.fetch_protected_storage(CHANNEL).await.unwrap().used, 5);
+
+        let value = serde_json::to_value(&row).unwrap();
+        assert_eq!(value["deleted_reason"], "Reconciled");
+        let read: ProtectedChannelBlob = serde_json::from_value(value).unwrap();
+        assert_eq!(read.deleted_reason, row.deleted_reason);
+
+        #[cfg(feature = "mongodb")]
+        if let Database::MongoDb(mongo) = &db {
+            let stored = mongo
+                .col::<bson::Document>("protected_channel_blobs")
+                .find_one(doc! { "_id": &gone })
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(stored.get_str("state").unwrap(), "Deleted");
+            assert_eq!(stored.get_str("deleted_reason").unwrap(), "Reconciled");
+        }
+
+        let sweep = db.fetch_protected_blobs_to_sweep(None, 10).await.unwrap();
+        assert_eq!(sweep, vec![row]);
+    });
+}
+
 /// Whole milliseconds after an arbitrary point in the past
 fn at_ms(ms: i64) -> Timestamp {
     Timestamp::UNIX_EPOCH
@@ -2150,8 +2198,8 @@ async fn undecodable_rows_are_read_past_and_left_alone() {
 }
 
 /// Mongo explain: the sweep and stale listings, first page and later ones,
-/// are served in order by `{ state, updated_at, _id }`, and the storage page
-/// by `_id`: no collection scan and no blocking sort
+/// are served in order by `{ state, updated_at, _id }`, and the attached and
+/// storage pages by `_id`: no collection scan and no blocking sort
 #[cfg(feature = "mongodb")]
 #[tokio::test]
 async fn listings_are_served_in_index_order() {
@@ -2207,6 +2255,7 @@ async fn listings_are_served_in_index_order() {
             rows.push(row_at(n, ProtectedBlobState::Deleted, at));
             rows.push(row_at(1_000 + n, ProtectedBlobState::Reserved, at));
             rows.push(row_at(2_000 + n, ProtectedBlobState::Uploaded, at));
+            rows.push(row_at(3_000 + n, ProtectedBlobState::Attached, at));
         }
         mongo
             .col::<ProtectedChannelBlob>("protected_channel_blobs")
@@ -2260,6 +2309,62 @@ async fn listings_are_served_in_index_order() {
             )
             .await;
             eprintln!("explain storage: {plan:?}");
+            assert!(plan.iter().any(|name| name == "_id_"), "{plan:?}");
+            assert!(
+                !plan.iter().any(|name| name == "COLLSCAN" || name == "SORT"),
+                "{plan:?}"
+            );
+        }
+
+        // The attached page names its index. The finds explained are the
+        // ones the driver sent, as the profiler recorded them.
+        let database = mongo.db();
+        let profile = |level: i32| database.run_command(doc! { "profile": level });
+        profile(2).await.expect("profiler on");
+        let first = db
+            .fetch_attached_protected_blobs_page(None, cutoff, 10)
+            .await;
+        let cursor = format!("01BLOB{:020}", 3_020);
+        let second = db
+            .fetch_attached_protected_blobs_page(Some(cursor), cutoff, 10)
+            .await;
+        profile(0).await.expect("profiler off");
+        for (page, from) in [(first, 3_000), (second, 3_021)] {
+            let ids: Vec<String> = page.unwrap().into_iter().map(|row| row.id).collect();
+            let expected: Vec<String> = (from..from + 10)
+                .map(|n: usize| format!("01BLOB{n:020}"))
+                .collect();
+            assert_eq!(ids, expected);
+        }
+
+        let recorded = stored_documents(mongo, "system.profile").await;
+        let sent: Vec<&bson::Document> = recorded
+            .iter()
+            .filter_map(|entry| entry.get_document("command").ok())
+            .filter(|command| command.get_str("find").ok() == Some("protected_channel_blobs"))
+            .collect();
+        assert_eq!(sent.len(), 2, "{recorded:?}");
+        for later_page in [false, true] {
+            let sent = sent
+                .iter()
+                .find(|command| {
+                    command.get_document("filter").unwrap().contains_key("_id") == later_page
+                })
+                .expect("the find of each page");
+            assert_eq!(
+                sent.get_document("hint").ok(),
+                Some(&doc! { "_id": 1_i32 }),
+                "{sent:?}"
+            );
+
+            let mut command = doc! {};
+            for key in ["find", "filter", "sort", "hint", "batchSize"] {
+                if let Some(value) = sent.get(key) {
+                    command.insert(key, value.clone());
+                }
+            }
+            let plan = winning_plan(mongo, command).await;
+            eprintln!("explain attached {later_page}: {plan:?}");
             assert!(plan.iter().any(|name| name == "_id_"), "{plan:?}");
             assert!(
                 !plan.iter().any(|name| name == "COLLSCAN" || name == "SORT"),

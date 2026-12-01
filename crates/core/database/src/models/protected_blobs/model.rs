@@ -29,6 +29,9 @@ auto_derived!(
         StorageLimit,
         /// The upload failed or was abandoned before `Uploaded`
         Aborted,
+        /// Marked by the crond reconciler's anti-join (arm (b)): its message,
+        /// channel or entitlement was not found. Swept only after a day.
+        Reconciled,
     }
 
     /// One encrypted file stored for a protected channel

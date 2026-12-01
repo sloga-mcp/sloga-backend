@@ -104,6 +104,15 @@ rewritten in place and marked "B4"; the amendments are in 1.1, 2.6, 2.7, 3.10, 7
 and 9.2 (7.7.15 is new). The `attachments` flag must not go on before B4 is deployed. Nothing
 of S3 is deployed or enabled.
 
+**S3 fix round BE-FR4 (2026-12-01, #372 to #378).** The B4 wave audit's fix round is applied on
+top of `2e36c7cc`: the reason `Reconciled` and the ages a `Deleted` row waits before its object
+is destroyed (#372, PROVISIONAL until the owner confirms them), the sweep's caps, the database
+breaker and the fairer mark fallback (#373), the legal hold read again and again (#374), the
+timeout on the object delete (#375), "nothing was stored" against "possibly delivered" (#376),
+the longer flag-on checklist with a rollback floor (#377), and the new tests and residuals
+(#378). Text it changes is rewritten in place and marked "BE-FR4"; the amendments are in 1.3
+(R36), 3.10, 7.3, 7.5, 7.7 and 9.2. Nothing of S3 is deployed or enabled.
+
 How to read it:
 
 - **MUST / MUST NOT / SHOULD** are normative.
@@ -847,7 +856,9 @@ the existing passphrase-sealed backup (8.5). Visible history WIDENS R1 and R3 (S
   held now wait for the hold to clear. What remains: server deletion deletes the hold row
   itself (2.9), so the files of a deleted server are swept like any other. Evidence that must
   outlive a server delete needs S9's per-row `held` flag set before the delete (7.7.1); a
-  system-wide hold is S9b's.
+  system-wide hold is S9b's. **BE-FR4 (#374): so a server delete under a hold ends in the files
+  being destroyed (7.7.6). Whether it may is an owner / S9 decision owed before the files flag
+  goes on (7.7.15).**
 
 ---
 
@@ -2257,12 +2268,19 @@ never re-encrypt under a new `cid` blindly. A conforming client sends no `Idempo
 on a protected send (below), so the request guard's own `DuplicateNonce` (a repeated header
 value, 7.3) cannot be the source.
 
-**S3 (B4, #370; #360): one exception.** A `cid` whose send was answered `ProtectedBlobInvalid`
-(7.6) stored nothing. The claim runs after `consume_nonce`, so after a claim miss any later
-send under that `cid` is answered `DuplicateNonce`, and that answer does NOT mean "possibly
-delivered". The client never sends that `cid` again; it sends a new envelope under a new one
-(7.7.14). The rule above is unchanged when the first answer was lost: the client did not see a
-`ProtectedBlobInvalid`, so it cannot tell, and it refetches (9.2).
+**S3 (B4, #370; #360; narrowed by BE-FR4, #376): one exception.** A `cid` whose FIRST attempt
+was answered `ProtectedBlobInvalid` (7.6), and that answer received, stored nothing. The claim
+runs after `consume_nonce`, so after a claim miss any later send under that `cid` is answered
+`DuplicateNonce`, and that answer does NOT mean "possibly delivered". The client never sends
+that `cid` again; it sends a new envelope under a new one (7.7.14).
+**After a LOST answer (BE-FR4, #376; audit L5)** the rule above holds, and for ANY refusal of a
+later attempt under that `cid`, not only `DuplicateNonce`. The refusal speaks of the attempt it
+answers, not of the lost one. Examples: the stored first attempt started the sender's slowmode,
+so the retry is `InSlowmode`; the sender lost a permission or the seat in between; the first
+message was deleted and its nonce with it, so a retry the nonce cache no longer catches reaches
+the claim and misses (`ProtectedBlobInvalid`). Each is "possibly delivered": the bridge
+refetches, and whatever it finds it never posts that message again on its own, under any `cid`
+(9.2).
 
 **Protected sends MUST NOT send an `Idempotency-Key` header (DECISION (W0-fix)).** stoat.js
 always sends one today (W0 audit: `Channel.ts` send path). The request guard
@@ -6880,7 +6898,8 @@ the ciphertext).
   need the route to hold the id: the driver reads it, the author and the sending device from
   the message it stores.
 - Step 8 becomes, in this order: slowmode; the `cid` replay check (`consume_nonce`), so a
-  retried send answers `DuplicateNonce` (409) and never "blob invalid"; then the insert and
+  retried send answers `DuplicateNonce` (409) and never "blob invalid" (BE-FR4, #376: unless
+  the cache no longer holds the `cid` AND its message was deleted, 3.10); then the insert and
   the claim of every id in `blob_ids` INSIDE the driver's `insert_message`, as one unit
   (7.7.4); a failed claim is `ProtectedBlobInvalid` (400) and nothing is inserted or claimed.
   The `cid` is used up by then, also when the claim fails (7.7.14).
@@ -7094,8 +7113,8 @@ refusal placement above):
   the channel `Deleted { ChannelDeleted }`, and a failed mark is an error, so the channel row
   stays and the delete can be retried. A message delete (`Message::delete`,
   `Message::bulk_delete`) marks the blobs of its messages `MessageGone` before it deletes the
-  rows. The objects are removed by the sweep. Details, and the deletes that mark nothing:
-  7.7.5.
+  rows. The objects are removed by the sweep, no sooner than 15 minutes after the mark (BE-FR4,
+  #372). Details, and the deletes that mark nothing: 7.7.5.
 - **Events**: **DECISION (W0):** S1 adds no new websocket events. Clients refresh
   `GET .../seats` and `GET .../text_group` on channel open, on every processed commit, on every
   `ProtectedChannelResecuring` error and every 60 s while the channel is open. S2 adds push
@@ -7454,7 +7473,7 @@ existence or permission oracle (every pre-entitlement refusal of 7.7.3 is the sa
 | `chunked` | bool | serde default `false`; `true` only for S3c sessions |
 | `state` | `ProtectedBlobState` | `Reserved`, `Uploaded`, `Attached`, `Deleted` |
 | `message_id` | `Option<String>` | set by the claim; skip if `None` |
-| `deleted_reason` | `Option<ProtectedBlobDeletedReason>` | `Orphan`, `MessageGone`, `ChannelDeleted`, `Purged`, `StorageLimit`, `Aborted`; skip if `None` |
+| `deleted_reason` | `Option<ProtectedBlobDeletedReason>` | `Orphan`, `MessageGone`, `ChannelDeleted`, `Purged`, `StorageLimit`, `Aborted`, `Reconciled` (BE-FR4, #372); skip if `None` |
 | `held` | bool | serde default `false`; S9's legal hold (below) |
 | `created_at`, `updated_at` | Timestamp | `updated_at` moves on every state change |
 
@@ -7481,11 +7500,15 @@ to `Deleted` (`Aborted`, `Orphan`, `ChannelDeleted`, `Purged`). Live states are
 
 **Deleted reasons.** `Aborted`: the upload route failed after the reservation (stream error,
 length mismatch, a wrong field, a body that stalled or ran past its deadline; 7.7.3).
-`Orphan`: reconciler arm (a). `MessageGone`: a message delete fast path or
-arm (b). `ChannelDeleted`: the channel and server delete, after its cascade (7.7.5).
+`Orphan`: reconciler arm (a). `MessageGone`: a message delete fast path.
+`ChannelDeleted`: the channel and server delete, after its cascade (7.7.5).
 `Purged`: the S5 purge,
 Terminated included. `StorageLimit`: reserved for the spec's prune-on-quota, which D-2
-rejected; nothing writes it while D-2 stands (7.7.7).
+rejected; nothing writes it while D-2 stands (7.7.7). **`Reconciled` (BE-FR4, #372):**
+reconciler arm (b), whatever the cause; B4 had it write `MessageGone`, `ChannelDeleted` or
+`Purged` by cause. The reason is stored by name. A name a build does not know does not decode,
+so that build's listings read past the row and its object is kept (7.7.5); every build older
+than `Reconciled` is such a build (7.7.15).
 
 **`held` (S3-PA M-5).** Reserved now for S9, which owns setting it (S9 puts the blobs of a
 reported message under hold before messages are deleted). A held row is skipped by every
@@ -7526,7 +7549,8 @@ return how many rows they moved.
   limit: i64)`: unheld `Attached` rows with `updated_at` before `older_than`, by ascending id
   after `after_id`. Same signature; it now names its index, `hint({ _id: 1 })`: the find has no
   limit (7.7.5 "Rows that cannot be decoded"), and without the hint Mongo may pick a plan that
-  sorts every attached row for each page. The test above does not explain this listing.
+  sorts every attached row for each page. **BE-FR4 (#378):** the test above explains this
+  listing too, from the two finds the driver really sent (hint included).
 - `fetch_protected_storage_channels_page(after_id: Option<String>, limit: i64) ->
   Vec<String>`: the ids of the channels that have a storage document, ascending, after
   `after_id`.
@@ -7728,7 +7752,8 @@ kill switch for the file plane, and turning it off deletes nothing), then:
 its own insert:
 
 1. The 7.3 checks run first, then slowmode, then `consume_nonce` (`DuplicateNonce` on a
-   replay; a retried send never reaches the claim).
+   replay; a retried send never reaches the claim while the cache holds its `cid`; step 3 and
+   3.10 for one it no longer holds).
 2. The route calls `create_from_api`, which mints the message id inside (B3, #353; B0 had
    `create_from_api_with_id`).
 3. The driver's `insert_message` inserts first and claims second, as one unit (B3, #353; B0
@@ -7793,7 +7818,9 @@ every path. **DECISION (S3-B0), #332.**
 - **Ban, prune and account deletion mark nothing.** `bulk_delete_by_author_since` (the
   message prune of a ban) and `delete_messages_by_user` (account deletion) delete rows
   without a mark, so their blobs wait for arm (b) (accepted by the B3 audit; the
-  `attachments` flag goes on only with B4 deployed, 7.7.15).
+  `attachments` flag goes on only with B4 deployed, 7.7.15). **BE-FR4 (#372):** and then for the
+  24 hours of a `Reconciled` row, so the files of a banned or deleted author stay in the store
+  for about a day. Marks in both paths are owed before the flag goes on (7.7.15).
 - **Pages (BE-FR3, #357).** On Mongo each bulk mark moves at most 500 rows (`MARK_PAGE`) per
   transaction and goes on until a short page. A conflict retries its own page only. An error
   part way leaves the earlier pages committed, and calling again moves the rest: a moved row
@@ -7805,10 +7832,12 @@ every path. **DECISION (S3-B0), #332.**
   runs arms (a) to (d) in that order, at crond start and then 10 minutes after the last tick
   ended. A row, a page or a whole arm that fails is logged and counted and never stops the
   next arm; nothing leaves the loop. Each arm reads pages of 200 and looks at no more than
-  5,000 rows (channels, for (d)) per tick. At that cap it goes on next tick from its cursor,
+  5,000 rows (channels, for (d)) per tick; the sweep counts differently (BE-FR4, "Caps" below).
+  At that cap it goes on next tick from its cursor,
   so rows that cannot be deleted never pin the ones behind them; at the end of its listing it
   starts over next tick, and so it does after a failed page read. The cursors are in memory
-  only: a restart starts over. Every replica of crond runs the task, with no lock: the marks
+  only: a restart starts over. All ages are measured from ONE clock read, taken when the tick
+  starts (BE-FR4, #372). Every replica of crond runs the task, with no lock: the marks
   are idempotent transactions, deleting a missing object is a success, a row is removed only
   while it is `Deleted` and unheld, blob ids are never reused and the recount is a
   compare-and-set. No arm touches a `held` row (7.7.1). Of the configuration it reads only the
@@ -7816,20 +7845,26 @@ every path. **DECISION (S3-B0), #332.**
   - (a) **orphans:** `Reserved | Uploaded` rows with `updated_at` older than
     `blob_orphan_hours` -> `mark_protected_blob_deleted(id, Orphan)`. `ProtectedBlobInvalid`
     (a claim or a hold landed first) and `NotFound` are skipped quietly. An upload's body
-    takes at most 10 minutes (7.7.3); the limit is an hour at least.
+    takes at most 10 minutes (7.7.3); that bounds the body only, and the store call behind it
+    can end later. The limit is an hour at least, and a row marked here waits 15 minutes more
+    before its object goes (BE-FR4, #372).
   - (b) **anti-join:** `Attached` rows with `updated_at` older than
     `blob_reconcile_grace_minutes`. A row is judged in this order, and the first answer
     stands:
     1. it has no `message_id`: a mismatch;
-    2. its message does not exist: gone, `MessageGone`;
+    2. its message does not exist: gone;
     3. its message does not list it in `blob_ids`, or is in another channel: a mismatch;
-    4. its channel does not exist: gone, `ChannelDeleted`;
-    5. its channel has no entitlement: gone, `ChannelDeleted`, with a `warn` log naming the
+    4. its channel does not exist: gone;
+    5. its channel has no entitlement: gone, with a `warn` log naming the
        channel (it should not happen, "Why the grace is enough" below);
-    6. its channel's entitlement is Deleted: gone, `Purged`;
+    6. its channel's entitlement is Deleted: gone;
     7. otherwise it is kept.
 
-    2, 4, 5 and 6 are #358's four causes; the reasons are B4's. **A mismatch is never gone
+    2, 4, 5 and 6 are #358's four causes. **Each marks the row with the one reason
+    `Reconciled` (BE-FR4, #372; replaces B4's `MessageGone`, `ChannelDeleted` and `Purged`):**
+    nobody asked for these files to go, so they wait a day ((c) below). The cause is not
+    stored; the log names it with the message, channel and blob
+    (`PROTECTED_BLOB_RECONCILED`). **A mismatch is never gone
     (BE-FR3 re-review ruling, #362):** the message is read first and a mismatch wins, whatever
     the state of the channel. The row is left as it is, logged as an error with both ids, and
     counted (a sibling on another page is the one exception, 7.7.13). **A read that fails is
@@ -7838,31 +7873,77 @@ every path. **DECISION (S3-B0), #332.**
     not decode, which here would look like a missing one.
     **Marking.** A page is judged whole; then the candidates are taken in batches of 20, and
     each batch is judged again, from fresh reads, right before its mark. The mark is always
-    `mark_protected_blobs_deleted_for_messages`, one call per cause and so at most 20 message
-    ids, never the channel mark. It works by message id, so within a page and within a batch a
-    row that was not judged gone keeps every other row of its message too (the sibling veto;
-    its limit is in 7.7.13).
+    `mark_protected_blobs_deleted_for_messages`, one call per batch (BE-FR4; B4: per cause) and
+    so at most 20 message ids, never the channel mark. It works by message id, so within a page
+    and within a batch a row that was not judged gone keeps every other row of its message too
+    (the sibling veto; its limit is in 7.7.13).
     **When a mark fails.** A mark reads its rows strictly, so one row that does not decode
     fails the call for all its messages. A failed call for several message ids is therefore
     made again one id at a time, each judged once more first, and no id is tried twice that
     way. So that a database that is down does not multiply the work, the one-by-one pass
-    stops after 5 failed marks in a row (`MARK_FAILURES`, counted over the tick; a mark that
-    lands starts the count again), and while the count stands a failed batch is not tried id
-    by id at all. What was not marked waits for the next walk (residual: 7.7.13).
-  - (c) **sweep:** `Deleted` rows. For each, in this order: the row's `path` must be exactly
-    `object_path` of its own ids and start with `e2ee_pc/` (else an error log, and nothing is
-    deleted); then the legal hold of its `server_id`, read at most once per server per tick: a
-    hold, a failed read or an EMPTY `server_id` (no hold can be read) keeps the object and the
-    row (7.7.6); then the row is read again and must still be exactly the row that was listed
-    (S9 may have held it since, another replica may have swept it), and a failed read keeps
-    it. Then the store object at the row's `path` is deleted FIRST, then the row,
+    stops after 5 failed marks in a row (`MARK_FAILURES`; a mark that lands starts the count
+    again), and while the count stands a failed batch is not tried id by id at all. What was not
+    marked waits for the next walk. **BE-FR4 (#373; audit ruling 3):** the 5 are counted per
+    PAGE (B4: over the tick), and every completed walk starts one row further into the
+    candidates of each page, so ids that can never be marked do not use up the tries of the
+    ones behind them (residual: 7.7.13).
+    **The mass alert (BE-FR4, #372).** When one run judges at least 100 rows gone, and these are
+    at least a tenth of the rows it judged, it raises ONE alert (`PROTECTED_BLOB_MASS_GONE`, an
+    error log and a report) with the numbers per cause, and goes on. There is no hard brake: a
+    ban or an account deletion can legitimately empty a page, and a brake there would stop the
+    removal users are owed. The day's wait is what gives somebody time to look and, if the
+    database is wrong, to stop crond. A tenth and not a half, because rows come in id order and
+    a restore that lost its newest messages shows up as one piece at the end of a run.
+  - (c) **sweep:** `Deleted` rows, oldest first. For each, in this order: the row must be old
+    enough ("The age" below); its `path` must be exactly `object_path` of its own ids and start
+    with `e2ee_pc/` (else an error log, and nothing is deleted); then the legal hold of its
+    `server_id` (7.7.6): a hold, a failed read or an EMPTY `server_id` (no hold can be read)
+    keeps the object and the row; then the row is read again and must still be exactly the row
+    that was listed (S9 may have held it since, another replica may have swept it) and old
+    enough, and a failed read keeps it; then, last, the hold once more (BE-FR4, #374). Then the
+    store object at the row's `path` is deleted FIRST, then the row,
     `delete_protected_blob_row(id)`. A crash between the two leaves a row whose next sweep
     succeeds. A failed object delete keeps its row and the sweep goes on; 25 such failures
     with no swept row between them pause the arm for the tick, and the next tick goes on after
     the rows it tried.
+    **The age (BE-FR4, #372; audit M3).** B4 marked and destroyed in one tick. Now an object is
+    destroyed only when its row has been `Deleted` for at least 15 minutes, whatever the reason
+    (`SWEEP_MIN_AGE`: it outlasts a mark an election rolls back and a store call that ends after
+    the mark), and for at least 24 hours when the reason is `Reconciled` or missing
+    (`RECONCILED_SWEEP_AGE`: time to notice a partial restore, an operator's slip or a cloned
+    database). The age runs from the row's `updated_at`, which the mark set and nothing changes
+    after it, to the clock read at the start of the tick, so no row is destroyed in the tick
+    that marked it, however long the tick takes; an `updated_at` in the future reads as young.
+    A reason this build does not know does not decode: the row is never listed and its object is
+    kept. The wait opens nothing to a reader, since a marked row is already the one 404 (7.7.3).
+    A longer wait for the deletes users ask for was not taken: the mark releases the quota at
+    once, so a long one would let an uploader churn bytes through it (7.7.13). **Both ages are
+    PROVISIONAL: the owner confirms or changes them before the flag goes on (7.7.15).** They are
+    constants, not configuration.
+    **Caps (BE-FR4, #373; audit L1).** A tick acts on at most 5,000 rows. Rows it passes over,
+    held or too young, take nothing from that, so a large held server cannot use up the cap of
+    the others; how many it lists is capped apart, at 50,000 per tick. The listing ends at the
+    first row younger than 15 minutes, as every row behind it is younger still.
+    **Timeout (BE-FR4, #375; audit M2).** The object delete, and no other call, may take 30
+    seconds; past that it counts as a failed one, toward the 25. B4 had no limit, so one hung
+    delete stopped every arm for good. Dropping the call is safe: it is one idempotent request
+    with nothing to finish or undo (no lock, no session, no multipart upload), on a client of
+    its own; the row is still `Deleted`, so a later sweep asks again; and should the store carry
+    it out after all, it removes an object nobody may read any more, because `Deleted` is
+    terminal and a blob id, so a path, is never used twice. A hold set in between comes too late
+    for it, as for any delete already on its way. At worst, 25 timeouts make a tick some 12
+    minutes longer.
   - (d) **recount:** `recount_protected_storage(channel_id)` for every channel that has a
     storage document (B0: "the channels touched"), authoritative over the cache (7.7.7). A
-    channel without a document is not recounted.
+    channel without a document is not recounted (7.7.13).
+  - **The database breaker (BE-FR4, #373; audit L2).** Arms (a), (b) and (c) each stop for the
+    tick after 10 failed database calls in a row (`DB_FAILURES`), reads and writes counted
+    apart, logged as `PROTECTED_BLOB_DATABASE_PAUSED`; an answer of any kind starts the count
+    again. A call to a database that is down can take 30 seconds, so this is some 5 minutes of
+    waiting per kind. Arm (d) has none. The cursor is past the row at which an arm stopped, so a
+    run of rows that always fail slows a walk down and does not pin it; rows of arm (b) behind a
+    failed read are not judged, so they keep every other row of their message (the sibling
+    veto).
 - **Why the grace is enough (B4, #363; replaces "the claim-to-insert window and replica
   lag").** The message insert and the claim are ONE transaction (7.7.4), and the claim sets
   `updated_at`, so there is no moment when a row is `Attached` and its message is not stored.
@@ -7882,7 +7963,8 @@ every path. **DECISION (S3-B0), #332.**
   it would go back. The reconciler never takes such a row and
   never deletes its object; an operator does, by hand. Before B4 one such row failed its whole
   page. The marks do not read past such a row: they read only a row's id, channel, state and
-  size, and fail if one of those does not decode (7.7.13).
+  size, and fail if one of those does not decode (7.7.13; a fix is owed before the flag goes on,
+  7.7.15).
 - Every arm runs with any flag in any state (7.1 "S3"), like pruning.
 - **S5 purge (S5b amendment, lane B3d).** `purge_protected_channel_content` (`models/prot/
   tanks/{mongodb,reference}.rs`) also calls `mark_protected_blobs_deleted_for_channel(channel,
@@ -7909,7 +7991,8 @@ every path. **DECISION (S3-B0), #332.**
   S4's, not S3's.
 - **Verification:** every delete path (single, bulk, by author since, by user, channel,
   server, S5 purge, Terminated) ends with the store object gone (the orphan check reads the
-  store, MinIO in the gates).
+  store, MinIO in the gates). Written in BE-FR4 (#378): one test per path, through the real
+  sweep to the store (`prune_protected_blobs_e2e.rs`, 7.7.11).
 
 #### 7.7.6 Legal holds pause the sweep (S3-B0, #333)
 
@@ -7917,21 +8000,34 @@ The S4 legal-hold stub (2.9, `server_legal_holds`) pauses the blob sweep the way
 `history_wipes` job (7.5 "S4"). **DECISION (S3-B0):**
 
 - Before arm (c) deletes the object of a row, it reads `fetch_server_legal_hold(server_id)`
-  (at most once per server per tick) for the row's own `server_id` (BE-FR1, #342; B0 had it
+  for the row's own `server_id` (BE-FR1, #342; B0 had it
   resolve the row's channel to its server, which a channel delete defeats). While a hold
   is set, it deletes nothing of that server's rows: no object, no row. A failed read
-  deletes nothing for that server this tick (fails closed).
+  counts as held (fails closed).
+- **How old an answer may be (BE-FR4, #374; audit M1; replaces "at most once per server per
+  tick").** The answers of a page are forgotten before the next one. Within a page the hold is
+  checked twice for each row: before the row is read again, and again last, right before the
+  object delete. An answer that is 30 seconds old is not used, it is read again. So a hold
+  stops the next page at the latest, and within a page every delete begun more than 30 seconds
+  after it was set. What it cannot stop is a delete already on its way (7.7.5 "Timeout").
 - Only the destructive arm reads the hold. Arms (a), (b) and (d), the fast paths and the
   purge's marking still run: marking `Deleted` destroys no byte, and the objects wait for the
-  hold to clear. A hold set after a batch began lets that batch finish, as in the wipe job.
-  **As built (B4, #364):** the answer of one read stands for the whole tick, so a hold set
-  during a tick stops that server's rows from the next tick on. The rows it keeps do not stop
-  the sweep of other servers: the cursor moves past them (7.7.5).
+  hold to clear. (Until BE-FR4 a hold set during a tick let that tick finish: B0's "lets that
+  batch finish", B4's one answer per tick.) The rows it keeps do not stop the sweep of other
+  servers: the cursor moves past them, and they take nothing from its cap (7.7.5).
 - **BE-FR1 (#342) replaces B0's "a row whose channel no longer exists has no server to read,
   so no server hold applies and it is swept".** The sweep never reads the channel: a row of
   a deleted channel is held while its `server_id` is, so a hold survives a channel delete.
   A server delete deletes the hold row (2.9), so those rows are then swept (residual R36).
   Evidence that must outlive a server delete is S9's per-row `held`, which every arm skips.
+- **A server delete under a hold, in plain words (BE-FR4, #374; R36).** The hold does not
+  refuse it. The delete marks the unheld files of every protected channel of the server
+  `ChannelDeleted` and clears the hold. From then on nothing holds these rows: what is marked
+  now is destroyed 15 minutes later, and what the hold had kept past its age is destroyed by
+  the next sweep. Only rows with S9's per-row `held` survive. (Should clearing the hold fail,
+  the server is already gone and its rows stay held until an operator clears it.) No test
+  covers it. **Whether a held server may be deleted, or its hold must outlive it, is an owner /
+  S9 decision owed before the files flag goes on (7.7.15).**
 - Test (both drivers): with a hold on the server, a `Deleted` row keeps its object and its row
   across a tick; after the hold is cleared, the next tick removes both.
 - Test (both drivers, BE-FR1): the same for the `Deleted` rows of a DELETED channel of that
@@ -8072,11 +8168,14 @@ member cannot drain the channel's egress; a row without an object is the same 40
 charges nothing. **B4 (lane B4-3) pays what the B2
 audit owed before READY (MINOR 4):** the seeded router-level tests in `api.rs`, the
 upload-then-fetch smoke that also runs on MONGODB, and the store-outage 500s (listed below).
-Still untested end to end through the upload: the total deadline (tested one level lower, on
-`store_reserved_blob`; the idle limit is tested through the upload).
+**BE-FR4 (#378) pays the rest:** the total deadline end to end through the upload (B4 had it one
+level lower, on `store_reserved_blob`) and the bounded memory of concurrent fetches. It adds to
+the obligations: no object goes before its row's age (7.7.5); a hold set in the middle of a
+sweep stops it; a hung object delete ends; a failing database stops an arm; held rows do not
+starve the others.
 
-**Tests that exist for B3, BE-FR3 and B4 (#371).** Database tests run on the driver `TEST_DB`
-names unless a line says otherwise.
+**Tests that exist for B3, BE-FR3, B4 (#371) and BE-FR4 (#378).** Database tests run on the
+driver `TEST_DB` names unless a line says otherwise.
 
 - **Shape and refusals.** `revolt-database`, `messages/model.rs`:
   `blob_ids_shape_accepts_one_to_five_and_refuses_six`,
@@ -8135,12 +8234,14 @@ names unless a line says otherwise.
   `sweep_cursor_walks_every_row_once`, `stale_cursor_walks_every_row_once`,
   `listings_of_no_rows_are_empty`, `rows_that_change_mid_walk_do_not_break_the_cursor`,
   `storage_channels_page_walks_every_channel_once`, and on Mongo only
-  `undecodable_rows_are_read_past_and_left_alone` and `listings_are_served_in_index_order`.
-  `init_creates_the_s3_collections_and_indexes` pins the index.
-- **The reconciler (B4).** `revolt-crond`, `prune_protected_blobs.rs`; the object store is a
-  fake that records. (a): `orphans_go_only_past_the_limit`,
+  `undecodable_rows_are_read_past_and_left_alone` and `listings_are_served_in_index_order`
+  (BE-FR4: the attached page too, from the finds the profiler recorded).
+  `init_creates_the_s3_collections_and_indexes` pins the index. BE-FR4:
+  `a_reconciled_mark_round_trips_and_is_listed_for_the_sweep`.
+- **The reconciler (B4, BE-FR4).** `revolt-crond`, `prune_protected_blobs.rs`, 54 tests; the
+  object store is a fake that records. (a): `orphans_go_only_past_the_limit`,
   `an_orphan_claimed_first_survives`, `an_orphan_gone_first_is_skipped`. (b):
-  `each_gone_cause_marks_with_its_reason`, `a_listed_blob_is_kept_in_every_live_state`,
+  `each_gone_cause_marks_as_reconciled`, `a_listed_blob_is_kept_in_every_live_state`,
   `a_blob_its_message_does_not_list_is_kept`,
   `a_blob_of_another_channel_than_its_message_is_kept`,
   `a_failed_message_read_is_not_gone`,
@@ -8160,7 +8261,35 @@ names unless a line says otherwise.
   `held_rows_are_untouched_by_every_arm`, `two_ticks_back_to_back_are_idempotent`,
   `a_failing_arm_does_not_stop_the_next`, `a_capped_sweep_goes_on_where_it_stopped`,
   `a_capped_anti_join_goes_on_where_it_stopped`. `main.rs`:
-  `prune_protected_blobs_is_registered_once`.
+  `prune_protected_blobs_is_registered_once`. Added by BE-FR4: the numbers,
+  `the_production_bounds`; the age, `a_young_row_is_kept_and_an_old_one_is_swept`,
+  `a_reconciled_row_waits_a_day`, `a_row_with_no_reason_waits_a_day`,
+  `a_marked_row_is_not_swept_in_its_tick` and `a_row_with_an_unreadable_reason_is_never_swept`
+  (asserts on MONGODB only); the hold, `a_hold_set_mid_sweep_is_seen_at_the_next_page`,
+  `an_old_hold_answer_is_read_again_before_the_delete`,
+  `a_hold_set_while_the_row_is_read_again_stops_the_delete`; the timeout,
+  `a_hung_object_delete_times_out`; the alert, `an_unusual_run_is_a_number_and_a_share`,
+  `a_mass_of_gone_rows_alerts_once_and_is_marked`; the caps,
+  `held_and_young_rows_do_not_starve_the_others`, `the_listing_of_a_tick_is_bounded`; the
+  breaker, `a_breaker_counts_failures_in_a_row`, `arm_a_stops_on_a_failing_database`,
+  `arm_b_stops_on_failing_reads`, `arm_b_stops_on_failing_marks`,
+  `a_row_behind_the_stop_keeps_its_message`, `the_sweep_stops_on_failing_reads`,
+  `the_sweep_stops_on_failing_row_deletes`; the rotation,
+  `bad_ids_first_do_not_starve_the_good_ones`,
+  `a_page_of_bad_ids_does_not_starve_the_next_page`.
+- **The delete paths, end to end (BE-FR4).** `revolt-crond`, `prune_protected_blobs_e2e.rs`:
+  the real delete, then the production reconciler (`Live`, `LIMITS`), then a look into the
+  scratch bucket of the dev MinIO, and at the rows, the counters and the bytes of files that
+  must stay. The paths that mark: `a_message_delete_destroys_its_files`,
+  `a_bulk_delete_destroys_its_files`, `a_channel_delete_destroys_its_files`,
+  `a_server_delete_destroys_its_files`, `a_purge_destroys_the_channels_files`,
+  `a_termination_destroys_the_channels_files`; each must be through 20 minutes later, so a lost
+  mark is not made up for by arm (b). The paths that mark nothing:
+  `a_delete_by_author_destroys_its_files`, `a_delete_by_user_destroys_its_files`; their objects
+  must outlast the day. And `orphan_uploads_are_destroyed`, `a_held_row_keeps_its_object`,
+  `a_server_under_legal_hold_keeps_its_objects`, `a_missing_object_still_loses_its_row`. They
+  call the model and engine methods, not the routes. `only_the_dev_store_is_written` guards the
+  harness, which refuses any other store before it writes a byte.
 - **autumn (B4).** Over HTTP on the router (`api.rs`):
   `protected_blob_round_trip_over_http`, `protected_blob_routes_follow_the_files_flag`,
   `protected_blob_outsider_gets_the_one_404`,
@@ -8170,10 +8299,12 @@ names unless a line says otherwise.
   `insert_message`, fetch as another member). Store outage (`protected_blobs.rs`):
   `store_failure_is_a_500_and_charges_nothing`,
   `object_that_does_not_open_is_a_500_and_charges_nothing`. Settings:
-  `settings_come_from_the_config`.
-- **Not covered by one test:** a delete path followed by the real sweep until the store holds
-  no object (the Verification line of 7.7.5). The marks, the order of the sweep and the store
-  delete are tested apart.
+  `settings_come_from_the_config`. BE-FR4, over HTTP, on REFERENCE:
+  `trickled_upload_is_ended_by_the_total_deadline` (the row is `Aborted`, the reservation
+  released, no object left; the deadline is shortened for the test) and
+  `concurrent_fetches_do_not_read_ahead_of_stalled_clients` (8 clients that do not read, a file
+  of the largest size each: no fetch takes more than 4 MiB from the store ahead of its client).
+- **Not tested:** a server delete under a legal hold, through the sweep (R36, 7.7.6).
 
 #### 7.7.12 Egress budget (S3 BE-FR1, #341; audit M2, D-13 re-check; BE-FR2, #347)
 
@@ -8318,25 +8449,48 @@ Known and accepted in this round, not fixed. Each names what would close it.
 - **Held blobs stay live and counted after a purge or a channel delete (B3, #358).** The
   marks skip them (7.7.1), so they keep their state, their object and their bytes in that
   document until S9 clears the hold. By design: that is what the hold is for.
-- **A row that does not decode stays, with its object (B4, #365).** The listings read past it
+- **A row that does not decode stays, with its object (B4, #365; a reason this build does not
+  know included, BE-FR4, #372).** The listings read past it
   (7.7.5), so no arm takes it, and it keeps counting toward the allowance while its state is
   live. The bulk marks read only id, channel, state and size: a row broken anywhere else is
   still marked by a delete path and then never swept, and a row one of those four fields of
   which does not decode fails every mark that selects it, so that message or channel delete or
-  purge fails until an operator repairs the row. No code writes such a row. What closes it:
-  repairing or removing it by hand, found by the `PROTECTED_ROW_UNDECODABLE` log.
-- **Five or more bad message ids first in one list hold up the rest of it (B4, #362).** The
-  one-by-one pass after a failed mark goes through the ids in order and stops after 5 failures
-  in a row (7.7.5), so good ids behind five bad ones of the same batch are left for later, and
-  the batches of the rest of that tick get no one-by-one pass until a mark lands. While the
-  bad rows stay, the next walk can meet the same list again. Files stay, none is lost. What
-  closes it: repairing the rows, named by the `PROTECTED_BLOB_MARK_FAILED` log.
+  purge fails until an operator repairs the row. No code writes a row its own build cannot read
+  (an older build is another matter, 7.7.15). What closes it: repairing or removing it by hand,
+  found by the `PROTECTED_ROW_UNDECODABLE` log. The second half, a bad row that fails a user's
+  delete, must be closed before the flag goes on (audit ruling 2, 7.7.15).
+- **Bad message ids slow arm (b) down (B4, #362; BE-FR4, #373).** The one-by-one pass after a
+  failed mark stops after 5 failures in a row (7.7.5), so good ids behind five bad ones wait.
+  B4 could meet the same list in the same order on every walk and never reach them; BE-FR4
+  counts per page and starts one row further on every completed walk, so each is reached after
+  at most as many walks as its page has candidates (the turn is in memory: a restart starts it
+  over). Ten failures in a row also stop the arm for the tick, which then goes on behind that
+  page. Files stay, none is lost. What closes it: repairing the rows, named by the
+  `PROTECTED_BLOB_MARK_FAILED` log.
 - **The sibling veto is per page (B4, #362).** Arm (b) marks by message id and vetoes from the
   rows it has read. A row on another page, or one that does not decode, has no say: if it is a
   mismatch while a sibling is gone because the channel or its entitlement is gone, the mark
   of the sibling takes it too. Only files of a channel that is itself deleted or purged are
   reached this way. What would close it: reading every row of a candidate's message before
   the mark.
+- **The quota is released at the mark, the bytes later (BE-FR4, #378; audit L3).** A mark
+  releases a row's bytes at once and its object stays for 15 minutes, for a day when the row is
+  `Reconciled`, and as long as a legal hold lasts. A member can upload, delete and upload again,
+  and the store then holds more than the allowance and the share cap say; only the
+  `protected_upload` bucket (10 per 10 s, 7.7.3) slows it. This is why the ordinary wait is 15
+  minutes and not longer. What would close it: releasing at the sweep, or a cap on a channel's
+  bytes that wait for it. To be looked at again before the flag goes on (7.7.15).
+- **What the recount does not see (BE-FR4, #378; audit L4).** It sums live rows, so it knows
+  nothing of objects without a row or of the bytes of `Deleted` rows. It does not visit a
+  channel without a storage document, so live rows there are counted only once a reservation or
+  a mark makes one. On Mongo a live row whose `size` is not a number counts as zero, and a row
+  whose state is not one of the three live ones does not count. It cannot read a storage
+  document that does not decode, and fails for it on every walk. A recount that lost its
+  compare-and-set three times is logged (`PROTECTED_STORAGE_RECOUNT_GAVE_UP`), reported as
+  done, and left for the next walk. It does not say what it changed, so drift heals unseen. It
+  removes no file: a wrong counter admits or refuses uploads, no more. What would close it: a
+  log line per healed channel and a listing driven from the blob rows. To be looked at again
+  before the flag goes on (7.7.15).
 
 #### 7.7.14 Client-facing answers of the file routes and the send (S3 B2 and BE-FR2, #351; BE-FR3, #360)
 
@@ -8358,7 +8512,7 @@ whose `retry_after` is in milliseconds; `InSlowmode` is in seconds (4.9).
 | fetch | over the member's share OR over the channel's daily budget (the two cannot be told apart) | 429 | `InSlowmode { retry_after }` | wait `retry_after` seconds, which run to the next UTC midnight; do not retry sooner |
 | fetch | no row, a row the caller may not see, or a row whose object is missing | 404 | `NotFound` | show the file as unavailable |
 | fetch | a `Range` the route does not take | 416 | none (`Content-Range: bytes */<size>`) | a client bug; send one `bytes=` range |
-| send | a malformed `blob_ids`, or a claim miss (an id that is not this device's own unsent upload in this channel) | 400 | `ProtectedBlobInvalid` | nothing was stored. Do NOT re-send with the same `cid`: re-upload the missing files if needed and send with a NEW `cid` (below) |
+| send | a malformed `blob_ids`, or a claim miss (an id that is not this device's own unsent upload in this channel) | 400 | `ProtectedBlobInvalid` | on the FIRST attempt under that `cid`, its answer received: nothing was stored. Do NOT re-send with the same `cid`: re-upload the missing files if needed and send with a NEW `cid` (below). After an earlier attempt under that `cid` whose answer was lost: "possibly delivered", refetch, never post again automatically (BE-FR4, #376) |
 | send | files without `UploadFiles` in the channel | 403 | `MissingPermission { permission: "UploadFiles" }` | not allowed to send files here; do not retry. Text alone does not need it |
 | send | `blob_ids` off protected channels, malformed or not | 400 | `ProtectedFieldRefused { field: "blob_ids" }` | a client bug; never retried, never downgraded to plaintext (9.2) |
 | both file routes | any access miss (steps 3 to 5) | 404 | `NotFound` | the same 404 as above |
@@ -8377,31 +8531,71 @@ whose `retry_after` is in milliseconds; `InSlowmode` is in seconds (4.9).
   although nothing was stored, so the message would be lost. A malformed list is refused
   before that and leaves its `cid` free, but the answer is the same, so the rule is always a
   new `cid`. This does not break 3.10's "never re-encrypt under a new `cid` blindly":
-  `ProtectedBlobInvalid` says that this send stored nothing. A new `cid` is a new envelope;
-  the files are not encrypted again. Uploads the refused send named that are still good stay
-  `Uploaded` and may be named again by the same device; a missing one is uploaded again (the
-  same encrypted bytes) and gets a new blob id.
+  `ProtectedBlobInvalid` says that this send stored nothing. **BE-FR4 (#376; audit L5): and it
+  says no more, so the rule is for the first attempt under a `cid`, its answer received.** After
+  a lost answer ANY later refusal under that `cid`, this one included, is "possibly delivered":
+  the client refetches and never posts the message again on its own, under any `cid` (3.10,
+  9.2). A new `cid` is a new envelope; the files are not encrypted again. Uploads the refused
+  send named that are still good stay `Uploaded` and may be named again by the same device; a
+  missing one is uploaded again (the same encrypted bytes) and gets a new blob id.
 - **Never retry a 429 before `retry_after` (BE-FR3, #360)**, on any of these routes, the send
   included. Mind the unit: milliseconds from the request buckets, seconds in `InSlowmode`
   (above).
 
-#### 7.7.15 Flag-on checklist (S3 B4, #368)
+#### 7.7.15 Flag-on checklist (S3 B4, #368; BE-FR4, #377)
 
 Before `[features.protected_channels] attachments` goes on anywhere, in addition to the
 rollout rules of 1.1 (N0 on every protected device, S9's franking guard, the HOLDs), each
 confirmed on that deployment and not read from this document:
 
-1. **B4 is deployed:** the crond that runs `prune_protected_blobs`, and the migration block of
-   2.7 with its indexes. Ban, prune and account deletion leave their blobs to it (7.7.5).
+1. **B4 and BE-FR4 are deployed:** the crond that runs `prune_protected_blobs`, and the
+   migration block of 2.7 with its indexes. Ban, prune and account deletion leave their blobs
+   to it (7.7.5).
 2. **crond's object store credentials reach the bucket.** The sweep runs in crond and deletes
    by the row's `bucket_id` and `path`, so crond needs delete rights on autumn's bucket.
    Without them every object delete fails, the rows stay `Deleted` with their objects, and
    the sweep pauses on every tick.
 3. **R2's own expiry of incomplete multipart uploads is confirmed** on the bucket and covers
    `e2ee_pc/` (#367, 7.7.13); on MinIO, `stale_uploads_expiry` is 72 h.
-4. **The Mongo connection string sets no secondary `readPreference`.** Arm (b) decides "gone"
-   from plain reads; a secondary that lags by more than the grace would hide a message that
-   exists (7.7.5 "Why the grace is enough").
+4. **The Mongo connection string sets no secondary `readPreference`**, for crond above all.
+   Arm (b) decides "gone", and the sweep "still `Deleted`" and "no hold", from plain reads; a
+   secondary that lags by more than the grace would hide a message that exists (7.7.5 "Why the
+   grace is enough").
+
+BE-FR4 (#377) adds. Decisions owed:
+
+5. **The owner confirms the two delays** (15 minutes, 24 hours; 7.7.5 "The age"). Until then
+   they are PROVISIONAL.
+6. **The owner / S9 decide what a server delete under a legal hold does** (7.7.6, R36). Today
+   it marks the files and clears the hold, and the files are destroyed.
+
+Code owed:
+
+7. **A bulk mark marks a malformed row too** (audit ruling 2) and leaves the bytes to the
+   recount, so that one bad row does not fail a user's delete, a channel delete or a purge
+   (7.7.13).
+8. **The judge and sweep reads are pinned to primary and majority** in the code (audit ruling
+   4), so that item 4 is not left to the connection string alone.
+9. **Marks in the ban prune and in account deletion** (audit L1), so that these files do not
+   wait for arm (b) and its day (7.7.5).
+10. **The quota released at the mark and the recount's blind spots** (audit L3, L4) are looked
+    at again (7.7.13).
+
+Rules for operation, from the flag on:
+
+11. **Never run crond against a database that is being restored, or against a clone.** Stop
+    crond FIRST, then restore, and start it only once the database is known to be whole. To arm
+    (b) a message that is not restored yet is a message that is gone. A clone's rows name the
+    `bucket_id` and `path` of the ORIGINAL's objects, so a crond on the clone that reaches the
+    store destroys the original's files: an upload that was claimed after the clone was taken
+    is an orphan there. An orphan waits 15 minutes and not a day, and the mass alert (7.7.5)
+    does not cover arm (a): it is a help, not the safeguard.
+12. **Rollback floor.** A build without `Reconciled` cannot decode a row that has it: its
+    listings read past the row, so the object is never destroyed (it leaks), and a read of that
+    one row is an error (autumn's fetch answers 500 where it owes the 404). It has none of the
+    ages either, so its sweep destroys every other marked row at once. So once the flag was on
+    anywhere, no service that reads blob rows (crond and autumn today) goes below the build that
+    carries `Reconciled`, not even after the flag is off again.
 
 ---
 
@@ -9107,9 +9301,9 @@ re-securing notice; `not_seated` shows "Ask the owner for a seat"; `not_availabl
 | Native | `UnsupportedEnvelopeVersion { v }` (S3-N0 in S2, #234) | message marker (gray), never red | "Update Sloga to see this message." |
 | Native | `TextDecrypted.files[]` entry with `state: "failed"`, `fail_reason: "unsupported"` (envelope v2, 3.6.1) | the message renders; each file shows as unavailable (name, type, size), never as another file | "Update Sloga to open this file." |
 | Server | `ProtectedClientOutdated { min }` (S4 server half of the protocol floor, 8.3 "As built") | unchanged; notice, never a generic failure | "Update Sloga to use this protected channel." |
-| Server | `ProtectedBlobInvalid` (400) on a protected send with files (S3; B4, #370) | unchanged | nothing was stored: there is no message and none of its files is claimed. The draft and its files stay in the composer. The bridge never re-sends under the same `cid`: it uploads the missing files again (the SAME encrypted bytes, never encrypted again) and sends a NEW envelope under a NEW `cid`, once; if that is refused too: "These files couldn't be sent. Try again." Never downgraded to plaintext, never sent as an Autumn upload (7.7.14) |
-| Server | `DuplicateNonce` (409) on a protected send whose `cid` was already answered `ProtectedBlobInvalid` (S3; B4, #370) | unchanged | NOT "possibly delivered", unlike the `DuplicateNonce` row above: the claim miss used the `cid` up and stored nothing (3.10). Handled as the row before this one (a NEW `cid`). A conforming client never gets here, since it never re-sends that `cid`; reported to Sentry as a client defect |
-| Server | `DuplicateNonce` (409) on a protected send with files when the answer to the first attempt was lost (S3; B4, #370) | unchanged | "possibly delivered", as the `DuplicateNonce` row above: the first attempt may have been stored or refused, and the client cannot tell. The bridge refetches to confirm (3.10). Found: delivered. Not found: the draft stays, and the bridge sends nothing again on its own |
+| Server | `ProtectedBlobInvalid` (400) on a protected send with files (S3; B4, #370; BE-FR4, #376) | unchanged | ONLY on the first attempt under that `cid`, its answer received (after a lost answer: two rows down): nothing was stored, there is no message and none of its files is claimed. The draft and its files stay in the composer. The bridge never re-sends under the same `cid`: it uploads the missing files again (the SAME encrypted bytes, never encrypted again) and sends a NEW envelope under a NEW `cid`, once; if that is refused too: "These files couldn't be sent. Try again." Never downgraded to plaintext, never sent as an Autumn upload (7.7.14) |
+| Server | `DuplicateNonce` (409) on a protected send whose `cid` was answered `ProtectedBlobInvalid` on its first attempt, with no answer under that `cid` lost (S3; B4, #370; BE-FR4, #376) | unchanged | NOT "possibly delivered", unlike the `DuplicateNonce` row above: the claim miss used the `cid` up and stored nothing (3.10). Handled as the row before this one (a NEW `cid`). A conforming client never gets here, since it never re-sends that `cid`; reported to Sentry as a client defect |
+| Server | ANY refusal (`DuplicateNonce`, `ProtectedBlobInvalid`, `InSlowmode`, `MissingPermission`, any other) of a protected send under a `cid` with an earlier attempt whose answer was lost (S3; B4, #370, had `DuplicateNonce` only; BE-FR4, #376) | unchanged | "possibly delivered", as the `DuplicateNonce` row above: the lost attempt may have been stored or refused, and the client cannot tell from the answer to a later one (3.10). The bridge refetches to confirm (3.10). Found: delivered. Not found: the draft stays, and the bridge never posts it again on its own, under this `cid` or a new one |
 | Client | a role or permission edit in a server with protected channels (S2-D16) | role editor | "Roles make members eligible; the owner seats them." plus a generic warning before the edit |
 | Server | `ProtectHistoryMoved` (S4) | owner protect UI | none while the bridge retries (at most 5, 4.9 "S4"); after the fifth: "This channel is too busy to protect right now. Try again in a quiet moment." |
 | Server | `HistoryLinkExists` (S4) | unchanged | none; logged; never retried (this user's candidate already stands, or the five slots are taken) |
@@ -11566,11 +11760,13 @@ S3 is landed or enabled.
      before deleting messages; S4's wipe never touches blobs (7.7.5). (BE-FR1: B0's "and
      zeroes the storage doc" is dropped, #339. BE-FR3: a message delete marks before the row
      and fails hard, #355; the channel cascade marks after its transaction, #356; arm (b)
-     also reads the channel and its entitlement, #358. B4: the arms as built, #361 to #365.)
+     also reads the channel and its entitlement, #358. B4: the arms as built, #361 to #365.
+     BE-FR4: ages, caps, breaker, timeout, #372 to #375.)
 333. DECISION (S3-B0): `server_legal_holds` pauses only the destructive sweep arm, read per
      server per tick, a failed read deletes nothing; a channel already deleted has no server
      to read and is swept (residual R36) (1.3, 2.9, 7.7.6). (BE-FR1: the last clause is
-     superseded by the row's `server_id`, #342.)
+     superseded by the row's `server_id`, #342. BE-FR4: "per server per tick" is superseded,
+     #374.)
 334. DECISION (S3-B0): allowance `storage_per_slot_bytes * slot_cap + extra_bytes` with
      checked i64 math; the share cap `allowance * storage_max_share_pct / 100`, rounded down;
      refuse over quota and never prune (D-2); `StorageLimit` unwritten; no developer bypass;
@@ -11685,7 +11881,8 @@ S3 is landed or enabled.
      entitlement; ban, prune and account deletion leave their blobs to it, so the flag waits
      for B4; residuals: a send that commits after the marks, the storage document of a
      deleted channel, held blobs (7.7.5, 7.7.13). (B4: built; the order and the reasons are
-     in #362.)
+     in #362. BE-FR4: the one reason `Reconciled` and a day's wait, #372; marks in ban, prune
+     and account deletion are owed before the flag, #377.)
 359. S3 BE-FR3 (B3 audit m1, replaces the advert of S3-B0): the root advert's `attachments`
      is `e2ee_enabled` AND the configured flag, never ANDed with `enabled`, by the server or
      by a client; `attachment_max_size` (20,971,520) and `attachments_per_message` (5), both
@@ -11693,10 +11890,12 @@ S3 is landed or enabled.
 360. S3 BE-FR3 (B3 audit m4), client rules of a send with files: after
      `ProtectedBlobInvalid` never the same `cid`, always a new one; `UploadFiles`; `blob_ids`
      off protected channels; never retry a 429 before `retry_after` (7.7.14).
+     (BE-FR4: only on the first attempt under a `cid`, its answer received, #376.)
 361. S3 B4 as built: crond's `prune_protected_blobs`: four arms in order every 10 minutes,
      pages of 200, 5,000 rows per arm per tick, cursors kept in memory across ticks; a
      failing row, page or arm never stops the next arm; no lock between replicas; no flag
-     read; the recount covers every channel with a storage document (7.7.5).
+     read; the recount covers every channel with a storage document (7.7.5). (BE-FR4: the
+     sweep's own caps and the database breaker, #373.)
 362. DECISION (BE-FR3 re-review ruling; amends #358): arm (b) reads the message first, and a
      message that exists but does not list the blob, or is in another channel, is a mismatch
      and never gone (left, logged, counted); a failed read is never gone; rows are read one
@@ -11704,35 +11903,76 @@ S3 is landed or enabled.
      per call (a failed call again one id at a time, until 5 marks in a row have failed); a
      row not judged gone keeps its siblings on its page; reasons: no message
      `MessageGone`, no channel or no entitlement `ChannelDeleted`, Deleted entitlement
-     `Purged` (7.7.5, 7.7.13).
+     `Purged` (7.7.5, 7.7.13). (BE-FR4: every cause marks `Reconciled`, one call per batch,
+     #372; the 5 failures are per page and the order rotates, #373.)
 363. S3 B4 (amends #332): the grace no longer covers a claim-to-insert window, since insert and
      claim are one transaction; it outlasts stale reads around an election and clock skew
      between delta and crond (7.1, 7.7.5).
 364. S3 B4 as built, the sweep: the path guard, then the legal hold (read once per server per
      tick; a failed read or an empty `server_id` keeps the row), then a re-read that must
      equal the listed row, then the object, then the row; 25 failed object deletes without a
-     swept row between them pause the arm for the tick (7.7.5, 7.7.6).
+     swept row between them pause the arm for the tick (7.7.5, 7.7.6). (BE-FR4: the age comes
+     first, #372; the hold is read per page and again, #374; the object delete has a timeout,
+     #375.)
 365. S3 B4 (lane B4-1): a listed row that does not decode (an `updated_at` that is not an Int64
      included) is logged, read past, never written and never deleted by the reconciler, and
-     takes no place in the page; the marks read strictly (7.7.5, 7.7.13).
+     takes no place in the page; the marks read strictly (7.7.5, 7.7.13). (BE-FR4: an unknown
+     `deleted_reason` is such a row, #372; the strict marks must go before the flag, #377.)
 366. S3 B4: `fetch_protected_blobs_to_sweep` and `fetch_stale_protected_blobs` take an
      `(updated_at, _id)` cursor; `fetch_protected_storage_channels_page` is new; both drivers
      compare whole milliseconds; the attached page is hinted to `_id`; the index
      `protected_channel_blobs_state_updated_id` on `{state, updated_at, _id}` replaces
-     `protected_channel_blobs_state_updated` (2.7, 7.7.1).
+     `protected_channel_blobs_state_updated` (2.7, 7.7.1). (BE-FR4: the attached page is
+     explained by the test too, #378.)
 367. DECISION (B4; closes "a possible B4 sweep" of #350): no app-side sweep of unfinished
      multipart uploads; autumn's bucket-wide 3-day rule where the store takes it, MinIO's
      `stale_uploads_expiry` (72 h), R2's own expiry, to be confirmed (7.7.13, 7.7.15).
 368. DECISION (B4): the flag-on checklist: B4 deployed, crond's store credentials reach the
-     bucket, R2's expiry confirmed, no secondary `readPreference` (1.1, 7.7.15).
+     bucket, R2's expiry confirmed, no secondary `readPreference` (1.1, 7.7.15). (BE-FR4:
+     extended by #377.)
 369. S3 B4 (corrects #327): the scheduled, webhook and forum-post routes can carry `blob_ids`
      and refuse it; forward, crosspost, interactions and import cannot carry it (2.6).
 370. S3 B4 (from #360), the 9.2 rows and the 3.10 exception: a send answered
      `ProtectedBlobInvalid` stored nothing and is retried once under a new `cid`; a
      `DuplicateNonce` for that `cid` is not "possibly delivered"; after a LOST answer it is,
-     and the bridge refetches and sends nothing again on its own (3.10, 9.2).
+     and the bridge refetches and sends nothing again on its own (3.10, 9.2). (BE-FR4: narrowed
+     to the first attempt with a received answer; after a lost one any refusal is "possibly
+     delivered", #376.)
 371. S3 B4, drift left from BE-FR3: the blob marks in the delete cascades (7.5); the list of
-     tests that exist and what is still untested (7.7.11).
+     tests that exist and what is still untested (7.7.11). (BE-FR4: the gaps closed, #378.)
+372. DECISION (BE-FR4, B4 audit M3; amends #332, #358, #362, #364), PROVISIONAL until the owner
+     confirms the delays before flag-on: arm (b) marks every cause `Reconciled` (a new
+     `ProtectedBlobDeletedReason`), the cause is logged; the sweep destroys an object only once
+     its row has been `Deleted` for 15 minutes (any reason) and 24 hours (`Reconciled`, or no
+     reason), from the clock read at the start of the tick; an unknown reason does not decode
+     and is kept; one alert per run when at least 100 rows and at least a tenth of those judged
+     are gone, no hard brake (a ban or an account deletion can empty a page) (7.7.1, 7.7.5).
+373. S3 BE-FR4 (B4 audit L1, L2, ruling 3; amends #361, #362): held and too young rows take
+     nothing from the sweep's 5,000 actions, 50,000 listed rows per tick; arms (a), (b) and (c)
+     stop for the tick after 10 failed database calls in a row, reads and writes apart, arm (d)
+     has no breaker; the 5 failed marks are per page and the order rotates with every completed
+     walk (7.7.5, 7.7.13).
+374. DECISION (BE-FR4, B4 audit M1; amends #333, #364): the legal hold is forgotten at every
+     page, checked before the row is read again and again last before the object delete, an
+     answer 30 seconds old is read again, a failed read is held; a server delete under a hold
+     still marks the files and clears the hold (R36), for an owner / S9 decision before
+     flag-on (1.3, 7.7.6, 7.7.15).
+375. S3 BE-FR4 (B4 audit M2; amends #364): 30 seconds for the object delete and for no other
+     call; a timeout counts toward the 25; dropping the call is safe (7.7.5).
+376. DECISION (BE-FR4, B4 audit L5; amends #360, #370): "nothing was stored" holds for a send's
+     `ProtectedBlobInvalid` only on the first attempt under that `cid`, its answer received;
+     after a lost answer any later refusal under that `cid` is "possibly delivered" and the
+     client never posts again on its own (3.10, 7.3, 7.7.4, 7.7.14, 9.2).
+377. DECISION (BE-FR4; amends #368): the flag-on checklist gains the owner's word on the delays
+     and on a server delete under a hold; bulk marks that take a malformed row (ruling 2),
+     judge and sweep reads pinned to primary and majority (ruling 4), marks in ban prune and
+     account deletion (L1), L3 and L4 again; never crond on a restoring or cloned database; the
+     rollback floor: no service that reads blob rows below the build with `Reconciled` once the
+     flag was on (7.7.15).
+378. S3 BE-FR4 (B4 audit L3, L4, L6, rulings 11 and 13; amends #366, #371): every delete path
+     end to end through the real sweep to the store, the 54 reconciler tests, the total upload
+     deadline and concurrent fetches over HTTP, the attached page explained; residuals: the
+     quota released at the mark, what the recount does not see (7.7.1, 7.7.5, 7.7.11, 7.7.13).
 
 ---
 
