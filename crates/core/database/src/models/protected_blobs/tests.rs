@@ -6,8 +6,8 @@ use iso8601_timestamp::{Duration, Timestamp};
 use revolt_result::ErrorType;
 
 use crate::{
-    Database, ProtectedBlobDeletedReason, ProtectedBlobState, ProtectedChannelBlob,
-    ProtectedChannelStorage,
+    Channel, Database, EncryptedPayload, Message, ProtectedBlobDeletedReason, ProtectedBlobState,
+    ProtectedChannelBlob, ProtectedChannelStorage,
 };
 
 const CHANNEL: &str = "01PROTCHANNEL000000000000A";
@@ -28,6 +28,10 @@ type Hook = Arc<dyn Fn() -> Pin<Box<dyn Future<Output = ()> + Send>> + Send + Sy
 tokio::task_local! {
     /// What `recount_window` runs inside `with_recount_hook`
     static RECOUNT_HOOK: Hook;
+
+    /// The page size of a bulk mark inside `with_mark_page`
+    #[cfg(feature = "mongodb")]
+    static MARK_PAGE_OVERRIDE: u32;
 }
 
 /// Called by `ops::recount_window` (`#[cfg(test)]` only)
@@ -39,6 +43,25 @@ pub(super) fn recount_hook() -> Option<Hook> {
 /// compare-and-set (task-local, so other tests are unaffected)
 async fn with_recount_hook<F: Future>(hook: Hook, test: F) -> F::Output {
     RECOUNT_HOOK.scope(hook, test).await
+}
+
+/// Called by `ops::mark_page` (`#[cfg(test)]` only)
+#[cfg(feature = "mongodb")]
+pub(super) fn mark_page_override() -> Option<u32> {
+    MARK_PAGE_OVERRIDE.try_with(|page| *page).ok()
+}
+
+/// Run `test` with `page` rows per transaction in the Mongo bulk marks
+/// (task-local, so other tests are unaffected)
+#[cfg(feature = "mongodb")]
+async fn with_mark_page<F: Future>(page: u32, test: F) -> F::Output {
+    MARK_PAGE_OVERRIDE.scope(page, test).await
+}
+
+/// The Reference driver has no pages
+#[cfg(not(feature = "mongodb"))]
+async fn with_mark_page<F: Future>(_page: u32, test: F) -> F::Output {
+    test.await
 }
 
 fn blob_at(
@@ -91,6 +114,129 @@ async fn uploaded(db: &Database, blob: ProtectedChannelBlob) -> String {
         .unwrap();
     db.mark_protected_blob_uploaded(&blob.id).await.unwrap();
     blob.id
+}
+
+/// Reserve `blob` and leave it there; returns its id
+async fn reserved(db: &Database, blob: ProtectedChannelBlob) -> String {
+    db.insert_protected_blob_reserved(&blob, LOTS, 100)
+        .await
+        .unwrap();
+    blob.id
+}
+
+/// Upload `blob` and attach it to `message_id`; returns its id
+async fn attached(db: &Database, blob: ProtectedChannelBlob, message_id: &str) -> String {
+    let (channel_id, user_id, device_id) = (
+        blob.channel_id.clone(),
+        blob.uploader_user_id.clone(),
+        blob.uploader_device_id.clone(),
+    );
+    let id = uploaded(db, blob).await;
+    db.claim_protected_blobs(
+        &channel_id,
+        &user_id,
+        &device_id,
+        message_id,
+        std::slice::from_ref(&id),
+    )
+    .await
+    .unwrap();
+    id
+}
+
+/// How many times a bulk mark that moved `rows` rows in pages of `page`
+/// bumps the storage version of a channel it took all of them from: once
+/// per page on Mongo, once on the Reference driver, which has no pages
+fn mark_bumps(db: &Database, rows: i64, page: i64) -> i64 {
+    match db {
+        Database::Reference(_) => 1,
+        #[cfg(feature = "mongodb")]
+        Database::MongoDb(_) => (rows + page - 1) / page,
+    }
+}
+
+/// The protected channel `CHANNEL`, and (Mongo) the replay index, which a
+/// test database does not have
+async fn protected_channel(db: &Database) {
+    let channel: Channel = serde_json::from_value(serde_json::json!({
+        "channel_type": "TextChannel",
+        "_id": CHANNEL,
+        "server": SERVER,
+        "name": "general",
+        "protected": true,
+    }))
+    .unwrap();
+    db.insert_channel(&channel).await.unwrap();
+
+    match db {
+        Database::Reference(_) => {}
+        #[cfg(feature = "mongodb")]
+        Database::MongoDb(mongo) => {
+            mongo
+                .db()
+                .run_command(doc! {
+                    "createIndexes": "messages",
+                    "indexes": [crate::models::admin_migrations::protected_nonce_index()]
+                })
+                .await
+                .unwrap();
+        }
+    }
+}
+
+/// A message to `CHANNEL` by `USER_A` on `DEVICE_1`, under a fresh id and
+/// nonce, carrying `ids`
+fn files_message(ids: &[&String]) -> Message {
+    Message {
+        id: ulid::Ulid::new().to_string(),
+        nonce: Some(ulid::Ulid::new().to_string()),
+        channel: CHANNEL.to_string(),
+        author: USER_A.to_string(),
+        flags: Some(0),
+        encrypted: Some(EncryptedPayload {
+            v: 1,
+            group_id: "a".repeat(64),
+            epoch: 1,
+            sender_device_id: DEVICE_1.to_string(),
+            // All zero bytes: 24, 17 and 64 of them
+            nonce: "A".repeat(32),
+            ciphertext: "A".repeat(23),
+            sig: "A".repeat(86),
+            franking: None,
+        }),
+        blob_ids: Some(ids.iter().map(|id| id.to_string()).collect()),
+        ..Default::default()
+    }
+}
+
+async fn is_stored(db: &Database, message: &Message) -> bool {
+    match db.fetch_message(&message.id).await {
+        Ok(stored) => {
+            assert_eq!(stored.blob_ids, message.blob_ids);
+            true
+        }
+        Err(error) => {
+            assert!(
+                matches!(error.error_type, ErrorType::NotFound),
+                "{error:?}"
+            );
+            false
+        }
+    }
+}
+
+async fn assert_attached(db: &Database, id: &str, message: &Message) {
+    let row = state_of(db, CHANNEL, id).await;
+    assert_eq!(row.state, ProtectedBlobState::Attached);
+    assert_eq!(row.message_id.as_deref(), Some(message.id.as_str()));
+    assert_eq!(row.deleted_reason, None);
+}
+
+async fn assert_unclaimed(db: &Database, id: &str) {
+    let row = state_of(db, CHANNEL, id).await;
+    assert_eq!(row.state, ProtectedBlobState::Uploaded);
+    assert_eq!(row.message_id, None);
+    assert_eq!(row.deleted_reason, None);
 }
 
 async fn state_of(db: &Database, channel_id: &str, id: &str) -> ProtectedChannelBlob {
@@ -885,12 +1031,15 @@ async fn deletes_release_bytes_skip_held_rows_and_are_idempotent() {
         set_held(&db, &held_pending.id).await;
 
         // Message delete: only the unheld blob of that message
-        db.mark_protected_blobs_deleted_for_message(
-            "01MESSAGE1",
-            ProtectedBlobDeletedReason::MessageGone,
-        )
-        .await
-        .unwrap();
+        let message_ids = vec!["01MESSAGE1".to_string()];
+        let moved = db
+            .mark_protected_blobs_deleted_for_messages(
+                &message_ids,
+                ProtectedBlobDeletedReason::MessageGone,
+            )
+            .await
+            .unwrap();
+        assert_eq!(moved, 1);
         assert_eq!(
             state_of(&db, CHANNEL, &held).await.state,
             ProtectedBlobState::Attached
@@ -905,12 +1054,14 @@ async fn deletes_release_bytes_skip_held_rows_and_are_idempotent() {
         assert_eq!((storage.used, storage.reserved), (50, 240));
 
         // Idempotent: nothing moves, not even the version
-        db.mark_protected_blobs_deleted_for_message(
-            "01MESSAGE1",
-            ProtectedBlobDeletedReason::MessageGone,
-        )
-        .await
-        .unwrap();
+        let moved = db
+            .mark_protected_blobs_deleted_for_messages(
+                &message_ids,
+                ProtectedBlobDeletedReason::MessageGone,
+            )
+            .await
+            .unwrap();
+        assert_eq!(moved, 0);
         assert_eq!(db.fetch_protected_storage(CHANNEL).await.unwrap(), storage);
 
         // The single-row move refuses a held row and changes nothing
@@ -923,12 +1074,14 @@ async fn deletes_release_bytes_skip_held_rows_and_are_idempotent() {
 
         // Channel delete (and the S5 purge, the same call): every unheld
         // live row of that channel, Reserved included
-        db.mark_protected_blobs_deleted_for_channel(
-            CHANNEL,
-            ProtectedBlobDeletedReason::ChannelDeleted,
-        )
-        .await
-        .unwrap();
+        let moved = db
+            .mark_protected_blobs_deleted_for_channel(
+                CHANNEL,
+                ProtectedBlobDeletedReason::ChannelDeleted,
+            )
+            .await
+            .unwrap();
+        assert_eq!(moved, 2);
         for id in [&loose, &pending.id] {
             let row = state_of(&db, CHANNEL, id).await;
             assert_eq!(row.state, ProtectedBlobState::Deleted);
@@ -952,9 +1105,11 @@ async fn deletes_release_bytes_skip_held_rows_and_are_idempotent() {
         );
         let storage = db.fetch_protected_storage(CHANNEL).await.unwrap();
         assert_eq!((storage.used, storage.reserved), (10, 160));
-        db.mark_protected_blobs_deleted_for_channel(CHANNEL, ProtectedBlobDeletedReason::Purged)
+        let moved = db
+            .mark_protected_blobs_deleted_for_channel(CHANNEL, ProtectedBlobDeletedReason::Purged)
             .await
             .unwrap();
+        assert_eq!(moved, 0);
         assert_eq!(db.fetch_protected_storage(CHANNEL).await.unwrap(), storage);
 
         // Another channel is untouched
@@ -963,6 +1118,287 @@ async fn deletes_release_bytes_skip_held_rows_and_are_idempotent() {
             ProtectedBlobState::Uploaded
         );
         assert_eq!(db.fetch_protected_storage(OTHER_CHANNEL).await.unwrap().used, 5);
+    });
+}
+
+#[cfg(feature = "mongodb")]
+#[test]
+fn a_bulk_mark_moves_500_rows_per_transaction() {
+    assert_eq!(super::ops::MARK_PAGE, 500);
+    assert_eq!(super::ops::mark_page(), 500);
+}
+
+#[tokio::test]
+async fn channel_mark_moves_every_page_and_counts_the_rows() {
+    database_test!(|db| async move {
+        // The held rows first, so every page meets them first
+        let held_attached = attached(&db, blob(CHANNEL, USER_A, DEVICE_1, 1_000), "01MSG0").await;
+        let held_reserved = reserved(&db, blob(CHANNEL, USER_A, DEVICE_1, 2_000)).await;
+        set_held(&db, &held_attached).await;
+        set_held(&db, &held_reserved).await;
+        let gone = uploaded(&db, blob(CHANNEL, USER_A, DEVICE_1, 4_000)).await;
+        db.mark_protected_blob_deleted(&gone, ProtectedBlobDeletedReason::Aborted)
+            .await
+            .unwrap();
+
+        // 7 live rows in all three live states
+        let mut live = Vec::new();
+        for n in 0..3 {
+            let row = blob(CHANNEL, USER_A, DEVICE_1, 10 + n);
+            live.push(attached(&db, row, &format!("01MSG{n}")).await);
+        }
+        for n in 0..2 {
+            live.push(uploaded(&db, blob(CHANNEL, USER_B, DEVICE_2, 100 + n)).await);
+            live.push(reserved(&db, blob(CHANNEL, USER_B, DEVICE_2, 200 + n)).await);
+        }
+        // 6 in another channel, a multiple of the page
+        let mut elsewhere = Vec::new();
+        for n in 0..6 {
+            elsewhere.push(uploaded(&db, blob(OTHER_CHANNEL, USER_A, DEVICE_1, 1 + n)).await);
+        }
+        let other_before = db.fetch_protected_storage(OTHER_CHANNEL).await.unwrap();
+
+        // Pages of 3: 3 + 3 + 1
+        let before = db.fetch_protected_storage(CHANNEL).await.unwrap();
+        let moved = with_mark_page(
+            3,
+            db.mark_protected_blobs_deleted_for_channel(
+                CHANNEL,
+                ProtectedBlobDeletedReason::Purged,
+            ),
+        )
+        .await
+        .unwrap();
+        assert_eq!(moved, 7);
+        for id in &live {
+            let row = state_of(&db, CHANNEL, id).await;
+            assert_eq!(row.state, ProtectedBlobState::Deleted);
+            assert_eq!(row.deleted_reason, Some(ProtectedBlobDeletedReason::Purged));
+        }
+
+        // The held rows and the row deleted before are as they were
+        let row = state_of(&db, CHANNEL, &held_attached).await;
+        assert_eq!(row.state, ProtectedBlobState::Attached);
+        assert_eq!(row.message_id.as_deref(), Some("01MSG0"));
+        assert_eq!(
+            state_of(&db, CHANNEL, &held_reserved).await.state,
+            ProtectedBlobState::Reserved
+        );
+        assert_eq!(
+            state_of(&db, CHANNEL, &gone).await.deleted_reason,
+            Some(ProtectedBlobDeletedReason::Aborted)
+        );
+
+        // Only the held bytes are left, and no page moved more than 3 rows
+        let storage = db.fetch_protected_storage(CHANNEL).await.unwrap();
+        assert_eq!((storage.used, storage.reserved), (1_000, 2_000));
+        assert_eq!(storage.version, before.version + mark_bumps(&db, 7, 3));
+
+        // Again: nothing, not even the version
+        let moved = with_mark_page(
+            3,
+            db.mark_protected_blobs_deleted_for_channel(
+                CHANNEL,
+                ProtectedBlobDeletedReason::Purged,
+            ),
+        )
+        .await
+        .unwrap();
+        assert_eq!(moved, 0);
+        assert_eq!(db.fetch_protected_storage(CHANNEL).await.unwrap(), storage);
+        assert_eq!(
+            db.fetch_protected_storage(OTHER_CHANNEL).await.unwrap(),
+            other_before
+        );
+
+        // The last page full: the one after it selects nothing
+        let moved = with_mark_page(
+            3,
+            db.mark_protected_blobs_deleted_for_channel(
+                OTHER_CHANNEL,
+                ProtectedBlobDeletedReason::ChannelDeleted,
+            ),
+        )
+        .await
+        .unwrap();
+        assert_eq!(moved, 6);
+        for id in &elsewhere {
+            assert_eq!(
+                state_of(&db, OTHER_CHANNEL, id).await.state,
+                ProtectedBlobState::Deleted
+            );
+        }
+        let storage = db.fetch_protected_storage(OTHER_CHANNEL).await.unwrap();
+        assert_eq!((storage.used, storage.reserved), (0, 0));
+        assert_eq!(
+            storage.version,
+            other_before.version + mark_bumps(&db, 6, 3)
+        );
+        // All of them wait for the sweep, with the row deleted before
+        assert_eq!(
+            db.fetch_protected_blobs_to_sweep(100).await.unwrap().len(),
+            7 + 6 + 1
+        );
+    });
+}
+
+#[tokio::test]
+async fn held_rows_neither_stop_nor_spin_a_paged_mark() {
+    database_test!(|db| async move {
+        // More held rows than a page holds, all ahead of the others
+        let mut held = Vec::new();
+        for _ in 0..5 {
+            let id = attached(&db, blob(CHANNEL, USER_A, DEVICE_1, 10), "01MSG").await;
+            set_held(&db, &id).await;
+            held.push(id);
+        }
+        let mut live = Vec::new();
+        for _ in 0..3 {
+            live.push(attached(&db, blob(CHANNEL, USER_A, DEVICE_1, 100), "01MSG").await);
+        }
+
+        let mark = || {
+            tokio::time::timeout(
+                std::time::Duration::from_secs(60),
+                with_mark_page(
+                    2,
+                    db.mark_protected_blobs_deleted_for_channel(
+                        CHANNEL,
+                        ProtectedBlobDeletedReason::Purged,
+                    ),
+                ),
+            )
+        };
+        let moved = mark().await.expect("the mark ends").unwrap();
+        assert_eq!(moved, 3);
+        for id in &live {
+            assert_eq!(
+                state_of(&db, CHANNEL, id).await.state,
+                ProtectedBlobState::Deleted
+            );
+        }
+        let storage = db.fetch_protected_storage(CHANNEL).await.unwrap();
+        assert_eq!((storage.used, storage.reserved), (50, 0));
+
+        // Only held rows left: ends at once, by channel and by message
+        let moved = mark().await.expect("the mark ends").unwrap();
+        assert_eq!(moved, 0);
+        let moved = with_mark_page(
+            2,
+            db.mark_protected_blobs_deleted_for_messages(
+                &["01MSG".to_string()],
+                ProtectedBlobDeletedReason::MessageGone,
+            ),
+        )
+        .await
+        .unwrap();
+        assert_eq!(moved, 0);
+        for id in &held {
+            let row = state_of(&db, CHANNEL, id).await;
+            assert_eq!(row.state, ProtectedBlobState::Attached);
+            assert_eq!(row.deleted_reason, None);
+        }
+        assert_eq!(db.fetch_protected_storage(CHANNEL).await.unwrap(), storage);
+    });
+}
+
+#[tokio::test]
+async fn messages_mark_covers_every_listed_message() {
+    database_test!(|db| async move {
+        let first = attached(&db, blob(CHANNEL, USER_A, DEVICE_1, 1), "01MSG1").await;
+        let first_held = attached(&db, blob(CHANNEL, USER_A, DEVICE_1, 2), "01MSG1").await;
+        set_held(&db, &first_held).await;
+        let second = attached(&db, blob(CHANNEL, USER_B, DEVICE_2, 4), "01MSG2").await;
+        let third = attached(&db, blob(OTHER_CHANNEL, USER_A, DEVICE_1, 8), "01MSG3").await;
+        let third_too = attached(&db, blob(OTHER_CHANNEL, USER_A, DEVICE_1, 16), "01MSG3").await;
+        let unlisted = attached(&db, blob(CHANNEL, USER_A, DEVICE_1, 32), "01MSG4").await;
+        let loose = uploaded(&db, blob(CHANNEL, USER_A, DEVICE_1, 64)).await;
+        let before = db.fetch_protected_storage(CHANNEL).await.unwrap();
+        let other_before = db.fetch_protected_storage(OTHER_CHANNEL).await.unwrap();
+
+        // No ids, or only unknown ones: nothing moves
+        for ids in [vec![], vec!["01UNKNOWN".to_string()]] {
+            let moved = db
+                .mark_protected_blobs_deleted_for_messages(
+                    &ids,
+                    ProtectedBlobDeletedReason::MessageGone,
+                )
+                .await
+                .unwrap();
+            assert_eq!(moved, 0, "{ids:?}");
+            assert_eq!(db.fetch_protected_storage(CHANNEL).await.unwrap(), before);
+        }
+
+        // Several messages, a repeat and unknown ids among them, over
+        // two pages and two channels
+        let ids: Vec<String> = ["01UNKNOWN", "01MSG1", "01MSG2", "01MSG3", "01MSG1", "01NONE"]
+            .iter()
+            .map(|id| id.to_string())
+            .collect();
+        let mark = || {
+            with_mark_page(
+                3,
+                db.mark_protected_blobs_deleted_for_messages(
+                    &ids,
+                    ProtectedBlobDeletedReason::MessageGone,
+                ),
+            )
+        };
+        assert_eq!(mark().await.unwrap(), 4);
+        for (channel_id, id) in [
+            (CHANNEL, &first),
+            (CHANNEL, &second),
+            (OTHER_CHANNEL, &third),
+            (OTHER_CHANNEL, &third_too),
+        ] {
+            let row = state_of(&db, channel_id, id).await;
+            assert_eq!(row.state, ProtectedBlobState::Deleted);
+            assert_eq!(
+                row.deleted_reason,
+                Some(ProtectedBlobDeletedReason::MessageGone)
+            );
+        }
+        for (id, state) in [
+            (&first_held, ProtectedBlobState::Attached),
+            (&unlisted, ProtectedBlobState::Attached),
+            (&loose, ProtectedBlobState::Uploaded),
+        ] {
+            let row = state_of(&db, CHANNEL, id).await;
+            assert_eq!(row.state, state);
+            assert_eq!(row.deleted_reason, None);
+        }
+        let storage = db.fetch_protected_storage(CHANNEL).await.unwrap();
+        assert_eq!((storage.used, storage.reserved), (2 + 32 + 64, 0));
+        assert!(storage.version > before.version);
+        let other = db.fetch_protected_storage(OTHER_CHANNEL).await.unwrap();
+        assert_eq!((other.used, other.reserved), (0, 0));
+        assert!(other.version > other_before.version);
+
+        // Again: nothing, not even the versions
+        assert_eq!(mark().await.unwrap(), 0);
+        assert_eq!(db.fetch_protected_storage(CHANNEL).await.unwrap(), storage);
+        assert_eq!(
+            db.fetch_protected_storage(OTHER_CHANNEL).await.unwrap(),
+            other
+        );
+    });
+}
+
+/// What is reported of a driver error names the index, never the key
+#[cfg(feature = "mongodb")]
+#[tokio::test]
+async fn a_reported_driver_error_carries_no_key_values() {
+    database_test!(|db| async move {
+        if let Database::MongoDb(mongo) = &db {
+            let col = mongo.col::<bson::Document>("protected_channel_blobs");
+            let row = doc! { "_id": "SECRETKEY", "path": "SECRETPATH" };
+            col.insert_one(row.clone()).await.unwrap();
+            let error = col.insert_one(row).await.unwrap_err();
+            let summary = super::ops::mongodb::error_summary(&error);
+            assert!(summary.contains("11000"), "{summary}");
+            assert!(summary.contains("_id_"), "{summary}");
+            assert!(!summary.contains("SECRET"), "{summary}");
+        }
     });
 }
 
@@ -1330,6 +1766,144 @@ async fn claim_races_an_orphan_delete() {
         if matches!(db, Database::Reference(_)) {
             assert!(claims > 0 && orphans > 0, "claims {claims}, orphans {orphans}");
         }
+    });
+}
+
+/// Two sends race for one blob: one message is stored with it, the other
+/// send is refused and leaves nothing behind
+#[tokio::test]
+async fn two_sends_race_for_one_blob() {
+    database_test!(|db| async move {
+        protected_channel(&db).await;
+        for round in 0..16 {
+            let shared = uploaded(&db, blob(CHANNEL, USER_A, DEVICE_1, 10)).await;
+            let own_a = uploaded(&db, blob(CHANNEL, USER_A, DEVICE_1, 10)).await;
+            let own_b = uploaded(&db, blob(CHANNEL, USER_A, DEVICE_1, 10)).await;
+            let a = files_message(&[&own_a, &shared]);
+            let b = files_message(&[&shared, &own_b]);
+            // Alternate which one is polled first
+            let (sent_a, sent_b) = if round % 2 == 0 {
+                futures::future::join(db.insert_message(&a), db.insert_message(&b)).await
+            } else {
+                let (sent_b, sent_a) =
+                    futures::future::join(db.insert_message(&b), db.insert_message(&a)).await;
+                (sent_a, sent_b)
+            };
+            let (won, won_own, lost, lost_own, error) = match (sent_a, sent_b) {
+                (Ok(()), Err(error)) => (&a, &own_a, &b, &own_b, error),
+                (Err(error), Ok(())) => (&b, &own_b, &a, &own_a, error),
+                other => panic!("round {round}: not exactly one winner: {other:?}"),
+            };
+            assert!(is_blob_invalid(&error), "round {round}: {error:?}");
+
+            assert!(is_stored(&db, won).await, "round {round}");
+            assert_attached(&db, &shared, won).await;
+            assert_attached(&db, won_own, won).await;
+            assert!(!is_stored(&db, lost).await, "round {round}");
+            assert_unclaimed(&db, lost_own).await;
+
+            // The refused send used up neither its nonce nor its other blob
+            let retry = Message {
+                nonce: lost.nonce.clone(),
+                ..files_message(&[lost_own])
+            };
+            db.insert_message(&retry)
+                .await
+                .unwrap_or_else(|error| panic!("round {round}: {error:?}"));
+            assert_attached(&db, lost_own, &retry).await;
+        }
+
+        // A claim moves no bytes
+        let storage = db.fetch_protected_storage(CHANNEL).await.unwrap();
+        assert_eq!((storage.used, storage.reserved), (16 * 30, 0));
+    });
+}
+
+/// Two sends race under one nonce with a blob each: one message is stored,
+/// the other send is a duplicate and its blob stays free
+#[tokio::test]
+async fn two_sends_race_under_one_nonce() {
+    database_test!(|db| async move {
+        protected_channel(&db).await;
+        for round in 0..16 {
+            let blob_a = uploaded(&db, blob(CHANNEL, USER_A, DEVICE_1, 10)).await;
+            let blob_b = uploaded(&db, blob(CHANNEL, USER_A, DEVICE_1, 10)).await;
+            let a = files_message(&[&blob_a]);
+            let b = Message {
+                nonce: a.nonce.clone(),
+                ..files_message(&[&blob_b])
+            };
+            let (sent_a, sent_b) = if round % 2 == 0 {
+                futures::future::join(db.insert_message(&a), db.insert_message(&b)).await
+            } else {
+                let (sent_b, sent_a) =
+                    futures::future::join(db.insert_message(&b), db.insert_message(&a)).await;
+                (sent_a, sent_b)
+            };
+            let (won, won_blob, lost, lost_blob, error) = match (sent_a, sent_b) {
+                (Ok(()), Err(error)) => (&a, &blob_a, &b, &blob_b, error),
+                (Err(error), Ok(())) => (&b, &blob_b, &a, &blob_a, error),
+                other => panic!("round {round}: not exactly one winner: {other:?}"),
+            };
+            assert!(
+                matches!(error.error_type, ErrorType::DuplicateNonce),
+                "round {round}: {error:?}"
+            );
+
+            assert!(is_stored(&db, won).await, "round {round}");
+            assert_attached(&db, won_blob, won).await;
+            assert!(!is_stored(&db, lost).await, "round {round}");
+            assert_unclaimed(&db, lost_blob).await;
+        }
+    });
+}
+
+/// A send races the abort of its blob: either the message is stored and the
+/// blob attached, or neither, and the blob is deleted
+#[tokio::test]
+async fn a_send_races_an_aborted_delete() {
+    database_test!(|db| async move {
+        protected_channel(&db).await;
+        let (mut sends, mut aborts) = (0, 0);
+        for round in 0..16 {
+            let id = uploaded(&db, blob(CHANNEL, USER_A, DEVICE_1, 10)).await;
+            let message = files_message(&[&id]);
+            let send = db.insert_message(&message);
+            let abort = db.mark_protected_blob_deleted(&id, ProtectedBlobDeletedReason::Aborted);
+            let (send, abort) = if round % 2 == 0 {
+                futures::future::join(send, abort).await
+            } else {
+                let (abort, send) = futures::future::join(abort, send).await;
+                (send, abort)
+            };
+
+            match (send, abort) {
+                (Ok(()), Err(error)) => {
+                    assert!(is_blob_invalid(&error), "round {round}: {error:?}");
+                    assert!(is_stored(&db, &message).await, "round {round}");
+                    assert_attached(&db, &id, &message).await;
+                    sends += 1;
+                }
+                (Err(error), Ok(())) => {
+                    assert!(is_blob_invalid(&error), "round {round}: {error:?}");
+                    assert!(!is_stored(&db, &message).await, "round {round}");
+                    let row = state_of(&db, CHANNEL, &id).await;
+                    assert_eq!(row.state, ProtectedBlobState::Deleted);
+                    assert_eq!(row.message_id, None);
+                    assert_eq!(
+                        row.deleted_reason,
+                        Some(ProtectedBlobDeletedReason::Aborted)
+                    );
+                    aborts += 1;
+                }
+                other => panic!("round {round}: not exactly one winner: {other:?}"),
+            }
+        }
+
+        // Only the attached blobs still count
+        assert_eq!(sends + aborts, 16);
+        let storage = db.fetch_protected_storage(CHANNEL).await.unwrap();
+        assert_eq!((storage.used, storage.reserved), (10 * sends, 0));
     });
 }
 

@@ -3332,6 +3332,79 @@ mod tests {
         });
     }
 
+    /// S9 sets `held`; there is no driver method for it yet, so write it
+    /// directly
+    async fn set_blob_held(db: &Database, id: &str) {
+        match db {
+            Database::Reference(reference) => {
+                reference
+                    .protected_channel_blobs
+                    .lock()
+                    .await
+                    .get_mut(id)
+                    .unwrap()
+                    .held = true;
+            }
+            #[cfg(feature = "mongodb")]
+            Database::MongoDb(mongo) => {
+                let result = mongo
+                    .col::<bson::Document>("protected_channel_blobs")
+                    .update_one(doc! { "_id": id }, doc! { "$set": { "held": true } })
+                    .await
+                    .unwrap();
+                assert_eq!(result.matched_count, 1);
+            }
+        }
+    }
+
+    /// S3: the purge leaves a `held` blob as it was, `Attached` and counted,
+    /// keeps the storage record, and answers exactly the rows it moved
+    #[tokio::test]
+    async fn purge_leaves_a_held_blob_attached_and_counts_only_moved_rows() {
+        database_test!(|db| async move {
+            setup(&db).await;
+            let rules = rules();
+            let tank = frozen_tank(&db, &rules).await;
+
+            let message = ciphertext_message(CHANNEL, A, 1);
+            db.insert_message(&message).await.unwrap();
+            let plain = attached_blob(&db, CHANNEL, 50, &message.id).await;
+            let held = attached_blob(&db, CHANNEL, 20, &message.id).await;
+            let loose = uploaded_blob(&db, CHANNEL, 300).await;
+            set_blob_held(&db, &held).await;
+            let held_before = blob_row(&db, CHANNEL, &held).await;
+            let storage = db.fetch_protected_storage(CHANNEL).await.unwrap();
+            assert_eq!((storage.used, storage.reserved), (370, 0));
+
+            db.begin_prot_settlement(&tank.id, ProtSettleCause::Expiry, at(36, 1))
+                .await
+                .unwrap();
+            db.settle_prot_tank(&tank.id, at(36, 2)).await.unwrap();
+
+            let counts = db.purge_protected_channel_content(CHANNEL).await.unwrap();
+            let mut moved = 0;
+            for id in [&plain, &held, &loose] {
+                let row = blob_row(&db, CHANNEL, id).await;
+                if row.deleted_reason == Some(crate::ProtectedBlobDeletedReason::Purged) {
+                    assert_eq!(row.state, crate::ProtectedBlobState::Deleted, "{id}");
+                    moved += 1;
+                }
+            }
+            assert_eq!((moved, counts.blobs, counts.messages), (2, 2, 1));
+
+            assert_eq!(held_before.state, crate::ProtectedBlobState::Attached);
+            assert_eq!(blob_row(&db, CHANNEL, &held).await, held_before);
+            let kept = db.fetch_protected_storage(CHANNEL).await.unwrap();
+            assert_eq!((kept.used, kept.reserved), (20, 0));
+
+            // The second pass still leaves it, and moves nothing
+            let counts = db.purge_protected_channel_content(CHANNEL).await.unwrap();
+            assert_eq!(counts.blobs, 0);
+            assert_eq!(blob_row(&db, CHANNEL, &held).await, held_before);
+            assert_eq!(db.fetch_protected_storage(CHANNEL).await.unwrap(), kept);
+        });
+    }
+
     /// S3: a purge refused for want of a Deleted tombstone marks no blob
     #[tokio::test]
     async fn refused_purge_marks_no_blobs() {

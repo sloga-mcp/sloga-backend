@@ -58,6 +58,11 @@ pub struct ThreadStats {
 #[async_trait]
 pub trait AbstractMessages: Sync + Send {
     /// Insert a new message into the database
+    ///
+    /// A message with `blob_ids` (S3, protected channels only) claims those
+    /// blobs in the same write. A malformed list or a claim miss is
+    /// `ProtectedBlobInvalid` and nothing is stored or claimed. No rollout
+    /// flag is read.
     async fn insert_message(&self, message: &Message) -> Result<()>;
 
     /// Fetch a message by its id
@@ -163,9 +168,15 @@ pub trait AbstractMessages: Sync + Send {
     async fn fetch_thread_stats(&self, channel_ids: &[String]) -> Result<Vec<ThreadStats>>;
 
     /// Delete a message from the database by its id
+    ///
+    /// No cascade: `Message::delete` marks the message's protected blobs
+    /// before this call.
     async fn delete_message(&self, id: &str) -> Result<()>;
 
     /// Delete messages from a channel by their ids and corresponding channel id
+    ///
+    /// No cascade: `Message::bulk_delete` marks the messages' protected blobs
+    /// before this call, all of them in one call.
     async fn delete_messages(&self, channel: &str, ids: &[String]) -> Result<()>;
 
     /// Delete all messages from a specific author in a server from a certain ULID onwards.

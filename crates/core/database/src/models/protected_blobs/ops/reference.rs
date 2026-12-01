@@ -3,7 +3,7 @@
 //! duration (the lock order in `models/protected_blobs/mod.rs`). The
 //! egress counters take `protected_channel_egress` alone.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use iso8601_timestamp::Timestamp;
 use revolt_result::Result;
@@ -121,7 +121,12 @@ pub(crate) fn mark_deleted_locked(
             blob.updated_at = now;
         }
     }
-    for (channel_id, release) in releases(&moving) {
+    let released = releases(
+        moving
+            .iter()
+            .map(|row| (row.channel_id.as_str(), &row.state, row.size)),
+    );
+    for (channel_id, release) in released {
         adjust_storage(
             storage,
             &channel_id,
@@ -260,38 +265,47 @@ impl AbstractProtectedChannelBlobs for ReferenceDb {
         )
     }
 
-    async fn mark_protected_blobs_deleted_for_message(
+    async fn mark_protected_blobs_deleted_for_messages(
         &self,
-        message_id: &str,
+        message_ids: &[String],
         reason: ProtectedBlobDeletedReason,
-    ) -> Result<()> {
+    ) -> Result<u64> {
+        if message_ids.is_empty() {
+            return Ok(0);
+        }
+
+        let message_ids: HashSet<&str> = message_ids.iter().map(String::as_str).collect();
         let mut blobs = self.protected_channel_blobs.lock().await;
         let mut storage = self.protected_channel_storage.lock().await;
-        mark_deleted_locked(
+        let moved = mark_deleted_locked(
             &mut blobs,
             &mut storage,
-            |blob| blob.message_id.as_deref() == Some(message_id),
+            |blob| {
+                blob.message_id
+                    .as_deref()
+                    .is_some_and(|message_id| message_ids.contains(message_id))
+            },
             &LIVE,
             &reason,
         );
-        Ok(())
+        Ok(moved)
     }
 
     async fn mark_protected_blobs_deleted_for_channel(
         &self,
         channel_id: &str,
         reason: ProtectedBlobDeletedReason,
-    ) -> Result<()> {
+    ) -> Result<u64> {
         let mut blobs = self.protected_channel_blobs.lock().await;
         let mut storage = self.protected_channel_storage.lock().await;
-        mark_deleted_locked(
+        let moved = mark_deleted_locked(
             &mut blobs,
             &mut storage,
             |blob| blob.channel_id == channel_id,
             &LIVE,
             &reason,
         );
-        Ok(())
+        Ok(moved)
     }
 
     async fn mark_protected_blob_deleted(

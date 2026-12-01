@@ -361,7 +361,8 @@ pub fn prot_feature(config: &Settings) -> ProtFeature {
 /// Largest plaintext of a channel file, in bytes (20 MiB). Must equal
 /// autumn's `MAX_PROTECTED_BLOB_PLAINTEXT`
 /// (`crates/services/autumn/src/protected_blobs.rs`): delta cannot depend on
-/// the autumn crate, so the two move together by hand
+/// the autumn crate, so the two move together by hand and a test compares
+/// them
 const PROTECTED_ATTACHMENT_MAX_SIZE: u64 = 20 * 1024 * 1024;
 
 /// # Protected Channels Configuration
@@ -384,8 +385,9 @@ pub struct ProtectedChannelsFeature {
     /// false, iPhone clients keep protected channels closed
     pub ios: bool,
     /// Whether the server accepts channel files (S3). The effective value:
-    /// true only when `enabled` is true as well. Clients offer files only
-    /// while this is true
+    /// true only when E2EE is enabled as well. It does not depend on
+    /// `enabled`: a channel that is already protected keeps its files with
+    /// growth off. Clients offer files only while this is true
     pub attachments: bool,
     /// Largest plaintext file a client may attach, in bytes. Absent while
     /// `attachments` is false
@@ -685,12 +687,10 @@ pub fn root_config(config: Settings, passkeys_usable: bool) -> RevoltConfig {
     let prot = prot_feature(&config);
     let passkeys = passkeys_feature(&config.features.passkeys, passkeys_usable);
 
-    // The effective flag, like `enabled` below: channel files are offered
-    // only where protected channels are, and the limits ride with it
-    let protected_channels_on =
-        config.features.e2ee_enabled && config.features.protected_channels.enabled;
+    // Autumn's own gate (`flag_gate`, design 7.1): E2EE and the files flag,
+    // never the growth flag. The limits ride with it
     let protected_attachments =
-        protected_channels_on && config.features.protected_channels.attachments;
+        config.features.e2ee_enabled && config.features.protected_channels.attachments;
 
     RevoltConfig {
         revolt: env!("CARGO_PKG_VERSION").to_string(),
@@ -1247,7 +1247,7 @@ mod test {
         ))
     }
 
-    /// Sets both flags and `attachments` explicitly, then fetches the
+    /// Sets E2EE, growth and `attachments` explicitly, then fetches the
     /// protected channels advert. Every case is its own `#[test]`:
     /// `overwrite_config` runs once per process (nextest)
     async fn protected_channels_attachments_advert(
@@ -1283,6 +1283,26 @@ mod test {
         assert_eq!(advert.len(), 6, "advert fields: {advert:?}");
     }
 
+    /// `attachments` true, and both limits on the wire
+    fn assert_attachments_advertised(advert: &serde_json::Map<String, serde_json::Value>) {
+        assert_eq!(
+            advert["attachments"].as_bool(),
+            Some(true),
+            "advert: {advert:?}"
+        );
+        assert_eq!(
+            advert["attachment_max_size"].as_u64(),
+            Some(20_971_520),
+            "advert: {advert:?}"
+        );
+        assert_eq!(
+            advert["attachments_per_message"].as_u64(),
+            Some(5),
+            "advert: {advert:?}"
+        );
+        assert_eq!(advert.len(), 8, "advert fields: {advert:?}");
+    }
+
     /// S3-B0: with the flag off the advert says so and names no limits
     #[test]
     fn protected_channels_advert_attachments_off() {
@@ -1299,36 +1319,32 @@ mod test {
         crate::util::test::rt().block_on(async {
             let advert = protected_channels_attachments_advert(true, true, true).await;
             assert_eq!(advert["enabled"].as_bool(), Some(true));
-            assert_eq!(
-                advert["attachments"].as_bool(),
-                Some(true),
-                "advert: {advert:?}"
-            );
-            assert_eq!(
-                advert["attachment_max_size"].as_u64(),
-                Some(20_971_520),
-                "advert: {advert:?}"
-            );
-            assert_eq!(
-                advert["attachments_per_message"].as_u64(),
-                Some(5),
-                "advert: {advert:?}"
-            );
-            assert_eq!(advert.len(), 8, "advert fields: {advert:?}");
+            assert_attachments_advertised(&advert);
         })
     }
 
-    /// The flag alone is not enough: with growth off no files are offered
+    /// 7.1: never the growth gate. With growth off a protected channel still
+    /// takes sends and uploads, so the files are still offered
     #[test]
     fn protected_channels_advert_attachments_on_with_growth_off() {
         crate::util::test::rt().block_on(async {
             let advert = protected_channels_attachments_advert(true, false, true).await;
             assert_eq!(advert["enabled"].as_bool(), Some(false));
+            assert_attachments_advertised(&advert);
+        })
+    }
+
+    /// Growth off changes nothing about the files flag itself: off is off
+    #[test]
+    fn protected_channels_advert_attachments_off_with_growth_off() {
+        crate::util::test::rt().block_on(async {
+            let advert = protected_channels_attachments_advert(true, false, false).await;
+            assert_eq!(advert["enabled"].as_bool(), Some(false));
             assert_no_attachments_advertised(&advert);
         })
     }
 
-    /// Nor with E2EE off, which turns the effective `enabled` off
+    /// The files flag alone is not enough: with E2EE off no files are offered
     #[test]
     fn protected_channels_advert_attachments_on_with_e2ee_off() {
         crate::util::test::rt().block_on(async {
@@ -1336,6 +1352,40 @@ mod test {
             assert_eq!(advert["enabled"].as_bool(), Some(false));
             assert_no_attachments_advertised(&advert);
         })
+    }
+
+    /// The advertised file size is autumn's own cap. Delta cannot depend on
+    /// the autumn crate, so the definition is read from its source; if that
+    /// line moves or is rewritten this fails and must be pointed at it again
+    #[test]
+    fn protected_attachment_max_size_equals_autumns_cap() {
+        const AUTUMN: &str = include_str!("../../../services/autumn/src/protected_blobs.rs");
+        const DEFINITION: &str = "pub const MAX_PROTECTED_BLOB_PLAINTEXT: u64 = ";
+
+        let found: Vec<&str> = AUTUMN
+            .lines()
+            .filter_map(|line| line.strip_prefix(DEFINITION))
+            .collect();
+        assert_eq!(
+            found.len(),
+            1,
+            "autumn's protected_blobs.rs has no single line starting with {DEFINITION:?}"
+        );
+
+        let cap: u64 = found[0]
+            .strip_suffix(';')
+            .expect("autumn's cap is defined on one line")
+            .split('*')
+            .map(|factor| {
+                factor
+                    .trim()
+                    .replace('_', "")
+                    .parse::<u64>()
+                    .unwrap_or_else(|error| panic!("autumn's cap {:?}: {error}", found[0]))
+            })
+            .product();
+
+        assert_eq!(super::PROTECTED_ATTACHMENT_MAX_SIZE, cap);
     }
 
     /// The node's own config with every Prot switch on and a valid sale

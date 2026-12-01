@@ -312,16 +312,9 @@ pub const MAX_FILES_PER_PROTECTED_MESSAGE: usize = 5;
 /// duplicates. An empty list is refused: a message without files omits
 /// the field, so "has files" has one encoding.
 ///
-/// Too many entries is `TooManyAttachments`; every other fault is
-/// `ProtectedFieldRefused`.
+/// Every fault is `ProtectedBlobInvalid`, the answer a claim miss gets too.
 fn validate_blob_ids_shape(blob_ids: &[String]) -> Result<()> {
-    if blob_ids.len() > MAX_FILES_PER_PROTECTED_MESSAGE {
-        return Err(create_error!(TooManyAttachments {
-            max: MAX_FILES_PER_PROTECTED_MESSAGE,
-        }));
-    }
-
-    let well_formed = !blob_ids.is_empty()
+    let well_formed = (1..=MAX_FILES_PER_PROTECTED_MESSAGE).contains(&blob_ids.len())
         && blob_ids.iter().all(|id| is_valid_client_message_id(id))
         && blob_ids
             .iter()
@@ -329,7 +322,7 @@ fn validate_blob_ids_shape(blob_ids: &[String]) -> Result<()> {
             .all(|(index, id)| !blob_ids[..index].contains(id));
 
     if !well_formed {
-        return Err(protected_field_refused("blob_ids"));
+        return Err(create_error!(ProtectedBlobInvalid));
     }
 
     Ok(())
@@ -365,30 +358,15 @@ fn validate_protected_ciphertext(
 /// Field names match `DataMessageSend`; any plaintext-bearing field that is
 /// present (even empty) is refused, as the route does.
 ///
-/// This form takes no files: a present `blob_ids` is refused on every
-/// channel. A caller that has read `[features.protected_channels]
-/// attachments` uses [`validate_protected_send_with`].
+/// `blob_ids` (S3) belongs to a protected channel only. There it must pass
+/// the shape check, and the message still needs its ciphertext. No flag is
+/// read here: `[features.protected_channels] attachments` gates the upload
+/// and fetch routes, never a send (design 7.1 "S3").
 pub fn validate_protected_send(
     channel_protected: bool,
     author: &MessageAuthor<'_>,
     data: &DataMessageSend,
     resolved_attachments: bool,
-) -> Result<()> {
-    validate_protected_send_with(channel_protected, author, data, resolved_attachments, false)
-}
-
-/// [`validate_protected_send`] with the S3 rollout gate passed in:
-/// `attachments_enabled` is `[features.protected_channels] attachments`.
-///
-/// `blob_ids` belongs to a protected channel only (design 2.6 "S3"). There
-/// it is refused like any other field while the gate is off, and must pass
-/// the shape check while it is on; the message still needs its ciphertext.
-pub fn validate_protected_send_with(
-    channel_protected: bool,
-    author: &MessageAuthor<'_>,
-    data: &DataMessageSend,
-    resolved_attachments: bool,
-    attachments_enabled: bool,
 ) -> Result<()> {
     if !channel_protected {
         if data.encrypted.is_some() {
@@ -427,10 +405,6 @@ pub fn validate_protected_send_with(
     }
 
     if let Some(blob_ids) = &data.blob_ids {
-        if !attachments_enabled {
-            return Err(protected_field_refused("blob_ids"));
-        }
-
         validate_blob_ids_shape(blob_ids)?;
     }
 
@@ -836,12 +810,11 @@ impl Message {
         // stale snapshot, so the authoritative check is the driver's
         // `insert_message`, which re-reads the channel.
         let channel_protected = channel.is_protected();
-        validate_protected_send_with(
+        validate_protected_send(
             channel_protected,
             &author,
             &data,
             resolved_attachments.is_some(),
-            config.features.protected_channels.attachments,
         )?;
 
         // A repeated cid on a protected send gets `DuplicateNonce`, the same
@@ -1229,8 +1202,8 @@ impl Message {
     /// `crosspost`, which carry server-readable content.
     ///
     /// `blob_ids` (S3) is refused outside a protected channel and must pass
-    /// the shape check inside one. The rollout gate is not read here: it is
-    /// the send path's (`validate_protected_send_with`).
+    /// the shape check inside one. No rollout flag is read, here or on the
+    /// send path.
     ///
     /// Both drivers' `insert_message` call this against a channel read made
     /// immediately before the write, so every insert path is covered.
@@ -2222,11 +2195,12 @@ impl Message {
 
         // Cascade: a protected message's files are marked Deleted BEFORE the
         // row goes, so a crash in between leaves marked blobs and never a
-        // live blob whose message is gone. The reconciler removes the
-        // objects. Gated on the field to keep ordinary deletes query-free.
+        // live blob whose message is gone (a held blob stays live). The
+        // reconciler removes the objects. Gated on the field to keep
+        // ordinary deletes query-free.
         if self.blob_ids.is_some() {
-            db.mark_protected_blobs_deleted_for_message(
-                &self.id,
+            db.mark_protected_blobs_deleted_for_messages(
+                std::slice::from_ref(&self.id),
                 crate::ProtectedBlobDeletedReason::MessageGone,
             )
             .await?;
@@ -2253,11 +2227,17 @@ impl Message {
             .collect::<Vec<Message>>();
 
         // Cascade: the files of the messages that carry any are marked
-        // Deleted BEFORE the rows go (see `Message::delete`). The rows are
-        // already in hand, so only those messages cost a write.
-        for message in messages.iter().filter(|msg| msg.blob_ids.is_some()) {
-            db.mark_protected_blobs_deleted_for_message(
-                &message.id,
+        // Deleted BEFORE the rows go (see `Message::delete`), in one call
+        // for the whole batch. The rows are already in hand, so a batch
+        // without files costs no write.
+        let ids_with_blobs = messages
+            .iter()
+            .filter(|msg| msg.blob_ids.is_some())
+            .map(|msg| msg.id.clone())
+            .collect::<Vec<String>>();
+        if !ids_with_blobs.is_empty() {
+            db.mark_protected_blobs_deleted_for_messages(
+                &ids_with_blobs,
                 crate::ProtectedBlobDeletedReason::MessageGone,
             )
             .await?;
@@ -4261,15 +4241,6 @@ mod encrypted_payload_tests {
         serde_json::from_value(body).expect("request body")
     }
 
-    fn assert_too_many_files(result: Result<()>) {
-        let error = result.expect_err("must be refused");
-        assert!(
-            matches!(error.error_type, ErrorType::TooManyAttachments { max: 5 }),
-            "expected TooManyAttachments {{ max: 5 }}, got {:?}",
-            error.error_type
-        );
-    }
-
     /// S3 D-7: a message carries one to five files
     #[test]
     fn blob_ids_shape_accepts_one_to_five_and_refuses_six() {
@@ -4278,21 +4249,25 @@ mod encrypted_payload_tests {
                 .unwrap_or_else(|e| panic!("{count} ids must be accepted: {e:?}"));
         }
 
-        assert_too_many_files(validate_blob_ids_shape(&blob_ids(6)));
-        assert_too_many_files(validate_blob_ids_shape(&blob_ids(7)));
+        for count in [6, 7] {
+            assert_blob_invalid(
+                validate_blob_ids_shape(&blob_ids(count)),
+                &format!("{count} ids"),
+            );
+        }
     }
 
     #[test]
     fn blob_ids_shape_refuses_empty_duplicate_and_malformed_lists() {
         // A message without files omits the field
-        assert_field_refused(validate_blob_ids_shape(&[]), "blob_ids");
+        assert_blob_invalid(validate_blob_ids_shape(&[]), "an empty list");
 
         let mut duplicate = blob_ids(3);
         duplicate.push(duplicate[0].clone());
-        assert_field_refused(validate_blob_ids_shape(&duplicate), "blob_ids");
-        assert_field_refused(
+        assert_blob_invalid(validate_blob_ids_shape(&duplicate), "a duplicate");
+        assert_blob_invalid(
             validate_blob_ids_shape(&[blob_ids(1), blob_ids(1)].concat()),
-            "blob_ids",
+            "one id twice",
         );
 
         for bad in [
@@ -4304,12 +4279,12 @@ mod encrypted_payload_tests {
             "8ZZZZZZZZZZZZZZZZZZZZZZZZZ",
             "",
         ] {
-            assert_field_refused(validate_blob_ids_shape(&[bad.to_string()]), "blob_ids");
+            assert_blob_invalid(validate_blob_ids_shape(&[bad.to_string()]), bad);
 
             // One bad id among good ones refuses the list
             let mut list = blob_ids(2);
             list.push(bad.to_string());
-            assert_field_refused(validate_blob_ids_shape(&list), "blob_ids");
+            assert_blob_invalid(validate_blob_ids_shape(&list), bad);
         }
     }
 
@@ -4347,13 +4322,13 @@ mod encrypted_payload_tests {
 
         let mut message = protected_message();
         message.blob_ids = Some(blob_ids(6));
-        assert_too_many_files(message.validate_protected_shape(true));
+        assert_blob_invalid(message.validate_protected_shape(true), "six files");
 
         message.blob_ids = Some(vec![]);
-        assert_field_refused(message.validate_protected_shape(true), "blob_ids");
+        assert_blob_invalid(message.validate_protected_shape(true), "an empty list");
 
         message.blob_ids = Some(vec!["not-a-ulid".to_string()]);
-        assert_field_refused(message.validate_protected_shape(true), "blob_ids");
+        assert_blob_invalid(message.validate_protected_shape(true), "not a ulid");
 
         let plain = Message {
             content: Some("hi".to_string()),
@@ -4363,77 +4338,52 @@ mod encrypted_payload_tests {
         assert_field_refused(plain.validate_protected_shape(false), "blob_ids");
     }
 
-    /// `[features.protected_channels] attachments` gates files on a protected
-    /// send: off, `blob_ids` is one more refused field; on, it must pass the
-    /// shape check. Either way the message still needs its ciphertext.
+    /// Files on a protected send must pass the shape check, after the fields
+    /// the allowlist refuses; the message still needs its ciphertext
     #[tokio::test]
-    async fn protected_send_takes_blob_ids_only_with_the_attachments_flag() {
+    async fn protected_send_takes_well_formed_blob_ids_beside_ciphertext() {
         let model_author = user("01HZXBBBBBBBBBBBBBBBBBBBBB").into_self(true).await;
         let author = MessageAuthor::User(&model_author);
-        let data = send_data(files_body(&blob_ids(5)));
+        let check = |body: serde_json::Value| {
+            validate_protected_send(true, &author, &send_data(body), false)
+        };
 
-        assert_field_refused(
-            validate_protected_send_with(true, &author, &data, false, false),
-            "blob_ids",
-        );
-        // The form without the flag takes no files
-        assert_field_refused(
-            validate_protected_send(true, &author, &data, false),
-            "blob_ids",
-        );
-        validate_protected_send_with(true, &author, &data, false, true)
-            .expect("five files with the flag on");
-
-        // A send without files does not depend on the flag
-        let text_only = send_data(ciphertext_body(&Ulid::new().to_string(), None));
-        for enabled in [false, true] {
-            validate_protected_send_with(true, &author, &text_only, false, enabled)
-                .expect("ciphertext only");
+        for count in [1, 5] {
+            check(files_body(&blob_ids(count)))
+                .unwrap_or_else(|e| panic!("{count} files must be accepted: {e:?}"));
         }
-
-        // The gate answers before the shape check
-        let six = send_data(files_body(&blob_ids(6)));
-        assert_field_refused(
-            validate_protected_send_with(true, &author, &six, false, false),
-            "blob_ids",
-        );
-        assert_too_many_files(validate_protected_send_with(
-            true, &author, &six, false, true,
-        ));
+        check(ciphertext_body(&Ulid::new().to_string(), None)).expect("ciphertext only");
 
         let mut duplicate = blob_ids(2);
         duplicate.push(duplicate[0].clone());
-        for bad in [vec![], duplicate, vec!["not-a-ulid".to_string()]] {
-            assert_field_refused(
-                validate_protected_send_with(
-                    true,
-                    &author,
-                    &send_data(files_body(&bad)),
-                    false,
-                    true,
-                ),
-                "blob_ids",
-            );
+        for (case, bad) in [
+            ("an empty list", vec![]),
+            ("six files", blob_ids(6)),
+            ("a duplicate", duplicate),
+            ("not a ulid", vec!["not-a-ulid".to_string()]),
+        ] {
+            assert_blob_invalid(check(files_body(&bad)), case);
+
+            // The fields the allowlist refuses answer first
+            let mut body = files_body(&bad);
+            body["content"] = serde_json::json!("x");
+            assert_field_refused(check(body), "content");
         }
 
         // No empty-message exception: files do not stand in for ciphertext
         let mut body = files_body(&blob_ids(1));
         body.as_object_mut().unwrap().remove("encrypted");
-        let error = validate_protected_send_with(true, &author, &send_data(body), false, true)
-            .expect_err("files without ciphertext");
+        let error = check(body).expect_err("files without ciphertext");
         assert!(matches!(error.error_type, ErrorType::ChannelProtected));
 
         // A plaintext attachment is still refused beside them
         let mut body = files_body(&blob_ids(1));
         body["attachments"] = serde_json::json!(["01JA0000000000000000000F01"]);
-        assert_field_refused(
-            validate_protected_send_with(true, &author, &send_data(body), false, true),
-            "attachments",
-        );
+        assert_field_refused(check(body), "attachments");
     }
 
     /// Outside a protected channel `blob_ids` is refused as `encrypted` is,
-    /// whatever the flag says, and the send path stores nothing
+    /// well formed or not, and the send path stores nothing
     #[tokio::test]
     async fn blob_ids_outside_a_protected_channel_are_refused() {
         database_test!(|db| async move {
@@ -4451,22 +4401,18 @@ mod encrypted_payload_tests {
                 })
             };
 
-            for enabled in [false, true] {
-                assert_field_refused(
-                    validate_protected_send_with(
-                        false,
-                        &author,
-                        &send_data(body()),
-                        false,
-                        enabled,
-                    ),
-                    "blob_ids",
-                );
-            }
             assert_field_refused(
                 validate_protected_send(false, &author, &send_data(body()), false),
                 "blob_ids",
             );
+            for bad in [vec![], blob_ids(6), vec!["not-a-ulid".to_string()]] {
+                let mut body = body();
+                body["blob_ids"] = serde_json::json!(bad);
+                assert_field_refused(
+                    validate_protected_send(false, &author, &send_data(body), false),
+                    "blob_ids",
+                );
+            }
 
             assert_field_refused(
                 send_from_api(&db, &open, &sender, body())
@@ -4489,54 +4435,50 @@ mod encrypted_payload_tests {
         });
     }
 
-    /// `create_from_api` reads the flag from the config. The suite runs with
-    /// the test config (off); run it once more with
-    /// `REVOLT__FEATURES__PROTECTED_CHANNELS__ATTACHMENTS=true` for the on
-    /// side, where the ids are copied onto the message unless the blob claim
-    /// refuses them.
+    /// The send path reads no flag: with `[features.protected_channels]
+    /// attachments` off (the test config) a file uploaded before is claimed,
+    /// and an unknown id or a malformed list is `ProtectedBlobInvalid`
     #[tokio::test]
-    async fn protected_send_path_reads_the_attachments_flag() {
+    async fn protected_send_path_ignores_the_attachments_flag() {
         database_test!(|db| async move {
-            let enabled = config().await.features.protected_channels.attachments;
+            assert!(
+                !config().await.features.protected_channels.attachments,
+                "this test needs the flag off"
+            );
             let channel = text_channel(PROTECTED_CHANNEL, true);
             db.insert_channel(&channel)
                 .await
                 .expect("protected channel");
-            let sender = user("01HZXBBBBBBBBBBBBBBBBBBBBB");
+            let sender = user(FILES_AUTHOR);
+            let blob = own_blob(&db).await;
 
-            let ids = blob_ids(2);
-            let result = send_from_api(&db, &channel, &sender, files_body(&ids)).await;
-            if enabled {
-                match result {
-                    Ok(sent) => {
-                        assert_eq!(sent.blob_ids, Some(ids.clone()));
-                        let stored = db.fetch_message(&sent.id).await.expect("stored");
-                        assert_eq!(stored.blob_ids, Some(ids));
-                    }
-                    Err(error) => assert!(
-                        !matches!(error.error_type, ErrorType::ProtectedFieldRefused { .. }),
-                        "flag on: {:?}",
-                        error.error_type
-                    ),
-                }
-            } else {
-                assert_field_refused(result.map(|_| ()), "blob_ids");
-                assert!(db
-                    .fetch_messages(channel_query(PROTECTED_CHANNEL))
-                    .await
-                    .expect("channel messages")
-                    .is_empty());
+            for (case, ids) in [
+                ("an unknown id", blob_ids(1)),
+                ("an unknown id beside a good one", {
+                    let mut ids = blob_ids(1);
+                    ids.push(blob.clone());
+                    ids
+                }),
+                ("an empty list", vec![]),
+                ("six ids", blob_ids(6)),
+            ] {
+                let result = send_from_api(&db, &channel, &sender, files_body(&ids)).await;
+                assert_blob_invalid(result.map(|_| ()), case);
             }
-
-            // Six files never go through, flag on or off
-            let result = send_from_api(&db, &channel, &sender, files_body(&blob_ids(6)))
+            assert!(db
+                .fetch_messages(channel_query(PROTECTED_CHANNEL))
                 .await
-                .map(|_| ());
-            if enabled {
-                assert_too_many_files(result);
-            } else {
-                assert_field_refused(result, "blob_ids");
-            }
+                .expect("channel messages")
+                .is_empty());
+            assert_blob_unclaimed(&db, &blob).await;
+
+            let ids = vec![blob];
+            let sent = send_from_api(&db, &channel, &sender, files_body(&ids))
+                .await
+                .expect("a send with an uploaded file");
+            let stored = db.fetch_message(&sent.id).await.expect("stored");
+            assert_eq!(stored.blob_ids, Some(ids.clone()));
+            assert_blob_attached(&db, PROTECTED_CHANNEL, &ids[0], &sent.id).await;
         });
     }
 
@@ -4561,7 +4503,7 @@ mod encrypted_payload_tests {
             let mut too_many = protected_message();
             too_many.id = "01JA0000000000000000000P11".to_string();
             too_many.blob_ids = Some(blob_ids(6));
-            assert_too_many_files(db.insert_message(&too_many).await);
+            assert_blob_invalid(db.insert_message(&too_many).await, "six files");
             assert!(db.fetch_message(&too_many.id).await.is_err());
 
             let mut duplicate = blob_ids(2);
@@ -4574,7 +4516,7 @@ mod encrypted_payload_tests {
                 let mut row = protected_message();
                 row.id = id.to_string();
                 row.blob_ids = Some(bad);
-                assert_field_refused(db.insert_message(&row).await, "blob_ids");
+                assert_blob_invalid(db.insert_message(&row).await, id);
                 assert!(db.fetch_message(id).await.is_err());
             }
         });
@@ -4775,6 +4717,31 @@ mod encrypted_payload_tests {
             Some(crate::ProtectedBlobDeletedReason::MessageGone),
             "blob {id}"
         );
+    }
+
+    /// S9 sets `held`; there is no driver method for it yet, so write it
+    /// directly
+    async fn hold_blob(db: &Database, id: &str) {
+        match db {
+            Database::Reference(reference) => {
+                reference
+                    .protected_channel_blobs
+                    .lock()
+                    .await
+                    .get_mut(id)
+                    .expect("blob row")
+                    .held = true;
+            }
+            #[cfg(feature = "mongodb")]
+            Database::MongoDb(mongo) => {
+                let result = mongo
+                    .col::<bson::Document>("protected_channel_blobs")
+                    .update_one(doc! { "_id": id }, doc! { "$set": { "held": true } })
+                    .await
+                    .expect("hold the blob");
+                assert_eq!(result.matched_count, 1);
+            }
+        }
     }
 
     async fn used_bytes(db: &Database, channel_id: &str) -> i64 {
@@ -5071,8 +5038,8 @@ mod encrypted_payload_tests {
 
             // Already marked (a delete that crashed after its mark): the
             // retry marks nothing twice and removes the row
-            db.mark_protected_blobs_deleted_for_message(
-                &kept.id,
+            db.mark_protected_blobs_deleted_for_messages(
+                std::slice::from_ref(&kept.id),
                 crate::ProtectedBlobDeletedReason::MessageGone,
             )
             .await
@@ -5125,8 +5092,8 @@ mod encrypted_payload_tests {
                 db.insert_message(message).await.expect("message");
             }
             // Marked ahead of the delete: left as it is
-            db.mark_protected_blobs_deleted_for_message(
-                &second.id,
+            db.mark_protected_blobs_deleted_for_messages(
+                std::slice::from_ref(&second.id),
                 crate::ProtectedBlobDeletedReason::MessageGone,
             )
             .await
@@ -5161,6 +5128,64 @@ mod encrypted_payload_tests {
                 .expect("another channel's message");
             assert_blob_attached(&db, FILES_OTHER_CHANNEL, &foreign_blob, &foreign.id).await;
             assert_eq!(used_bytes(&db, FILES_OTHER_CHANNEL).await, FILE_SIZE);
+        });
+    }
+
+    /// A held blob outlives its message: the delete goes through, the held
+    /// blob stays `Attached` and counted, the unheld one beside it is marked
+    #[tokio::test]
+    async fn delete_leaves_a_held_blob_attached() {
+        database_test!(|db| async move {
+            db.insert_channel(&text_channel(PROTECTED_CHANNEL, true))
+                .await
+                .expect("protected channel");
+
+            let held = own_blob(&db).await;
+            let unheld = own_blob(&db).await;
+            let message = files_message(&[held.clone(), unheld.clone()]);
+            db.insert_message(&message).await.expect("with files");
+            hold_blob(&db, &held).await;
+            assert_eq!(used_bytes(&db, PROTECTED_CHANNEL).await, 2 * FILE_SIZE);
+
+            message.clone().delete(&db).await.expect("delete");
+            assert!(db.fetch_message(&message.id).await.is_err());
+            assert_blob_attached(&db, PROTECTED_CHANNEL, &held, &message.id).await;
+            assert_blob_message_gone(&db, PROTECTED_CHANNEL, &unheld).await;
+            assert_eq!(used_bytes(&db, PROTECTED_CHANNEL).await, FILE_SIZE);
+        });
+    }
+
+    /// The same for a bulk delete
+    #[tokio::test]
+    async fn bulk_delete_leaves_a_held_blob_attached() {
+        database_test!(|db| async move {
+            db.insert_channel(&text_channel(PROTECTED_CHANNEL, true))
+                .await
+                .expect("protected channel");
+
+            let held = own_blob(&db).await;
+            let first = files_message(std::slice::from_ref(&held));
+            let unheld = own_blob(&db).await;
+            let second = files_message(std::slice::from_ref(&unheld));
+            for message in [&first, &second] {
+                db.insert_message(message).await.expect("with files");
+            }
+            hold_blob(&db, &held).await;
+
+            Message::bulk_delete(
+                &db,
+                PROTECTED_CHANNEL,
+                vec![first.id.clone(), second.id.clone()],
+            )
+            .await
+            .expect("bulk delete");
+
+            for message in [&first, &second] {
+                assert!(db.fetch_message(&message.id).await.is_err());
+            }
+            assert_blob_attached(&db, PROTECTED_CHANNEL, &held, &first.id).await;
+            assert_blob_message_gone(&db, PROTECTED_CHANNEL, &unheld).await;
+            assert_eq!(used_bytes(&db, PROTECTED_CHANNEL).await, FILE_SIZE);
         });
     }
 

@@ -3562,7 +3562,6 @@ impl AbstractProtTanks for MongoDb {
 
     async fn purge_protected_channel_content(&self, channel_id: &str) -> Result<ProtPurgeCounts> {
         use crate::{AbstractProtectedChannelBlobs, ProtectedBlobDeletedReason};
-        const BLOBS: &str = "protected_channel_blobs";
 
         // NOT a transaction (a channel can hold 10^5 messages); idempotent.
         // Only behind a Deleted tombstone: a purge never touches a channel
@@ -3581,22 +3580,18 @@ impl AbstractProtTanks for MongoDb {
             return Err(create_error!(InvalidOperation));
         }
 
-        // The blobs go before the messages (S3): a purge cut short leaves
-        // marked blobs for the reconciler, never live ones whose messages
-        // are gone. The mark is idempotent, so a re-run marks nothing twice.
-        // It answers no count: the rows it will move (live, not held) are
-        // counted just before it.
-        let blobs = self
-            .col::<Document>(BLOBS)
-            .count_documents(doc! {
-                "channel_id": channel_id,
-                "state": { "$in": ["Reserved", "Uploaded", "Attached"] },
-                "held": { "$ne": true }
-            })
-            .await
-            .map_err(|_| create_database_error!("count_documents", BLOBS))?;
+        // The blobs go before the messages (S3), so a purge cut short has
+        // already queued their objects. The mark is idempotent: a re-run
+        // marks nothing twice. Held rows are skipped and keep counting, and
+        // the storage record stays (it moves only by the bytes released).
+        // A send already past its checks can still commit after the mark:
+        // before the message delete its blob stays live with its message
+        // gone, after it blob and message both stay. Such a late send is
+        // left to the next purge pass or to the reconciler, which must also
+        // treat a missing channel and a Deleted entitlement as gone.
         let reason = ProtectedBlobDeletedReason::Purged;
-        self.mark_protected_blobs_deleted_for_channel(channel_id, reason)
+        let blobs = self
+            .mark_protected_blobs_deleted_for_channel(channel_id, reason)
             .await?;
 
         let messages = self

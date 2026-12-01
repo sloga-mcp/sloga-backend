@@ -366,5 +366,16 @@ pub trait AbstractProtectedChannels: Sync + Send {
     /// group rows are deleted, not only closed (C7, W2 audit): the channel
     /// goes with this cascade and its Text group ids derive from its id, so
     /// no row is ever read again.
+    ///
+    /// S3: once that cascade is committed, and outside it, the channel's
+    /// live, unheld blobs are marked `Deleted { ChannelDeleted }` (paged: a
+    /// channel can hold more rows than one transaction should). After, not
+    /// before: the cascade can fail and leave the channel in place, whose
+    /// files must then still be there; and from the commit on no new upload
+    /// is admitted for want of the entitlement, so the mark sees every blob
+    /// but those of a request already past its checks, which the reconciler
+    /// collects. A mark that fails is an error, so the caller keeps the
+    /// channel and the retry marks the rest. Held rows and the storage
+    /// record are kept.
     async fn delete_protected_channel_data(&self, channel_id: &str) -> Result<()>;
 }

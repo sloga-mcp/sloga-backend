@@ -807,6 +807,8 @@ impl AbstractProtectedChannels for ReferenceDb {
     }
 
     async fn delete_protected_channel_data(&self, channel_id: &str) -> Result<()> {
+        use crate::{AbstractProtectedChannelBlobs, ProtectedBlobDeletedReason};
+
         let mut entitlements = self.channel_entitlements.lock().await;
         let mut seat_lists = self.channel_seat_lists.lock().await;
         let mut seats = self.channel_seats.lock().await;
@@ -844,6 +846,12 @@ impl AbstractProtectedChannels for ReferenceDb {
             intents,
         ));
         self.history_wipe_leases.lock().await.remove(channel_id);
+
+        // S3: after the cascade, as on Mongo, and with no map held (the mark
+        // takes its own locks)
+        let reason = ProtectedBlobDeletedReason::ChannelDeleted;
+        self.mark_protected_blobs_deleted_for_channel(channel_id, reason)
+            .await?;
         Ok(())
     }
 }

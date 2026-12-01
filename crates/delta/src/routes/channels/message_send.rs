@@ -8,7 +8,7 @@ use revolt_database::{
     util::antispam, util::e2ee_only, util::idempotency::IdempotencyKey, util::reference::Reference,
     Database, User,
 };
-use revolt_database::{validate_protected_send_with, MlsGroupKind, Session};
+use revolt_database::{validate_protected_send, MlsGroupKind, Session};
 use revolt_database::{Channel, Interactions, Message, Referral, ReferralActivity, AMQP};
 use revolt_models::v0;
 use revolt_permissions::PermissionQuery;
@@ -316,7 +316,9 @@ async fn check_protected_send(
     crate::util::prot_gate::refuse_if_tank_frozen(db, channel, channel).await?;
 
     // 1. No `Idempotency-Key` (3.10: the message `nonce` is the replay key),
-    // then the one allowlist and the payload's structure (2.6)
+    // then the one allowlist and the payload's structure (2.6). `blob_ids`
+    // (S3) pass it whatever `attachments` says: that flag gates uploads and
+    // fetches, never a send (7.1 "S3")
     if idempotency_header.present {
         return Err(create_error!(ProtectedFieldRefused {
             field: "idempotency-key".to_string()
@@ -324,15 +326,7 @@ async fn check_protected_send(
     }
 
     let author: v0::User = user.clone().into(db, Some(user)).await;
-    // `blob_ids` (S3) passes the allowlist only while the rollout gate is on
-    let attachments_enabled = config().await.features.protected_channels.attachments;
-    validate_protected_send_with(
-        true,
-        &v0::MessageAuthor::User(&author),
-        data,
-        false,
-        attachments_enabled,
-    )?;
+    validate_protected_send(true, &v0::MessageAuthor::User(&author), data, false)?;
     let Some(encrypted) = &data.encrypted else {
         // Unreachable: the allowlist refuses a send without a payload
         return Err(create_error!(ChannelProtected));
@@ -3383,14 +3377,27 @@ mod protected_tests {
         );
     }
 
-    // S3 channel files (`blob_ids`). The rollout gate is
-    // `[features.protected_channels] attachments`, off in the test config.
+    // S3 channel files (`blob_ids`). The send does not read
+    // `[features.protected_channels] attachments`, which is off in the test
+    // config; one test pins each side. Run them under both
+    // `TEST_DB=REFERENCE` and `TEST_DB=MONGODB`.
 
     async fn attachments_on() {
         revolt_config::overwrite_config(|settings| {
             settings.features.protected_channels.attachments = true;
         })
         .await;
+    }
+
+    async fn assert_attachments_off() {
+        assert!(
+            !revolt_config::config()
+                .await
+                .features
+                .protected_channels
+                .attachments,
+            "this test needs the attachments flag off"
+        );
     }
 
     fn with_blobs(mut body: Value, ids: &[String]) -> Value {
@@ -3440,6 +3447,24 @@ mod protected_tests {
             .await
             .expect("the upload");
         id
+    }
+
+    /// State and message of the blob row
+    async fn blob_binding(
+        harness: &TestHarness,
+        channel_id: &str,
+        id: &str,
+    ) -> (ProtectedBlobState, Option<String>) {
+        let row = harness
+            .db
+            .fetch_protected_blob(channel_id, id)
+            .await
+            .expect("the blob row");
+        (row.state, row.message_id)
+    }
+
+    fn assert_blob_invalid(answer: &(Status, Value), case: &str) {
+        assert_refused(answer, Status::BadRequest, "ProtectedBlobInvalid", case);
     }
 
     async fn deny_upload(harness: &TestHarness, channel: &Channel) {
@@ -3521,17 +3546,15 @@ mod protected_tests {
         assert_eq!(answer.1["permission"], "UploadFiles", "{case}: {}", answer.1);
     }
 
-    /// Flag on: a seated member's `blob_ids` pass every 7.3 check. The gate
-    /// alone, so this holds whatever the insert then does with the ids.
+    /// A seated member's `blob_ids` pass every 7.3 check. The gate alone, so
+    /// this holds whatever the insert then does with the ids.
     #[test]
-    fn protected_send_blob_ids_pass_the_gate_with_attachments_on() {
-        crate::util::test::rt().block_on(async {
-            attachments_on().await;
-            Box::pin(protected_send_blob_ids_pass_the_gate_with_attachments_on_case()).await
-        })
+    fn protected_send_blob_ids_pass_the_gate() {
+        crate::util::test::rt().block_on(Box::pin(protected_send_blob_ids_pass_the_gate_case()))
     }
 
-    async fn protected_send_blob_ids_pass_the_gate_with_attachments_on_case() {
+    async fn protected_send_blob_ids_pass_the_gate_case() {
+        assert_attachments_off().await;
         let f = fixture().await;
         let h = &f.harness;
         let channel = &f.protected.channel;
@@ -3549,10 +3572,13 @@ mod protected_tests {
 
         // The shape check and the rest of the allowlist still answer
         let empty = with_blobs(valid(), &[]);
-        assert_gate_refuses(
-            gate(h, &f.member, &f.member_session, channel, &empty).await,
-            "blob_ids",
-            "an empty list",
+        let error = gate(h, &f.member, &f.member_session, channel, &empty)
+            .await
+            .expect_err("an empty list");
+        assert!(
+            matches!(error.error_type, ErrorType::ProtectedBlobInvalid),
+            "an empty list: {:?}",
+            error.error_type
         );
         let mut with_content = with_blobs(valid(), &new_ids(1));
         with_content["content"] = json!("x");
@@ -3564,7 +3590,7 @@ mod protected_tests {
     }
 
     /// Flag on, through the route: a file the sending device uploaded rides
-    /// the send and is stored on the message
+    /// the send, is stored on the message and is attached to it
     #[test]
     fn protected_send_with_an_uploaded_blob_is_stored() {
         crate::util::test::rt().block_on(async {
@@ -3573,10 +3599,21 @@ mod protected_tests {
         })
     }
 
+    /// Flag off: the same, so a file uploaded before the flip still goes out
+    #[test]
+    fn protected_send_with_an_uploaded_blob_and_attachments_off_is_stored() {
+        crate::util::test::rt().block_on(async {
+            assert_attachments_off().await;
+            Box::pin(protected_send_with_an_uploaded_blob_is_stored_case()).await
+        })
+    }
+
     async fn protected_send_with_an_uploaded_blob_is_stored_case() {
         let f = fixture().await;
         let h = &f.harness;
+        let channel_id = f.protected.channel.id();
         let blob = uploaded_blob(h, &f.protected, &f.member_device).await;
+        let spare = uploaded_blob(h, &f.protected, &f.member_device).await;
         let body = with_blobs(
             encrypted_send(f.member_device.encrypted_payload(&f.group)),
             std::slice::from_ref(&blob),
@@ -3585,7 +3622,7 @@ mod protected_tests {
         let answer = send(
             h,
             session_auth(&f.member_session),
-            f.protected.channel.id(),
+            channel_id,
             &body,
             false,
         )
@@ -3596,78 +3633,137 @@ mod protected_tests {
                 .await
                 .expect("the stored message");
         assert!(message.encrypted.is_some());
-        assert_eq!(message.blob_ids, Some(vec![blob]));
+        assert_eq!(message.blob_ids, Some(vec![blob.clone()]));
+        assert_eq!(
+            blob_binding(h, channel_id, &blob).await,
+            (ProtectedBlobState::Attached, Some(message.id))
+        );
+        // A file the message does not name stays free
+        assert_eq!(
+            blob_binding(h, channel_id, &spare).await,
+            (ProtectedBlobState::Uploaded, None)
+        );
     }
 
-    /// Flag off: `blob_ids` is refused at the allowlist (step 1), before the
-    /// seat and before the files permission, and nothing is stored
+    /// Flag off, through the route: a claim miss and a malformed list are
+    /// both `ProtectedBlobInvalid`. Nothing is stored and a good file named
+    /// beside an unknown one stays free.
     #[test]
-    fn protected_send_blob_ids_refused_with_attachments_off() {
+    fn protected_send_claim_miss_is_refused_and_stores_nothing() {
         crate::util::test::rt().block_on(Box::pin(
-            protected_send_blob_ids_refused_with_attachments_off_case(),
+            protected_send_claim_miss_is_refused_and_stores_nothing_case(),
         ))
     }
 
-    async fn protected_send_blob_ids_refused_with_attachments_off_case() {
+    async fn protected_send_claim_miss_is_refused_and_stores_nothing_case() {
+        assert_attachments_off().await;
         let f = fixture().await;
         let h = &f.harness;
         let channel_id = f.protected.channel.id();
         let member = session_auth(&f.member_session);
-        let blob = uploaded_blob(h, &f.protected, &f.member_device).await;
-        let ids = std::slice::from_ref(&blob);
-        let body = with_blobs(
-            encrypted_send(f.member_device.encrypted_payload(&f.group)),
-            ids,
-        );
+        let good = uploaded_blob(h, &f.protected, &f.member_device).await;
+        let others = uploaded_blob(h, &f.protected, &f.protected.owner_device).await;
 
-        assert_gate_refuses(
-            gate(h, &f.member, &f.member_session, &f.protected.channel, &body).await,
-            "blob_ids",
-            "the gate",
-        );
-        assert_field(
-            &send(h, member.clone(), channel_id, &body, false).await,
-            "blob_ids",
-            "a seated member",
-        );
+        for (case, ids) in [
+            ("an unknown id", new_ids(1)),
+            (
+                "an unknown id beside a good one",
+                vec![good.clone(), Ulid::new().to_string()],
+            ),
+            ("another user's file", vec![others.clone()]),
+            ("an empty list", vec![]),
+            ("six ids", new_ids(6)),
+            ("a duplicate", vec![good.clone(), good.clone()]),
+            ("not a ulid", vec!["not-a-ulid".to_string()]),
+        ] {
+            let body = with_blobs(
+                encrypted_send(f.member_device.encrypted_payload(&f.group)),
+                &ids,
+            );
+            assert_blob_invalid(
+                &send(h, member.clone(), channel_id, &body, false).await,
+                case,
+            );
+        }
 
-        // Before the seat
-        let unseated = with_blobs(
-            encrypted_send(f.outsider_device.encrypted_payload(&f.group)),
-            ids,
-        );
-        assert_field(
+        assert_eq!(stored_in(h, channel_id).await, 0);
+        for blob in [&good, &others] {
+            assert_eq!(
+                blob_binding(h, channel_id, blob).await,
+                (ProtectedBlobState::Uploaded, None)
+            );
+        }
+    }
+
+    /// A claim miss comes after the cid was used up (7.3 step 8), so a retry
+    /// under the same cid answers `DuplicateNonce` even with a good list, and
+    /// a send after `ProtectedBlobInvalid` needs a new cid. A malformed list
+    /// is refused before that and leaves its cid free, but the answer is the
+    /// same, so the client rule is always a new cid.
+    #[test]
+    fn protected_send_claim_miss_uses_up_the_cid() {
+        crate::util::test::rt()
+            .block_on(Box::pin(protected_send_claim_miss_uses_up_the_cid_case()))
+    }
+
+    async fn protected_send_claim_miss_uses_up_the_cid_case() {
+        let f = fixture().await;
+        let h = &f.harness;
+        let channel_id = f.protected.channel.id();
+        let member = session_auth(&f.member_session);
+        let good = uploaded_blob(h, &f.protected, &f.member_device).await;
+        let attempt = |cid: &str, ids: &[String]| {
+            let payload = f.member_device.encrypted_payload(&f.group);
+            with_blobs(json!({ "nonce": cid, "encrypted": payload }), ids)
+        };
+
+        let cid = Ulid::new().to_string();
+        assert_blob_invalid(
             &send(
                 h,
-                session_auth(&f.outsider_session),
+                member.clone(),
                 channel_id,
-                &unseated,
+                &attempt(&cid, &new_ids(1)),
                 false,
             )
             .await,
-            "blob_ids",
-            "unseated",
+            "a claim miss",
         );
-
-        // Before the files permission
-        deny_upload(h, &f.protected.channel).await;
-        assert_field(
-            &send(h, member, channel_id, &body, false).await,
-            "blob_ids",
-            "no UploadFiles",
+        let ids = std::slice::from_ref(&good);
+        assert_refused(
+            &send(h, member.clone(), channel_id, &attempt(&cid, ids), false).await,
+            Status::Conflict,
+            "DuplicateNonce",
+            "the same cid with a good file",
         );
-
         assert_eq!(stored_in(h, channel_id).await, 0);
+        assert_eq!(
+            blob_binding(h, channel_id, &good).await,
+            (ProtectedBlobState::Uploaded, None)
+        );
+
+        let fresh = Ulid::new().to_string();
+        assert_blob_invalid(
+            &send(h, member.clone(), channel_id, &attempt(&fresh, &[]), false).await,
+            "a malformed list",
+        );
+        let answer = send(h, member, channel_id, &attempt(&fresh, ids), false).await;
+        assert_sent(&answer, "a new cid with a good file");
+        let message_id = answer.1["_id"].as_str().expect("an id").to_string();
+        assert_eq!(
+            blob_binding(h, channel_id, &good).await,
+            (ProtectedBlobState::Attached, Some(message_id))
+        );
+        assert_eq!(stored_in(h, channel_id).await, 1);
     }
 
-    /// Flag on: `blob_ids` needs `UploadFiles`, checked after the protected
-    /// checks; a send without files does not need it
+    /// `blob_ids` needs `UploadFiles`, checked after the protected checks; a
+    /// send without files does not need it
     #[test]
     fn protected_send_blob_ids_need_upload_files() {
-        crate::util::test::rt().block_on(async {
-            attachments_on().await;
-            Box::pin(protected_send_blob_ids_need_upload_files_case()).await
-        })
+        crate::util::test::rt().block_on(Box::pin(
+            protected_send_blob_ids_need_upload_files_case(),
+        ))
     }
 
     async fn protected_send_blob_ids_need_upload_files_case() {
@@ -3725,6 +3821,10 @@ mod protected_tests {
             "a stale epoch without UploadFiles",
         );
         assert_eq!(stored_in(h, channel_id).await, 0);
+        assert_eq!(
+            blob_binding(h, channel_id, &blob).await,
+            (ProtectedBlobState::Uploaded, None)
+        );
 
         // Text alone needs no files permission
         assert_sent(

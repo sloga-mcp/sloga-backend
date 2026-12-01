@@ -1209,6 +1209,89 @@ mod test {
         assert_eq!(answer, baseline);
     }
 
+    /// Put `blob_ids` on a stored row through the driver: `insert_message`
+    /// refuses them outside a protected channel
+    async fn store_blob_ids(db: &Database, message_id: &str, ids: &[String]) {
+        match db {
+            Database::Reference(reference) => {
+                let mut messages = reference.messages.lock().await;
+                let message = messages.get_mut(message_id).expect("the stored message");
+                message.blob_ids = Some(ids.to_vec());
+            }
+            Database::MongoDb(mongo) => {
+                use revolt_database::mongodb::bson::{doc, Document};
+
+                let result = mongo
+                    .col::<Document>("messages")
+                    .update_one(
+                        doc! { "_id": message_id },
+                        doc! { "$set": { "blob_ids": ids.to_vec() } },
+                    )
+                    .await
+                    .expect("raw blob_ids");
+                assert_eq!(result.matched_count, 1);
+            }
+        }
+
+        let stored = db.fetch_message(message_id).await.expect("the message");
+        assert_eq!(stored.blob_ids.as_deref(), Some(ids));
+    }
+
+    /// A forward never carries the source's `blob_ids` (S3): the produced row
+    /// and the answer have none, even when a stray source row does. From a
+    /// protected channel such a row is refused like any other.
+    #[test]
+    fn forward_never_carries_blob_ids() {
+        crate::util::test::rt().block_on(Box::pin(forward_never_carries_blob_ids_case()))
+    }
+
+    async fn forward_never_carries_blob_ids_case() {
+        let harness = TestHarness::new().await;
+        let (_, session, owner) = harness.new_user().await;
+        let (server, source) = harness.new_protectable_channel(&owner).await;
+        let destination = harness.new_channel(&server).await;
+        let origin = insert_plaintext(&harness.db, &source, &owner.id).await;
+        let ids = vec![Ulid::new().to_string(), Ulid::new().to_string()];
+        store_blob_ids(&harness.db, &origin.id, &ids).await;
+
+        let answer = forward(
+            &harness,
+            &session,
+            source.id(),
+            &origin.id,
+            json!({ "destination": destination.id() }),
+        )
+        .await;
+        assert_eq!(answer.0, Status::Ok, "{:?}", answer);
+        let value = body(&answer);
+        assert!(value.get("blob_ids").is_none(), "{}", answer.1);
+        for id in &ids {
+            assert!(!answer.1.contains(id.as_str()), "{}", answer.1);
+        }
+
+        let produced = harness
+            .db
+            .fetch_message(value["_id"].as_str().expect("a message id"))
+            .await
+            .expect("the forward");
+        assert_eq!(produced.channel, destination.id());
+        assert!(produced.forwarded.is_some());
+        assert_eq!(produced.blob_ids, None);
+
+        // The same row once its channel is protected
+        set_protected(&harness.db, source.id(), true).await;
+        let answer = forward(
+            &harness,
+            &session,
+            source.id(),
+            &origin.id,
+            json!({ "destination": destination.id() }),
+        )
+        .await;
+        assert_refused_here(&answer, "a protected source with blob_ids");
+        assert_eq!(messages_in(&harness, destination.id(), &owner.id).await, 1);
+    }
+
     /// A thread under `parent`, stored directly. With the parent protected
     /// afterwards it stands for the thread `create_thread` leaves behind
     /// when its delete after a refused hold fails (W2 audit B1).

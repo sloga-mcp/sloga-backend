@@ -8,10 +8,16 @@
 //! `UnknownTransactionCommitResult` at most `MAX_COMMIT_ATTEMPTS` times. The
 //! retry rules are those of `protected_channels/ops/mongodb.rs`.
 //!
-//! Every such transaction writes the channel's storage document, so two
-//! writers on one channel always write a common document and one of them
-//! is retried and then reads the other's result: racing reservations
-//! cannot both pass the allowance or the share check.
+//! Every transaction that moves bytes (reserve, upload, release) writes the
+//! channel's storage document, so two of them on one channel always write a
+//! common document and one is retried and then reads the other's result:
+//! racing reservations cannot both pass the allowance or the share check.
+//!
+//! A claim moves no bytes and does not write it: the blob rows are what a
+//! claim shares with a rival claim or delete of the same blob, and the
+//! loser of that conflict is retried and refused.
+//!
+//! The bulk marks run one such transaction per page (`mark_deleted_paged`).
 
 use bson::{Bson, Document};
 use futures::TryStreamExt;
@@ -20,7 +26,7 @@ use mongodb::error::{TRANSIENT_TRANSACTION_ERROR, UNKNOWN_TRANSACTION_COMMIT_RES
 use mongodb::options::{ReadConcern, WriteConcern};
 use mongodb::ClientSession;
 use revolt_result::Result;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 use crate::{
     Message, MongoDb, ProtectedBlobDeletedReason, ProtectedBlobState, ProtectedChannelBlob,
@@ -29,8 +35,8 @@ use crate::{
 
 use super::{
     check_egress, check_quota, check_reservable, check_share_pct, claim_ids, egress_fits,
-    is_corrupt, recount_window, releases, single_delete_verdict, AbstractProtectedChannelBlobs,
-    Release, RECOUNT_ATTEMPTS,
+    is_corrupt, mark_page, recount_window, releases, single_delete_verdict,
+    AbstractProtectedChannelBlobs, Release, RECOUNT_ATTEMPTS,
 };
 
 static BLOBS: &str = "protected_channel_blobs";
@@ -75,21 +81,31 @@ impl From<revolt_result::Error> for TxnFail {
 }
 
 impl TxnFail {
-    /// The error a caller returns once it stops retrying this attempt (a
-    /// refusal as-is, anything else a database error). Crate-visible for a
-    /// transaction in another model that runs `mark_deleted_in_session`.
+    /// The error a caller returns once it stops retrying this attempt: a
+    /// refusal as-is and unreported, anything else a database error, which
+    /// is reported here. A conflict that a retry resolves never gets here.
+    /// Crate-visible for a transaction in another model that runs
+    /// `mark_deleted_in_session`.
     pub(crate) fn into_error(self) -> revolt_result::Error {
         match self {
             TxnFail::Refuse(error) => error,
             TxnFail::Retry {
                 operation,
                 collection,
+            } => {
+                revolt_config::capture_internal_error!(format!(
+                    "{operation} on {collection}: conflict not resolved by retries"
+                ));
+                create_database_error!(operation, collection)
             }
-            | TxnFail::Mongo {
+            TxnFail::Mongo {
+                error,
                 operation,
                 collection,
-                ..
-            } => create_database_error!(operation, collection),
+            } => {
+                capture_driver_error(operation, collection, &error);
+                create_database_error!(operation, collection)
+            }
         }
     }
 }
@@ -135,6 +151,50 @@ fn is_duplicate_key(error: &mongodb::error::Error) -> bool {
             ref write_error,
         )) if write_error.code == 11000
     )
+}
+
+/// The server's message without the key values of a duplicate key error
+/// (`... index: <name> dup key: { ... }`)
+fn without_key_values(message: &str) -> &str {
+    message
+        .split_once(" dup key")
+        .map_or(message, |(before, _)| before)
+}
+
+/// What to report of a driver error: its kind, code, message and labels. Not
+/// its `Debug` form, which carries the server's whole response document.
+pub(crate) fn error_summary(error: &mongodb::error::Error) -> String {
+    use mongodb::error::{ErrorKind, WriteFailure};
+
+    let summary = match error.kind.as_ref() {
+        ErrorKind::Write(WriteFailure::WriteError(write)) => format!(
+            "write error {}: {}",
+            write.code,
+            without_key_values(&write.message)
+        ),
+        ErrorKind::Write(WriteFailure::WriteConcernError(concern)) => format!(
+            "write concern error {} ({}): {}",
+            concern.code, concern.code_name, concern.message
+        ),
+        ErrorKind::Command(command) => format!(
+            "command error {} ({}): {}",
+            command.code,
+            command.code_name,
+            without_key_values(&command.message)
+        ),
+        kind => kind.to_string(),
+    };
+    format!("{summary}, labels {:?}", error.labels())
+}
+
+/// Report a driver error that its caller answers with a bare database error
+fn capture_driver_error(
+    operation: &'static str,
+    collection: &'static str,
+    error: &mongodb::error::Error,
+) {
+    let summary = error_summary(error);
+    revolt_config::capture_internal_error!(format!("{operation} on {collection}: {summary}"));
 }
 
 fn is_transient(error: &mongodb::error::Error) -> bool {
@@ -283,13 +343,13 @@ async fn start_transaction(db: &MongoDb) -> Result<ClientSession> {
     let mut session = db
         .start_session()
         .await
-        .map_err(|_| create_database_error!("start_session", BLOBS))?;
+        .map_err(|error| db_err("start_session", BLOBS)(error).into_error())?;
     session
         .start_transaction()
         .read_concern(ReadConcern::snapshot())
         .write_concern(WriteConcern::majority())
         .await
-        .map_err(|_| create_database_error!("start_transaction", BLOBS))?;
+        .map_err(|error| db_err("start_transaction", BLOBS)(error).into_error())?;
     Ok(session)
 }
 
@@ -315,7 +375,9 @@ macro_rules! run_transaction {
                         retry_backoff(attempt_no).await;
                         continue;
                     }
-                    Err(_) => break Err(create_database_error!("commit_transaction", BLOBS)),
+                    Err(error) => {
+                        break Err(db_err("commit_transaction", BLOBS)(error).into_error())
+                    }
                 },
                 Err(fail) => {
                     // The server may already have aborted it
@@ -452,10 +514,49 @@ async fn adjust_storage(
     Ok(())
 }
 
-/// Mark the unheld rows matching `filter` whose state is in `from` (a
-/// `$in` list of live states, e.g. `live_states()`) `Deleted { reason }`
-/// and release their bytes, inside `session`. Returns how many moved.
-/// Crate-visible so a message delete can run it inside its own transaction;
+/// What a release needs of a row
+#[derive(Deserialize)]
+struct LiveRow {
+    #[serde(rename = "_id")]
+    id: String,
+    channel_id: String,
+    state: ProtectedBlobState,
+    size: i64,
+}
+
+/// Up to `limit` rows matching `filter`, in no particular order, projected
+/// to what a release needs
+async fn find_live_rows(
+    db: &MongoDb,
+    session: &mut ClientSession,
+    filter: Document,
+    limit: u32,
+) -> Attempt<Vec<LiveRow>> {
+    // To Mongo a limit of 0 is no limit
+    if limit == 0 {
+        return Ok(Vec::new());
+    }
+    let mut cursor = db
+        .col::<LiveRow>(BLOBS)
+        .find(filter)
+        .projection(doc! { "channel_id": 1_i32, "state": 1_i32, "size": 1_i32 })
+        .limit(i64::from(limit))
+        .session(&mut *session)
+        .await
+        .map_err(db_err("find", BLOBS))?;
+
+    let mut rows = Vec::new();
+    while let Some(row) = cursor.next(&mut *session).await {
+        rows.push(row.map_err(db_err("find", BLOBS))?);
+    }
+    Ok(rows)
+}
+
+/// Mark at most `limit` of the unheld rows matching `filter` whose state is
+/// in `from` (a `$in` list of live states, e.g. `live_states()`)
+/// `Deleted { reason }` and release their bytes, inside `session`. Returns
+/// how many moved: every row it selected, or the attempt is retried.
+/// Crate-visible so another model can run it inside its own transaction;
 /// that caller aborts on any error and maps the final one with
 /// `TxnFail::into_error`.
 pub(crate) async fn mark_deleted_in_session(
@@ -464,10 +565,11 @@ pub(crate) async fn mark_deleted_in_session(
     mut filter: Document,
     from: Bson,
     reason: &ProtectedBlobDeletedReason,
+    limit: u32,
 ) -> Attempt<u64> {
     filter.insert("state", doc! { "$in": from.clone() });
     filter.insert("held", doc! { "$ne": true });
-    let rows = find_blobs(db, session, filter).await?;
+    let rows = find_live_rows(db, session, filter, limit).await?;
     if rows.is_empty() {
         return Ok(0);
     }
@@ -499,7 +601,11 @@ pub(crate) async fn mark_deleted_in_session(
         });
     }
 
-    for (channel_id, release) in releases(&rows) {
+    let released = releases(
+        rows.iter()
+            .map(|row| (row.channel_id.as_str(), &row.state, row.size)),
+    );
+    for (channel_id, release) in released {
         adjust_storage(
             db,
             session,
@@ -510,6 +616,45 @@ pub(crate) async fn mark_deleted_in_session(
         .await?;
     }
     Ok(rows.len() as u64)
+}
+
+/// Mark every live, unheld row matching `filter` `Deleted { reason }`, at
+/// most `mark_page()` rows per transaction. Returns how many moved. A
+/// conflict retries its own page only; an error leaves the earlier pages
+/// committed and the rest for the next call.
+///
+/// It ends: a committed page moved every row it selected to `Deleted`, which
+/// nothing leaves and no page selects, and a page that cannot move its rows
+/// is an error once its retries are spent. A short page selected all there
+/// was in its snapshot (an empty one included), so it is the last; going on
+/// takes a full page of rows reserved while the last one ran. Nothing is
+/// skipped: each page selects from the start, with no sort and no resume
+/// key. Held rows are read past again by every page and never selected.
+async fn mark_deleted_paged(
+    db: &MongoDb,
+    filter: Document,
+    reason: &ProtectedBlobDeletedReason,
+) -> Result<u64> {
+    let from = live_states()?;
+    let page = mark_page();
+    let mut total: u64 = 0;
+    loop {
+        let moved: u64 = run_transaction!(db, |session| async {
+            mark_deleted_in_session(
+                db,
+                &mut session,
+                filter.clone(),
+                from.clone(),
+                reason,
+                page,
+            )
+            .await
+        })?;
+        total += moved;
+        if moved < u64::from(page) {
+            return Ok(total);
+        }
+    }
 }
 
 /// The claim CAS inside `session` (also the shape a send's `insert_message`
@@ -663,7 +808,7 @@ async fn recount_once(db: &MongoDb, channel_id: &str) -> Result<bool> {
         Ok(()) => match commit_with_retry(&mut session).await {
             Ok(()) => Ok(true),
             Err(error) if is_transient(&error) => Ok(false),
-            Err(_) => Err(create_database_error!("commit_transaction", STORAGE)),
+            Err(error) => Err(db_err("commit_transaction", STORAGE)(error).into_error()),
         },
         Err(fail) => {
             let _ = session.abort_transaction().await;
@@ -873,42 +1018,28 @@ impl AbstractProtectedChannelBlobs for MongoDb {
         })
     }
 
-    async fn mark_protected_blobs_deleted_for_message(
+    async fn mark_protected_blobs_deleted_for_messages(
         &self,
-        message_id: &str,
+        message_ids: &[String],
         reason: ProtectedBlobDeletedReason,
-    ) -> Result<()> {
-        let from = live_states()?;
-        run_transaction!(self, |session| async {
-            mark_deleted_in_session(
-                self,
-                &mut session,
-                doc! { "message_id": message_id },
-                from.clone(),
-                &reason,
-            )
-            .await
-        })
-        .map(|_| ())
+    ) -> Result<u64> {
+        if message_ids.is_empty() {
+            return Ok(0);
+        }
+        mark_deleted_paged(
+            self,
+            doc! { "message_id": { "$in": message_ids } },
+            &reason,
+        )
+        .await
     }
 
     async fn mark_protected_blobs_deleted_for_channel(
         &self,
         channel_id: &str,
         reason: ProtectedBlobDeletedReason,
-    ) -> Result<()> {
-        let from = live_states()?;
-        run_transaction!(self, |session| async {
-            mark_deleted_in_session(
-                self,
-                &mut session,
-                doc! { "channel_id": channel_id },
-                from.clone(),
-                &reason,
-            )
-            .await
-        })
-        .map(|_| ())
+    ) -> Result<u64> {
+        mark_deleted_paged(self, doc! { "channel_id": channel_id }, &reason).await
     }
 
     async fn mark_protected_blob_deleted(
@@ -932,6 +1063,7 @@ impl AbstractProtectedChannelBlobs for MongoDb {
                 doc! { "_id": id },
                 from.clone(),
                 &reason,
+                1,
             )
             .await?;
             if moved != 1 {

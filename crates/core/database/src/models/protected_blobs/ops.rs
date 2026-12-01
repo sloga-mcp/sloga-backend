@@ -17,6 +17,24 @@ pub(crate) mod reference;
 /// gives up until the next tick
 pub(super) const RECOUNT_ATTEMPTS: u32 = 3;
 
+/// The most rows one Mongo transaction of a bulk mark moves
+#[cfg(feature = "mongodb")]
+pub(super) const MARK_PAGE: u32 = 500;
+
+// A page of zero rows would never be short, so the bulk mark would not end
+#[cfg(feature = "mongodb")]
+const _: () = assert!(MARK_PAGE > 0);
+
+/// `MARK_PAGE`, or what a test set (`tests::with_mark_page`)
+#[cfg(feature = "mongodb")]
+pub(super) fn mark_page() -> u32 {
+    #[cfg(test)]
+    if let Some(page) = super::tests::mark_page_override() {
+        return page;
+    }
+    MARK_PAGE
+}
+
 /// Protected-channel files (S3 plan 2.2, 2.5).
 ///
 /// Every method that writes a blob row and the storage counters does so in
@@ -24,6 +42,11 @@ pub(super) const RECOUNT_ATTEMPTS: u32 = 3;
 /// `protected_channel_blobs` then `protected_channel_storage`. Every
 /// reserve and release bumps the storage `version`, so a recount that read
 /// an older version never overwrites it.
+///
+/// The two bulk marks (`mark_protected_blobs_deleted_for_*`) are that per
+/// page: on Mongo they move at most `MARK_PAGE` rows per transaction, so a
+/// channel with any number of files can be marked. An error part way leaves
+/// the earlier pages done, and calling again moves the rest.
 ///
 /// Rows with `held` set (legal hold, S9) are never moved, swept or listed
 /// for the reconciler.
@@ -84,21 +107,24 @@ pub trait AbstractProtectedChannelBlobs: Sync + Send {
         ids: &[String],
     ) -> Result<()>;
 
-    /// Mark the live, unheld blobs of `message_id` `Deleted { reason }` and
-    /// release their bytes. Idempotent.
-    async fn mark_protected_blobs_deleted_for_message(
+    /// Mark the live, unheld blobs of every message in `message_ids`
+    /// `Deleted { reason }` and release their bytes. Returns how many rows
+    /// this call moved. Idempotent; an unknown id matches nothing, and an
+    /// empty list is `Ok(0)` without a database call.
+    async fn mark_protected_blobs_deleted_for_messages(
         &self,
-        message_id: &str,
+        message_ids: &[String],
         reason: ProtectedBlobDeletedReason,
-    ) -> Result<()>;
+    ) -> Result<u64>;
 
     /// Mark the live, unheld blobs of `channel_id` `Deleted { reason }` and
-    /// release their bytes. Idempotent.
+    /// release their bytes. Returns how many rows this call moved.
+    /// Idempotent. A blob reserved while this runs may be missed.
     async fn mark_protected_blobs_deleted_for_channel(
         &self,
         channel_id: &str,
         reason: ProtectedBlobDeletedReason,
-    ) -> Result<()>;
+    ) -> Result<u64>;
 
     /// Move ONE unheld `Reserved | Uploaded` blob to `Deleted { reason }`
     /// and release its bytes (`reserved` or `used`, `version += 1`). For a
@@ -327,17 +353,18 @@ pub(super) struct Release {
     pub reserved: i64,
 }
 
-/// What releasing `rows` (all live) takes out of each channel's counters
+/// What releasing `rows` (all live; channel id, state and size of each)
+/// takes out of each channel's counters
 pub(super) fn releases<'a>(
-    rows: impl IntoIterator<Item = &'a ProtectedChannelBlob>,
+    rows: impl IntoIterator<Item = (&'a str, &'a ProtectedBlobState, i64)>,
 ) -> BTreeMap<String, Release> {
     let mut by_channel: BTreeMap<String, Release> = BTreeMap::new();
-    for row in rows {
-        let entry = by_channel.entry(row.channel_id.clone()).or_default();
-        match row.state {
-            ProtectedBlobState::Reserved => entry.reserved = entry.reserved.saturating_add(row.size),
+    for (channel_id, state, size) in rows {
+        let entry = by_channel.entry(channel_id.to_string()).or_default();
+        match state {
+            ProtectedBlobState::Reserved => entry.reserved = entry.reserved.saturating_add(size),
             ProtectedBlobState::Uploaded | ProtectedBlobState::Attached => {
-                entry.used = entry.used.saturating_add(row.size)
+                entry.used = entry.used.saturating_add(size)
             }
             ProtectedBlobState::Deleted => {}
         }

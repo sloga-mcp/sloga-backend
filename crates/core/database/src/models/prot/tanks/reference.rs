@@ -2649,22 +2649,19 @@ impl AbstractProtTanks for ReferenceDb {
             return Err(create_error!(InvalidOperation));
         }
 
-        // The blobs go before the messages (S3): a purge cut short leaves
-        // marked blobs for the reconciler, never live ones whose messages
-        // are gone. The mark takes its own locks, so it runs before the
-        // purge's (no trait method is called while a map is held). The
-        // tombstone never moves and the mark is idempotent, so a re-run
-        // marks nothing twice. The mark answers no count: the rows it will
-        // move are counted just before it.
-        let blob_count = self
-            .protected_channel_blobs
-            .lock()
-            .await
-            .values()
-            .filter(|blob| blob.channel_id == channel_id && !blob.held && blob.state.is_live())
-            .count();
+        // The blobs go before the messages (S3), as on Mongo. The mark takes
+        // its own locks, so it runs before the purge's (no trait method is
+        // called while a map is held). The tombstone never moves and the
+        // mark is idempotent: a re-run marks nothing twice. Held rows are
+        // skipped and keep counting, and the storage record stays. A send
+        // already past its checks can still land after the mark: before the
+        // message delete its blob stays live with its message gone, after it
+        // blob and message both stay. Such a late send is left to the next
+        // purge pass or to the reconciler, which must also treat a missing
+        // channel and a Deleted entitlement as gone.
         let reason = ProtectedBlobDeletedReason::Purged;
-        self.mark_protected_blobs_deleted_for_channel(channel_id, reason)
+        let blobs = self
+            .mark_protected_blobs_deleted_for_channel(channel_id, reason)
             .await?;
 
         let mut messages = self.messages.lock().await;
@@ -2717,7 +2714,7 @@ impl AbstractProtTanks for ReferenceDb {
             commits: commit_count as u64,
             join_intents: intent_count as u64,
             envelopes: envelope_count as u64,
-            blobs: blob_count as u64,
+            blobs,
         })
     }
 
