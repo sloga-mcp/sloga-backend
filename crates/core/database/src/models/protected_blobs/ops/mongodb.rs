@@ -20,12 +20,12 @@
 //! The bulk marks run one such transaction per page (`mark_deleted_paged`).
 
 use bson::{Bson, Document};
-use futures::TryStreamExt;
 use iso8601_timestamp::Timestamp;
 use mongodb::error::{TRANSIENT_TRANSACTION_ERROR, UNKNOWN_TRANSACTION_COMMIT_RESULT};
-use mongodb::options::{ReadConcern, WriteConcern};
-use mongodb::ClientSession;
+use mongodb::options::{FindOptions, Hint, ReadConcern, WriteConcern};
+use mongodb::{ClientSession, Cursor};
 use revolt_result::Result;
+use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
 use crate::{
@@ -35,7 +35,7 @@ use crate::{
 
 use super::{
     check_egress, check_quota, check_reservable, check_share_pct, claim_ids, egress_fits,
-    is_corrupt, mark_page, recount_window, releases, single_delete_verdict,
+    is_corrupt, mark_page, recount_window, releases, single_delete_verdict, timestamp_millis,
     AbstractProtectedChannelBlobs, Release, RECOUNT_ATTEMPTS,
 };
 
@@ -206,11 +206,6 @@ fn is_transient(error: &mongodb::error::Error) -> bool {
 /// would emit a string, and a `$lt` across BSON types matches nothing)
 fn timestamp_bson(at: &Timestamp) -> Bson {
     Bson::Int64(timestamp_millis(at))
-}
-
-fn timestamp_millis(at: &Timestamp) -> i64 {
-    at.duration_since(Timestamp::UNIX_EPOCH)
-        .whole_milliseconds() as i64
 }
 
 /// A BSON date, for a field a TTL index reads (a TTL index ignores Int64)
@@ -821,25 +816,129 @@ async fn recount_once(db: &MongoDb, channel_id: &str) -> Result<bool> {
     }
 }
 
-/// `find` outside a transaction, sorted and limited
-async fn find_page(
+/// The order of the sweep and stale listings. `_id` breaks ties, so it is
+/// total and a cursor names one place in it. Crate-visible for the explain
+/// test, like `listing_filter`.
+pub(crate) fn update_sort() -> Document {
+    doc! { "updated_at": 1_i32, "_id": 1_i32 }
+}
+
+/// The unheld rows in `state` (one state, or a `$in` of several) last
+/// changed before `older_than`, strictly after `after` in `update_sort`
+/// order. Served by `{ state, updated_at, _id }`, which also gives the sort.
+pub(crate) fn listing_filter(
+    state: Bson,
+    older_than: Option<&Timestamp>,
+    after: Option<&(Timestamp, String)>,
+) -> Document {
+    let mut filter = doc! { "state": state, "held": { "$ne": true } };
+    let mut updated_at = Document::new();
+    if let Some(older_than) = older_than {
+        updated_at.insert("$lt", timestamp_bson(older_than));
+    }
+    if let Some((at, id)) = after {
+        let at = timestamp_bson(at);
+        // The `$or` already says it; this bounds the index scan
+        updated_at.insert("$gte", at.clone());
+        filter.insert(
+            "$or",
+            vec![
+                doc! { "updated_at": { "$gt": at.clone() } },
+                doc! { "updated_at": at, "_id": { "$gt": id } },
+            ],
+        );
+    }
+    if !updated_at.is_empty() {
+        filter.insert("updated_at", updated_at);
+    }
+    filter
+}
+
+/// The id of a document
+#[derive(Deserialize)]
+struct IdRow {
+    #[serde(rename = "_id")]
+    id: String,
+}
+
+/// `find` outside a transaction, with the sort in `options`: the first
+/// `limit` rows `decode` accepts.
+///
+/// One server cursor without a limit, read `limit` rows at a time, until
+/// the page is full or the cursor ends. A row `decode` refuses is logged by
+/// its id, left as it is and read past. How many is not capped: a capped
+/// page could end short, or hold no row to go on from, in front of rows that
+/// are never reached then. Memory stays at one batch and one page, and each
+/// refused row is read once per walk (the next page starts after a good
+/// row, so behind the refused ones before it). A driver error fails the call.
+async fn find_listing<T>(
     db: &MongoDb,
+    collection: &'static str,
     filter: Document,
-    sort: Document,
+    mut options: FindOptions,
     limit: i64,
-) -> Result<Vec<ProtectedChannelBlob>> {
+    decode: fn(&Cursor<T>) -> Option<T>,
+) -> Result<Vec<T>>
+where
+    T: DeserializeOwned + Send + Sync,
+{
     if limit <= 0 {
         return Ok(Vec::new());
     }
-    db.col::<ProtectedChannelBlob>(BLOBS)
+    // The driver refuses a batch size over an i32
+    options.batch_size = u32::try_from(limit.min(i64::from(i32::MAX))).ok();
+    let mut cursor = db
+        .col::<T>(collection)
         .find(filter)
-        .sort(sort)
-        .limit(limit)
+        .with_options(options)
         .await
-        .map_err(|_| create_database_error!("find", BLOBS))?
-        .try_collect()
-        .await
-        .map_err(|_| create_database_error!("find", BLOBS))
+        .map_err(|_| create_database_error!("find", collection))?;
+
+    let mut rows = Vec::new();
+    let mut undecodable: u64 = 0;
+    let outcome = loop {
+        if rows.len() as i64 >= limit {
+            break Ok(());
+        }
+        match cursor.advance().await {
+            Ok(true) => {}
+            Ok(false) => break Ok(()),
+            Err(_) => break Err(create_database_error!("find", collection)),
+        }
+        match decode(&cursor) {
+            Some(row) => rows.push(row),
+            None => {
+                undecodable += 1;
+                // The id and nothing else of the document
+                let id = cursor.current().get_str("_id").unwrap_or("(not a string)");
+                log::error!("PROTECTED_ROW_UNDECODABLE collection={collection} id={id}");
+            }
+        }
+    };
+    if undecodable > 0 {
+        revolt_config::capture_internal_error!(format!(
+            "find on {collection}: {undecodable} undecodable rows skipped"
+        ));
+    }
+    outcome.map(|()| rows)
+}
+
+/// A listed blob row. `updated_at` must be stored as the Int64 every write
+/// stores: a string or a date that decodes sorts elsewhere than its value
+/// says, and the cursor taken from it would go back.
+fn decode_blob(cursor: &Cursor<ProtectedChannelBlob>) -> Option<ProtectedChannelBlob> {
+    cursor.current().get_i64("updated_at").ok()?;
+    cursor.deserialize_current().ok()
+}
+
+/// `find_listing` of blob rows
+async fn find_page(
+    db: &MongoDb,
+    filter: Document,
+    options: FindOptions,
+    limit: i64,
+) -> Result<Vec<ProtectedChannelBlob>> {
+    find_listing(db, BLOBS, filter, options, limit, decode_blob).await
 }
 
 #[async_trait]
@@ -1078,18 +1177,13 @@ impl AbstractProtectedChannelBlobs for MongoDb {
 
     async fn fetch_protected_blobs_to_sweep(
         &self,
+        after: Option<(Timestamp, String)>,
         limit: i64,
     ) -> Result<Vec<ProtectedChannelBlob>> {
-        find_page(
-            self,
-            doc! {
-                "state": enum_bson(&ProtectedBlobState::Deleted)?,
-                "held": { "$ne": true }
-            },
-            doc! { "updated_at": 1_i32, "_id": 1_i32 },
-            limit,
-        )
-        .await
+        let state = enum_bson(&ProtectedBlobState::Deleted)?;
+        let filter = listing_filter(state, None, after.as_ref());
+        let options = FindOptions::builder().sort(update_sort()).build();
+        find_page(self, filter, options, limit).await
     }
 
     async fn delete_protected_blob_row(&self, id: &str) -> Result<()> {
@@ -1107,22 +1201,17 @@ impl AbstractProtectedChannelBlobs for MongoDb {
     async fn fetch_stale_protected_blobs(
         &self,
         older_than: Timestamp,
+        after: Option<(Timestamp, String)>,
         limit: i64,
     ) -> Result<Vec<ProtectedChannelBlob>> {
-        find_page(
-            self,
-            doc! {
-                "state": { "$in": states_bson(&[
-                    ProtectedBlobState::Reserved,
-                    ProtectedBlobState::Uploaded,
-                ])? },
-                "updated_at": { "$lt": timestamp_bson(&older_than) },
-                "held": { "$ne": true }
-            },
-            doc! { "updated_at": 1_i32, "_id": 1_i32 },
-            limit,
-        )
-        .await
+        let states = states_bson(&[ProtectedBlobState::Reserved, ProtectedBlobState::Uploaded])?;
+        let filter = listing_filter(
+            Bson::Document(doc! { "$in": states }),
+            Some(&older_than),
+            after.as_ref(),
+        );
+        let options = FindOptions::builder().sort(update_sort()).build();
+        find_page(self, filter, options, limit).await
     }
 
     async fn fetch_attached_protected_blobs_page(
@@ -1139,7 +1228,13 @@ impl AbstractProtectedChannelBlobs for MongoDb {
         if let Some(after_id) = after_id {
             filter.insert("_id", doc! { "$gt": after_id });
         }
-        find_page(self, filter, doc! { "_id": 1_i32 }, limit).await
+        // The index is named because the find has no limit: another plan
+        // would sort every attached row for each page
+        let options = FindOptions::builder()
+            .sort(doc! { "_id": 1_i32 })
+            .hint(Hint::Keys(doc! { "_id": 1_i32 }))
+            .build();
+        find_page(self, filter, options, limit).await
     }
 
     async fn recount_protected_storage(&self, channel_id: &str) -> Result<()> {
@@ -1153,6 +1248,26 @@ impl AbstractProtectedChannelBlobs for MongoDb {
         }
         log::warn!("PROTECTED_STORAGE_RECOUNT_GAVE_UP channel={channel_id}");
         Ok(())
+    }
+
+    async fn fetch_protected_storage_channels_page(
+        &self,
+        after_id: Option<String>,
+        limit: i64,
+    ) -> Result<Vec<String>> {
+        let filter = match after_id {
+            Some(after_id) => doc! { "_id": { "$gt": after_id } },
+            None => doc! {},
+        };
+        let options = FindOptions::builder()
+            .sort(doc! { "_id": 1_i32 })
+            .projection(doc! { "_id": 1_i32 })
+            .build();
+        let rows = find_listing::<IdRow>(self, STORAGE, filter, options, limit, |cursor| {
+            cursor.deserialize_current().ok()
+        })
+        .await?;
+        Ok(rows.into_iter().map(|row| row.id).collect())
     }
 
     async fn fetch_protected_storage(&self, channel_id: &str) -> Result<ProtectedChannelStorage> {

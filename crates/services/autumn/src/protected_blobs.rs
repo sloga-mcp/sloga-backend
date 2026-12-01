@@ -4,7 +4,7 @@
 //! The server stores and serves ciphertext and nothing else: no mime check,
 //! no file name, no probing. Name, type and key ride inside the message
 //! envelope. Access is decided by live state on every request (the seat,
-//! the access predicate the send gate uses and the open Text group), and
+//! the seat reconciler's access predicate and the open Text group), and
 //! every access miss answers the same 404.
 
 use axum::{
@@ -104,6 +104,11 @@ struct Settings {
 
 impl Settings {
     async fn load() -> Settings {
+        #[cfg(test)]
+        if let Some(settings) = tests::settings_override() {
+            return settings;
+        }
+
         let config = config().await;
         let protected = &config.features.protected_channels;
         Settings {
@@ -173,9 +178,9 @@ struct LiveAccess {
 }
 
 /// Steps 3 to 5, every miss the same `NotFound`: the channel is a protected
-/// server text channel, the caller keeps access to it (the predicate the
-/// seat reconciler and the send gate share), holds an active seat, and the
-/// calling device is a member of the channel's open Text group.
+/// server text channel, the caller keeps access to it (the predicate of the
+/// seat reconciler; the send gate does not call it), holds an active seat,
+/// and the calling device is a member of the channel's open Text group.
 async fn live_access(
     db: &Database,
     user: &User,
@@ -943,35 +948,43 @@ pub async fn fetch_protected_blob(
     .await
 }
 
+// Crate-visible: the router tests in `api.rs` seed and read through it
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use axum::{extract::FromRequest, response::IntoResponse};
     use revolt_database::{
+        mongodb::bson::{doc, Document},
         BotInformation, ChannelEntitlementSource, ChannelEntitlementState, ChannelSeat,
-        E2EEIdentity, E2EESignedKey, Member, MemberCompositeKey, ProtectedChannelEgress, Server,
+        E2EEIdentity, E2EESignedKey, EncryptedPayload, Member, MemberCompositeKey, Message,
+        ProtectedChannelEgress, Server,
     };
     use revolt_permissions::{ChannelPermission, OverrideField, DEFAULT_PERMISSION_SERVER};
 
     /// The scratch bucket autumn's S3-backed tests use; never the prod one.
     /// Rows carry their bucket, so no config override is needed.
-    const TEST_BUCKET: &str = "autumn-upload-tests";
+    pub(crate) const TEST_BUCKET: &str = "autumn-upload-tests";
 
     const SERVER: &str = "01HZXSERVERSERVERSERVERSER";
-    const CHANNEL: &str = "01J9Z3K4M5N6P7Q8R9S0T1V2W3";
+    pub(crate) const CHANNEL: &str = "01J9Z3K4M5N6P7Q8R9S0T1V2W3";
     const OTHER_CHANNEL: &str = "01J9Z3K4M5N6P7Q8R9S0T1V2W4";
-    const UNKNOWN_CHANNEL: &str = "01J9Z3K4M5N6P7Q8R9S0T1V2ZZ";
+    pub(crate) const UNKNOWN_CHANNEL: &str = "01J9Z3K4M5N6P7Q8R9S0T1V2ZZ";
     const OWNER: &str = "01HZXAAAAAAAAAAAAAAAAAAAAA";
     /// The caller: a plain member, seated, device in the group
-    const MEMBER: &str = "01HZXBBBBBBBBBBBBBBBBBBBBB";
-    const DEVICE: &str = "00112233445566778899aabbccddeeff";
+    pub(crate) const MEMBER: &str = "01HZXBBBBBBBBBBBBBBBBBBBBB";
+    pub(crate) const DEVICE: &str = "00112233445566778899aabbccddeeff";
     const OTHER_DEVICE: &str = "ffeeddccbbaa99887766554433221100";
     /// A second member, seated by `World::seat_second`
     const SECOND: &str = "01HZXCCCCCCCCCCCCCCCCCCCCC";
     const SECOND_DEVICE: &str = "0123456789abcdef0123456789abcdef";
-    const SECOND_SESSION: &str = "01HZXSECONDSESS10NSECONDSE";
-    const SESSION: &str = "01HZXSESS10NSESS10NSESS10N";
+    pub(crate) const SECOND_SESSION: &str = "01HZXSECONDSESS10NSECONDSE";
+    pub(crate) const SESSION: &str = "01HZXSESS10NSESS10NSESS10N";
     const WEB_SESSION: &str = "01HZXWEBSESS10NWEBSESS10NW";
+    /// A user with a bound device who is neither a member nor seated; only
+    /// `seed` inserts it
+    const OUTSIDER: &str = "01HZXDDDDDDDDDDDDDDDDDDDDD";
+    const OUTSIDER_DEVICE: &str = "fedcba9876543210fedcba9876543210";
+    pub(crate) const OUTSIDER_SESSION: &str = "01HZXOUTS1DERSESS10N0UTS1D";
     const GROUP: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
     /// 2026-11-29T15:04:05Z
     const NOW_SECS: i64 = 1_795_964_645;
@@ -984,6 +997,43 @@ mod tests {
                 _ => panic!("these tests use the reference database"),
             }
         };
+    }
+
+    thread_local! {
+        /// What `Settings::load` returns on this thread instead of the
+        /// config. A tokio test serves and calls on one thread, so it never
+        /// reaches another test.
+        static SETTINGS_OVERRIDE: std::cell::Cell<Option<fn() -> Settings>> =
+            const { std::cell::Cell::new(None) };
+    }
+
+    /// Called by `Settings::load` (`#[cfg(test)]` only)
+    pub(super) fn settings_override() -> Option<Settings> {
+        SETTINGS_OVERRIDE.get().map(|settings| settings())
+    }
+
+    /// Puts the config back when dropped
+    pub(crate) struct SettingsOverride(());
+
+    impl Drop for SettingsOverride {
+        fn drop(&mut self) {
+            SETTINGS_OVERRIDE.set(None);
+        }
+    }
+
+    /// Run the routes of this thread under `settings`, with the files flag
+    /// on or off, until the guard is dropped
+    pub(crate) fn override_settings(attachments: bool) -> SettingsOverride {
+        SETTINGS_OVERRIDE.set(Some(if attachments { settings } else { settings_off }));
+        SettingsOverride(())
+    }
+
+    /// `settings` with the files flag off
+    fn settings_off() -> Settings {
+        Settings {
+            attachments: false,
+            ..settings()
+        }
     }
 
     fn settings() -> Settings {
@@ -1007,11 +1057,16 @@ mod tests {
         }
     }
 
+    /// The token of the session `id`, as the tests store it
+    pub(crate) fn token(id: &str) -> String {
+        format!("token-{id}")
+    }
+
     fn session(id: &str, user_id: &str) -> Session {
         Session {
             id: id.to_string(),
             user_id: user_id.to_string(),
-            token: format!("token-{id}"),
+            token: token(id),
             name: "test".to_string(),
             last_seen: Timestamp::now_utc(),
             origin: None,
@@ -1116,6 +1171,152 @@ mod tests {
         Timestamp::UNIX_EPOCH
             .checked_add(Duration::seconds(secs))
             .unwrap()
+    }
+
+    /// The channel of `world` on either driver: `MEMBER` and `SECOND` are
+    /// members and seated, `OUTSIDER` is neither, and each has a stored
+    /// session bound to a device. The two members' devices are in the open
+    /// Text group.
+    pub(crate) async fn seed(db: &Database) {
+        for id in [OWNER, MEMBER, SECOND, OUTSIDER] {
+            db.insert_user(&user(id)).await.unwrap();
+        }
+        let server: Server = serde_json::from_value(serde_json::json!({
+            "_id": SERVER,
+            "owner": OWNER,
+            "name": "protected",
+            "channels": [CHANNEL],
+            "default_permissions": *DEFAULT_PERMISSION_SERVER as i64,
+        }))
+        .unwrap();
+        db.insert_server(&server).await.unwrap();
+        db.insert_channel(&channel(CHANNEL, true, None))
+            .await
+            .unwrap();
+
+        for (user_id, device_id, session_id) in [
+            (MEMBER, DEVICE, SESSION),
+            (SECOND, SECOND_DEVICE, SECOND_SESSION),
+            (OUTSIDER, OUTSIDER_DEVICE, OUTSIDER_SESSION),
+        ] {
+            db.insert_e2ee_identity(&identity(user_id, device_id, session_id))
+                .await
+                .unwrap();
+            db.save_session(&session(session_id, user_id))
+                .await
+                .unwrap();
+        }
+
+        let granted = entitlement(ChannelEntitlementState::Active);
+        let text_group = group(&[(MEMBER, DEVICE), (SECOND, SECOND_DEVICE)]);
+        let mut seats = vec![];
+        for user_id in [MEMBER, SECOND] {
+            db.insert_or_merge_member(&Member {
+                id: MemberCompositeKey {
+                    server: SERVER.to_string(),
+                    user: user_id.to_string(),
+                },
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+            seats.push(ChannelSeat {
+                id: ChannelSeat::composite_id(CHANNEL, user_id),
+                channel_id: CHANNEL.to_string(),
+                user_id: user_id.to_string(),
+                seated_at: Timestamp::now_utc(),
+                released_at: None,
+                cooldown_until: None,
+                release_cause: None,
+                keys_received_at: None,
+            });
+        }
+
+        // The rows no driver method writes on its own
+        match db {
+            Database::Reference(reference) => {
+                reference
+                    .channel_entitlements
+                    .lock()
+                    .await
+                    .insert(granted.id.clone(), granted);
+                for seat in seats {
+                    reference
+                        .channel_seats
+                        .lock()
+                        .await
+                        .insert(seat.id.clone(), seat);
+                }
+                reference
+                    .mls_groups
+                    .lock()
+                    .await
+                    .insert(GROUP.to_string(), text_group);
+            }
+            Database::MongoDb(mongo) => {
+                mongo
+                    .insert_one("channel_entitlements", granted)
+                    .await
+                    .unwrap();
+                for seat in seats {
+                    mongo.insert_one("channel_seats", seat).await.unwrap();
+                }
+                mongo.insert_one("mls_groups", text_group).await.unwrap();
+            }
+        }
+    }
+
+    /// Bytes counted against `CHANNEL` over all days, on either driver. The
+    /// members' own counters are left out.
+    pub(crate) async fn channel_egress(db: &Database) -> i64 {
+        match db {
+            Database::Reference(reference) => {
+                let prefix = format!("{CHANNEL}:");
+                reference
+                    .protected_channel_egress
+                    .lock()
+                    .await
+                    .iter()
+                    .filter(|(id, _)| id.starts_with(&prefix))
+                    .map(|(_, row)| row.bytes)
+                    .sum()
+            }
+            Database::MongoDb(mongo) => mongo
+                .find::<Document>(
+                    "protected_channel_egress",
+                    doc! { "channel_id": CHANNEL, "user_id": { "$exists": false } },
+                )
+                .await
+                .unwrap()
+                .iter()
+                .map(|row| row.get_i64("bytes").unwrap())
+                .sum(),
+        }
+    }
+
+    /// An encrypted message to `CHANNEL` by `MEMBER` on `DEVICE` that lists
+    /// `blob_ids`
+    pub(crate) fn files_message(blob_ids: &[&str]) -> Message {
+        Message {
+            id: ulid::Ulid::new().to_string(),
+            nonce: Some(ulid::Ulid::new().to_string()),
+            channel: CHANNEL.to_string(),
+            author: MEMBER.to_string(),
+            flags: Some(0),
+            encrypted: Some(EncryptedPayload {
+                v: 1,
+                group_id: GROUP.to_string(),
+                epoch: 3,
+                sender_device_id: DEVICE.to_string(),
+                // All zero bytes: 24, 17 and 64 of them
+                nonce: "A".repeat(32),
+                ciphertext: "A".repeat(23),
+                sig: "A".repeat(86),
+                franking: None,
+            }),
+            blob_ids: Some(blob_ids.iter().map(|id| id.to_string()).collect()),
+            ..Default::default()
+        }
     }
 
     struct World {
@@ -1523,6 +1724,34 @@ mod tests {
                 other => panic!("{other:?}"),
             }
         }
+    }
+
+    /// The route tests replace the settings; this pins what they replace
+    #[tokio::test]
+    async fn settings_come_from_the_config() {
+        let loaded = Settings::load().await;
+        let config = config().await;
+        let protected = &config.features.protected_channels;
+
+        assert_eq!(loaded.e2ee_enabled, config.features.e2ee_enabled);
+        assert_eq!(loaded.attachments, protected.attachments);
+        assert_eq!(loaded.bucket_id, config.files.s3.default_bucket);
+        assert_eq!(
+            loaded.storage_per_slot_bytes,
+            protected.storage_per_slot_bytes
+        );
+        assert_eq!(
+            loaded.storage_max_share_pct,
+            protected.storage_max_share_pct
+        );
+        assert_eq!(
+            loaded.egress_bytes_per_day,
+            protected.channel_egress_bytes_per_day
+        );
+        assert_eq!(
+            loaded.egress_user_share_pct,
+            protected.channel_egress_user_share_pct
+        );
     }
 
     #[test]
@@ -2632,7 +2861,7 @@ mod tests {
     // Store-backed (the scratch bucket, like the other autumn S3 tests)
     // -----------------------------------------------------------------
 
-    async fn ensure_bucket() {
+    pub(crate) async fn ensure_bucket() {
         use revolt_files::{EncryptionKey, FileStorageRepository, S3Storage};
         let storage = S3Storage::from_config(EncryptionKey::from_config().await).await;
         // Already-exists is fine
@@ -3053,6 +3282,79 @@ mod tests {
         assert_eq!(response.status(), 416);
         assert_eq!(world.egress().await, 0);
         assert_eq!(world.user_egress(MEMBER).await, 0);
+    }
+
+    #[tokio::test]
+    async fn store_failure_is_a_500_and_charges_nothing() {
+        ensure_bucket().await;
+        let world = world().await;
+
+        // Buckets the store answers with an error that is not "missing": an
+        // invalid name (400) and MinIO's reserved one (403)
+        for bucket in ["ab", "minio"] {
+            let id = ulid::Ulid::new().to_string();
+            let mut row = blob_row(&id, CHANNEL, ProtectedBlobState::Attached);
+            row.bucket_id = bucket.to_string();
+            assert!(
+                revolt_files::object_exists_in_s3(&row.bucket_id, &row.path)
+                    .await
+                    .is_err(),
+                "{bucket}: the setup needs a store error"
+            );
+            world.put_row(row).await;
+
+            for range in [None, Some("bytes=0-9")] {
+                let refusal = refused(world.fetch(&id, false, range).await);
+                assert!(
+                    matches!(refusal.error_type, ErrorType::InternalError),
+                    "{bucket} {range:?}: {refusal:?}"
+                );
+                assert_eq!(
+                    wire(refusal).await,
+                    (500, serde_json::json!({ "type": "InternalError" })),
+                    "{bucket} {range:?}"
+                );
+            }
+        }
+        assert_eq!(world.egress().await, 0);
+        assert_eq!(world.user_egress(MEMBER).await, 0);
+    }
+
+    #[tokio::test]
+    async fn object_that_does_not_open_is_a_500_and_charges_nothing() {
+        ensure_bucket().await;
+        let world = world().await;
+
+        // The row says 100 bytes and the object holds 10: it is there, but
+        // the store refuses a range past its end
+        let id = ulid::Ulid::new().to_string();
+        let row = blob_row(&id, CHANNEL, ProtectedBlobState::Attached);
+        let body = futures::stream::iter(vec![Ok::<Vec<u8>, Error>(vec![7u8; 10])]);
+        upload_raw_stream_to_s3(&row.bucket_id, &row.path, body, 10, 100)
+            .await
+            .unwrap();
+        assert!(object_exists(&row).await);
+        world.put_row(row.clone()).await;
+
+        let refusal = refused(world.fetch(&id, false, Some("bytes=50-59")).await);
+        assert!(
+            matches!(refusal.error_type, ErrorType::InternalError),
+            "{refusal:?}"
+        );
+        assert_eq!(
+            wire(refusal).await,
+            (500, serde_json::json!({ "type": "InternalError" }))
+        );
+        assert_eq!(world.egress().await, 0);
+        assert_eq!(world.user_egress(MEMBER).await, 0);
+
+        // The bytes it does hold are served and charged
+        let response = world.fetch(&id, false, Some("bytes=0-9")).await.unwrap();
+        assert_eq!(response.status(), 206);
+        assert_eq!(body_of(response).await, vec![7u8; 10]);
+        assert_eq!(world.egress().await, 10);
+
+        let _ = delete_from_s3(&row.bucket_id, &row.path).await;
     }
 
     #[tokio::test(start_paused = true)]

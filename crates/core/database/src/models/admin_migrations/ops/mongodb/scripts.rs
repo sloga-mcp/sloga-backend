@@ -3696,7 +3696,7 @@ pub async fn create_prot_store_indexes(
 /// shape as create_prot_store_indexes). Re-running is a no-op.
 ///
 /// `protected_channel_storage` needs nothing beyond `_id`: each document is keyed by its channel
-/// id and only ever read and written by it.
+/// id, and only ever read and written by it or paged in its order.
 pub async fn create_protected_blob_indexes(
     db: &crate::mongodb::Database,
 ) -> Result<(), crate::mongodb::error::Error> {
@@ -3721,13 +3721,15 @@ pub async fn create_protected_blob_indexes(
                 "sparse": true
             },
             // Serves the sweep and the reconciler: blobs in a state, oldest
-            // update first.
+            // update first, then by id (bulk marks give many blobs one
+            // `updated_at`; without the id every page would sort).
             {
                 "key": {
                     "state": 1_i32,
-                    "updated_at": 1_i32
+                    "updated_at": 1_i32,
+                    "_id": 1_i32 // the cursor's tie-break
                 },
-                "name": "protected_channel_blobs_state_updated"
+                "name": "protected_channel_blobs_state_updated_id"
             },
             // Serves the share cap: one uploader's live bytes in a channel.
             {
@@ -8031,8 +8033,8 @@ mod tests {
                     doc! { "sparse": true }
                 ),
                 spec(
-                    "protected_channel_blobs_state_updated",
-                    &["state", "updated_at"],
+                    "protected_channel_blobs_state_updated_id",
+                    &["state", "updated_at", "_id"],
                     doc! {}
                 ),
             ],

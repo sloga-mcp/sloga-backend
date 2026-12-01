@@ -16,7 +16,7 @@ use crate::{
 use super::{
     check_egress, check_quota, check_reservable, check_share_pct, claim_ids, egress_fits,
     is_claimable, is_corrupt, live_totals, recount_window, releases, single_delete_verdict,
-    AbstractProtectedChannelBlobs, Release, RECOUNT_ATTEMPTS,
+    timestamp_millis, AbstractProtectedChannelBlobs, Release, RECOUNT_ATTEMPTS,
 };
 
 /// Move bytes in a channel's counters and bump its version; a missing
@@ -142,6 +142,26 @@ const LIVE: [ProtectedBlobState; 3] = [
     ProtectedBlobState::Uploaded,
     ProtectedBlobState::Attached,
 ];
+
+/// Whether a listing of rows in `states` may list `blob`
+fn is_listable(blob: &ProtectedChannelBlob, states: &[ProtectedBlobState]) -> bool {
+    !blob.held && states.contains(&blob.state)
+}
+
+/// Whether `blob` last changed before `older_than`
+fn is_before(blob: &ProtectedChannelBlob, older_than: &Timestamp) -> bool {
+    timestamp_millis(&blob.updated_at) < timestamp_millis(older_than)
+}
+
+/// The place of a row in the `(updated_at, _id)` listings
+fn update_order(blob: &ProtectedChannelBlob) -> (i64, String) {
+    (timestamp_millis(&blob.updated_at), blob.id.clone())
+}
+
+/// Whether `blob` comes strictly after the cursor in that order
+fn is_after(blob: &ProtectedChannelBlob, after: Option<&(Timestamp, String)>) -> bool {
+    after.is_none_or(|(at, id)| update_order(blob) > (timestamp_millis(at), id.clone()))
+}
 
 /// Up to `limit` rows matching `select`, sorted by `key`
 fn page<K: Ord>(
@@ -331,13 +351,16 @@ impl AbstractProtectedChannelBlobs for ReferenceDb {
 
     async fn fetch_protected_blobs_to_sweep(
         &self,
+        after: Option<(Timestamp, String)>,
         limit: i64,
     ) -> Result<Vec<ProtectedChannelBlob>> {
         let blobs = self.protected_channel_blobs.lock().await;
         Ok(page(
             &blobs,
-            |blob| blob.state == ProtectedBlobState::Deleted && !blob.held,
-            |blob| (blob.updated_at, blob.id.clone()),
+            |blob| {
+                is_listable(blob, &[ProtectedBlobState::Deleted]) && is_after(blob, after.as_ref())
+            },
+            update_order,
             limit,
         ))
     }
@@ -356,19 +379,20 @@ impl AbstractProtectedChannelBlobs for ReferenceDb {
     async fn fetch_stale_protected_blobs(
         &self,
         older_than: Timestamp,
+        after: Option<(Timestamp, String)>,
         limit: i64,
     ) -> Result<Vec<ProtectedChannelBlob>> {
         let blobs = self.protected_channel_blobs.lock().await;
         Ok(page(
             &blobs,
             |blob| {
-                matches!(
-                    blob.state,
-                    ProtectedBlobState::Reserved | ProtectedBlobState::Uploaded
-                ) && blob.updated_at < older_than
-                    && !blob.held
+                is_listable(
+                    blob,
+                    &[ProtectedBlobState::Reserved, ProtectedBlobState::Uploaded],
+                ) && is_before(blob, &older_than)
+                    && is_after(blob, after.as_ref())
             },
-            |blob| (blob.updated_at, blob.id.clone()),
+            update_order,
             limit,
         ))
     }
@@ -383,9 +407,8 @@ impl AbstractProtectedChannelBlobs for ReferenceDb {
         Ok(page(
             &blobs,
             |blob| {
-                blob.state == ProtectedBlobState::Attached
-                    && blob.updated_at < older_than
-                    && !blob.held
+                is_listable(blob, &[ProtectedBlobState::Attached])
+                    && is_before(blob, &older_than)
                     && after_id.as_ref().is_none_or(|after| blob.id > *after)
             },
             |blob| blob.id.clone(),
@@ -439,6 +462,25 @@ impl AbstractProtectedChannelBlobs for ReferenceDb {
         }
         log::warn!("PROTECTED_STORAGE_RECOUNT_GAVE_UP channel={channel_id}");
         Ok(())
+    }
+
+    async fn fetch_protected_storage_channels_page(
+        &self,
+        after_id: Option<String>,
+        limit: i64,
+    ) -> Result<Vec<String>> {
+        if limit <= 0 {
+            return Ok(Vec::new());
+        }
+        let storage = self.protected_channel_storage.lock().await;
+        let mut ids: Vec<String> = storage
+            .keys()
+            .filter(|id| after_id.as_ref().is_none_or(|after| *id > after))
+            .cloned()
+            .collect();
+        ids.sort();
+        ids.truncate(limit as usize);
+        Ok(ids)
     }
 
     async fn fetch_protected_storage(&self, channel_id: &str) -> Result<ProtectedChannelStorage> {

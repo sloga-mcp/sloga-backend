@@ -1236,7 +1236,10 @@ async fn channel_mark_moves_every_page_and_counts_the_rows() {
         );
         // All of them wait for the sweep, with the row deleted before
         assert_eq!(
-            db.fetch_protected_blobs_to_sweep(100).await.unwrap().len(),
+            db.fetch_protected_blobs_to_sweep(None, 100)
+                .await
+                .unwrap()
+                .len(),
             7 + 6 + 1
         );
     });
@@ -1501,14 +1504,20 @@ async fn sweep_and_reconciler_listings_skip_held_rows() {
         }
         set_held(&db, &held_reserved.id).await;
 
-        let stale = db.fetch_stale_protected_blobs(ago(3600), 10).await.unwrap();
+        let stale = db
+            .fetch_stale_protected_blobs(ago(3600), None, 10)
+            .await
+            .unwrap();
         let ids: Vec<&str> = stale.iter().map(|row| row.id.as_str()).collect();
         assert_eq!(ids, vec![older_reserved.id.as_str(), old_reserved.id.as_str()]);
-        let stale = db.fetch_stale_protected_blobs(ago(3600), 1).await.unwrap();
+        let stale = db
+            .fetch_stale_protected_blobs(ago(3600), None, 1)
+            .await
+            .unwrap();
         assert_eq!(stale.len(), 1);
         assert_eq!(stale[0].id, older_reserved.id);
         assert!(db
-            .fetch_stale_protected_blobs(ago(3600), 0)
+            .fetch_stale_protected_blobs(ago(3600), None, 0)
             .await
             .unwrap()
             .is_empty());
@@ -1561,7 +1570,7 @@ async fn sweep_and_reconciler_listings_skip_held_rows() {
         .unwrap();
         set_held(&db, &held_deleted).await;
 
-        let sweep = db.fetch_protected_blobs_to_sweep(100).await.unwrap();
+        let sweep = db.fetch_protected_blobs_to_sweep(None, 100).await.unwrap();
         let mut swept: Vec<String> = sweep.iter().map(|row| row.id.clone()).collect();
         swept.sort();
         let mut expected = vec![
@@ -1575,7 +1584,13 @@ async fn sweep_and_reconciler_listings_skip_held_rows() {
         assert!(sweep
             .windows(2)
             .all(|pair| pair[0].updated_at <= pair[1].updated_at));
-        assert_eq!(db.fetch_protected_blobs_to_sweep(2).await.unwrap().len(), 2);
+        assert_eq!(
+            db.fetch_protected_blobs_to_sweep(None, 2)
+                .await
+                .unwrap()
+                .len(),
+            2
+        );
 
         // Row delete: only an unheld Deleted row; repeatable
         db.delete_protected_blob_row(&held_deleted).await.unwrap();
@@ -1590,10 +1605,667 @@ async fn sweep_and_reconciler_listings_skip_held_rows() {
             assert!(db.fetch_protected_blob(CHANNEL, &row.id).await.is_err());
         }
         assert!(db
-            .fetch_protected_blobs_to_sweep(100)
+            .fetch_protected_blobs_to_sweep(None, 100)
             .await
             .unwrap()
             .is_empty());
+    });
+}
+
+/// Whole milliseconds after an arbitrary point in the past
+fn at_ms(ms: i64) -> Timestamp {
+    Timestamp::UNIX_EPOCH
+        .checked_add(Duration::milliseconds(1_700_000_000_000 + ms))
+        .unwrap()
+}
+
+/// `at_ms`, and `us` more microseconds (below what is stored if `< 1000`)
+fn at_us(ms: i64, us: i64) -> Timestamp {
+    at_ms(ms).checked_add(Duration::microseconds(us)).unwrap()
+}
+
+/// A row of `CHANNEL` in any state, under the `n`th id
+fn row_at(n: usize, state: ProtectedBlobState, at: Timestamp) -> ProtectedChannelBlob {
+    let mut row = blob_at(CHANNEL, USER_A, DEVICE_1, 1, at);
+    row.id = format!("01BLOB{n:020}");
+    row.path = ProtectedChannelBlob::object_path(CHANNEL, &row.id);
+    if state == ProtectedBlobState::Attached {
+        row.message_id = Some("01MESSAGE1".to_string());
+    }
+    row.state = state;
+    row
+}
+
+/// `row_at`, under a legal hold
+fn held_row_at(n: usize, state: ProtectedBlobState, at: Timestamp) -> ProtectedChannelBlob {
+    ProtectedChannelBlob {
+        held: true,
+        ..row_at(n, state, at)
+    }
+}
+
+/// Write `row` as it is, over the stored one if there is one
+async fn put_row(db: &Database, row: &ProtectedChannelBlob) {
+    match db {
+        Database::Reference(reference) => {
+            reference
+                .protected_channel_blobs
+                .lock()
+                .await
+                .insert(row.id.clone(), row.clone());
+        }
+        #[cfg(feature = "mongodb")]
+        Database::MongoDb(mongo) => {
+            mongo
+                .col::<ProtectedChannelBlob>("protected_channel_blobs")
+                .replace_one(doc! { "_id": &row.id }, row)
+                .upsert(true)
+                .await
+                .unwrap();
+        }
+    }
+}
+
+/// The ids of `rows` in the order the listings promise
+fn listing_order(rows: &[ProtectedChannelBlob]) -> Vec<String> {
+    let mut order: Vec<(i64, String)> = rows
+        .iter()
+        .map(|row| (millis(&row.updated_at), row.id.clone()))
+        .collect();
+    order.sort();
+    order.into_iter().map(|(_, id)| id).collect()
+}
+
+/// Every id of a listing in `(updated_at, _id)` order, read `limit` rows at
+/// a time until a short page, after which nothing may be left. A row listed
+/// twice fails at once, so a cursor that does not move fails instead of
+/// spinning.
+async fn walk<F, Fut>(limit: i64, page: F) -> Vec<String>
+where
+    F: Fn(Option<(Timestamp, String)>) -> Fut,
+    Fut: Future<Output = Vec<ProtectedChannelBlob>>,
+{
+    let mut seen: Vec<String> = Vec::new();
+    let mut after = None;
+    loop {
+        let rows = page(after).await;
+        assert!(rows.len() as i64 <= limit);
+        let Some(last) = rows.last() else {
+            return seen;
+        };
+        after = Some((last.updated_at, last.id.clone()));
+        let short = (rows.len() as i64) < limit;
+        for row in rows {
+            assert!(!seen.contains(&row.id), "{} listed twice", row.id);
+            seen.push(row.id);
+        }
+        if short {
+            assert!(page(after).await.is_empty(), "a short page is not the end");
+            return seen;
+        }
+    }
+}
+
+#[tokio::test]
+async fn sweep_cursor_walks_every_row_once() {
+    database_test!(|db| async move {
+        let db = &db;
+        // 24 rows of one stored `updated_at` (their microseconds run against
+        // their ids, and are not stored), and some on both sides of it.
+        // Written from the last id to the first.
+        let mut rows = Vec::new();
+        for n in (10..34).rev() {
+            let us = 990 - 10 * n as i64;
+            rows.push(row_at(n, ProtectedBlobState::Deleted, at_us(1_000, us)));
+        }
+        for n in (40..43).rev() {
+            rows.push(row_at(n, ProtectedBlobState::Deleted, at_ms(999)));
+        }
+        for n in (1..4).rev() {
+            rows.push(row_at(n, ProtectedBlobState::Deleted, at_ms(1_001)));
+        }
+        for row in &rows {
+            put_row(db, row).await;
+        }
+        // Never listed: held, or in another state
+        for row in [
+            held_row_at(50, ProtectedBlobState::Deleted, at_ms(999)),
+            held_row_at(5, ProtectedBlobState::Deleted, at_ms(1_000)),
+            held_row_at(51, ProtectedBlobState::Deleted, at_ms(1_001)),
+            row_at(6, ProtectedBlobState::Reserved, at_ms(1_000)),
+            row_at(52, ProtectedBlobState::Uploaded, at_ms(1_000)),
+            row_at(53, ProtectedBlobState::Attached, at_ms(1_000)),
+        ] {
+            put_row(db, &row).await;
+        }
+
+        let expected = listing_order(&rows);
+        for limit in [1, 2, 5, 7, 24, 30, 100] {
+            let seen = walk(limit, |after| async move {
+                db.fetch_protected_blobs_to_sweep(after, limit)
+                    .await
+                    .unwrap()
+            })
+            .await;
+            assert_eq!(seen, expected, "limit {limit}");
+        }
+
+        // A cursor between two rows, at a place no row has
+        let after = Some((at_us(1_000, 999), "01BLOB".to_string()));
+        let page = db.fetch_protected_blobs_to_sweep(after, 2).await.unwrap();
+        let ids: Vec<&str> = page.iter().map(|row| row.id.as_str()).collect();
+        assert_eq!(ids, vec![expected[3].as_str(), expected[4].as_str()]);
+    });
+}
+
+#[tokio::test]
+async fn stale_cursor_walks_every_row_once() {
+    database_test!(|db| async move {
+        let db = &db;
+        let mut rows = Vec::new();
+        for n in (10..34).rev() {
+            let state = if n % 2 == 0 {
+                ProtectedBlobState::Reserved
+            } else {
+                ProtectedBlobState::Uploaded
+            };
+            let us = 990 - 10 * n as i64;
+            rows.push(row_at(n, state, at_us(1_000, us)));
+        }
+        for n in (40..43).rev() {
+            rows.push(row_at(n, ProtectedBlobState::Uploaded, at_ms(999)));
+        }
+        for n in (1..4).rev() {
+            rows.push(row_at(n, ProtectedBlobState::Reserved, at_ms(1_001)));
+        }
+        for row in &rows {
+            put_row(db, row).await;
+        }
+        // Never listed: held, in another state, or not before the cutoff (the
+        // last two are inside its millisecond)
+        for row in [
+            held_row_at(50, ProtectedBlobState::Reserved, at_ms(999)),
+            held_row_at(5, ProtectedBlobState::Uploaded, at_ms(1_000)),
+            row_at(52, ProtectedBlobState::Attached, at_ms(1_000)),
+            row_at(53, ProtectedBlobState::Deleted, at_ms(1_000)),
+            row_at(54, ProtectedBlobState::Reserved, at_ms(3_000)),
+            row_at(55, ProtectedBlobState::Reserved, at_ms(2_000)),
+            row_at(56, ProtectedBlobState::Uploaded, at_us(2_000, 100)),
+        ] {
+            put_row(db, &row).await;
+        }
+
+        let cutoff = at_us(2_000, 500);
+        let expected = listing_order(&rows);
+        for limit in [1, 2, 5, 7, 24, 30, 100] {
+            let seen = walk(limit, |after| async move {
+                db.fetch_stale_protected_blobs(cutoff, after, limit)
+                    .await
+                    .unwrap()
+            })
+            .await;
+            assert_eq!(seen, expected, "limit {limit}");
+        }
+
+        // The anti-join page cuts off at the same precision
+        put_row(
+            db,
+            &row_at(57, ProtectedBlobState::Attached, at_us(2_000, 100)),
+        )
+        .await;
+        let page = db
+            .fetch_attached_protected_blobs_page(None, cutoff, 10)
+            .await
+            .unwrap();
+        let ids: Vec<String> = page.into_iter().map(|row| row.id).collect();
+        assert_eq!(ids, vec![format!("01BLOB{:020}", 52)]);
+    });
+}
+
+#[tokio::test]
+async fn listings_of_no_rows_are_empty() {
+    database_test!(|db| async move {
+        for n in 1..4_usize {
+            let at = at_ms(n as i64);
+            put_row(&db, &row_at(n, ProtectedBlobState::Deleted, at)).await;
+            put_row(&db, &row_at(10 + n, ProtectedBlobState::Reserved, at)).await;
+        }
+        reserved(&db, blob(OTHER_CHANNEL, USER_A, DEVICE_1, 1)).await;
+
+        for limit in [0, -1, i64::MIN] {
+            for after in [None, Some((at_ms(1), "01BLOB".to_string()))] {
+                assert!(db
+                    .fetch_protected_blobs_to_sweep(after.clone(), limit)
+                    .await
+                    .unwrap()
+                    .is_empty());
+                assert!(db
+                    .fetch_stale_protected_blobs(at_ms(1_000), after, limit)
+                    .await
+                    .unwrap()
+                    .is_empty());
+            }
+            for after_id in [None, Some("0".to_string())] {
+                assert!(db
+                    .fetch_protected_storage_channels_page(after_id, limit)
+                    .await
+                    .unwrap()
+                    .is_empty());
+            }
+        }
+
+        // Past the last row
+        let after = Some((at_ms(3), format!("01BLOB{:020}", 13)));
+        assert!(db
+            .fetch_protected_blobs_to_sweep(after.clone(), 10)
+            .await
+            .unwrap()
+            .is_empty());
+        assert!(db
+            .fetch_stale_protected_blobs(at_ms(1_000), after, 10)
+            .await
+            .unwrap()
+            .is_empty());
+    });
+}
+
+/// Rows that go or move while a walk runs neither end it early nor keep it
+/// going, and cost no other row its turn
+#[tokio::test]
+async fn rows_that_change_mid_walk_do_not_break_the_cursor() {
+    database_test!(|db| async move {
+        // The sweep: each page's rows are deleted, the cursor's own among
+        // them, except the second row, which moves behind the others
+        let ids: Vec<String> = (1..12).map(|n| format!("01BLOB{n:020}")).collect();
+        for n in 1..12 {
+            put_row(&db, &row_at(n, ProtectedBlobState::Deleted, at_ms(1_000))).await;
+        }
+        let mut seen: Vec<String> = Vec::new();
+        let mut after = None;
+        let mut pages = 0;
+        loop {
+            pages += 1;
+            assert!(pages < 20, "the walk does not end: {seen:?}");
+            let page = db.fetch_protected_blobs_to_sweep(after, 3).await.unwrap();
+            let Some(last) = page.last() else {
+                break;
+            };
+            after = Some((last.updated_at, last.id.clone()));
+            for row in page {
+                if row.id != ids[1] {
+                    db.delete_protected_blob_row(&row.id).await.unwrap();
+                } else if !seen.contains(&row.id) {
+                    put_row(&db, &row_at(2, ProtectedBlobState::Deleted, at_ms(5_000))).await;
+                }
+                seen.push(row.id);
+            }
+        }
+        let mut expected = ids.clone();
+        // Once before it moved and once where it moved to
+        expected.push(ids[1].clone());
+        assert_eq!(seen, expected);
+
+        // The stale walk: a row not reached yet moves back in the order (still
+        // before the cutoff), one leaves it, and one already listed leaves too
+        for n in 1..12 {
+            put_row(&db, &row_at(n, ProtectedBlobState::Reserved, at_ms(1_000))).await;
+        }
+        let cutoff = at_ms(2_000);
+        let first = db
+            .fetch_stale_protected_blobs(cutoff, None, 3)
+            .await
+            .unwrap();
+        let first_ids: Vec<String> = first.iter().map(|row| row.id.clone()).collect();
+        assert_eq!(first_ids, ids[..3].to_vec());
+        put_row(&db, &row_at(3, ProtectedBlobState::Uploaded, at_ms(9_000))).await;
+        put_row(&db, &row_at(5, ProtectedBlobState::Uploaded, at_ms(1_500))).await;
+        put_row(&db, &row_at(7, ProtectedBlobState::Uploaded, at_ms(9_000))).await;
+
+        let mut seen = first_ids;
+        let mut after = Some((first[2].updated_at, first[2].id.clone()));
+        let mut pages = 0;
+        loop {
+            pages += 1;
+            assert!(pages < 20, "the walk does not end: {seen:?}");
+            let page = db
+                .fetch_stale_protected_blobs(cutoff, after, 3)
+                .await
+                .unwrap();
+            let Some(last) = page.last() else {
+                break;
+            };
+            after = Some((last.updated_at, last.id.clone()));
+            seen.extend(page.into_iter().map(|row| row.id));
+        }
+        let mut expected = ids.clone();
+        // The seventh left; the fifth is last, where it moved to
+        expected.remove(6);
+        let moved = expected.remove(4);
+        expected.push(moved);
+        assert_eq!(seen, expected);
+    });
+}
+
+#[tokio::test]
+async fn storage_channels_page_walks_every_channel_once() {
+    database_test!(|db| async move {
+        assert!(db
+            .fetch_protected_storage_channels_page(None, 10)
+            .await
+            .unwrap()
+            .is_empty());
+
+        let channel = |n: usize| format!("01CHANNEL{n:017}");
+        for n in [5, 2, 7, 1, 6, 3, 4] {
+            reserved(&db, blob(&channel(n), USER_A, DEVICE_1, 1)).await;
+        }
+        // A channel whose bytes are all released keeps its document; a
+        // channel with rows and no document is not listed
+        db.mark_protected_blobs_deleted_for_channel(
+            &channel(3),
+            ProtectedBlobDeletedReason::ChannelDeleted,
+        )
+        .await
+        .unwrap();
+        corrupt_storage(&db, &channel(4), None).await;
+
+        let expected: Vec<String> = [1, 2, 3, 5, 6, 7].into_iter().map(channel).collect();
+        for limit in [1, 2, 5, 6, 100] {
+            let mut seen: Vec<String> = Vec::new();
+            let mut after_id = None;
+            loop {
+                let page = db
+                    .fetch_protected_storage_channels_page(after_id, limit)
+                    .await
+                    .unwrap();
+                assert!(page.len() as i64 <= limit);
+                let Some(last) = page.last() else {
+                    break;
+                };
+                after_id = Some(last.clone());
+                for id in page {
+                    assert!(!seen.contains(&id), "{id} listed twice");
+                    seen.push(id);
+                }
+            }
+            assert_eq!(seen, expected, "limit {limit}");
+        }
+
+        // A cursor no channel has
+        assert_eq!(
+            db.fetch_protected_storage_channels_page(Some(channel(4)), 1)
+                .await
+                .unwrap(),
+            vec![channel(5)]
+        );
+    });
+}
+
+/// Every document of `collection` as stored
+#[cfg(feature = "mongodb")]
+async fn stored_documents(mongo: &crate::MongoDb, collection: &str) -> Vec<bson::Document> {
+    use futures::TryStreamExt;
+
+    mongo
+        .col::<bson::Document>(collection)
+        .find(doc! {})
+        .sort(doc! { "_id": 1_i32 })
+        .await
+        .unwrap()
+        .try_collect()
+        .await
+        .unwrap()
+}
+
+/// Mongo: rows that cannot be decoded, alone or more of them than a page
+/// holds, neither fail a listing nor hide a row behind them, and are left as
+/// they are
+#[cfg(feature = "mongodb")]
+#[tokio::test]
+async fn undecodable_rows_are_read_past_and_left_alone() {
+    database_test!(|db| async move {
+        let Database::MongoDb(mongo) = &db else {
+            eprintln!("NOTE undecodable_rows_are_read_past_and_left_alone: Mongo only");
+            return;
+        };
+        let db = &db;
+
+        // In each listing the good rows are 5, 6, 13, 14 and 15 of 18, all of
+        // one `updated_at`; each bad one still matches the listing's filter
+        let good = |n: usize| matches!(n, 5 | 6 | 13 | 14 | 15);
+        let spoils = [
+            doc! { "$set": { "size": "ten" } },
+            doc! { "$unset": { "path": "" } },
+            doc! { "$set": { "held": "yes" } },
+            doc! { "$set": { "deleted_reason": "Unknown" } },
+            doc! { "$set": { "server_id": 5_i32 } },
+        ];
+        let blobs = mongo.col::<bson::Document>("protected_channel_blobs");
+        for (base, state) in [
+            (100, ProtectedBlobState::Deleted),
+            (200, ProtectedBlobState::Reserved),
+            (300, ProtectedBlobState::Attached),
+        ] {
+            for n in 1..=18_usize {
+                let row = row_at(base + n, state.clone(), at_ms(1_000));
+                put_row(db, &row).await;
+                if !good(n) {
+                    let spoiled = blobs
+                        .update_one(doc! { "_id": &row.id }, spoils[n % spoils.len()].clone())
+                        .await
+                        .unwrap();
+                    assert_eq!(spoiled.modified_count, 1);
+                }
+            }
+        }
+        // An `updated_at` that decodes, to before all the others, but sorts
+        // after them: a cursor from it would go back
+        let row = row_at(150, ProtectedBlobState::Deleted, at_ms(1_000));
+        put_row(db, &row).await;
+        blobs
+            .update_one(
+                doc! { "_id": &row.id },
+                doc! { "$set": { "updated_at": "2001-01-01T00:00:00.000Z" } },
+            )
+            .await
+            .unwrap();
+        // Storage documents whose id is no channel id, on both sides
+        let storage = mongo.col::<bson::Document>("protected_channel_storage");
+        for id in [
+            bson::Bson::Int32(1),
+            bson::Bson::Int32(2),
+            bson::Bson::Int32(3),
+            bson::Bson::Document(doc! { "a": 1_i32 }),
+        ] {
+            storage.insert_one(doc! { "_id": id }).await.unwrap();
+        }
+        let channels = ["01CHANNELA", "01CHANNELB", "01CHANNELC"];
+        for channel in channels {
+            storage.insert_one(doc! { "_id": channel }).await.unwrap();
+        }
+        let blobs_before = stored_documents(mongo, "protected_channel_blobs").await;
+        let storage_before = stored_documents(mongo, "protected_channel_storage").await;
+        assert_eq!(blobs_before.len(), 3 * 18 + 1);
+        assert_eq!(storage_before.len(), 7);
+
+        let expected = |base: usize| -> Vec<String> {
+            (1..=18_usize)
+                .filter(|n| good(*n))
+                .map(|n| format!("01BLOB{:020}", base + n))
+                .collect()
+        };
+        let cutoff = at_ms(2_000);
+        for limit in [1, 2, 3, 4, 5, 6, 100] {
+            let seen = walk(limit, |after| async move {
+                db.fetch_protected_blobs_to_sweep(after, limit)
+                    .await
+                    .unwrap()
+            })
+            .await;
+            assert_eq!(seen, expected(100), "sweep, limit {limit}");
+
+            let seen = walk(limit, |after| async move {
+                db.fetch_stale_protected_blobs(cutoff, after, limit)
+                    .await
+                    .unwrap()
+            })
+            .await;
+            assert_eq!(seen, expected(200), "stale, limit {limit}");
+
+            let seen = walk(limit, |after| async move {
+                let after_id = after.map(|(_, id)| id);
+                db.fetch_attached_protected_blobs_page(after_id, cutoff, limit)
+                    .await
+                    .unwrap()
+            })
+            .await;
+            assert_eq!(seen, expected(300), "attached, limit {limit}");
+
+            let mut seen: Vec<String> = Vec::new();
+            loop {
+                let page = db
+                    .fetch_protected_storage_channels_page(seen.last().cloned(), limit)
+                    .await
+                    .unwrap();
+                assert!(page.len() as i64 <= limit);
+                let short = (page.len() as i64) < limit;
+                seen.extend(page);
+                assert!(seen.len() <= channels.len(), "{seen:?}");
+                if short {
+                    break;
+                }
+            }
+            assert_eq!(seen, channels, "storage, limit {limit}");
+        }
+
+        assert_eq!(
+            stored_documents(mongo, "protected_channel_blobs").await,
+            blobs_before
+        );
+        assert_eq!(
+            stored_documents(mongo, "protected_channel_storage").await,
+            storage_before
+        );
+    });
+}
+
+/// Mongo explain: the sweep and stale listings, first page and later ones,
+/// are served in order by `{ state, updated_at, _id }`, and the storage page
+/// by `_id`: no collection scan and no blocking sort
+#[cfg(feature = "mongodb")]
+#[tokio::test]
+async fn listings_are_served_in_index_order() {
+    use super::ops::mongodb::{listing_filter, update_sort};
+
+    fn plan_names(value: &bson::Bson, out: &mut Vec<String>) {
+        match value {
+            bson::Bson::Document(document) => {
+                for (key, value) in document {
+                    if let (true, bson::Bson::String(name)) =
+                        (key == "stage" || key == "indexName", value)
+                    {
+                        out.push(name.clone());
+                    }
+                    plan_names(value, out);
+                }
+            }
+            bson::Bson::Array(values) => {
+                for value in values {
+                    plan_names(value, out);
+                }
+            }
+            _ => {}
+        }
+    }
+    async fn winning_plan(mongo: &crate::MongoDb, command: bson::Document) -> Vec<String> {
+        let explained = mongo
+            .db()
+            .run_command(doc! { "explain": command, "verbosity": "queryPlanner" })
+            .await
+            .expect("explain");
+        let mut out = Vec::new();
+        plan_names(
+            explained
+                .get_document("queryPlanner")
+                .expect("queryPlanner")
+                .get("winningPlan")
+                .expect("winningPlan"),
+            &mut out,
+        );
+        out
+    }
+
+    database_test!(|db| async move {
+        db.migrate_database().await.expect("schema");
+        let Database::MongoDb(mongo) = &db else {
+            eprintln!("NOTE listings_are_served_in_index_order: Mongo only");
+            return;
+        };
+        let mut rows = Vec::new();
+        for n in 0..200_usize {
+            let at = at_ms(n as i64 / 5);
+            rows.push(row_at(n, ProtectedBlobState::Deleted, at));
+            rows.push(row_at(1_000 + n, ProtectedBlobState::Reserved, at));
+            rows.push(row_at(2_000 + n, ProtectedBlobState::Uploaded, at));
+        }
+        mongo
+            .col::<ProtectedChannelBlob>("protected_channel_blobs")
+            .insert_many(&rows)
+            .await
+            .unwrap();
+        reserved(&db, blob(OTHER_CHANNEL, USER_A, DEVICE_1, 1)).await;
+
+        let deleted = bson::Bson::String("Deleted".to_string());
+        let stale = bson::Bson::Document(doc! { "$in": ["Reserved", "Uploaded"] });
+        let cutoff = at_ms(30);
+        let cursor = (at_ms(10), format!("01BLOB{:020}", 52));
+        for (state, older_than, after) in [
+            (&deleted, None, None),
+            (&deleted, None, Some(&cursor)),
+            (&stale, Some(&cutoff), None),
+            (&stale, Some(&cutoff), Some(&cursor)),
+        ] {
+            let plan = winning_plan(
+                mongo,
+                doc! {
+                    "find": "protected_channel_blobs",
+                    "filter": listing_filter(state.clone(), older_than, after),
+                    "sort": update_sort(),
+                    "batchSize": 10_i32,
+                },
+            )
+            .await;
+            eprintln!("explain {state:?} {after:?}: {plan:?}");
+            assert!(
+                plan.iter()
+                    .any(|name| name == "protected_channel_blobs_state_updated_id"),
+                "{plan:?}"
+            );
+            assert!(
+                !plan.iter().any(|name| name == "COLLSCAN" || name == "SORT"),
+                "{plan:?}"
+            );
+        }
+
+        for filter in [doc! {}, doc! { "_id": { "$gt": CHANNEL } }] {
+            let plan = winning_plan(
+                mongo,
+                doc! {
+                    "find": "protected_channel_storage",
+                    "filter": filter,
+                    "sort": { "_id": 1_i32 },
+                    "projection": { "_id": 1_i32 },
+                    "batchSize": 10_i32,
+                },
+            )
+            .await;
+            eprintln!("explain storage: {plan:?}");
+            assert!(plan.iter().any(|name| name == "_id_"), "{plan:?}");
+            assert!(
+                !plan.iter().any(|name| name == "COLLSCAN" || name == "SORT"),
+                "{plan:?}"
+            );
+        }
     });
 }
 

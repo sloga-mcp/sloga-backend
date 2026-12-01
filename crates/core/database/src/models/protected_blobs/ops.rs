@@ -50,6 +50,16 @@ pub(super) fn mark_page() -> u32 {
 ///
 /// Rows with `held` set (legal hold, S9) are never moved, swept or listed
 /// for the reconciler.
+///
+/// The listings never return more than `limit` rows, and none for a
+/// `limit` of zero or less. Timestamps compare at the precision they are
+/// stored with (whole milliseconds, `timestamp_millis`) in both drivers, so
+/// a cursor taken from a listed row means the same place in both.
+///
+/// A stored row that cannot be decoded is logged by its id and left as it
+/// is; a listing reads past it and it takes no place in the page. So a page
+/// shorter than `limit` is the end of the listing, and the last row of a
+/// page is always a cursor further on.
 #[async_trait]
 pub trait AbstractProtectedChannelBlobs: Sync + Send {
     /// Reserve quota for `blob` and insert it as `Reserved`, atomically.
@@ -138,19 +148,42 @@ pub trait AbstractProtectedChannelBlobs: Sync + Send {
         reason: ProtectedBlobDeletedReason,
     ) -> Result<()>;
 
-    /// Up to `limit` unheld `Deleted` rows, oldest `updated_at` first
-    async fn fetch_protected_blobs_to_sweep(&self, limit: i64)
-        -> Result<Vec<ProtectedChannelBlob>>;
+    /// Up to `limit` unheld `Deleted` rows in `(updated_at, _id)` order,
+    /// oldest first, strictly after `after`: the `(updated_at, id)` of the
+    /// last row of the previous page, or `None` to start.
+    ///
+    /// The cursor is there because a listed row may stay (its server is
+    /// under a legal hold, or its object cannot be deleted): without it such
+    /// rows would fill every page and the rows behind them would never be
+    /// swept. The id breaks ties, so the many rows of one bulk mark (one
+    /// `updated_at`) are neither skipped nor listed twice where a page ends
+    /// between them. The row the cursor came from may be gone. A `Deleted`
+    /// row never changes again, so a walk lists each row at most once. Rows
+    /// deleted while it runs lengthen it, so the caller bounds how many pages
+    /// one tick reads; one that lands behind the cursor (a slow commit, a
+    /// late clock) waits for the next walk.
+    async fn fetch_protected_blobs_to_sweep(
+        &self,
+        after: Option<(Timestamp, String)>,
+        limit: i64,
+    ) -> Result<Vec<ProtectedChannelBlob>>;
 
     /// Delete the row `id` once its object is gone. Only an unheld
     /// `Deleted` row is removed; anything else (or nothing) is a no-op.
     async fn delete_protected_blob_row(&self, id: &str) -> Result<()>;
 
     /// Up to `limit` unheld `Reserved | Uploaded` rows last changed before
-    /// `older_than`, oldest first
+    /// `older_than`, in `(updated_at, _id)` order, oldest first, strictly
+    /// after `after` (as in `fetch_protected_blobs_to_sweep`).
+    ///
+    /// The cursor is there because a row whose delete keeps failing stays
+    /// stale: without it such rows would fill every page. With one
+    /// `older_than` for the whole walk it ends: a row that changes while it
+    /// runs gets a newer `updated_at` than the cutoff and leaves the listing.
     async fn fetch_stale_protected_blobs(
         &self,
         older_than: Timestamp,
+        after: Option<(Timestamp, String)>,
         limit: i64,
     ) -> Result<Vec<ProtectedChannelBlob>>;
 
@@ -168,6 +201,20 @@ pub trait AbstractProtectedChannelBlobs: Sync + Send {
     /// `RECOUNT_ATTEMPTS` times, then gives up quietly (`Ok`) until the
     /// next tick.
     async fn recount_protected_storage(&self, channel_id: &str) -> Result<()>;
+
+    /// Up to `limit` ids of the channels that have a storage document,
+    /// ascending, strictly after `after_id` (the last id of the previous
+    /// page, or `None` to start).
+    ///
+    /// For the recount arm: the cursor keeps a channel whose recount fails
+    /// from pinning the page. A channel that gets its first document behind
+    /// the cursor waits for the next walk. A channel with no document is not
+    /// listed, whatever rows it has.
+    async fn fetch_protected_storage_channels_page(
+        &self,
+        after_id: Option<String>,
+        limit: i64,
+    ) -> Result<Vec<String>>;
 
     /// The storage counters of `channel_id`; a missing document is zeros
     async fn fetch_protected_storage(&self, channel_id: &str) -> Result<ProtectedChannelStorage>;
@@ -214,6 +261,13 @@ pub trait AbstractProtectedChannelBlobs: Sync + Send {
         channel_budget: i64,
         expires_at: Timestamp,
     ) -> Result<bool>;
+}
+
+/// A timestamp at the precision the rows are stored with. Both drivers
+/// order and compare on it; the Reference driver keeps the full one.
+pub(super) fn timestamp_millis(at: &Timestamp) -> i64 {
+    at.duration_since(Timestamp::UNIX_EPOCH)
+        .whole_milliseconds() as i64
 }
 
 /// Refuse a row that is not a fresh reservation
