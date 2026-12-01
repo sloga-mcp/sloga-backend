@@ -446,6 +446,7 @@ mod test {
                         components: None,
                         sticker_ids: None,
                         encrypted: None,
+                        blob_ids: None,
                         flags: None,
                     },
                     status: revolt_database::ScheduledMessageStatus::Pending,
