@@ -109,7 +109,12 @@ pub async fn router() -> Router<AppState> {
                 .options(options)
                 .layer(DefaultBodyLimit::max(crate::e2ee::E2EE_BLOB_BODY_LIMIT)),
         )
-        .route("/e2ee/:blob_id", get(crate::e2ee::fetch_blob))
+        .route(
+            "/e2ee/:blob_id",
+            get(crate::e2ee::fetch_blob)
+                .delete(crate::e2ee::delete_blob)
+                .options(options),
+        )
         // Take It Down evidence, reviewers only; static segments win over
         // the tag routes below
         .route("/takedown/evidence/:file_id", get(evidence::fetch_evidence))

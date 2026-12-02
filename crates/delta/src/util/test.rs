@@ -904,6 +904,8 @@ impl TestE2EEDevice {
             created_at: now,
             last_seen_at: now,
             last_session_id: session_id.to_string(),
+            features: 0,
+            features_signature: None,
         };
 
         TestE2EEDevice {

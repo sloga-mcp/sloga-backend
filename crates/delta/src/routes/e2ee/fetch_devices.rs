@@ -15,7 +15,8 @@ use rocket::{serde::json::Json, State};
 /// the remaining one-time key count (drives replenishment), the current and
 /// previous fallback keys, and the session the device is bound to with that
 /// session's name (protected channels design §7.2, S2-D38); for peers only
-/// the device id, protocol version and identity key are returned.
+/// the device id, protocol version, identity key and signed features are
+/// returned.
 ///
 /// Peer listings require a device-bound session (design §8) — only an
 /// E2EE-capable device has any use for them. Listing your OWN devices is
@@ -111,6 +112,8 @@ pub async fn fetch_devices(
             previous_fallback_key,
             session_id,
             session_name,
+            features: identity.features,
+            features_signature: identity.features_signature,
         });
     }
 

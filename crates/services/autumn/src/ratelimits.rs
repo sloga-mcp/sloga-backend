@@ -19,6 +19,10 @@ impl RatelimitResolver<Parts> for AutumnRatelimits {
             // per-recipient downloads rather than public CDN traffic
             (&Method::POST, &["e2ee"]) => ("e2ee_upload", None),
             (&Method::GET, &["e2ee", _]) => ("e2ee_fetch", None),
+            // Releases arrive in the same bursts as fetches (a device that
+            // fetched a backlog releases it); the bucket is separate so that
+            // neither can starve the other
+            (&Method::DELETE, &["e2ee", _]) => ("e2ee_delete", None),
             // Chunked uploads: session creation is scarce (each open session
             // can park gigabytes of parts); part PUTs must flow fast enough
             // for 150 parts at 3-way client concurrency plus retries;
@@ -41,8 +45,50 @@ impl RatelimitResolver<Parts> for AutumnRatelimits {
             "upload_session" => 20,
             "e2ee_upload" => 10,
             "e2ee_fetch" => 100,
+            "e2ee_delete" => 100,
             "any" => u32::MAX,
             _ => unreachable!("Bucket defined but no limit set"),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::http::Request;
+
+    fn bucket(method: Method, path: &str) -> (String, u32) {
+        let (parts, ()) = Request::builder()
+            .method(method)
+            .uri(path)
+            .body(())
+            .unwrap()
+            .into_parts();
+        let (bucket, resource) = AutumnRatelimits.resolve_bucket(&parts);
+        assert!(resource.is_none(), "one bucket per caller, not per blob");
+        let limit = AutumnRatelimits.resolve_bucket_limit(bucket);
+        (bucket.to_string(), limit)
+    }
+
+    #[test]
+    fn e2ee_blob_delete_has_its_own_bucket() {
+        assert_eq!(
+            bucket(Method::DELETE, "/e2ee/01BLOB"),
+            ("e2ee_delete".to_string(), 100)
+        );
+
+        // The siblings keep theirs
+        assert_eq!(
+            bucket(Method::GET, "/e2ee/01BLOB"),
+            ("e2ee_fetch".to_string(), 100)
+        );
+        assert_eq!(
+            bucket(Method::POST, "/e2ee"),
+            ("e2ee_upload".to_string(), 10)
+        );
+        assert_eq!(
+            bucket(Method::DELETE, "/attachments/upload/01SESSION"),
+            ("upload_session".to_string(), 20)
+        );
     }
 }

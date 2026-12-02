@@ -62,7 +62,8 @@ async fn main() -> Result<(), std::io::Error> {
             upload::complete_upload,
             upload::abort_upload,
             e2ee::upload_blob,
-            e2ee::fetch_blob
+            e2ee::fetch_blob,
+            e2ee::delete_blob
         ),
         components(
             schemas(

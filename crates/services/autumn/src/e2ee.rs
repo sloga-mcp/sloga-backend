@@ -9,12 +9,13 @@
 //! ciphertext before use, so a swapped or truncated blob fails closed).
 //!
 //! Lifecycle mirrors the envelope queue — transit storage, not history:
-//! deleted once every declared recipient device has fetched it, with a
-//! size-tiered TTL backstop swept by crond (`prune_e2ee_blobs`).
+//! deleted once every declared recipient device has fetched it or given it
+//! up, or as soon as its uploader deletes it, with a size-tiered TTL backstop
+//! swept by crond (`prune_e2ee_blobs`).
 
 use axum::{
     extract::{Path, State},
-    http::header,
+    http::{header, StatusCode},
     response::{IntoResponse, Response},
     Json,
 };
@@ -257,6 +258,46 @@ pub async fn upload_blob(
     Ok(Json(BlobUploadResponse { id }))
 }
 
+/// Remove a blob's S3 object, then its record; returns whether both are gone.
+///
+/// The record is only removed after the S3 object is gone — otherwise the
+/// object would be orphaned with nothing left to point the TTL sweep at it.
+/// On S3 failure the record stays and the sweep retries both.
+async fn remove_blob(db: &Database, blob: &E2EEBlob) -> Result<bool> {
+    match delete_from_s3(&blob.bucket_id, &E2EEBlob::s3_path(&blob.id)).await {
+        Ok(()) => {
+            db.delete_e2ee_blob(&blob.id).await?;
+            Ok(true)
+        }
+        Err(error) => {
+            tracing::warn!(
+                "failed to delete e2ee blob {} from S3 (TTL sweep will retry): {error:?}",
+                blob.id
+            );
+            Ok(false)
+        }
+    }
+}
+
+/// Mark one recipient device as done with a blob, and remove the blob once
+/// every recipient device is
+async fn mark_fetched(
+    db: &Database,
+    blob: &E2EEBlob,
+    user_id: &str,
+    device_id: &str,
+) -> Result<()> {
+    let updated = db
+        .mark_e2ee_blob_fetched(&blob.id, user_id, device_id)
+        .await?;
+
+    if updated.fully_fetched() {
+        remove_blob(db, &updated).await?;
+    }
+
+    Ok(())
+}
+
 /// Fetch an E2EE attachment blob
 ///
 /// Serves the ciphertext exactly as uploaded. Only a declared recipient
@@ -305,27 +346,8 @@ pub async fn fetch_blob(
     )
     .await?;
 
-    // Track the fetch; delete the blob once every recipient has it. The
-    // record is only removed after the S3 object is gone — otherwise the
-    // object would be orphaned with nothing left to point the TTL sweep
-    // at it. On S3 failure the record stays and the sweep retries both.
-    let updated = db
-        .mark_e2ee_blob_fetched(&blob.id, &user.id, &device_id)
-        .await?;
-
-    if updated.fully_fetched() {
-        match delete_from_s3(&blob.bucket_id, &E2EEBlob::s3_path(&blob.id)).await {
-            Ok(()) => {
-                db.delete_e2ee_blob(&blob.id).await?;
-            }
-            Err(error) => {
-                tracing::warn!(
-                    "failed to delete fully-fetched blob {} from S3 (TTL sweep will retry): {error:?}",
-                    blob.id
-                );
-            }
-        }
-    }
+    // Track the fetch; delete the blob once every recipient has it
+    mark_fetched(&db, &blob, &user.id, &device_id).await?;
 
     Ok((
         [
@@ -340,9 +362,92 @@ pub async fn fetch_blob(
         .into_response())
 }
 
+/// What a delete call does to a blob, by who is calling
+#[derive(Debug, PartialEq, Eq)]
+enum BlobDeletion {
+    /// The uploader withdraws the blob from every device
+    Remove,
+    /// A recipient device gives up its own claim; the others keep theirs
+    MarkFetched,
+}
+
+/// Decide what a delete call from this device may do; `None` means the caller
+/// may not know the blob exists.
+///
+/// The uploading USER comes first, from any of their devices, listed as a
+/// recipient or not: deleting a message for everyone is an account-level
+/// action. A recipient never removes a blob outright.
+fn decide_deletion(blob: &E2EEBlob, user_id: &str, device_id: &str) -> Option<BlobDeletion> {
+    if blob.uploader_user_id == user_id {
+        Some(BlobDeletion::Remove)
+    } else if blob.authorizes_fetch(user_id, device_id) {
+        Some(BlobDeletion::MarkFetched)
+    } else {
+        None
+    }
+}
+
+/// Delete an E2EE attachment blob
+///
+/// The uploader's call removes the blob for every device. A recipient's call
+/// only marks the calling device as done, as if it had fetched; the blob goes
+/// once every recipient device is. Anyone else, and any blob already gone,
+/// gets a 404. Requires a device-bound session.
+#[utoipa::path(
+    delete,
+    path = "/e2ee/{blob_id}",
+    responses(
+        (status = 204, description = "Blob was deleted, or released by this device")
+    ),
+    params(
+        ("blob_id" = String, Path, description = "Blob identifier")
+    ),
+    security(("session_token" = []))
+)]
+pub async fn delete_blob(
+    State(db): State<Database>,
+    user: User,
+    session: Session,
+    Path(blob_id): Path<String>,
+) -> Result<StatusCode> {
+    require_e2ee_enabled().await?;
+
+    let device_id = require_bound_device_id(&db, &user, &session).await?;
+
+    let blob = db.fetch_e2ee_blob(&blob_id).await?;
+
+    // No SendMessage check: the sender must still be able to withdraw a file,
+    // and a recipient to release one, after either side blocks the other
+    match decide_deletion(&blob, &user.id, &device_id) {
+        Some(BlobDeletion::Remove) => {
+            // The blob is still there if S3 refused, so do not report it gone;
+            // the caller can retry
+            if !remove_blob(&db, &blob).await? {
+                return Err(create_error!(InternalError));
+            }
+        }
+        Some(BlobDeletion::MarkFetched) => {
+            mark_fetched(&db, &blob, &user.id, &device_id).await?;
+        }
+        // NotFound (not Forbidden), as in `fetch_blob`
+        None => return Err(create_error!(NotFound)),
+    }
+
+    Ok(StatusCode::NO_CONTENT)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{ratelimits::AutumnRatelimits, AppState};
+    use axum::middleware::from_fn_with_state;
+    use revolt_database::{iso8601_timestamp::Timestamp, DatabaseInfo, E2EEIdentity};
+    use revolt_files::object_exists_in_s3;
+    use revolt_ratelimits::axum as ratelimiter;
+    use revolt_result::ErrorType;
+    use std::future::Future;
+    use std::net::SocketAddr;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     fn recipients_json(count: usize) -> String {
         let entries: Vec<String> = (0..count)
@@ -402,5 +507,524 @@ mod tests {
         // uploads at the cap hang instead of succeeding. This is the
         // assertion that actually keeps the feature working.
         assert!(E2EE_BLOB_BODY_LIMIT < 95_000_000);
+    }
+
+    /// The scratch bucket autumn's S3-backed tests use; never the prod one
+    const TEST_BUCKET: &str = "autumn-upload-tests";
+
+    /// A bucket nobody creates: every delete in it fails
+    const MISSING_BUCKET: &str = "autumn-e2ee-no-such-bucket";
+
+    const ALICE: &str = "01AAAAAAAAAAAAAAAAAAAAAAAA";
+    const BOB: &str = "01BBBBBBBBBBBBBBBBBBBBBBBB";
+    const CAROL: &str = "01CCCCCCCCCCCCCCCCCCCCCCCC";
+    const MALLORY: &str = "01MMMMMMMMMMMMMMMMMMMMMMMM";
+
+    const CIPHERTEXT: &[u8] = b"opaque ciphertext";
+
+    /// Run a test body on the driver `TEST_DB` names, in a throwaway database
+    /// dropped afterwards even if the body panics. `DatabaseInfo::Test`
+    /// refuses to connect at all when `TEST_DB` is unset.
+    async fn with_db<F, Fut>(e2ee_enabled: bool, test: F)
+    where
+        F: FnOnce(Database) -> Fut,
+        Fut: Future<Output = ()> + Send + 'static,
+    {
+        // The config is built once per process, so this holds under nextest
+        // (one process per test); prove the override reached it
+        std::env::set_var("REVOLT__FEATURES__E2EE_ENABLED", e2ee_enabled.to_string());
+        assert_eq!(config().await.features.e2ee_enabled, e2ee_enabled);
+
+        let db = DatabaseInfo::Test(format!("revolt_test_{}", ulid::Ulid::new().0))
+            .connect()
+            .await
+            .expect("test database");
+
+        let outcome = tokio::spawn(test(db.clone())).await;
+
+        if let Database::MongoDb(mongo) = &db {
+            assert!(mongo.1.starts_with("revolt_test_"));
+            mongo.db().drop().await.expect("drop the test database");
+        }
+
+        if let Err(error) = outcome {
+            std::panic::resume_unwind(error.into_panic());
+        }
+    }
+
+    /// A device id in the shape the server accepts
+    fn device(n: u32) -> String {
+        format!("{n:032x}")
+    }
+
+    fn user(id: &str) -> User {
+        User {
+            id: id.to_string(),
+            username: id.to_string(),
+            discriminator: "0001".to_string(),
+            ..Default::default()
+        }
+    }
+
+    fn session(user_id: &str, id: &str) -> Session {
+        Session {
+            id: id.to_string(),
+            user_id: user_id.to_string(),
+            token: format!("token-{id}"),
+            name: "test".to_string(),
+            last_seen: Timestamp::now_utc(),
+            origin: None,
+            subscription: None,
+        }
+    }
+
+    /// A signed-in device: an identity bound to its own session
+    async fn sign_in(db: &Database, user_id: &str, device_id: &str) -> (User, Session) {
+        let session = session(user_id, &format!("{user_id}-{device_id}"));
+        let now = Timestamp::now_utc();
+
+        // Deserialized so that fields with a default can be left out
+        let identity: E2EEIdentity = serde_json::from_value(serde_json::json!({
+            "_id": format!("{user_id}:{device_id}"),
+            "user_id": user_id,
+            "device_id": device_id,
+            "protocol_version": 1,
+            "ed25519_key": format!("ed-{user_id}-{device_id}"),
+            "curve25519_key": format!("curve-{user_id}-{device_id}"),
+            "signature": "signature",
+            "fallback_key": { "key_id": "key", "key": "key", "signature": "signature" },
+            "created_at": now,
+            "last_seen_at": now,
+            "last_session_id": session.id,
+        }))
+        .expect("test identity");
+        db.insert_e2ee_identity(&identity).await.unwrap();
+
+        (user(user_id), session)
+    }
+
+    fn blob(bucket_id: &str, recipients: &[(&str, u32)]) -> E2EEBlob {
+        E2EEBlob {
+            id: ulid::Ulid::new().to_string(),
+            uploader_user_id: ALICE.to_string(),
+            uploader_device_id: device(1),
+            size: CIPHERTEXT.len() as isize,
+            bucket_id: bucket_id.to_string(),
+            iv: String::new(),
+            key_id: None,
+            recipients: recipients
+                .iter()
+                .map(|(user_id, n)| E2EEBlobRecipient {
+                    user_id: user_id.to_string(),
+                    device_id: device(*n),
+                    fetched: false,
+                })
+                .collect(),
+        }
+    }
+
+    /// A blob uploaded by Alice's device 1: the S3 object, then the record
+    async fn stored_blob(db: &Database, recipients: &[(&str, u32)]) -> E2EEBlob {
+        use revolt_files::{EncryptionKey, FileStorageRepository, S3Storage};
+        let storage = S3Storage::from_config(EncryptionKey::from_config().await).await;
+        // Already-exists is fine
+        let _ = storage.create_bucket(TEST_BUCKET).await;
+
+        let mut blob = blob(TEST_BUCKET, recipients);
+        let (iv, key_id) = upload_to_s3(TEST_BUCKET, &E2EEBlob::s3_path(&blob.id), CIPHERTEXT)
+            .await
+            .unwrap();
+        blob.iv = iv;
+        blob.key_id = key_id;
+        db.insert_e2ee_blob(&blob).await.unwrap();
+        assert!(object_exists(&blob).await, "setup: the object is in place");
+        blob
+    }
+
+    async fn object_exists(blob: &E2EEBlob) -> bool {
+        object_exists_in_s3(&blob.bucket_id, &E2EEBlob::s3_path(&blob.id))
+            .await
+            .unwrap()
+    }
+
+    async fn delete(
+        db: &Database,
+        (user, session): &(User, Session),
+        blob_id: &str,
+    ) -> Result<StatusCode> {
+        delete_blob(
+            State(db.clone()),
+            user.clone(),
+            session.clone(),
+            Path(blob_id.to_string()),
+        )
+        .await
+    }
+
+    async fn fetch(
+        db: &Database,
+        (user, session): &(User, Session),
+        blob_id: &str,
+    ) -> Result<Vec<u8>> {
+        let response = fetch_blob(
+            State(db.clone()),
+            user.clone(),
+            session.clone(),
+            Path(blob_id.to_string()),
+        )
+        .await?;
+        Ok(axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap()
+            .to_vec())
+    }
+
+    /// The devices a blob's record says are done with it
+    async fn fetched_by(db: &Database, blob: &E2EEBlob) -> Vec<(String, String)> {
+        db.fetch_e2ee_blob(&blob.id)
+            .await
+            .unwrap()
+            .recipients
+            .into_iter()
+            .filter(|recipient| recipient.fetched)
+            .map(|recipient| (recipient.user_id, recipient.device_id))
+            .collect()
+    }
+
+    /// Neither the record nor the object is left
+    async fn assert_gone(db: &Database, blob: &E2EEBlob) {
+        assert_not_found(db.fetch_e2ee_blob(&blob.id).await);
+        assert!(!object_exists(blob).await, "the object must be gone");
+    }
+
+    #[track_caller]
+    fn assert_not_found<T: std::fmt::Debug>(result: Result<T>) {
+        match result {
+            Err(error) if matches!(error.error_type, ErrorType::NotFound) => {}
+            other => panic!("expected NotFound, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn deletion_is_decided_by_who_uploaded() {
+        let blob = blob(TEST_BUCKET, &[(BOB, 1), (ALICE, 2)]);
+
+        // The uploader, from the uploading device, a listed other device, and
+        // a device linked after the upload
+        for n in [1, 2, 3] {
+            assert_eq!(
+                decide_deletion(&blob, ALICE, &device(n)),
+                Some(BlobDeletion::Remove)
+            );
+        }
+
+        // A recipient device
+        assert_eq!(
+            decide_deletion(&blob, BOB, &device(1)),
+            Some(BlobDeletion::MarkFetched)
+        );
+
+        // A recipient's unlisted device, and an outsider, including one
+        // borrowing a listed or the uploading device id
+        assert_eq!(decide_deletion(&blob, BOB, &device(2)), None);
+        for n in [1, 2, 9] {
+            assert_eq!(decide_deletion(&blob, MALLORY, &device(n)), None);
+        }
+    }
+
+    /// The uploader's delete removes the blob for everyone, whoever has not
+    /// fetched yet, from any of the uploader's devices; a second is a 404
+    #[tokio::test]
+    async fn uploader_delete_removes_the_blob() {
+        with_db(true, |db| async move {
+            let bob = sign_in(&db, BOB, &device(1)).await;
+            let alice_listed = sign_in(&db, ALICE, &device(2)).await;
+
+            // The uploading device, a listed other device, an unlisted one
+            let uploading = sign_in(&db, ALICE, &device(1)).await;
+            let unlisted = sign_in(&db, ALICE, &device(3)).await;
+            for alice in [&uploading, &alice_listed, &unlisted] {
+                let blob = stored_blob(&db, &[(BOB, 1), (ALICE, 2)]).await;
+                assert_eq!(
+                    delete(&db, alice, &blob.id).await.unwrap(),
+                    StatusCode::NO_CONTENT
+                );
+                assert_gone(&db, &blob).await;
+
+                assert_not_found(fetch(&db, &bob, &blob.id).await);
+                assert_not_found(fetch(&db, &alice_listed, &blob.id).await);
+                assert_not_found(delete(&db, alice, &blob.id).await);
+                assert_not_found(delete(&db, &bob, &blob.id).await);
+            }
+        })
+        .await;
+    }
+
+    /// A recipient's delete marks its own device and nothing else, however
+    /// often it is repeated; the other devices can still fetch
+    #[tokio::test]
+    async fn recipient_delete_only_marks_its_own_device() {
+        with_db(true, |db| async move {
+            let bob_1 = sign_in(&db, BOB, &device(1)).await;
+            let bob_2 = sign_in(&db, BOB, &device(2)).await;
+            let carol = sign_in(&db, CAROL, &device(1)).await;
+            let blob = stored_blob(&db, &[(BOB, 1), (BOB, 2), (CAROL, 1)]).await;
+
+            for _ in 0..3 {
+                assert_eq!(
+                    delete(&db, &bob_1, &blob.id).await.unwrap(),
+                    StatusCode::NO_CONTENT
+                );
+                assert_eq!(
+                    fetched_by(&db, &blob).await,
+                    vec![(BOB.to_string(), device(1))]
+                );
+                assert!(object_exists(&blob).await, "others still need it");
+            }
+
+            assert_eq!(fetch(&db, &bob_2, &blob.id).await.unwrap(), CIPHERTEXT);
+            assert_eq!(fetch(&db, &carol, &blob.id).await.unwrap(), CIPHERTEXT);
+
+            // Carol's was the last one
+            assert_gone(&db, &blob).await;
+        })
+        .await;
+    }
+
+    /// The last listed device's delete removes the blob, after deletes and
+    /// fetches from the others alike
+    #[tokio::test]
+    async fn last_recipient_delete_removes_the_blob() {
+        with_db(true, |db| async move {
+            let bob = sign_in(&db, BOB, &device(1)).await;
+            let alice_listed = sign_in(&db, ALICE, &device(2)).await;
+            let carol = sign_in(&db, CAROL, &device(1)).await;
+            let blob = stored_blob(&db, &[(ALICE, 2), (BOB, 1), (CAROL, 1)]).await;
+
+            fetch(&db, &alice_listed, &blob.id).await.unwrap();
+            delete(&db, &bob, &blob.id).await.unwrap();
+            assert!(object_exists(&blob).await, "Carol still needs it");
+
+            assert_eq!(
+                delete(&db, &carol, &blob.id).await.unwrap(),
+                StatusCode::NO_CONTENT
+            );
+            assert_gone(&db, &blob).await;
+            assert_not_found(delete(&db, &carol, &blob.id).await);
+            assert_not_found(delete(&db, &bob, &blob.id).await);
+        })
+        .await;
+    }
+
+    /// An outsider, a recipient's unlisted device and a blob that does not
+    /// exist all get the same 404, and nothing changes. A session bound to no
+    /// device is refused before the lookup, so it learns nothing either.
+    #[tokio::test]
+    async fn outsiders_get_the_missing_blob_404() {
+        with_db(true, |db| async move {
+            // Mallory's device id is one Bob has listed
+            let mallory = sign_in(&db, MALLORY, &device(1)).await;
+            let bob_unlisted = sign_in(&db, BOB, &device(2)).await;
+            let blob = stored_blob(&db, &[(BOB, 1)]).await;
+            let missing = ulid::Ulid::new().to_string();
+
+            for caller in [&mallory, &bob_unlisted] {
+                assert_not_found(delete(&db, caller, &blob.id).await);
+                assert_not_found(delete(&db, caller, &missing).await);
+                assert_not_found(fetch(&db, caller, &blob.id).await);
+            }
+
+            // The uploader's web session, and Mallory holding Alice's
+            // session id, have no device of their own bound to it
+            let (alice, alice_session) = sign_in(&db, ALICE, &device(1)).await;
+            let web = (alice, session(ALICE, "web"));
+            let borrowed = (mallory.0.clone(), alice_session);
+            for caller in [&web, &borrowed] {
+                for id in [&blob.id, &missing] {
+                    let error = delete(&db, caller, id).await.unwrap_err();
+                    assert!(
+                        matches!(error.error_type, ErrorType::NotAuthenticated),
+                        "{error:?}"
+                    );
+                }
+            }
+
+            assert!(fetched_by(&db, &blob).await.is_empty());
+            assert!(object_exists(&blob).await);
+
+            let _ = delete_from_s3(TEST_BUCKET, &E2EEBlob::s3_path(&blob.id)).await;
+        })
+        .await;
+    }
+
+    /// When S3 refuses the delete the record stays for the TTL sweep, so the
+    /// object is never untracked; the uploader is told, the recipient's own
+    /// mark stands
+    #[tokio::test]
+    async fn s3_failure_keeps_the_record() {
+        with_db(true, |db| async move {
+            let alice = sign_in(&db, ALICE, &device(1)).await;
+            let bob = sign_in(&db, BOB, &device(1)).await;
+
+            let blob = blob(MISSING_BUCKET, &[(BOB, 1)]);
+            db.insert_e2ee_blob(&blob).await.unwrap();
+
+            for _ in 0..2 {
+                let error = delete(&db, &alice, &blob.id).await.unwrap_err();
+                assert!(
+                    matches!(error.error_type, ErrorType::InternalError),
+                    "{error:?}"
+                );
+                assert!(fetched_by(&db, &blob).await.is_empty());
+            }
+
+            assert_eq!(
+                delete(&db, &bob, &blob.id).await.unwrap(),
+                StatusCode::NO_CONTENT
+            );
+            assert_eq!(
+                fetched_by(&db, &blob).await,
+                vec![(BOB.to_string(), device(1))]
+            );
+        })
+        .await;
+    }
+
+    /// With the feature off nobody can delete, and a real blob answers like a
+    /// missing one
+    #[tokio::test]
+    async fn delete_is_behind_the_feature_flag() {
+        with_db(false, |db| async move {
+            let alice = sign_in(&db, ALICE, &device(1)).await;
+            let blob = blob(MISSING_BUCKET, &[(BOB, 1)]);
+            db.insert_e2ee_blob(&blob).await.unwrap();
+
+            for id in [blob.id.clone(), ulid::Ulid::new().to_string()] {
+                let error = delete(&db, &alice, &id).await.unwrap_err();
+                assert!(
+                    matches!(
+                        &error.error_type,
+                        ErrorType::FeatureDisabled { feature } if feature == "e2ee"
+                    ),
+                    "{error:?}"
+                );
+            }
+            assert!(db.fetch_e2ee_blob(&blob.id).await.is_ok());
+        })
+        .await;
+    }
+
+    /// One HTTP/1.1 request, raw: (status, lowercased head, body)
+    async fn http(
+        address: SocketAddr,
+        method: &str,
+        path: &str,
+        headers: &[(&str, &str)],
+    ) -> (u16, String, String) {
+        let mut request =
+            format!("{method} {path} HTTP/1.1\r\nHost: autumn.test\r\nConnection: close\r\n");
+        for (name, value) in headers {
+            request.push_str(&format!("{name}: {value}\r\n"));
+        }
+        request.push_str("\r\n");
+
+        let mut stream = tokio::net::TcpStream::connect(address).await.unwrap();
+        stream.write_all(request.as_bytes()).await.unwrap();
+        let mut raw = String::new();
+        stream.read_to_string(&mut raw).await.unwrap();
+
+        let (head, body) = raw.split_once("\r\n\r\n").expect("a response head");
+        let status = head.split(' ').nth(1).unwrap().parse().unwrap();
+        (status, head.to_lowercase(), body.to_string())
+    }
+
+    /// Over the wire, through the real router, auth extractors and rate
+    /// limiter: the route is registered, a webview preflight allows DELETE,
+    /// and the 404s are the same bytes for a hidden and a missing blob
+    #[allow(clippy::disallowed_methods)]
+    #[tokio::test]
+    async fn delete_over_http() {
+        with_db(true, |db| async move {
+            let alice = sign_in(&db, ALICE, &device(1)).await;
+            let mallory = sign_in(&db, MALLORY, &device(1)).await;
+            for (user, session) in [&alice, &mallory] {
+                db.insert_user(user).await.unwrap();
+                db.save_session(session).await.unwrap();
+            }
+            let blob = stored_blob(&db, &[(BOB, 1)]).await;
+            let path = format!("/e2ee/{}", blob.id);
+            let missing = format!("/e2ee/{}", ulid::Ulid::new());
+
+            let state = AppState {
+                database: db.clone(),
+                ratelimit_storage: ratelimiter::RatelimitStorage::new(AutumnRatelimits),
+            };
+            let app = crate::api::router()
+                .await
+                .layer(from_fn_with_state(
+                    state.clone(),
+                    ratelimiter::ratelimit_middleware,
+                ))
+                .with_state(state);
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let address = listener.local_addr().unwrap();
+            let server = tokio::spawn(async move {
+                axum::serve(listener, app.into_make_service())
+                    .await
+                    .unwrap();
+            });
+
+            for origin in ["https://tauri.localhost", "app://sloga", "null"] {
+                let (status, head, _) = http(
+                    address,
+                    "OPTIONS",
+                    &path,
+                    &[
+                        ("Origin", origin),
+                        ("Access-Control-Request-Method", "DELETE"),
+                        ("Access-Control-Request-Headers", "x-session-token"),
+                    ],
+                )
+                .await;
+                assert_eq!(status, 200, "{head}");
+                assert!(head.contains("access-control-allow-origin: *"), "{head}");
+                let methods = head
+                    .lines()
+                    .find(|line| line.starts_with("access-control-allow-methods:"))
+                    .expect("allowed methods");
+                assert!(methods.contains("delete"), "{methods}");
+                assert!(
+                    head.contains("access-control-allow-headers: x-session-token"),
+                    "{head}"
+                );
+            }
+
+            let alice_token = [("X-Session-Token", alice.1.token.as_str())];
+            let mallory_token = [("X-Session-Token", mallory.1.token.as_str())];
+
+            // No credentials: refused, real blob or not
+            let (hidden, ..) = http(address, "DELETE", &path, &[]).await;
+            let (absent, ..) = http(address, "DELETE", &missing, &[]).await;
+            assert_eq!((hidden, absent), (401, 401));
+
+            let (status, head, hidden) = http(address, "DELETE", &path, &mallory_token).await;
+            assert_eq!(status, 404);
+            assert!(head.contains("x-ratelimit-limit: 100"), "{head}");
+            let (status, _, absent) = http(address, "DELETE", &missing, &mallory_token).await;
+            assert_eq!(status, 404);
+            assert_eq!(hidden, absent);
+            assert!(object_exists(&blob).await);
+
+            let (status, _, body) = http(address, "DELETE", &path, &alice_token).await;
+            assert_eq!((status, body.as_str()), (204, ""));
+            assert_gone(&db, &blob).await;
+
+            let (status, _, gone) = http(address, "DELETE", &path, &alice_token).await;
+            assert_eq!(status, 404);
+            assert_eq!(gone, absent);
+
+            server.abort();
+        })
+        .await;
     }
 }

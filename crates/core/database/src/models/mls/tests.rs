@@ -825,6 +825,8 @@ fn identity_row(member: &MlsMemberDevice) -> E2EEIdentity {
         created_at: Timestamp::now_utc(),
         last_seen_at: Timestamp::now_utc(),
         last_session_id: "session".to_string(),
+        features: 0,
+        features_signature: None,
     }
 }
 
