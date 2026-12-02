@@ -4321,7 +4321,7 @@ mod message_blob_ids_bridge_tests {
             blob_ids: Some(blob_ids()),
             ..Default::default()
         };
-        let model = row.into_model(None, None);
+        let model = row.into_model(None, None, crate::AttachmentExpiry::none());
         assert_eq!(model.blob_ids, Some(blob_ids()));
 
         let json = serde_json::to_value(&model).unwrap();
@@ -4330,7 +4330,7 @@ mod message_blob_ids_bridge_tests {
 
     #[test]
     fn into_model_omits_absent_blob_ids() {
-        let model = crate::Message::default().into_model(None, None);
+        let model = crate::Message::default().into_model(None, None, crate::AttachmentExpiry::none());
         assert_eq!(model.blob_ids, None);
 
         let json = serde_json::to_value(&model).unwrap();
@@ -4344,10 +4344,10 @@ mod message_blob_ids_bridge_tests {
             blob_ids: Some(blob_ids()),
             ..Default::default()
         }
-        .into();
+        .into_model(crate::AttachmentExpiry::none());
         assert_eq!(partial.blob_ids, Some(blob_ids()));
 
-        let untouched: v0::PartialMessage = crate::PartialMessage::default().into();
+        let untouched: v0::PartialMessage = crate::PartialMessage::default().into_model(crate::AttachmentExpiry::none());
         assert_eq!(untouched.blob_ids, None);
         let json = serde_json::to_value(&untouched).unwrap();
         assert_eq!(json.get("blob_ids"), None);
