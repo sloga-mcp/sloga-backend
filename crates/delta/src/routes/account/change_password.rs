@@ -406,7 +406,7 @@ mod tests {
     /// writes anything but the hash and the flag, so that a pending reset or
     /// an unrelated change made meanwhile is lost.
     #[test]
-    fn a_stale_save_does_not_undo_a_change() {
+    fn save_after_a_change() {
         crate::util::test::rt().block_on(async {
             let harness = TestHarness::new().await;
 

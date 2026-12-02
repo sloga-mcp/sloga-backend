@@ -864,7 +864,7 @@ mod tests {
     /// completed, writes the password, the flag or the reset; or the token
     /// then works a second time.
     #[test]
-    fn a_stale_save_does_not_undo_a_reset() {
+    fn save_after_a_reset() {
         crate::util::test::rt().block_on(async {
             let harness = TestHarness::new().await;
             let (id, _, token) = reset_setup(&harness).await;

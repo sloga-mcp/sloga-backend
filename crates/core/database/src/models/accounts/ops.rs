@@ -1911,7 +1911,7 @@ mod tests {
     /// Fails if: a copy loaded before a password change, saved after it,
     /// puts the old hash or the old flag back.
     #[tokio::test]
-    async fn stale_save_keeps_a_changed_password() {
+    async fn save_after_set_password() {
         database_test!(|db| async move {
             for (id, before) in [
                 ("01ACCOUNTPWSTALESET0000000", false),
@@ -1959,7 +1959,7 @@ mod tests {
     /// completed, writes the hash, the flag or the reset; or a
     /// copy loaded before a reset was requested removes the pending one.
     #[tokio::test]
-    async fn stale_save_keeps_a_completed_reset() {
+    async fn save_after_complete_reset() {
         database_test!(|db| async move {
             let acct = Account {
                 password_absent: true,
@@ -2221,7 +2221,7 @@ mod tests {
     async fn reset_complete_concurrent() {
         database_test!(|db| async move {
             let acct = Account {
-                password_reset: reset_info("race-reset", far_future()),
+                password_reset: reset_info("shared-reset", far_future()),
                 ..account("01ACCOUNTPWRESETRACE000000")
             };
             db.save_account(&acct).await.unwrap();
@@ -2229,7 +2229,7 @@ mod tests {
             let hashes: Vec<String> = (0..10).map(|n| format!("$argon2i$hash-{n}")).collect();
             let attempts = hashes
                 .iter()
-                .map(|hash| db.complete_account_password_reset(&acct.id, "race-reset", hash));
+                .map(|hash| db.complete_account_password_reset(&acct.id, "shared-reset", hash));
             let results = futures::future::join_all(attempts).await;
 
             let mut winners = vec![];
@@ -2238,7 +2238,7 @@ mod tests {
                     winners.push(hash);
                 }
             }
-            assert_eq!(winners.len(), 1, "a reset token may be spent once");
+            assert_eq!(winners.len(), 1, "one completion per token");
             assert_eq!(
                 &db.fetch_account(&acct.id).await.unwrap().password,
                 winners[0]
