@@ -200,9 +200,10 @@ pub async fn create_forum_post(
         }
     }
 
+    let expiry = revolt_database::AttachmentExpiry::for_message(db, &message, Some(&post)).await;
     Ok(Json(v0::ForumPostResponse {
         post: post.into(),
-        message: message.into_model(Some(model_user), model_member),
+        message: message.into_model(Some(model_user), model_member, expiry),
     }))
 }
 

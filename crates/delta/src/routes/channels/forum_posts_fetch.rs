@@ -294,19 +294,36 @@ pub async fn fetch_forum_posts(
         (None, None)
     };
 
+    // Deadlines of large attachments: one user lookup for both lists, none
+    // when neither holds a large file. Every message here lives in one of
+    // `posts`, so the server is read from those.
+    let listed: Vec<Message> = starters
+        .iter()
+        .flatten()
+        .chain(last_messages.iter().flatten())
+        .cloned()
+        .collect();
+    let expiries = revolt_database::AttachmentExpiry::for_messages(db, &listed, &posts).await;
+
     Ok(Json(v0::ForumPostsResponse {
         posts: posts.into_iter().map(Into::into).collect(),
         starters: starters.map(|messages| {
             messages
                 .into_iter()
-                .map(|message| message.into_model(None, None))
+                .map(|message| {
+                    let expiry = expiries.get(&message);
+                    message.into_model(None, None, expiry)
+                })
                 .collect()
         }),
         stats,
         last_messages: last_messages.map(|messages| {
             messages
                 .into_iter()
-                .map(|message| message.into_model(None, None))
+                .map(|message| {
+                    let expiry = expiries.get(&message);
+                    message.into_model(None, None, expiry)
+                })
                 .collect()
         }),
         users,

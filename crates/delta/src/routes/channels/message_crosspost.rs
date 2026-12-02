@@ -191,7 +191,9 @@ pub async fn message_crosspost(
         .ok();
     }
 
-    Ok(Json(origin.into_model(None, None)))
+    let expiry =
+        revolt_database::AttachmentExpiry::for_message(db, &origin, Some(&source_channel)).await;
+    Ok(Json(origin.into_model(None, None, expiry)))
 }
 
 #[cfg(test)]

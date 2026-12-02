@@ -386,6 +386,15 @@ pub enum ErrorType {
         side: String,
     },
 
+    // ? Account email errors
+    /// The action needs an account with a confirmed email, and this account
+    /// has none. `action` is one of `join_server` (the welcome server) or
+    /// `friend_request_note` (a note on a request to a stranger, from a new
+    /// account).
+    EmailRequired {
+        action: String,
+    },
+
     // ? Payment and Cipher errors
     /// Payments are switched off in the config (`[features.payments]`)
     PaymentsDisabled,
@@ -675,6 +684,26 @@ mod tests {
         assert_eq!(
             serde_json::to_string(&error).unwrap(),
             r#"{"type":"EncryptionRequired","side":"sender"}"#
+        );
+    }
+
+    /// The type and the action the client keys its "confirm an email first"
+    /// copy on
+    #[cfg(feature = "serde")]
+    #[test]
+    fn email_required_error_serializes_by_name() {
+        let error = create_error!(EmailRequired {
+            action: "join_server".to_string(),
+        });
+
+        let value = serde_json::to_value(&error).unwrap();
+        assert_eq!(
+            value,
+            serde_json::json!({ "type": "EmailRequired", "action": "join_server" })
+        );
+        assert_eq!(
+            serde_json::to_string(&error).unwrap(),
+            r#"{"type":"EmailRequired","action":"join_server"}"#
         );
     }
 

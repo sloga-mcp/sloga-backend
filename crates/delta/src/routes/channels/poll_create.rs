@@ -215,7 +215,12 @@ pub async fn poll_create(
         });
     }
 
-    Ok(Json(message.into_model(Some(model_user), model_member)))
+    let expiry = revolt_database::AttachmentExpiry::for_message(db, &message, Some(&channel)).await;
+    Ok(Json(message.into_model(
+        Some(model_user),
+        model_member,
+        expiry,
+    )))
 }
 
 #[cfg(test)]

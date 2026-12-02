@@ -559,6 +559,9 @@ push_session_scope = true
 dm_dupe_enabled = false
 dm_dupe_pause = true
 dm_dupe_threshold = 3
+# Accounts younger than [features.passkeys] noemail_guard_days with no confirmed email;
+# clamped to 2..=dm_dupe_threshold
+dm_dupe_noemail_threshold = 2
 dm_dupe_window_hours = 24
 dm_dupe_min_chars = 30
 dm_dupe_rearm_days = 30
@@ -689,8 +692,9 @@ only_enforced = true
 # off. Prod sets these in Revolt.overrides.toml under an explicit
 # [features.passkeys] header, or with REVOLT__FEATURES__PASSKEYS__AVAILABLE
 # (and __SIGNUP, __SIGNUP_WITHOUT_EMAIL, __BACKUP_UNLOCK, __RP_ID, __ORIGINS,
-# __SIGNUP_WITHOUT_EMAIL_PER_HOUR, __SIGNUP_WITHOUT_EMAIL_PER_DAY), then
-# RESTARTS delta.
+# __SIGNUP_WITHOUT_EMAIL_PER_HOUR, __SIGNUP_WITHOUT_EMAIL_PER_DAY,
+# __NOEMAIL_GUARD_DAYS). This table is read by delta AND crond (crond's
+# scheduled DMs run the copy-paste detector), so a change RESTARTS both.
 available = false                 # passkey sign-in, add/remove, ticket factor
 signup = false                    # passkey sign-up
 signup_without_email = false      # sign-up with no email (needs both caps below > 0)
@@ -704,6 +708,10 @@ rp_id = "app.sloga.gg"
 origins = ["https://app.sloga.gg"]
 signup_without_email_per_hour = 0    # site-wide cap; 0 = none allowed (fails closed)
 signup_without_email_per_day = 0     # site-wide cap; 0 = none allowed (fails closed)
+# Days an account with no confirmed email counts as new: the lower copy-paste DM
+# threshold ([features.antispam] dm_dupe_noemail_threshold) and no friend-request
+# notes to strangers. 0 = off; capped at 365. The welcome-server rule ignores it.
+noemail_guard_days = 7
 
 [features.takedown]
 # Take It Down Act requests. Ships OFF; prod sets it in Revolt.overrides.toml under an explicit

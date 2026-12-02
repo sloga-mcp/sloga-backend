@@ -638,7 +638,8 @@ mod tests {
         };
         assert!(m1.contains_mass_push_mention());
         let push = PushNotification::from(
-            m1.clone().into_model(None, None),
+            m1.clone()
+                .into_model(None, None, crate::AttachmentExpiry::none()),
             None,
             x_channel.clone().into(),
         )
@@ -713,7 +714,9 @@ mod tests {
             ..Default::default()
         };
         let push = PushNotification::from(
-            message.clone().into_model(None, None),
+            message
+                .clone()
+                .into_model(None, None, crate::AttachmentExpiry::none()),
             None,
             text_channel(&channel, &new_id()).into(),
         )

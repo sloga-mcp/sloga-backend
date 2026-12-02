@@ -473,7 +473,9 @@ async fn write_signup(
     .await
     {
         Ok((answer, onboarded)) => {
-            onboarded.settle(db).await;
+            // The account as this sign-up wrote it: an account with no
+            // email is not joined to the welcome server
+            onboarded.settle(db, account.has_confirmed_email()).await;
 
             EventV1::CreateAccount { account }.global().await;
 
@@ -615,6 +617,9 @@ mod tests {
 
     use super::super::fixtures::{keys, kind, seed_passkey};
     use super::{clear_gates, undo_signup, write_signup};
+    use crate::routes::onboard::complete::welcome_fixtures::{
+        is_member, new_welcome_id, store_server_as,
+    };
     use crate::util::email_code;
     use crate::util::passkey::{self, VerifiedPasskey};
     use crate::util::passkey_signup::{self, PendingSignup, SignupFields};
@@ -2127,5 +2132,85 @@ mod tests {
             assert!(answer.1.get("signup_id").is_none(), "{}", path);
             assert!(answer.1.get("challenge_id").is_none(), "{}", path);
         }
+    }
+
+    /// As `harness_with_signup`, with `welcome_id` as the welcome server
+    async fn harness_with_signup_and_welcome(
+        no_email_caps: Option<(u32, u32)>,
+        welcome_id: &str,
+    ) -> TestHarness {
+        let welcome_id = welcome_id.to_string();
+        revolt_config::overwrite_config(move |settings| {
+            settings.features.welcome_server = Some(welcome_id);
+
+            let passkeys = &mut settings.features.passkeys;
+            passkeys.available = true;
+            passkeys.signup = true;
+
+            if let Some((per_hour, per_day)) = no_email_caps {
+                passkeys.signup_without_email = true;
+                passkeys.signup_without_email_per_hour = per_hour;
+                passkeys.signup_without_email_per_day = per_day;
+            }
+        })
+        .await;
+
+        TestHarness::new().await
+    }
+
+    #[test]
+    fn signup_with_an_email_joins_the_welcome_server() {
+        rt().block_on(signup_with_an_email_joins_the_welcome_server_case())
+    }
+
+    /// Fails if: a sign-up with a confirmed email stops joining the welcome
+    /// server (the control for the test below).
+    async fn signup_with_an_email_joins_the_welcome_server_case() {
+        let welcome_id = new_welcome_id();
+        let harness = harness_with_signup_and_welcome(None, &welcome_id).await;
+        let (_, _, owner) = harness.new_user().await;
+        store_server_as(&harness, &owner, &welcome_id, false).await;
+
+        let email = mailbox();
+        let signup_id = started(
+            &harness,
+            json!({ "username": TestHarness::rand_string(), "email": email }),
+        )
+        .await;
+        let (_, code) = harness.assert_email(&email).await;
+        let (status, body) = post(
+            &harness,
+            CODE,
+            json!({ "signup_id": signup_id, "code": code }),
+        )
+        .await;
+        assert_eq!(status, Status::NoContent, "{body}");
+
+        let mut soft = SoftPasskey::new();
+        let body = finish_body(&harness, &signup_id, &mut soft).await;
+        let session = session_of(&post(&harness, FINISH, body).await);
+
+        assert!(is_member(&harness, &welcome_id, &session.user_id).await);
+    }
+
+    #[test]
+    fn signup_without_an_email_skips_the_welcome_server() {
+        rt().block_on(signup_without_an_email_skips_the_welcome_server_case())
+    }
+
+    /// Fails if: `write_signup` joins an account with no email to the
+    /// welcome server, or the sign-up is refused for it.
+    async fn signup_without_an_email_skips_the_welcome_server_case() {
+        let welcome_id = new_welcome_id();
+        let harness = harness_with_signup_and_welcome(Some((ROOMY, ROOMY)), &welcome_id).await;
+        let (_, _, owner) = harness.new_user().await;
+        store_server_as(&harness, &owner, &welcome_id, false).await;
+
+        let mut soft = SoftPasskey::new();
+        let session = sign_up_without_email(&harness, &TestHarness::rand_string(), &mut soft).await;
+
+        harness.db.fetch_user(&session.user_id).await.expect("a user");
+        assert!(harness.db.fetch_server(&welcome_id).await.is_ok());
+        assert!(!is_member(&harness, &welcome_id, &session.user_id).await);
     }
 }

@@ -4,6 +4,7 @@
 use std::collections::HashMap;
 
 use revolt_database::util::email::{email_templates, send_email_safe, validate_email};
+use revolt_database::util::noemail_guard;
 use revolt_database::{Account, Database, ValidatedTicket};
 use revolt_models::v0;
 use revolt_result::{create_error, Result};
@@ -120,6 +121,10 @@ pub async fn email_add_start(
 ///
 /// A wrong, expired or used code, a code that ran out of tries, and an
 /// address that another account took meanwhile all get the same answer.
+///
+/// Once the address lands, the account's user joins the welcome server,
+/// which takes only accounts with a confirmed email. That join is best
+/// effort: the answer is 204 whatever it does.
 #[openapi(tag = "Account")]
 #[post("/email/add/finish", data = "<data>")]
 pub async fn email_add_finish(
@@ -147,6 +152,12 @@ pub async fn email_add_finish(
         return Err(create_error!(InvalidCredentials));
     }
 
+    // The join that sign-up skipped for want of an email. Never fails the
+    // answer: the address has landed either way
+    if let Ok(user) = db.fetch_user(&account.id).await {
+        noemail_guard::join_welcome_after_email(db, &user).await;
+    }
+
     Ok(EmptyResponse)
 }
 
@@ -158,6 +169,9 @@ mod tests {
     use serde_json::Value;
 
     use super::code_key;
+    use crate::routes::onboard::complete::welcome_fixtures::{
+        is_member, new_welcome_id, store_server_as,
+    };
     use crate::routes::passkey::fixtures::{kind, send, ticket_for};
     use crate::util::test::{rt, Mail, TestHarness};
     use crate::util::{email_code, passkey, passkey_signup};
@@ -673,6 +687,72 @@ mod tests {
             let (status, body) = send(finish(&harness, &code), &first_session, None).await;
             assert_eq!(status, Status::NoContent, "{}", body);
             let stored = harness.db.fetch_account(&first.id).await.unwrap();
+            assert_eq!(stored.real_email(), Some(address.as_str()));
+        })
+    }
+
+    /// As `harness_with_add_on`, with `welcome_id` as the welcome server, in
+    /// the same overwrite
+    async fn harness_with_add_on_and_welcome(welcome_id: &str) -> TestHarness {
+        let welcome_id = welcome_id.to_string();
+        revolt_config::overwrite_config(move |settings| {
+            settings.features.welcome_server = Some(welcome_id);
+
+            let passkeys = &mut settings.features.passkeys;
+            passkeys.available = true;
+            passkeys.signup = true;
+        })
+        .await;
+
+        TestHarness::new().await
+    }
+
+    /// Fails if: an account with no email is not joined to the welcome
+    /// server once its first address lands, or was a member before.
+    #[test]
+    fn a_confirmed_email_joins_the_welcome_server() {
+        rt().block_on(async {
+            let welcome_id = new_welcome_id();
+            let harness = harness_with_add_on_and_welcome(&welcome_id).await;
+            let (_, _, owner) = harness.new_user().await;
+            store_server_as(&harness, &owner, &welcome_id, false).await;
+
+            let (account, session, user) = harness.new_no_email_user().await;
+            let address = fresh_address();
+            let code = mailed_code(&harness, &account, &session, &address).await;
+
+            assert!(
+                !is_member(&harness, &welcome_id, &user.id).await,
+                "the control: not a member before the code"
+            );
+
+            let (status, body) = send(finish(&harness, &code), &session, None).await;
+            assert_eq!(status, Status::NoContent, "{}", body);
+
+            assert!(is_member(&harness, &welcome_id, &user.id).await);
+        })
+    }
+
+    /// Fails if: a welcome server id that names no server fails the answer
+    /// or stops the address landing.
+    #[test]
+    fn a_missing_welcome_server_still_lands_the_email() {
+        rt().block_on(async {
+            let welcome_id = new_welcome_id();
+            let harness = harness_with_add_on_and_welcome(&welcome_id).await;
+            assert!(
+                harness.db.fetch_server(&welcome_id).await.is_err(),
+                "the control: no such server"
+            );
+
+            let (account, session, _) = harness.new_no_email_user().await;
+            let address = fresh_address();
+            let code = mailed_code(&harness, &account, &session, &address).await;
+
+            let (status, body) = send(finish(&harness, &code), &session, None).await;
+            assert_eq!(status, Status::NoContent, "{}", body);
+
+            let stored = harness.db.fetch_account(&account.id).await.unwrap();
             assert_eq!(stored.real_email(), Some(address.as_str()));
         })
     }
