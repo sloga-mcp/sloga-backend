@@ -570,6 +570,84 @@ fn quota_checks_never_overflow_into_a_pass() {
     assert!(is_share_full(&error, 1_000, 1_000), "{error:?}");
 }
 
+/// The quota's numbers are the ones `check_quota` decides by, to the byte,
+/// and its errors are the parts' own
+#[test]
+fn storage_quota_is_what_the_quota_checks_enforce() {
+    use super::ops::check_quota;
+    use crate::{protected_slot_allowance, protected_storage_quota, ProtectedStorageQuota};
+
+    let storage = |used: i64, reserved: i64, extra_bytes: i64| ProtectedChannelStorage {
+        used,
+        reserved,
+        extra_bytes,
+        ..ProtectedChannelStorage::empty(CHANNEL)
+    };
+
+    let empty = storage(0, 0, 500);
+    let quota = protected_storage_quota(1_000, 10, &empty, 33).unwrap();
+    assert_eq!(
+        quota,
+        ProtectedStorageQuota {
+            slot_allowance: 10_000,
+            total_allowance: Some(10_500),
+            max_share: Some(3_465),
+        }
+    );
+    // The share, then (at 100 percent) the pool, at the edge
+    assert!(check_quota(&empty, 0, 3_465, 10_000, 33).is_ok());
+    let error = check_quota(&empty, 0, 3_466, 10_000, 33).unwrap_err();
+    assert!(is_share_full(&error, 0, 3_465), "{error:?}");
+    let busy = storage(400, 100, 500);
+    assert!(check_quota(&busy, 0, 10_000, 10_000, 100).is_ok());
+    let error = check_quota(&busy, 0, 10_001, 10_000, 100).unwrap_err();
+    assert!(is_storage_full(&error, 500, 10_500), "{error:?}");
+
+    // What is used changes no limit
+    assert_eq!(
+        protected_storage_quota(1_000, 10, &busy, 33).unwrap(),
+        quota
+    );
+    assert_eq!(
+        protected_storage_quota(1_000, 10, &storage(0, 0, 0), 100).unwrap(),
+        ProtectedStorageQuota {
+            slot_allowance: 10_000,
+            total_allowance: Some(10_000),
+            max_share: Some(10_000),
+        }
+    );
+    // A total that overflows is no total, and the checks refuse
+    assert_eq!(
+        protected_storage_quota(i64::MAX, 1, &storage(0, 0, 1), 100).unwrap(),
+        ProtectedStorageQuota {
+            slot_allowance: i64::MAX,
+            total_allowance: None,
+            max_share: None,
+        }
+    );
+    assert!(check_quota(&storage(0, 0, 1), 0, 1, i64::MAX, 100).is_err());
+
+    for (per_slot, slots) in [(i64::MAX, 2), (i64::MAX / 2 + 1, 2), (0, 10), (-1, 10)] {
+        // The slots are checked before the percentage
+        for result in [
+            protected_slot_allowance(per_slot, slots),
+            protected_storage_quota(per_slot, slots, &empty, 0).map(|quota| quota.slot_allowance),
+        ] {
+            assert!(
+                matches!(result.unwrap_err().error_type, ErrorType::InternalError),
+                "{per_slot} x {slots}"
+            );
+        }
+    }
+    for pct in [0, 101] {
+        let error = protected_storage_quota(1_000, 10, &empty, pct).unwrap_err();
+        assert!(
+            matches!(error.error_type, ErrorType::InvalidOperation),
+            "{pct}: {error:?}"
+        );
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Database: both drivers
 // ---------------------------------------------------------------------------
@@ -2046,6 +2124,192 @@ async fn storage_channels_page_walks_every_channel_once() {
                 .unwrap(),
             vec![channel(5)]
         );
+    });
+}
+
+/// Per uploader exactly what the share check of a reservation counts:
+/// `Reserved`, `Uploaded`, `Attached` and held rows of this channel, no
+/// `Deleted` row and no other channel
+#[tokio::test]
+async fn storage_by_uploader_is_what_the_share_check_counts() {
+    database_test!(|db| async move {
+        const USER_C: &str = "01USERC0000000000000000000";
+        let db = &db;
+        assert!(db
+            .fetch_protected_storage_by_uploader(CHANNEL, 100)
+            .await
+            .unwrap()
+            .is_empty());
+
+        reserved(db, blob(CHANNEL, USER_B, DEVICE_1, 10)).await;
+        uploaded(db, blob(CHANNEL, USER_B, DEVICE_2, 20)).await;
+        attached(db, blob(CHANNEL, USER_B, DEVICE_1, 30), "message").await;
+        let held = uploaded(db, blob(CHANNEL, USER_B, DEVICE_1, 5)).await;
+        set_held(db, &held).await;
+        // The same bytes as USER_B, so the id decides
+        uploaded(db, blob(CHANNEL, USER_A, DEVICE_1, 65)).await;
+        uploaded(db, blob(CHANNEL, USER_C, DEVICE_1, 66)).await;
+        let gone = [
+            reserved(db, blob(CHANNEL, USER_A, DEVICE_1, 500)).await,
+            uploaded(db, blob(CHANNEL, USER_A, DEVICE_1, 500)).await,
+        ];
+        for id in &gone {
+            db.mark_protected_blob_deleted(id, ProtectedBlobDeletedReason::Orphan)
+                .await
+                .unwrap();
+        }
+        uploaded(db, blob(OTHER_CHANNEL, USER_A, DEVICE_1, 1_000)).await;
+
+        // The storage counters are not what is read
+        corrupt_storage(db, CHANNEL, Some(9_999)).await;
+        let totals = db
+            .fetch_protected_storage_by_uploader(CHANNEL, 100)
+            .await
+            .unwrap();
+        assert_eq!(
+            totals,
+            vec![
+                (USER_C.to_string(), 66),
+                (USER_A.to_string(), 65),
+                (USER_B.to_string(), 65),
+            ]
+        );
+
+        // One percent of LOTS is 10,000: the share refusal names what it
+        // counted
+        for (user_id, bytes) in &totals {
+            let error = db
+                .insert_protected_blob_reserved(
+                    &blob(CHANNEL, user_id, DEVICE_1, 10_000),
+                    LOTS,
+                    1,
+                )
+                .await
+                .unwrap_err();
+            assert!(is_share_full(&error, *bytes, 10_000), "{error:?}");
+        }
+
+        assert_eq!(
+            db.fetch_protected_storage_by_uploader(OTHER_CHANNEL, 100)
+                .await
+                .unwrap(),
+            vec![(USER_A.to_string(), 1_000)]
+        );
+        for limit in [0, -1] {
+            assert!(db
+                .fetch_protected_storage_by_uploader(CHANNEL, limit)
+                .await
+                .unwrap()
+                .is_empty());
+        }
+    });
+}
+
+/// The largest `limit` uploaders, ties by ascending id
+#[tokio::test]
+async fn storage_by_uploader_is_cut_at_the_limit() {
+    database_test!(|db| async move {
+        let user = |n: usize| format!("01UPLOADER{n:016}");
+        // 100 to 104 hold two bytes, the rest one; inserted out of order
+        for n in (0..105_usize).map(|n| (n * 2) % 105) {
+            let size = if n >= 100 { 2 } else { 1 };
+            reserved(&db, blob(CHANNEL, &user(n), DEVICE_1, size)).await;
+        }
+
+        let all: Vec<(String, i64)> = (100..105_usize)
+            .map(|n| (user(n), 2))
+            .chain((0..100_usize).map(|n| (user(n), 1)))
+            .collect();
+        for limit in [1_usize, 5, 6, 100, 105, 1_000] {
+            let expected: Vec<(String, i64)> = all.iter().take(limit).cloned().collect();
+            assert_eq!(
+                db.fetch_protected_storage_by_uploader(CHANNEL, limit as i64)
+                    .await
+                    .unwrap(),
+                expected,
+                "limit {limit}"
+            );
+        }
+    });
+}
+
+/// Mongo: rows the share check cannot read stay out of the way: a size that
+/// is no number counts as nothing, an uploader that is no string is nobody's.
+/// And the read is served by an index that starts with the channel.
+#[cfg(feature = "mongodb")]
+#[tokio::test]
+async fn storage_by_uploader_reads_the_channels_index() {
+    use super::ops::mongodb::uploader_bytes_pipeline;
+
+    /// Every `stage` and `indexName` under a `winningPlan`
+    fn plan_names(value: &bson::Bson, winning: bool, out: &mut Vec<String>) {
+        match value {
+            bson::Bson::Document(document) => {
+                for (key, value) in document {
+                    if let (true, bson::Bson::String(name)) =
+                        (winning && (key == "stage" || key == "indexName"), value)
+                    {
+                        out.push(name.clone());
+                    }
+                    plan_names(value, winning || key == "winningPlan", out);
+                }
+            }
+            bson::Bson::Array(values) => {
+                for value in values {
+                    plan_names(value, winning, out);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    database_test!(|db| async move {
+        db.migrate_database().await.expect("schema");
+        let Database::MongoDb(mongo) = &db else {
+            eprintln!("NOTE storage_by_uploader_reads_the_channels_index: Mongo only");
+            return;
+        };
+        for n in 0..20_usize {
+            reserved(&db, blob(CHANNEL, USER_A, DEVICE_1, 1)).await;
+            reserved(&db, blob(&format!("01CHANNEL{n:017}"), USER_B, DEVICE_1, 1)).await;
+        }
+        let blobs = mongo.col::<bson::Document>("protected_channel_blobs");
+        for spoil in [
+            doc! { "$set": { "size": "ten" } },
+            doc! { "$set": { "uploader_user_id": 5_i32 } },
+        ] {
+            let id = reserved(&db, blob(CHANNEL, USER_A, DEVICE_1, 100)).await;
+            let spoiled = blobs.update_one(doc! { "_id": &id }, spoil).await.unwrap();
+            assert_eq!(spoiled.modified_count, 1);
+        }
+        assert_eq!(
+            db.fetch_protected_storage_by_uploader(CHANNEL, 100)
+                .await
+                .unwrap(),
+            vec![(USER_A.to_string(), 20)]
+        );
+
+        let explained = mongo
+            .db()
+            .run_command(doc! {
+                "explain": {
+                    "aggregate": "protected_channel_blobs",
+                    "pipeline": uploader_bytes_pipeline(CHANNEL, 100).unwrap(),
+                    "cursor": {},
+                },
+                "verbosity": "queryPlanner",
+            })
+            .await
+            .expect("explain");
+        let mut plan = Vec::new();
+        plan_names(&bson::Bson::Document(explained), false, &mut plan);
+        eprintln!("explain by uploader: {plan:?}");
+        assert!(
+            plan.iter()
+                .any(|name| name.starts_with("protected_channel_blobs_channel_")),
+            "{plan:?}"
+        );
+        assert!(!plan.iter().any(|name| name == "COLLSCAN"), "{plan:?}");
     });
 }
 

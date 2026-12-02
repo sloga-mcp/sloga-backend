@@ -451,6 +451,23 @@ async fn uploader_live_bytes(
     }
 }
 
+/// `uploader_live_bytes` of every uploader of the channel, the largest
+/// `limit` (positive) of them. The server groups; an uploader that is not a
+/// string is nobody's. Crate-visible for the explain test.
+pub(crate) fn uploader_bytes_pipeline(channel_id: &str, limit: i64) -> Result<Vec<Document>> {
+    let live = live_states()?;
+    Ok(vec![
+        doc! { "$match": {
+            "channel_id": channel_id,
+            "uploader_user_id": { "$type": "string" },
+            "state": { "$in": live },
+        } },
+        doc! { "$group": { "_id": "$uploader_user_id", "total": { "$sum": "$size" } } },
+        doc! { "$sort": { "total": -1_i32, "_id": 1_i32 } },
+        doc! { "$limit": limit },
+    ])
+}
+
 /// The true counters of a channel from its live rows
 async fn channel_live_totals(
     db: &MongoDb,
@@ -1277,6 +1294,37 @@ impl AbstractProtectedChannelBlobs for MongoDb {
             .await
             .map_err(|_| create_database_error!("find_one", STORAGE))?
             .unwrap_or_else(|| ProtectedChannelStorage::empty(channel_id)))
+    }
+
+    async fn fetch_protected_storage_by_uploader(
+        &self,
+        channel_id: &str,
+        limit: i64,
+    ) -> Result<Vec<(String, i64)>> {
+        if limit <= 0 {
+            return Ok(Vec::new());
+        }
+        let mut cursor = self
+            .col::<Document>(BLOBS)
+            .aggregate(uploader_bytes_pipeline(channel_id, limit)?)
+            .await
+            .map_err(|_| create_database_error!("aggregate", BLOBS))?;
+
+        let mut rows = Vec::new();
+        while cursor
+            .advance()
+            .await
+            .map_err(|_| create_database_error!("aggregate", BLOBS))?
+        {
+            let row = cursor
+                .deserialize_current()
+                .map_err(|_| create_database_error!("aggregate", BLOBS))?;
+            let user_id = row
+                .get_str("_id")
+                .map_err(|_| create_database_error!("aggregate", BLOBS))?;
+            rows.push((user_id.to_string(), bson_i64(row.get("total"))));
+        }
+        Ok(rows)
     }
 
     async fn add_protected_channel_egress(

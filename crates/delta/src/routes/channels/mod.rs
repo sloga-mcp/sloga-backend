@@ -54,6 +54,7 @@ mod poll_vote;
 mod poll_voters;
 mod protected_entitlement_grant;
 pub(crate) mod protected_seat_validation;
+mod protected_storage;
 mod scheduled_message_delete;
 mod scheduled_messages_list;
 mod seats_fetch;
@@ -169,6 +170,8 @@ pub fn routes() -> (Vec<Route>, OpenApi) {
         channel_protect::protect_channel,
         seats_put::put_seats,
         seats_fetch::fetch_seats,
+        protected_storage::fetch_protected_storage,
+        protected_storage::fetch_protected_storage_members,
         history_wipe::wipe_history,
     ]
 }
@@ -200,6 +203,18 @@ mod protected_openapi_completeness {
         (Method::Put, "/{target}/protect", "protect_channel", "E2EE"),
         (Method::Put, "/{target}/seats", "put_seats", "E2EE"),
         (Method::Get, "/{target}/seats", "fetch_seats", "E2EE"),
+        (
+            Method::Get,
+            "/{target}/protected_storage",
+            "fetch_protected_storage",
+            "E2EE",
+        ),
+        (
+            Method::Get,
+            "/{target}/protected_storage/members",
+            "fetch_protected_storage_members",
+            "E2EE",
+        ),
         (
             Method::Post,
             "/{target}/history_wipe",

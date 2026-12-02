@@ -1087,6 +1087,37 @@ auto_derived!(
         )]
         pub revoked_owner_devices: Vec<String>,
     }
+
+    /// File storage of a protected channel, in bytes
+    /// (`GET /channels/:channel_id/protected_storage`, design §7.7.16). Of
+    /// the channel as a whole, never of one member.
+    pub struct ResponseProtectedStorage {
+        /// Stored files
+        pub used: i64,
+        /// Uploads under way; they count against the allowance too
+        pub reserved: i64,
+        /// Most bytes `used + reserved` may reach. May be below them when it
+        /// shrank; nothing is deleted then
+        pub allowance: i64,
+        /// Most bytes one uploader may hold, uploads under way included
+        pub share_limit: i64,
+    }
+
+    /// What one uploader holds in a protected channel
+    pub struct ProtectedStorageMember {
+        /// Uploader, seated or not
+        pub user_id: String,
+        /// Bytes of their files, uploads under way included
+        pub bytes: i64,
+    }
+
+    /// Per-uploader storage of a protected channel, for the server owner
+    /// (`GET /channels/:channel_id/protected_storage/members`, design
+    /// §7.7.16)
+    pub struct ResponseProtectedStorageMembers {
+        /// Largest first, ties by user id; at most 100
+        pub members: Vec<ProtectedStorageMember>,
+    }
 );
 
 /// Default auto-archive duration for threads, in minutes
@@ -1224,7 +1255,8 @@ mod protected_dto_tests {
     use super::{
         ChannelEntitlement, ChannelEntitlementSource, ChannelEntitlementState,
         DataGrantChannelEntitlement, DataProtectChannel, DataSeatList, ResponseChannelSeats,
-        SeatReleaseCauseInfo, SignedAuthority,
+        ResponseProtectedStorage, ResponseProtectedStorageMembers, SeatReleaseCauseInfo,
+        SignedAuthority,
     };
 
     /// The 7.2 `GET .../seats` example as the server owner sees it, with
@@ -1255,6 +1287,37 @@ mod protected_dto_tests {
             serde_json::to_string(&member).unwrap(),
             SEATS_EXAMPLE_MEMBER
         );
+    }
+
+    /// 7.7.16: exactly these four keys, all plain integers (the clients
+    /// drop a body with anything else in one of them)
+    #[test]
+    fn protected_storage_round_trips_the_example() {
+        let example =
+            r#"{"used":1234,"reserved":56,"allowance":50000000000,"share_limit":25000000000}"#;
+        let parsed: ResponseProtectedStorage = serde_json::from_str(example).unwrap();
+        assert_eq!(
+            parsed,
+            ResponseProtectedStorage {
+                used: 1234,
+                reserved: 56,
+                allowance: 50_000_000_000,
+                share_limit: 25_000_000_000,
+            }
+        );
+        assert_eq!(serde_json::to_string(&parsed).unwrap(), example);
+    }
+
+    /// 7.7.16: a user id and a number per entry, nothing about the files
+    #[test]
+    fn protected_storage_members_round_trips_the_example() {
+        for example in [
+            r#"{"members":[{"user_id":"01JA00000000000000000USERA","bytes":400},{"user_id":"01JA00000000000000000USERB","bytes":1}]}"#,
+            r#"{"members":[]}"#,
+        ] {
+            let parsed: ResponseProtectedStorageMembers = serde_json::from_str(example).unwrap();
+            assert_eq!(serde_json::to_string(&parsed).unwrap(), example);
+        }
     }
 
     #[test]

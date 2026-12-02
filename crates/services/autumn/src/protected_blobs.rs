@@ -18,6 +18,7 @@ use futures::{Stream, StreamExt};
 use revolt_config::{config, report_internal_error};
 use revolt_database::{
     iso8601_timestamp::{Duration, Timestamp},
+    protected_slot_allowance,
     util::{permissions::DatabasePermissionQuery, protected_access::seat_holder_lacks_access},
     Channel, ChannelEntitlement, Database, MlsGroup, MlsGroupKind, ProtectedBlobDeletedReason,
     ProtectedBlobState, ProtectedChannelBlob, Session, User,
@@ -306,19 +307,6 @@ fn declared_blob_len(header: Option<&str>) -> Result<u64> {
     Ok(declared)
 }
 
-/// Step 8: the allowance the route passes to the reservation, `per slot x
-/// paid slots`. The driver adds the channel's extra storage itself. An
-/// overflow refuses.
-fn storage_allowance(per_slot_bytes: i64, slot_cap: u32) -> Result<i64> {
-    if per_slot_bytes <= 0 {
-        return Err(create_error!(InternalError));
-    }
-
-    per_slot_bytes
-        .checked_mul(i64::from(slot_cap))
-        .ok_or_else(|| create_error!(InternalError))
-}
-
 /// The quota refusals go to the client as they are; a row the driver calls
 /// invalid is a server bug
 fn reservation_refusal(error: Error) -> Error {
@@ -469,8 +457,10 @@ async fn upload(
     // 7
     let size = declared_blob_len(declared_len)?;
 
-    // 8. The allowance and the row to reserve
-    let allowance = storage_allowance(settings.storage_per_slot_bytes, entitlement.slot_cap)?;
+    // 8. The allowance (the driver adds the channel's extra storage itself)
+    // and the row to reserve
+    let allowance =
+        protected_slot_allowance(settings.storage_per_slot_bytes, entitlement.slot_cap)?;
     let id = ulid::Ulid::new().to_string();
     let now = Timestamp::now_utc();
     let blob = ProtectedChannelBlob {
@@ -1897,17 +1887,17 @@ pub(crate) mod tests {
     #[test]
     fn allowance_is_per_slot_times_slots() {
         assert_eq!(
-            storage_allowance(5_000_000_000, 10).unwrap(),
+            protected_slot_allowance(5_000_000_000, 10).unwrap(),
             50_000_000_000
         );
-        assert_eq!(storage_allowance(5_000_000_000, 0).unwrap(), 0);
-        assert_eq!(storage_allowance(i64::MAX, 1).unwrap(), i64::MAX);
+        assert_eq!(protected_slot_allowance(5_000_000_000, 0).unwrap(), 0);
+        assert_eq!(protected_slot_allowance(i64::MAX, 1).unwrap(), i64::MAX);
 
         // An overflow or a broken config refuses; nothing wraps
         for (per_slot, slots) in [(i64::MAX, 2), (i64::MAX / 2 + 1, 2), (0, 10), (-1, 10)] {
             assert!(
                 matches!(
-                    kind(storage_allowance(per_slot, slots)),
+                    kind(protected_slot_allowance(per_slot, slots)),
                     ErrorType::InternalError
                 ),
                 "{per_slot} x {slots}"

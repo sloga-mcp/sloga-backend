@@ -106,12 +106,17 @@ of S3 is deployed or enabled.
 
 **S3 fix round BE-FR4 (2026-12-01, #372 to #378).** The B4 wave audit's fix round is applied on
 top of `2e36c7cc`: the reason `Reconciled` and the ages a `Deleted` row waits before its object
-is destroyed (#372, PROVISIONAL until the owner confirms them), the sweep's caps, the database
+is destroyed (#372; the 24 hours confirmed by the owner, #381), the sweep's caps, the database
 breaker and the fairer mark fallback (#373), the legal hold read again and again (#374), the
 timeout on the object delete (#375), "nothing was stored" against "possibly delivered" (#376),
 the longer flag-on checklist with a rollback floor (#377), and the new tests and residuals
 (#378). Text it changes is rewritten in place and marked "BE-FR4"; the amendments are in 1.3
 (R36), 3.10, 7.3, 7.5, 7.7 and 9.2. Nothing of S3 is deployed or enabled.
+
+**S3 wave B5 (2026-12-01, #379 to #381).** The storage meter's two delta reads are built on top
+of `b7265c1d`: the channel's storage for seated members (#379) and the owner's breakdown per
+member (#380), both in 7.7.16 (new). The owner answered "Yes, 24 hours" for the wait of a
+`Reconciled` row (#381; 7.7.5, 7.7.15). Nothing of S3 is deployed or enabled.
 
 How to read it:
 
@@ -7917,8 +7922,8 @@ every path. **DECISION (S3-B0), #332.**
     A reason this build does not know does not decode: the row is never listed and its object is
     kept. The wait opens nothing to a reader, since a marked row is already the one 404 (7.7.3).
     A longer wait for the deletes users ask for was not taken: the mark releases the quota at
-    once, so a long one would let an uploader churn bytes through it (7.7.13). **Both ages are
-    PROVISIONAL: the owner confirms or changes them before the flag goes on (7.7.15).** They are
+    once, so a long one would let an uploader churn bytes through it (7.7.13). **The owner
+    confirmed the 24 hours (2026-12-01, #381);** the 15 minutes stay as BE-FR4 set them. Both are
     constants, not configuration.
     **Caps (BE-FR4, #373; audit L1).** A tick acts on at most 5,000 rows. Rows it passes over,
     held or too young, take nothing from that, so a large held server cannot use up the cap of
@@ -8564,8 +8569,8 @@ confirmed on that deployment and not read from this document:
 
 BE-FR4 (#377) adds. Decisions owed:
 
-5. **The owner confirms the two delays** (15 minutes, 24 hours; 7.7.5 "The age"). Until then
-   they are PROVISIONAL.
+5. **Answered (2026-12-01, #381): the owner confirmed the 24 hours** of a `Reconciled` row
+   ("Yes, 24 hours"; 7.7.5 "The age").
 6. **The owner / S9 decide what a server delete under a legal hold does** (7.7.6, R36). Today
    it marks the files and clears the hold, and the files are destroyed.
 
@@ -8596,6 +8601,51 @@ Rules for operation, from the flag on:
     ages either, so its sweep destroys every other marked row at once. So once the flag was on
     anywhere, no service that reads blob rows (crond and autumn today) goes below the build that
     carries `Reconciled`, not even after the flag is off again.
+
+#### 7.7.16 Storage reads (S3 B5, #379, #380; plan 2.7)
+
+Two delta routes (`routes/channels/protected_storage.rs`) for the storage meter. Both only read.
+
+| Route | Caller | Answer |
+|---|---|---|
+| `GET /channels/:id/protected_storage` | a seated member | `{ used, reserved, allowance, share_limit }` |
+| `GET /channels/:id/protected_storage/members` | the server owner | `{ members: [{ user_id, bytes }] }` |
+
+- **Checks: those of the blob fetch (7.7.3), in its order.** `e2ee_enabled`, then `attachments`
+  (`FeatureDisabled`, alike for every caller, before any channel is read); a session bound to an
+  E2EE device and no bot (`NotAuthenticated`); then one 404 `NotFound` for a channel that is
+  missing or not protected, a caller without access (the reconciler's predicate, so no staff)
+  or without an active seat, and a device that is not in the open Text group; then
+  `ProtTankFrozen` for Frozen, Settling, Deleted, Terminated or no entitlement. The answers and
+  client rules are those of 7.7.14; the client shows no meter for any of them.
+- **Why the device is checked** for two numbers: a change of `used` gives away when a file comes
+  and how large it is. Who may not fetch the file learns neither, and a removed device loses both
+  at the same commit. **Why `attachments` is checked:** a server with files off answers the same
+  refusal on delta as on autumn.
+- **The numbers are the reservation's (7.7.7).** `used` and `reserved` are the document's, a
+  missing one is zeros; `allowance` = `storage_per_slot_bytes * slot_cap + extra_bytes`;
+  `share_limit` is `storage_max_share_pct` percent of it. The share cap cannot be turned off
+  (at 100 percent it equals `allowance`), so `share_limit` is always a number. Every field is an
+  integer >= 0. `used + reserved` may exceed an allowance that shrank. A negative counter or
+  allowance, an overflow or a percentage outside `1 ..= 100` is `InternalError` and never a
+  number: a reservation does not trust them either, and the recount heals the counter.
+- **One implementation of the limits,** in `revolt-database`: `protected_slot_allowance` (autumn's
+  step 8), the extra storage and the share (`check_quota`), and `protected_storage_quota`, which
+  puts the same parts together for this route. The reservation's decisions and errors are
+  unchanged. Tests compare the answer with what a reservation enforces, to the byte.
+- **The document is a cache and the read is not a lock.** A reservation may land between the
+  answer and the upload; the upload decides.
+- **`members`:** live bytes per uploader, exactly what the share check counts (`Reserved`,
+  `Uploaded`, `Attached`, held rows included), from the rows and not from the document, grouped
+  by the database. Largest first, ties by ascending user id, at most 100; no cursor in S3a.
+  Uploaders who lost their seat are listed. No names, counts, ids or times of files.
+- **The owner check** is the hard id check of the seat-list write (4.3 step 2: the caller IS
+  `server.owner`), never the permission calculus, which grants staff everything. It comes after
+  the checks of a seated member and before the entitlement, so any other caller gets the one 404
+  and never the stage. **The owner must pass the seat and device checks too (accepted ruling,
+  2026-12-01):** an owner who is not seated, or whose device is not in the Text group, gets the
+  404, so the per-member numbers are never easier to read than the channel's own.
+- **Rate arm:** `protected_storage`, 10 per 10 s per session and channel, shared by the two.
 
 ---
 
@@ -11940,8 +11990,8 @@ S3 is landed or enabled.
      delivered", #376.)
 371. S3 B4, drift left from BE-FR3: the blob marks in the delete cascades (7.5); the list of
      tests that exist and what is still untested (7.7.11). (BE-FR4: the gaps closed, #378.)
-372. DECISION (BE-FR4, B4 audit M3; amends #332, #358, #362, #364), PROVISIONAL until the owner
-     confirms the delays before flag-on: arm (b) marks every cause `Reconciled` (a new
+372. DECISION (BE-FR4, B4 audit M3; amends #332, #358, #362, #364; the 24 hours confirmed by the
+     owner, #381): arm (b) marks every cause `Reconciled` (a new
      `ProtectedBlobDeletedReason`), the cause is logged; the sweep destroys an object only once
      its row has been `Deleted` for 15 minutes (any reason) and 24 hours (`Reconciled`, or no
      reason), from the clock read at the start of the tick; an unknown reason does not decode
@@ -11964,15 +12014,26 @@ S3 is landed or enabled.
      after a lost answer any later refusal under that `cid` is "possibly delivered" and the
      client never posts again on its own (3.10, 7.3, 7.7.4, 7.7.14, 9.2).
 377. DECISION (BE-FR4; amends #368): the flag-on checklist gains the owner's word on the delays
-     and on a server delete under a hold; bulk marks that take a malformed row (ruling 2),
-     judge and sweep reads pinned to primary and majority (ruling 4), marks in ban prune and
-     account deletion (L1), L3 and L4 again; never crond on a restoring or cloned database; the
-     rollback floor: no service that reads blob rows below the build with `Reconciled` once the
-     flag was on (7.7.15).
+     (the 24 hours given, #381) and on a server delete under a hold; bulk marks that take a
+     malformed row (ruling 2), judge and sweep reads pinned to primary and majority (ruling 4),
+     marks in ban prune and account deletion (L1), L3 and L4 again; never crond on a restoring or
+     cloned database; the rollback floor: no service that reads blob rows below the build with
+     `Reconciled` once the flag was on (7.7.15).
 378. S3 BE-FR4 (B4 audit L3, L4, L6, rulings 11 and 13; amends #366, #371): every delete path
      end to end through the real sweep to the store, the 54 reconciler tests, the total upload
      deadline and concurrent fetches over HTTP, the attached page explained; residuals: the
      quota released at the mark, what the recount does not see (7.7.1, 7.7.5, 7.7.11, 7.7.13).
+379. DECISION (S3 B5; plan 2.7): `GET /channels/:id/protected_storage` answers `used`,
+     `reserved`, `allowance` and `share_limit` in bytes, for the channel as a whole, to seated
+     members from a device in the Text group; gates, checks, order and answers are those of the
+     blob fetch, the files flag and the bound device included; a corrupt counter is an error,
+     never a number; the limits come from one implementation, shared with the reservation; its
+     own rate bucket (7.7.16).
+380. DECISION (S3 B5, owner: "include it now"): `GET /channels/:id/protected_storage/members`
+     answers the live bytes per uploader, at most 100, to the server owner who also passes the
+     checks of #379, seat and device included; everyone else gets the one 404 (7.7.16).
+381. OWNER DECISION (2026-12-01, "Yes, 24 hours"): a `Reconciled` row waits 24 hours before its
+     object is destroyed; #372 is no longer provisional for it (7.7.5, 7.7.15).
 
 ---
 

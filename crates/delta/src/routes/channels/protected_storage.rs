@@ -1,0 +1,1152 @@
+//! File storage of a protected channel (S3 plan 2.7, design 7.7.16): what
+//! the storage meter shows. The files themselves are autumn's
+//! (`protected_blobs.rs`); these routes answer its fetch route's refusals,
+//! in its order, so a caller who may not fetch a file learns nothing here.
+
+use revolt_config::ProtectedChannelFeatures;
+use revolt_database::{
+    protected_storage_quota,
+    util::{protected_access::seat_holder_lacks_access, reference::Reference},
+    ChannelEntitlement, Database, MlsGroupKind, ProtectedChannelStorage, Session, User,
+};
+use revolt_models::v0;
+use revolt_result::{create_error, Error, ErrorType, Result};
+use rocket::{serde::json::Json, State};
+
+use crate::routes::mls::{require_protected_available, require_seated};
+
+/// Most entries of the per-member breakdown
+const MEMBERS_LIMIT: i64 = 100;
+
+/// # Fetch Protected Storage
+///
+/// How much file storage a protected channel uses, in bytes (design
+/// 7.7.16): stored files, uploads under way, the allowance and the most one
+/// uploader may hold. Of the channel as a whole, never of one member.
+///
+/// Seated members, from a device in the channel's text group: the checks
+/// and answers of the file routes. Every access miss is the same 404.
+#[openapi(tag = "E2EE")]
+#[get("/<target>/protected_storage")]
+pub async fn fetch_protected_storage(
+    db: &State<Database>,
+    user: User,
+    session: Session,
+    target: Reference<'_>,
+) -> Result<Json<v0::ResponseProtectedStorage>> {
+    let settings = files_gate().await?;
+    let access = authorize(db, &user, &session, target.id, Caller::Seated).await?;
+
+    let storage = db.fetch_protected_storage(&access.channel_id).await?;
+    storage_reading(
+        &storage,
+        settings.storage_per_slot_bytes,
+        access.entitlement.slot_cap,
+        settings.storage_max_share_pct,
+    )
+    .map(Json)
+}
+
+/// # Fetch Protected Storage By Member
+///
+/// The bytes each uploader holds in a protected channel (design 7.7.16):
+/// what the share limit counts, uploads under way included, largest first,
+/// at most 100 uploaders. Uploaders who lost their seat are listed too.
+///
+/// The server owner only, who must also pass the checks of the storage
+/// route. Anyone else gets its 404.
+#[openapi(tag = "E2EE")]
+#[get("/<target>/protected_storage/members")]
+pub async fn fetch_protected_storage_members(
+    db: &State<Database>,
+    user: User,
+    session: Session,
+    target: Reference<'_>,
+) -> Result<Json<v0::ResponseProtectedStorageMembers>> {
+    files_gate().await?;
+    let access = authorize(db, &user, &session, target.id, Caller::Owner).await?;
+
+    let members = db
+        .fetch_protected_storage_by_uploader(&access.channel_id, MEMBERS_LIMIT)
+        .await?
+        .into_iter()
+        .map(|(user_id, bytes)| v0::ProtectedStorageMember { user_id, bytes })
+        .collect();
+    Ok(Json(v0::ResponseProtectedStorageMembers { members }))
+}
+
+/// The one answer of every access miss
+fn not_found() -> Error {
+    create_error!(NotFound)
+}
+
+/// A read that found nothing is an access miss like any other
+fn or_miss<T>(result: Result<T>) -> Result<T> {
+    result.map_err(|error| match error.error_type {
+        ErrorType::NotFound => not_found(),
+        _ => error,
+    })
+}
+
+/// Steps 1 and 1b of the file routes: the text plane's kill switch, then
+/// the files flag. Before any channel is read, so it answers everyone alike.
+async fn files_gate() -> Result<ProtectedChannelFeatures> {
+    require_protected_available().await?;
+    let settings = revolt_config::config().await.features.protected_channels;
+    if !settings.attachments {
+        return Err(create_error!(FeatureDisabled {
+            feature: "protected_attachments".to_string()
+        }));
+    }
+
+    Ok(settings)
+}
+
+/// Step 2: the E2EE device this session is bound to. A bot has none.
+async fn bound_device_id(db: &Database, user: &User, session: &Session) -> Result<String> {
+    if user.bot.is_some() || session.user_id != user.id {
+        return Err(create_error!(NotAuthenticated));
+    }
+
+    db.fetch_e2ee_identities(&user.id)
+        .await?
+        .into_iter()
+        .find(|identity| identity.last_session_id == session.id)
+        .map(|identity| identity.device_id)
+        .ok_or_else(|| create_error!(NotAuthenticated))
+}
+
+/// Who a route answers, past the checks they all share
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Caller {
+    /// Any seated member
+    Seated,
+    /// The server owner
+    Owner,
+}
+
+/// A caller that passed every check
+struct Access {
+    channel_id: String,
+    /// Active or Grace
+    entitlement: ChannelEntitlement,
+}
+
+/// Steps 2 to 6 of the file routes' fetch. Steps 3 to 5, and the owner
+/// check after them, all miss with the same `NotFound`: a protected server
+/// text channel, access to it (the seat reconciler's predicate: no bot, no
+/// staff), an active seat, and the calling device in the open Text group.
+async fn authorize(
+    db: &Database,
+    user: &User,
+    session: &Session,
+    channel_id: &str,
+    caller: Caller,
+) -> Result<Access> {
+    // 2
+    let device_id = bound_device_id(db, user, session).await?;
+
+    // 3. A protected server text channel
+    let channel = or_miss(db.fetch_channel(channel_id).await)?;
+    if !channel.is_protected() {
+        return Err(not_found());
+    }
+    let Some(server_id) = channel.server() else {
+        return Err(not_found());
+    };
+    let server = or_miss(db.fetch_server(server_id).await)?;
+
+    // 4. Access and an active seat
+    let member = or_miss(db.fetch_member(&server.id, &user.id).await)?;
+    if seat_holder_lacks_access(db, Some(user), Some(&member), &channel, &server).await {
+        return Err(not_found());
+    }
+    require_seated(db, channel.id(), &user.id)
+        .await
+        .map_err(|error| match error.error_type {
+            ErrorType::NotSeated => not_found(),
+            _ => error,
+        })?;
+
+    // 5. The device is in the open Text group
+    let in_group = db
+        .fetch_open_mls_group_for_channel(channel.id(), MlsGroupKind::Text)
+        .await?
+        .is_some_and(|group| group.has_member(&user.id, &device_id));
+    if !in_group {
+        return Err(not_found());
+    }
+
+    // The owner: the hard id check of the seat-list write (4.3 step 2),
+    // never the permission calculus, which grants everything to staff
+    if caller == Caller::Owner && server.owner != user.id {
+        return Err(not_found());
+    }
+
+    // 6. A missing entitlement refuses, unlike the send's gate
+    let entitlement = db
+        .fetch_channel_entitlement(channel.id())
+        .await?
+        .filter(|entitlement| entitlement.allows_text_traffic())
+        .ok_or_else(|| create_error!(ProtTankFrozen))?;
+
+    Ok(Access {
+        channel_id: channel.id().to_string(),
+        entitlement,
+    })
+}
+
+/// The limits of a reservation beside the counters it starts from. A value
+/// it would not trust is an error and never a number: the meter then shows
+/// nothing, and the recount heals a corrupt counter.
+fn storage_reading(
+    storage: &ProtectedChannelStorage,
+    per_slot_bytes: i64,
+    slot_cap: u32,
+    max_share_pct: u8,
+) -> Result<v0::ResponseProtectedStorage> {
+    let untrusted = || create_error!(InternalError);
+    // A refused limit is a broken config, a server bug like on the upload
+    let quota = protected_storage_quota(per_slot_bytes, slot_cap, storage, max_share_pct)
+        .map_err(|_| untrusted())?;
+    let (Some(allowance), Some(share_limit)) = (quota.total_allowance, quota.max_share) else {
+        return Err(untrusted());
+    };
+    if storage.used < 0 || storage.reserved < 0 || allowance < 0 {
+        return Err(untrusted());
+    }
+
+    Ok(v0::ResponseProtectedStorage {
+        used: storage.used,
+        reserved: storage.reserved,
+        allowance,
+        share_limit,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    //! Run under nextest (one process per test): every route test sets the
+    //! files flag with `overwrite_config`, which works once per process.
+
+    use revolt_database::{
+        iso8601_timestamp::Timestamp, protected_slot_allowance, BotInformation,
+        ChannelEntitlementState, Database, MlsGroup, MlsMemberDevice, PartialChannel, PartialUser,
+        ProtectedBlobState, ProtectedChannelBlob, ProtectedChannelStorage, Session, User,
+    };
+    use revolt_models::v0;
+    use revolt_permissions::{ChannelPermission, OverrideField};
+    use revolt_result::{ErrorType, Result};
+    use rocket::http::{Header, Status};
+    use serde_json::{json, Value};
+    use ulid::Ulid;
+
+    use super::{storage_reading, MEMBERS_LIMIT};
+    use crate::routes::mls::text::text_group_id;
+    use crate::util::test::{
+        ProtectedChannel, TestE2EEDevice, TestHarness, FIXTURE_SLOT_CAP, MEMBER_DEVICE_SEED,
+    };
+
+    /// Key seeds of the callers who are neither the owner nor the member
+    const OTHER_DEVICE_SEED: u8 = 0x40;
+    const THIRD_DEVICE_SEED: u8 = 0x60;
+    const BOT_DEVICE_SEED: u8 = 0xa0;
+
+    const PER_SLOT: i64 = 1_000;
+    const EXTRA: i64 = 500;
+    /// `PER_SLOT` x `FIXTURE_SLOT_CAP` + `EXTRA`
+    const ALLOWANCE: i64 = 10_500;
+
+    /// E2EE as given, the files flag as given, small numbers
+    async fn configure(e2ee: bool, attachments: bool, share_pct: u8) {
+        revolt_config::overwrite_config(move |settings| {
+            settings.features.e2ee_enabled = e2ee;
+            let protected = &mut settings.features.protected_channels;
+            protected.attachments = attachments;
+            protected.storage_per_slot_bytes = PER_SLOT;
+            protected.storage_max_share_pct = share_pct;
+        })
+        .await;
+    }
+
+    /// A protected channel seating the owner and one member, with a bound
+    /// device each, both in its Text group
+    struct Fixture {
+        harness: TestHarness,
+        protected: ProtectedChannel,
+        owner: User,
+        owner_session: Session,
+        member: User,
+        member_session: Session,
+        member_device: TestE2EEDevice,
+    }
+
+    async fn fixture() -> Fixture {
+        let harness = TestHarness::new().await;
+        let (_, owner_session, owner) = harness.new_user().await;
+        let (_, member_session, member) = harness.new_user().await;
+        let protected = harness
+            .new_protected_channel(&owner, &owner_session, &[&member])
+            .await;
+        let member_device = harness
+            .new_e2ee_device(&member, &member_session.id, MEMBER_DEVICE_SEED)
+            .await;
+        harness
+            .new_text_group(&protected.channel, &protected.owner_device, 0, None)
+            .await;
+
+        let fixture = Fixture {
+            harness,
+            protected,
+            owner,
+            owner_session,
+            member,
+            member_session,
+            member_device,
+        };
+        fixture.add_to_group(&fixture.member_device).await;
+        fixture
+    }
+
+    impl Fixture {
+        fn channel_id(&self) -> &str {
+            self.protected.channel.id()
+        }
+
+        fn storage_path(&self) -> String {
+            format!("/channels/{}/protected_storage", self.channel_id())
+        }
+
+        fn members_path(&self) -> String {
+            format!("/channels/{}/protected_storage/members", self.channel_id())
+        }
+
+        async fn get(&self, session: &Session, path: &str) -> (Status, String) {
+            let response = self
+                .harness
+                .client
+                .get(path.to_string())
+                .header(Header::new("x-session-token", session.token.clone()))
+                .dispatch()
+                .await;
+            let status = response.status();
+            (status, response.into_string().await.unwrap_or_default())
+        }
+
+        /// The 200 body of the storage route
+        async fn reading(&self, session: &Session) -> Value {
+            let answer = self.get(session, &self.storage_path()).await;
+            assert_eq!(answer.0, Status::Ok, "{:?}", answer);
+            body(&answer)
+        }
+
+        /// Change the stored Text group, raw
+        async fn edit_group(&self, edit: impl FnOnce(&mut MlsGroup)) {
+            let id = text_group_id(self.channel_id(), 0);
+            let mut group = self
+                .harness
+                .db
+                .fetch_mls_group(&id)
+                .await
+                .expect("the group");
+            edit(&mut group);
+            match &self.harness.db {
+                Database::Reference(reference) => {
+                    reference.mls_groups.lock().await.insert(id, group);
+                }
+                Database::MongoDb(mongo) => {
+                    use revolt_database::mongodb::bson::doc;
+
+                    let result = mongo
+                        .col::<MlsGroup>("mls_groups")
+                        .replace_one(doc! { "_id": &id }, &group)
+                        .await
+                        .expect("the group write");
+                    assert_eq!(result.matched_count, 1);
+                }
+            }
+        }
+
+        async fn add_to_group(&self, device: &TestE2EEDevice) {
+            let device = MlsMemberDevice {
+                user_id: device.user_id.clone(),
+                device_id: device.device_id.clone(),
+            };
+            self.edit_group(|group| group.members.push(device)).await;
+        }
+
+        async fn remove_from_group(&self, device: &TestE2EEDevice) {
+            self.edit_group(|group| {
+                let before = group.members.len();
+                group
+                    .members
+                    .retain(|member| member.device_id != device.device_id);
+                assert_eq!(group.members.len() + 1, before);
+            })
+            .await;
+        }
+
+        /// Write the channel's storage document, raw
+        async fn store_counters(&self, used: i64, reserved: i64) {
+            let row = ProtectedChannelStorage {
+                used,
+                reserved,
+                extra_bytes: EXTRA,
+                version: 1,
+                ..ProtectedChannelStorage::empty(self.channel_id())
+            };
+            match &self.harness.db {
+                Database::Reference(reference) => {
+                    reference
+                        .protected_channel_storage
+                        .lock()
+                        .await
+                        .insert(row.id.clone(), row);
+                }
+                Database::MongoDb(mongo) => {
+                    mongo
+                        .col::<ProtectedChannelStorage>("protected_channel_storage")
+                        .insert_one(&row)
+                        .await
+                        .expect("the storage write");
+                }
+            }
+        }
+
+        /// Set the entitlement's state, or delete it (`None`), raw: only the
+        /// tank's transactions change it
+        async fn set_entitlement(&self, state: Option<ChannelEntitlementState>) {
+            let channel_id = self.channel_id();
+            let expected = state.clone();
+            match &self.harness.db {
+                Database::Reference(reference) => {
+                    let mut entitlements = reference.channel_entitlements.lock().await;
+                    let id = entitlements
+                        .values()
+                        .find(|entitlement| entitlement.channel_id == channel_id)
+                        .map(|entitlement| entitlement.id.clone())
+                        .expect("an entitlement");
+                    match state {
+                        Some(state) => {
+                            entitlements.get_mut(&id).expect("an entitlement").state = state;
+                        }
+                        None => {
+                            entitlements.remove(&id);
+                        }
+                    }
+                }
+                Database::MongoDb(mongo) => {
+                    use revolt_database::mongodb::bson::{doc, to_bson, Document};
+
+                    let collection = mongo.col::<Document>("channel_entitlements");
+                    match state {
+                        Some(state) => {
+                            collection
+                                .update_one(
+                                    doc! { "channel_id": channel_id },
+                                    doc! { "$set": { "state": to_bson(&state).expect("a state") } },
+                                )
+                                .await
+                                .expect("raw state write");
+                        }
+                        None => {
+                            collection
+                                .delete_one(doc! { "channel_id": channel_id })
+                                .await
+                                .expect("raw delete");
+                        }
+                    }
+                }
+            }
+
+            let stored = self
+                .harness
+                .db
+                .fetch_channel_entitlement(channel_id)
+                .await
+                .expect("entitlement read");
+            assert_eq!(stored.map(|entitlement| entitlement.state), expected);
+        }
+
+        fn blob(&self, uploader_user_id: &str, size: i64) -> ProtectedChannelBlob {
+            let id = Ulid::new().to_string();
+            let now = Timestamp::now_utc();
+            ProtectedChannelBlob {
+                path: ProtectedChannelBlob::object_path(self.channel_id(), &id),
+                id,
+                channel_id: self.channel_id().to_string(),
+                server_id: self.protected.server.id.clone(),
+                uploader_user_id: uploader_user_id.to_string(),
+                uploader_device_id: self.member_device.device_id.clone(),
+                size,
+                bucket_id: "attachments".to_string(),
+                chunked: false,
+                state: ProtectedBlobState::Reserved,
+                message_id: None,
+                deleted_reason: None,
+                held: false,
+                created_at: now,
+                updated_at: now,
+            }
+        }
+
+        /// Reserve as the upload route does: the per-slot allowance of the
+        /// stored entitlement (the driver adds the extra storage itself).
+        /// Returns the blob id.
+        async fn reserve(&self, uploader: &str, size: i64, share_pct: u8) -> Result<String> {
+            let blob = self.blob(uploader, size);
+            let allowance =
+                protected_slot_allowance(PER_SLOT, self.protected.entitlement.slot_cap)?;
+            self.harness
+                .db
+                .insert_protected_blob_reserved(&blob, allowance, share_pct)
+                .await?;
+            Ok(blob.id)
+        }
+
+        async fn set_privileged(&self, user: &User, privileged: bool) {
+            self.harness
+                .db
+                .update_user(
+                    &user.id,
+                    &PartialUser {
+                        privileged: Some(privileged),
+                        ..Default::default()
+                    },
+                    vec![],
+                )
+                .await
+                .expect("the privileged flag");
+        }
+
+        async fn make_bot(&self, user: &User) {
+            self.harness
+                .db
+                .update_user(
+                    &user.id,
+                    &PartialUser {
+                        bot: Some(BotInformation {
+                            owner: self.owner.id.clone(),
+                        }),
+                        ..Default::default()
+                    },
+                    vec![],
+                )
+                .await
+                .expect("make the user a bot");
+        }
+
+        /// A server member with a bound device in the Text group and no seat
+        async fn unseated(&self, seed: u8) -> (User, Session) {
+            let (_, session, user) = self.harness.new_user().await;
+            self.harness
+                .join_server(&self.protected.server, &user)
+                .await;
+            let device = self
+                .harness
+                .new_e2ee_device(&user, &session.id, seed)
+                .await;
+            self.add_to_group(&device).await;
+            (user, session)
+        }
+
+        /// A user outside the server, with a bound device
+        async fn outsider(&self) -> Session {
+            let (_, session, user) = self.harness.new_user().await;
+            self.harness
+                .new_e2ee_device(&user, &session.id, OTHER_DEVICE_SEED)
+                .await;
+            session
+        }
+    }
+
+    #[track_caller]
+    fn body(answer: &(Status, String)) -> Value {
+        serde_json::from_str(&answer.1).unwrap_or_else(|_| panic!("not JSON: {:?}", answer))
+    }
+
+    /// The access 404, the whole body
+    #[track_caller]
+    fn assert_miss(answer: &(Status, String), case: &str) {
+        assert_eq!(answer.0, Status::NotFound, "{}: {:?}", case, answer);
+        assert_eq!(body(answer), json!({ "type": "NotFound" }), "{}", case);
+    }
+
+    #[track_caller]
+    fn assert_refused(answer: &(Status, String), status: Status, error: &str, case: &str) {
+        assert_eq!(answer.0, status, "{}: {:?}", case, answer);
+        assert_eq!(body(answer)["type"], error, "{}: {:?}", case, answer);
+    }
+
+    #[track_caller]
+    fn assert_disabled(answer: &(Status, String), feature: &str, case: &str) {
+        assert_refused(answer, Status::BadRequest, "FeatureDisabled", case);
+        assert_eq!(body(answer)["feature"], feature, "{}", case);
+    }
+
+    /// Every seated member gets the channel's numbers and nothing else
+    #[test]
+    fn seated_members_get_the_channels_numbers() {
+        crate::util::test::rt().block_on(Box::pin(seated_members_get_the_channels_numbers_case()))
+    }
+
+    async fn seated_members_get_the_channels_numbers_case() {
+        configure(true, true, 25).await;
+        let fixture = Box::pin(fixture()).await;
+        fixture.store_counters(1_234, 56).await;
+
+        let expected = json!({
+            "used": 1_234,
+            "reserved": 56,
+            "allowance": ALLOWANCE,
+            "share_limit": 2_625,
+        });
+        for session in [&fixture.owner_session, &fixture.member_session] {
+            assert_eq!(fixture.reading(session).await, expected);
+        }
+
+        // Grace keeps answering (7.7.8)
+        fixture
+            .set_entitlement(Some(ChannelEntitlementState::Grace))
+            .await;
+        assert_eq!(fixture.reading(&fixture.member_session).await, expected);
+    }
+
+    /// No storage document is zeros, with the allowance and the share of a
+    /// channel that bought nothing extra; the read writes none
+    #[test]
+    fn a_channel_without_a_storage_document_reads_zero() {
+        crate::util::test::rt().block_on(Box::pin(
+            a_channel_without_a_storage_document_reads_zero_case(),
+        ))
+    }
+
+    async fn a_channel_without_a_storage_document_reads_zero_case() {
+        configure(true, true, 100).await;
+        let fixture = Box::pin(fixture()).await;
+
+        assert_eq!(
+            fixture.reading(&fixture.member_session).await,
+            json!({
+                "used": 0,
+                "reserved": 0,
+                "allowance": 10_000,
+                "share_limit": 10_000,
+            })
+        );
+        let documents = fixture
+            .harness
+            .db
+            .fetch_protected_storage_channels_page(None, 1_000)
+            .await
+            .expect("the storage documents");
+        assert!(!documents.iter().any(|id| id == fixture.channel_id()));
+    }
+
+    /// A negative counter is never served (a reservation does not trust it
+    /// either): an error, so the client shows no meter
+    #[test]
+    fn a_corrupt_counter_is_not_served() {
+        crate::util::test::rt().block_on(Box::pin(a_corrupt_counter_is_not_served_case()))
+    }
+
+    async fn a_corrupt_counter_is_not_served_case() {
+        configure(true, true, 100).await;
+        let fixture = Box::pin(fixture()).await;
+        fixture.store_counters(-1, 0).await;
+
+        let answer = fixture
+            .get(&fixture.member_session, &fixture.storage_path())
+            .await;
+        assert_refused(
+            &answer,
+            Status::InternalServerError,
+            "InternalError",
+            "corrupt",
+        );
+    }
+
+    /// Everyone without live access gets the one 404 from both routes, and a
+    /// channel that is not there gets it too
+    #[test]
+    fn every_access_miss_is_the_one_404() {
+        crate::util::test::rt().block_on(Box::pin(every_access_miss_is_the_one_404_case()))
+    }
+
+    async fn every_access_miss_is_the_one_404_case() {
+        configure(true, true, 100).await;
+        let fixture = Box::pin(fixture()).await;
+        fixture.store_counters(1_234, 56).await;
+
+        // The fixture's member does have access
+        fixture.reading(&fixture.member_session).await;
+
+        let outsider_session = fixture.outsider().await;
+        // In the server and the group roster: only the seat is missing
+        let (_, unseated_session) = fixture.unseated(THIRD_DEVICE_SEED).await;
+        let unprotected = fixture
+            .harness
+            .new_channel(&fixture.protected.server)
+            .await;
+
+        for path in [fixture.storage_path(), fixture.members_path()] {
+            for (case, session) in [
+                ("outsider", &outsider_session),
+                ("unseated", &unseated_session),
+            ] {
+                assert_miss(&fixture.get(session, &path).await, case);
+            }
+        }
+        for suffix in ["", "/members"] {
+            for (case, channel_id) in [
+                ("missing channel", Ulid::new().to_string()),
+                ("unprotected channel", unprotected.id().to_string()),
+            ] {
+                let path = format!("/channels/{channel_id}/protected_storage{suffix}");
+                assert_miss(&fixture.get(&fixture.owner_session, &path).await, case);
+            }
+        }
+
+        // A seated member whose device was removed from the group
+        fixture.remove_from_group(&fixture.member_device).await;
+        let answer = fixture
+            .get(&fixture.member_session, &fixture.storage_path())
+            .await;
+        assert_miss(&answer, "removed device");
+        fixture.add_to_group(&fixture.member_device).await;
+        fixture.reading(&fixture.member_session).await;
+
+        // A seated member who became staff
+        fixture.set_privileged(&fixture.member, true).await;
+        let answer = fixture
+            .get(&fixture.member_session, &fixture.storage_path())
+            .await;
+        assert_miss(&answer, "seated staff");
+        fixture.set_privileged(&fixture.member, false).await;
+        fixture.reading(&fixture.member_session).await;
+
+        // A closed group is no group
+        fixture.edit_group(|group| group.open = false).await;
+        for path in [fixture.storage_path(), fixture.members_path()] {
+            assert_miss(&fixture.get(&fixture.owner_session, &path).await, "closed");
+        }
+        fixture.edit_group(|group| group.open = true).await;
+        fixture.reading(&fixture.member_session).await;
+
+        // A seated member who can no longer view the channel
+        let mut channel = fixture.protected.channel.clone();
+        channel
+            .update(
+                &fixture.harness.db,
+                PartialChannel {
+                    default_permissions: Some(OverrideField {
+                        a: 0,
+                        d: ChannelPermission::ViewChannel as i64,
+                    }),
+                    ..Default::default()
+                },
+                vec![],
+            )
+            .await
+            .expect("deny view");
+        let answer = fixture
+            .get(&fixture.member_session, &fixture.storage_path())
+            .await;
+        assert_miss(&answer, "lost ViewChannel");
+    }
+
+    /// Bots and sessions with no E2EE device are refused before the channel
+    /// is looked at, like on the file routes
+    #[test]
+    fn bots_and_unbound_sessions_are_refused() {
+        crate::util::test::rt().block_on(Box::pin(bots_and_unbound_sessions_are_refused_case()))
+    }
+
+    async fn bots_and_unbound_sessions_are_refused_case() {
+        configure(true, true, 100).await;
+        let fixture = Box::pin(fixture()).await;
+        let (bot, bot_session) = fixture.unseated(BOT_DEVICE_SEED).await;
+        fixture.make_bot(&bot).await;
+        let (_, unbound_session, unbound) = fixture.harness.new_user().await;
+        fixture
+            .harness
+            .join_server(&fixture.protected.server, &unbound)
+            .await;
+
+        let missing = format!("/channels/{}/protected_storage", Ulid::new());
+        for path in [fixture.storage_path(), fixture.members_path(), missing] {
+            for (case, session) in [("bot", &bot_session), ("unbound", &unbound_session)] {
+                assert_refused(
+                    &fixture.get(session, &path).await,
+                    Status::Unauthorized,
+                    "NotAuthenticated",
+                    case,
+                );
+            }
+        }
+
+        // The same for a seated member and for the owner, whatever they hold
+        fixture.make_bot(&fixture.member).await;
+        fixture.make_bot(&fixture.owner).await;
+        for (case, session, path) in [
+            (
+                "seated bot",
+                &fixture.member_session,
+                fixture.storage_path(),
+            ),
+            ("owner bot", &fixture.owner_session, fixture.members_path()),
+        ] {
+            assert_refused(
+                &fixture.get(session, &path).await,
+                Status::Unauthorized,
+                "NotAuthenticated",
+                case,
+            );
+        }
+    }
+
+    /// The flags answer first and alike for everyone, so a dark server says
+    /// nothing about a channel
+    async fn flag_case(e2ee: bool, attachments: bool, feature: &str) {
+        configure(e2ee, attachments, 100).await;
+        let fixture = Box::pin(fixture()).await;
+        let (_, outsider_session, _) = fixture.harness.new_user().await;
+        let missing = format!("/channels/{}/protected_storage", Ulid::new());
+        for path in [fixture.storage_path(), fixture.members_path(), missing] {
+            for (case, session) in [
+                ("owner", &fixture.owner_session),
+                ("member", &fixture.member_session),
+                ("outsider", &outsider_session),
+            ] {
+                assert_disabled(&fixture.get(session, &path).await, feature, case);
+            }
+        }
+    }
+
+    #[test]
+    fn the_files_flag_off_refuses() {
+        crate::util::test::rt().block_on(Box::pin(flag_case(true, false, "protected_attachments")))
+    }
+
+    #[test]
+    fn e2ee_off_refuses_first() {
+        crate::util::test::rt().block_on(Box::pin(flag_case(false, true, "e2ee")))
+    }
+
+    #[test]
+    fn both_flags_off_refuse_as_e2ee() {
+        crate::util::test::rt().block_on(Box::pin(flag_case(false, false, "e2ee")))
+    }
+
+    /// Frozen, Deleted and no entitlement: what the file routes answer, and
+    /// only after the access checks
+    #[test]
+    fn a_stopped_channel_refuses_as_the_file_routes_do() {
+        crate::util::test::rt().block_on(Box::pin(
+            a_stopped_channel_refuses_as_the_file_routes_do_case(),
+        ))
+    }
+
+    async fn a_stopped_channel_refuses_as_the_file_routes_do_case() {
+        configure(true, true, 100).await;
+        let fixture = Box::pin(fixture()).await;
+        let (_, unseated_session) = fixture.unseated(THIRD_DEVICE_SEED).await;
+
+        for state in [
+            Some(ChannelEntitlementState::Frozen),
+            Some(ChannelEntitlementState::Deleted),
+            None,
+        ] {
+            let case = format!("{:?}", state);
+            fixture.set_entitlement(state).await;
+            for (session, path) in [
+                (&fixture.owner_session, fixture.storage_path()),
+                (&fixture.member_session, fixture.storage_path()),
+                (&fixture.owner_session, fixture.members_path()),
+            ] {
+                assert_refused(
+                    &fixture.get(session, &path).await,
+                    Status::Forbidden,
+                    "ProtTankFrozen",
+                    &case,
+                );
+            }
+            // No access, or not the owner: the 404 and never the stage
+            for (session, path) in [
+                (&unseated_session, fixture.storage_path()),
+                (&unseated_session, fixture.members_path()),
+                (&fixture.member_session, fixture.members_path()),
+            ] {
+                assert_miss(&fixture.get(session, &path).await, &case);
+            }
+        }
+    }
+
+    /// The served allowance is exactly what a reservation enforces
+    #[test]
+    fn the_allowance_is_what_a_reservation_enforces() {
+        crate::util::test::rt().block_on(Box::pin(
+            the_allowance_is_what_a_reservation_enforces_case(),
+        ))
+    }
+
+    async fn the_allowance_is_what_a_reservation_enforces_case() {
+        configure(true, true, 100).await;
+        let fixture = Box::pin(fixture()).await;
+        fixture.store_counters(0, 0).await;
+        // The slots the reservations below are made with
+        assert_eq!(fixture.protected.entitlement.slot_cap, FIXTURE_SLOT_CAP);
+        let member = fixture.member.id.as_str();
+
+        let reading = fixture.reading(&fixture.member_session).await;
+        let allowance = reading["allowance"].as_i64().expect("allowance");
+        assert_eq!(allowance, ALLOWANCE);
+
+        fixture
+            .reserve(member, allowance - 1, 100)
+            .await
+            .expect("one byte under the allowance");
+        let error = fixture
+            .reserve(member, 2, 100)
+            .await
+            .expect_err("one byte over the allowance");
+        assert!(
+            matches!(
+                error.error_type,
+                ErrorType::ProtectedStorageFull { used, allowance: enforced }
+                    if used == allowance - 1 && enforced == allowance
+            ),
+            "{:?}",
+            error
+        );
+
+        // What was reserved is in the reading, and the last byte still fits
+        let reading = fixture.reading(&fixture.member_session).await;
+        assert_eq!(reading["used"], 0);
+        assert_eq!(reading["reserved"], allowance - 1);
+        assert_eq!(reading["allowance"], allowance);
+        fixture
+            .reserve(member, 1, 100)
+            .await
+            .expect("exactly the allowance");
+    }
+
+    /// The served share limit is exactly what a reservation enforces
+    #[test]
+    fn the_share_limit_is_what_a_reservation_enforces() {
+        crate::util::test::rt().block_on(Box::pin(
+            the_share_limit_is_what_a_reservation_enforces_case(),
+        ))
+    }
+
+    async fn the_share_limit_is_what_a_reservation_enforces_case() {
+        configure(true, true, 33).await;
+        let fixture = Box::pin(fixture()).await;
+        fixture.store_counters(0, 0).await;
+        let member = fixture.member.id.as_str();
+
+        let reading = fixture.reading(&fixture.member_session).await;
+        let share_limit = reading["share_limit"].as_i64().expect("share_limit");
+        assert_eq!(share_limit, 3_465);
+
+        fixture
+            .reserve(member, share_limit, 33)
+            .await
+            .expect("exactly the share");
+        let error = fixture
+            .reserve(member, 1, 33)
+            .await
+            .expect_err("over the share");
+        assert!(
+            matches!(
+                error.error_type,
+                ErrorType::ProtectedStorageShareFull { used, max_share }
+                    if used == share_limit && max_share == share_limit
+            ),
+            "{:?}",
+            error
+        );
+    }
+
+    /// The owner gets every uploader, seated or not, largest first, ties by
+    /// id; nothing else is in the body
+    #[test]
+    fn the_owner_gets_the_members_bytes() {
+        crate::util::test::rt().block_on(Box::pin(the_owner_gets_the_members_bytes_case()))
+    }
+
+    async fn the_owner_gets_the_members_bytes_case() {
+        configure(true, true, 100).await;
+        let fixture = Box::pin(fixture()).await;
+
+        let answer = fixture
+            .get(&fixture.owner_session, &fixture.members_path())
+            .await;
+        assert_eq!(answer.0, Status::Ok, "{:?}", answer);
+        assert_eq!(body(&answer), json!({ "members": [] }));
+
+        // Two uploaders who hold no seat tie, behind the member
+        let (first, second) = (
+            "01AAAAAAAAAAAAAAAAAAAAAAAA".to_string(),
+            "01AAAAAAAAAAAAAAAAAAAAAAAB".to_string(),
+        );
+        let uploaded = fixture
+            .reserve(&fixture.member.id, 300, 100)
+            .await
+            .expect("the reservation");
+        fixture
+            .harness
+            .db
+            .mark_protected_blob_uploaded(&uploaded)
+            .await
+            .expect("the upload");
+        for (user_id, size) in [
+            (&second, 250),
+            (&first, 250),
+            (&fixture.member.id, 100),
+            (&fixture.owner.id, 50),
+        ] {
+            fixture
+                .reserve(user_id, size, 100)
+                .await
+                .expect("the reservation");
+        }
+
+        let answer = fixture
+            .get(&fixture.owner_session, &fixture.members_path())
+            .await;
+        assert_eq!(answer.0, Status::Ok, "{:?}", answer);
+        assert_eq!(
+            body(&answer),
+            json!({ "members": [
+                { "user_id": fixture.member.id, "bytes": 400 },
+                { "user_id": first, "bytes": 250 },
+                { "user_id": second, "bytes": 250 },
+                { "user_id": fixture.owner.id, "bytes": 50 },
+            ] })
+        );
+    }
+
+    /// At most 100 uploaders, the largest
+    #[test]
+    fn the_members_list_is_cut() {
+        crate::util::test::rt().block_on(Box::pin(the_members_list_is_cut_case()))
+    }
+
+    async fn the_members_list_is_cut_case() {
+        assert_eq!(MEMBERS_LIMIT, 100);
+        configure(true, true, 100).await;
+        let fixture = Box::pin(fixture()).await;
+        for n in 1..=101_i64 {
+            fixture
+                .reserve(&format!("01MEMBER{n:018}"), n, 100)
+                .await
+                .expect("the reservation");
+        }
+
+        let answer = fixture
+            .get(&fixture.owner_session, &fixture.members_path())
+            .await;
+        assert_eq!(answer.0, Status::Ok, "{:?}", answer);
+        let expected: Vec<Value> = (2..=101_i64)
+            .rev()
+            .map(|n| json!({ "user_id": format!("01MEMBER{n:018}"), "bytes": n }))
+            .collect();
+        assert_eq!(body(&answer), json!({ "members": expected }));
+    }
+
+    /// Nobody but the owner reads the breakdown: the 404 of a caller with no
+    /// access at all. An owner whose device left the group gets it too.
+    #[test]
+    fn only_the_owner_reads_the_breakdown() {
+        crate::util::test::rt().block_on(Box::pin(only_the_owner_reads_the_breakdown_case()))
+    }
+
+    async fn only_the_owner_reads_the_breakdown_case() {
+        configure(true, true, 100).await;
+        let fixture = Box::pin(fixture()).await;
+        fixture
+            .reserve(&fixture.member.id, 100, 100)
+            .await
+            .expect("the reservation");
+
+        // The member is seated, and reads the channel's own numbers
+        fixture.reading(&fixture.member_session).await;
+        let outsider_session = fixture.outsider().await;
+        let (staff, staff_session) = fixture.unseated(THIRD_DEVICE_SEED).await;
+        fixture.set_privileged(&staff, true).await;
+        for (case, session) in [
+            ("seated member", &fixture.member_session),
+            ("outsider", &outsider_session),
+            ("staff", &staff_session),
+        ] {
+            assert_miss(&fixture.get(session, &fixture.members_path()).await, case);
+        }
+
+        fixture.set_privileged(&fixture.member, true).await;
+        assert_miss(
+            &fixture
+                .get(&fixture.member_session, &fixture.members_path())
+                .await,
+            "seated staff",
+        );
+
+        fixture
+            .remove_from_group(&fixture.protected.owner_device)
+            .await;
+        assert_miss(
+            &fixture
+                .get(&fixture.owner_session, &fixture.members_path())
+                .await,
+            "the owner's removed device",
+        );
+    }
+
+    fn counters(used: i64, reserved: i64, extra_bytes: i64) -> ProtectedChannelStorage {
+        ProtectedChannelStorage {
+            used,
+            reserved,
+            extra_bytes,
+            ..ProtectedChannelStorage::empty("channel")
+        }
+    }
+
+    /// The numbers, and what is never served as one
+    #[test]
+    fn storage_reading_never_serves_what_cannot_be_true() {
+        assert_eq!(
+            storage_reading(&counters(7, 8, 1), 5_000_000_000, 10, 50).expect("a reading"),
+            v0::ResponseProtectedStorage {
+                used: 7,
+                reserved: 8,
+                allowance: 50_000_000_001,
+                share_limit: 25_000_000_000,
+            }
+        );
+        // Over the allowance is a state, not an error
+        let over = storage_reading(&counters(500, 0, 0), 10, 1, 100).expect("a reading");
+        assert_eq!((over.used, over.allowance, over.share_limit), (500, 10, 10));
+
+        for (storage, per_slot, slots, pct) in [
+            (counters(-1, 0, 0), 10, 1, 50),
+            (counters(0, -1, 0), 10, 1, 50),
+            (counters(0, 0, -11), 10, 1, 50),
+            (counters(0, 0, 1), i64::MAX, 1, 50),
+            (counters(0, 0, 0), i64::MAX, 2, 50),
+            (counters(0, 0, 0), 0, 1, 50),
+            (counters(0, 0, 0), 10, 1, 0),
+            (counters(0, 0, 0), 10, 1, 101),
+        ] {
+            let error = storage_reading(&storage, per_slot, slots, pct)
+                .expect_err("not a number to serve");
+            assert!(
+                matches!(error.error_type, ErrorType::InternalError),
+                "{:?} {} {} {}",
+                storage,
+                per_slot,
+                slots,
+                pct
+            );
+        }
+    }
+}

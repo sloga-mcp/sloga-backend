@@ -219,6 +219,17 @@ pub trait AbstractProtectedChannelBlobs: Sync + Send {
     /// The storage counters of `channel_id`; a missing document is zeros
     async fn fetch_protected_storage(&self, channel_id: &str) -> Result<ProtectedChannelStorage>;
 
+    /// The bytes each uploader holds in `channel_id`, as `(user id, bytes)`,
+    /// largest first and ties by ascending id, at most `limit` uploaders:
+    /// per uploader what the share check of a reservation counts (live rows,
+    /// held ones included), whether or not they are still seated. Read from
+    /// the rows, never from the storage counters.
+    async fn fetch_protected_storage_by_uploader(
+        &self,
+        channel_id: &str,
+        limit: i64,
+    ) -> Result<Vec<(String, i64)>>;
+
     /// Count `bytes` served from `channel_id` on UTC `day` (`yyyymmdd`),
     /// atomically and only if the day's total stays `<= budget`: `true`
     /// once added (the day's document is created on first use, with
@@ -300,12 +311,67 @@ pub(super) fn check_share_pct(max_share_pct: u8) -> Result<()> {
     Ok(())
 }
 
+/// What a channel's paid slots allow it to store: the `allowance` a
+/// reservation is called with. A per-slot size that is not positive, or an
+/// overflow, is `InternalError`.
+pub fn protected_slot_allowance(per_slot_bytes: i64, slot_cap: u32) -> Result<i64> {
+    if per_slot_bytes <= 0 {
+        return Err(create_error!(InternalError));
+    }
+
+    per_slot_bytes
+        .checked_mul(i64::from(slot_cap))
+        .ok_or_else(|| create_error!(InternalError))
+}
+
+/// The full allowance: the slots' and the document's `extra_bytes`; `None`
+/// on overflow
+pub(super) fn total_allowance_of(
+    slot_allowance: i64,
+    storage: &ProtectedChannelStorage,
+) -> Option<i64> {
+    slot_allowance.checked_add(storage.extra_bytes)
+}
+
 /// `max_share_pct` percent of `total_allowance`, rounded down. Computed
 /// in i128, where it cannot overflow; with `max_share_pct <= 100` the
 /// result never exceeds `total_allowance`, so it fits back in i64.
 pub(super) fn max_share_of(total_allowance: i64, max_share_pct: u8) -> i64 {
     let share = i128::from(total_allowance) * i128::from(max_share_pct) / 100;
     i64::try_from(share).unwrap_or(if share < 0 { i64::MIN } else { i64::MAX })
+}
+
+/// The limits a reservation enforces on a channel
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ProtectedStorageQuota {
+    /// The slots' part: the `allowance` a reservation is called with
+    pub slot_allowance: i64,
+    /// The full allowance; `None` on overflow (every reservation is refused)
+    pub total_allowance: Option<i64>,
+    /// The most one uploader may hold; `None` without a full allowance
+    pub max_share: Option<i64>,
+}
+
+/// The limits a reservation on a channel with `storage` would enforce, from
+/// the parts it is checked with (`protected_slot_allowance` in the upload
+/// route, the rest in `check_quota`). The errors are theirs as well:
+/// `protected_slot_allowance`'s first, then `InvalidOperation` for a
+/// `max_share_pct` outside `1..=100`.
+pub fn protected_storage_quota(
+    per_slot_bytes: i64,
+    slot_cap: u32,
+    storage: &ProtectedChannelStorage,
+    max_share_pct: u8,
+) -> Result<ProtectedStorageQuota> {
+    let slot_allowance = protected_slot_allowance(per_slot_bytes, slot_cap)?;
+    check_share_pct(max_share_pct)?;
+
+    let total_allowance = total_allowance_of(slot_allowance, storage);
+    Ok(ProtectedStorageQuota {
+        slot_allowance,
+        total_allowance,
+        max_share: total_allowance.map(|total| max_share_of(total, max_share_pct)),
+    })
 }
 
 /// The allowance and share checks of a reservation, the channel first.
@@ -321,7 +387,7 @@ pub(super) fn check_quota(
     max_share_pct: u8,
 ) -> Result<()> {
     let committed = storage.used.checked_add(storage.reserved);
-    let total_allowance = match (committed, allowance.checked_add(storage.extra_bytes)) {
+    let total_allowance = match (committed, total_allowance_of(allowance, storage)) {
         (Some(committed), Some(total))
             if committed.checked_add(size).is_some_and(|after| after <= total) =>
         {

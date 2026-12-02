@@ -491,6 +491,33 @@ impl AbstractProtectedChannelBlobs for ReferenceDb {
             .unwrap_or_else(|| ProtectedChannelStorage::empty(channel_id)))
     }
 
+    async fn fetch_protected_storage_by_uploader(
+        &self,
+        channel_id: &str,
+        limit: i64,
+    ) -> Result<Vec<(String, i64)>> {
+        if limit <= 0 {
+            return Ok(Vec::new());
+        }
+        let blobs = self.protected_channel_blobs.lock().await;
+        let mut totals: HashMap<&str, i64> = HashMap::new();
+        for blob in blobs.values() {
+            let here = blob.channel_id == channel_id;
+            let counts = blob.state.is_live();
+            if here && counts {
+                let total = totals.entry(blob.uploader_user_id.as_str()).or_default();
+                *total = total.saturating_add(blob.size);
+            }
+        }
+        let mut rows: Vec<(String, i64)> = totals
+            .into_iter()
+            .map(|(user_id, bytes)| (user_id.to_string(), bytes))
+            .collect();
+        rows.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        rows.truncate(limit as usize);
+        Ok(rows)
+    }
+
     async fn add_protected_channel_egress(
         &self,
         channel_id: &str,
