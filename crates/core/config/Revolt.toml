@@ -691,14 +691,17 @@ only_enforced = true
 # Passkeys. Everything ships OFF, and a config without a key keeps that part
 # off. Prod sets these in Revolt.overrides.toml under an explicit
 # [features.passkeys] header, or with REVOLT__FEATURES__PASSKEYS__AVAILABLE
-# (and __SIGNUP, __SIGNUP_WITHOUT_EMAIL, __BACKUP_UNLOCK, __RP_ID, __ORIGINS,
-# __SIGNUP_WITHOUT_EMAIL_PER_HOUR, __SIGNUP_WITHOUT_EMAIL_PER_DAY,
-# __NOEMAIL_GUARD_DAYS). This table is read by delta AND crond (crond's
-# scheduled DMs run the copy-paste detector), so a change RESTARTS both.
+# (and __SIGNUP, __SIGNUP_WITHOUT_EMAIL, __BACKUP_UNLOCK, __RECOVERY,
+# __ADDED_MAIL, __RP_ID, __ORIGINS, __SIGNUP_WITHOUT_EMAIL_PER_HOUR,
+# __SIGNUP_WITHOUT_EMAIL_PER_DAY, __NOEMAIL_GUARD_DAYS). This table is read by
+# delta AND crond (crond's scheduled DMs run the copy-paste detector), so a
+# change RESTARTS both.
 available = false                 # passkey sign-in, add/remove, ticket factor
 signup = false                    # passkey sign-up
 signup_without_email = false      # sign-up with no email (needs both caps below > 0)
 backup_unlock = false             # passkey-unlocked E2EE backup (step 3)
+recovery = false                  # replace a lost passkey by mail (does not need signup)
+added_mail = false                # mail when a signed-in account adds a passkey
 # WebAuthn relying party ID for sign-in passkeys. Final once the first passkey
 # exists: changing it orphans every stored credential.
 rp_id = "app.sloga.gg"

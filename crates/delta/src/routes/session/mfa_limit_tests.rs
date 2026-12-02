@@ -478,6 +478,11 @@ async fn smtp_start_does_not_revert_case() {
     fresh.password = hash_password("a password set after the stale read".to_string()).unwrap();
     fresh.mfa.generate_recovery_codes();
     fresh.save(&harness.db).await.unwrap();
+    harness
+        .db
+        .set_account_password(&fresh.id, &fresh.password, false)
+        .await
+        .unwrap();
     assert_ne!(fresh.password, stale.password);
     assert_ne!(fresh.mfa.recovery_codes, stale.mfa.recovery_codes);
 
@@ -543,14 +548,17 @@ async fn password_reset_clears_lockout_case() {
     assert_error(res, Status::Forbidden, ErrorType::LockedOut).await;
 
     // Plant a reset token directly instead of mailing one
-    let mut planted = harness.db.fetch_account(&account.id).await.unwrap();
-    planted.password_reset = Some(PasswordReset {
+    let planted = PasswordReset {
         token: "mfa-limit-tests-reset-token".to_string(),
         expiry: Timestamp::now_utc()
             .checked_add(Duration::minutes(10))
             .unwrap(),
-    });
-    planted.save(&harness.db).await.unwrap();
+    };
+    harness
+        .db
+        .set_password_reset(&account.id, Some(planted))
+        .await
+        .unwrap();
 
     let new_password = "a fresh password after the reset 4821";
     let res = harness

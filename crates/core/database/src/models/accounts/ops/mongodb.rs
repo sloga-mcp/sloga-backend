@@ -238,28 +238,35 @@ impl AbstractAccounts for MongoDb {
         // stores none.
         document.remove("deletion");
 
+        // The password, its flag and the reset token of a row that exists
+        // are written only through their own ops. An insert
+        // still stores all three.
+        let mut insert_only = vec!["password", "password_absent", "password_reset"];
+
         // A copy that says "no email" never writes the email fields of a row
         // that exists: it may have been loaded before the first-email op
         // gave the account its address, and would put the stand-in back. An
         // insert still stores them.
-        let mut update = Document::new();
         if account.email_absent {
-            let mut on_insert = Document::new();
-            for key in ["email", "email_normalised", "email_absent"] {
-                if let Some(value) = document.remove(key) {
-                    on_insert.insert(key, value);
-                }
-            }
-            update.insert("$setOnInsert", on_insert);
+            insert_only.extend(["email", "email_normalised", "email_absent"]);
         }
-        update.insert("$set", document);
+
+        let mut on_insert = Document::new();
+        for key in insert_only {
+            if let Some(value) = document.remove(key) {
+                on_insert.insert(key, value);
+            }
+        }
 
         self.col::<Account>(COL)
             .update_one(
                 doc! {
                     "_id": &account.id
                 },
-                update,
+                doc! {
+                    "$set": document,
+                    "$setOnInsert": on_insert
+                },
             )
             .with_options(UpdateOptions::builder().upsert(true).build())
             .await
@@ -473,6 +480,85 @@ impl AbstractAccounts for MongoDb {
         } else {
             Err(create_error!(InvalidToken))
         }
+    }
+
+    /// Overwrite the password hash and the flag about it, and nothing else
+    async fn set_account_password(
+        &self,
+        id: &str,
+        hash: &str,
+        password_absent: bool,
+    ) -> Result<()> {
+        let result = self
+            .col::<Account>(COL)
+            .update_one(
+                doc! {
+                    "_id": id
+                },
+                doc! {
+                    "$set": {
+                        "password": hash,
+                        "password_absent": password_absent
+                    }
+                },
+            )
+            .await
+            .map_err(|_| create_database_error!("update_one", COL))?;
+
+        if result.matched_count == 0 {
+            Err(create_error!(NotFound))
+        } else {
+            Ok(())
+        }
+    }
+
+    /// Atomically spend a password reset token
+    async fn complete_account_password_reset(
+        &self,
+        id: &str,
+        token: &str,
+        hash: &str,
+    ) -> Result<bool> {
+        let verified = to_bson(&EmailVerification::Verified)
+            .map_err(|_| create_database_error!("to_bson", COL))?;
+
+        // Every condition is in the filter, so a second use of the token, an
+        // expired one, or one replaced by a newer request matches nothing.
+        // The expiry compares ISO strings, as
+        // `fetch_account_with_password_reset` does.
+        //
+        // A pipeline, so the verification is decided from the stored row in
+        // this same write. `$literal` because an argon2 hash starts with a
+        // `$`, which a pipeline would read as a field path.
+        let result = self
+            .col::<Account>(COL)
+            .update_one(
+                doc! {
+                    "_id": id,
+                    "password_reset.token": token,
+                    "password_reset.expiry": {
+                        "$gte": timestamp_bson(Timestamp::now_utc())?
+                    }
+                },
+                vec![doc! {
+                    "$set": {
+                        "password": { "$literal": hash },
+                        "password_absent": { "$literal": false },
+                        "password_reset": { "$literal": null },
+                        "verification": {
+                            "$cond": [
+                                { "$eq": ["$verification.status", "Pending"] },
+                                { "$literal": verified },
+                                "$verification"
+                            ]
+                        }
+                    }
+                }],
+            )
+            .await
+            .map_err(|_| create_database_error!("update_one", COL))?;
+
+        Ok(result.matched_count == 1)
     }
 
     /// Overwrite the password reset, and nothing else

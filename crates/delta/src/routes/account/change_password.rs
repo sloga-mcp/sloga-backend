@@ -35,7 +35,7 @@ pub struct DataChangePassword {
 pub async fn change_password(
     db: &State<Database>,
     validated_ticket: Option<ValidatedTicket>,
-    mut account: Account,
+    account: Account,
     data: Json<DataChangePassword>,
 ) -> Result<EmptyResponse> {
     let data = data.into_inner();
@@ -86,21 +86,21 @@ pub async fn change_password(
     }
 
     // Hash and replace password
-    account.password = hash_password(data.password)?;
+    let hash = hash_password(data.password)?;
 
-    // The account has a password its owner knows from here on. Cleared in
-    // the same save as the hash, so the flag and the hash it describes
-    // never disagree in storage
-    account.password_absent = false;
-
-    // Commit to database
-    account.save(db).await.map(|_| EmptyResponse)
+    // The account has a password its owner knows from here on. The flag is
+    // cleared in the same write as the hash, so the two never disagree in
+    // storage. Nothing else is written: this copy may be stale by now
+    db.set_account_password(&account.id, &hash, false)
+        .await
+        .map(|_| EmptyResponse)
 }
 
 #[cfg(test)]
 mod tests {
     use crate::{rocket, util::test::TestHarness};
-    use revolt_database::{Account, MFATicket, Session, Totp};
+    use iso8601_timestamp::{Duration, Timestamp};
+    use revolt_database::{Account, MFATicket, PasswordReset, Session, Totp};
     use revolt_models::v0;
     use revolt_result::{Error, ErrorType};
     use rocket::http::{ContentType, Header, Status};
@@ -151,7 +151,7 @@ mod tests {
 
     /// An account with no password sets its first one with a validated
     /// ticket and no current password. The flag is cleared in the same
-    /// save, and the new password then logs in and mints a ticket.
+    /// write, and the new password then logs in and mints a ticket.
     #[test]
     fn change_clears_the_password_absent_flag() {
         crate::util::test::rt().block_on(async {
@@ -392,9 +392,76 @@ mod tests {
     async fn without_password(harness: &TestHarness) -> (Account, Session) {
         let (mut account, session, _) = harness.new_user().await;
         account.password_absent = true;
-        account.save(&harness.db).await.unwrap();
+        harness
+            .db
+            .set_account_password(&account.id, &account.password, true)
+            .await
+            .unwrap();
         assert!(stored(harness, &account).await.password_absent);
         (account, session)
+    }
+
+    /// Fails if: a copy loaded before a password change, saved after it,
+    /// writes the password or its flag; or the change
+    /// writes anything but the hash and the flag, so that a pending reset or
+    /// an unrelated change made meanwhile is lost.
+    #[test]
+    fn a_stale_save_does_not_undo_a_change() {
+        crate::util::test::rt().block_on(async {
+            let harness = TestHarness::new().await;
+
+            let (with_password, with_password_session, _) = harness.new_user().await;
+            let (without, without_session) = without_password(&harness).await;
+            let ticket = saved_ticket(&harness, &without.id, true).await;
+
+            for (account, session, ticket, body) in [
+                (
+                    &with_password,
+                    &with_password_session,
+                    None,
+                    json!({ "password": "new password", "current_password": "password_insecure" }),
+                ),
+                (
+                    &without,
+                    &without_session,
+                    Some(&ticket),
+                    json!({ "password": "new password" }),
+                ),
+            ] {
+                let reset = PasswordReset {
+                    token: TestHarness::rand_string(),
+                    expiry: Timestamp::now_utc() + Duration::seconds(100),
+                };
+                harness
+                    .db
+                    .set_password_reset(&account.id, Some(reset.clone()))
+                    .await
+                    .unwrap();
+                let mut stale = stored(&harness, account).await;
+
+                let (status, _) = send(&harness, session, ticket, body).await;
+                assert_eq!(status, Status::NoContent);
+
+                // Any route that loads an account and saves it later
+                stale.mfa.recovery_codes = vec!["later".to_string()];
+                stale.save(&harness.db).await.unwrap();
+
+                let after = stored(&harness, account).await;
+                assert_eq!(
+                    after.mfa.recovery_codes,
+                    ["later"],
+                    "the control: the save was stored"
+                );
+                assert!(after.verify_password("new password").is_ok());
+                assert!(after.verify_password("password_insecure").is_err());
+                assert!(!after.password_absent);
+                assert_eq!(
+                    after.password_reset.map(|reset| reset.token),
+                    Some(reset.token),
+                    "a pending reset is left as it was"
+                );
+            }
+        })
     }
 
     /// A wrong current password is refused and counts one lockout attempt,

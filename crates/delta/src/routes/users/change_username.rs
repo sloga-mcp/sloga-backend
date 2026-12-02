@@ -155,7 +155,11 @@ mod tests {
     async fn without_password(harness: &TestHarness) -> (Account, Session, User) {
         let (mut account, session, user) = harness.new_user().await;
         account.password_absent = true;
-        account.save(&harness.db).await.unwrap();
+        harness
+            .db
+            .set_account_password(&account.id, &account.password, true)
+            .await
+            .unwrap();
         assert!(
             harness
                 .db

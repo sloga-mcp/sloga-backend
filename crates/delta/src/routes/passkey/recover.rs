@@ -315,7 +315,7 @@ pub async fn recover_send(
     data: Json<v0::DataPasskeyRecoverSend>,
 ) -> Result<EmptyResponse> {
     passkey::assert_available().await?;
-    passkey_signup::assert_signup_on().await?;
+    passkey_signup::assert_recovery_on().await?;
 
     // Nothing below this line is awaited by the request
     let db = db.inner().clone();
@@ -346,7 +346,7 @@ pub async fn recover_start(
     data: Json<v0::DataPasskeyRecoverStart>,
 ) -> Result<Json<v0::ResponsePasskeyRecoverStart>> {
     passkey::assert_available().await?;
-    passkey_signup::assert_signup_on().await?;
+    passkey_signup::assert_recovery_on().await?;
 
     let v0::DataPasskeyRecoverStart { token } = data.into_inner();
     let (account, token_hash) = account_of_token(db, &token).await?;
@@ -375,7 +375,7 @@ pub async fn recover_finish(
     data: Json<v0::DataPasskeyRecoverFinish>,
 ) -> Result<Json<v0::ResponseLogin>> {
     passkey::assert_available().await?;
-    passkey_signup::assert_signup_on().await?;
+    passkey_signup::assert_recovery_on().await?;
 
     let v0::DataPasskeyRecoverFinish {
         token,
@@ -433,7 +433,9 @@ mod tests {
     use rocket::http::{ContentType, Status};
     use serde_json::Value;
 
-    use super::super::fixtures::{keys, seed_passkey, switched_off_kind, STORED_CREDENTIAL_MARKER};
+    use super::super::fixtures::{
+        keys, seed_passkey, send, switched_off_kind, ticket_for, STORED_CREDENTIAL_MARKER,
+    };
     use super::{Delivery, DELIVERIES};
     use crate::util::passkey;
     use crate::util::passkey_signup::{self, issue_recover_token, peek_recover_token};
@@ -449,13 +451,16 @@ mod tests {
     /// The origin the test config accepts (`features.passkeys.origins`)
     const ORIGIN: &str = "https://app.sloga.gg";
 
-    /// A harness with both switches the recovery routes ask for: passkeys
-    /// and passkey sign-up. The config is process-wide and set once, before
-    /// the harness (nextest runs one process per test).
+    /// A harness with both switches the recovery routes ask for, passkeys
+    /// and passkey recovery, and with passkey sign-up off: every test on it
+    /// also shows that recovery does not need sign-up. The config is
+    /// process-wide and set once, before the harness (nextest runs one
+    /// process per test).
     async fn harness_with_recovery_on() -> TestHarness {
         revolt_config::overwrite_config(|settings| {
             settings.features.passkeys.available = true;
-            settings.features.passkeys.signup = true;
+            settings.features.passkeys.signup = false;
+            settings.features.passkeys.recovery = true;
         })
         .await;
 
@@ -463,9 +468,12 @@ mod tests {
         passkey::assert_available()
             .await
             .expect("the control: passkeys are on");
+        passkey_signup::assert_recovery_on()
+            .await
+            .expect("the control: passkey recovery is on");
         passkey_signup::assert_signup_on()
             .await
-            .expect("the control: passkey sign-up is on");
+            .expect_err("the control: passkey sign-up is off");
         harness
     }
 
@@ -628,7 +636,7 @@ mod tests {
 
     /// Both switches off, as shipped. Which of the two refused cannot be
     /// told here (both answer `FeatureDisabled`): the one-switch-off tests
-    /// in `routes/mod.rs` pin each gate by itself.
+    /// below pin each gate by itself.
     ///
     /// Fails if: a recover route asks neither switch, or `recover/send`
     /// answers 204 while passkeys are off.
@@ -656,6 +664,141 @@ mod tests {
 
             // Nothing was issued for the account
             assert!(issue_recover_token(&account.id).await.unwrap().is_some());
+        })
+    }
+
+    /// Calls all three routes for an account that could recover, with a
+    /// live link, and checks that each is refused naming `feature`, and
+    /// that nothing was mailed and the link is still good
+    async fn assert_all_three_refused(feature: &str) {
+        let harness = TestHarness::new().await;
+        let (account, _, _) = harness.new_user().await;
+        let row = seed_passkey(&harness, &account, "Phone").await;
+        let token = token_for(&account).await;
+
+        for (path, body) in [
+            (SEND, json!({ "email": account.email })),
+            (START, json!({ "token": token })),
+            (
+                FINISH,
+                json!({ "token": token, "challenge_id": "c", "credential": {} }),
+            ),
+        ] {
+            let answer = post(&harness, path, body).await;
+            assert_refused(&answer, Status::BadRequest, "FeatureDisabled", path);
+
+            let body: Value = serde_json::from_str(&answer.1).expect("json");
+            assert_eq!(body["feature"], feature, "{}", path);
+        }
+
+        // A send that got past the gate would have been worked out by now
+        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+        assert!(DELIVERIES.lock().unwrap().is_empty());
+        assert_eq!(mail_count(&account.email).await, 0);
+
+        assert_eq!(peek_recover_token(&token).await.unwrap(), account.id);
+        assert_eq!(passkey_ids(&harness, &account.id).await, vec![row.id]);
+    }
+
+    /// Passkeys and passkey sign-up on, passkey recovery off.
+    ///
+    /// Fails if: a recover route takes `signup` in place of `recovery`, asks
+    /// its switch after something else that answers first, or answers with
+    /// another error than it gave when it shared the sign-up switch.
+    #[test]
+    fn only_recovery_off_refuses_all_three() {
+        rt().block_on(async {
+            revolt_config::overwrite_config(|settings| {
+                settings.features.passkeys.available = true;
+                settings.features.passkeys.signup = true;
+                settings.features.passkeys.recovery = false;
+            })
+            .await;
+            passkey::assert_available()
+                .await
+                .expect("the control: passkeys are on");
+            passkey_signup::assert_signup_on()
+                .await
+                .expect("the control: passkey sign-up is on");
+
+            assert_all_three_refused("passkey_signup").await;
+        })
+    }
+
+    /// Passkey recovery (and sign-up) on, passkeys themselves off.
+    ///
+    /// Fails if: a recover route stops asking `passkey::assert_available`,
+    /// so `available = false` would leave recovery running.
+    #[test]
+    fn only_passkeys_off_refuses_all_three() {
+        rt().block_on(async {
+            revolt_config::overwrite_config(|settings| {
+                settings.features.passkeys.available = false;
+                settings.features.passkeys.signup = true;
+                settings.features.passkeys.recovery = true;
+            })
+            .await;
+            passkey_signup::assert_recovery_on()
+                .await
+                .expect("the control: passkey recovery is on");
+
+            assert_all_three_refused("passkeys").await;
+        })
+    }
+
+    /// Fails if: a sign-up or add-an-email route takes `recovery` in place
+    /// of `signup`.
+    #[test]
+    fn recovery_does_not_open_signup_or_add_email() {
+        rt().block_on(async {
+            let harness = harness_with_recovery_on().await;
+            let id = "0".repeat(64);
+
+            for (path, body) in [
+                (
+                    "/auth/passkey/signup/start",
+                    json!({
+                        "username": TestHarness::rand_string(),
+                        "email": "nobody@example.com"
+                    }),
+                ),
+                (
+                    "/auth/passkey/signup/code",
+                    json!({ "signup_id": id, "code": "00000000" }),
+                ),
+                ("/auth/passkey/signup/resend", json!({ "signup_id": id })),
+                ("/auth/passkey/signup/options", json!({ "signup_id": id })),
+                (
+                    "/auth/passkey/signup/finish",
+                    json!({ "challenge_id": id, "credential": {} }),
+                ),
+            ] {
+                let answer = post(&harness, path, body).await;
+                assert_refused(&answer, Status::BadRequest, "FeatureDisabled", path);
+            }
+
+            let (account, session, _) = harness.new_no_email_user().await;
+            for (path, body) in [
+                (
+                    "/auth/account/email/add/start",
+                    json!({ "email": "nobody@example.com" }),
+                ),
+                (
+                    "/auth/account/email/add/finish",
+                    json!({ "code": "00000000" }),
+                ),
+            ] {
+                let ticket = ticket_for(&harness, &account).await;
+                let request = harness
+                    .client
+                    .post(path)
+                    .header(ContentType::JSON)
+                    .body(body.to_string());
+                let (status, body) = send(request, &session, Some(&ticket)).await;
+                assert_eq!(status, Status::BadRequest, "{}: {}", path, body);
+                assert_eq!(body["type"], "FeatureDisabled", "{}", path);
+                assert_eq!(body["feature"], "passkey_signup", "{}", path);
+            }
         })
     }
 

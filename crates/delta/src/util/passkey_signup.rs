@@ -105,16 +105,33 @@ fn is_hex_id(id: &str) -> bool {
 }
 
 /// Err unless passkey sign-up is switched on (`[features.passkeys].signup`).
-/// The sign-up, recovery and add-an-email routes ask
-/// `passkey::assert_available` first, then this.
+/// The sign-up and add-an-email routes ask `passkey::assert_available`
+/// first, then this.
 pub async fn assert_signup_on() -> Result<()> {
     if config().await.features.passkeys.signup {
         Ok(())
     } else {
-        Err(create_error!(FeatureDisabled {
-            feature: "passkey_signup".to_string()
-        }))
+        Err(switched_off())
     }
+}
+
+/// Err unless replacing a lost passkey by mail is switched on
+/// (`[features.passkeys].recovery`, whatever `signup` says). The recovery
+/// routes ask `passkey::assert_available` first, then this.
+pub async fn assert_recovery_on() -> Result<()> {
+    if config().await.features.passkeys.recovery {
+        Ok(())
+    } else {
+        Err(switched_off())
+    }
+}
+
+/// What both switches answer while off. Recovery shared the sign-up switch
+/// before it had its own, so clients already know this value.
+fn switched_off() -> revolt_result::Error {
+    create_error!(FeatureDisabled {
+        feature: "passkey_signup".to_string()
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -1148,7 +1165,8 @@ mod tests {
 
     /// Fails if: `assert_signup_on` stops reading `signup`, or refuses with
     /// anything but `FeatureDisabled` naming "passkey_signup". Having
-    /// passkeys themselves available does not switch sign-up on.
+    /// passkeys themselves available, or recovery on, does not switch
+    /// sign-up on.
     #[test]
     fn signup_is_refused_while_its_switch_is_off() {
         rt().block_on(async {
@@ -1156,6 +1174,7 @@ mod tests {
                 settings.features.passkeys.available = true;
                 settings.features.passkeys.signup = false;
                 settings.features.passkeys.signup_without_email = true;
+                settings.features.passkeys.recovery = true;
             })
             .await;
 
@@ -1173,10 +1192,52 @@ mod tests {
             revolt_config::overwrite_config(|settings| {
                 settings.features.passkeys.signup = true;
                 settings.features.passkeys.signup_without_email = false;
+                settings.features.passkeys.recovery = false;
             })
             .await;
 
             assert_eq!(outcome(assert_signup_on().await), "Ok");
+        })
+    }
+
+    /// Fails if: `assert_recovery_on` reads anything but `recovery` (here
+    /// every other switch is on), or refuses with another error than
+    /// `assert_signup_on` does.
+    #[test]
+    fn recovery_is_refused_while_its_switch_is_off() {
+        rt().block_on(async {
+            revolt_config::overwrite_config(|settings| {
+                settings.features.passkeys.available = true;
+                settings.features.passkeys.signup = true;
+                settings.features.passkeys.signup_without_email = true;
+                settings.features.passkeys.backup_unlock = true;
+                settings.features.passkeys.added_mail = true;
+                settings.features.passkeys.recovery = false;
+            })
+            .await;
+
+            assert_eq!(outcome(assert_signup_on().await), "Ok", "the control");
+            assert_eq!(
+                outcome(assert_recovery_on().await),
+                "FeatureDisabled { feature: \"passkey_signup\" }"
+            );
+        })
+    }
+
+    /// Fails if: `assert_recovery_on` refuses with `recovery` on, or needs
+    /// `signup` or any other switch.
+    #[test]
+    fn recovery_is_allowed_without_signup() {
+        rt().block_on(async {
+            revolt_config::overwrite_config(|settings| {
+                settings.features.passkeys.signup = false;
+                settings.features.passkeys.signup_without_email = false;
+                settings.features.passkeys.recovery = true;
+            })
+            .await;
+
+            assert!(assert_signup_on().await.is_err(), "the control");
+            assert_eq!(outcome(assert_recovery_on().await), "Ok");
         })
     }
 

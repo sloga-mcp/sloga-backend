@@ -467,7 +467,7 @@ mod tests {
     #[tokio::test]
     async fn the_account_is_read_when_the_passkey_is_removed() {
         database_test!(|db| async move {
-            let mut acct = Account {
+            let acct = Account {
                 google_id: Some("google-sub-fresh-read".to_string()),
                 ..account("01PKACCOUNTFRESHREAD000000")
             };
@@ -477,8 +477,9 @@ mod tests {
             db.insert_passkey(&passkey(3, &acct.id)).await.unwrap();
 
             // The password goes: the Google link still counts
-            acct.password_absent = true;
-            db.save_account(&acct).await.unwrap();
+            db.set_account_password(&acct.id, &acct.password, true)
+                .await
+                .unwrap();
             db.delete_passkey_unless_last_way_in(&acct.id, &id(1))
                 .await
                 .unwrap();

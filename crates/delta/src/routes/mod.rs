@@ -991,10 +991,12 @@ mod passkey_mount_tests {
     }
 
     /// The sign-up, recovery and add-an-email routes need two switches:
-    /// passkeys (`available`) and passkey sign-up (`signup`). With both off,
-    /// as in the test above, either gate alone refuses, so a route that lost
-    /// one of them would still pass there. Each of the two tests below
-    /// leaves exactly one switch off.
+    /// passkeys (`available`), and passkey sign-up (`signup`) or, for
+    /// recovery, its own (`recovery`). With all off, as in the test above,
+    /// either gate alone refuses, so a route that lost one of them would
+    /// still pass there. Each of the two tests below leaves one of the two
+    /// shut. `recovery` follows `signup` here; the recovery routes' own
+    /// tests tell the two apart.
     ///
     /// Sets the two switches (process-wide, once, before the harness), calls
     /// every one of those routes, and checks each is refused the way the
@@ -1006,6 +1008,7 @@ mod passkey_mount_tests {
             let passkeys = &mut settings.features.passkeys;
             passkeys.available = available;
             passkeys.signup = signup;
+            passkeys.recovery = signup;
             passkeys.rp_id = "app.sloga.gg".to_string();
             passkeys.origins = vec!["https://app.sloga.gg".to_string()];
         })
@@ -1060,11 +1063,12 @@ mod passkey_mount_tests {
         rt().block_on(signup_recovery_and_add_email_are_refused_with_only_signup_off_case())
     }
 
-    /// Passkeys on, passkey sign-up off (as Step 1 shipped).
+    /// Passkeys on, passkey sign-up and recovery off (as Step 1 shipped).
     ///
-    /// Fails if: a sign-up, recovery or add-an-email route stops asking
-    /// `passkey_signup::assert_signup_on` (with passkeys themselves on, the
-    /// route would go ahead), asks it after something else that answers
+    /// Fails if: a sign-up or add-an-email route stops asking
+    /// `passkey_signup::assert_signup_on`, or a recovery route
+    /// `passkey_signup::assert_recovery_on` (with passkeys themselves on,
+    /// the route would go ahead), asks it after something else that answers
     /// first, or answers that refusal with another error.
     async fn signup_recovery_and_add_email_are_refused_with_only_signup_off_case() {
         assert_step2_routes_refuse(true, false, "passkey_signup").await

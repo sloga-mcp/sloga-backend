@@ -1569,9 +1569,12 @@ mod tests {
     /// having no password. So a row that sends that password proves the
     /// hash is never consulted, not merely that it did not match.
     async fn r9_account(harness: &TestHarness, totp: bool) -> Account {
-        let mut account = sec009_account(harness, "password_insecure", false, totp).await;
-        account.password_absent = true;
-        account.save(&harness.db).await.unwrap();
+        let account = sec009_account(harness, "password_insecure", false, totp).await;
+        harness
+            .db
+            .set_account_password(&account.id, &account.password, true)
+            .await
+            .unwrap();
 
         let stored = harness.db.fetch_account(&account.id).await.unwrap();
         assert!(stored.password_absent, "the seed must be stored");

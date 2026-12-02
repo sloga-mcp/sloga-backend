@@ -987,9 +987,10 @@ async fn foreign_ticket_change_username_case() {
     let pair = pair().await;
     let db = &pair.harness.db;
 
-    let mut victim = pair.victim_account().await;
-    victim.password_absent = true;
-    victim.save(db).await.expect("victim without a password");
+    let victim = pair.victim_account().await;
+    db.set_account_password(&victim.id, &victim.password, true)
+        .await
+        .expect("victim without a password");
 
     let before = victim_state(&pair).await;
     let username = pair.victim_user.username.clone();

@@ -323,7 +323,11 @@ mod tests {
     async fn without_password(harness: &TestHarness) -> (Account, Session) {
         let (mut account, session, _) = harness.new_user().await;
         account.password_absent = true;
-        account.save(&harness.db).await.unwrap();
+        harness
+            .db
+            .set_account_password(&account.id, &account.password, true)
+            .await
+            .unwrap();
         assert!(stored(harness, &account).await.password_absent);
         (account, session)
     }
@@ -424,9 +428,11 @@ mod tests {
 
             // The control: the same account, once it has a password, moves
             // its address with that password
-            let mut with_password = after;
-            with_password.password_absent = false;
-            with_password.save(&harness.db).await.unwrap();
+            harness
+                .db
+                .set_account_password(&after.id, &after.password, false)
+                .await
+                .unwrap();
 
             let (status, _) = send(
                 &harness,

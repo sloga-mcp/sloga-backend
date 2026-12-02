@@ -177,10 +177,13 @@ mod tests {
     async fn no_password_and_no_passkey_is_empty_case() {
         passkeys_on().await;
         let harness = TestHarness::new().await;
-        let (mut account, session, _) = harness.new_user().await;
+        let (account, session, _) = harness.new_user().await;
 
-        account.password_absent = true;
-        account.save(&harness.db).await.unwrap();
+        harness
+            .db
+            .set_account_password(&account.id, &account.password, true)
+            .await
+            .unwrap();
 
         assert_eq!(
             methods_body(&harness, session.token.clone()).await,
@@ -240,7 +243,7 @@ mod tests {
             "the control: passkeys are off in the test config"
         );
 
-        let (mut account, session, _) = harness.new_user().await;
+        let (account, session, _) = harness.new_user().await;
         add_passkey(&harness, &account.id).await;
         assert_eq!(
             harness.db.count_passkeys(&account.id).await.unwrap(),
@@ -254,8 +257,11 @@ mod tests {
         );
 
         // Without a password either, nothing is left to offer
-        account.password_absent = true;
-        account.save(&harness.db).await.unwrap();
+        harness
+            .db
+            .set_account_password(&account.id, &account.password, true)
+            .await
+            .unwrap();
 
         assert_eq!(methods_body(&harness, session.token).await, "[]");
     }

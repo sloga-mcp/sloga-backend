@@ -2350,6 +2350,16 @@ pub struct PasskeyFeatures {
     #[serde(default = "PasskeyFeatures::default_backup_unlock")]
     pub backup_unlock: bool,
 
+    /// Replacing a lost passkey through a mailed link. Needs `available`,
+    /// not `signup`
+    #[serde(default = "PasskeyFeatures::default_recovery")]
+    pub recovery: bool,
+
+    /// Mail to the account when a passkey is added to it from a signed-in
+    /// session. The notice a finished recovery sends does not depend on it
+    #[serde(default = "PasskeyFeatures::default_added_mail")]
+    pub added_mail: bool,
+
     /// WebAuthn relying party ID for sign-in passkeys. Final once the first
     /// passkey exists: changing it orphans every stored credential
     #[serde(default = "PasskeyFeatures::default_rp_id")]
@@ -2388,6 +2398,8 @@ impl Default for PasskeyFeatures {
             signup: Self::default_signup(),
             signup_without_email: Self::default_signup_without_email(),
             backup_unlock: Self::default_backup_unlock(),
+            recovery: Self::default_recovery(),
+            added_mail: Self::default_added_mail(),
             rp_id: Self::default_rp_id(),
             origins: Self::default_origins(),
             signup_without_email_per_hour: Self::default_signup_without_email_per_hour(),
@@ -2411,6 +2423,14 @@ impl PasskeyFeatures {
     }
 
     fn default_backup_unlock() -> bool {
+        false
+    }
+
+    fn default_recovery() -> bool {
+        false
+    }
+
+    fn default_added_mail() -> bool {
         false
     }
 
@@ -4036,6 +4056,7 @@ mod passkey_features_tests {
         let cut = format!("{}{}", &EMBEDDED[..start], &EMBEDDED[end..]);
         assert!(!cut.contains("rp_id"), "the cut left a key behind");
         assert!(!cut.contains("backup_unlock"), "the cut left a key behind");
+        assert!(!cut.contains("added_mail"), "the cut left a key behind");
         cut
     }
 
@@ -4046,6 +4067,8 @@ mod passkey_features_tests {
         assert!(!passkeys.signup);
         assert!(!passkeys.signup_without_email);
         assert!(!passkeys.backup_unlock);
+        assert!(!passkeys.recovery);
+        assert!(!passkeys.added_mail);
         assert_eq!(passkeys.rp_id, "app.sloga.gg");
         assert_eq!(passkeys.origins, ["https://app.sloga.gg"]);
         assert_eq!(passkeys.signup_without_email_per_hour, 0);
@@ -4086,6 +4109,8 @@ mod passkey_features_tests {
                 "signup = true\n",
                 "signup_without_email = true\n",
                 "backup_unlock = true\n",
+                "recovery = true\n",
+                "added_mail = true\n",
                 "rp_id = \"sloga.gg\"\n",
                 "origins = [\"https://sloga.gg\", \"android:apk-key-hash:AbC_dEf-123\"]\n",
                 "signup_without_email_per_hour = 25\n",
@@ -4097,6 +4122,8 @@ mod passkey_features_tests {
         assert!(passkeys.signup);
         assert!(passkeys.signup_without_email);
         assert!(passkeys.backup_unlock);
+        assert!(passkeys.recovery);
+        assert!(passkeys.added_mail);
         assert_eq!(passkeys.rp_id, "sloga.gg");
         assert_eq!(
             passkeys.origins,
@@ -4106,7 +4133,10 @@ mod passkey_features_tests {
         assert_eq!(passkeys.signup_without_email_per_day, 200);
     }
 
-    /// Each key on its own is read and leaves the others at their defaults
+    /// Each key on its own is read and leaves the others at their defaults.
+    ///
+    /// Fails if: a switch is not read from its own key, or one key turns on
+    /// another switch (`signup` and `recovery` are independent).
     #[test]
     fn one_key_leaves_the_others_at_their_defaults() {
         let only = |line: &str| {
@@ -4119,14 +4149,30 @@ mod passkey_features_tests {
                 passkeys.signup,
                 passkeys.signup_without_email,
                 passkeys.backup_unlock,
+                passkeys.recovery,
+                passkeys.added_mail,
             ]
         };
 
         for (line, expected) in [
-            ("available = true", [true, false, false, false]),
-            ("signup = true", [false, true, false, false]),
-            ("signup_without_email = true", [false, false, true, false]),
-            ("backup_unlock = true", [false, false, false, true]),
+            (
+                "available = true",
+                [true, false, false, false, false, false],
+            ),
+            ("signup = true", [false, true, false, false, false, false]),
+            (
+                "signup_without_email = true",
+                [false, false, true, false, false, false],
+            ),
+            (
+                "backup_unlock = true",
+                [false, false, false, true, false, false],
+            ),
+            ("recovery = true", [false, false, false, false, true, false]),
+            (
+                "added_mail = true",
+                [false, false, false, false, false, true],
+            ),
         ] {
             let passkeys = only(line);
             assert_eq!(on(&passkeys), expected, "{line}");
@@ -4138,27 +4184,27 @@ mod passkey_features_tests {
 
         let passkeys = only("rp_id = \"sloga.gg\"");
         assert_eq!(passkeys.rp_id, "sloga.gg");
-        assert_eq!(on(&passkeys), [false; 4]);
+        assert_eq!(on(&passkeys), [false; 6]);
         assert_eq!(passkeys.origins, ["https://app.sloga.gg"]);
 
         // The list is replaced, not appended to
         let passkeys = only("origins = [\"https://sloga.gg\"]");
         assert_eq!(passkeys.origins, ["https://sloga.gg"]);
         assert_eq!(passkeys.rp_id, "app.sloga.gg");
-        assert_eq!(on(&passkeys), [false; 4]);
+        assert_eq!(on(&passkeys), [false; 6]);
 
         // The cap alone turns nothing on
         let passkeys = only("signup_without_email_per_hour = 3");
         assert_eq!(passkeys.signup_without_email_per_hour, 3);
         assert_eq!(passkeys.signup_without_email_per_day, 0);
-        assert_eq!(on(&passkeys), [false; 4]);
+        assert_eq!(on(&passkeys), [false; 6]);
 
         // The daily cap is its own key: it neither sets the hourly one nor
         // turns anything on
         let passkeys = only("signup_without_email_per_day = 40");
         assert_eq!(passkeys.signup_without_email_per_day, 40);
         assert_eq!(passkeys.signup_without_email_per_hour, 0);
-        assert_eq!(on(&passkeys), [false; 4]);
+        assert_eq!(on(&passkeys), [false; 6]);
     }
 
     /// The documented environment form (double underscores); origins come
@@ -4172,6 +4218,8 @@ mod passkey_features_tests {
                 ("REVOLT__FEATURES__PASSKEYS__SIGNUP", "true"),
                 ("REVOLT__FEATURES__PASSKEYS__SIGNUP_WITHOUT_EMAIL", "true"),
                 ("REVOLT__FEATURES__PASSKEYS__BACKUP_UNLOCK", "true"),
+                ("REVOLT__FEATURES__PASSKEYS__RECOVERY", "true"),
+                ("REVOLT__FEATURES__PASSKEYS__ADDED_MAIL", "true"),
                 ("REVOLT__FEATURES__PASSKEYS__RP_ID", "sloga.gg"),
                 (
                     "REVOLT__FEATURES__PASSKEYS__ORIGINS",
@@ -4187,6 +4235,8 @@ mod passkey_features_tests {
         assert!(passkeys.signup);
         assert!(passkeys.signup_without_email);
         assert!(passkeys.backup_unlock);
+        assert!(passkeys.recovery);
+        assert!(passkeys.added_mail);
         assert_eq!(passkeys.rp_id, "sloga.gg");
         assert_eq!(
             passkeys.origins,
@@ -4204,6 +4254,8 @@ mod passkey_features_tests {
         .passkeys;
         assert!(passkeys.available);
         assert!(!passkeys.signup);
+        assert!(!passkeys.recovery);
+        assert!(!passkeys.added_mail);
         assert_eq!(passkeys.origins, ["https://app.sloga.gg"]);
     }
 

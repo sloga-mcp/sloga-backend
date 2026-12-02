@@ -43,8 +43,13 @@ pub trait AbstractAccounts: Sync + Send {
     // and an insert stores none. Lockout is written only through the lockout
     // ops below, and deletion only through the deletion ops, so a stale
     // whole-document save can neither reset a lockout nor cancel, revive or
-    // un-schedule a deletion. Every other field, `disabled` included, is
-    // still written.
+    // un-schedule a deletion. Every other field not named below, `disabled`
+    // included, is still written.
+    //
+    // `password`, `password_absent` and `password_reset` are stored by an
+    // insert and never written to a row that exists: they change only
+    // through `set_account_password`, `complete_account_password_reset` and
+    // `set_password_reset`.
     //
     // A copy with `email_absent` set never writes `email`,
     // `email_normalised` or `email_absent` of a row that exists (an insert
@@ -124,6 +129,30 @@ pub trait AbstractAccounts: Sync + Send {
     /// `InvalidToken` if the account does not hold that code, so a code can
     /// be spent once however many requests race for it.
     async fn consume_recovery_code(&self, id: &str, code: &str) -> Result<()>;
+
+    /// Overwrite the password hash and the flag about it, and nothing else
+    ///
+    /// The two are one write, so the flag and the hash it describes never
+    /// disagree in storage. A pending password reset is left as it is.
+    /// `NotFound` if there is no such account.
+    async fn set_account_password(&self, id: &str, hash: &str, password_absent: bool)
+        -> Result<()>;
+
+    /// Atomically spend a password reset token
+    ///
+    /// Matches only the account `id` while it holds this token with an
+    /// expiry not yet passed. In the same write the hash is stored,
+    /// `password_absent` is cleared, the reset is removed and a `Pending`
+    /// verification becomes `Verified`; any other verification, a pending
+    /// move included, is left as it is. `Ok(true)` if it applied. Otherwise
+    /// `Ok(false)` and nothing changed, so of any number of racing uses of
+    /// one token exactly one wins.
+    async fn complete_account_password_reset(
+        &self,
+        id: &str,
+        token: &str,
+        hash: &str,
+    ) -> Result<bool>;
 
     /// Overwrite the password reset, and nothing else
     async fn set_password_reset(&self, id: &str, reset: Option<PasswordReset>) -> Result<()>;
@@ -440,7 +469,7 @@ mod tests {
             db.bump_lockout_count(&acct.id).await.unwrap();
             db.bump_lockout_count(&acct.id).await.unwrap();
 
-            stale.password = "hash-changed".to_string();
+            stale.mfa.recovery_codes = vec!["changed".to_string()];
             db.save_account(&stale).await.unwrap();
 
             let fetched = db.fetch_account(&acct.id).await.unwrap();
@@ -450,7 +479,7 @@ mod tests {
                 "a stale save must not reset the lockout"
             );
             assert_eq!(
-                fetched.password, "hash-changed",
+                fetched.mfa.recovery_codes, stale.mfa.recovery_codes,
                 "the save still writes every other field"
             );
         });
@@ -473,7 +502,7 @@ mod tests {
                 .await
                 .unwrap());
 
-            stale.password = "hash-changed".to_string();
+            stale.mfa.recovery_codes = vec!["changed".to_string()];
             db.save_account(&stale).await.unwrap();
 
             let stored = db.fetch_account(&acct.id).await.unwrap();
@@ -483,7 +512,7 @@ mod tests {
                     email: "Ad.ded@example.test".to_string(),
                     email_normalised: "added@example.test".to_string(),
                     email_absent: false,
-                    password: "hash-changed".to_string(),
+                    mfa: stale.mfa.clone(),
                     ..acct.clone()
                 },
                 "the added email stays, and the save still writes the rest"
@@ -613,9 +642,11 @@ mod tests {
             let mut stale = db.fetch_account(&acct.id).await.unwrap();
 
             let mut fresh = db.fetch_account(&acct.id).await.unwrap();
-            fresh.password = "hash-rotated".to_string();
             fresh.mfa.recovery_codes = vec!["eeee".to_string()];
             db.save_account(&fresh).await.unwrap();
+            db.set_account_password(&acct.id, "hash-rotated", false)
+                .await
+                .unwrap();
             let lockout = db.bump_lockout_count(&acct.id).await.unwrap().lockout;
             assert!(lockout.is_some());
 
@@ -986,7 +1017,7 @@ mod tests {
                 .unwrap();
             let claimed = db.claim_account_deletion("stale-token").await.unwrap();
 
-            stale.password = "hash-changed".to_string();
+            stale.mfa.recovery_codes = vec!["changed".to_string()];
             db.save_account(&stale).await.unwrap();
 
             let fetched = db.fetch_account(&acct.id).await.unwrap();
@@ -995,7 +1026,7 @@ mod tests {
                 "a stale save must not clear a scheduled deletion"
             );
             assert_eq!(
-                fetched.password, "hash-changed",
+                fetched.mfa.recovery_codes, stale.mfa.recovery_codes,
                 "the save still writes every other field"
             );
             // `disabled` is NOT protected: the stale save wrote it back
@@ -1638,7 +1669,7 @@ mod tests {
             db.save_account(&mover).await.unwrap();
             let mut moved = mover.clone();
             moved.email = "TA.KEN@example.test".to_string();
-            moved.password = "hash-changed".to_string();
+            moved.mfa.recovery_codes = vec!["changed".to_string()];
             db.save_account(&moved)
                 .await
                 .expect_err("a move onto a held address");
@@ -1674,7 +1705,7 @@ mod tests {
             // Unchanged, then with another field changed, then with its own
             // address in another letter case
             db.save_account(&acct).await.unwrap();
-            acct.password = "hash-changed".to_string();
+            acct.mfa.recovery_codes = vec!["changed".to_string()];
             db.save_account(&acct).await.unwrap();
             acct.email = "RE.SAVE@example.test".to_string();
             db.save_account(&acct).await.unwrap();
@@ -1797,6 +1828,481 @@ mod tests {
                 with_password
             );
             assert_eq!(db.fetch_account(&other.id).await.unwrap(), other);
+        });
+    }
+
+    /// The shape of a real hash: it starts with a `$`, which a MongoDB
+    /// pipeline reads as a field path unless told otherwise
+    const ARGON_HASH: &str = "$argon2i$v=19$m=4096,t=3,p=1$c29tZXNhbHQ$bmV3LWhhc2g";
+
+    fn reset_info(token: &str, expiry: Timestamp) -> Option<PasswordReset> {
+        Some(PasswordReset {
+            token: token.to_string(),
+            expiry,
+        })
+    }
+
+    /// Millisecond-exact, like `far_future`
+    fn long_past() -> Timestamp {
+        Timestamp::parse("2020-01-01T00:00:00.000Z").expect("valid timestamp")
+    }
+
+    /// Fails if: an insert stops storing the password, the flag or the
+    /// reset token, for an account with an email or one without.
+    #[tokio::test]
+    async fn insert_stores_the_password_fields() {
+        database_test!(|db| async move {
+            for acct in [
+                account("01ACCOUNTPWINSERT000000000"),
+                Account {
+                    password_absent: true,
+                    ..account("01ACCOUNTPWINSERTABSENT000")
+                },
+                no_email_account("01ACCOUNTPWINSERTNOEMAIL00"),
+            ] {
+                let acct = Account {
+                    password: ARGON_HASH.to_string(),
+                    password_reset: reset_info("insert-reset", far_future()),
+                    ..acct
+                };
+                db.save_account(&acct).await.unwrap();
+                assert_eq!(db.fetch_account(&acct.id).await.unwrap(), acct);
+            }
+        });
+    }
+
+    /// Fails if: a save of a row that exists writes the password, the flag
+    /// or the reset token, for a copy with an email or one without; or stops
+    /// writing the other fields.
+    #[tokio::test]
+    async fn save_never_writes_the_password_fields_of_a_stored_row() {
+        database_test!(|db| async move {
+            for (acct, absent) in [
+                (account("01ACCOUNTPWUPDATE000000000"), false),
+                (no_email_account("01ACCOUNTPWUPDATENOEMAIL00"), true),
+            ] {
+                assert_eq!(acct.password_absent, absent, "the control");
+                db.save_account(&acct).await.unwrap();
+
+                let mut edited = acct.clone();
+                edited.password = ARGON_HASH.to_string();
+                edited.password_absent = !absent;
+                edited.password_reset = reset_info("update-reset", far_future());
+                edited.mfa.recovery_codes = vec!["changed".to_string()];
+                db.save_account(&edited).await.unwrap();
+
+                assert_eq!(
+                    db.fetch_account(&acct.id).await.unwrap(),
+                    Account {
+                        mfa: edited.mfa.clone(),
+                        ..acct.clone()
+                    },
+                    "{}",
+                    acct.id
+                );
+                assert!(db
+                    .fetch_account_with_password_reset("update-reset")
+                    .await
+                    .is_err());
+            }
+        });
+    }
+
+    /// Fails if: a copy loaded before a password change, saved after it,
+    /// puts the old hash or the old flag back.
+    #[tokio::test]
+    async fn stale_save_keeps_a_changed_password() {
+        database_test!(|db| async move {
+            for (id, before) in [
+                ("01ACCOUNTPWSTALESET0000000", false),
+                ("01ACCOUNTPWSTALEFIRST00000", true),
+            ] {
+                let acct = Account {
+                    password_absent: before,
+                    ..account(id)
+                };
+                db.save_account(&acct).await.unwrap();
+                let mut stale = db.fetch_account(id).await.unwrap();
+
+                db.set_account_password(id, ARGON_HASH, false)
+                    .await
+                    .unwrap();
+
+                stale.disabled = true;
+                db.save_account(&stale).await.unwrap();
+                assert_eq!(
+                    db.fetch_account(id).await.unwrap(),
+                    Account {
+                        password: ARGON_HASH.to_string(),
+                        password_absent: false,
+                        disabled: true,
+                        ..acct
+                    }
+                );
+
+                // The other way round: the flag is set, and stays set
+                let mut stale = db.fetch_account(id).await.unwrap();
+                db.set_account_password(id, "hash-nobody-knows", true)
+                    .await
+                    .unwrap();
+                stale.disabled = false;
+                db.save_account(&stale).await.unwrap();
+                let stored = db.fetch_account(id).await.unwrap();
+                assert!(!stored.disabled, "the control: the save was stored");
+                assert!(stored.password_absent, "{id}: the flag was cleared");
+                assert_eq!(stored.password, "hash-nobody-knows");
+            }
+        });
+    }
+
+    /// Fails if: a copy loaded while a reset was pending, saved after it
+    /// completed, writes the hash, the flag or the reset; or a
+    /// copy loaded before a reset was requested removes the pending one.
+    #[tokio::test]
+    async fn stale_save_keeps_a_completed_reset() {
+        database_test!(|db| async move {
+            let acct = Account {
+                password_absent: true,
+                ..account("01ACCOUNTPWSTALERESET00000")
+            };
+            db.save_account(&acct).await.unwrap();
+
+            // Loaded before the request: the pending reset stays
+            let mut earlier = db.fetch_account(&acct.id).await.unwrap();
+            db.set_password_reset(&acct.id, reset_info("stale-reset", far_future()))
+                .await
+                .unwrap();
+            earlier.mfa.recovery_codes = vec!["changed".to_string()];
+            db.save_account(&earlier).await.unwrap();
+
+            let stale = db
+                .fetch_account_with_password_reset("stale-reset")
+                .await
+                .expect("the pending reset was removed by a save");
+            assert_eq!(stale.mfa, earlier.mfa, "the control: the save was stored");
+
+            assert!(db
+                .complete_account_password_reset(&acct.id, "stale-reset", ARGON_HASH)
+                .await
+                .unwrap());
+            db.save_account(&stale).await.unwrap();
+
+            let stored = db.fetch_account(&acct.id).await.unwrap();
+            assert_eq!(stored.password, ARGON_HASH);
+            assert!(!stored.password_absent);
+            assert_eq!(stored.password_reset, None, "the reset is still set");
+            assert!(db
+                .fetch_account_with_password_reset("stale-reset")
+                .await
+                .is_err());
+            assert!(!db
+                .complete_account_password_reset(&acct.id, "stale-reset", "hash-second")
+                .await
+                .unwrap());
+            assert_eq!(
+                db.fetch_account(&acct.id).await.unwrap().password,
+                ARGON_HASH
+            );
+        });
+    }
+
+    /// Fails if: the write touches anything but the hash and the flag, a
+    /// pending reset included; or a missing account is not `NotFound`, or
+    /// is created.
+    #[tokio::test]
+    async fn set_password_writes_two_fields() {
+        database_test!(|db| async move {
+            let acct = Account {
+                password_reset: reset_info("kept-reset", far_future()),
+                verification: EmailVerification::Moving {
+                    new_email: "moving@example.test".to_string(),
+                    token: "moving-token".to_string(),
+                    expiry: far_future(),
+                },
+                ..account("01ACCOUNTPWSET000000000000")
+            };
+            db.save_account(&acct).await.unwrap();
+            let other = account("01ACCOUNTPWSETOTHER0000000");
+            db.save_account(&other).await.unwrap();
+
+            for absent in [true, false] {
+                db.set_account_password(&acct.id, ARGON_HASH, absent)
+                    .await
+                    .unwrap();
+                assert_eq!(
+                    db.fetch_account(&acct.id).await.unwrap(),
+                    Account {
+                        password: ARGON_HASH.to_string(),
+                        password_absent: absent,
+                        ..acct.clone()
+                    }
+                );
+            }
+            assert_eq!(db.fetch_account(&other.id).await.unwrap(), other);
+
+            let missing = db
+                .set_account_password("01ACCOUNTMISSING0000000000", ARGON_HASH, false)
+                .await
+                .expect_err("a missing account must fail");
+            assert!(
+                matches!(missing.error_type, ErrorType::NotFound),
+                "expected NotFound, got {:?}",
+                missing.error_type
+            );
+            assert!(db
+                .fetch_account("01ACCOUNTMISSING0000000000")
+                .await
+                .is_err());
+        });
+    }
+
+    /// Fails if: a completed reset does not store the hash as given, clear
+    /// the flag and remove the reset; leaves a `Pending` verification or
+    /// alters another one; or touches any other field or account.
+    #[tokio::test]
+    async fn reset_complete_by_verification_state() {
+        database_test!(|db| async move {
+            let moving = EmailVerification::Moving {
+                new_email: "moving@example.test".to_string(),
+                token: "moving-token".to_string(),
+                expiry: far_future(),
+            };
+            let other = Account {
+                password_reset: reset_info("other-reset", far_future()),
+                verification: EmailVerification::Pending {
+                    token: "other-pending".to_string(),
+                    expiry: far_future(),
+                },
+                ..account("01ACCOUNTPWRESETOTHER00000")
+            };
+            db.save_account(&other).await.unwrap();
+
+            for (id, verification, expected) in [
+                (
+                    "01ACCOUNTPWRESETPENDING000",
+                    EmailVerification::Pending {
+                        token: "pending-token".to_string(),
+                        expiry: far_future(),
+                    },
+                    EmailVerification::Verified,
+                ),
+                // A first verification that ran out counts the same
+                (
+                    "01ACCOUNTPWRESETPENDINGOLD",
+                    EmailVerification::Pending {
+                        token: "pending-token-old".to_string(),
+                        expiry: long_past(),
+                    },
+                    EmailVerification::Verified,
+                ),
+                ("01ACCOUNTPWRESETMOVING0000", moving.clone(), moving),
+                (
+                    "01ACCOUNTPWRESETVERIFIED00",
+                    EmailVerification::Verified,
+                    EmailVerification::Verified,
+                ),
+            ] {
+                let token = format!("reset-{id}");
+                let mut acct = Account {
+                    verification,
+                    password_absent: true,
+                    google_id: Some(format!("google-{id}")),
+                    password_reset: reset_info(&token, far_future()),
+                    ..account(id)
+                };
+                acct.mfa.recovery_codes = vec!["kept".to_string()];
+                db.save_account(&acct).await.unwrap();
+                let lockout = db.bump_lockout_count(id).await.unwrap().lockout;
+
+                assert!(db
+                    .complete_account_password_reset(id, &token, ARGON_HASH)
+                    .await
+                    .unwrap());
+
+                assert_eq!(
+                    db.fetch_account(id).await.unwrap(),
+                    Account {
+                        password: ARGON_HASH.to_string(),
+                        password_absent: false,
+                        password_reset: None,
+                        verification: expected,
+                        lockout,
+                        ..acct
+                    }
+                );
+                assert!(db.fetch_account_with_password_reset(&token).await.is_err());
+            }
+
+            assert_eq!(db.fetch_account(&other.id).await.unwrap(), other);
+        });
+    }
+
+    /// Fails if: a wrong token, another account's token, an expired token,
+    /// a removed or replaced one, or a missing account applies or changes
+    /// anything; or an expired token is still found.
+    #[tokio::test]
+    async fn reset_complete_is_refused_without_a_live_token() {
+        database_test!(|db| async move {
+            let live = Account {
+                password_reset: reset_info("live-reset", far_future()),
+                ..account("01ACCOUNTPWREFUSELIVE00000")
+            };
+            let other = Account {
+                password_reset: reset_info("other-reset", far_future()),
+                ..account("01ACCOUNTPWREFUSEOTHER0000")
+            };
+            let expired = Account {
+                password_reset: reset_info("expired-reset", long_past()),
+                verification: EmailVerification::Pending {
+                    token: "expired-pending".to_string(),
+                    expiry: far_future(),
+                },
+                ..account("01ACCOUNTPWREFUSEEXPIRED00")
+            };
+            let none = account("01ACCOUNTPWREFUSENONE00000");
+            let replaced = Account {
+                password_reset: reset_info("older-reset", far_future()),
+                ..account("01ACCOUNTPWREFUSEREPLACED0")
+            };
+            for row in [&live, &other, &expired, &none, &replaced] {
+                db.save_account(row).await.unwrap();
+            }
+
+            // A newer request replaces the token
+            db.set_password_reset(&replaced.id, reset_info("newer-reset", far_future()))
+                .await
+                .unwrap();
+            let replaced = db.fetch_account(&replaced.id).await.unwrap();
+
+            for (id, token) in [
+                (live.id.as_str(), "wrong-reset"),
+                (live.id.as_str(), ""),
+                (live.id.as_str(), "other-reset"),
+                (expired.id.as_str(), "expired-reset"),
+                (none.id.as_str(), "live-reset"),
+                (none.id.as_str(), ""),
+                (replaced.id.as_str(), "older-reset"),
+                ("01ACCOUNTMISSING0000000000", "live-reset"),
+            ] {
+                assert!(
+                    !db.complete_account_password_reset(id, token, ARGON_HASH)
+                        .await
+                        .unwrap(),
+                    "{id} / {token}"
+                );
+            }
+            for row in [&live, &other, &expired, &none, &replaced] {
+                assert_eq!(&db.fetch_account(&row.id).await.unwrap(), row);
+            }
+            assert!(db
+                .fetch_account_with_password_reset("expired-reset")
+                .await
+                .is_err());
+
+            // The control: the live token applies, once
+            assert!(db
+                .complete_account_password_reset(&live.id, "live-reset", ARGON_HASH)
+                .await
+                .unwrap());
+            assert!(!db
+                .complete_account_password_reset(&live.id, "live-reset", "hash-second")
+                .await
+                .unwrap());
+            assert_eq!(
+                db.fetch_account(&live.id).await.unwrap().password,
+                ARGON_HASH
+            );
+        });
+    }
+
+    /// Fails if: more than one of several uses of one token in flight at
+    /// once applies, or the stored hash is not the winner's.
+    #[tokio::test]
+    async fn reset_complete_concurrent() {
+        database_test!(|db| async move {
+            let acct = Account {
+                password_reset: reset_info("race-reset", far_future()),
+                ..account("01ACCOUNTPWRESETRACE000000")
+            };
+            db.save_account(&acct).await.unwrap();
+
+            let hashes: Vec<String> = (0..10).map(|n| format!("$argon2i$hash-{n}")).collect();
+            let attempts = hashes
+                .iter()
+                .map(|hash| db.complete_account_password_reset(&acct.id, "race-reset", hash));
+            let results = futures::future::join_all(attempts).await;
+
+            let mut winners = vec![];
+            for (result, hash) in results.into_iter().zip(&hashes) {
+                if result.unwrap() {
+                    winners.push(hash);
+                }
+            }
+            assert_eq!(winners.len(), 1, "a reset token may be spent once");
+            assert_eq!(
+                &db.fetch_account(&acct.id).await.unwrap().password,
+                winners[0]
+            );
+        });
+    }
+
+    /// MongoDB only: the reference driver has no raw document.
+    ///
+    /// Fails if: a completed reset leaves anything of the reset or of the
+    /// first verification in the stored document, or a row stored before
+    /// the flag existed is not given it.
+    #[cfg(feature = "mongodb")]
+    #[tokio::test]
+    async fn reset_complete_raw_document() {
+        database_test!(|db| async move {
+            let crate::Database::MongoDb(mongo) = &db else {
+                return;
+            };
+
+            let acct = Account {
+                password_reset: reset_info("raw-reset", far_future()),
+                verification: EmailVerification::Pending {
+                    token: "raw-pending".to_string(),
+                    expiry: far_future(),
+                },
+                ..account("01ACCOUNTPWRESETRAW0000000")
+            };
+            db.save_account(&acct).await.unwrap();
+
+            let accounts = mongo.col::<bson::Document>("accounts");
+            accounts
+                .update_one(
+                    bson::doc! { "_id": &acct.id },
+                    bson::doc! { "$unset": { "password_absent": "" } },
+                )
+                .await
+                .unwrap();
+
+            assert!(db
+                .complete_account_password_reset(&acct.id, "raw-reset", ARGON_HASH)
+                .await
+                .unwrap());
+
+            let raw = accounts
+                .find_one(bson::doc! { "_id": &acct.id })
+                .await
+                .unwrap()
+                .expect("account exists");
+            assert_eq!(raw.get_str("password").unwrap(), ARGON_HASH);
+            assert_eq!(
+                raw.get("password_absent"),
+                Some(&bson::Bson::Boolean(false))
+            );
+            assert!(
+                matches!(raw.get("password_reset"), None | Some(bson::Bson::Null)),
+                "{:?}",
+                raw.get("password_reset")
+            );
+            assert_eq!(
+                raw.get_document("verification").unwrap(),
+                &bson::doc! { "status": "Verified" },
+                "the old token and expiry must be gone"
+            );
         });
     }
 }

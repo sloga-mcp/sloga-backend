@@ -62,16 +62,11 @@ impl AbstractAccounts for ReferenceDb {
 
     /// Find account with active password reset
     async fn fetch_account_with_password_reset(&self, token: &str) -> Result<Account> {
+        let now = Timestamp::now_utc();
         let accounts = self.accounts.lock().await;
         accounts
             .values()
-            .find(|account| {
-                if let Some(reset) = &account.password_reset {
-                    reset.token == token
-                } else {
-                    false
-                }
-            })
+            .find(|account| password_reset_matches(account, token, now))
             .cloned()
             .ok_or_else(|| create_error!(InvalidToken))
     }
@@ -118,6 +113,16 @@ impl AbstractAccounts for ReferenceDb {
         let stored = accounts.get(&account.id);
         account.lockout = stored.and_then(|stored| stored.lockout.clone());
         account.deletion = stored.and_then(|stored| stored.deletion.clone());
+
+        // The password, its flag and the reset token of a row that exists
+        // are written only through their own ops. An insert
+        // still stores all three, as the MongoDB driver's `$setOnInsert`
+        // does.
+        if let Some(stored) = stored {
+            account.password = stored.password.clone();
+            account.password_absent = stored.password_absent;
+            account.password_reset = stored.password_reset.clone();
+        }
 
         // A copy that says "no email" never writes the email fields of a row
         // that exists: it may have been loaded before the first-email op
@@ -298,6 +303,49 @@ impl AbstractAccounts for ReferenceDb {
         Ok(())
     }
 
+    /// Overwrite the password hash and the flag about it, and nothing else
+    async fn set_account_password(
+        &self,
+        id: &str,
+        hash: &str,
+        password_absent: bool,
+    ) -> Result<()> {
+        let mut accounts = self.accounts.lock().await;
+        let account = accounts
+            .get_mut(id)
+            .ok_or_else(|| create_error!(NotFound))?;
+
+        account.password = hash.to_string();
+        account.password_absent = password_absent;
+        Ok(())
+    }
+
+    /// Atomically spend a password reset token
+    async fn complete_account_password_reset(
+        &self,
+        id: &str,
+        token: &str,
+        hash: &str,
+    ) -> Result<bool> {
+        let now = Timestamp::now_utc();
+        let mut accounts = self.accounts.lock().await;
+
+        // The same conditions as the MongoDB filter, checked and applied
+        // under one lock
+        match accounts.get_mut(id) {
+            Some(account) if password_reset_matches(account, token, now) => {
+                account.password = hash.to_string();
+                account.password_absent = false;
+                account.password_reset = None;
+                if let EmailVerification::Pending { .. } = account.verification {
+                    account.verification = EmailVerification::Verified;
+                }
+                Ok(true)
+            }
+            _ => Ok(false),
+        }
+    }
+
     /// Overwrite the password reset, and nothing else
     async fn set_password_reset(&self, id: &str, reset: Option<PasswordReset>) -> Result<()> {
         let mut accounts = self.accounts.lock().await;
@@ -385,6 +433,15 @@ fn pending_deletion_matches(account: &Account, token_to_match: &str, now: Timest
         &account.deletion,
         Some(DeletionInfo::WaitingForVerification { token, expiry })
             if token == token_to_match && *expiry >= now
+    )
+}
+
+/// Whether the account holds this password reset token and it has not
+/// expired. The expiry is inclusive, as MongoDB's `$gte` is.
+fn password_reset_matches(account: &Account, token_to_match: &str, now: Timestamp) -> bool {
+    matches!(
+        &account.password_reset,
+        Some(PasswordReset { token, expiry }) if token == token_to_match && *expiry >= now
     )
 }
 

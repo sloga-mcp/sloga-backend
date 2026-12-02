@@ -1,9 +1,12 @@
 //! Add a passkey to the signed-in account.
 //! POST /passkey/register/start
 //! POST /passkey/register/finish
+use std::collections::HashMap;
 use std::convert::TryFrom;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use revolt_config::config;
+use revolt_database::util::email::{email_templates, send_email_safe};
 use revolt_database::{Account, Database, Session, ValidatedTicket};
 use revolt_models::v0;
 use revolt_result::{create_error, ErrorType, Result};
@@ -334,16 +337,98 @@ pub async fn register_finish(
     // Nothing else changes: the account keeps `password_absent` and its MFA
     // settings as they were.
 
-    // TODO(passkeys): email the owner that a passkey was added. Nothing is
-    // sent yet: `email_templates()` has no plain security notice to send
-    // (verify, reset, deletion, suspension and takedown only).
+    // Last, once nothing can refuse or take back the passkey any more
+    send_added_notice(&account, &stored.id);
 
     Ok(Json(passkey::passkey_info(&stored)))
 }
 
+/// How the notice of one added passkey ended. Never part of the answer: the
+/// route has answered before this is known.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AddedNotice {
+    /// Handed to the mail server (or no mail server is configured)
+    Sent,
+    /// `features.passkeys.added_mail` is off
+    SwitchedOff,
+    /// The account has no email address
+    NoEmail,
+    /// The mail server failed
+    Failed,
+}
+
+/// Mail the "a passkey was added" notice to `address`, the account's own
+/// address, if the switch is on and there is one
+async fn deliver_added_notice(address: Option<String>) -> AddedNotice {
+    if !config().await.features.passkeys.added_mail {
+        return AddedNotice::SwitchedOff;
+    }
+
+    let Some(address) = address else {
+        return AddedNotice::NoEmail;
+    };
+
+    let templates = email_templates().await;
+    let template = &templates.passkey_added;
+    let variables = HashMap::from([("email", address.clone()), ("url", template.url.clone())]);
+
+    match send_email_safe(&address, template, variables).await {
+        Ok(()) => AddedNotice::Sent,
+        Err(_) => AddedNotice::Failed,
+    }
+}
+
+/// One notice of this process, for the tests: the account, the passkey, and
+/// how it ended once it has
+#[cfg(test)]
+#[derive(Clone, Debug)]
+struct NoticeRow {
+    account_id: String,
+    passkey_id: String,
+    ended: Option<AddedNotice>,
+}
+
+#[cfg(test)]
+static ADDED_NOTICES: std::sync::Mutex<Vec<NoticeRow>> = std::sync::Mutex::new(Vec::new());
+
+#[cfg(test)]
+fn record_notice_end(passkey_id: &str, ended: AddedNotice) {
+    for row in ADDED_NOTICES.lock().unwrap().iter_mut() {
+        if row.passkey_id == passkey_id {
+            row.ended = Some(ended);
+        }
+    }
+}
+
+/// Start the notice of an added passkey, detached: the add neither waits for
+/// the mail server nor fails with it, and an account with no email gets the
+/// same answer.
+fn send_added_notice(account: &Account, passkey_id: &str) {
+    let address = account.real_email().map(str::to_string);
+    let passkey_id = passkey_id.to_string();
+
+    #[cfg(test)]
+    ADDED_NOTICES.lock().unwrap().push(NoticeRow {
+        account_id: account.id.clone(),
+        passkey_id: passkey_id.clone(),
+        ended: None,
+    });
+
+    tokio::spawn(async move {
+        let ended = deliver_added_notice(address).await;
+
+        if ended == AddedNotice::Failed {
+            log::warn!("passkeys: the notice of added passkey {passkey_id} could not be mailed");
+        }
+
+        #[cfg(test)]
+        record_notice_end(&passkey_id, ended);
+    });
+}
+
 #[cfg(test)]
 mod tests {
-    use std::time::{Duration, SystemTime};
+    use std::time::{Duration, Instant, SystemTime};
 
     use iso8601_timestamp::Timestamp;
     use redis_kiss::{get_connection, redis};
@@ -359,12 +444,12 @@ mod tests {
     };
     use super::{
         may_register_without_ticket, session_age_ms, settle_add_after_purge_check,
-        settle_add_after_session_check, settle_ticketless_add, take_back, TicketlessFacts,
-        TICKETLESS_SESSION_MAX_AGE_MS,
+        settle_add_after_session_check, settle_ticketless_add, take_back, AddedNotice, NoticeRow,
+        TicketlessFacts, ADDED_NOTICES, TICKETLESS_SESSION_MAX_AGE_MS,
     };
     use crate::util::passkey::{mark_oauth_session, mark_passkeys_purged, purged_since};
     use crate::util::passkey_soft::SoftPasskey;
-    use crate::util::test::{rt, without_comments, without_whitespace, TestHarness};
+    use crate::util::test::{rt, without_comments, without_whitespace, Mail, TestHarness};
 
     const START: &str = "/auth/passkey/register/start";
     const FINISH: &str = "/auth/passkey/register/finish";
@@ -428,9 +513,14 @@ mod tests {
 
     /// An account with no usable password and a session minted just now
     async fn passwordless_user(harness: &TestHarness) -> (Account, Session) {
-        let (mut account, session, _) = harness.new_user().await;
-        account.password_absent = true;
-        account.save(&harness.db).await.unwrap();
+        let (account, session, _) = harness.new_user().await;
+        harness
+            .db
+            .set_account_password(&account.id, &account.password, true)
+            .await
+            .unwrap();
+        let account = harness.db.fetch_account(&account.id).await.unwrap();
+        assert!(account.password_absent, "the control: no usable password");
         (account, session)
     }
 
@@ -520,9 +610,11 @@ mod tests {
     /// one or runs the gate; the start step hands out a challenge before
     /// it reads the purge stamp, or stops reading it; the helper behind
     /// `ticket_required` reads a ticket; the finish step verifies before
-    /// the gate; or the session
+    /// the gate; the session
     /// re-check or the purge check after the store is dropped or moved
-    /// ahead of it.
+    /// ahead of it; or the notice of the add is started twice, before one
+    /// of the checks that can take the passkey back, or with anything after
+    /// it that could still refuse.
     #[test]
     fn both_steps_pass_the_one_gate() {
         const GATE: &str = "authorize_add(db,&account,&session,&ticket).await?";
@@ -533,11 +625,14 @@ mod tests {
             "settle_add_after_purge_check(db,&session.id,&account.id,&stored.id).await?;";
         const START_PURGE_CHECK: &str =
             "refuse_session_older_than_purge(&session.id,&account.id).await?;";
+        const TICKETLESS_CHECK: &str = "settle_ticketless_add(db,&account.id,&stored.id).await?;";
+        const NOTICE: &str = "send_added_notice(&account,&stored.id);";
+        const ANSWER: &str = "Ok(Json(passkey::passkey_info(&stored)))";
         const HELPER: &str = "asyncfnfresh_session_suffices(";
 
         let source = include_str!("register.rs");
         let routes = source
-            .split("#[cfg(test)]")
+            .split("#[cfg(test)]\nmod tests")
             .next()
             .expect("the code above the tests");
         let code = without_whitespace(&without_comments(routes));
@@ -629,6 +724,31 @@ mod tests {
         assert!(
             store_at < purge_at,
             "the purge check must come after the store"
+        );
+
+        // The notice: once, after every check that can refuse or take back,
+        // with nothing left that could fail, and not awaited
+        assert_eq!(
+            code.matches(NOTICE).count(),
+            1,
+            "the notice is started once"
+        );
+        let notice_at = finish_route.find(NOTICE).expect("finish starts the notice");
+        let ticketless_at = finish_route
+            .find(TICKETLESS_CHECK)
+            .expect("finish settles a ticketless add");
+        for (check, at) in [
+            ("the session re-check", check_at),
+            ("the purge check", purge_at),
+            ("the ticketless check", ticketless_at),
+        ] {
+            assert!(at < notice_at, "the notice must come after {}", check);
+        }
+        let answer_at = finish_route.find(ANSWER).expect("finish answers");
+        assert_eq!(
+            &finish_route[notice_at + NOTICE.len()..answer_at],
+            "",
+            "something stands between the notice and the answer"
         );
 
         assert_eq!(
@@ -788,11 +908,18 @@ mod tests {
         // Linked to Google, with an authenticator code
         let (mut with_totp, with_totp_session, _) = harness.new_user().await;
         with_totp.google_id = Some(format!("google-{}", TestHarness::rand_string()));
-        with_totp.password_absent = true;
         with_totp.mfa.totp_token = Totp::Enabled {
             secret: "secret".to_string(),
         };
         with_totp.save(&harness.db).await.unwrap();
+        harness
+            .db
+            .set_account_password(&with_totp.id, &with_totp.password, true)
+            .await
+            .unwrap();
+        let with_totp = harness.db.fetch_account(&with_totp.id).await.unwrap();
+        assert!(with_totp.password_absent, "the control: no usable password");
+        assert!(with_totp.mfa.is_active(), "the control: a code is set");
 
         // An ordinary password account
         let (plain, plain_session, _) = harness.new_user().await;
@@ -1412,5 +1539,299 @@ mod tests {
         assert_eq!(status, Status::Ok, "{}", info);
         assert_eq!(info["name"], "Laptop");
         assert_eq!(harness.db.count_passkeys(&account.id).await.unwrap(), 2);
+    }
+
+    /// A harness with passkeys on and the added-passkey mail switched as
+    /// asked. The config is process-wide and set once, before the harness
+    /// (nextest runs one process per test).
+    async fn harness_with_added_mail(on: bool) -> TestHarness {
+        harness_with_settings(|settings| settings.features.passkeys.added_mail = on).await
+    }
+
+    async fn harness_with_settings(
+        change: impl FnOnce(&mut revolt_config::Settings),
+    ) -> TestHarness {
+        revolt_config::overwrite_config(|settings| {
+            settings.features.passkeys.available = true;
+            change(settings);
+        })
+        .await;
+
+        let harness = TestHarness::new().await;
+        crate::util::passkey::assert_available()
+            .await
+            .expect("the control: passkeys are on");
+        harness
+    }
+
+    /// The whole add over HTTP, with a real ceremony
+    async fn add_passkey(
+        harness: &TestHarness,
+        session: &Session,
+        ticket: Option<&str>,
+    ) -> (Status, Value) {
+        let (status, started) = send(start(harness), session, None).await;
+        assert_eq!(status, Status::Ok, "{}", started);
+        let credential = SoftPasskey::new().create(&started["options"], ORIGIN);
+        let challenge_id = started["challenge_id"].as_str().unwrap();
+
+        send(
+            finish(harness, challenge_id, credential, Some("Phone")),
+            session,
+            ticket,
+        )
+        .await
+    }
+
+    /// Every notice the finish route started for `account`. A row is written
+    /// before the route answers, so an empty list after an answer is final.
+    fn notices_of(account: &Account) -> Vec<NoticeRow> {
+        ADDED_NOTICES
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|row| row.account_id == account.id)
+            .cloned()
+            .collect()
+    }
+
+    /// The one notice of `account`, for the passkey `info` describes, once
+    /// its detached task has ended
+    async fn only_notice(account: &Account, info: &Value) -> AddedNotice {
+        let deadline = Instant::now() + Duration::from_secs(15);
+
+        loop {
+            let rows = notices_of(account);
+            assert_eq!(rows.len(), 1, "one notice per added passkey: {:?}", rows);
+            assert_eq!(info["id"], rows[0].passkey_id.as_str());
+            if let Some(ended) = rows[0].ended {
+                return ended;
+            }
+
+            assert!(Instant::now() < deadline, "the notice never ended");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
+
+    /// Mails maildev holds for `mailbox`
+    async fn mail_count(mailbox: &str) -> usize {
+        reqwest::Client::new()
+            .get("http://localhost:14080/api/email")
+            .send()
+            .await
+            .expect("maildev unreachable on :14080")
+            .json::<Vec<Mail>>()
+            .await
+            .expect("`Vec<Mail>`")
+            .into_iter()
+            .filter(|mail| mail.envelope.to.iter().any(|to| to.address == mailbox))
+            .count()
+    }
+
+    #[test]
+    fn the_added_mail_is_not_sent_with_its_switch_off() {
+        rt().block_on(the_added_mail_is_not_sent_with_its_switch_off_case())
+    }
+
+    /// Fails if: the finish route mails while `features.passkeys.added_mail`
+    /// is off, or the add itself depends on that switch.
+    async fn the_added_mail_is_not_sent_with_its_switch_off_case() {
+        let harness = harness_with_added_mail(false).await;
+        let (account, session) = passwordless_user(&harness).await;
+        assert!(account.real_email().is_some(), "the control: an email");
+
+        let (status, info) = add_passkey(&harness, &session, None).await;
+        assert_eq!(status, Status::Ok, "{}", info);
+        assert_eq!(only_notice(&account, &info).await, AddedNotice::SwitchedOff);
+        assert_eq!(mail_count(&account.email).await, 0);
+        assert_eq!(harness.db.count_passkeys(&account.id).await.unwrap(), 1);
+    }
+
+    #[test]
+    fn the_added_mail_is_sent_once_per_passkey() {
+        rt().block_on(the_added_mail_is_sent_once_per_passkey_case())
+    }
+
+    /// Fails if: an add that stays is not mailed, goes to another address
+    /// or under another template, is mailed twice, or is mailed again when
+    /// the same finish is sent a second time.
+    async fn the_added_mail_is_sent_once_per_passkey_case() {
+        let harness = harness_with_added_mail(true).await;
+        let (account, session, _) = harness.new_user().await;
+
+        let (status, started) = send(start(&harness), &session, None).await;
+        assert_eq!(status, Status::Ok, "{}", started);
+        let credential = SoftPasskey::new().create(&started["options"], ORIGIN);
+        let challenge_id = started["challenge_id"].as_str().unwrap();
+
+        let ticket = ticket_for(&harness, &account).await;
+        let (status, info) = send(
+            finish(&harness, challenge_id, credential.clone(), Some("Phone")),
+            &session,
+            Some(&ticket),
+        )
+        .await;
+        assert_eq!(status, Status::Ok, "{}", info);
+        assert_eq!(keys(&info), ["created_at", "id", "name"]);
+
+        // The same ceremony again, with a ticket of its own
+        let ticket = ticket_for(&harness, &account).await;
+        let (status, body) = send(
+            finish(&harness, challenge_id, credential, Some("Phone")),
+            &session,
+            Some(&ticket),
+        )
+        .await;
+        assert_ne!(status, Status::Ok, "{}", body);
+
+        assert_eq!(only_notice(&account, &info).await, AddedNotice::Sent);
+
+        // The mail server took it; maildev lists it a moment later
+        let deadline = Instant::now() + Duration::from_secs(15);
+        while mail_count(&account.email).await == 0 {
+            assert!(Instant::now() < deadline, "the notice never arrived");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert_eq!(mail_count(&account.email).await, 1);
+
+        let (mail, _) = harness.assert_email(&account.email).await;
+        assert_eq!(mail.subject, "passkey_added");
+        assert_eq!(mail.envelope.to.len(), 1, "one recipient");
+    }
+
+    #[test]
+    fn an_add_that_does_not_stay_is_not_mailed() {
+        rt().block_on(an_add_that_does_not_stay_is_not_mailed_case())
+    }
+
+    /// Refused at the gate, refused by the verifier, and taken back by the
+    /// purge check. The other two checks that take a passkey back cannot be
+    /// reached in the middle of one request; `both_steps_pass_the_one_gate`
+    /// pins that the notice comes after them.
+    ///
+    /// Fails if: the notice of any of these adds is started, or the control
+    /// account's add, with the same switch, is not mailed.
+    async fn an_add_that_does_not_stay_is_not_mailed_case() {
+        let harness = harness_with_added_mail(true).await;
+
+        // Refused at the gate: a password account with no ticket
+        let (plain, plain_session, _) = harness.new_user().await;
+        let (status, body) = add_passkey(&harness, &plain_session, None).await;
+        assert_eq!(status, Status::Forbidden, "{}", body);
+        assert!(notices_of(&plain).is_empty(), "mailed a refused add");
+
+        // Refused by the verifier
+        let ticket = ticket_for(&harness, &plain).await;
+        assert_gate_passes(&harness, &plain_session, Some(&ticket)).await;
+        assert!(notices_of(&plain).is_empty(), "mailed a failed ceremony");
+
+        // Stored, then taken back: a purge lands after the start step
+        let (purged, _) = passwordless_user(&harness).await;
+        let old = session_minted_ago(&harness, &purged, Duration::from_secs(60)).await;
+        let (status, started) = send(start(&harness), &old, None).await;
+        assert_eq!(status, Status::Ok, "{}", started);
+        let credential = SoftPasskey::new().create(&started["options"], ORIGIN);
+        mark_passkeys_purged(&purged.id).await.expect("the stamp");
+        let (status, body) = send(
+            finish(
+                &harness,
+                started["challenge_id"].as_str().unwrap(),
+                credential,
+                Some("Phone"),
+            ),
+            &old,
+            None,
+        )
+        .await;
+        assert_eq!(status, Status::Unauthorized, "{}", body);
+        assert_eq!(harness.db.count_passkeys(&purged.id).await.unwrap(), 0);
+        assert!(
+            notices_of(&purged).is_empty(),
+            "mailed a passkey that is gone"
+        );
+
+        // The control: the same switch mails an add that stays
+        let (kept, kept_session) = passwordless_user(&harness).await;
+        let (status, info) = add_passkey(&harness, &kept_session, None).await;
+        assert_eq!(status, Status::Ok, "{}", info);
+        assert_eq!(only_notice(&kept, &info).await, AddedNotice::Sent);
+
+        for account in [&plain, &purged] {
+            assert_eq!(mail_count(&account.email).await, 0);
+        }
+    }
+
+    #[test]
+    fn an_account_with_no_email_is_not_mailed() {
+        rt().block_on(an_account_with_no_email_is_not_mailed_case())
+    }
+
+    /// Fails if: the stand-in address of an account with no email is mailed,
+    /// or such an account's add fails or answers with other fields.
+    async fn an_account_with_no_email_is_not_mailed_case() {
+        let harness = harness_with_added_mail(true).await;
+        let (account, session, _) = harness.new_no_email_user().await;
+        assert!(account.real_email().is_none(), "the control: no email");
+
+        let (status, info) = add_passkey(&harness, &session, None).await;
+        assert_eq!(status, Status::Ok, "{}", info);
+        assert_eq!(keys(&info), ["created_at", "id", "name"]);
+        assert_eq!(only_notice(&account, &info).await, AddedNotice::NoEmail);
+        assert_eq!(mail_count(&account.email).await, 0);
+    }
+
+    #[test]
+    fn a_mail_server_that_refuses_does_not_fail_the_add() {
+        rt().block_on(a_mail_server_that_refuses_does_not_fail_the_add_case())
+    }
+
+    /// Fails if: the add fails, loses its passkey or answers differently
+    /// when the notice cannot be mailed.
+    async fn a_mail_server_that_refuses_does_not_fail_the_add_case() {
+        let harness = harness_with_settings(|settings| {
+            settings.features.passkeys.added_mail = true;
+            settings.api.smtp.port = Some(1);
+        })
+        .await;
+        let (account, session) = passwordless_user(&harness).await;
+
+        let (status, info) = add_passkey(&harness, &session, None).await;
+        assert_eq!(status, Status::Ok, "{}", info);
+        assert_eq!(keys(&info), ["created_at", "id", "name"]);
+        assert_eq!(only_notice(&account, &info).await, AddedNotice::Failed);
+        assert_eq!(harness.db.count_passkeys(&account.id).await.unwrap(), 1);
+    }
+
+    #[test]
+    fn a_mail_server_that_hangs_does_not_delay_the_add() {
+        rt().block_on(a_mail_server_that_hangs_does_not_delay_the_add_case())
+    }
+
+    /// A mail server that accepts the connection and never says a word. The
+    /// notice cannot end while it is listening, so an answer that comes
+    /// first did not wait for it.
+    ///
+    /// Fails if: the finish route waits for the mail server.
+    async fn a_mail_server_that_hangs_does_not_delay_the_add_case() {
+        let silent = std::net::TcpListener::bind("127.0.0.1:0").expect("a port");
+        let port = silent.local_addr().unwrap().port();
+        let harness = harness_with_settings(|settings| {
+            settings.features.passkeys.added_mail = true;
+            settings.api.smtp.port = Some(port.into());
+        })
+        .await;
+        let (account, session) = passwordless_user(&harness).await;
+
+        let (status, info) = add_passkey(&harness, &session, None).await;
+        assert_eq!(status, Status::Ok, "{}", info);
+        let rows = notices_of(&account);
+        assert_eq!(rows.len(), 1, "{:?}", rows);
+        assert_eq!(rows[0].ended, None, "the answer waited for the mail server");
+        assert_eq!(harness.db.count_passkeys(&account.id).await.unwrap(), 1);
+
+        // The control: the notice was on its way, and ends with the server
+        drop(silent);
+        assert_eq!(only_notice(&account, &info).await, AddedNotice::Failed);
+        assert_eq!(harness.db.count_passkeys(&account.id).await.unwrap(), 1);
     }
 }

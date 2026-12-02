@@ -798,9 +798,12 @@ mod tests {
 
             // (e) An account with no password signs in
             {
-                let mut account = new_account(&harness).await;
-                account.password_absent = true;
-                account.save(&harness.db).await.unwrap();
+                let account = new_account(&harness).await;
+                harness
+                    .db
+                    .set_account_password(&account.id, &account.password, true)
+                    .await
+                    .unwrap();
 
                 signs_in(&harness, &account.id, Some("Test phone"), "e").await;
             }

@@ -417,6 +417,9 @@ pub struct PasskeysFeature {
     pub signup_without_email: bool,
     /// Whether a passkey can unlock the encrypted backup
     pub backup_unlock: bool,
+    /// Whether a lost passkey can be replaced through a mailed link. Does
+    /// not depend on `signup`
+    pub recovery: bool,
 }
 
 /// The passkey advert for `[features.passkeys]`.
@@ -443,6 +446,7 @@ pub fn passkeys_feature(
             && passkeys.signup_without_email_per_hour > 0
             && passkeys.signup_without_email_per_day > 0,
         backup_unlock: available && passkeys.backup_unlock,
+        recovery: available && passkeys.recovery,
     }
 }
 
@@ -2095,13 +2099,14 @@ mod test {
         assert_eq!(body["features"]["e2ee"]["only"]["enforced"], true);
     }
 
-    /// The passkey advert for every combination of the four switches, the
+    /// The passkey advert for every combination of the five switches, the
     /// hourly cap, the daily cap and the verifier's answer.
     ///
     /// Fails if: a sub-flag stops depending on `available`, `available`
     /// stops depending on the verifier's answer, `signup` stops depending
-    /// on its own flag, or `signup_without_email` stops depending on its
-    /// flag, on either cap or on `signup`.
+    /// on its own flag, `signup_without_email` stops depending on its flag,
+    /// on either cap or on `signup`, or `recovery` depends on anything but
+    /// `available` and its own flag (on `signup`, say).
     #[test]
     fn passkeys_advert_table() {
         let base = crate::util::test::rt()
@@ -2111,11 +2116,14 @@ mod test {
 
         let mut rows = 0;
         let mut advertised_without_email = 0;
+        let mut advertised_recovery_only = 0;
         for usable in [false, true] {
             for available in [false, true] {
                 for signup in [false, true] {
                     for without_email in [false, true] {
-                        for backup_unlock in [false, true] {
+                        for (backup_unlock, recovery) in
+                            [(false, false), (false, true), (true, false), (true, true)]
+                        {
                             for per_hour in [0u32, 1, 25] {
                                 for per_day in [0u32, 1, 40] {
                                     let mut passkeys = base.clone();
@@ -2123,6 +2131,7 @@ mod test {
                                     passkeys.signup = signup;
                                     passkeys.signup_without_email = without_email;
                                     passkeys.backup_unlock = backup_unlock;
+                                    passkeys.recovery = recovery;
                                     passkeys.signup_without_email_per_hour = per_hour;
                                     passkeys.signup_without_email_per_day = per_day;
 
@@ -2136,6 +2145,7 @@ mod test {
                                             && per_hour > 0
                                             && per_day > 0,
                                         backup_unlock: on && backup_unlock,
+                                        recovery: on && recovery,
                                     };
 
                                     let advert = super::passkeys_feature(&passkeys, usable);
@@ -2144,6 +2154,7 @@ mod test {
                                         expected,
                                         "usable {usable}, available {available}, signup {signup}, \
                                          without email {without_email}, backup {backup_unlock}, \
+                                         recovery {recovery}, \
                                          per hour {per_hour}, per day {per_day}"
                                     );
 
@@ -2154,6 +2165,7 @@ mod test {
                                             !advert.signup
                                                 && !advert.signup_without_email
                                                 && !advert.backup_unlock
+                                                && !advert.recovery
                                         );
                                     }
                                     if !signup {
@@ -2167,6 +2179,9 @@ mod test {
                                     if advert.signup_without_email {
                                         advertised_without_email += 1;
                                     }
+                                    if advert.recovery && !advert.signup {
+                                        advertised_recovery_only += 1;
+                                    }
                                 }
                             }
                         }
@@ -2175,21 +2190,28 @@ mod test {
             }
         }
 
-        assert_eq!(rows, 288);
+        assert_eq!(rows, 576);
         // usable, available, signup and the switch all on, either backup
-        // state, an hourly cap of 1 or 25 and a daily cap of 1 or 40
-        assert_eq!(advertised_without_email, 8);
+        // and recovery state, an hourly cap of 1 or 25 and a daily cap of 1
+        // or 40
+        assert_eq!(advertised_without_email, 16);
+        // usable, available and recovery on, signup off: either state of
+        // the two other switches, any caps
+        assert_eq!(advertised_recovery_only, 36);
     }
 
-    /// The wire shape: exactly the four switches, as booleans
+    /// The wire shape: exactly the five switches, as booleans. `added_mail`
+    /// is not advertised
     #[test]
-    fn passkeys_advert_carries_four_booleans_and_nothing_else() {
+    fn passkeys_advert_carries_five_booleans_and_nothing_else() {
         let mut config = crate::util::test::rt().block_on(revolt_config::config());
         let passkeys = &mut config.features.passkeys;
         passkeys.available = true;
         passkeys.signup = true;
         passkeys.signup_without_email = true;
         passkeys.backup_unlock = true;
+        passkeys.recovery = true;
+        passkeys.added_mail = true;
         passkeys.signup_without_email_per_hour = 3_999_999_979;
         passkeys.signup_without_email_per_day = 3_999_999_937;
         passkeys.rp_id = "rp-id-marker.example".to_string();
@@ -2204,6 +2226,7 @@ mod test {
                     "signup": usable,
                     "signup_without_email": usable,
                     "backup_unlock": usable,
+                    "recovery": usable,
                 })
             );
 
@@ -2216,9 +2239,30 @@ mod test {
                 "3999999937",
                 "per_hour",
                 "per_day",
+                "added_mail",
             ] {
                 assert!(!text.contains(kept), "GET / carries `{kept}`");
             }
+        }
+    }
+
+    /// Fails if: the advert offers recovery because sign-up is on, or stops
+    /// offering it because sign-up is off.
+    #[test]
+    fn passkeys_advert_keeps_recovery_and_signup_apart() {
+        let config = crate::util::test::rt().block_on(revolt_config::config());
+
+        for (signup, recovery) in [(false, true), (true, false)] {
+            let mut config = config.clone();
+            config.features.passkeys.available = true;
+            config.features.passkeys.signup = signup;
+            config.features.passkeys.recovery = recovery;
+
+            let body = serde_json::to_value(super::root_config(config, true)).unwrap();
+            assert_eq!(
+                body["features"]["passkeys"],
+                passkeys_json(true, signup, false, false, recovery)
+            );
         }
     }
 
@@ -2242,6 +2286,7 @@ mod test {
             passkeys.signup = true;
             passkeys.signup_without_email = true;
             passkeys.backup_unlock = true;
+            passkeys.recovery = true;
             passkeys.signup_without_email_per_hour = per_hour;
             passkeys.signup_without_email_per_day = per_day;
             passkeys.rp_id = "app.sloga.gg".to_string();
@@ -2264,6 +2309,16 @@ mod test {
             Some(crate::util::passkey::assert_available().await.is_ok()),
             "the advert disagrees with `assert_available`"
         );
+        assert_eq!(
+            advert["recovery"].as_bool(),
+            Some(
+                crate::util::passkey::assert_available().await.is_ok()
+                    && crate::util::passkey_signup::assert_recovery_on()
+                        .await
+                        .is_ok()
+            ),
+            "the advert disagrees with the recovery routes' gates"
+        );
 
         advert
     }
@@ -2273,12 +2328,14 @@ mod test {
         signup: bool,
         signup_without_email: bool,
         backup_unlock: bool,
+        recovery: bool,
     ) -> serde_json::Value {
         serde_json::json!({
             "available": available,
             "signup": signup,
             "signup_without_email": signup_without_email,
             "backup_unlock": backup_unlock,
+            "recovery": recovery,
         })
     }
 
@@ -2288,7 +2345,7 @@ mod test {
         crate::util::test::rt().block_on(async {
             assert_eq!(
                 passkeys_advert(false, &["https://app.sloga.gg"], 25, 40).await,
-                passkeys_json(false, false, false, false)
+                passkeys_json(false, false, false, false, false)
             );
         })
     }
@@ -2299,7 +2356,7 @@ mod test {
         crate::util::test::rt().block_on(async {
             assert_eq!(
                 passkeys_advert(true, &["https://app.sloga.gg", ANDROID_ORIGIN], 25, 40).await,
-                passkeys_json(true, true, true, true)
+                passkeys_json(true, true, true, true, true)
             );
         })
     }
@@ -2310,7 +2367,7 @@ mod test {
         crate::util::test::rt().block_on(async {
             assert_eq!(
                 passkeys_advert(true, &["https://app.sloga.gg"], 0, 40).await,
-                passkeys_json(true, true, false, true)
+                passkeys_json(true, true, false, true, true)
             );
         })
     }
@@ -2322,7 +2379,7 @@ mod test {
         crate::util::test::rt().block_on(async {
             assert_eq!(
                 passkeys_advert(true, &["https://app.sloga.gg"], 25, 0).await,
-                passkeys_json(true, true, false, true)
+                passkeys_json(true, true, false, true, true)
             );
         })
     }
@@ -2340,7 +2397,7 @@ mod test {
                     40
                 )
                 .await,
-                passkeys_json(false, false, false, false)
+                passkeys_json(false, false, false, false, false)
             );
         })
     }
@@ -2350,7 +2407,7 @@ mod test {
         crate::util::test::rt().block_on(async {
             assert_eq!(
                 passkeys_advert(true, &[], 25, 40).await,
-                passkeys_json(false, false, false, false)
+                passkeys_json(false, false, false, false, false)
             );
         })
     }
@@ -2361,7 +2418,7 @@ mod test {
         crate::util::test::rt().block_on(async {
             assert_eq!(
                 passkeys_advert(true, &[ANDROID_ORIGIN], 25, 40).await,
-                passkeys_json(false, false, false, false)
+                passkeys_json(false, false, false, false, false)
             );
         })
     }

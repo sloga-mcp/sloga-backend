@@ -34,6 +34,9 @@ auto_derived_partial!(
         pub email_normalised: String,
 
         /// Argon2 hashed password
+        ///
+        /// Stored by the first save and then written only through the
+        /// password ops, as are `password_absent` and `password_reset`
         pub password: String,
 
         /// Whether the account is disabled
@@ -69,8 +72,9 @@ auto_derived_partial!(
         /// Whether the account has no usable password: it was created with a
         /// random one (OAuth) and none has been set since
         ///
-        /// Always serialised: `save_account` writes a `$set`, which can only
-        /// turn this off again if `false` is part of the document
+        /// Always serialised, so an insert stores it. A row that exists gets
+        /// it only together with the hash it describes
+        /// (`set_account_password`, `complete_account_password_reset`)
         #[serde(default)]
         pub password_absent: bool,
 
@@ -81,7 +85,8 @@ auto_derived_partial!(
         /// account is stored `Verified`. Read the address through
         /// [`Account::real_email`], never from the fields.
         ///
-        /// Always serialised, for the same reason as `password_absent`
+        /// Always serialised: `save_account` writes a `$set`, which can only
+        /// turn this off again if `false` is part of the document
         #[serde(default)]
         pub email_absent: bool,
     },
@@ -1633,8 +1638,11 @@ mod tests {
 
             // Another write lands after this copy was read
             let mut newer = stale.clone();
-            newer.password = "hash-newer".to_string();
+            newer.mfa.recovery_codes = vec!["newer".to_string()];
             db.save_account(&newer).await.unwrap();
+            db.set_account_password(id, "hash-newer", false)
+                .await
+                .unwrap();
 
             let before = Timestamp::now_utc();
             let sent = stale.start_account_deletion(&db).await;
@@ -1676,6 +1684,10 @@ mod tests {
             );
             assert_eq!(
                 stored.password, "hash-newer",
+                "a deletion request must not revert other fields"
+            );
+            assert_eq!(
+                stored.mfa.recovery_codes, newer.mfa.recovery_codes,
                 "a deletion request must not revert other fields"
             );
             assert!(!stored.disabled);
@@ -2015,7 +2027,7 @@ mod tests {
         .expect("an account document that predates the field");
         assert!(!acct.password_absent);
 
-        // Written out as `false`, so a `$set` can turn the flag off again
+        // Written out as `false`, so an insert always stores the flag
         assert_eq!(
             serde_json::to_value(&acct).unwrap()["password_absent"],
             serde_json::Value::Bool(false)

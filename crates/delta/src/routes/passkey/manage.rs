@@ -450,7 +450,11 @@ mod tests {
         let harness = harness_with_passkeys_on().await;
         let (mut account, session, _) = harness.new_user().await;
         account.password_absent = true;
-        account.save(&harness.db).await.unwrap();
+        harness
+            .db
+            .set_account_password(&account.id, &account.password, true)
+            .await
+            .unwrap();
 
         let first = seed_passkey(&harness, &account, "Phone").await;
         let second = seed_passkey(&harness, &account, "Laptop").await;

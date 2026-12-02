@@ -4,7 +4,7 @@ use rocket::serde::json::Json;
 use rocket::State;
 use rocket_empty::EmptyResponse;
 use revolt_database::util::password::{hash_password, assert_safe};
-use revolt_database::{Database, EmailVerification};
+use revolt_database::Database;
 use revolt_models::v0;
 use revolt_result::{create_error, Result};
 
@@ -24,7 +24,7 @@ pub async fn password_reset(
     let data = data.into_inner();
 
     // Find the relevant account
-    let mut account = db
+    let account = db
         .fetch_account_with_password_reset(&data.token)
         .await?;
 
@@ -40,34 +40,41 @@ pub async fn password_reset(
     assert_safe(&data.password)
         .await?;
 
-    // Update the account
-    account.password = hash_password(data.password)?;
-    account.password_reset = None;
-
-    // The account has a password its owner knows from here on. Cleared in
-    // the same save as the hash, so the flag and the hash it describes
-    // never disagree in storage
-    account.password_absent = false;
-
-    // The token was mailed to `account.email` (the account has one, checked
-    // above), so using it proves the same thing the verification link does.
-    // Without this an unverified account could reset its password and still
-    // be refused at login. A pending move to a new address is left alone:
-    // nothing here proves that address.
-    if let EmailVerification::Pending { .. } = account.verification {
-        account.verification = EmailVerification::Verified;
-    }
+    // Hashed before the stamp below, so little time passes between the two
+    // writes
+    let hash = hash_password(data.password)?;
 
     // Note the purge before anything is written. A session that outlives
     // this reset could otherwise finish registering a passkey right after
     // the purge below; `register/finish` takes such a passkey back when the
     // session is older than this stamp. Without the stamp that check sees
     // nothing, so the reset fails here, with the token still good for
-    // another try.
+    // another try. Written after the claim, a failure would leave the token
+    // spent and the purge unnoted. A request that then loses the claim has
+    // stamped a purge it does not run: all that does is keep older sessions
+    // from adding a passkey for a while, as the winner's stamp does.
     crate::util::passkey::mark_passkeys_purged(&account.id).await?;
 
-    // Commit to database
-    account.save(db).await?;
+    // Claim the token and set the password, in one conditional write. The
+    // account has a password its owner knows from here on, so the flag is
+    // cleared with the hash.
+    //
+    // The token was mailed to `account.email` (the account has one, checked
+    // above), so using it proves the same thing the verification link does,
+    // and the same write turns a `Pending` verification into `Verified`.
+    // Without this an unverified account could reset its password and still
+    // be refused at login. A pending move to a new address is left alone:
+    // nothing here proves that address.
+    //
+    // A request that finds the token spent (by another one using it at the
+    // same time), replaced or expired by now answers as an unknown token
+    // does and removes nothing.
+    if !db
+        .complete_account_password_reset(&account.id, &data.token, &hash)
+        .await?
+    {
+        return Err(create_error!(InvalidToken));
+    }
 
     // Each purge below is tried even when the one before it failed, so one
     // failure does not spare the others.
@@ -117,7 +124,7 @@ pub async fn password_reset(
 #[cfg(test)]
 mod tests {
     use iso8601_timestamp::{Timestamp, Duration};
-    use revolt_database::{Account, PasswordReset};
+    use revolt_database::{Account, EmailVerification, PasswordReset};
     use revolt_models::v0;
     use revolt_result::{ErrorType, Error};
     use crate::{rocket, util::test::TestHarness};
@@ -137,7 +144,11 @@ mod tests {
             expiry: Timestamp::now_utc() + Duration::seconds(100),
         });
 
-        account.save(&harness.db).await.unwrap();
+        harness
+            .db
+            .set_password_reset(&account.id, account.password_reset.clone())
+            .await
+            .unwrap();
 
         let res = harness.client
             .patch("/auth/account/reset_password")
@@ -208,7 +219,11 @@ mod tests {
                 token: token.clone(),
                 expiry: Timestamp::now_utc() + Duration::seconds(100),
             });
-            account.save(&harness.db).await.unwrap();
+            harness
+                .db
+                .set_password_reset(&account.id, account.password_reset.clone())
+                .await
+                .unwrap();
 
             let session = account
                 .create_session(&harness.db, String::new())
@@ -306,7 +321,11 @@ mod tests {
             token: token.clone(),
             expiry: Timestamp::now_utc() + Duration::seconds(100),
         });
-        account.save(&harness.db).await.unwrap();
+        harness
+            .db
+            .set_password_reset(&account.id, account.password_reset.clone())
+            .await
+            .unwrap();
 
         assert_eq!(
             harness.db.count_passkeys(&account.id).await.unwrap(),
@@ -395,7 +414,11 @@ mod tests {
                 token: token.clone(),
                 expiry: Timestamp::now_utc() + Duration::seconds(100),
             });
-            account.save(&harness.db).await.unwrap();
+            harness
+                .db
+                .set_password_reset(&account.id, account.password_reset.clone())
+                .await
+                .unwrap();
             harness
                 .db
                 .set_lockout(
@@ -439,21 +462,27 @@ mod tests {
     /// No seam makes the stamp or one purge fail in a test, so the order is
     /// pinned on the source instead.
     ///
-    /// What it pins, in this order: the purge stamp, the save, the recovery
+    /// What it pins, in this order: the purge stamp, the claim of the token
+    /// (the one conditional write that also sets the password), the recovery
     /// link, the passkeys, the MFA tickets, the sessions (only with
     /// `remove_sessions`), the lockout clear, then the first error. The
     /// passkeys go before the tickets and the sessions so that a passkey
     /// sign-in, or a ticket minted with a passkey, racing the reset finds
     /// no passkey once those two purges have run.
     ///
-    /// Fails if: the purge stamp is written after the account is saved or
-    /// its failure no longer ends the reset (`?`); the recovery link is no
-    /// longer withdrawn, or is withdrawn before the save; the passkey purge
-    /// moves after the ticket or the session purge, or under
-    /// `remove_sessions`; a purge returns early (`?`) before the ones after
-    /// it are tried; the lockout clear moves ahead of a purge; an error is
-    /// returned before the lockout clear was tried; or a purge is left out
-    /// of the answer.
+    /// The claim stands where a whole-document save of the account stood:
+    /// the route no longer saves one.
+    ///
+    /// Fails if: the purge stamp is written after the claim or its failure
+    /// no longer ends the reset (`?`); a claim that did not apply no longer
+    /// ends the reset as an unknown token, before any purge; the account is
+    /// saved or its password, flag, token or verification written in any
+    /// other way; the recovery link is no longer withdrawn, or is withdrawn
+    /// before the claim; the passkey purge moves after the ticket or the
+    /// session purge, or under `remove_sessions`; a purge returns early
+    /// (`?`) before the ones after it are tried; the lockout clear moves
+    /// ahead of a purge; an error is returned before the lockout clear was
+    /// tried; or a purge is left out of the answer.
     #[test]
     fn every_purge_and_the_lockout_clear_are_tried_before_an_error_is_returned() {
         use crate::util::test::{without_comments, without_whitespace};
@@ -466,7 +495,8 @@ mod tests {
         let code = without_whitespace(&without_comments(route));
 
         const STAMP: &str = "crate::util::passkey::mark_passkeys_purged(&account.id).await?;";
-        const SAVE: &str = "account.save(db).await?;";
+        const CLAIM: &str = "if!db.complete_account_password_reset(\
+            &account.id,&data.token,&hash).await?{returnErr(create_error!(InvalidToken));}";
         const RECOVER: &str = "letrecover_tokens_removed=\
             crate::util::passkey_signup::revoke_recover_tokens(&account.id).await;";
         const PASSKEYS: &str =
@@ -484,16 +514,28 @@ mod tests {
             code.find(needle).unwrap()
         };
 
-        assert!(at(STAMP) < at(SAVE));
-        assert!(at(SAVE) < at(RECOVER));
+        assert!(at(STAMP) < at(CLAIM));
+        assert!(at(CLAIM) < at(RECOVER));
         assert!(at(RECOVER) < at(PASSKEYS));
         assert!(at(PASSKEYS) < at(TICKETS));
         assert!(at(TICKETS) < at(SESSIONS));
         assert!(at(SESSIONS) < at(LOCKOUT));
         assert!(at(LOCKOUT) < at(ANSWER));
 
-        // Nothing between the save and the answer may return early
-        let between = &code[at(SAVE) + SAVE.len()..at(ANSWER)];
+        // The claim is the only write of the account
+        assert_eq!(code.matches("complete_account_password_reset(").count(), 1);
+        for other in [
+            ".save(",
+            "save_account(",
+            "set_account_password(",
+            "set_password_reset(",
+            "set_email_verification(",
+        ] {
+            assert!(!code.contains(other), "the route uses `{}`", other);
+        }
+
+        // Nothing between the claim and the answer may return early
+        let between = &code[at(CLAIM) + CLAIM.len()..at(ANSWER)];
         assert!(!between.contains('?'), "an early return: {}", between);
         assert!(!between.contains("return"), "an early return: {}", between);
 
@@ -753,6 +795,190 @@ mod tests {
                 None,
                 "a refused reset stamps no purge"
             );
+        })
+    }
+
+    /// PATCH reset_password with `token` and `password`, sessions kept
+    async fn reset_to(harness: &TestHarness, token: &str, password: &str) -> (Status, String) {
+        let res = harness
+            .client
+            .patch("/auth/account/reset_password")
+            .header(ContentType::JSON)
+            .body(
+                json!({
+                    "token": token,
+                    "password": password,
+                    "remove_sessions": false
+                })
+                .to_string(),
+            )
+            .dispatch()
+            .await;
+
+        let status = res.status();
+        (status, res.into_string().await.unwrap_or_default())
+    }
+
+    /// Fails if: two uses of one token in flight at the same time both
+    /// succeed, the one that loses answers differently from an unknown
+    /// token, or the stored password is not the winner's.
+    #[test]
+    fn concurrent_uses_of_one_token() {
+        crate::util::test::rt().block_on(async {
+            let harness = TestHarness::new().await;
+            let unknown = reset_to(&harness, &TestHarness::rand_string(), "valid-password").await;
+            assert_eq!(unknown.0, Status::Unauthorized);
+
+            // Stays under the `auth` bucket (15 sessionless requests)
+            for round in 0..3 {
+                let (account, _, token) = reset_setup(&harness).await;
+                let passwords: Vec<String> =
+                    (0..4).map(|n| format!("valid-password-{}", n)).collect();
+
+                let answers = futures::future::join_all(
+                    passwords
+                        .iter()
+                        .map(|password| reset_to(&harness, &token, password)),
+                )
+                .await;
+
+                let mut winners = vec![];
+                for (answer, password) in answers.iter().zip(&passwords) {
+                    if answer.0 == Status::NoContent {
+                        winners.push(password);
+                    } else {
+                        assert_eq!(answer, &unknown, "round {}", round);
+                    }
+                }
+                assert_eq!(winners.len(), 1, "round {}: one use succeeds", round);
+
+                let stored = harness.db.fetch_account(&account).await.unwrap();
+                assert!(stored.verify_password(winners[0]).is_ok());
+                assert!(stored.password_reset.is_none());
+                assert_eq!(harness.db.count_passkeys(&account).await.unwrap(), 0);
+            }
+        })
+    }
+
+    /// Fails if: a copy loaded while the reset was pending, saved after it
+    /// completed, writes the password, the flag or the reset; or the token
+    /// then works a second time.
+    #[test]
+    fn a_stale_save_does_not_undo_a_reset() {
+        crate::util::test::rt().block_on(async {
+            let harness = TestHarness::new().await;
+            let (id, _, token) = reset_setup(&harness).await;
+            let before = harness.db.fetch_account(&id).await.unwrap();
+            harness
+                .db
+                .set_account_password(&id, &before.password, true)
+                .await
+                .unwrap();
+
+            let mut stale = harness.db.fetch_account(&id).await.unwrap();
+            assert!(stale.password_absent, "the seed must be stored");
+            assert!(stale.password_reset.is_some(), "the seed must be stored");
+
+            let first = reset_to(&harness, &token, "valid-password").await;
+            assert_eq!(first.0, Status::NoContent);
+
+            // Any route that loads an account and saves it later
+            stale.mfa.recovery_codes = vec!["later".to_string()];
+            stale.save(&harness.db).await.unwrap();
+
+            let check = |after: Account| {
+                assert!(after.verify_password("valid-password").is_ok());
+                assert!(!after.password_absent);
+                assert!(after.password_reset.is_none(), "the reset is still set");
+            };
+            let after = harness.db.fetch_account(&id).await.unwrap();
+            assert_eq!(
+                after.mfa.recovery_codes,
+                ["later"],
+                "the control: the save was stored"
+            );
+            check(after);
+
+            let unknown = reset_to(&harness, &TestHarness::rand_string(), "valid-password").await;
+            assert_eq!(reset_to(&harness, &token, "other-password").await, unknown);
+            check(harness.db.fetch_account(&id).await.unwrap());
+        })
+    }
+
+    /// Fails if: an expired token resets anything, answers differently from
+    /// an unknown one, removes a passkey, or stamps a purge.
+    #[test]
+    fn an_expired_token_is_refused() {
+        crate::util::test::rt().block_on(async {
+            let harness = TestHarness::new().await;
+            let (account, _, _) = reset_setup(&harness).await;
+            let token = TestHarness::rand_string();
+            harness
+                .db
+                .set_password_reset(
+                    &account,
+                    Some(PasswordReset {
+                        token: token.clone(),
+                        expiry: Timestamp::now_utc() - Duration::seconds(100),
+                    }),
+                )
+                .await
+                .unwrap();
+            let before = harness.db.fetch_account(&account).await.unwrap();
+
+            let unknown = reset_to(&harness, &TestHarness::rand_string(), "valid-password").await;
+            assert_eq!(unknown.0, Status::Unauthorized);
+            assert_eq!(reset_to(&harness, &token, "valid-password").await, unknown);
+
+            assert_eq!(harness.db.fetch_account(&account).await.unwrap(), before);
+            assert_eq!(harness.db.count_passkeys(&account).await.unwrap(), 2);
+            assert_eq!(
+                crate::util::passkey::purged_since(&account)
+                    .await
+                    .expect("read"),
+                None
+            );
+        })
+    }
+
+    /// Fails if: a reset leaves a first verification pending, or touches a
+    /// pending move or its target.
+    #[test]
+    fn a_reset_confirms_a_first_address_and_nothing_else() {
+        crate::util::test::rt().block_on(async {
+            let harness = TestHarness::new().await;
+            let expiry = Timestamp::parse("2099-01-01T00:00:00.000Z").expect("a timestamp");
+            let moving = EmailVerification::Moving {
+                new_email: "moving@example.com".to_string(),
+                token: TestHarness::rand_string(),
+                expiry,
+            };
+
+            for (verification, expected) in [
+                (
+                    EmailVerification::Pending {
+                        token: TestHarness::rand_string(),
+                        expiry,
+                    },
+                    EmailVerification::Verified,
+                ),
+                (moving.clone(), moving),
+                (EmailVerification::Verified, EmailVerification::Verified),
+            ] {
+                let (account, _, token) = reset_setup(&harness).await;
+                harness
+                    .db
+                    .set_email_verification(&account, &verification)
+                    .await
+                    .unwrap();
+
+                let answer = reset_to(&harness, &token, "valid-password").await;
+                assert_eq!(answer.0, Status::NoContent, "{:?}", verification);
+
+                let after = harness.db.fetch_account(&account).await.unwrap();
+                assert_eq!(after.verification, expected);
+                assert!(after.verify_password("valid-password").is_ok());
+            }
         })
     }
 
