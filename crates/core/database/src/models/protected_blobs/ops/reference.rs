@@ -16,7 +16,8 @@ use crate::{
 use super::{
     check_egress, check_quota, check_reservable, check_share_pct, claim_ids, egress_fits,
     is_claimable, is_corrupt, live_totals, recount_window, releases, single_delete_verdict,
-    timestamp_millis, AbstractProtectedChannelBlobs, Release, RECOUNT_ATTEMPTS,
+    timestamp_millis, uploader_list, AbstractProtectedChannelBlobs, Release, UploaderSum,
+    RECOUNT_ATTEMPTS,
 };
 
 /// Move bytes in a channel's counters and bump its version; a missing
@@ -495,27 +496,34 @@ impl AbstractProtectedChannelBlobs for ReferenceDb {
         &self,
         channel_id: &str,
         limit: i64,
-    ) -> Result<Vec<(String, i64)>> {
+    ) -> Result<(Vec<(String, i64)>, u64)> {
         if limit <= 0 {
-            return Ok(Vec::new());
+            return Ok((Vec::new(), 0));
         }
         let blobs = self.protected_channel_blobs.lock().await;
-        let mut totals: HashMap<&str, i64> = HashMap::new();
+        let mut sums: HashMap<&str, UploaderSum> = HashMap::new();
         for blob in blobs.values() {
             let here = blob.channel_id == channel_id;
-            let counts = blob.state.is_live();
-            if here && counts {
-                let total = totals.entry(blob.uploader_user_id.as_str()).or_default();
-                *total = total.saturating_add(blob.size);
+            let sent = blob.state == ProtectedBlobState::Attached;
+            if here && sent {
+                let sum = sums
+                    .entry(blob.uploader_user_id.as_str())
+                    .or_insert_with(|| UploaderSum {
+                        user_id: Some(blob.uploader_user_id.clone()),
+                        total: 0,
+                        counted: 0,
+                        skipped: 0,
+                    });
+                let countable = blob.size >= 0;
+                if countable {
+                    sum.total = sum.total.saturating_add(blob.size);
+                    sum.counted += 1;
+                } else {
+                    sum.skipped += 1;
+                }
             }
         }
-        let mut rows: Vec<(String, i64)> = totals
-            .into_iter()
-            .map(|(user_id, bytes)| (user_id.to_string(), bytes))
-            .collect();
-        rows.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-        rows.truncate(limit as usize);
-        Ok(rows)
+        Ok(uploader_list(sums.into_values().collect(), limit))
     }
 
     async fn add_protected_channel_egress(

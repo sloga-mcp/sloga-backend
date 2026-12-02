@@ -219,16 +219,29 @@ pub trait AbstractProtectedChannelBlobs: Sync + Send {
     /// The storage counters of `channel_id`; a missing document is zeros
     async fn fetch_protected_storage(&self, channel_id: &str) -> Result<ProtectedChannelStorage>;
 
-    /// The bytes each uploader holds in `channel_id`, as `(user id, bytes)`,
-    /// largest first and ties by ascending id, at most `limit` uploaders:
-    /// per uploader what the share check of a reservation counts (live rows,
-    /// held ones included), whether or not they are still seated. Read from
-    /// the rows, never from the storage counters.
+    /// The owner's list (design 7.7.16): per uploader, the bytes of their
+    /// files in sent messages of `channel_id`, as `(user id, bytes)`, largest
+    /// first and ties by ascending id, at most `limit` uploaders; and how
+    /// much was left out as corrupt.
+    ///
+    /// Only `Attached` rows count, held ones included: never an upload under
+    /// way (`Reserved`, `Uploaded`) and never a `Deleted` row, so the list
+    /// shows nothing of a member's unsent uploads or their timing. The share
+    /// check of a reservation is not this: it still counts every live row.
+    /// Uploaders who lost their seat are listed. Read from the rows, never
+    /// from the storage counters.
+    ///
+    /// Corruption is left out and counted, never served and never an error
+    /// (`uploader_list`): each row with a negative size (on Mongo also a
+    /// size that is not an integer, or an uploader that is not a string)
+    /// counts one, and so does each uploader whose total reaches
+    /// `SERVABLE_TOTAL`, who is not listed. A `limit` of zero or less is
+    /// `(empty, 0)` without a database call.
     async fn fetch_protected_storage_by_uploader(
         &self,
         channel_id: &str,
         limit: i64,
-    ) -> Result<Vec<(String, i64)>>;
+    ) -> Result<(Vec<(String, i64)>, u64)>;
 
     /// Count `bytes` served from `channel_id` on UTC `day` (`yyyymmdd`),
     /// atomically and only if the day's total stays `<= budget`: `true`
@@ -339,6 +352,52 @@ pub(super) fn total_allowance_of(
 pub(super) fn max_share_of(total_allowance: i64, max_share_pct: u8) -> i64 {
     let share = i128::from(total_allowance) * i128::from(max_share_pct) / 100;
     i64::try_from(share).unwrap_or(if share < 0 { i64::MIN } else { i64::MAX })
+}
+
+/// The largest total per uploader the owner's list serves, exclusive:
+/// 2^53, from where a JSON number is no longer an exact integer in the
+/// client (its parser refuses the whole list then)
+pub(super) const SERVABLE_TOTAL: i64 = 1 << 53;
+
+/// One uploader's `Attached` rows in a channel, as a driver summed them
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct UploaderSum {
+    /// `None`: the rows name no user (Mongo: an uploader that is not a
+    /// string). All of them are in `skipped`.
+    pub(super) user_id: Option<String>,
+    /// Bytes of the rows that counted, saturating
+    pub(super) total: i64,
+    /// Rows that counted
+    pub(super) counted: u64,
+    /// Rows left out as corrupt
+    pub(super) skipped: u64,
+}
+
+/// The owner's list from the drivers' sums, in one place so both drivers
+/// serve the same: the corrupt rows are counted, an uploader whose total is
+/// negative or reaches `SERVABLE_TOTAL` is left out and counted, one with no
+/// row that counted is not listed; then largest first, ties by ascending
+/// id, cut at `limit`. Returns the list and the count.
+pub(super) fn uploader_list(sums: Vec<UploaderSum>, limit: i64) -> (Vec<(String, i64)>, u64) {
+    let mut skipped = 0_u64;
+    let mut rows = Vec::new();
+    for sum in sums {
+        skipped = skipped.saturating_add(sum.skipped);
+        let Some(user_id) = sum.user_id else {
+            continue;
+        };
+        if sum.counted == 0 {
+            continue;
+        }
+        if (0..SERVABLE_TOTAL).contains(&sum.total) {
+            rows.push((user_id, sum.total));
+        } else {
+            skipped = skipped.saturating_add(1);
+        }
+    }
+    rows.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    rows.truncate(usize::try_from(limit).unwrap_or(0));
+    (rows, skipped)
 }
 
 /// The limits a reservation enforces on a channel

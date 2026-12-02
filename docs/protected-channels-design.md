@@ -118,6 +118,13 @@ of `b7265c1d`: the channel's storage for seated members (#379) and the owner's b
 member (#380), both in 7.7.16 (new). The owner answered "Yes, 24 hours" for the wait of a
 `Reconciled` row (#381; 7.7.5, 7.7.15). Nothing of S3 is deployed or enabled.
 
+**S3 fix round B5-FR (2026-12-02, #382).** The B5 audit's fixes on top of `319f358d`. By the
+owner's word ("Yes, sent files only") the owner's list counts the files in sent messages only;
+a row that cannot be true is left out and counted, and the answer then says `partial`; the
+list's read has a time limit; new tests for a staff owner and a second session; the flag-on
+checklist gains the same flags on delta and autumn (#382; 7.7.15, 7.7.16). Text it changes is
+marked "B5-FR". Nothing of S3 is deployed or enabled.
+
 How to read it:
 
 - **MUST / MUST NOT / SHOULD** are normative.
@@ -8547,7 +8554,7 @@ whose `retry_after` is in milliseconds; `InSlowmode` is in seconds (4.9).
   included. Mind the unit: milliseconds from the request buckets, seconds in `InSlowmode`
   (above).
 
-#### 7.7.15 Flag-on checklist (S3 B4, #368; BE-FR4, #377)
+#### 7.7.15 Flag-on checklist (S3 B4, #368; BE-FR4, #377; B5-FR, #382)
 
 Before `[features.protected_channels] attachments` goes on anywhere, in addition to the
 rollout rules of 1.1 (N0 on every protected device, S9's franking guard, the HOLDs), each
@@ -8602,14 +8609,24 @@ Rules for operation, from the flag on:
     anywhere, no service that reads blob rows (crond and autumn today) goes below the build that
     carries `Reconciled`, not even after the flag is off again.
 
-#### 7.7.16 Storage reads (S3 B5, #379, #380; plan 2.7)
+B5-FR (#382) adds:
+
+13. **`[features.protected_channels]` is the same on delta and autumn**, the whole table
+    (`attachments`, `storage_per_slot_bytes` and `storage_max_share_pct` above all), and
+    `e2ee_enabled` beside it. The meter (7.7.16) answers from delta's copy and the reservation
+    decides from autumn's: with different numbers the meter shows an allowance or a share limit
+    that no upload is held to, and with `attachments` on one side only the two refuse
+    differently (a meter while every upload is refused, or uploads with no meter). Confirmed by
+    reading both services' configuration on the deployment.
+
+#### 7.7.16 Storage reads (S3 B5, #379, #380; B5-FR, #382; plan 2.7)
 
 Two delta routes (`routes/channels/protected_storage.rs`) for the storage meter. Both only read.
 
 | Route | Caller | Answer |
 |---|---|---|
 | `GET /channels/:id/protected_storage` | a seated member | `{ used, reserved, allowance, share_limit }` |
-| `GET /channels/:id/protected_storage/members` | the server owner | `{ members: [{ user_id, bytes }] }` |
+| `GET /channels/:id/protected_storage/members` | the server owner | `{ members: [{ user_id, bytes }] }`, and `partial: true` when rows were left out |
 
 - **Checks: those of the blob fetch (7.7.3), in its order.** `e2ee_enabled`, then `attachments`
   (`FeatureDisabled`, alike for every caller, before any channel is read); a session bound to an
@@ -8635,16 +8652,43 @@ Two delta routes (`routes/channels/protected_storage.rs`) for the storage meter.
   unchanged. Tests compare the answer with what a reservation enforces, to the byte.
 - **The document is a cache and the read is not a lock.** A reservation may land between the
   answer and the upload; the upload decides.
-- **`members`:** live bytes per uploader, exactly what the share check counts (`Reserved`,
-  `Uploaded`, `Attached`, held rows included), from the rows and not from the document, grouped
-  by the database. Largest first, ties by ascending user id, at most 100; no cursor in S3a.
-  Uploaders who lost their seat are listed. No names, counts, ids or times of files.
+- **`members`: sent files only (B5-FR, #382; amends #380).** Per uploader the bytes of the
+  `Attached` rows, held ones included: the files in messages that were sent. Never `Reserved` or
+  `Uploaded` (an upload under way) and never `Deleted`. From the rows and not from the document,
+  summed by the database. Largest first, ties by ascending user id, at most 100; no cursor in
+  S3a. Uploaders who lost their seat are listed. No names, counts, ids or times of files.
+  **Why (owner, 2026-12-02: "Yes, sent files only"):** with uploads under way counted, an owner
+  who polls the list sees a member's unsent uploads and when they happen, orphans included for up
+  to 6 h; a sent file is in the channel, where the owner sees it anyway. **The share check and
+  the meter are unchanged:** a reservation still counts every live row, so a member's own
+  `ProtectedStorageShareFull` may name more bytes than the owner's list shows for them.
+- **A row that cannot be true is left out and counted, never served (B5-FR, #382).** A sent row
+  of a negative size (on Mongo also a size that is not an integer, or an uploader that is not a
+  string) adds nothing, and an uploader whose total reaches 2^53 is not listed (the client's JSON
+  number is no longer exact there, and its parser refuses the whole list); each counts one. Both
+  drivers leave out in one function (`uploader_list`). When anything was left out the route logs
+  `PROTECTED_STORAGE_MEMBERS_SKIPPED` at warn with the count and answers `"partial": true`;
+  otherwise `partial` is absent. **Why not an error:** one bad row would hide the owner's whole
+  list; `partial` keeps a list with rows left out from passing for a complete one. The client
+  today reads `members` only and ignores `partial`: it still parses the answer, and shows such a
+  list as if it were complete. Saying so on the page is a client follow-up.
+- **Time limit (B5-FR, #382).** The list's aggregation runs with `maxTimeMS` 2 s
+  (`BY_UPLOADER_MAX_TIME`). It reads one channel's `Attached` rows through a channel index,
+  milliseconds on a healthy database; past the limit something is wrong, and the route answers
+  `InternalError` (logged as `PROTECTED_STORAGE_MEMBERS_TIMEOUT`) instead of keeping a server
+  thread busy. The client then shows no list, only its failed state. The Reference driver has
+  no limit. A test reads the limit back from the database profiler; another explains the read
+  first and fails on any scan that is not a channel index.
 - **The owner check** is the hard id check of the seat-list write (4.3 step 2: the caller IS
   `server.owner`), never the permission calculus, which grants staff everything. It comes after
   the checks of a seated member and before the entitlement, so any other caller gets the one 404
   and never the stage. **The owner must pass the seat and device checks too (accepted ruling,
   2026-12-01):** an owner who is not seated, or whose device is not in the Text group, gets the
-  404, so the per-member numbers are never easier to read than the channel's own.
+  404, so the per-member numbers are never easier to read than the channel's own. **Tested
+  (B5-FR, #382):** an owner who is staff gets the 404 on both routes (the access predicate keeps
+  staff out before the owner check is reached); a second session of a member or of the owner is
+  refused (`NotAuthenticated`) without a device of its own and gets the 404 with one outside the
+  Text group. A session never borrows the device another session of the same user is bound to.
 - **Rate arm:** `protected_storage`, 10 per 10 s per session and channel, shared by the two.
 
 ---
@@ -12028,12 +12072,22 @@ S3 is landed or enabled.
      members from a device in the Text group; gates, checks, order and answers are those of the
      blob fetch, the files flag and the bound device included; a corrupt counter is an error,
      never a number; the limits come from one implementation, shared with the reservation; its
-     own rate bucket (7.7.16).
+     own rate bucket (7.7.16). Flag-on: the same flags on delta and autumn (#382, 7.7.15).
 380. DECISION (S3 B5, owner: "include it now"): `GET /channels/:id/protected_storage/members`
      answers the live bytes per uploader, at most 100, to the server owner who also passes the
      checks of #379, seat and device included; everyone else gets the one 404 (7.7.16).
+     **Amended by #382:** sent files (`Attached`) only, a row that cannot be true left out and
+     counted (`partial`), a time limit on the read.
 381. OWNER DECISION (2026-12-01, "Yes, 24 hours"): a `Reconciled` row waits 24 hours before its
      object is destroyed; #372 is no longer provisional for it (7.7.5, 7.7.15).
+382. OWNER DECISION (2026-12-02, "Yes, sent files only"; S3 B5-FR, B5 audit F1 to F6; amends
+     #380): the owner's list counts `Attached` rows only (sent files, held or not), never
+     `Reserved`, `Uploaded` or `Deleted`; the share check and the meter still count every live
+     row. A row that cannot be true, or an uploader's total of 2^53 or more, is left out and
+     counted, logged at warn, and the answer carries `"partial": true` (absent otherwise); never
+     an error. The read runs under `maxTimeMS` 2 s, a timeout answers `InternalError`. Tests: a
+     staff owner, a second session of the same user, the explain run first. Flag-on: the same
+     `[features.protected_channels]` on delta and autumn (7.7.15, 7.7.16).
 
 ---
 

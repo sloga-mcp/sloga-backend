@@ -49,9 +49,11 @@ pub async fn fetch_protected_storage(
 
 /// # Fetch Protected Storage By Member
 ///
-/// The bytes each uploader holds in a protected channel (design 7.7.16):
-/// what the share limit counts, uploads under way included, largest first,
-/// at most 100 uploaders. Uploaders who lost their seat are listed too.
+/// The bytes of each uploader's files in sent messages of a protected
+/// channel (design 7.7.16), largest first, at most 100 uploaders. Uploads
+/// under way are not in it (the share limit still counts them). Uploaders
+/// who lost their seat are listed too. Rows the server cannot trust are
+/// left out, and then `partial` is `true`.
 ///
 /// The server owner only, who must also pass the checks of the storage
 /// route. Anyone else gets its 404.
@@ -66,13 +68,24 @@ pub async fn fetch_protected_storage_members(
     files_gate().await?;
     let access = authorize(db, &user, &session, target.id, Caller::Owner).await?;
 
-    let members = db
+    let (rows, skipped) = db
         .fetch_protected_storage_by_uploader(&access.channel_id, MEMBERS_LIMIT)
-        .await?
+        .await?;
+    if skipped > 0 {
+        log::warn!(
+            "PROTECTED_STORAGE_MEMBERS_SKIPPED channel={} skipped={skipped}",
+            access.channel_id
+        );
+    }
+    let members = rows
         .into_iter()
         .map(|(user_id, bytes)| v0::ProtectedStorageMember { user_id, bytes })
         .collect();
-    Ok(Json(v0::ResponseProtectedStorageMembers { members }))
+    Ok(Json(v0::ResponseProtectedStorageMembers {
+        members,
+        // A list with rows left out never passes for a complete one
+        partial: (skipped > 0).then_some(true),
+    }))
 }
 
 /// The one answer of every access miss
@@ -251,6 +264,10 @@ mod tests {
     const OTHER_DEVICE_SEED: u8 = 0x40;
     const THIRD_DEVICE_SEED: u8 = 0x60;
     const BOT_DEVICE_SEED: u8 = 0xa0;
+    /// Key seeds of devices bound to a second session of the member and of
+    /// the owner
+    const MEMBER_SECOND_DEVICE_SEED: u8 = 0xc0;
+    const OWNER_SECOND_DEVICE_SEED: u8 = 0xe0;
 
     const PER_SLOT: i64 = 1_000;
     const EXTRA: i64 = 500;
@@ -502,6 +519,60 @@ mod tests {
                 .insert_protected_blob_reserved(&blob, allowance, share_pct)
                 .await?;
             Ok(blob.id)
+        }
+
+        /// Reserve, upload and attach to a message of its own, as a send
+        /// does. Returns the blob id.
+        async fn attach(&self, uploader: &str, size: i64) -> String {
+            let id = self
+                .reserve(uploader, size, 100)
+                .await
+                .expect("the reservation");
+            let db = &self.harness.db;
+            db.mark_protected_blob_uploaded(&id)
+                .await
+                .expect("the upload");
+            db.claim_protected_blobs(
+                self.channel_id(),
+                uploader,
+                &self.member_device.device_id,
+                &Ulid::new().to_string(),
+                std::slice::from_ref(&id),
+            )
+            .await
+            .expect("the claim");
+            id
+        }
+
+        /// Write a blob row as given, raw: nothing a driver would write
+        async fn put_blob(&self, blob: &ProtectedChannelBlob) {
+            match &self.harness.db {
+                Database::Reference(reference) => {
+                    reference
+                        .protected_channel_blobs
+                        .lock()
+                        .await
+                        .insert(blob.id.clone(), blob.clone());
+                }
+                Database::MongoDb(mongo) => {
+                    mongo
+                        .col::<ProtectedChannelBlob>("protected_channel_blobs")
+                        .insert_one(blob)
+                        .await
+                        .expect("the blob write");
+                }
+            }
+        }
+
+        /// A second session of `user`, as a second login makes
+        async fn second_session(&self, user: &User) -> Session {
+            let db = &self.harness.db;
+            db.fetch_account(&user.id)
+                .await
+                .expect("the account")
+                .create_session(db, String::new())
+                .await
+                .expect("a second session")
         }
 
         async fn set_privileged(&self, user: &User, privileged: bool) {
@@ -968,8 +1039,10 @@ mod tests {
         );
     }
 
-    /// The owner gets every uploader, seated or not, largest first, ties by
-    /// id; nothing else is in the body
+    /// The owner gets the files in sent messages of every uploader, seated
+    /// or not, largest first, ties by id; uploads under way are not in it
+    /// (B5-FR, owner: "Yes, sent files only"). Nothing else is in the body,
+    /// `partial` included.
     #[test]
     fn the_owner_gets_the_members_bytes() {
         crate::util::test::rt().block_on(Box::pin(the_owner_gets_the_members_bytes_case()))
@@ -986,12 +1059,22 @@ mod tests {
         assert_eq!(body(&answer), json!({ "members": [] }));
 
         // Two uploaders who hold no seat tie, behind the member
-        let (first, second) = (
+        let (first, second, unsent) = (
             "01AAAAAAAAAAAAAAAAAAAAAAAA".to_string(),
             "01AAAAAAAAAAAAAAAAAAAAAAAB".to_string(),
+            "01AAAAAAAAAAAAAAAAAAAAAAAC".to_string(),
         );
+        for (user_id, size) in [
+            (&fixture.member.id, 300),
+            (&second, 250),
+            (&first, 250),
+            (&fixture.owner.id, 50),
+        ] {
+            fixture.attach(user_id, size).await;
+        }
+        // Uploads under way: the member's, and all of `unsent`'s
         let uploaded = fixture
-            .reserve(&fixture.member.id, 300, 100)
+            .reserve(&fixture.member.id, 77, 100)
             .await
             .expect("the reservation");
         fixture
@@ -1000,12 +1083,7 @@ mod tests {
             .mark_protected_blob_uploaded(&uploaded)
             .await
             .expect("the upload");
-        for (user_id, size) in [
-            (&second, 250),
-            (&first, 250),
-            (&fixture.member.id, 100),
-            (&fixture.owner.id, 50),
-        ] {
+        for (user_id, size) in [(&fixture.member.id, 100), (&unsent, 999)] {
             fixture
                 .reserve(user_id, size, 100)
                 .await
@@ -1019,11 +1097,50 @@ mod tests {
         assert_eq!(
             body(&answer),
             json!({ "members": [
-                { "user_id": fixture.member.id, "bytes": 400 },
+                { "user_id": fixture.member.id, "bytes": 300 },
                 { "user_id": first, "bytes": 250 },
                 { "user_id": second, "bytes": 250 },
                 { "user_id": fixture.owner.id, "bytes": 50 },
             ] })
+        );
+    }
+
+    /// A row the server cannot trust is left out, the rest is served, and
+    /// the list says it is not complete (B5 audit F2)
+    #[test]
+    fn corrupt_rows_are_left_out_and_the_list_says_so() {
+        crate::util::test::rt().block_on(Box::pin(
+            corrupt_rows_are_left_out_and_the_list_says_so_case(),
+        ))
+    }
+
+    async fn corrupt_rows_are_left_out_and_the_list_says_so_case() {
+        configure(true, true, 100).await;
+        let fixture = Box::pin(fixture()).await;
+        fixture.attach(&fixture.member.id, 40).await;
+        let (first, second) = (
+            "01AAAAAAAAAAAAAAAAAAAAAAAA".to_string(),
+            "01AAAAAAAAAAAAAAAAAAAAAAAB".to_string(),
+        );
+        // A negative size, and a total the client could not read exactly
+        for (user_id, size) in [(&first, -1_i64), (&second, 1_i64 << 53)] {
+            let mut row = fixture.blob(user_id, 1);
+            row.size = size;
+            row.state = ProtectedBlobState::Attached;
+            row.message_id = Some(Ulid::new().to_string());
+            fixture.put_blob(&row).await;
+        }
+
+        let answer = fixture
+            .get(&fixture.owner_session, &fixture.members_path())
+            .await;
+        assert_eq!(answer.0, Status::Ok, "{:?}", answer);
+        assert_eq!(
+            body(&answer),
+            json!({
+                "members": [{ "user_id": fixture.member.id, "bytes": 40 }],
+                "partial": true,
+            })
         );
     }
 
@@ -1038,10 +1155,7 @@ mod tests {
         configure(true, true, 100).await;
         let fixture = Box::pin(fixture()).await;
         for n in 1..=101_i64 {
-            fixture
-                .reserve(&format!("01MEMBER{n:018}"), n, 100)
-                .await
-                .expect("the reservation");
+            fixture.attach(&format!("01MEMBER{n:018}"), n).await;
         }
 
         let answer = fixture
@@ -1100,6 +1214,94 @@ mod tests {
                 .await,
             "the owner's removed device",
         );
+    }
+
+    /// Staff who own the server get the 404 on both routes like any staff
+    /// (B5 audit F3): the owner check compares ids only, so it is the
+    /// access predicate that keeps staff out, and it comes first
+    #[test]
+    fn a_staff_owner_gets_the_404() {
+        crate::util::test::rt().block_on(Box::pin(a_staff_owner_gets_the_404_case()))
+    }
+
+    async fn a_staff_owner_gets_the_404_case() {
+        configure(true, true, 100).await;
+        let fixture = Box::pin(fixture()).await;
+        fixture.attach(&fixture.member.id, 100).await;
+        let members = fixture
+            .get(&fixture.owner_session, &fixture.members_path())
+            .await;
+        assert_eq!(members.0, Status::Ok, "{:?}", members);
+
+        fixture.set_privileged(&fixture.owner, true).await;
+        for path in [fixture.members_path(), fixture.storage_path()] {
+            assert_miss(
+                &fixture.get(&fixture.owner_session, &path).await,
+                "staff owner",
+            );
+        }
+
+        fixture.set_privileged(&fixture.owner, false).await;
+        let members = fixture
+            .get(&fixture.owner_session, &fixture.members_path())
+            .await;
+        assert_eq!(members.0, Status::Ok, "{:?}", members);
+    }
+
+    /// The device is the session's own: a second session of a seated member
+    /// or of the owner does not borrow the device in the Text group that
+    /// another session of the same user is bound to (B5 audit F3). With no
+    /// device of its own it is refused before any channel is read; with
+    /// one that is not in the group it gets the 404.
+    #[test]
+    fn a_device_of_another_session_is_not_borrowed() {
+        crate::util::test::rt().block_on(Box::pin(
+            a_device_of_another_session_is_not_borrowed_case(),
+        ))
+    }
+
+    async fn a_device_of_another_session_is_not_borrowed_case() {
+        configure(true, true, 100).await;
+        let fixture = Box::pin(fixture()).await;
+        let member_second = fixture.second_session(&fixture.member).await;
+        let owner_second = fixture.second_session(&fixture.owner).await;
+        let cases = [
+            (&member_second, fixture.storage_path()),
+            (&owner_second, fixture.storage_path()),
+            (&owner_second, fixture.members_path()),
+        ];
+
+        for (session, path) in &cases {
+            assert_refused(
+                &fixture.get(session, path).await,
+                Status::Unauthorized,
+                "NotAuthenticated",
+                "second session, no device",
+            );
+        }
+
+        for (user, session, seed) in [
+            (&fixture.member, &member_second, MEMBER_SECOND_DEVICE_SEED),
+            (&fixture.owner, &owner_second, OWNER_SECOND_DEVICE_SEED),
+        ] {
+            fixture
+                .harness
+                .new_e2ee_device(user, &session.id, seed)
+                .await;
+        }
+        for (session, path) in &cases {
+            assert_miss(
+                &fixture.get(session, path).await,
+                "second session, its device outside the group",
+            );
+        }
+
+        // The first sessions still read
+        fixture.reading(&fixture.member_session).await;
+        let members = fixture
+            .get(&fixture.owner_session, &fixture.members_path())
+            .await;
+        assert_eq!(members.0, Status::Ok, "{:?}", members);
     }
 
     fn counters(used: i64, reserved: i64, extra_bytes: i64) -> ProtectedChannelStorage {

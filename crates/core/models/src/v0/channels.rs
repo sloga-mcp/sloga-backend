@@ -1107,7 +1107,8 @@ auto_derived!(
     pub struct ProtectedStorageMember {
         /// Uploader, seated or not
         pub user_id: String,
-        /// Bytes of their files, uploads under way included
+        /// Bytes of their files in sent messages; uploads under way are not
+        /// counted
         pub bytes: i64,
     }
 
@@ -1117,6 +1118,13 @@ auto_derived!(
     pub struct ResponseProtectedStorageMembers {
         /// Largest first, ties by user id; at most 100
         pub members: Vec<ProtectedStorageMember>,
+        /// `true` when the server left out rows it could not trust, so the
+        /// list is not complete; absent otherwise
+        #[cfg_attr(
+            feature = "serde",
+            serde(default, skip_serializing_if = "Option::is_none")
+        )]
+        pub partial: Option<bool>,
     }
 );
 
@@ -1314,6 +1322,7 @@ mod protected_dto_tests {
         for example in [
             r#"{"members":[{"user_id":"01JA00000000000000000USERA","bytes":400},{"user_id":"01JA00000000000000000USERB","bytes":1}]}"#,
             r#"{"members":[]}"#,
+            r#"{"members":[{"user_id":"01JA00000000000000000USERA","bytes":400}],"partial":true}"#,
         ] {
             let parsed: ResponseProtectedStorageMembers = serde_json::from_str(example).unwrap();
             assert_eq!(serde_json::to_string(&parsed).unwrap(), example);

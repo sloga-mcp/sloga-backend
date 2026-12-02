@@ -36,7 +36,7 @@ use crate::{
 use super::{
     check_egress, check_quota, check_reservable, check_share_pct, claim_ids, egress_fits,
     is_corrupt, mark_page, recount_window, releases, single_delete_verdict, timestamp_millis,
-    AbstractProtectedChannelBlobs, Release, RECOUNT_ATTEMPTS,
+    uploader_list, AbstractProtectedChannelBlobs, Release, UploaderSum, RECOUNT_ATTEMPTS,
 };
 
 static BLOBS: &str = "protected_channel_blobs";
@@ -45,6 +45,15 @@ static EGRESS: &str = "protected_channel_egress";
 
 /// How long one call keeps retrying its transaction
 const TRANSACTION_RETRY_BUDGET: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// How long the owner's list may run on the server (`maxTimeMS`). It reads
+/// one channel's `Attached` rows through a channel index and groups them, so
+/// a healthy database answers in milliseconds even for a channel with
+/// 100,000 files; past this something is wrong (an index missing, a server
+/// in trouble), and the route answers `InternalError` (the client shows no
+/// list, only its failed state) rather than keep a server thread busy.
+/// Crate-visible for the test that reads it back from the profiler.
+pub(crate) const BY_UPLOADER_MAX_TIME: std::time::Duration = std::time::Duration::from_secs(2);
 
 /// Backstop on whole-transaction attempts inside the budget
 const MAX_TRANSACTION_ATTEMPTS: u32 = 100;
@@ -451,21 +460,48 @@ async fn uploader_live_bytes(
     }
 }
 
-/// `uploader_live_bytes` of every uploader of the channel, the largest
-/// `limit` (positive) of them. The server groups; an uploader that is not a
-/// string is nobody's. Crate-visible for the explain test.
-pub(crate) fn uploader_bytes_pipeline(channel_id: &str, limit: i64) -> Result<Vec<Document>> {
-    let live = live_states()?;
+/// The owner's list (design 7.7.16): the channel's `Attached` rows only,
+/// summed per uploader by the server. A row is countable when its uploader
+/// is a string and its size an integer `>= 0`; the others are counted apart
+/// (`skipped`) and add nothing. Leaving out, order and cut are
+/// `uploader_list`'s, as in the Reference driver. Crate-visible for the
+/// explain test.
+pub(crate) fn uploader_bytes_pipeline(channel_id: &str) -> Result<Vec<Document>> {
+    let attached = enum_bson(&ProtectedBlobState::Attached)?;
+    let countable = doc! { "$and": [
+        { "$eq": [{ "$type": "$uploader_user_id" }, "string"] },
+        { "$in": [{ "$type": "$size" }, ["int", "long"]] },
+        { "$gte": ["$size", 0_i32] },
+    ] };
     Ok(vec![
-        doc! { "$match": {
-            "channel_id": channel_id,
-            "uploader_user_id": { "$type": "string" },
-            "state": { "$in": live },
+        doc! { "$match": { "channel_id": channel_id, "state": attached } },
+        doc! { "$group": {
+            "_id": "$uploader_user_id",
+            "total": { "$sum": { "$cond": [countable.clone(), "$size", 0_i32] } },
+            "counted": { "$sum": { "$cond": [countable.clone(), 1_i32, 0_i32] } },
+            "skipped": { "$sum": { "$cond": [countable, 0_i32, 1_i32] } },
         } },
-        doc! { "$group": { "_id": "$uploader_user_id", "total": { "$sum": "$size" } } },
-        doc! { "$sort": { "total": -1_i32, "_id": 1_i32 } },
-        doc! { "$limit": limit },
     ])
+}
+
+/// A count read back from a `$sum`; anything else is none
+fn bson_count(value: Option<&Bson>) -> u64 {
+    u64::try_from(bson_i64(value)).unwrap_or(0)
+}
+
+/// The owner's list's answer to a failed read: past `BY_UPLOADER_MAX_TIME`
+/// (`MaxTimeMSExpired`, code 50) `InternalError`, anything else the usual
+/// database error
+fn by_uploader_error(channel_id: &str, error: mongodb::error::Error) -> revolt_result::Error {
+    let timed_out = matches!(
+        error.kind.as_ref(),
+        mongodb::error::ErrorKind::Command(command) if command.code == 50
+    );
+    if timed_out {
+        log::warn!("PROTECTED_STORAGE_MEMBERS_TIMEOUT channel={channel_id}");
+        return create_error!(InternalError);
+    }
+    create_database_error!("aggregate", BLOBS)
 }
 
 /// The true counters of a channel from its live rows
@@ -1300,31 +1336,33 @@ impl AbstractProtectedChannelBlobs for MongoDb {
         &self,
         channel_id: &str,
         limit: i64,
-    ) -> Result<Vec<(String, i64)>> {
+    ) -> Result<(Vec<(String, i64)>, u64)> {
         if limit <= 0 {
-            return Ok(Vec::new());
+            return Ok((Vec::new(), 0));
         }
+        let fail = |error: mongodb::error::Error| by_uploader_error(channel_id, error);
         let mut cursor = self
             .col::<Document>(BLOBS)
-            .aggregate(uploader_bytes_pipeline(channel_id, limit)?)
+            .aggregate(uploader_bytes_pipeline(channel_id)?)
+            .max_time(BY_UPLOADER_MAX_TIME)
             .await
-            .map_err(|_| create_database_error!("aggregate", BLOBS))?;
+            .map_err(fail)?;
 
-        let mut rows = Vec::new();
-        while cursor
-            .advance()
-            .await
-            .map_err(|_| create_database_error!("aggregate", BLOBS))?
-        {
-            let row = cursor
-                .deserialize_current()
-                .map_err(|_| create_database_error!("aggregate", BLOBS))?;
-            let user_id = row
-                .get_str("_id")
-                .map_err(|_| create_database_error!("aggregate", BLOBS))?;
-            rows.push((user_id.to_string(), bson_i64(row.get("total"))));
+        let mut sums = Vec::new();
+        while cursor.advance().await.map_err(fail)? {
+            let row = cursor.deserialize_current().map_err(fail)?;
+            let user_id = match row.get("_id") {
+                Some(Bson::String(user_id)) => Some(user_id.clone()),
+                _ => None,
+            };
+            sums.push(UploaderSum {
+                user_id,
+                total: bson_i64(row.get("total")),
+                counted: bson_count(row.get("counted")),
+                skipped: bson_count(row.get("skipped")),
+            });
         }
-        Ok(rows)
+        Ok(uploader_list(sums, limit))
     }
 
     async fn add_protected_channel_egress(

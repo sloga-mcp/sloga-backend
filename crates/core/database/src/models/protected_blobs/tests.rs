@@ -2127,57 +2127,78 @@ async fn storage_channels_page_walks_every_channel_once() {
     });
 }
 
-/// Per uploader exactly what the share check of a reservation counts:
-/// `Reserved`, `Uploaded`, `Attached` and held rows of this channel, no
-/// `Deleted` row and no other channel
+/// The owner's list counts sent files only (B5-FR, owner: "Yes, sent files
+/// only"): `Attached` rows, held ones included; never `Reserved`, `Uploaded`
+/// or `Deleted`, and never another channel. The share check of a
+/// reservation still counts every live row: it refuses by what it counted,
+/// which is more than the list shows wherever an upload is under way.
 #[tokio::test]
-async fn storage_by_uploader_is_what_the_share_check_counts() {
+async fn storage_by_uploader_counts_sent_files_only() {
     database_test!(|db| async move {
         const USER_C: &str = "01USERC0000000000000000000";
+        const USER_D: &str = "01USERD0000000000000000000";
         let db = &db;
-        assert!(db
-            .fetch_protected_storage_by_uploader(CHANNEL, 100)
-            .await
-            .unwrap()
-            .is_empty());
+        assert_eq!(
+            db.fetch_protected_storage_by_uploader(CHANNEL, 100)
+                .await
+                .unwrap(),
+            (vec![], 0)
+        );
 
+        // USER_A: sent 35, one upload under way of 100
+        attached(db, blob(CHANNEL, USER_A, DEVICE_1, 35), "message-a1").await;
+        reserved(db, blob(CHANNEL, USER_A, DEVICE_1, 100)).await;
+        // USER_B: sent 30 and 5 held, uploads under way of 10 and 20
         reserved(db, blob(CHANNEL, USER_B, DEVICE_1, 10)).await;
         uploaded(db, blob(CHANNEL, USER_B, DEVICE_2, 20)).await;
-        attached(db, blob(CHANNEL, USER_B, DEVICE_1, 30), "message").await;
-        let held = uploaded(db, blob(CHANNEL, USER_B, DEVICE_1, 5)).await;
+        attached(db, blob(CHANNEL, USER_B, DEVICE_1, 30), "message-b1").await;
+        let held = attached(db, blob(CHANNEL, USER_B, DEVICE_1, 5), "message-b2").await;
         set_held(db, &held).await;
-        // The same bytes as USER_B, so the id decides
-        uploaded(db, blob(CHANNEL, USER_A, DEVICE_1, 65)).await;
-        uploaded(db, blob(CHANNEL, USER_C, DEVICE_1, 66)).await;
-        let gone = [
+        // USER_C: sent 36
+        attached(db, blob(CHANNEL, USER_C, DEVICE_1, 36), "message-c1").await;
+        // USER_D: nothing sent, uploads under way only
+        reserved(db, blob(CHANNEL, USER_D, DEVICE_1, 7)).await;
+        uploaded(db, blob(CHANNEL, USER_D, DEVICE_1, 8)).await;
+        // Deleted, whatever they were before
+        attached(db, blob(CHANNEL, USER_A, DEVICE_1, 500), "message-gone").await;
+        db.mark_protected_blobs_deleted_for_messages(
+            &["message-gone".to_string()],
+            ProtectedBlobDeletedReason::MessageGone,
+        )
+        .await
+        .unwrap();
+        let orphans = [
             reserved(db, blob(CHANNEL, USER_A, DEVICE_1, 500)).await,
             uploaded(db, blob(CHANNEL, USER_A, DEVICE_1, 500)).await,
         ];
-        for id in &gone {
+        for id in &orphans {
             db.mark_protected_blob_deleted(id, ProtectedBlobDeletedReason::Orphan)
                 .await
                 .unwrap();
         }
-        uploaded(db, blob(OTHER_CHANNEL, USER_A, DEVICE_1, 1_000)).await;
+        // Another channel
+        attached(db, blob(OTHER_CHANNEL, USER_A, DEVICE_1, 1_000), "message-o1").await;
+        reserved(db, blob(OTHER_CHANNEL, USER_A, DEVICE_1, 2_000)).await;
 
         // The storage counters are not what is read
         corrupt_storage(db, CHANNEL, Some(9_999)).await;
-        let totals = db
-            .fetch_protected_storage_by_uploader(CHANNEL, 100)
-            .await
-            .unwrap();
         assert_eq!(
-            totals,
-            vec![
-                (USER_C.to_string(), 66),
-                (USER_A.to_string(), 65),
-                (USER_B.to_string(), 65),
-            ]
+            db.fetch_protected_storage_by_uploader(CHANNEL, 100)
+                .await
+                .unwrap(),
+            (
+                vec![
+                    (USER_C.to_string(), 36),
+                    (USER_A.to_string(), 35),
+                    (USER_B.to_string(), 35),
+                ],
+                0
+            )
         );
 
         // One percent of LOTS is 10,000: the share refusal names what it
-        // counted
-        for (user_id, bytes) in &totals {
+        // counted, the uploads under way included
+        for (user_id, live) in [(USER_A, 135), (USER_B, 65), (USER_C, 36), (USER_D, 15)] {
             let error = db
                 .insert_protected_blob_reserved(
                     &blob(CHANNEL, user_id, DEVICE_1, 10_000),
@@ -2186,21 +2207,22 @@ async fn storage_by_uploader_is_what_the_share_check_counts() {
                 )
                 .await
                 .unwrap_err();
-            assert!(is_share_full(&error, *bytes, 10_000), "{error:?}");
+            assert!(is_share_full(&error, live, 10_000), "{user_id}: {error:?}");
         }
 
         assert_eq!(
             db.fetch_protected_storage_by_uploader(OTHER_CHANNEL, 100)
                 .await
                 .unwrap(),
-            vec![(USER_A.to_string(), 1_000)]
+            (vec![(USER_A.to_string(), 1_000)], 0)
         );
         for limit in [0, -1] {
-            assert!(db
-                .fetch_protected_storage_by_uploader(CHANNEL, limit)
-                .await
-                .unwrap()
-                .is_empty());
+            assert_eq!(
+                db.fetch_protected_storage_by_uploader(CHANNEL, limit)
+                    .await
+                    .unwrap(),
+                (vec![], 0)
+            );
         }
     });
 }
@@ -2210,10 +2232,11 @@ async fn storage_by_uploader_is_what_the_share_check_counts() {
 async fn storage_by_uploader_is_cut_at_the_limit() {
     database_test!(|db| async move {
         let user = |n: usize| format!("01UPLOADER{n:016}");
-        // 100 to 104 hold two bytes, the rest one; inserted out of order
+        // 100 to 104 hold two bytes, the rest one; sent out of order
         for n in (0..105_usize).map(|n| (n * 2) % 105) {
             let size = if n >= 100 { 2 } else { 1 };
-            reserved(&db, blob(CHANNEL, &user(n), DEVICE_1, size)).await;
+            let message_id = format!("message-{n}");
+            attached(&db, blob(CHANNEL, &user(n), DEVICE_1, size), &message_id).await;
         }
 
         let all: Vec<(String, i64)> = (100..105_usize)
@@ -2226,42 +2249,154 @@ async fn storage_by_uploader_is_cut_at_the_limit() {
                 db.fetch_protected_storage_by_uploader(CHANNEL, limit as i64)
                     .await
                     .unwrap(),
-                expected,
+                (expected, 0),
                 "limit {limit}"
             );
         }
     });
 }
 
-/// Mongo: rows the share check cannot read stay out of the way: a size that
-/// is no number counts as nothing, an uploader that is no string is nobody's.
-/// And the read is served by an index that starts with the channel.
+/// A sent row that cannot be true is never served and never fails the list:
+/// it is left out and counted. So is an uploader whose total reaches 2^53,
+/// where the client could no longer read it exactly; one byte below is
+/// served.
+#[tokio::test]
+async fn storage_by_uploader_skips_and_counts_corrupt_rows() {
+    use super::ops::SERVABLE_TOTAL;
+
+    database_test!(|db| async move {
+        const USER_C: &str = "01USERC0000000000000000000";
+        const USER_D: &str = "01USERD0000000000000000000";
+        const USER_E: &str = "01USERE0000000000000000000";
+        let db = &db;
+        assert_eq!(SERVABLE_TOTAL, 9_007_199_254_740_992);
+        // An `Attached` row written as given, its counters untouched
+        let sent_raw = |user_id: &str, size: i64| {
+            let mut row = blob(CHANNEL, user_id, DEVICE_1, 1);
+            row.size = size;
+            row.state = ProtectedBlobState::Attached;
+            row.message_id = Some(format!("message-{}", row.id));
+            row
+        };
+
+        // The real sends first: the share check of a reservation would
+        // refuse them once the raw rows below are there
+        attached(db, blob(CHANNEL, USER_A, DEVICE_1, 10), "message-a1").await;
+        attached(db, blob(CHANNEL, USER_C, DEVICE_1, 1), "message-c1").await;
+        // USER_A: 10 sent, and a row of a negative size beside it
+        put_row(db, &sent_raw(USER_A, -5)).await;
+        // USER_B: one byte under the cap, served
+        put_row(db, &sent_raw(USER_B, SERVABLE_TOTAL - 1)).await;
+        // USER_C: exactly the cap, with the byte sent above
+        put_row(db, &sent_raw(USER_C, SERVABLE_TOTAL - 1)).await;
+        // USER_D: past what an i64 holds
+        put_row(db, &sent_raw(USER_D, i64::MAX)).await;
+        put_row(db, &sent_raw(USER_D, i64::MAX)).await;
+        // USER_E: nothing countable at all
+        put_row(db, &sent_raw(USER_E, -1)).await;
+
+        assert_eq!(
+            db.fetch_protected_storage_by_uploader(CHANNEL, 100)
+                .await
+                .unwrap(),
+            (
+                vec![
+                    (USER_B.to_string(), SERVABLE_TOTAL - 1),
+                    (USER_A.to_string(), 10),
+                ],
+                // A's and E's rows, C's and D's totals
+                4
+            )
+        );
+        // The skips are counted whatever the cut
+        assert_eq!(
+            db.fetch_protected_storage_by_uploader(CHANNEL, 1)
+                .await
+                .unwrap(),
+            (vec![(USER_B.to_string(), SERVABLE_TOTAL - 1)], 4)
+        );
+    });
+}
+
+/// The one place both drivers' lists are made: what is left out, what is
+/// counted, the order and the cut
+#[test]
+fn uploader_list_leaves_out_and_counts() {
+    use super::ops::{uploader_list, UploaderSum, SERVABLE_TOTAL};
+
+    let sum = |user_id: Option<&str>, total: i64, counted: u64, skipped: u64| UploaderSum {
+        user_id: user_id.map(str::to_string),
+        total,
+        counted,
+        skipped,
+    };
+    let sums = || {
+        vec![
+            sum(Some("b"), 5, 1, 0),
+            sum(Some("a"), 5, 2, 1),
+            sum(Some("c"), 7, 1, 0),
+            sum(Some("big"), SERVABLE_TOTAL, 1, 0),
+            sum(Some("max"), SERVABLE_TOTAL - 1, 1, 0),
+            sum(Some("negative"), -1, 1, 0),
+            sum(Some("bad rows only"), 0, 0, 2),
+            sum(None, 0, 0, 3),
+        ]
+    };
+    let all = vec![
+        ("max".to_string(), SERVABLE_TOTAL - 1),
+        ("c".to_string(), 7),
+        ("a".to_string(), 5),
+        ("b".to_string(), 5),
+    ];
+    // 1 + 2 + 3 rows, the totals of "big" and "negative"
+    assert_eq!(uploader_list(sums(), 100), (all.clone(), 8));
+    assert_eq!(uploader_list(sums(), 2), (all[..2].to_vec(), 8));
+    assert_eq!(uploader_list(sums(), 0), (vec![], 8));
+    assert_eq!(uploader_list(sums(), -1), (vec![], 8));
+    assert_eq!(uploader_list(vec![], 100), (vec![], 0));
+    // A zero total from rows that counted is listed
+    assert_eq!(
+        uploader_list(vec![sum(Some("z"), 0, 1, 0)], 100),
+        (vec![("z".to_string(), 0)], 0)
+    );
+}
+
+/// Every scan of an explained `winningPlan`: `COLLSCAN`, or
+/// `<stage>:<index name>` for an index scan
+#[cfg(feature = "mongodb")]
+fn winning_scans(value: &bson::Bson, winning: bool, out: &mut Vec<String>) {
+    match value {
+        bson::Bson::Document(document) => {
+            if let (true, Ok(stage)) = (winning, document.get_str("stage")) {
+                if stage.ends_with("SCAN") {
+                    match document.get_str("indexName") {
+                        Ok(index) => out.push(format!("{stage}:{index}")),
+                        Err(_) => out.push(stage.to_string()),
+                    }
+                }
+            }
+            for (key, value) in document {
+                winning_scans(value, winning || key == "winningPlan", out);
+            }
+        }
+        bson::Bson::Array(values) => {
+            for value in values {
+                winning_scans(value, winning, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Mongo: the read is served by an index that starts with the channel, and
+/// never by a collection scan. Explained first, before any other assertion,
+/// so a pipeline that lost its channel filter fails HERE. Then the rows the
+/// server cannot count: a size that is no number and an uploader that is no
+/// string add nothing and are counted.
 #[cfg(feature = "mongodb")]
 #[tokio::test]
 async fn storage_by_uploader_reads_the_channels_index() {
     use super::ops::mongodb::uploader_bytes_pipeline;
-
-    /// Every `stage` and `indexName` under a `winningPlan`
-    fn plan_names(value: &bson::Bson, winning: bool, out: &mut Vec<String>) {
-        match value {
-            bson::Bson::Document(document) => {
-                for (key, value) in document {
-                    if let (true, bson::Bson::String(name)) =
-                        (winning && (key == "stage" || key == "indexName"), value)
-                    {
-                        out.push(name.clone());
-                    }
-                    plan_names(value, winning || key == "winningPlan", out);
-                }
-            }
-            bson::Bson::Array(values) => {
-                for value in values {
-                    plan_names(value, winning, out);
-                }
-            }
-            _ => {}
-        }
-    }
 
     database_test!(|db| async move {
         db.migrate_database().await.expect("schema");
@@ -2270,15 +2405,49 @@ async fn storage_by_uploader_reads_the_channels_index() {
             return;
         };
         for n in 0..20_usize {
-            reserved(&db, blob(CHANNEL, USER_A, DEVICE_1, 1)).await;
-            reserved(&db, blob(&format!("01CHANNEL{n:017}"), USER_B, DEVICE_1, 1)).await;
+            let here = format!("message-here-{n}");
+            let there = format!("message-there-{n}");
+            attached(&db, blob(CHANNEL, USER_A, DEVICE_1, 1), &here).await;
+            let channel = format!("01CHANNEL{n:017}");
+            attached(&db, blob(&channel, USER_B, DEVICE_1, 1), &there).await;
         }
+
+        let explained = mongo
+            .db()
+            .run_command(doc! {
+                "explain": {
+                    "aggregate": "protected_channel_blobs",
+                    "pipeline": uploader_bytes_pipeline(CHANNEL).unwrap(),
+                    "cursor": {},
+                },
+                "verbosity": "queryPlanner",
+            })
+            .await
+            .expect("explain");
+        let mut scans = Vec::new();
+        winning_scans(&bson::Bson::Document(explained.clone()), false, &mut scans);
+        assert!(!scans.is_empty(), "no scan in the winning plan: {explained}");
+        // A collection scan, or an index without the channel first (the
+        // sweep's `state` index), is what a pipeline without the channel in
+        // its `$match` gets
+        assert!(
+            scans
+                .iter()
+                .all(|scan| scan.starts_with("IXSCAN:protected_channel_blobs_channel_")),
+            "no-COLLSCAN: the read must scan only an index that starts with the channel, \
+             scanned {scans:?}"
+        );
+
         let blobs = mongo.col::<bson::Document>("protected_channel_blobs");
-        for spoil in [
+        for (n, spoil) in [
             doc! { "$set": { "size": "ten" } },
             doc! { "$set": { "uploader_user_id": 5_i32 } },
-        ] {
-            let id = reserved(&db, blob(CHANNEL, USER_A, DEVICE_1, 100)).await;
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let message_id = format!("message-spoiled-{n}");
+            let id = attached(&db, blob(CHANNEL, USER_A, DEVICE_1, 100), &message_id).await;
             let spoiled = blobs.update_one(doc! { "_id": &id }, spoil).await.unwrap();
             assert_eq!(spoiled.modified_count, 1);
         }
@@ -2286,30 +2455,63 @@ async fn storage_by_uploader_reads_the_channels_index() {
             db.fetch_protected_storage_by_uploader(CHANNEL, 100)
                 .await
                 .unwrap(),
-            vec![(USER_A.to_string(), 20)]
+            (vec![(USER_A.to_string(), 20)], 2)
         );
+    });
+}
 
-        let explained = mongo
-            .db()
-            .run_command(doc! {
-                "explain": {
-                    "aggregate": "protected_channel_blobs",
-                    "pipeline": uploader_bytes_pipeline(CHANNEL, 100).unwrap(),
-                    "cursor": {},
-                },
-                "verbosity": "queryPlanner",
-            })
-            .await
-            .expect("explain");
-        let mut plan = Vec::new();
-        plan_names(&bson::Bson::Document(explained), false, &mut plan);
-        eprintln!("explain by uploader: {plan:?}");
+/// Mongo: the list's aggregate reaches the server with its time limit. Read
+/// back from the database profiler, so it is the command as sent, not the
+/// constant.
+#[cfg(feature = "mongodb")]
+#[tokio::test]
+async fn storage_by_uploader_sends_its_time_limit() {
+    use super::ops::mongodb::BY_UPLOADER_MAX_TIME;
+
+    database_test!(|db| async move {
+        let Database::MongoDb(mongo) = &db else {
+            eprintln!("NOTE storage_by_uploader_sends_its_time_limit: Mongo only");
+            return;
+        };
+        let limit = BY_UPLOADER_MAX_TIME;
         assert!(
-            plan.iter()
-                .any(|name| name.starts_with("protected_channel_blobs_channel_")),
-            "{plan:?}"
+            limit > std::time::Duration::ZERO && limit <= std::time::Duration::from_secs(10),
+            "{limit:?}"
         );
-        assert!(!plan.iter().any(|name| name == "COLLSCAN"), "{plan:?}");
+        attached(&db, blob(CHANNEL, USER_A, DEVICE_1, 1), "message").await;
+
+        mongo
+            .db()
+            .run_command(doc! { "profile": 2_i32 })
+            .await
+            .expect("profiler on");
+        let read = db.fetch_protected_storage_by_uploader(CHANNEL, 100).await;
+        mongo
+            .db()
+            .run_command(doc! { "profile": 0_i32 })
+            .await
+            .expect("profiler off");
+        assert_eq!(read.unwrap(), (vec![(USER_A.to_string(), 1)], 0));
+
+        let profiled = mongo
+            .db()
+            .collection::<bson::Document>("system.profile")
+            .find_one(doc! { "command.aggregate": "protected_channel_blobs" })
+            .await
+            .expect("the profile")
+            .expect("the list's aggregate in the profile");
+        let sent = profiled
+            .get_document("command")
+            .ok()
+            .and_then(|command| command.get("maxTimeMS"))
+            .cloned();
+        let expected = i64::try_from(limit.as_millis()).unwrap();
+        let sent_ms = match sent {
+            Some(bson::Bson::Int32(ms)) => Some(i64::from(ms)),
+            Some(bson::Bson::Int64(ms)) => Some(ms),
+            _ => None,
+        };
+        assert_eq!(sent_ms, Some(expected), "maxTimeMS as sent: {profiled}");
     });
 }
 
