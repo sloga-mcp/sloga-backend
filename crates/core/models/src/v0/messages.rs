@@ -147,6 +147,14 @@ auto_derived_partial!(
         #[serde(skip_serializing_if = "Option::is_none")]
         pub encrypted: Option<EncryptedPayload>,
 
+        /// Timed (disappearing) message state: when the server deletes it.
+        ///
+        /// Server-set only, from the send's `ephemeral.ttl_s` and the
+        /// server's clock, and only in a 1:1 direct message. Absent on every
+        /// other message and on a server that has no timed messages.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        pub ephemeral: Option<MessageEphemeral>,
+
         /// Bitfield of message flags
         ///
         /// https://docs.rs/revolt-models/latest/revolt_models/v0/enum.MessageFlags.html
@@ -158,6 +166,38 @@ auto_derived_partial!(
     },
     "PartialMessage"
 );
+
+/// Shortest timer a timed message may carry, in seconds
+pub const EPHEMERAL_TTL_MIN_S: u32 = 5;
+
+/// Longest timer a timed message may carry, in seconds
+pub const EPHEMERAL_TTL_MAX_S: u32 = 3600;
+
+auto_derived!(
+    /// Timed (disappearing) message state on a stored message
+    pub struct MessageEphemeral {
+        /// When the server deletes the message (send time on the server's
+        /// clock plus the requested timer)
+        pub expires_at: Timestamp,
+    }
+
+    /// Timer requested for a message being sent (1:1 direct messages only)
+    ///
+    /// Unknown fields are refused, so a future mode sent to this server is
+    /// never silently treated as a plain timer.
+    #[cfg_attr(feature = "serde", serde(deny_unknown_fields))]
+    pub struct DataMessageEphemeral {
+        /// Seconds until the server deletes the message, `5..=3600`
+        pub ttl_s: u32,
+    }
+);
+
+impl DataMessageEphemeral {
+    /// Whether `ttl_s` is within `EPHEMERAL_TTL_MIN_S..=EPHEMERAL_TTL_MAX_S`
+    pub fn ttl_is_valid(&self) -> bool {
+        (EPHEMERAL_TTL_MIN_S..=EPHEMERAL_TTL_MAX_S).contains(&self.ttl_s)
+    }
+}
 
 auto_derived!(
     /// End-to-end encrypted payload of a protected-channel message
@@ -412,6 +452,14 @@ auto_derived!(
         /// Required on a protected channel and refused everywhere else.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub encrypted: Option<EncryptedPayload>,
+
+        /// Make this a timed message the server deletes after `ttl_s`
+        ///
+        /// A user's message in a 1:1 direct message only; refused in groups,
+        /// server and protected channels, saved messages, scheduled sends,
+        /// and from bots, webhooks and masquerades.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub ephemeral: Option<DataMessageEphemeral>,
 
         /// Bitfield of message flags
         ///
@@ -930,6 +978,9 @@ impl PushNotification {
             forwarded: None,
             crosspost: None,
             encrypted: None,
+            // A protected-channel message is never a timed one (the send
+            // allowlist and the stored-shape check both refuse it)
+            ephemeral: None,
             flags: msg.flags,
         }
     }
@@ -1833,5 +1884,100 @@ mod component_tests {
         assert!(
             ActionRow::validate_structure(&rows(vec![vec![select("s", &["x", "x"])]])).is_err()
         );
+    }
+}
+
+#[cfg(test)]
+mod ephemeral_wire_tests {
+    use iso8601_timestamp::Timestamp;
+
+    use super::{
+        DataMessageEphemeral, DataMessageSend, Message, MessageEphemeral, EPHEMERAL_TTL_MAX_S,
+        EPHEMERAL_TTL_MIN_S,
+    };
+
+    fn send(body: serde_json::Value) -> Result<DataMessageSend, serde_json::Error> {
+        serde_json::from_value(body)
+    }
+
+    /// The timer is optional, and a send without it parses as before
+    #[test]
+    fn a_send_without_a_timer_parses_and_one_with_it_carries_it() {
+        let plain = send(serde_json::json!({ "content": "hi" })).unwrap();
+        assert_eq!(plain.ephemeral, None);
+
+        let timed = send(serde_json::json!({ "content": "hi", "ephemeral": { "ttl_s": 60 } }))
+            .unwrap();
+        assert_eq!(timed.ephemeral, Some(DataMessageEphemeral { ttl_s: 60 }));
+
+        let serialized = serde_json::to_value(&plain).unwrap();
+        assert!(
+            serialized.get("ephemeral").is_none(),
+            "an absent timer is not serialized: {serialized}"
+        );
+    }
+
+    /// Only `ttl_s` is accepted: a client cannot send a deadline, and a
+    /// future field is refused rather than dropped
+    #[test]
+    fn the_timer_refuses_any_other_field() {
+        for body in [
+            serde_json::json!({ "content": "hi", "ephemeral": { "ttl_s": 60, "expires_at": "2099-01-01T00:00:00.000Z" } }),
+            serde_json::json!({ "content": "hi", "ephemeral": { "expires_at": "2099-01-01T00:00:00.000Z" } }),
+            serde_json::json!({ "content": "hi", "ephemeral": { "ttl_s": 60, "view_once": true } }),
+            serde_json::json!({ "content": "hi", "ephemeral": {} }),
+            serde_json::json!({ "content": "hi", "ephemeral": { "ttl_s": -5 } }),
+        ] {
+            assert!(send(body.clone()).is_err(), "accepted {body}");
+        }
+    }
+
+    /// `5..=3600` exactly
+    #[test]
+    fn ttl_bounds() {
+        assert_eq!((EPHEMERAL_TTL_MIN_S, EPHEMERAL_TTL_MAX_S), (5, 3600));
+        for (ttl_s, valid) in [
+            (0, false),
+            (4, false),
+            (5, true),
+            (60, true),
+            (3600, true),
+            (3601, false),
+            (u32::MAX, false),
+        ] {
+            assert_eq!(
+                DataMessageEphemeral { ttl_s }.ttl_is_valid(),
+                valid,
+                "ttl_s {ttl_s}"
+            );
+        }
+    }
+
+    /// The message carries the deadline as an ISO timestamp when set, and
+    /// a message stored before the field existed reads as `None`
+    #[test]
+    fn the_message_deadline_is_iso_and_optional() {
+        let old: Message = serde_json::from_value(serde_json::json!({
+            "_id": "01JA00000000000000000MSG01",
+            "channel": "01JA00000000000000000CHAN1",
+            "author": "01JA00000000000000000USER1",
+            "content": "hi"
+        }))
+        .unwrap();
+        assert_eq!(old.ephemeral, None);
+        assert!(serde_json::to_value(&old).unwrap().get("ephemeral").is_none());
+
+        let expires_at = Timestamp::parse("2026-12-02T12:01:00.000Z").unwrap();
+        let timed = Message {
+            ephemeral: Some(MessageEphemeral { expires_at }),
+            ..old
+        };
+        let value = serde_json::to_value(&timed).unwrap();
+        assert_eq!(
+            value["ephemeral"],
+            serde_json::json!({ "expires_at": "2026-12-02T12:01:00.000Z" })
+        );
+        let back: Message = serde_json::from_value(value).unwrap();
+        assert_eq!(back, timed);
     }
 }

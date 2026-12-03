@@ -118,6 +118,24 @@ pub async fn message_send(
         .await?;
     }
 
+    // A timed message (1:1 DMs only, and only while the
+    // `features.ephemeral_dm` kill switch is on; a protected channel's
+    // allowlist above already refused the field). After the SendMessage check, so the answer
+    // tells a caller nothing about a channel they cannot send in, and before
+    // slowmode, the nonce and every file claim. `create_from_api` checks
+    // again for every other caller. The sender is the session's user; the
+    // deadline is computed there from the server clock alone.
+    revolt_database::validate_ephemeral_send(
+        config().await.features.ephemeral_dm,
+        &channel,
+        Some(revolt_database::EphemeralSender {
+            user_id: &user.id,
+            is_bot: user.bot.is_some(),
+        }),
+        &data,
+        false,
+    )?;
+
     // An encrypted-only account or group takes no plain message, and every
     // message this route stores in a direct message or group is plain.
     // Refused here, after the SendMessage check and before slowmode, the
@@ -394,8 +412,8 @@ pub mod test {
     use revolt_config::config;
     use revolt_database::{events::client::EventV1, Bot};
     use revolt_database::{
-        iso8601_timestamp::Timestamp, DmGuard, MessageFilter, MessageQuery, MessageTimePeriod,
-        RelationshipStatus, Report, Session, User, SYSTEM_USER_ID,
+        iso8601_timestamp::Timestamp, DmGuard, MessageExpiryState, MessageFilter, MessageQuery,
+        MessageTimePeriod, RelationshipStatus, Report, Session, User, SYSTEM_USER_ID,
     };
     use revolt_database::{
         util::{idempotency::IdempotencyKey, reference::Reference},
@@ -522,6 +540,7 @@ pub mod test {
                 components: None,
                 sticker_ids: None,
                 encrypted: None,
+                ephemeral: None,
                 flags: None,
             },
             v0::MessageAuthor::User(&user.clone().into(&harness.db, Some(&user)).await),
@@ -565,6 +584,7 @@ pub mod test {
                 components: None,
                 sticker_ids: None,
                 encrypted: None,
+                ephemeral: None,
                 flags: None,
             },
             v0::MessageAuthor::User(&user.clone().into(&harness.db, Some(&user)).await),
@@ -617,6 +637,7 @@ pub mod test {
                 components: None,
                 sticker_ids: None,
                 encrypted: None,
+                ephemeral: None,
                 flags: None,
             },
             v0::MessageAuthor::User(&user.clone().into(&harness.db, Some(&user)).await),
@@ -670,6 +691,7 @@ pub mod test {
                 components: None,
                 sticker_ids: None,
                 encrypted: None,
+                ephemeral: None,
                 flags: None,
             },
             v0::MessageAuthor::User(&user.clone().into(&harness.db, Some(&user)).await),
@@ -724,6 +746,7 @@ pub mod test {
                 components: None,
                 sticker_ids: None,
                 encrypted: None,
+                ephemeral: None,
                 flags: None,
             },
             v0::MessageAuthor::User(&user.clone().into(&harness.db, Some(&user)).await),
@@ -764,6 +787,7 @@ pub mod test {
                 components: None,
                 sticker_ids: None,
                 encrypted: None,
+                ephemeral: None,
                 flags: None,
             },
             v0::MessageAuthor::User(&user.clone().into(&harness.db, Some(&user)).await),
@@ -798,6 +822,7 @@ pub mod test {
                 components: None,
                 sticker_ids: None,
                 encrypted: None,
+                ephemeral: None,
                 flags: None,
             },
             v0::MessageAuthor::User(&user.clone().into(&harness.db, Some(&user)).await),
@@ -855,6 +880,7 @@ pub mod test {
                 components: None,
                 sticker_ids: None,
                 encrypted: None,
+                ephemeral: None,
                 flags: None,
             },
             v0::MessageAuthor::User(
@@ -903,6 +929,7 @@ pub mod test {
                 components: None,
                 sticker_ids: None,
                 encrypted: None,
+                ephemeral: None,
                 flags: None,
             },
             v0::MessageAuthor::User(
@@ -976,6 +1003,7 @@ pub mod test {
                 components: None,
                 sticker_ids: None,
                 encrypted: None,
+                ephemeral: None,
                 flags: None,
             },
             v0::MessageAuthor::User(
@@ -1084,6 +1112,7 @@ pub mod test {
             components: None,
             sticker_ids: None,
             encrypted: None,
+            ephemeral: None,
             flags: None,
         }
     }
@@ -2199,6 +2228,311 @@ pub mod test {
 
         assert_eq!(e2ee_messages_in(&harness, dm.id()).await, 2);
         assert_eq!(e2ee_messages_in(&harness, group.id()).await, 1);
+    }
+
+    // Timed (disappearing) messages: 1:1 DMs only, deadline from the
+    // server clock, an expiry row per message, never set by a client.
+
+    /// POST `body` to `/channels/{channel_id}/messages` as `session`
+    async fn post_send(
+        harness: &TestHarness,
+        session: &Session,
+        channel_id: &str,
+        body: serde_json::Value,
+    ) -> (Status, serde_json::Value) {
+        let response = harness
+            .client
+            .post(format!("/channels/{channel_id}/messages"))
+            .header(Header::new("x-session-token", session.token.to_string()))
+            .header(ContentType::JSON)
+            .body(body.to_string())
+            .dispatch()
+            .await;
+        let status = response.status();
+        let body = response
+            .into_json::<serde_json::Value>()
+            .await
+            .unwrap_or_default();
+        (status, body)
+    }
+
+    fn timed_body(ttl_s: u32) -> serde_json::Value {
+        json!({ "content": "timed", "ephemeral": { "ttl_s": ttl_s } })
+    }
+
+    fn assert_ephemeral_refused(answer: &(Status, serde_json::Value), reason: &str, case: &str) {
+        assert_eq!(answer.0, Status::BadRequest, "{case}: {}", answer.1);
+        assert_eq!(answer.1["type"], "FailedValidation", "{case}: {}", answer.1);
+        assert_eq!(answer.1["error"], reason, "{case}: {}", answer.1);
+    }
+
+    /// Two users who may DM (a shared server) and their DM
+    async fn dm_pair(harness: &TestHarness) -> (Session, User, User, String) {
+        let (_, session, sender) = harness.new_user().await;
+        let (_, _, peer) = harness.new_user().await;
+        share_server(harness, &[&sender, &peer]).await;
+        let dm = new_dm(harness, &sender, &peer).await;
+        (session, sender, peer, dm)
+    }
+
+    /// Accepted in a 1:1 DM: the answer, the stored row and the live
+    /// `Message` event carry the same server-clock deadline, and the expiry
+    /// row matches the message
+    #[test]
+    fn ephemeral_send_in_a_dm_is_stored_with_its_expiry() {
+        crate::util::test::rt().block_on(ephemeral_send_in_a_dm_is_stored_with_its_expiry_case())
+    }
+
+    async fn ephemeral_send_in_a_dm_is_stored_with_its_expiry_case() {
+        let mut harness = TestHarness::new().await;
+        let (session, _, _, dm) = dm_pair(&harness).await;
+
+        let before = Timestamp::now_utc();
+        let answer = post_send(&harness, &session, &dm, timed_body(30)).await;
+        assert_eq!(answer.0, Status::Ok, "{}", answer.1);
+        let message: v0::Message = serde_json::from_value(answer.1.clone()).expect("a message");
+        let expires_at = message
+            .ephemeral
+            .as_ref()
+            .expect("the answer carries the deadline")
+            .expires_at;
+        let low = before + revolt_database::iso8601_timestamp::Duration::seconds(30);
+        let high = low + revolt_database::iso8601_timestamp::Duration::seconds(2);
+        assert!(
+            low <= expires_at && expires_at <= high,
+            "{expires_at:?} outside [{low:?}, {high:?}]"
+        );
+        // The RESPONSE itself carries the deadline (a client deletes a
+        // timed send whose answer lacks it), as exactly
+        // `"ephemeral": { "expires_at": "<ISO>" }`
+        eprintln!("S2W1_RESPONSE_JSON {}", answer.1);
+        assert_eq!(
+            answer.1["ephemeral"],
+            json!({ "expires_at": expires_at.format().to_string() }),
+            "the response body: {}",
+            answer.1
+        );
+
+        let stored = harness.db.fetch_message(&message.id).await.expect("stored");
+        assert_eq!(
+            stored.ephemeral.map(|ephemeral| ephemeral.expires_at),
+            Some(expires_at)
+        );
+
+        let expiry = harness
+            .db
+            .fetch_message_expiry(&message.id)
+            .await
+            .expect("the expiry row");
+        assert_eq!(expiry.id, message.id);
+        assert_eq!(expiry.channel, dm);
+        assert_eq!(expiry.expires_at, expires_at);
+        assert_eq!(expiry.state, MessageExpiryState::Pending);
+
+        let event = harness
+            .wait_for_event(&dm, |event| match event {
+                EventV1::Message(live) => live.id == message.id,
+                _ => false,
+            })
+            .await;
+        // The live MessageCreate payload as clients receive it (JSON)
+        let live = serde_json::to_value(&event).expect("the event as JSON");
+        eprintln!("S2W1_EVENT_JSON {live}");
+        assert_eq!(live["type"], "Message", "{live}");
+        assert_eq!(live["_id"], json!(message.id), "{live}");
+        assert_eq!(
+            live["ephemeral"],
+            json!({ "expires_at": expires_at.format().to_string() }),
+            "the live event carries the deadline: {live}"
+        );
+        match event {
+            EventV1::Message(live) => assert_eq!(
+                live.ephemeral,
+                Some(v0::MessageEphemeral { expires_at }),
+                "the live event carries the deadline"
+            ),
+            _ => unreachable!(),
+        }
+    }
+
+    /// Refused at the route with the stated reason, and nothing stored:
+    /// out-of-range timers, a group DM, a server channel, saved messages,
+    /// a masquerade, and any client attempt to name the deadline itself
+    #[test]
+    fn ephemeral_send_refusals() {
+        crate::util::test::rt().block_on(ephemeral_send_refusals_case())
+    }
+
+    async fn ephemeral_send_refusals_case() {
+        let harness = TestHarness::new().await;
+        let (session, sender, peer, dm) = dm_pair(&harness).await;
+        let only_dms = "ephemeral messages are only available in direct messages";
+
+        for ttl_s in [4, 3601] {
+            assert_ephemeral_refused(
+                &post_send(&harness, &session, &dm, timed_body(ttl_s)).await,
+                "ephemeral.ttl_s must be between 5 and 3600",
+                &format!("ttl_s {ttl_s}"),
+            );
+        }
+        for ttl_s in [5, 3600] {
+            let answer = post_send(&harness, &session, &dm, timed_body(ttl_s)).await;
+            assert_eq!(answer.0, Status::Ok, "ttl_s {ttl_s}: {}", answer.1);
+        }
+        assert_eq!(dm_message_count(&harness, &dm).await, 2, "only the two in range");
+
+        assert_ephemeral_refused(
+            &post_send(
+                &harness,
+                &session,
+                &dm,
+                json!({ "content": "x", "masquerade": { "name": "someone" }, "ephemeral": { "ttl_s": 60 } }),
+            )
+            .await,
+            "ephemeral messages cannot use a masquerade",
+            "masquerade",
+        );
+
+        for body in [
+            json!({ "content": "x", "ephemeral": { "ttl_s": 60, "expires_at": "2099-01-01T00:00:00.000Z" } }),
+            json!({ "content": "x", "ephemeral": { "expires_at": "2099-01-01T00:00:00.000Z" } }),
+        ] {
+            let answer = post_send(&harness, &session, &dm, body.clone()).await;
+            assert_ne!(answer.0, Status::Ok, "a client deadline was accepted: {body}");
+        }
+        assert_eq!(dm_message_count(&harness, &dm).await, 2, "nothing more stored");
+
+        let group = Channel::Group {
+            id: ulid::Ulid::new().to_string(),
+            name: "group".to_string(),
+            owner: sender.id.clone(),
+            description: None,
+            recipients: vec![sender.id.clone(), peer.id.clone()],
+            icon: None,
+            last_message_id: None,
+            permissions: None,
+            nsfw: false,
+            spoiler: false,
+            voice: None,
+            e2ee_only: false,
+        };
+        harness.db.insert_channel(&group).await.expect("group");
+        assert_ephemeral_refused(
+            &post_send(&harness, &session, group.id(), timed_body(60)).await,
+            only_dms,
+            "group DM",
+        );
+
+        let (server, _) = harness.new_server(&sender).await;
+        let channel = harness.new_channel(&server).await;
+        assert_ephemeral_refused(
+            &post_send(&harness, &session, channel.id(), timed_body(60)).await,
+            only_dms,
+            "server channel",
+        );
+
+        let notes = Channel::SavedMessages {
+            id: ulid::Ulid::new().to_string(),
+            user: sender.id.clone(),
+        };
+        harness.db.insert_channel(&notes).await.expect("notes");
+        assert_ephemeral_refused(
+            &post_send(&harness, &session, notes.id(), timed_body(60)).await,
+            only_dms,
+            "saved messages",
+        );
+
+        for channel_id in [group.id(), channel.id(), notes.id()] {
+            assert_eq!(dm_message_count(&harness, channel_id).await, 0, "{channel_id}");
+        }
+
+        // A scheduled send refuses the timer before anything is stored
+        let response = harness
+            .client
+            .post(format!("/channels/{dm}/scheduled_messages"))
+            .header(Header::new("x-session-token", session.token.to_string()))
+            .header(ContentType::JSON)
+            .body(
+                json!({
+                    "content": "later",
+                    "ephemeral": { "ttl_s": 60 },
+                    "scheduled_at": Timestamp::now_utc()
+                        .duration_since(Timestamp::UNIX_EPOCH)
+                        .whole_milliseconds() as i64
+                        + 120_000
+                })
+                .to_string(),
+            )
+            .dispatch()
+            .await;
+        let status = response.status();
+        let body = response
+            .into_json::<serde_json::Value>()
+            .await
+            .unwrap_or_default();
+        assert_ephemeral_refused(
+            &(status, body),
+            "ephemeral messages cannot be scheduled",
+            "scheduled",
+        );
+        assert!(harness
+            .db
+            .fetch_scheduled_messages_by_author(&dm, &sender.id)
+            .await
+            .expect("scheduled rows")
+            .is_empty());
+    }
+
+    /// An edit can neither set nor clear the deadline: `DataEditMessage` has
+    /// no such field, so whatever a client sends under that name is ignored
+    #[test]
+    fn edit_cannot_set_or_clear_ephemeral() {
+        crate::util::test::rt().block_on(edit_cannot_set_or_clear_ephemeral_case())
+    }
+
+    async fn edit_cannot_set_or_clear_ephemeral_case() {
+        let harness = TestHarness::new().await;
+        let (session, _, _, dm) = dm_pair(&harness).await;
+
+        let timed = post_send(&harness, &session, &dm, timed_body(60)).await;
+        assert_eq!(timed.0, Status::Ok, "{}", timed.1);
+        let timed_id = timed.1["_id"].as_str().expect("an id").to_string();
+        let plain = post_send(&harness, &session, &dm, json!({ "content": "plain" })).await;
+        assert_eq!(plain.0, Status::Ok, "{}", plain.1);
+        let plain_id = plain.1["_id"].as_str().expect("an id").to_string();
+
+        let before_timed = harness.db.fetch_message(&timed_id).await.unwrap().ephemeral;
+        assert!(before_timed.is_some());
+
+        for (id, body) in [
+            (&timed_id, json!({ "content": "edited", "ephemeral": null })),
+            (&timed_id, json!({ "content": "edited", "ephemeral": { "expires_at": "2099-01-01T00:00:00.000Z" } })),
+            (&plain_id, json!({ "content": "edited", "ephemeral": { "expires_at": "2099-01-01T00:00:00.000Z" } })),
+            (&plain_id, json!({ "content": "edited", "ephemeral": { "ttl_s": 60 } })),
+        ] {
+            let response = harness
+                .client
+                .patch(format!("/channels/{dm}/messages/{id}"))
+                .header(Header::new("x-session-token", session.token.to_string()))
+                .header(ContentType::JSON)
+                .body(body.to_string())
+                .dispatch()
+                .await;
+            let status = response.status();
+            assert_eq!(status, Status::Ok, "edit {body}");
+        }
+
+        assert_eq!(
+            harness.db.fetch_message(&timed_id).await.unwrap().ephemeral,
+            before_timed,
+            "an edit never clears or moves the deadline"
+        );
+        assert_eq!(
+            harness.db.fetch_message(&plain_id).await.unwrap().ephemeral,
+            None,
+            "an edit never sets one"
+        );
+        assert!(harness.db.fetch_message_expiry(&plain_id).await.is_err());
     }
 }
 
@@ -3363,6 +3697,35 @@ mod protected_tests {
             Status::TooManyRequests,
             "InSlowmode",
             "the second accepted send",
+        );
+    }
+
+    /// A timer on a protected send is refused by the allowlist, by name
+    #[test]
+    fn protected_send_refuses_a_timer() {
+        crate::util::test::rt().block_on(Box::pin(protected_send_refuses_a_timer_case()))
+    }
+
+    async fn protected_send_refuses_a_timer_case() {
+        let f = fixture().await;
+        let h = &f.harness;
+        let channel_id = f.protected.channel.id();
+        let member = session_auth(&f.member_session);
+
+        let mut body = encrypted_send(f.member_device.encrypted_payload(&f.group));
+        body["ephemeral"] = json!({ "ttl_s": 60 });
+        assert_field(
+            &send(h, member.clone(), channel_id, &body, false).await,
+            "ephemeral",
+            "a timed protected send",
+        );
+
+        // The same payload without the timer is accepted, so the timer is
+        // what was refused
+        let body = encrypted_send(f.member_device.encrypted_payload(&f.group));
+        assert_sent(
+            &send(h, member, channel_id, &body, false).await,
+            "the same send without a timer",
         );
     }
 }

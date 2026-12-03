@@ -9,6 +9,7 @@ use crate::{
     E2EEBackup, E2EEBlob, E2EEEnvelope, E2EEIdentity, E2EEOneTimeKey, Emoji, EventRsvp,
     E2EERemovedDevice,
     EventRsvpKey, File, FileHash, HistoryWipeLease, Interaction, Invite, Member, MemberCompositeKey, Message,
+    MessageExpiry,
     MlsCommit, MlsGroup, MlsHistoryLink, MlsJoinIntent, MlsKeyPackage, PolicyChange, Poll,
     PollVote, RatelimitEvent, Referral, ReferralCode, ReminderSent, RemoteControlAuditEntry,
     ReminderSentKey, Report, Respect, ScheduledMessage, SeatList, Server, ServerBan, ServerBoost,
@@ -49,6 +50,8 @@ database_derived!(
         pub files: Arc<Mutex<HashMap<String, File>>>,
         pub upload_sessions: Arc<Mutex<HashMap<String, UploadSession>>>,
         pub messages: Arc<Mutex<HashMap<String, Message>>>,
+        /// Keyed by message id; its own lock, never held with another
+        pub message_expiries: Arc<Mutex<HashMap<String, MessageExpiry>>>,
         pub polls: Arc<Mutex<HashMap<String, Poll>>>,
         pub poll_votes: Arc<Mutex<HashMap<String, PollVote>>>,
         pub softres_sheets: Arc<Mutex<HashMap<String, SoftResSheet>>>,

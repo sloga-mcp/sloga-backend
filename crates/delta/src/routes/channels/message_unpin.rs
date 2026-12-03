@@ -130,6 +130,7 @@ mod test {
                 components: None,
                 sticker_ids: None,
                 encrypted: None,
+                ephemeral: None,
                 flags: None,
             },
             v0::MessageAuthor::User(&user.clone().into(&harness.db, Some(&user)).await),

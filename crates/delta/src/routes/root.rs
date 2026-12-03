@@ -501,6 +501,12 @@ pub struct RevoltFeatures {
     /// Passkeys. Always sent by a server that has them; a reader that finds
     /// it missing must treat every field as false
     pub passkeys: PasskeysFeature,
+    /// Whether this server stores and enforces timed (disappearing) messages
+    /// in 1:1 direct messages (`ephemeral` on send): the
+    /// `features.ephemeral_dm` kill switch, off by default. A reader that
+    /// finds it missing must treat it as false (an older server would ignore
+    /// the field and keep the message)
+    pub ephemeral_dm: bool,
 }
 
 /// # Limits For Users
@@ -789,6 +795,9 @@ pub fn root_config(config: Settings, passkeys_usable: bool) -> RevoltConfig {
             },
             prot,
             passkeys,
+            // The kill switch as configured: off, the send refuses every
+            // timer, and a client that reads false never offers one
+            ephemeral_dm: config.features.ephemeral_dm,
         },
         ws: config.hosts.events,
         app: config.hosts.app,
@@ -2363,6 +2372,24 @@ mod test {
                 passkeys_advert(true, &[ANDROID_ORIGIN], 25, 40).await,
                 passkeys_json(false, false, false, false)
             );
+        })
+    }
+
+    /// The advert is the kill switch's value: on in the test config, off
+    /// when the setting is off (an older server lacks the key, which a client
+    /// reads as unavailable)
+    #[test]
+    fn root_advertises_ephemeral_dm() {
+        crate::util::test::rt().block_on(async {
+            let config = revolt_config::config().await;
+            assert!(config.features.ephemeral_dm, "on in Revolt.test.toml");
+            let body = serde_json::to_value(super::root_config(config.clone(), false)).unwrap();
+            assert_eq!(body["features"]["ephemeral_dm"], serde_json::json!(true));
+
+            let mut off = config;
+            off.features.ephemeral_dm = false;
+            let body = serde_json::to_value(super::root_config(off, false)).unwrap();
+            assert_eq!(body["features"]["ephemeral_dm"], serde_json::json!(false));
         })
     }
 }

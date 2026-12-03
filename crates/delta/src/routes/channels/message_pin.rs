@@ -37,6 +37,15 @@ pub async fn message_pin(
 
     let mut message = msg.as_message_in_channel(db, channel.id()).await?;
 
+    // A timed message is never pinned: a pin would keep pointing at it
+    // after the server deletes it. Checked after the permission checks and
+    // the fetch, so a caller who could not pin learns nothing about it.
+    if message.ephemeral.is_some() {
+        return Err(create_error!(FailedValidation {
+            error: "ephemeral messages cannot be pinned".to_string()
+        }));
+    }
+
     if message.pinned.unwrap_or_default() {
         return Err(create_error!(AlreadyPinned));
     }
@@ -134,6 +143,7 @@ mod test {
                 components: None,
                 sticker_ids: None,
                 encrypted: None,
+                ephemeral: None,
                 flags: None,
             },
             v0::MessageAuthor::User(&user.clone().into(&harness.db, Some(&user)).await),
@@ -489,5 +499,101 @@ mod test {
         protect_under_stored_rows(&harness.db, parent.id()).await;
 
         assert_pinned_silently(&mut harness, &session.token, thread.id(), &stray.id).await;
+    }
+
+    /// A timed message in a DM cannot be pinned: the route's own
+    /// `FailedValidation`, the stored message unchanged and no system
+    /// message stored. A plain message in the same DM pins (positive
+    /// control: the refusal is the timer and nothing else).
+    ///
+    /// Control: the check removed → the timed pin answers 204.
+    #[test]
+    fn pin_of_a_timed_message_is_refused() {
+        crate::util::test::rt().block_on(pin_of_a_timed_message_is_refused_case())
+    }
+
+    async fn pin_of_a_timed_message_is_refused_case() {
+        use super::super::message_send::test::{e2ee_dm, e2ee_request};
+        use rocket::http::Method;
+        use serde_json::json;
+
+        let harness = TestHarness::new().await;
+        let (session, _, _, _, dm) = e2ee_dm(&harness).await;
+        let path = format!("/channels/{}/messages", dm.id());
+
+        let timed = e2ee_request(
+            &harness,
+            Method::Post,
+            &path,
+            &session,
+            Some(&json!({ "content": "timed", "ephemeral": { "ttl_s": 60 } })),
+        )
+        .await;
+        assert_eq!(timed.0, Status::Ok, "{}", timed.1);
+        let timed_id = timed.1["_id"].as_str().expect("an id").to_string();
+        let plain = e2ee_request(
+            &harness,
+            Method::Post,
+            &path,
+            &session,
+            Some(&json!({ "content": "plain" })),
+        )
+        .await;
+        assert_eq!(plain.0, Status::Ok, "{}", plain.1);
+        let plain_id = plain.1["_id"].as_str().expect("an id").to_string();
+
+        let before = harness.db.fetch_message(&timed_id).await.expect("stored");
+        assert!(before.ephemeral.is_some(), "precondition: a timed message");
+
+        let (status, body) = pin(&harness, &session.token, dm.id(), &timed_id).await;
+        assert_eq!(status, Status::BadRequest, "{}", body);
+        assert_eq!(body["type"], "FailedValidation", "{}", body);
+        assert_eq!(
+            body["error"], "ephemeral messages cannot be pinned",
+            "{}",
+            body
+        );
+        assert_eq!(
+            harness.db.fetch_message(&timed_id).await.expect("stored"),
+            before,
+            "the refused pin left the message unchanged"
+        );
+
+        let (status, body) = pin(&harness, &session.token, dm.id(), &plain_id).await;
+        assert_eq!(status, Status::NoContent, "{}", body);
+        assert_eq!(
+            harness
+                .db
+                .fetch_message(&plain_id)
+                .await
+                .expect("stored")
+                .pinned,
+            Some(true)
+        );
+
+        // Only the plain pin's system message was stored
+        let pinned: Vec<_> = harness
+            .db
+            .fetch_messages(MessageQuery {
+                limit: Some(50),
+                filter: MessageFilter {
+                    channel: Some(dm.id().to_string()),
+                    ..Default::default()
+                },
+                time_period: MessageTimePeriod::Absolute {
+                    before: None,
+                    after: None,
+                    sort: None,
+                },
+            })
+            .await
+            .expect("the DM's messages")
+            .into_iter()
+            .filter_map(|row| match row.system {
+                Some(revolt_database::SystemMessage::MessagePinned { id, .. }) => Some(id),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(pinned, vec![plain_id]);
     }
 }

@@ -221,6 +221,9 @@ pub async fn report_content(
     }
     let app = config.hosts.app.trim_end_matches('/');
 
+    // A reported timed message whose files the expiry task must keep
+    let mut timed_message: Option<String> = None;
+
     // Find the content and create a snapshot of it
     // Also retrieve any references to Files
     let (snapshots, files, object) = match &content {
@@ -303,6 +306,12 @@ pub async fn report_content(
             // alone, as for a deleted message.
             let mut files = vec![];
             if let Some(message) = row {
+                // Only the stored row says whether the message is timed; a
+                // snapshot alone never places a hold
+                if message.ephemeral.is_some() {
+                    timed_message = Some(message.id.clone());
+                }
+
                 if let Some((snapshot, message_files)) =
                     SnapshotContent::generate_from_message(db, message).await?
                 {
@@ -424,6 +433,25 @@ pub async fn report_content(
     };
 
     db.insert_report(&report).await?;
+
+    // A reported timed message is still deleted on schedule, so its sender
+    // does not learn of the report; the report keeps its copy above, and the
+    // hold keeps its files. The hold touches only the expiry row, which no
+    // client reads. Its outcome never changes the response: no row, a row
+    // already held, or a file release already under way answers false.
+    if let Some(message_id) = &timed_message {
+        match db.hold_message_expiry(message_id).await {
+            Ok(true) => {}
+            Ok(false) => log::debug!(
+                "Report {} of timed message {message_id}: expiry row not held (none, already held or releasing)",
+                report.id
+            ),
+            Err(error) => log::warn!(
+                "Report {} of timed message {message_id}: hold failed: {error:?}",
+                report.id
+            ),
+        }
+    }
 
     // The linked request, its audit entry and its received email. The
     // statement fields live only in its sealed blob.
@@ -1678,6 +1706,349 @@ mod takedown_test {
                     location_index: 0,
                     kind: UnresolvableKind::PrivateConversation,
                 }]
+            );
+        })
+    }
+}
+
+#[cfg(test)]
+mod timed_message_test {
+    //! Reports of timed (disappearing) messages: the report keeps a copy and
+    //! the files, the message still goes on schedule, the sender learns
+    //! nothing
+
+    use crate::{rocket, util::test::TestHarness};
+    use iso8601_timestamp::{Duration, Timestamp};
+    use revolt_database::{
+        ephemeral_deadline, events::client::EventV1, Channel, File, FileUsedFor, FileUsedForType,
+        Message, MessageEphemeral, MessageExpiry, MessageExpiryState, Metadata, Report, Session,
+        Snapshot, SnapshotContent, User,
+    };
+    use rocket::http::{ContentType, Header, Status};
+    use serde_json::json;
+    use ulid::Ulid;
+
+    const TIMED_TEXT: &str = "timed message text";
+
+    /// A DM between `a` and `b`
+    #[allow(clippy::disallowed_methods)] // fixtures are stored directly
+    async fn dm(harness: &TestHarness, a: &User, b: &User) -> String {
+        let id = Ulid::new().to_string();
+        harness
+            .db
+            .insert_channel(&Channel::DirectMessage {
+                id: id.clone(),
+                active: true,
+                recipients: vec![a.id.clone(), b.id.clone()],
+                last_message_id: None,
+            })
+            .await
+            .expect("dm");
+        id
+    }
+
+    /// A stored attachment of `message` uploaded by `uploader`
+    async fn attachment(harness: &TestHarness, message: &str, uploader: &User) -> File {
+        let file = File {
+            id: Ulid::new().to_string(),
+            tag: "attachments".to_string(),
+            filename: "image.png".to_string(),
+            hash: Some(format!("hash-{}", Ulid::new())),
+            // No upload time: a sub-millisecond one would not read back
+            // equal from MongoDB
+            uploaded_at: None,
+            uploader_id: Some(uploader.id.clone()),
+            used_for: Some(FileUsedFor {
+                object_type: FileUsedForType::Message,
+                id: message.to_string(),
+            }),
+            deleted: None,
+            reported: None,
+            metadata: Metadata::File,
+            content_type: "image/png".to_string(),
+            size: 1,
+            message_id: None,
+            user_id: None,
+            server_id: None,
+            object_id: None,
+        };
+        harness.db.insert_attachment(&file).await.expect("file");
+        file
+    }
+
+    /// A message from `author` in `channel` with one attachment, timed when
+    /// `timed` is set (the deadline an hour away, so no task takes it)
+    #[allow(clippy::disallowed_methods)] // fixtures are stored directly
+    async fn message(harness: &TestHarness, channel: &str, author: &User, timed: bool) -> Message {
+        let id = Ulid::new().to_string();
+        let file = attachment(harness, &id, author).await;
+        let message = Message {
+            id,
+            channel: channel.to_string(),
+            author: author.id.clone(),
+            content: Some(TIMED_TEXT.to_string()),
+            attachments: Some(vec![file]),
+            // Whole milliseconds, as a send stores it, so the row reads back
+            // equal on both drivers
+            ephemeral: timed.then(|| MessageEphemeral {
+                expires_at: ephemeral_deadline(Timestamp::now_utc(), 3600),
+            }),
+            ..Default::default()
+        };
+        harness.db.insert_message(&message).await.expect("message");
+        message
+    }
+
+    /// The expiry row a send writes beside a timed message
+    async fn expiry_row(harness: &TestHarness, message: &Message) {
+        harness
+            .db
+            .insert_message_expiry(&MessageExpiry {
+                id: message.id.clone(),
+                channel: message.channel.clone(),
+                expires_at: Timestamp::now_utc() + Duration::hours(1),
+                state: MessageExpiryState::Pending,
+                claimed_at: None,
+                keep_files: false,
+            })
+            .await
+            .expect("expiry row");
+    }
+
+    /// File a message report; the status and the body the reporter sees
+    async fn report(
+        harness: &TestHarness,
+        session: &Session,
+        message: &Message,
+    ) -> (Status, String) {
+        let response = harness
+            .client
+            .post("/safety/report")
+            .header(ContentType::JSON)
+            .header(Header::new("x-session-token", session.token.to_string()))
+            .body(
+                json!({
+                    "content": {
+                        "type": "Message",
+                        "id": message.id,
+                        "report_reason": "Harassment"
+                    },
+                    "message_snapshot": {
+                        "message": {
+                            "id": message.id,
+                            "channel": message.channel,
+                            "author": message.author,
+                            "content": TIMED_TEXT
+                        }
+                    }
+                })
+                .to_string(),
+            )
+            .dispatch()
+            .await;
+        let status = response.status();
+        (status, response.into_string().await.unwrap_or_default())
+    }
+
+    /// The report `reporter` filed about `message`, and its snapshots
+    async fn filed(
+        harness: &TestHarness,
+        reporter: &User,
+        message: &Message,
+    ) -> (Report, Vec<Snapshot>) {
+        let report = harness
+            .db
+            .fetch_reports(None)
+            .await
+            .expect("reports")
+            .into_iter()
+            .find(|report| {
+                report.author_id == reporter.id
+                    && serde_json::to_string(&report.content)
+                        .expect("json")
+                        .contains(&message.id)
+            })
+            .expect("report to be persisted");
+        let snapshots = harness
+            .db
+            .fetch_snapshots_by_report(&report.id)
+            .await
+            .expect("snapshots");
+        (report, snapshots)
+    }
+
+    /// The server's copy of the reported message in `snapshots`
+    fn server_copy<'a>(snapshots: &'a [Snapshot], message: &Message) -> &'a Message {
+        snapshots
+            .iter()
+            .find_map(|snapshot| match &snapshot.content {
+                SnapshotContent::Message { message: copy, .. } if copy.id == message.id => {
+                    Some(copy)
+                }
+                _ => None,
+            })
+            .expect("a server copy of the reported message")
+    }
+
+    /// Reporting a timed message stores the report with the message's text
+    /// and attachments, exactly as for an ordinary message, sets
+    /// `keep_files` on its expiry row and nothing else: the message row is
+    /// unchanged, no event names the message on the sender's or the DM's
+    /// topic, and the reporter gets the same answer as for an ordinary
+    /// message.
+    ///
+    /// Control: the hold call removed -> `keep_files` stays false.
+    #[test]
+    fn reporting_a_timed_message_keeps_its_copy_and_holds_its_files() {
+        crate::util::test::rt().block_on(async {
+            let mut harness = TestHarness::new().await;
+            let (_, session, reporter) = harness.new_user().await;
+            let (_, _, author) = harness.new_user().await;
+            let channel = dm(&harness, &reporter, &author).await;
+
+            let timed = message(&harness, &channel, &author, true).await;
+            expiry_row(&harness, &timed).await;
+            let ordinary = message(&harness, &channel, &author, false).await;
+
+            let timed_answer = report(&harness, &session, &timed).await;
+            assert_eq!(timed_answer.0, Status::NoContent, "{}", timed_answer.1);
+            let ordinary_answer = report(&harness, &session, &ordinary).await;
+            assert_eq!(
+                timed_answer, ordinary_answer,
+                "the reporter cannot tell a timed message from an ordinary one"
+            );
+
+            // The report's copy: text, attachment ids and metadata, as for
+            // an ordinary message
+            let (timed_report, timed_snapshots) = filed(&harness, &reporter, &timed).await;
+            let (_, ordinary_snapshots) = filed(&harness, &reporter, &ordinary).await;
+            assert_eq!(
+                timed_snapshots.len(),
+                2,
+                "the reporter's copy and the server's"
+            );
+            assert_eq!(ordinary_snapshots.len(), 2);
+            assert!(timed_snapshots.iter().any(|snapshot| matches!(
+                &snapshot.content,
+                SnapshotContent::ReporterMessage { message, .. }
+                    if message.id == timed.id && message.content == TIMED_TEXT
+            )));
+            let copy = server_copy(&timed_snapshots, &timed);
+            assert_eq!(copy.content.as_deref(), Some(TIMED_TEXT));
+            assert_eq!(copy.attachments, timed.attachments);
+            assert!(copy.ephemeral.is_some());
+            assert_eq!(
+                server_copy(&ordinary_snapshots, &ordinary).attachments,
+                ordinary.attachments
+            );
+
+            // Its file is marked reported, as an ordinary message's is
+            let file_id = &timed.attachments.as_ref().expect("attachments")[0].id;
+            let file = harness
+                .db
+                .fetch_attachment_by_id(file_id)
+                .await
+                .expect("file");
+            assert_eq!(file.reported, Some(true));
+
+            // The hold: files kept, the deletion still on schedule
+            let row = harness
+                .db
+                .fetch_message_expiry(&timed.id)
+                .await
+                .expect("the expiry row");
+            assert!(row.keep_files, "the report holds the files");
+            assert_eq!(row.state, MessageExpiryState::Pending);
+
+            // Nothing the sender can see: the message row as sent
+            assert_eq!(
+                harness.db.fetch_message(&timed.id).await.expect("message"),
+                timed
+            );
+
+            // ...and no event about it. The report's own event comes after
+            // the hold on one FIFO subscription, so anything published
+            // before it is buffered once it is seen.
+            let report_id = timed_report.id.clone();
+            harness
+                .wait_for_event("global", |event| {
+                    matches!(event, EventV1::ReportCreate(created) if created.id == report_id)
+                })
+                .await;
+            for topic in [channel.as_str(), author.id.as_str()] {
+                harness.assert_no_buffered_event(topic, |event| {
+                    serde_json::to_string(event)
+                        .expect("json")
+                        .contains(&timed.id)
+                });
+            }
+        })
+    }
+
+    /// Reporting an ordinary message places no hold, even with a stray
+    /// expiry row under its id: only the stored message's own timer counts.
+    ///
+    /// Control: the hold placed for every stored message -> `keep_files`
+    /// is set on the stray row.
+    #[test]
+    fn reporting_an_untimed_message_places_no_hold() {
+        crate::util::test::rt().block_on(async {
+            let harness = TestHarness::new().await;
+            let (_, session, reporter) = harness.new_user().await;
+            let (_, _, author) = harness.new_user().await;
+            let channel = dm(&harness, &reporter, &author).await;
+
+            let ordinary = message(&harness, &channel, &author, false).await;
+            expiry_row(&harness, &ordinary).await;
+
+            let (status, text) = report(&harness, &session, &ordinary).await;
+            assert_eq!(status, Status::NoContent, "{text}");
+            assert!(text.is_empty(), "{}", text);
+
+            let (_, snapshots) = filed(&harness, &reporter, &ordinary).await;
+            assert_eq!(snapshots.len(), 2);
+            assert_eq!(
+                server_copy(&snapshots, &ordinary).content.as_deref(),
+                Some(TIMED_TEXT)
+            );
+
+            let row = harness
+                .db
+                .fetch_message_expiry(&ordinary.id)
+                .await
+                .expect("the stray row");
+            assert!(!row.keep_files, "no hold for an untimed message");
+        })
+    }
+
+    /// A timed message whose expiry row is already gone (the task finished
+    /// it, or a send left none) is reported as usual: the failed hold does
+    /// not fail or change the answer, and no row is made.
+    ///
+    /// Control: a `false` hold answered with an error -> the report fails.
+    #[test]
+    fn reporting_a_timed_message_with_no_expiry_row_still_succeeds() {
+        crate::util::test::rt().block_on(async {
+            let harness = TestHarness::new().await;
+            let (_, session, reporter) = harness.new_user().await;
+            let (_, _, author) = harness.new_user().await;
+            let channel = dm(&harness, &reporter, &author).await;
+
+            let timed = message(&harness, &channel, &author, true).await;
+
+            let (status, text) = report(&harness, &session, &timed).await;
+            assert_eq!(status, Status::NoContent, "{text}");
+            assert!(text.is_empty(), "{}", text);
+
+            let (_, snapshots) = filed(&harness, &reporter, &timed).await;
+            assert_eq!(snapshots.len(), 2);
+            let copy = server_copy(&snapshots, &timed);
+            assert_eq!(copy.content.as_deref(), Some(TIMED_TEXT));
+            assert_eq!(copy.attachments, timed.attachments);
+
+            assert!(
+                harness.db.fetch_message_expiry(&timed.id).await.is_err(),
+                "a hold never creates a row"
             );
         })
     }

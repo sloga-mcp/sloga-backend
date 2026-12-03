@@ -852,6 +852,18 @@ impl crate::Message {
             forwarded: self.forwarded.map(|forwarded| forwarded.into_model(expiry)),
             crosspost: self.crosspost,
             encrypted: self.encrypted.map(Into::into),
+            ephemeral: self.ephemeral.map(Into::into),
+        }
+    }
+}
+
+/// Database to wire only. There is deliberately no wire-to-database
+/// conversion: the stored deadline is set by the send path alone, so no
+/// client value can reach it.
+impl From<crate::MessageEphemeral> for MessageEphemeral {
+    fn from(value: crate::MessageEphemeral) -> Self {
+        MessageEphemeral {
+            expires_at: value.expires_at,
         }
     }
 }
@@ -949,6 +961,7 @@ impl crate::PartialMessage {
                 .map(|forwarded| forwarded.into_model(expiry)),
             crosspost: value.crosspost,
             encrypted: value.encrypted.map(Into::into),
+            ephemeral: value.ephemeral.map(Into::into),
         }
     }
 }

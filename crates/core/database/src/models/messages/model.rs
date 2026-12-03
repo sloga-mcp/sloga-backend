@@ -22,7 +22,8 @@ use crate::{
         idempotency::IdempotencyKey,
         permissions::DatabasePermissionQuery,
     },
-    AttachmentExpiry, Channel, Database, Emoji, File, MessageInteraction, User, AMQP,
+    AttachmentExpiry, Channel, Database, Emoji, File, MessageExpiry, MessageExpiryState,
+    MessageInteraction, User, AMQP,
 };
 
 #[cfg(feature = "tasks")]
@@ -141,9 +142,143 @@ auto_derived_partial!(
         /// the client message id that the AAD binds.
         #[serde(skip_serializing_if = "Option::is_none", default)]
         pub encrypted: Option<EncryptedPayload>,
+
+        /// Timed (disappearing) message state. Server-set only, by
+        /// `create_from_api_with_id` from the send's `ephemeral.ttl_s` and
+        /// the server clock, in a 1:1 direct message, together with its
+        /// `message_expiries` row. No route copies a client value into it:
+        /// `DataEditMessage` has no such field, `FieldsMessage` cannot clear
+        /// it, and nothing converts a wire message back into this type.
+        #[serde(skip_serializing_if = "Option::is_none", default)]
+        pub ephemeral: Option<MessageEphemeral>,
     },
     "PartialMessage"
 );
+
+auto_derived!(
+    /// Timed (disappearing) message state on a stored message
+    pub struct MessageEphemeral {
+        /// When the expiry task deletes the message
+        pub expires_at: Timestamp,
+    }
+);
+
+/// Who is sending, as the timed-message check sees it: `None` is a webhook
+/// or the system
+pub struct EphemeralSender<'a> {
+    /// The sending user's id
+    pub user_id: &'a str,
+    /// Whether that user is a bot
+    pub is_bot: bool,
+}
+
+/// A timed message's deadline: `now + ttl_s`, rounded UP to a whole
+/// millisecond. MongoDB stores a timestamp as Int64 milliseconds, so the
+/// rounding makes the value the send returns, the stored message and its
+/// expiry row identical on both drivers, and rounding up never shortens the
+/// requested timer.
+pub fn ephemeral_deadline(now: Timestamp, ttl_s: u32) -> Timestamp {
+    let exact = now + iso8601_timestamp::Duration::seconds(i64::from(ttl_s));
+    let nanos = exact.duration_since(Timestamp::UNIX_EPOCH).whole_nanoseconds();
+    let millis = nanos.div_euclid(1_000_000) + i128::from(nanos.rem_euclid(1_000_000) != 0);
+    Timestamp::UNIX_EPOCH + iso8601_timestamp::Duration::milliseconds(millis as i64)
+}
+
+/// After a failed send of a timed message: delete its expiry row only when
+/// `fetch_message` answers `NotFound`. A stored message (the insert landed
+/// after all) or a failed read keeps the row. Returns whether it deleted.
+pub(crate) async fn release_expiry_after_failed_send(db: &Database, id: &str) -> bool {
+    match db.fetch_message(id).await {
+        Err(error) if matches!(error.error_type, ErrorType::NotFound) => {
+            match db.delete_message_expiry(id).await {
+                Ok(()) => true,
+                Err(cleanup) => {
+                    revolt_config::capture_error(&cleanup);
+                    false
+                }
+            }
+        }
+        _ => false,
+    }
+}
+
+fn ephemeral_refused(reason: &str) -> revolt_result::Error {
+    create_error!(FailedValidation {
+        error: reason.to_string()
+    })
+}
+
+/// Refusal of a timed message (`data.ephemeral`) anywhere but a user's own
+/// 1:1 direct message, and everywhere while `enabled` (the
+/// `features.ephemeral_dm` kill switch) is off. `Ok` when the send asks for
+/// no timer.
+///
+/// A protected channel never gets here with a timer: its allowlist
+/// ([`validate_protected_send`]) refuses the field first, as
+/// `ProtectedFieldRefused { field: "ephemeral" }`.
+///
+/// Called by the send route (before slowmode and every claim) and again by
+/// `create_from_api_with_id`, which every send path goes through; there
+/// `scheduled` is true for the scheduled-message daemon's delivery.
+pub fn validate_ephemeral_send(
+    enabled: bool,
+    channel: &Channel,
+    sender: Option<EphemeralSender<'_>>,
+    data: &DataMessageSend,
+    scheduled: bool,
+) -> Result<()> {
+    let Some(ephemeral) = &data.ephemeral else {
+        return Ok(());
+    };
+
+    if !enabled {
+        return Err(ephemeral_refused("ephemeral messages are not enabled"));
+    }
+
+    if !ephemeral.ttl_is_valid() {
+        return Err(ephemeral_refused(&format!(
+            "ephemeral.ttl_s must be between {} and {}",
+            v0::EPHEMERAL_TTL_MIN_S,
+            v0::EPHEMERAL_TTL_MAX_S
+        )));
+    }
+
+    let sender = match sender {
+        Some(sender) if !sender.is_bot => sender,
+        _ => {
+            return Err(ephemeral_refused(
+                "ephemeral messages can only be sent by users",
+            ))
+        }
+    };
+
+    if data.masquerade.is_some() {
+        return Err(ephemeral_refused(
+            "ephemeral messages cannot use a masquerade",
+        ));
+    }
+
+    if data.interactions.is_some() || data.components.is_some() {
+        return Err(ephemeral_refused(
+            "ephemeral messages cannot carry interactions or components",
+        ));
+    }
+
+    if scheduled {
+        return Err(ephemeral_refused("ephemeral messages cannot be scheduled"));
+    }
+
+    match channel {
+        Channel::DirectMessage { recipients, .. }
+            if recipients.iter().any(|id| id == sender.user_id) =>
+        {
+            Ok(())
+        }
+        _ => Err(ephemeral_refused(
+            "ephemeral messages are only available in direct messages",
+        )),
+    }
+}
 
 auto_derived!(
     /// Encrypted body of a protected-channel message (design 2.6)
@@ -357,6 +492,7 @@ pub fn validate_protected_send(
         ("interactions", data.interactions.is_some()),
         ("components", data.components.is_some()),
         ("sticker_ids", data.sticker_ids.is_some()),
+        ("ephemeral", data.ephemeral.is_some()),
         ("flags", !is_allowed_protected_flags(data.flags)),
     ];
 
@@ -678,6 +814,7 @@ impl Default for Message {
             forwarded: None,
             crosspost: None,
             encrypted: None,
+            ephemeral: None,
         }
     }
 }
@@ -771,6 +908,24 @@ impl Message {
             &data,
             resolved_attachments.is_some(),
         )?;
+
+        // Timed messages (1:1 DMs only), before the nonce or any attachment
+        // is claimed. `resolved_attachments` is the scheduled daemon's
+        // delivery, which never takes a timer.
+        validate_ephemeral_send(
+            config.features.ephemeral_dm,
+            &channel,
+            match &author {
+                MessageAuthor::User(user) => Some(EphemeralSender {
+                    user_id: &user.id,
+                    is_bot: user.bot.is_some(),
+                }),
+                MessageAuthor::Webhook(_) | MessageAuthor::System { .. } => None,
+            },
+            &data,
+            resolved_attachments.is_some(),
+        )?;
+        let ephemeral_ttl_s = data.ephemeral.as_ref().map(|ephemeral| ephemeral.ttl_s);
 
         // A repeated cid on a protected send gets `DuplicateNonce`, the same
         // answer as the drivers' unique index (design 3.10); the plaintext
@@ -1129,8 +1284,30 @@ impl Message {
         // Pass-through nonce value for clients
         message.nonce = Some(idempotency.into_key());
 
-        // Send the message
-        message
+        // A timed message: the deadline from the server clock only, and its
+        // expiry row written BEFORE the message. An expiry whose message was
+        // never stored is harmless (the expiry task finds nothing to
+        // delete); a stored message without one would never be deleted.
+        if let Some(ttl_s) = ephemeral_ttl_s {
+            let expires_at = ephemeral_deadline(Timestamp::now_utc(), ttl_s);
+            db.insert_message_expiry(&MessageExpiry {
+                id: message.id.clone(),
+                channel: message.channel.clone(),
+                expires_at,
+                state: MessageExpiryState::Pending,
+                claimed_at: None,
+                keep_files: false,
+            })
+            .await?;
+            message.ephemeral = Some(MessageEphemeral { expires_at });
+        }
+
+        // Send the message. On an error a timed message's expiry row is
+        // removed only when a read proves the message absent: a write that
+        // reported failure may still have landed, and a stored timed message
+        // must never lose its row. A row kept here for a message that is in
+        // fact missing is dropped by the expiry task after its grace period.
+        if let Err(error) = message
             .send_with_ack_author(
                 db,
                 amqp,
@@ -1141,7 +1318,14 @@ impl Message {
                 generate_embeds,
                 ack_author,
             )
-            .await?;
+            .await
+        {
+            if message.ephemeral.is_some() {
+                release_expiry_after_failed_send(db, &message.id).await;
+            }
+
+            return Err(error);
+        }
 
         Ok(message)
     }
@@ -1209,6 +1393,7 @@ impl Message {
             ("softres", self.softres.is_some()),
             ("forwarded", self.forwarded.is_some()),
             ("crosspost", self.crosspost.is_some()),
+            ("ephemeral", self.ephemeral.is_some()),
             ("flags", !is_allowed_protected_flags(self.flags)),
         ];
 
@@ -1458,10 +1643,17 @@ impl Message {
     /// is exhaustive, so a new message field has to be sorted into one list
     /// or the other before this compiles. On any row, `encrypted` itself is
     /// refused: it is written once, at insert, where the driver checks the
-    /// stored shape against the channel; an update would bypass that.
+    /// stored shape against the channel; an update would bypass that. The
+    /// same holds for `ephemeral` (a timed message's deadline): written once
+    /// by the send path together with its expiry row, so no update may set,
+    /// move or clear it.
     fn validate_encrypted_update(&self, partial: &PartialMessage) -> Result<()> {
         if partial.encrypted.is_some() {
             return Err(protected_field_refused("encrypted"));
+        }
+
+        if partial.ephemeral.is_some() {
+            return Err(protected_field_refused("ephemeral"));
         }
 
         if self.encrypted.is_none() {
@@ -1496,6 +1688,7 @@ impl Message {
             crosspost,
             flags,
             encrypted,
+            ephemeral,
         } = partial;
 
         let present = [
@@ -1523,6 +1716,7 @@ impl Message {
             ("crosspost", crosspost.is_some()),
             ("flags", flags.is_some()),
             ("encrypted", encrypted.is_some()),
+            ("ephemeral", ephemeral.is_some()),
         ];
 
         if let Some((field, _)) = present.iter().find(|(_, is_present)| *is_present) {
@@ -2165,22 +2359,42 @@ impl Message {
         }
     }
 
-    /// Delete a message
+    /// Delete a message, marking its attachments (and its forward
+    /// snapshot's attachment copies) deleted
     pub async fn delete(self, db: &Database) -> Result<()> {
-        let mut file_ids: Vec<String> = self
-            .attachments
-            .map(|files| files.iter().map(|file| file.id.to_string()).collect())
-            .unwrap_or_default();
+        self.delete_with(db, true).await
+    }
 
-        // Forward snapshots own their (freshly-minted) attachment copies —
-        // they die with the forwarding message. Hash refcounting keeps the
-        // underlying object alive for the original.
-        if let Some(forwarded) = &self.forwarded {
-            file_ids.extend(forwarded.attachments.iter().map(|file| file.id.to_string()));
-        }
+    /// Delete a message exactly as [`Message::delete`] does, except that
+    /// its attachments are left alone. For a caller that decides about the
+    /// files itself: the timed-message expiry task hides them (deleted and
+    /// reported) under a report hold, and otherwise marks them deleted, in
+    /// both cases BEFORE this (the release only once its claim has entered
+    /// `Releasing`), so a crash cannot orphan them.
+    pub async fn delete_keeping_files(self, db: &Database) -> Result<()> {
+        self.delete_with(db, false).await
+    }
 
-        if !file_ids.is_empty() {
-            db.mark_attachments_as_deleted(&file_ids).await?;
+    /// The one delete path; `release_files` decides whether the
+    /// attachments are marked deleted
+    async fn delete_with(self, db: &Database, release_files: bool) -> Result<()> {
+        if release_files {
+            let mut file_ids: Vec<String> = self
+                .attachments
+                .as_ref()
+                .map(|files| files.iter().map(|file| file.id.to_string()).collect())
+                .unwrap_or_default();
+
+            // Forward snapshots own their (freshly-minted) attachment copies —
+            // they die with the forwarding message. Hash refcounting keeps the
+            // underlying object alive for the original.
+            if let Some(forwarded) = &self.forwarded {
+                file_ids.extend(forwarded.attachments.iter().map(|file| file.id.to_string()));
+            }
+
+            if !file_ids.is_empty() {
+                db.mark_attachments_as_deleted(&file_ids).await?;
+            }
         }
 
         // Cascade: a poll message takes its poll (and ballots) with it, so
@@ -4891,5 +5105,616 @@ mod e2ee_only_backstop_tests {
                 "{channel:?}"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod ephemeral_tests {
+    use super::*;
+    use crate::MessageExpiryState;
+
+    const ONLY_DMS: &str = "ephemeral messages are only available in direct messages";
+    const ONLY_USERS: &str = "ephemeral messages can only be sent by users";
+
+    fn data(body: serde_json::Value) -> DataMessageSend {
+        serde_json::from_value(body).expect("a send body")
+    }
+
+    fn timed(ttl_s: u32) -> DataMessageSend {
+        data(serde_json::json!({ "content": "timed", "ephemeral": { "ttl_s": ttl_s } }))
+    }
+
+    fn new_user() -> User {
+        User {
+            id: Ulid::new().to_string(),
+            username: "author".to_string(),
+            discriminator: "0001".to_string(),
+            ..Default::default()
+        }
+    }
+
+    #[allow(clippy::disallowed_methods)]
+    async fn dm(db: &Database, a: &str, b: &str) -> Channel {
+        let channel = Channel::DirectMessage {
+            id: Ulid::new().to_string(),
+            active: true,
+            recipients: vec![a.to_string(), b.to_string()],
+            last_message_id: None,
+        };
+        db.insert_channel(&channel).await.unwrap();
+        channel
+    }
+
+    #[allow(clippy::disallowed_methods)]
+    async fn group(db: &Database, a: &str, b: &str) -> Channel {
+        let channel = Channel::Group {
+            id: Ulid::new().to_string(),
+            name: "group".to_string(),
+            owner: a.to_string(),
+            description: None,
+            recipients: vec![a.to_string(), b.to_string()],
+            icon: None,
+            last_message_id: None,
+            permissions: None,
+            nsfw: false,
+            spoiler: false,
+            voice: None,
+            e2ee_only: false,
+        };
+        db.insert_channel(&channel).await.unwrap();
+        channel
+    }
+
+    fn server_channel() -> Channel {
+        serde_json::from_value(serde_json::json!({
+            "channel_type": "TextChannel",
+            "_id": Ulid::new().to_string(),
+            "server": Ulid::new().to_string(),
+            "name": "general",
+        }))
+        .expect("a text channel")
+    }
+
+    /// Send through `create_from_api_with_id` under a known id, so a refusal
+    /// can be checked for leaving no message and no expiry row behind
+    #[allow(clippy::too_many_arguments)]
+    async fn send_as(
+        db: &Database,
+        channel: &Channel,
+        author: MessageAuthor<'_>,
+        user: Option<v0::User>,
+        body: DataMessageSend,
+        id: &str,
+        resolved: Option<Vec<File>>,
+    ) -> Result<Message> {
+        Message::create_from_api_with_id(
+            db,
+            None,
+            channel.clone(),
+            body,
+            author,
+            user,
+            None,
+            // The configured limits of an ordinary account
+            new_user().limits().await,
+            IdempotencyKey::unchecked_from_string(Ulid::new().to_string()),
+            false,
+            false,
+            Some(id.to_string()),
+            resolved,
+            false,
+        )
+        .await
+    }
+
+    async fn send_user(
+        db: &Database,
+        channel: &Channel,
+        author: &v0::User,
+        body: DataMessageSend,
+        id: &str,
+    ) -> Result<Message> {
+        send_as(
+            db,
+            channel,
+            MessageAuthor::User(author),
+            Some(author.clone()),
+            body,
+            id,
+            None,
+        )
+        .await
+    }
+
+    fn assert_refused(result: Result<Message>, reason: &str, case: &str) {
+        match result {
+            Err(error) => match error.error_type {
+                ErrorType::FailedValidation { error } => {
+                    assert_eq!(error, reason, "{case}")
+                }
+                other => panic!("{case}: refused with {other:?}, not FailedValidation"),
+            },
+            Ok(message) => panic!("{case}: accepted as {}", message.id),
+        }
+    }
+
+    async fn assert_nothing_stored(db: &Database, id: &str, case: &str) {
+        assert!(db.fetch_message(id).await.is_err(), "{case}: a message was stored");
+        assert!(
+            db.fetch_message_expiry(id).await.is_err(),
+            "{case}: an expiry row was stored"
+        );
+    }
+
+    /// A user's timed message in their DM is stored with a deadline from the
+    /// server clock, and its expiry row carries the same id, channel and
+    /// deadline. A plain message in the same DM gets neither.
+    #[tokio::test]
+    async fn a_timed_dm_message_stores_its_deadline_and_expiry_row() {
+        database_test!(|db| async move {
+            let author = new_user();
+            let model = author.clone().into_self(true).await;
+            let channel = dm(&db, &author.id, &Ulid::new().to_string()).await;
+
+            let before = Timestamp::now_utc();
+            let id = Ulid::new().to_string();
+            let sent = send_user(&db, &channel, &model, timed(60), &id)
+                .await
+                .expect("a timed DM message");
+
+            let stored = db.fetch_message(&id).await.unwrap();
+            let expires_at = stored.ephemeral.as_ref().expect("a deadline").expires_at;
+            let low = before + iso8601_timestamp::Duration::seconds(60);
+            let high = low + iso8601_timestamp::Duration::seconds(2);
+            assert!(
+                low <= expires_at && expires_at <= high,
+                "{expires_at:?} outside [{low:?}, {high:?}]"
+            );
+            assert_eq!(sent.ephemeral, stored.ephemeral, "the returned message carries it");
+
+            let expiry = db.fetch_message_expiry(&id).await.expect("its expiry row");
+            assert_eq!(
+                expiry,
+                MessageExpiry {
+                    id: id.clone(),
+                    channel: channel.id().to_string(),
+                    expires_at,
+                    state: MessageExpiryState::Pending,
+                    claimed_at: None,
+                    keep_files: false,
+                }
+            );
+
+            let wire = stored.into_model(None, None, AttachmentExpiry::none());
+            assert_eq!(
+                wire.ephemeral,
+                Some(v0::MessageEphemeral { expires_at }),
+                "the wire message carries the deadline"
+            );
+
+            let plain_id = Ulid::new().to_string();
+            send_user(
+                &db,
+                &channel,
+                &model,
+                data(serde_json::json!({ "content": "plain" })),
+                &plain_id,
+            )
+            .await
+            .expect("a plain DM message");
+            assert_eq!(db.fetch_message(&plain_id).await.unwrap().ephemeral, None);
+            assert!(db.fetch_message_expiry(&plain_id).await.is_err());
+        });
+    }
+
+    /// `ttl_s` 5 and 3600 are accepted; 4 and 3601 are refused and leave
+    /// nothing behind
+    #[tokio::test]
+    async fn ttl_bounds_are_five_seconds_to_one_hour() {
+        database_test!(|db| async move {
+            let author = new_user();
+            let model = author.clone().into_self(true).await;
+            let channel = dm(&db, &author.id, &Ulid::new().to_string()).await;
+
+            for (ttl_s, accepted) in [(4, false), (5, true), (3600, true), (3601, false)] {
+                let id = Ulid::new().to_string();
+                let result = send_user(&db, &channel, &model, timed(ttl_s), &id).await;
+                let case = format!("ttl_s {ttl_s}");
+                if accepted {
+                    result.unwrap_or_else(|error| panic!("{case}: {error:?}"));
+                    assert!(db.fetch_message_expiry(&id).await.is_ok(), "{case}");
+                } else {
+                    assert_refused(result, "ephemeral.ttl_s must be between 5 and 3600", &case);
+                    assert_nothing_stored(&db, &id, &case).await;
+                }
+            }
+        });
+    }
+
+    /// Every refused sender, channel and shape through the send path: each
+    /// answers its own reason and stores no message and no expiry row
+    #[tokio::test]
+    async fn timed_messages_are_refused_outside_a_users_own_dm() {
+        database_test!(|db| async move {
+            let author = new_user();
+            let model = author.clone().into_self(true).await;
+            let peer = Ulid::new().to_string();
+            let own_dm = dm(&db, &author.id, &peer).await;
+            let others_dm = dm(&db, &peer, &Ulid::new().to_string()).await;
+            let group = group(&db, &author.id, &peer).await;
+            let saved = Channel::SavedMessages {
+                id: Ulid::new().to_string(),
+                user: author.id.clone(),
+            };
+            db.insert_channel(&saved).await.unwrap();
+
+            let mut bot = model.clone();
+            bot.bot = Some(v0::BotInformation {
+                owner_id: peer.clone(),
+            });
+            let webhook = v0::Webhook {
+                id: Ulid::new().to_string(),
+                name: "hook".to_string(),
+                avatar: None,
+                creator_id: author.id.clone(),
+                channel_id: own_dm.id().to_string(),
+                permissions: 0,
+                token: None,
+            };
+
+            let cases: Vec<(&str, &Channel, MessageAuthor<'_>, Option<v0::User>, DataMessageSend, Option<Vec<File>>, &str)> = vec![
+                ("group DM", &group, MessageAuthor::User(&model), Some(model.clone()), timed(60), None, ONLY_DMS),
+                ("saved messages", &saved, MessageAuthor::User(&model), Some(model.clone()), timed(60), None, ONLY_DMS),
+                ("a DM the sender is not in", &others_dm, MessageAuthor::User(&model), Some(model.clone()), timed(60), None, ONLY_DMS),
+                ("bot", &own_dm, MessageAuthor::User(&bot), Some(bot.clone()), timed(60), None, ONLY_USERS),
+                ("webhook", &own_dm, MessageAuthor::Webhook(&webhook), None, timed(60), None, ONLY_USERS),
+                (
+                    "system",
+                    &own_dm,
+                    MessageAuthor::System { username: "System", avatar: None },
+                    None,
+                    timed(60),
+                    None,
+                    ONLY_USERS,
+                ),
+                (
+                    "masquerade",
+                    &own_dm,
+                    MessageAuthor::User(&model),
+                    Some(model.clone()),
+                    data(serde_json::json!({ "content": "x", "masquerade": { "name": "someone" }, "ephemeral": { "ttl_s": 60 } })),
+                    None,
+                    "ephemeral messages cannot use a masquerade",
+                ),
+                (
+                    "interactions",
+                    &own_dm,
+                    MessageAuthor::User(&model),
+                    Some(model.clone()),
+                    data(serde_json::json!({ "content": "x", "interactions": { "reactions": ["01JAEMOJI00000000000000000"] }, "ephemeral": { "ttl_s": 60 } })),
+                    None,
+                    "ephemeral messages cannot carry interactions or components",
+                ),
+                (
+                    "components",
+                    &own_dm,
+                    MessageAuthor::User(&model),
+                    Some(model.clone()),
+                    data(serde_json::json!({ "content": "x", "components": [], "ephemeral": { "ttl_s": 60 } })),
+                    None,
+                    "ephemeral messages cannot carry interactions or components",
+                ),
+                (
+                    "scheduled delivery",
+                    &own_dm,
+                    MessageAuthor::User(&model),
+                    Some(model.clone()),
+                    timed(60),
+                    Some(vec![]),
+                    "ephemeral messages cannot be scheduled",
+                ),
+            ];
+
+            for (case, channel, author, user, body, resolved, reason) in cases {
+                let id = Ulid::new().to_string();
+                let result = send_as(&db, channel, author, user, body, &id, resolved).await;
+                assert_refused(result, reason, case);
+                assert_nothing_stored(&db, &id, case).await;
+            }
+
+            // A server channel answers before any database read
+            let result = send_user(&db, &server_channel(), &model, timed(60), &Ulid::new().to_string()).await;
+            assert_refused(result, ONLY_DMS, "server channel");
+
+        });
+    }
+
+    /// The protected allowlist and the stored-shape check both refuse the
+    /// field by name, so a protected channel can never hold a timed message
+    #[tokio::test]
+    async fn protected_channels_refuse_the_field() {
+        let model = new_user().into_self(true).await;
+        let only_timer = data(serde_json::json!({
+            "nonce": Ulid::new().to_string(),
+            "ephemeral": { "ttl_s": 60 }
+        }));
+        let field = |error: revolt_result::Error| match error.error_type {
+            ErrorType::ProtectedFieldRefused { field } => field,
+            other => panic!("refused with {other:?}"),
+        };
+
+        let error = validate_protected_send(true, &MessageAuthor::User(&model), &only_timer, false)
+            .expect_err("the allowlist refuses a timer");
+        assert_eq!(field(error), "ephemeral");
+
+        let message = Message {
+            id: Ulid::new().to_string(),
+            channel: Ulid::new().to_string(),
+            author: model.id.clone(),
+            ephemeral: Some(MessageEphemeral {
+                expires_at: Timestamp::now_utc(),
+            }),
+            ..Default::default()
+        };
+        let error = message
+            .validate_protected_shape(true)
+            .expect_err("the stored shape refuses a timer");
+        assert_eq!(field(error), "ephemeral");
+        assert!(message.validate_protected_shape(false).is_ok());
+    }
+
+    /// The deadline is `now + ttl_s` rounded up to a whole millisecond
+    #[test]
+    fn the_deadline_rounds_up_to_a_millisecond() {
+        let at = |text: &str| Timestamp::parse(text).unwrap();
+        assert_eq!(
+            ephemeral_deadline(at("2026-12-02T12:00:00.000Z"), 60),
+            at("2026-12-02T12:01:00.000Z")
+        );
+        let now = at("2026-12-02T12:00:00.000Z") + iso8601_timestamp::Duration::nanoseconds(510_524_348);
+        assert_eq!(ephemeral_deadline(now, 5), at("2026-12-02T12:00:05.511Z"));
+        let now = at("2026-12-02T12:00:00.000Z") + iso8601_timestamp::Duration::nanoseconds(1);
+        assert_eq!(ephemeral_deadline(now, 3600), at("2026-12-02T13:00:00.001Z"));
+    }
+
+    /// No update can set, move or clear the deadline: `Message::update`
+    /// refuses a partial carrying it on a plain row and on a timed row, and
+    /// leaves the stored row as it was
+    #[tokio::test]
+    async fn no_update_touches_the_deadline() {
+        database_test!(|db| async move {
+            let author = new_user();
+            let model = author.clone().into_self(true).await;
+            let channel = dm(&db, &author.id, &Ulid::new().to_string()).await;
+
+            let timed_id = Ulid::new().to_string();
+            send_user(&db, &channel, &model, timed(60), &timed_id).await.unwrap();
+            let plain_id = Ulid::new().to_string();
+            send_user(&db, &channel, &model, data(serde_json::json!({ "content": "plain" })), &plain_id)
+                .await
+                .unwrap();
+
+            for id in [&timed_id, &plain_id] {
+                let mut message = db.fetch_message(id).await.unwrap();
+                let before = message.clone();
+                let error = message
+                    .update(
+                        &db,
+                        PartialMessage {
+                            content: Some("edited".to_string()),
+                            ephemeral: Some(MessageEphemeral {
+                                expires_at: Timestamp::parse("2099-01-01T00:00:00.000Z").unwrap(),
+                            }),
+                            ..Default::default()
+                        },
+                        vec![],
+                    )
+                    .await
+                    .expect_err("an update carrying the deadline is refused");
+                assert!(
+                    matches!(&error.error_type, ErrorType::ProtectedFieldRefused { field } if field == "ephemeral"),
+                    "{error:?}"
+                );
+                assert_eq!(message, before, "nothing applied in memory");
+                assert_eq!(db.fetch_message(id).await.unwrap(), before, "nothing stored");
+            }
+        });
+    }
+
+    /// A failed send deletes the expiry row only when the message is proven
+    /// absent. Here the insert fails on a taken id: a message with that id IS
+    /// stored, so the row is kept (the expiry task resolves it); the helper
+    /// itself deletes the row when no message exists, and keeps it otherwise.
+    #[tokio::test]
+    async fn a_failed_send_keeps_the_expiry_row_unless_the_message_is_absent() {
+        database_test!(|db| async move {
+            let author = new_user();
+            let model = author.clone().into_self(true).await;
+            let channel = dm(&db, &author.id, &Ulid::new().to_string()).await;
+
+            let id = Ulid::new().to_string();
+            send_user(&db, &channel, &model, data(serde_json::json!({ "content": "first" })), &id)
+                .await
+                .expect("the first message");
+            assert!(
+                send_user(&db, &channel, &model, timed(60), &id).await.is_err(),
+                "the id is taken"
+            );
+            assert!(
+                db.fetch_message_expiry(&id).await.is_ok(),
+                "a message with this id exists, so the row is not deleted"
+            );
+            assert_eq!(db.fetch_message(&id).await.unwrap().ephemeral, None);
+            assert!(
+                !release_expiry_after_failed_send(&db, &id).await,
+                "present message: kept"
+            );
+            assert!(db.fetch_message_expiry(&id).await.is_ok());
+
+            let absent = Ulid::new().to_string();
+            db.insert_message_expiry(&MessageExpiry {
+                id: absent.clone(),
+                channel: channel.id().to_string(),
+                expires_at: Timestamp::now_utc(),
+                state: MessageExpiryState::Pending,
+                claimed_at: None,
+                keep_files: false,
+            })
+            .await
+            .unwrap();
+            assert!(
+                release_expiry_after_failed_send(&db, &absent).await,
+                "no message: deleted"
+            );
+            assert!(db.fetch_message_expiry(&absent).await.is_err());
+        });
+    }
+
+    /// The kill switch: off, any timer is refused first with its own reason
+    /// (route and send path both pass `features.ephemeral_dm`); a send
+    /// without a timer is untouched. On (as `Revolt.test.toml` sets it), the
+    /// same send in the sender's DM is accepted.
+    ///
+    /// Control: the switch is ignored.
+    #[tokio::test]
+    async fn the_kill_switch_refuses_every_timer_while_off() {
+        let model = new_user().into_self(true).await;
+        let channel = Channel::DirectMessage {
+            id: Ulid::new().to_string(),
+            active: true,
+            recipients: vec![model.id.clone(), Ulid::new().to_string()],
+            last_message_id: None,
+        };
+        let sender = || {
+            Some(EphemeralSender {
+                user_id: &model.id,
+                is_bot: false,
+            })
+        };
+
+        match validate_ephemeral_send(false, &channel, sender(), &timed(60), false) {
+            Err(error) => assert!(
+                matches!(&error.error_type, ErrorType::FailedValidation { error } if error == "ephemeral messages are not enabled"),
+                "{error:?}"
+            ),
+            Ok(()) => panic!("a timer was accepted with the switch off"),
+        }
+        assert!(validate_ephemeral_send(
+            false,
+            &channel,
+            sender(),
+            &data(serde_json::json!({ "content": "plain" })),
+            false
+        )
+        .is_ok());
+        assert!(validate_ephemeral_send(true, &channel, sender(), &timed(60), false).is_ok());
+        assert!(
+            config().await.features.ephemeral_dm,
+            "the test config turns the switch on for the send-path tests"
+        );
+    }
+
+    /// The stored field round-trips through each driver, MongoDB stores the
+    /// deadline as Int64 milliseconds like every other typed timestamp, and
+    /// a row stored before the field existed reads with `ephemeral: None`
+    #[tokio::test]
+    async fn stored_rows_round_trip_and_old_rows_read_without_the_field() {
+        database_test!(|db| async move {
+            let author = new_user();
+            let channel = dm(&db, &author.id, &Ulid::new().to_string()).await;
+            let expires_at = Timestamp::parse("2026-12-02T12:01:00.000Z").unwrap();
+            let message = Message {
+                id: Ulid::new().to_string(),
+                channel: channel.id().to_string(),
+                author: author.id.clone(),
+                content: Some("timed".to_string()),
+                ephemeral: Some(MessageEphemeral { expires_at }),
+                ..Default::default()
+            };
+            db.insert_message(&message).await.unwrap();
+            assert_eq!(db.fetch_message(&message.id).await.unwrap(), message);
+
+            let old_id = Ulid::new().to_string();
+            match &db {
+                #[cfg(feature = "mongodb")]
+                Database::MongoDb(mongo) => {
+                    let stored = mongo
+                        .col::<bson::Document>("messages")
+                        .find_one(doc! { "_id": &message.id })
+                        .await
+                        .unwrap()
+                        .expect("the stored row");
+                    assert_eq!(
+                        stored
+                            .get_document("ephemeral")
+                            .and_then(|ephemeral| ephemeral.get_i64("expires_at"))
+                            .unwrap(),
+                        expires_at
+                            .duration_since(Timestamp::UNIX_EPOCH)
+                            .whole_milliseconds() as i64
+                    );
+
+                    mongo
+                        .col::<bson::Document>("messages")
+                        .insert_one(doc! {
+                            "_id": &old_id,
+                            "channel": channel.id(),
+                            "author": &author.id,
+                            "content": "from before the field"
+                        })
+                        .await
+                        .unwrap();
+                }
+                Database::Reference(reference) => {
+                    let old: Message = serde_json::from_value(serde_json::json!({
+                        "_id": &old_id,
+                        "channel": channel.id(),
+                        "author": &author.id,
+                        "content": "from before the field"
+                    }))
+                    .unwrap();
+                    reference.messages.lock().await.insert(old_id.clone(), old);
+                }
+            }
+
+            let old = db.fetch_message(&old_id).await.expect("the old row");
+            assert_eq!(old.ephemeral, None);
+            assert!(
+                serde_json::to_value(old.into_model(None, None, AttachmentExpiry::none()))
+                    .unwrap()
+                    .get("ephemeral")
+                    .is_none(),
+                "no key on the wire for a message without a timer"
+            );
+        });
+    }
+
+    /// Database to wire: the deadline goes out as the ISO timestamp, and the
+    /// partial conversion carries it too
+    #[test]
+    fn the_wire_form_carries_the_deadline() {
+        let expires_at = Timestamp::parse("2026-12-02T12:01:00.000Z").unwrap();
+        let message = Message {
+            id: "01JA00000000000000000MSG01".to_string(),
+            channel: "01JA00000000000000000CHAN1".to_string(),
+            author: "01JA00000000000000000USER1".to_string(),
+            ephemeral: Some(MessageEphemeral { expires_at }),
+            ..Default::default()
+        };
+        let wire = serde_json::to_value(message.into_model(None, None, AttachmentExpiry::none()))
+            .unwrap();
+        assert_eq!(
+            wire["ephemeral"],
+            serde_json::json!({ "expires_at": "2026-12-02T12:01:00.000Z" })
+        );
+
+        let partial = PartialMessage {
+            ephemeral: Some(MessageEphemeral { expires_at }),
+            ..Default::default()
+        };
+        assert_eq!(
+            partial.into_model(AttachmentExpiry::none()).ephemeral,
+            Some(v0::MessageEphemeral { expires_at })
+        );
     }
 }

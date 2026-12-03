@@ -119,6 +119,7 @@ async fn main() {
         cron_task_wrapper(event_reminders::task, db.clone(), amqp.clone()),
         cron_task_wrapper(poll_expiry::task, db.clone(), amqp.clone()),
         cron_task_wrapper(scheduled_messages::task, db.clone(), amqp.clone()),
+        cron_task_wrapper(message_expiries::task, db.clone(), amqp.clone()),
         cron_task_wrapper(thread_archiver::task, db.clone(), amqp.clone()),
         cron_task_wrapper(prune_interactions::task, db.clone(), amqp.clone()),
         cron_task_wrapper(prune_audit_log::task, db.clone(), amqp.clone()),

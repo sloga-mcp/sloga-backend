@@ -2787,6 +2787,19 @@ pub struct Features {
     #[serde(default)]
     pub screen_leg: bool,
 
+    /// Kill switch for timed (disappearing) messages in plain 1:1 direct
+    /// messages (`ephemeral` on a send, Slice 2). Ships OFF: `#[serde(default)]`
+    /// and the embedded `Revolt.toml` both say false. Advertised on `GET /`
+    /// as `features.ephemeral_dm`. Off, delta refuses every send that asks
+    /// for a timer (`FailedValidation` "ephemeral messages are not enabled")
+    /// and clients that read false never offer one; messages already sent
+    /// with a timer keep their deadline. Turn it on with
+    /// `REVOLT__FEATURES__EPHEMERAL_DM=true` (double underscores) or under
+    /// `[features]` in `Revolt.overrides.toml`, then RESTART delta: config
+    /// sources are frozen into the process at first access.
+    #[serde(default)]
+    pub ephemeral_dm: bool,
+
     /// Kill switch for AFK auto-move (AFK-channel plan, D-5b2-3). ON by
     /// default, and the default lives in the embedded `Revolt.toml`:
     /// `#[serde(default)]` alone would make it `false`. Turn it off with
@@ -3576,6 +3589,72 @@ mod ios_call_e2ee_tests {
             with_env("REVOLT_FEATURES__IOS_CALL_E2EE", "false")
                 .features
                 .ios_call_e2ee
+        );
+    }
+}
+
+// The timed-DM kill switch, built from in-process sources only like the
+// tests above.
+#[cfg(test)]
+mod ephemeral_dm_tests {
+    use config::{Config, ConfigBuilder, Environment, File, FileFormat};
+
+    use super::Settings;
+
+    fn embedded() -> File<config::FileSourceString, FileFormat> {
+        File::from_str(include_str!("../Revolt.toml"), FileFormat::Toml)
+    }
+
+    fn settings(builder: ConfigBuilder<config::builder::DefaultState>) -> Settings {
+        builder
+            .build()
+            .expect("the config builds")
+            .try_deserialize()
+            .expect("the config deserializes")
+    }
+
+    fn with_env(name: &str, value: &str) -> Settings {
+        settings(
+            Config::builder().add_source(embedded()).add_source(
+                Environment::with_prefix("REVOLT")
+                    .separator("__")
+                    .source(Some([(name.to_string(), value.to_string())].into())),
+            ),
+        )
+    }
+
+    /// Ships off, in the embedded file and when the key is missing
+    #[test]
+    fn it_ships_off() {
+        assert!(!settings(Config::builder().add_source(embedded())).features.ephemeral_dm);
+
+        let stripped = include_str!("../Revolt.toml")
+            .lines()
+            .filter(|line| !line.trim_start().starts_with("ephemeral_dm"))
+            .collect::<Vec<_>>()
+            .join("
+");
+        let config = Config::builder()
+            .add_source(File::from_str(&stripped, FileFormat::Toml))
+            .build()
+            .expect("the stripped config builds");
+        assert!(config.get_bool("features.ephemeral_dm").is_err());
+        let settings: Settings = config.try_deserialize().expect("deserializes");
+        assert!(!settings.features.ephemeral_dm);
+    }
+
+    #[test]
+    fn the_overrides_file_and_the_environment_turn_it_on() {
+        let settings = settings(Config::builder().add_source(embedded()).add_source(
+            File::from_str("[features]
+ephemeral_dm = true
+", FileFormat::Toml),
+        ));
+        assert!(settings.features.ephemeral_dm);
+        assert!(with_env("REVOLT__FEATURES__EPHEMERAL_DM", "true").features.ephemeral_dm);
+        assert!(
+            !with_env("REVOLT_FEATURES__EPHEMERAL_DM", "true").features.ephemeral_dm,
+            "the single-underscore form is ignored"
         );
     }
 }

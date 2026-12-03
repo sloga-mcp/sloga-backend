@@ -26,7 +26,7 @@ struct MigrationInfo {
     revision: i32,
 }
 
-pub const LATEST_REVISION: i32 = 83; // MUST BE +1 to last migration
+pub const LATEST_REVISION: i32 = 85; // MUST BE +1 to last migration
 
 pub async fn migrate_database(db: &MongoDb) {
     let migrations = db.col::<Document>("migrations");
@@ -3233,6 +3233,35 @@ pub async fn run_migrations(db: &MongoDb, revision: i32) -> i32 {
             .expect("Failed to create passkeys indexes.");
     }
 
+    // Timed (disappearing) plain DM messages: the message_expiries side
+    // collection. Its own top-level guard, numbered 84 (LATEST 85) because
+    // protected channels S3 owns block 83 (LATEST 84) and lands first. This
+    // branch REQUIRES that block: `message_expiries_migration_tests` fails
+    // while guard 83 is missing, so the two can never ship with a gap. The
+    // number lives in this guard, LATEST_REVISION, the latest-revision pin
+    // and the literals in that test module. The message rows themselves
+    // need nothing: `ephemeral` is an additive optional field.
+    if revision <= 84 {
+        info!("Running migration [message_expiries / 02-12-2026]: Create message_expiries collection with its (state, expires_at) index");
+
+        // Same contract as the collection migrations above: every step is
+        // idempotent and a failure to build the index panics, so the
+        // revision is not advanced without the index the expiry task
+        // claims through, and the next boot re-runs the whole block.
+        db.db()
+            .create_collection(super::init::MESSAGE_EXPIRIES_COLLECTION)
+            .await
+            .ok();
+
+        db.db()
+            .run_command(doc! {
+                "createIndexes": super::init::MESSAGE_EXPIRIES_COLLECTION,
+                "indexes": super::init::message_expiries_indexes()
+            })
+            .await
+            .expect("Failed to create message_expiries indexes.");
+    }
+
     // Reminder to update LATEST_REVISION when adding new migrations.
     LATEST_REVISION.max(revision)
 }
@@ -4199,8 +4228,8 @@ mod afk_backfill_tests {
     #[test]
     fn latest_revision_is_pinned() {
         assert_eq!(
-            LATEST_REVISION, 83,
-            "the AFK backfill is revision 72, the ViewAuditLog backfill 73, the payments collections 74, protected channels 75, the Prot collections 76, E2EE removal tombstones 77, protected channels S2 78, the Prot tanks (S5b) 79, protected channels S4 80, the Prot store (S6) 81, passkeys 82"
+            LATEST_REVISION, 85,
+            "the AFK backfill is revision 72, the ViewAuditLog backfill 73, the payments collections 74, protected channels 75, the Prot collections 76, E2EE removal tombstones 77, protected channels S2 78, the Prot tanks (S5b) 79, protected channels S4 80, the Prot store (S6) 81, passkeys 82, protected channels S3 83, message_expiries 84"
         );
     }
 
@@ -7457,9 +7486,11 @@ mod tests {
                 .await
                 .expect("a first passkey");
 
-            // The passkeys block alone: a database one short of the latest
+            // The passkeys block (and the blocks after it) alone: a database
+            // at 82. Read as LATEST_REVISION - 1 while passkeys was the last
+            // block; the message_expiries block now follows it.
             assert_eq!(
-                super::run_migrations(&mongo, super::LATEST_REVISION - 1).await,
+                super::run_migrations(&mongo, 82).await,
                 super::LATEST_REVISION,
                 "a re-run"
             );
@@ -8254,9 +8285,10 @@ mod prot_migration_tests {
     }
 }
 
-/// The passkeys block is found through `LATEST_REVISION - 1`, never through
-/// its own number: the merge steward may renumber it at land time, and then
-/// only the guard and the constant change.
+/// The passkeys block was found through `LATEST_REVISION - 1` while it could
+/// still be renumbered at land time. It has landed as 82 and the
+/// message_expiries block (84) follows it, so its block tests now name 82;
+/// the last-guard tests below still read the constant.
 #[cfg(test)]
 mod passkeys_migration_tests {
     use super::LATEST_REVISION;
@@ -8309,9 +8341,11 @@ mod passkeys_migration_tests {
         (at, at + needle.len() - 1)
     }
 
-    /// The last migration block: the one guarded by `LATEST_REVISION - 1`.
-    fn last_block() -> &'static str {
-        let (_, open) = guard(LATEST_REVISION - 1);
+    /// The passkeys block, guarded by 82. It was the last block when it
+    /// landed and was found through `LATEST_REVISION - 1`; the
+    /// message_expiries block (84) now follows it.
+    fn passkeys_block() -> &'static str {
+        let (_, open) = guard(82);
         braced(shipping(SOURCE), open)
     }
 
@@ -8393,7 +8427,7 @@ mod passkeys_migration_tests {
     /// advanced without the unique credential_id index.
     #[test]
     fn the_passkeys_block_builds_the_shared_spec() {
-        let block = last_block();
+        let block = passkeys_block();
         let needles = [
             ".create_collection(super::init::PASSKEYS_COLLECTION)",
             "\"createIndexes\": super::init::PASSKEYS_COLLECTION",
@@ -8432,7 +8466,7 @@ mod passkeys_migration_tests {
     /// no helper elsewhere in the shipping source may name the flag either.
     #[test]
     fn the_passkeys_block_never_touches_accounts() {
-        let block = last_block().to_lowercase();
+        let block = passkeys_block().to_lowercase();
         for needle in ["password_absent", "accounts"] {
             assert!(
                 !block.contains(needle),
@@ -8446,5 +8480,258 @@ mod passkeys_migration_tests {
             !shipping(SOURCE).to_lowercase().contains("password_absent"),
             "no migration may write the flag onto existing documents"
         );
+    }
+}
+
+#[cfg(test)]
+mod message_expiries_migration_tests {
+    use super::LATEST_REVISION;
+    use crate::{
+        mongodb::bson::{doc, Bson, Document},
+        Database,
+    };
+
+    const SOURCE: &str = include_str!("scripts.rs");
+    const INIT: &str = include_str!("init.rs");
+    const OPEN: char = '\u{7b}';
+    const CLOSE: char = '\u{7d}';
+
+    /// Everything above the first test module: the shipping source.
+    fn shipping(source: &'static str) -> &'static str {
+        let end = source.find("#[cfg(test)]").unwrap_or(source.len());
+        &source[..end]
+    }
+
+    /// Text from the brace at `open` through its matching close.
+    fn braced(text: &str, open: usize) -> &str {
+        let mut depth = 0i64;
+        for (i, ch) in text[open..].char_indices() {
+            if ch == OPEN {
+                depth += 1;
+            } else if ch == CLOSE {
+                depth -= 1;
+                if depth == 0 {
+                    return &text[open..=open + i];
+                }
+            }
+        }
+        panic!("unbalanced braces from byte {open}");
+    }
+
+    /// The last migration block, guarded by `LATEST_REVISION - 1` (84).
+    fn last_block() -> &'static str {
+        let needle = format!("if revision <= {} {OPEN}", LATEST_REVISION - 1);
+        let text = shipping(SOURCE);
+        assert_eq!(text.matches(&needle).count(), 1, "exactly one `{needle}`");
+        let at = text.find(&needle).expect("the guard");
+        braced(text, at + needle.len() - 1)
+    }
+
+    /// Every revision guard from 72 up to the last is present exactly once,
+    /// so no block can be skipped by a database that stores the number in
+    /// between. On this branch alone it FAILS for guard 83: that is protected
+    /// channels S3's block, which must land before this one (or the merge
+    /// steward renumbers this block). Loud by design.
+    #[test]
+    fn no_revision_guard_is_missing_below_the_last() {
+        let text = shipping(SOURCE);
+        let missing: Vec<i32> = (72..LATEST_REVISION)
+            .filter(|revision| {
+                text.matches(&format!("if revision <= {revision} {OPEN}"))
+                    .count()
+                    != 1
+            })
+            .collect();
+        assert!(
+            missing.is_empty(),
+            "revision guards missing or repeated: {missing:?}. Guard 83 is protected channels S3's block, which must land before message_expiries (84)"
+        );
+    }
+
+    /// The last block is the message_expiries block, and it builds the
+    /// collection and its index from the spec init.rs uses; a failed
+    /// createIndexes panics, so the revision is never advanced without it.
+    #[test]
+    fn the_message_expiries_block_is_last_and_builds_the_shared_spec() {
+        assert_eq!(LATEST_REVISION - 1, 84, "the message_expiries guard");
+        let block = last_block();
+        let needles = [
+            ".create_collection(super::init::MESSAGE_EXPIRIES_COLLECTION)",
+            "\"createIndexes\": super::init::MESSAGE_EXPIRIES_COLLECTION",
+            "\"indexes\": super::init::message_expiries_indexes()",
+            ".expect(\"Failed to create message_expiries indexes.\")",
+        ];
+        let mut from = 0;
+        for needle in needles {
+            let at = block[from..].find(needle).unwrap_or_else(|| {
+                panic!("the message_expiries block must contain, in order: {needle}")
+            });
+            from += at + needle.len();
+        }
+        assert!(
+            !block.contains("PASSKEYS_COLLECTION"),
+            "the passkeys block is a separate guard"
+        );
+    }
+
+    /// Fresh databases skip the migrations, so init.rs builds the same
+    /// collection and index from the same spec.
+    #[test]
+    fn init_builds_the_message_expiries_schema_from_the_shared_spec() {
+        let init = shipping(INIT);
+        for needle in [
+            "db.create_collection(MESSAGE_EXPIRIES_COLLECTION)",
+            "\"createIndexes\": MESSAGE_EXPIRIES_COLLECTION",
+            "\"indexes\": message_expiries_indexes()",
+            ".expect(\"Failed to create message_expiries indexes.\")",
+        ] {
+            assert!(init.contains(needle), "init.rs must contain {needle}");
+        }
+    }
+
+    /// The indexes of `message_expiries`, spelled out here rather than read
+    /// from `init::message_expiries_indexes()`, so a drift in the shared
+    /// spec fails: `_id_` and `state_expires_at` on (state, expires_at)
+    async fn assert_has_the_message_expiries_schema(mongo: &crate::MongoDb) {
+        let collections = mongo
+            .db()
+            .list_collection_names()
+            .await
+            .expect("list collections");
+        assert!(
+            collections.iter().any(|name| name == "message_expiries"),
+            "message_expiries missing from {collections:?}"
+        );
+
+        let listed = mongo
+            .db()
+            .run_command(doc! { "listIndexes": "message_expiries" })
+            .await
+            .expect("listIndexes");
+        let mut indexes: Vec<Document> = listed
+            .get_document("cursor")
+            .and_then(|cursor| cursor.get_array("firstBatch"))
+            .expect("a listIndexes first batch")
+            .iter()
+            .filter_map(|index| index.as_document().cloned())
+            .collect();
+        indexes.sort_by(|a, b| a.get_str("name").ok().cmp(&b.get_str("name").ok()));
+        let names: Vec<&str> = indexes
+            .iter()
+            .map(|index| index.get_str("name").expect("name"))
+            .collect();
+        assert_eq!(names, ["_id_", "state_expires_at"], "{indexes:?}");
+
+        let key: Vec<(String, Bson)> = indexes[1]
+            .get_document("key")
+            .expect("key")
+            .iter()
+            .map(|(field, order)| (field.clone(), order.clone()))
+            .collect();
+        assert_eq!(
+            key,
+            vec![
+                ("state".to_string(), Bson::Int32(1)),
+                ("expires_at".to_string(), Bson::Int32(1))
+            ],
+            "keyed on (state, expires_at), in that order"
+        );
+    }
+
+    /// A fresh database (init.rs) carries the collection and its index
+    #[tokio::test]
+    async fn init_creates_the_message_expiries_index() {
+        // Named by hand: `database_test!` names the database after this
+        // file's path and line, past MongoDB's 63-character limit.
+        let db = crate::DatabaseInfo::Test("migration_init_msg_expiries".to_string())
+            .connect()
+            .await
+            .expect("Database connection failed.");
+        db.drop_database().await;
+        let guard = crate::test_teardown::TestDatabaseGuard::arm(&db).await;
+
+        {
+            #[allow(irrefutable_let_patterns)]
+            let Database::MongoDb(mongo) = db.clone() else {
+                // Indexes exist only on MongoDB.
+                db.drop_database().await;
+                guard.disarm();
+                return;
+            };
+
+            super::super::init::create_database(&mongo).await;
+            assert_has_the_message_expiries_schema(&mongo).await;
+        }
+
+        db.drop_database().await;
+        guard.disarm();
+    }
+
+    /// The block takes a database at 84 to LATEST_REVISION and builds the
+    /// collection and index; a database at 82 runs the passkeys block, S3's
+    /// block and then this one; a re-run keeps the rows; a database at
+    /// LATEST_REVISION runs nothing (a dropped index stays dropped)
+    #[tokio::test]
+    async fn the_message_expiries_migration_creates_the_index_and_is_rerunnable() {
+        let db = crate::DatabaseInfo::Test("migration_rev84_msg_expiries".to_string())
+            .connect()
+            .await
+            .expect("Database connection failed.");
+        db.drop_database().await;
+        let guard = crate::test_teardown::TestDatabaseGuard::arm(&db).await;
+
+        {
+            #[allow(irrefutable_let_patterns)]
+            let Database::MongoDb(mongo) = db.clone() else {
+                // The migration scripts are MongoDB-only.
+                db.drop_database().await;
+                guard.disarm();
+                return;
+            };
+
+            assert_eq!(super::run_migrations(&mongo, 84).await, LATEST_REVISION);
+            assert_has_the_message_expiries_schema(&mongo).await;
+
+            mongo
+                .col::<Document>("message_expiries")
+                .insert_one(doc! { "_id": "M1", "channel": "C1", "state": "pending" })
+                .await
+                .expect("insert a row");
+
+            assert_eq!(
+                super::run_migrations(&mongo, 82).await,
+                LATEST_REVISION,
+                "from 82: passkeys, S3, then message_expiries again"
+            );
+            assert_has_the_message_expiries_schema(&mongo).await;
+            assert_eq!(
+                mongo
+                    .col::<Document>("message_expiries")
+                    .count_documents(doc! {})
+                    .await
+                    .expect("count"),
+                1,
+                "a re-run keeps the rows"
+            );
+
+            mongo
+                .db()
+                .run_command(doc! { "dropIndexes": "message_expiries", "index": "state_expires_at" })
+                .await
+                .expect("drop the index");
+            assert_eq!(
+                super::run_migrations(&mongo, LATEST_REVISION).await,
+                LATEST_REVISION
+            );
+            let names = mongo
+                .col::<Document>("message_expiries")
+                .list_index_names()
+                .await
+                .expect("list indexes");
+            assert_eq!(names, ["_id_"], "a database at the latest revision runs nothing");
+        }
+
+        db.drop_database().await;
+        guard.disarm();
     }
 }

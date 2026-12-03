@@ -73,6 +73,15 @@ pub async fn message_schedule(
         }));
     }
 
+    // A timed message is never scheduled: its deadline runs from the send,
+    // and the delivery daemon refuses a timer as well. Depends on the
+    // request alone, like the check above.
+    if payload.ephemeral.is_some() {
+        return Err(create_error!(FailedValidation {
+            error: "ephemeral messages cannot be scheduled".to_string()
+        }));
+    }
+
     // Delivery window: between 30 seconds and 30 days out.
     let now = now_ms();
     if scheduled_at < now + v0::MIN_SCHEDULE_LEAD_MS
@@ -446,6 +455,7 @@ mod test {
                         components: None,
                         sticker_ids: None,
                         encrypted: None,
+                        ephemeral: None,
                         flags: None,
                     },
                     status: revolt_database::ScheduledMessageStatus::Pending,

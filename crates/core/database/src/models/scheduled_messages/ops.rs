@@ -100,6 +100,7 @@ mod tests {
                 components: None,
                 sticker_ids: None,
                 encrypted: None,
+                ephemeral: None,
                 flags: None,
             },
             status: ScheduledMessageStatus::Pending,
