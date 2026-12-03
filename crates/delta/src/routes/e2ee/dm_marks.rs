@@ -8,7 +8,8 @@ use revolt_result::{create_error, Error, ErrorType, Result};
 use rocket::{serde::json::Json, State};
 use rocket_empty::EmptyResponse;
 
-/// The mark routes answer only while `[features.e2ee] dm_mark` is on
+/// The mark routes answer only while `[features.e2ee] dm_mark` is on,
+/// whatever `features.e2ee_enabled` says
 fn require_dm_mark(cfg: &E2EEFeatures) -> Result<()> {
     if !cfg.dm_mark {
         return Err(create_error!(FeatureDisabled {
@@ -25,7 +26,8 @@ fn require_dm_mark(cfg: &E2EEFeatures) -> Result<()> {
 /// mark. Any session may ask, one with no device included. Answers
 /// `FeatureDisabled` (`e2ee_dm_mark`) while the mark is switched off on this
 /// node, so an app can ask here before it asks for an MFA ticket to clear a
-/// mark. Bots are refused.
+/// mark. Works while E2EE is switched off node-wide, so the way out stays
+/// open. Bots are refused.
 ///
 /// The mark is an input to the server's plain-write check only. An app
 /// never takes its own encrypted state for a conversation from this list,
@@ -37,7 +39,6 @@ pub async fn fetch_dm_marks(
     db: &State<Database>,
     user: User,
 ) -> Result<Json<v0::ResponseE2EEDmMarks>> {
-    super::require_e2ee_enabled().await?;
     require_dm_mark(&revolt_config::config().await.features.e2ee)?;
 
     if user.bot.is_some() {
@@ -57,6 +58,7 @@ pub async fn fetch_dm_marks(
 /// Needs a validated MFA ticket, which the guard consumes before the route
 /// runs, so check the node (`GET /e2ee/dm_marks` answers `FeatureDisabled`
 /// the same way, without a ticket) and the session before asking for one.
+/// Works while E2EE is switched off node-wide, so the way out stays open.
 ///
 /// - A channel that is not a direct message of the current user (a missing
 ///   one included) is `NotFound`.
@@ -85,7 +87,6 @@ pub async fn clear_dm_mark(
     ticket: ValidatedTicket,
     channel_id: String,
 ) -> Result<EmptyResponse> {
-    super::require_e2ee_enabled().await?;
     let cfg = revolt_config::config().await.features.e2ee;
     require_dm_mark(&cfg)?;
 
@@ -167,7 +168,8 @@ mod tests {
     use std::future::Future;
 
     use iso8601_timestamp::Timestamp;
-    use revolt_database::{Bot, Channel, E2EEDmMark, PartialUser, Session, User};
+    use revolt_database::{util::e2ee_only, Bot, Channel, E2EEDmMark, PartialUser, Session, User};
+    use revolt_result::ErrorType;
     use rocket::http::{Header, Status};
     use serde_json::{json, Value};
 
@@ -177,9 +179,19 @@ mod tests {
     /// Run `case` with E2EE on and `[features.e2ee] dm_mark` and
     /// `only_enforced` as given
     fn with_switches(dm_mark: bool, only_enforced: bool, case: impl Future<Output = ()>) {
+        with_e2ee_and_switches(true, dm_mark, only_enforced, case)
+    }
+
+    /// [`with_switches`] with the node-wide `features.e2ee_enabled` as given
+    fn with_e2ee_and_switches(
+        e2ee_enabled: bool,
+        dm_mark: bool,
+        only_enforced: bool,
+        case: impl Future<Output = ()>,
+    ) {
         rt().block_on(async {
             revolt_config::overwrite_config(|settings| {
-                settings.features.e2ee_enabled = true;
+                settings.features.e2ee_enabled = e2ee_enabled;
                 settings.features.e2ee.dm_mark = dm_mark;
                 settings.features.e2ee.only_enforced = only_enforced;
             })
@@ -394,10 +406,13 @@ mod tests {
 
     /// With `dm_mark` off, both routes answer `FeatureDisabled`
     /// (`e2ee_dm_mark`), from a device's own session too, and a stored mark
-    /// stays.
+    /// stays. Run with E2EE on and with it off node-wide: the answer names
+    /// the mark switch either way.
     ///
-    /// Control: dropping `require_dm_mark` from either route answers 200 or
-    /// 204 (and the clear removes the mark).
+    /// Controls: dropping `require_dm_mark` from either route answers 200 or
+    /// 204 (and the clear removes the mark); putting `require_e2ee_enabled`
+    /// back in either route answers `FeatureDisabled` (`e2ee`) in the E2EE
+    /// off run.
     async fn mark_routes_are_disabled_while_the_switch_is_off_case() {
         let harness = TestHarness::new().await;
         let alice = harness.new_encrypted_user(false).await;
@@ -413,6 +428,75 @@ mod tests {
         assert_refused(&answer, Status::BadRequest, "FeatureDisabled", "clear");
         assert_eq!(answer.1["feature"], "e2ee_dm_mark", "{}", answer.1);
         assert_eq!(stored_mark(&harness, &a_b).await, Some(stored));
+    }
+
+    #[test]
+    fn mark_routes_are_disabled_while_both_switches_are_off() {
+        with_e2ee_and_switches(
+            false,
+            false,
+            true,
+            mark_routes_are_disabled_while_the_switch_is_off_case(),
+        )
+    }
+
+    #[test]
+    fn the_way_out_stays_open_while_e2ee_is_off() {
+        with_e2ee_and_switches(
+            false,
+            true,
+            true,
+            the_way_out_stays_open_while_e2ee_is_off_case(),
+        )
+    }
+
+    /// With E2EE switched off node-wide and `dm_mark` on, the plain-write
+    /// check still refuses an account with no device in a marked direct
+    /// message (side `dm`: the other account holds a device). Both routes
+    /// the refusal points to still answer: the list holds the direct
+    /// message, the clear from the account's plain session is 204 and takes
+    /// the mark off, and the plain write is allowed after it.
+    ///
+    /// Control: putting `require_e2ee_enabled` back in either route answers
+    /// `FeatureDisabled` (`e2ee`) there, and the mark stays.
+    async fn the_way_out_stays_open_while_e2ee_is_off_case() {
+        let harness = TestHarness::new().await;
+        let alice = harness.new_user().await;
+        let bob = harness.new_encrypted_user(false).await;
+        let a_b = new_dm(&harness, &alice.2, &bob.user).await;
+        set_mark(&harness, &a_b, [&alice.2, &bob.user]).await;
+
+        let cfg = revolt_config::config().await.features.e2ee;
+        let channel = harness.db.fetch_channel(&a_b).await.expect("`Channel`");
+        let before = e2ee_only::plain_write_allowed(
+            &harness.db,
+            &cfg,
+            &alice.2,
+            &channel,
+            None,
+            Some(&alice.1),
+        )
+        .await;
+        let error = before.expect_err("a marked DM refuses a plain write");
+        assert!(
+            matches!(&error.error_type, ErrorType::EncryptionRequired { side } if side == "dm"),
+            "{error:?}"
+        );
+
+        let answer = list(&harness, &alice.1).await;
+        assert_eq!(answer.0, Status::Ok, "list: {}", answer.1);
+        assert_eq!(answer.1, json!({ "channels": [a_b.clone()] }), "list");
+
+        let answer = clear(&harness, &alice.1, &a_b).await;
+        assert_eq!(answer.0, Status::NoContent, "clear: {}", answer.1);
+        assert_eq!(stored_mark(&harness, &a_b).await, None);
+
+        e2ee_only::plain_write_allowed(&harness.db, &cfg, &alice.2, &channel, None, Some(&alice.1))
+            .await
+            .expect("the plain write after the clear");
+
+        let answer = list(&harness, &alice.1).await;
+        assert_eq!(answer.1, json!({ "channels": [] }), "list after the clear");
     }
 
     #[test]
