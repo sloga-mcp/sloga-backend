@@ -156,6 +156,8 @@ pub async fn interaction_respond(
         &user,
         &channel,
         &permission_channel,
+        // Bot-authenticated: a bot holds no session
+        None,
     )
     .await?;
 

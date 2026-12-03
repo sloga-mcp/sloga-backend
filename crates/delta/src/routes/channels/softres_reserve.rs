@@ -5,7 +5,7 @@ use revolt_database::events::client::EventV1;
 use revolt_database::util::e2ee_only;
 use revolt_database::util::permissions::DatabasePermissionQuery;
 use revolt_database::util::reference::Reference;
-use revolt_database::{Channel, Database, SoftResReserveRow, SoftResSheet, User};
+use revolt_database::{Channel, Database, Session, SoftResReserveRow, SoftResSheet, User};
 use revolt_models::v0;
 use revolt_permissions::{calculate_channel_permissions, ChannelPermission, PermissionValue};
 use revolt_result::{create_error, Result};
@@ -132,6 +132,7 @@ async fn restore_previous(
 pub async fn softres_reserve(
     db: &State<Database>,
     user: User,
+    session: Option<Session>,
     target: Reference<'_>,
     sheet_id: String,
     data: Json<v0::DataSoftResReserve>,
@@ -148,9 +149,11 @@ pub async fn softres_reserve(
     // A reserve row carries a character name and a note, plain text that an
     // encrypted-only account or group never takes. Refused right after the
     // channel, permission and sheet checks, before the row is validated or
-    // written.
+    // written. A direct message marked encrypted takes a row only from a
+    // session bound to one of the author's devices (a bot has no session).
     let e2ee_config = config().await.features.e2ee.clone();
-    e2ee_only::plain_write_allowed(db, &e2ee_config, &user, &channel, None).await?;
+    e2ee_only::plain_write_allowed(db, &e2ee_config, &user, &channel, None, session.as_ref())
+        .await?;
 
     // Character names are letters-only (WoW name rules — a free charset
     // buys nothing and hurts addon-import robustness).
@@ -930,5 +933,112 @@ mod protected_test {
             reserved_items(&w, &sheet.id, &w.member.id).await,
             Some(vec![18563])
         );
+    }
+}
+
+/// Passkey-first Part 2: a sheet in a direct message carrying the encrypted
+/// mark takes a reserve row only from a session bound to one of the
+/// author's devices, while `[features.e2ee] dm_mark` is on
+#[cfg(test)]
+mod passkey_first_dm_mark_tests {
+    use revolt_config::config;
+    use rocket::http::Method;
+    use serde_json::json;
+
+    use super::super::message_send::test::{
+        assert_accepted, assert_encryption_required, e2ee_dm, e2ee_request,
+    };
+    use super::super::poll_create::passkey_first_dm_mark_tests::{
+        bind_author, dm_mark_on, mark_with_unbound_author,
+    };
+    use super::test::create_sheet;
+    use crate::util::test::TestHarness;
+
+    /// With the switch on, a reserve from a session that is not bound to
+    /// any of the author's devices is refused with `dm` and stores no row.
+    /// Control: the same reserve from a bound session is stored.
+    ///
+    /// Killing controls: the mark rule absent from `plain_write_allowed`
+    /// (the refusal fails), or the route passing `None` for the session
+    /// (the bound control is refused too).
+    #[test]
+    fn reserve_in_a_marked_dm_needs_a_bound_session() {
+        crate::util::test::rt().block_on(async {
+            dm_mark_on().await;
+            Box::pin(reserve_in_a_marked_dm_needs_a_bound_session_case()).await
+        })
+    }
+
+    async fn reserve_in_a_marked_dm_needs_a_bound_session_case() {
+        let harness = TestHarness::new().await;
+        let (author_session, author, _, _, dm) = e2ee_dm(&harness).await;
+        // Created while the conversation is not marked yet
+        let message = create_sheet(
+            &harness,
+            &author_session.token,
+            dm.id(),
+            json!({ "title": "Sunday MC", "edition": "classic", "raids": ["mc"] }),
+        )
+        .await;
+        let sheet_id = message.softres.expect("softres").id;
+        mark_with_unbound_author(&harness, &author, &dm).await;
+        let path = format!("/channels/{}/softres/{}/reserve", dm.id(), sheet_id);
+        let row = json!({ "character_name": "Leeroy", "class": "paladin", "items": [17204] });
+
+        let answer = e2ee_request(&harness, Method::Put, &path, &author_session, Some(&row)).await;
+        assert_encryption_required(&answer, "dm", "an unbound session in a marked DM");
+        let rows = harness
+            .db
+            .fetch_reserves_for_sheet(&sheet_id)
+            .await
+            .expect("reserves");
+        assert!(
+            rows.is_empty(),
+            "a refused reserve stored a row: {}",
+            rows.len()
+        );
+
+        bind_author(&harness, &author, &author_session).await;
+        let answer = e2ee_request(&harness, Method::Put, &path, &author_session, Some(&row)).await;
+        assert_accepted(&answer, "a bound session");
+        assert_eq!(answer.1["total_reserves"], 1, "{}", answer.1);
+    }
+
+    /// With the switch off (the default) the stored mark refuses nothing:
+    /// the same unbound reserve is stored
+    #[test]
+    fn reserve_in_a_marked_dm_with_the_switch_off() {
+        crate::util::test::rt()
+            .block_on(Box::pin(reserve_in_a_marked_dm_with_the_switch_off_case()))
+    }
+
+    async fn reserve_in_a_marked_dm_with_the_switch_off_case() {
+        assert!(
+            !config().await.features.e2ee.dm_mark,
+            "precondition: dm_mark off"
+        );
+
+        let harness = TestHarness::new().await;
+        let (author_session, author, _, _, dm) = e2ee_dm(&harness).await;
+        let message = create_sheet(
+            &harness,
+            &author_session.token,
+            dm.id(),
+            json!({ "title": "Sunday MC", "edition": "classic", "raids": ["mc"] }),
+        )
+        .await;
+        let sheet_id = message.softres.expect("softres").id;
+        mark_with_unbound_author(&harness, &author, &dm).await;
+
+        let answer = e2ee_request(
+            &harness,
+            Method::Put,
+            &format!("/channels/{}/softres/{}/reserve", dm.id(), sheet_id),
+            &author_session,
+            Some(&json!({ "character_name": "Leeroy", "class": "paladin", "items": [17204] })),
+        )
+        .await;
+        assert_accepted(&answer, "an unbound session, switch off");
+        assert_eq!(answer.1["total_reserves"], 1, "{}", answer.1);
     }
 }

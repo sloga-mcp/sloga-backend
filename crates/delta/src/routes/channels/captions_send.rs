@@ -23,7 +23,7 @@ use revolt_database::{
         get_voice_channel_members, get_voice_participant_identity, is_in_voice_channel,
         UserVoiceChannel,
     },
-    Database, User,
+    Database, Session, User,
 };
 use revolt_models::v0;
 use revolt_permissions::{calculate_channel_permissions, ChannelPermission};
@@ -56,6 +56,7 @@ fn clamp_caption(text: &str) -> String {
 pub async fn send_caption(
     db: &State<Database>,
     user: User,
+    session: Option<Session>,
     target: Reference<'_>,
     data: Json<v0::DataSendCaption>,
 ) -> Result<EmptyResponse> {
@@ -82,9 +83,12 @@ pub async fn send_caption(
 
     // A caption is readable text relayed through the server, so a direct
     // message or group that takes encrypted messages only takes none.
-    // Refused after the permission checks, before any fan-out.
+    // Refused after the permission checks, before any fan-out. A direct
+    // message marked encrypted takes one only from a session bound to one of
+    // the speaker's devices (a bot has no session).
     let e2ee_config = config().await.features.e2ee.clone();
-    e2ee_only::plain_write_allowed(db, &e2ee_config, &user, &channel, None).await?;
+    e2ee_only::plain_write_allowed(db, &e2ee_config, &user, &channel, None, session.as_ref())
+        .await?;
 
     let voice_channel = UserVoiceChannel::from_channel(&channel);
     if !is_in_voice_channel(&user.id, &voice_channel).await? {
@@ -331,6 +335,137 @@ mod test {
             .await;
 
         delete_channel_voice_state(&uvc, &[user_a.id.clone(), user_b.id.clone()])
+            .await
+            .expect("teardown");
+    }
+}
+
+/// Passkey-first Part 2: a direct message carrying the encrypted mark takes
+/// a caption only from a session bound to one of the speaker's devices,
+/// while `[features.e2ee] dm_mark` is on
+#[cfg(test)]
+mod passkey_first_dm_mark_tests {
+    use iso8601_timestamp::Timestamp;
+    use revolt_config::config;
+    use revolt_database::{
+        events::client::EventV1,
+        voice::{create_voice_state, delete_channel_voice_state, UserVoiceChannel},
+        Channel, Session, User,
+    };
+    use rocket::http::{Method, Status};
+    use serde_json::json;
+
+    use super::super::message_send::test::{assert_encryption_required, e2ee_request};
+    use super::super::poll_create::passkey_first_dm_mark_tests::{
+        bind_author, dm_mark_on, marked_dm_with_unbound_author,
+    };
+    use crate::util::test::TestHarness;
+
+    /// A marked direct message with both accounts in its call: the author's
+    /// session (not bound), the author, the peer, the DM and its voice key
+    async fn marked_dm_call(
+        harness: &TestHarness,
+    ) -> (Session, User, User, Channel, UserVoiceChannel) {
+        let (author_session, author, _, peer, dm) = marked_dm_with_unbound_author(harness).await;
+        let uvc = UserVoiceChannel::from_channel(&dm);
+        for user in [&author, &peer] {
+            create_voice_state(&uvc, &user.id, Timestamp::now_utc())
+                .await
+                .expect("voice state");
+        }
+        (author_session, author, peer, dm, uvc)
+    }
+
+    async fn caption(
+        harness: &TestHarness,
+        session: &Session,
+        channel_id: &str,
+        text: &str,
+    ) -> (Status, serde_json::Value) {
+        e2ee_request(
+            harness,
+            Method::Post,
+            &format!("/channels/{channel_id}/captions"),
+            session,
+            Some(&json!({ "text": text, "lang": "en-US" })),
+        )
+        .await
+    }
+
+    /// With the switch on, a caption from a session that is not bound to any
+    /// of the speaker's devices is refused with `dm` and reaches nobody.
+    /// Control: the same speaker's caption from a bound session is relayed
+    /// (and is the marker for the negative: it is published after it on the
+    /// same FIFO subscription).
+    ///
+    /// Killing controls: the mark rule absent from `plain_write_allowed`
+    /// (the refusal fails), or the route passing `None` for the session
+    /// (the bound control is refused too).
+    // Shared runtime: live Redis voice state through the global pool (see
+    // `util::test::rt`).
+    #[test]
+    fn caption_in_a_marked_dm_needs_a_bound_session() {
+        crate::util::test::rt().block_on(async {
+            dm_mark_on().await;
+            Box::pin(caption_in_a_marked_dm_needs_a_bound_session_case()).await
+        })
+    }
+
+    async fn caption_in_a_marked_dm_needs_a_bound_session_case() {
+        let mut harness = TestHarness::new().await;
+        let (author_session, author, peer, dm, uvc) = marked_dm_call(&harness).await;
+
+        let refused = caption(&harness, &author_session, dm.id(), "refused dm").await;
+        assert_encryption_required(&refused, "dm", "an unbound session in a marked DM");
+
+        bind_author(&harness, &author, &author_session).await;
+        let allowed = caption(&harness, &author_session, dm.id(), "relayed").await;
+        assert_eq!(allowed.0, Status::NoContent, "{}", allowed.1);
+
+        let topic = format!("{}!", peer.id);
+        harness
+            .wait_for_event(&topic, |event| match event {
+                EventV1::CallCaption { text, .. } => text == "relayed",
+                _ => false,
+            })
+            .await;
+        harness.assert_no_buffered_event(&topic, |event| match event {
+            EventV1::CallCaption { text, .. } => text != "relayed",
+            _ => false,
+        });
+
+        delete_channel_voice_state(&uvc, &[author.id.clone(), peer.id.clone()])
+            .await
+            .expect("teardown");
+    }
+
+    /// With the switch off (the default) the stored mark refuses nothing:
+    /// the same unbound caption is relayed
+    #[test]
+    fn caption_in_a_marked_dm_with_the_switch_off() {
+        crate::util::test::rt()
+            .block_on(Box::pin(caption_in_a_marked_dm_with_the_switch_off_case()))
+    }
+
+    async fn caption_in_a_marked_dm_with_the_switch_off_case() {
+        assert!(
+            !config().await.features.e2ee.dm_mark,
+            "precondition: dm_mark off"
+        );
+
+        let mut harness = TestHarness::new().await;
+        let (author_session, author, peer, dm, uvc) = marked_dm_call(&harness).await;
+
+        let allowed = caption(&harness, &author_session, dm.id(), "relayed").await;
+        assert_eq!(allowed.0, Status::NoContent, "{}", allowed.1);
+        harness
+            .wait_for_event(&format!("{}!", peer.id), |event| match event {
+                EventV1::CallCaption { text, .. } => text == "relayed",
+                _ => false,
+            })
+            .await;
+
+        delete_channel_voice_state(&uvc, &[author.id.clone(), peer.id.clone()])
             .await
             .expect("teardown");
     }

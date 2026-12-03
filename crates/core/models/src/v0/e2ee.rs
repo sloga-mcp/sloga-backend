@@ -203,7 +203,15 @@ auto_derived!(
         /// Envelopes to relay
         pub envelopes: Vec<DataE2EEEnvelope>,
         /// Direct message this send is a text message in. Set by apps on
-        /// direct-message TEXT only, never on control messages
+        /// direct-message TEXT only, never on control messages.
+        ///
+        /// The mark it sets is an input to the server's plain-write check
+        /// only: an app's own encrypted state for a conversation never
+        /// comes from the mark list, and a missing mark never means plain
+        /// text is allowed. A plain `POST /channels/{id}/messages` from a
+        /// session bound to one of the author's devices ends the mark, so
+        /// apps send plain text there only after the person chose plain
+        /// text
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub mark_dm: Option<String>,
     }

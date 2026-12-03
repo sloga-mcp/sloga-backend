@@ -5,6 +5,7 @@ use revolt_rocket_okapi::revolt_okapi::openapi3::OpenApi;
 use rocket::Route;
 
 mod delete_backup;
+mod dm_marks;
 mod fetch_devices;
 mod fetch_keys;
 mod get_backup;
@@ -179,5 +180,7 @@ pub fn routes() -> (Vec<Route>, OpenApi) {
         get_backup_status::get_backup_status,
         delete_backup::delete_backup,
         set_only::set_only,
+        dm_marks::fetch_dm_marks,
+        dm_marks::clear_dm_mark,
     ]
 }

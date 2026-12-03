@@ -3,7 +3,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use revolt_database::events::client::EventV1;
 use revolt_database::util::permissions::DatabasePermissionQuery;
 use revolt_database::util::reference::Reference;
-use revolt_database::{Channel, Database, InteractionKind, ModalValue, User};
+use revolt_database::{Channel, Database, InteractionKind, ModalValue, Session, User};
 use revolt_models::v0;
 use revolt_permissions::{calculate_channel_permissions, ChannelPermission};
 use revolt_result::{create_error, Result};
@@ -24,6 +24,7 @@ use rocket_empty::EmptyResponse;
 pub async fn interaction_modal_submit(
     db: &State<Database>,
     user: User,
+    session: Option<Session>,
     target: Reference<'_>,
     data: Json<v0::DataModalSubmit>,
 ) -> Result<EmptyResponse> {
@@ -96,6 +97,7 @@ pub async fn interaction_modal_submit(
         &user,
         &channel,
         &permission_channel,
+        session.as_ref(),
     )
     .await?;
 

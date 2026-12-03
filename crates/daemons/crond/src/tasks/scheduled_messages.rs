@@ -301,7 +301,8 @@ async fn deliver(
     // the insert. A refused row fails like any other and is never retried;
     // `fail` releases the attachments claimed against it, and the embed
     // media (claimed only on delivery) is released here.
-    if let Err(error) = e2ee_only::plain_write_allowed(db, e2ee, &user, &channel, None).await {
+    if let Err(error) = e2ee_only::plain_write_allowed(db, e2ee, &user, &channel, None, None).await
+    {
         if matches!(error.error_type, ErrorType::EncryptionRequired { .. }) {
             log::info!(
                 "Dropped scheduled message {} to {}: encryption required",
@@ -1420,5 +1421,227 @@ mod tests {
         // The author is never a recipient of their own message.
         assert_eq!(db.fetch_unread(&author.id, dm.id()).await.unwrap(), None);
         assert_eq!(db.fetch_unread(&author.id, group.id()).await.unwrap(), None);
+    }
+}
+
+/// The encrypted mark on a direct message (passkey-first Part 2). Delivery
+/// has no session, so while `[features.e2ee] dm_mark` is on a row for a
+/// marked DM is refused like an encrypted-only one and dropped for good.
+/// The switches are passed to `settle` directly.
+#[cfg(test)]
+mod passkey_first_dm_mark_tests {
+    use super::*;
+    use iso8601_timestamp::Timestamp;
+    use revolt_database::{E2EEDmMark, PartialUser, Relationship, RelationshipStatus};
+
+    /// A runtime that lives as long as the process, like `tests::rt`: the
+    /// Redis pool behind event publishing is a process static
+    fn rt() -> &'static tokio::runtime::Runtime {
+        static RT: std::sync::OnceLock<tokio::runtime::Runtime> = std::sync::OnceLock::new();
+        RT.get_or_init(|| {
+            tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(1)
+                .enable_all()
+                .build()
+                .unwrap()
+        })
+    }
+
+    fn mark_on() -> E2EEFeatures {
+        E2EEFeatures {
+            dm_mark: true,
+            ..Default::default()
+        }
+    }
+
+    /// Two friends, the DM between them and a group they share (so only the
+    /// encryption check can refuse the delivery), with a published device on
+    /// the author's account (the stored flag). `marked` stores the DM's mark.
+    #[allow(clippy::disallowed_methods)]
+    async fn dm_fixture(db: &Database, marked: bool) -> (User, Channel) {
+        let peer = User {
+            id: Ulid::new().to_string(),
+            username: "mark-peer".to_string(),
+            discriminator: "0001".to_string(),
+            ..Default::default()
+        };
+        let author = User {
+            id: Ulid::new().to_string(),
+            username: "mark-author".to_string(),
+            discriminator: "0001".to_string(),
+            relations: Some(vec![Relationship {
+                id: peer.id.clone(),
+                status: RelationshipStatus::Friend,
+                note: None,
+            }]),
+            ..Default::default()
+        };
+        let recipients = vec![author.id.clone(), peer.id.clone()];
+        let dm = Channel::DirectMessage {
+            id: Ulid::new().to_string(),
+            active: true,
+            recipients: recipients.clone(),
+            last_message_id: None,
+        };
+        db.insert_user(&author).await.unwrap();
+        db.insert_user(&peer).await.unwrap();
+        db.insert_channel(&dm).await.unwrap();
+        Channel::create_group(
+            db,
+            v0::DataCreateGroup {
+                name: "mutual".to_string(),
+                users: [peer.id.clone()].into_iter().collect(),
+                ..Default::default()
+            },
+            author.id.clone(),
+        )
+        .await
+        .expect("create_group");
+
+        db.update_user(
+            &author.id,
+            &PartialUser {
+                has_devices: Some(true),
+                ..Default::default()
+            },
+            vec![],
+        )
+        .await
+        .expect("update_user");
+
+        if marked {
+            let inserted = db
+                .set_e2ee_dm_mark(&E2EEDmMark {
+                    id: dm.id().to_string(),
+                    recipients,
+                    marked_at: Timestamp::now_utc(),
+                })
+                .await
+                .expect("set_e2ee_dm_mark");
+            assert!(inserted);
+        }
+
+        let author = db.fetch_user(&author.id).await.expect("fetch_user");
+        assert!(author.has_devices, "the stored device flag");
+        (author, dm)
+    }
+
+    /// Store a due row for `dm`, claim and settle it as the task loop does,
+    /// and return it as stored afterwards
+    async fn settle_row(
+        db: &Database,
+        author: &User,
+        dm: &Channel,
+        e2ee: &E2EEFeatures,
+    ) -> ScheduledMessage {
+        let row = ScheduledMessage {
+            id: Ulid::new().to_string(),
+            author: author.id.clone(),
+            channel: dm.id().to_string(),
+            server: None,
+            scheduled_at: now_ms(),
+            data: serde_json::from_value(serde_json::json!({ "content": "scheduled plain" }))
+                .expect("DataMessageSend"),
+            status: ScheduledMessageStatus::Pending,
+            failure_reason: None,
+        };
+        db.insert_scheduled_message(&row)
+            .await
+            .expect("insert_scheduled_message");
+        assert!(db
+            .claim_scheduled_message(&row.id)
+            .await
+            .expect("claim_scheduled_message"));
+
+        settle(db, None, &row, now_ms(), &AntispamFeatures::default(), e2ee).await;
+
+        db.fetch_scheduled_message(&row.id)
+            .await
+            .expect("fetch_scheduled_message")
+    }
+
+    /// Whether a message carrying the row id as its nonce reached the DM
+    async fn delivered(db: &Database, row: &ScheduledMessage) -> bool {
+        db.fetch_messages(MessageQuery {
+            limit: Some(50),
+            filter: MessageFilter {
+                channel: Some(row.channel.clone()),
+                ..Default::default()
+            },
+            time_period: MessageTimePeriod::Absolute {
+                before: None,
+                after: None,
+                sort: None,
+            },
+        })
+        .await
+        .expect("fetch_messages")
+        .iter()
+        .any(|message| message.nonce.as_deref() == Some(row.id.as_str()))
+    }
+
+    /// With the switch on, a row for a marked DM fails with the
+    /// encryption reason, is never claimable again, delivers nothing and
+    /// leaves the mark in place.
+    ///
+    /// Control: the guard's mark rule removed → the row is Sent. The next
+    /// test holds the same fixture delivering with the switch off and with
+    /// no mark.
+    #[test]
+    fn scheduled_row_for_a_marked_dm_is_dropped() {
+        rt().block_on(async {
+            let db = Database::Reference(Default::default());
+            let (author, dm) = dm_fixture(&db, true).await;
+
+            let settled = settle_row(&db, &author, &dm, &mark_on()).await;
+
+            assert!(
+                matches!(settled.status, ScheduledMessageStatus::Failed),
+                "row ended {:?}: {:?}",
+                settled.status,
+                settled.failure_reason
+            );
+            assert_eq!(
+                settled.failure_reason.as_deref(),
+                Some(ENCRYPTION_REQUIRED_REASON)
+            );
+            assert!(!db
+                .claim_scheduled_message(&settled.id)
+                .await
+                .expect("claim_scheduled_message"));
+            assert!(!delivered(&db, &settled).await, "a plain row was delivered");
+            assert!(db
+                .fetch_e2ee_dm_mark(dm.id())
+                .await
+                .expect("fetch_e2ee_dm_mark")
+                .is_some());
+        });
+    }
+
+    /// The fixture above delivers with the switch off (as shipped), and with
+    /// the switch on when the DM carries no mark, so the drop above is the
+    /// mark's doing
+    #[test]
+    fn scheduled_row_for_a_dm_delivers_without_switch_or_mark() {
+        assert!(!E2EEFeatures::default().dm_mark, "shipped off");
+        rt().block_on(async {
+            for (marked, e2ee, case) in [
+                (true, E2EEFeatures::default(), "switch off, marked"),
+                (false, mark_on(), "switch on, unmarked"),
+            ] {
+                let db = Database::Reference(Default::default());
+                let (author, dm) = dm_fixture(&db, marked).await;
+
+                let settled = settle_row(&db, &author, &dm, &e2ee).await;
+
+                assert!(
+                    matches!(settled.status, ScheduledMessageStatus::Sent),
+                    "{case}: row ended {:?}: {:?}",
+                    settled.status,
+                    settled.failure_reason
+                );
+                assert!(delivered(&db, &settled).await, "{case}");
+            }
+        });
     }
 }

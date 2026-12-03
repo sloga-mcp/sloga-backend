@@ -68,6 +68,7 @@ const TICKET_ROUTES: &[(&str, &str)] = &[
     ("admin/takedown_remove.rs", "foreign_ticket_takedown_remove"),
     ("admin/takedown_review.rs", "foreign_ticket_takedown_review"),
     ("e2ee/delete_backup.rs", "foreign_ticket_delete_backup"),
+    ("e2ee/dm_marks.rs", "foreign_ticket_clear_dm_mark"),
     ("e2ee/get_backup.rs", "foreign_ticket_get_backup"),
     ("e2ee/publish_keys.rs", "foreign_ticket_publish_keys"),
     ("e2ee/revoke_device.rs", "foreign_ticket_revoke_device"),
@@ -830,6 +831,91 @@ async fn foreign_ticket_set_e2ee_only_case() {
     );
     pair.assert_unchanged("set_e2ee_only", &before).await;
     pair.assert_ticket_kept("set_e2ee_only").await;
+}
+
+#[test]
+fn foreign_ticket_clear_dm_mark() {
+    rt().block_on(foreign_ticket_clear_dm_mark_case())
+}
+
+/// DELETE /e2ee/dm_marks/:channel_id would take the encrypted mark off the
+/// victim's direct message. The victim has no E2EE device, so the route
+/// itself allows the clear from this session: the refusal can only come
+/// from the binding, as the closing control shows. E2EE and
+/// `[features.e2ee] dm_mark` are switched on before the harness reads the
+/// config (once per process: nextest).
+///
+/// Fails if: the route loses its `ValidatedTicket` guard, or the guard
+/// accepts a ticket of another account.
+async fn foreign_ticket_clear_dm_mark_case() {
+    revolt_config::overwrite_config(|settings| {
+        settings.features.e2ee_enabled = true;
+        settings.features.e2ee.dm_mark = true;
+    })
+    .await;
+
+    let pair = pair().await;
+    let db = &pair.harness.db;
+
+    // A marked direct message between the two accounts
+    let channel_id = ulid::Ulid::new().to_string();
+    let recipients = vec![pair.victim.id.clone(), pair.attacker_user.id.clone()];
+    db.insert_channel(&revolt_database::Channel::DirectMessage {
+        id: channel_id.clone(),
+        active: true,
+        recipients: recipients.clone(),
+        last_message_id: None,
+    })
+    .await
+    .expect("the direct message");
+    let mark = revolt_database::E2EEDmMark {
+        id: channel_id.clone(),
+        recipients,
+        marked_at: iso8601_timestamp::Timestamp::now_utc(),
+    };
+    assert!(
+        db.set_e2ee_dm_mark(&mark).await.expect("the mark"),
+        "setup: a fresh mark"
+    );
+    let path = format!("/e2ee/dm_marks/{}", channel_id);
+    let before = victim_state(&pair).await;
+    assert!(before.devices.is_empty(), "setup: the victim has no device");
+
+    let status = pair
+        .forged(pair.harness.client.delete(path.clone()))
+        .dispatch()
+        .await
+        .status();
+
+    assert_eq!(status, Status::Forbidden, "clear_dm_mark");
+    assert_eq!(
+        db.fetch_e2ee_dm_mark(&channel_id)
+            .await
+            .expect("the mark read"),
+        Some(mark),
+        "clear_dm_mark: the victim's mark was cleared"
+    );
+    pair.assert_unchanged("clear_dm_mark", &before).await;
+    pair.assert_ticket_kept("clear_dm_mark").await;
+
+    // The control: the victim's own ticket clears it (no device: allowed)
+    let own = saved_ticket(&pair.harness, &pair.victim.id, true).await;
+    let status = with_ticket(pair.harness.client.delete(path), &pair.victim_session, &own)
+        .dispatch()
+        .await
+        .status();
+
+    assert_eq!(
+        status,
+        Status::NoContent,
+        "clear_dm_mark: the victim's own ticket"
+    );
+    assert_eq!(
+        db.fetch_e2ee_dm_mark(&channel_id)
+            .await
+            .expect("the mark read"),
+        None
+    );
 }
 
 #[test]

@@ -19,6 +19,7 @@ use validator::Validate;
 pub async fn edit(
     db: &State<Database>,
     user: User,
+    session: Option<revolt_database::Session>,
     target: Reference<'_>,
     msg: Reference<'_>,
     edit: Json<v0::DataEditMessage>,
@@ -71,8 +72,15 @@ pub async fn edit(
     // with neither only drops generated embeds, so it stays allowed.
     if edit.content.is_some() || edit.embeds.is_some() {
         let e2ee_config = config().await.features.e2ee.clone();
-        if let Err(error) =
-            e2ee_only::plain_write_allowed(db, &e2ee_config, &user, &channel, None).await
+        if let Err(error) = e2ee_only::plain_write_allowed(
+            db,
+            &e2ee_config,
+            &user,
+            &channel,
+            None,
+            session.as_ref(),
+        )
+        .await
         {
             if matches!(error.error_type, ErrorType::EncryptionRequired { .. }) {
                 let named: Vec<String> = edit
@@ -1032,5 +1040,114 @@ mod test {
         .await;
         assert_accepted(&answer, "an encrypted-only author and peer");
         assert_eq!(stored(&harness, &message.id).await["content"], "edited");
+    }
+}
+
+/// The encrypted mark on a direct message: an edit that brings content is a
+/// plain write like a send. Every flag case is its own `#[test]`
+/// (`overwrite_config` runs once per process).
+#[cfg(test)]
+mod passkey_first_dm_mark_tests {
+    use rocket::http::Method;
+    use serde_json::json;
+
+    use super::super::message_send::passkey_first_dm_mark_tests::{
+        assert_dm_mark_off, dm_mark_on, dm_with_author_device, is_marked, mark,
+    };
+    use super::super::message_send::test::{
+        assert_accepted, assert_encryption_required, e2ee_request,
+    };
+    use crate::util::test::TestHarness;
+
+    /// The content of the stored message `id`
+    async fn content(harness: &TestHarness, id: &str) -> Option<String> {
+        harness
+            .db
+            .fetch_message(id)
+            .await
+            .expect("the stored message")
+            .content
+    }
+
+    /// With the switch on, an edit bringing content into a marked DM is
+    /// refused with side `dm` for the author's unbound session and leaves
+    /// the message as it was; from the author's bound session it is
+    /// applied, and an edit never ends the mark.
+    ///
+    /// Controls: `None` passed instead of the route's session → the bound
+    /// edit is refused too; a mark clear added to the edit route → the
+    /// mark is gone after the bound edit.
+    #[test]
+    fn dm_mark_edit_needs_a_bound_session() {
+        crate::util::test::rt().block_on(async {
+            dm_mark_on().await;
+            Box::pin(dm_mark_edit_needs_a_bound_session_case()).await
+        })
+    }
+
+    async fn dm_mark_edit_needs_a_bound_session_case() {
+        let harness = TestHarness::new().await;
+        let (bound, unbound, _, _, _, dm) = dm_with_author_device(&harness).await;
+
+        // Written before the mark, so the send itself is not under test
+        let answer = e2ee_request(
+            &harness,
+            Method::Post,
+            &format!("/channels/{}/messages", dm.id()),
+            &bound,
+            Some(&json!({ "content": "original" })),
+        )
+        .await;
+        assert_accepted(&answer, "the message to edit");
+        let id = answer.1["_id"].as_str().expect("message id").to_string();
+        let path = format!("/channels/{}/messages/{id}", dm.id());
+        let edited = json!({ "content": "edited" });
+        mark(&harness, &dm).await;
+
+        let answer = e2ee_request(&harness, Method::Patch, &path, &unbound, Some(&edited)).await;
+        assert_encryption_required(&answer, "dm", "the author's unbound session");
+        assert_eq!(content(&harness, &id).await.as_deref(), Some("original"));
+
+        let answer = e2ee_request(&harness, Method::Patch, &path, &bound, Some(&edited)).await;
+        assert_accepted(&answer, "the author's bound session");
+        assert_eq!(content(&harness, &id).await.as_deref(), Some("edited"));
+        assert!(is_marked(&harness, &dm).await, "an edit ended the mark");
+    }
+
+    /// With the switch off (as shipped) the unbound edit is applied.
+    /// Control: a guard that ignores `dm_mark` → refused with `dm`.
+    #[test]
+    fn dm_mark_off_edit_as_today() {
+        crate::util::test::rt().block_on(Box::pin(dm_mark_off_edit_as_today_case()))
+    }
+
+    async fn dm_mark_off_edit_as_today_case() {
+        assert_dm_mark_off().await;
+
+        let harness = TestHarness::new().await;
+        let (bound, unbound, _, _, _, dm) = dm_with_author_device(&harness).await;
+        let answer = e2ee_request(
+            &harness,
+            Method::Post,
+            &format!("/channels/{}/messages", dm.id()),
+            &bound,
+            Some(&json!({ "content": "original" })),
+        )
+        .await;
+        assert_accepted(&answer, "the message to edit");
+        let id = answer.1["_id"].as_str().expect("message id").to_string();
+        mark(&harness, &dm).await;
+
+        let answer = e2ee_request(
+            &harness,
+            Method::Patch,
+            &format!("/channels/{}/messages/{id}", dm.id()),
+            &unbound,
+            Some(&json!({ "content": "edited" })),
+        )
+        .await;
+        assert_accepted(&answer, "the author's unbound session");
+        assert_eq!(content(&harness, &id).await.as_deref(), Some("edited"));
+        assert!(is_marked(&harness, &dm).await);
     }
 }

@@ -2,7 +2,7 @@
 //! channel.
 
 use revolt_config::{config, E2EEFeatures};
-use revolt_database::{util::e2ee_only, Channel, Database, User};
+use revolt_database::{util::e2ee_only, Channel, Database, Session, User};
 use revolt_result::{create_error, Result};
 
 /// Reject channels where interactions are structurally unavailable.
@@ -48,14 +48,21 @@ pub fn ensure_interactions_allowed(channel: &Channel) -> Result<()> {
 /// encrypted-only refuses it (`group`), and so does an unmarked group for
 /// an encrypted-only account (`sender`). Lifted with
 /// `[features.e2ee] only_enforced = false`.
+///
+/// `session` is the caller's session: the user's on the user routes, `None`
+/// on the routes a bot authenticates (a bot holds no session). It is passed
+/// to the guard as every plain-write route passes its own. The structural
+/// rule refuses direct messages first, so the encrypted direct-message mark
+/// never decides here.
 pub async fn ensure_interactions_allowed_in(
     db: &Database,
     user: &User,
     channel: &Channel,
     permission_channel: &Channel,
+    session: Option<&Session>,
 ) -> Result<()> {
     let e2ee_config = config().await.features.e2ee.clone();
-    interactions_allowed_in(db, &e2ee_config, user, channel, permission_channel).await
+    interactions_allowed_in(db, &e2ee_config, user, channel, permission_channel, session).await
 }
 
 /// [`ensure_interactions_allowed_in`] with the switch passed in
@@ -65,9 +72,10 @@ async fn interactions_allowed_in(
     user: &User,
     channel: &Channel,
     permission_channel: &Channel,
+    session: Option<&Session>,
 ) -> Result<()> {
     structural_rule(channel, permission_channel)?;
-    e2ee_only::plain_write_allowed(db, e2ee_config, user, channel, None).await
+    e2ee_only::plain_write_allowed(db, e2ee_config, user, channel, None, session).await
 }
 
 /// The structural exclusions and the protected refusal
@@ -87,8 +95,11 @@ fn structural_rule(channel: &Channel, permission_channel: &Channel) -> Result<()
 mod tests {
     use std::collections::HashMap;
 
+    use iso8601_timestamp::Timestamp;
     use revolt_config::E2EEFeatures;
-    use revolt_database::{Channel, Database, ForumLayout, ForumSortOrder, User};
+    use revolt_database::{
+        Channel, Database, E2EEDmMark, ForumLayout, ForumSortOrder, Session, User,
+    };
     use revolt_result::{ErrorType, Result};
 
     use super::{ensure_interactions_allowed, interactions_allowed_in};
@@ -123,6 +134,7 @@ mod tests {
             user,
             channel,
             permission_channel,
+            None,
         ))
     }
 
@@ -352,5 +364,79 @@ mod tests {
                 .map(|error| error.error_type),
             Some(ErrorType::InvalidOperation)
         ));
+    }
+
+    /// A session bound to none of the author's devices
+    fn unbound_session() -> Session {
+        Session {
+            id: "session".to_string(),
+            user_id: "user".to_string(),
+            token: "token".to_string(),
+            name: "test".to_string(),
+            last_seen: Timestamp::now_utc(),
+            origin: None,
+            subscription: None,
+        }
+    }
+
+    /// A direct message carrying the encrypted mark, with an author the
+    /// server holds devices for, answers `InvalidOperation` to a sessionless
+    /// call (a bot) and to an unbound one, with the mark switch on or off:
+    /// the structural refusal runs before the guard, so no interaction
+    /// reaches a marked direct message and the answer is the same as for an
+    /// unmarked one.
+    ///
+    /// Control: `structural_rule` moved after the `plain_write_allowed` call
+    /// → with the switch on both calls answer
+    /// `EncryptionRequired { side: "dm" }`.
+    #[test]
+    fn a_marked_direct_message_still_refuses_structurally() {
+        let rt = crate::util::test::rt();
+        let db = Database::Reference(Default::default());
+        let recipients = vec!["user".to_string(), "peer".to_string()];
+        let direct = Channel::DirectMessage {
+            id: "direct".to_string(),
+            active: true,
+            recipients: recipients.clone(),
+            last_message_id: None,
+        };
+        let stored = rt.block_on(db.set_e2ee_dm_mark(&E2EEDmMark {
+            id: "direct".to_string(),
+            recipients,
+            marked_at: Timestamp::now_utc(),
+        }));
+        assert!(matches!(stored, Ok(true)), "the mark is stored");
+
+        let author = User {
+            has_devices: true,
+            ..user(false)
+        };
+        let unbound = unbound_session();
+
+        for dm_mark in [true, false] {
+            let e2ee_config = E2EEFeatures {
+                only_enforced: false,
+                dm_mark,
+                ..Default::default()
+            };
+            for session in [None, Some(&unbound)] {
+                let result = rt.block_on(interactions_allowed_in(
+                    &db,
+                    &e2ee_config,
+                    &author,
+                    &direct,
+                    &direct,
+                    session,
+                ));
+                assert!(
+                    matches!(
+                        result.as_ref().err().map(|error| &error.error_type),
+                        Some(ErrorType::InvalidOperation)
+                    ),
+                    "dm_mark={dm_mark} session={}: {result:?}",
+                    session.is_some()
+                );
+            }
+        }
     }
 }
