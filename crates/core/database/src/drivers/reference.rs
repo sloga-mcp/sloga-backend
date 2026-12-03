@@ -24,6 +24,7 @@ use crate::{
 };
 use crate::{ProtStoreCursor, ProtStoreIntent, ProtStorePurchase};
 use crate::{StaffAuditEntry, TakedownRequest, UploadHashBlock};
+use crate::E2EEDmMark;
 
 database_derived!(
     /// Reference implementation
@@ -96,6 +97,9 @@ database_derived!(
         pub e2ee_blobs: Arc<Mutex<HashMap<String, E2EEBlob>>>,
         pub e2ee_backups: Arc<Mutex<HashMap<String, E2EEBackup>>>,
         pub e2ee_removed_devices: Arc<Mutex<HashMap<String, E2EERemovedDevice>>>,
+        /// Keyed by `_id` (the direct message channel id); its own lock,
+        /// never held with another
+        pub e2ee_dm_marks: Arc<Mutex<HashMap<String, E2EEDmMark>>>,
         pub mls_key_packages: Arc<Mutex<HashMap<String, MlsKeyPackage>>>,
         pub mls_groups: Arc<Mutex<HashMap<String, MlsGroup>>>,
         pub mls_commits: Arc<Mutex<HashMap<String, MlsCommit>>>,
