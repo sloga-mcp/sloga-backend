@@ -403,7 +403,9 @@ mod tests {
         let stored = rt.block_on(db.set_e2ee_dm_mark(&E2EEDmMark {
             id: "direct".to_string(),
             recipients,
-            marked_at: Timestamp::now_utc(),
+            marked_at: Timestamp::from_unix_timestamp_ms(
+                Timestamp::now_utc().to_unix_timestamp_ms(),
+            ),
         }));
         assert!(matches!(stored, Ok(true)), "the mark is stored");
 

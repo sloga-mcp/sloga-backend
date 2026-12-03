@@ -871,7 +871,9 @@ async fn foreign_ticket_clear_dm_mark_case() {
     let mark = revolt_database::E2EEDmMark {
         id: channel_id.clone(),
         recipients,
-        marked_at: iso8601_timestamp::Timestamp::now_utc(),
+        marked_at: iso8601_timestamp::Timestamp::from_unix_timestamp_ms(
+            iso8601_timestamp::Timestamp::now_utc().to_unix_timestamp_ms(),
+        ),
     };
     assert!(
         db.set_e2ee_dm_mark(&mark).await.expect("the mark"),

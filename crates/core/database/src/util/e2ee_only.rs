@@ -419,7 +419,9 @@ mod tests {
         let stored = E2EEDmMark {
             id: channel.id().to_string(),
             recipients,
-            marked_at: Timestamp::now_utc(),
+            marked_at: Timestamp::from_unix_timestamp_ms(
+                Timestamp::now_utc().to_unix_timestamp_ms(),
+            ),
         };
         assert!(db.set_e2ee_dm_mark(&stored).await.unwrap());
     }

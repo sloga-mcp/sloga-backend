@@ -225,7 +225,9 @@ mod tests {
         let mark = E2EEDmMark {
             id: channel_id.to_string(),
             recipients: recipients.iter().map(|user| user.id.clone()).collect(),
-            marked_at: Timestamp::now_utc(),
+            marked_at: Timestamp::from_unix_timestamp_ms(
+                Timestamp::now_utc().to_unix_timestamp_ms(),
+            ),
         };
         assert!(
             harness.db.set_e2ee_dm_mark(&mark).await.expect("the mark"),

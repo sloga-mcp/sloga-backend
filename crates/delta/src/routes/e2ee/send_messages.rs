@@ -276,7 +276,9 @@ pub async fn send_messages(
             let mark = E2EEDmMark {
                 id: dm.id,
                 recipients: dm.recipients,
-                marked_at: Timestamp::now_utc(),
+                marked_at: Timestamp::from_unix_timestamp_ms(
+                    Timestamp::now_utc().to_unix_timestamp_ms(),
+                ),
             };
             if let Err(error) = db.set_e2ee_dm_mark(&mark).await {
                 revolt_config::capture_error(&error);

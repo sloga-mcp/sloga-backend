@@ -1514,7 +1514,9 @@ mod passkey_first_dm_mark_tests {
                 .set_e2ee_dm_mark(&E2EEDmMark {
                     id: dm.id().to_string(),
                     recipients,
-                    marked_at: Timestamp::now_utc(),
+                    marked_at: Timestamp::from_unix_timestamp_ms(
+                        Timestamp::now_utc().to_unix_timestamp_ms(),
+                    ),
                 })
                 .await
                 .expect("set_e2ee_dm_mark");
