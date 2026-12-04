@@ -22,12 +22,17 @@ pub async fn message_pin(
 ) -> Result<EmptyResponse> {
     let channel = target.as_channel(db).await?;
     // Threads inherit their parent channel's permission overrides (a DM is
-    // its own target, read here only for the protected check below).
+    // its own target).
     let permission_channel = channel.permission_target(db).await?.into_owned();
+    let mut query = DatabasePermissionQuery::new(db, &user).channel(&permission_channel);
+    let permissions = calculate_channel_permissions(&mut query).await;
 
-    if !matches!(channel, Channel::DirectMessage { .. }) {
-        let mut query = DatabasePermissionQuery::new(db, &user).channel(&permission_channel);
-        let permissions = calculate_channel_permissions(&mut query).await;
+    if matches!(channel, Channel::DirectMessage { .. }) {
+        // A DM grants no ManageMessages, so either recipient may pin there,
+        // but only a recipient: anyone else gets the answer a message fetch
+        // in that DM gives them, before the message is looked up.
+        permissions.throw_if_lacking_channel_permission(ChannelPermission::ViewChannel)?;
+    } else {
         permissions.throw_if_lacking_channel_permission(ChannelPermission::ManageMessages)?;
 
         // Archived/locked threads reject participation.
@@ -200,6 +205,132 @@ mod test {
             .expect("Failed to find updated message");
 
         assert_eq!(updated_message.pinned, Some(true));
+    }
+
+    /// A DM between `a` and `b` and a plain message from `a` in it
+    async fn dm_with_message(
+        harness: &TestHarness,
+        a: &revolt_database::User,
+        b: &revolt_database::User,
+    ) -> (String, Message) {
+        let dm = Ulid::new().to_string();
+        harness
+            .db
+            .insert_channel(&Channel::DirectMessage {
+                id: dm.clone(),
+                active: true,
+                recipients: vec![a.id.clone(), b.id.clone()],
+                last_message_id: None,
+            })
+            .await
+            .expect("dm");
+
+        let message = Message {
+            id: Ulid::new().to_string(),
+            channel: dm.clone(),
+            author: a.id.clone(),
+            content: Some("Between the two of us".to_string()),
+            ..Default::default()
+        };
+        harness.db.insert_message(&message).await.expect("message");
+        (dm, message)
+    }
+
+    /// Every stored row in `channel_id`
+    async fn rows_in(harness: &TestHarness, channel_id: &str) -> Vec<Message> {
+        harness
+            .db
+            .fetch_messages(MessageQuery {
+                limit: Some(50),
+                filter: MessageFilter {
+                    channel: Some(channel_id.to_string()),
+                    ..Default::default()
+                },
+                time_period: MessageTimePeriod::Absolute {
+                    before: None,
+                    after: None,
+                    sort: None,
+                },
+            })
+            .await
+            .expect("the channel's messages")
+    }
+
+    /// Only a recipient may pin in a DM. Someone outside it who knows the
+    /// DM's id and a message id gets the answer a message fetch in that DM
+    /// gives them, the message stays unpinned and no system message is
+    /// stored. A recipient still pins (positive control: the refusal is
+    /// the membership and nothing else).
+    ///
+    /// Control: the `da871857` route, which skips every check for a DM,
+    /// answers the outsider 204 and posts `MessagePinned` into the DM.
+    #[test]
+    fn pin_in_a_dm_by_an_outsider_is_refused() {
+        crate::util::test::rt().block_on(pin_in_a_dm_by_an_outsider_is_refused_case())
+    }
+
+    async fn pin_in_a_dm_by_an_outsider_is_refused_case() {
+        let harness = TestHarness::new().await;
+        let (_, _, alice) = harness.new_user().await;
+        let (_, bob_session, bob) = harness.new_user().await;
+        let (_, outsider_session, _) = harness.new_user().await;
+        let (dm, message) = dm_with_message(&harness, &alice, &bob).await;
+
+        let (status, body) = pin(&harness, &outsider_session.token, &dm, &message.id).await;
+
+        let fetched = harness
+            .client
+            .get(format!("/channels/{}/messages/{}", dm, message.id))
+            .header(Header::new(
+                "x-session-token",
+                outsider_session.token.to_string(),
+            ))
+            .dispatch()
+            .await;
+        let fetch_status = fetched.status();
+        let fetch_body: Value =
+            serde_json::from_str(&fetched.into_string().await.expect("the fetch's answer"))
+                .expect("a JSON error");
+
+        assert_eq!(status, Status::Forbidden, "{}", body);
+        assert_eq!(body["type"], "MissingPermission", "{}", body);
+        assert_eq!(body["permission"], "ViewChannel", "{}", body);
+        assert_eq!((status, &body), (fetch_status, &fetch_body));
+
+        let stored = harness
+            .db
+            .fetch_message(&message.id)
+            .await
+            .expect("the message");
+        assert_eq!(stored.pinned, None);
+        let rows = rows_in(&harness, &dm).await;
+        assert!(
+            rows.iter().all(|row| row.system.is_none()),
+            "a system message was stored: {:?}",
+            rows
+        );
+
+        let (status, body) = pin(&harness, &bob_session.token, &dm, &message.id).await;
+        assert_eq!(status, Status::NoContent, "{}", body);
+
+        let stored = harness
+            .db
+            .fetch_message(&message.id)
+            .await
+            .expect("the message");
+        assert_eq!(stored.pinned, Some(true));
+        let pinned_by_bob = rows_in(&harness, &dm)
+            .await
+            .into_iter()
+            .filter(|row| {
+                matches!(
+                    &row.system,
+                    Some(revolt_database::SystemMessage::MessagePinned { id, by })
+                        if id == &message.id && by == &bob.id
+                )
+            })
+            .count();
+        assert_eq!(pinned_by_bob, 1);
     }
 
     async fn pin(
