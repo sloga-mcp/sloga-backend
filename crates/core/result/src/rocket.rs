@@ -221,6 +221,12 @@ impl<'r> Responder<'r, 'static> for Error {
             ErrorType::ProtectedStorageFull { .. } => Status::Conflict,
             ErrorType::ProtectedStorageShareFull { .. } => Status::Conflict,
             ErrorType::ProtectedBlobInvalid => Status::BadRequest,
+
+            // Refusals of a caller whose session is still good: 403, never a
+            // 401 (a 401 signs the client out)
+            ErrorType::GuestsDisabled => Status::Forbidden,
+            ErrorType::GuestNotAllowed => Status::Forbidden,
+            ErrorType::GuestCallEncrypted => Status::Forbidden,
         };
 
         // The body no longer carries the location, so log it for server
@@ -671,5 +677,45 @@ mod tests {
         let body = response.body_mut().to_string().await.expect("body");
         let body: serde_json::Value = serde_json::from_str(&body).expect("JSON body");
         assert_eq!(body, serde_json::json!({ "type": "ProtectedBlobInvalid" }));
+    }
+
+    /// Pins the guest errors' statuses: each is a 403 refusal, never a 401
+    /// (a 401 signs the client out); `axum.rs` pins the same table
+    #[test]
+    fn guest_error_statuses() {
+        let client = Client::untracked(rocket::build()).unwrap();
+        let request = client.get("/");
+
+        let cases: [(Error, u16); 3] = [
+            (create_error!(GuestsDisabled), 403),
+            (create_error!(GuestNotAllowed), 403),
+            (create_error!(GuestCallEncrypted), 403),
+        ];
+
+        for (error, code) in cases {
+            let name = format!("{:?}", error.error_type);
+            let response = error.respond_to(request.inner()).unwrap();
+            assert_eq!(response.status().code, code, "{name}");
+        }
+    }
+
+    /// A refused guest gets a body that is the type alone; `axum.rs` pins
+    /// the same answer
+    #[rocket::async_test]
+    async fn guest_not_allowed_is_forbidden_with_type_only_body() {
+        let client = AsyncClient::untracked(rocket::build())
+            .await
+            .expect("local rocket client");
+        let request = client.get("/");
+        let mut response = crate::create_error!(GuestNotAllowed)
+            .respond_to(request.inner())
+            .expect("error responder");
+
+        assert_eq!(response.status(), Status::Forbidden);
+        assert_eq!(response.content_type(), Some(ContentType::JSON));
+
+        let body = response.body_mut().to_string().await.expect("body");
+        let body: serde_json::Value = serde_json::from_str(&body).expect("JSON body");
+        assert_eq!(body, serde_json::json!({ "type": "GuestNotAllowed" }));
     }
 }

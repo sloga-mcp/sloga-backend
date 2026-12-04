@@ -248,6 +248,7 @@ mod tests {
             analytics: false,
             discoverable: false,
             discovery_requested: false,
+            allow_guests: false,
             boost_count: None,
             boost_tier: None,
             voice_region: None,

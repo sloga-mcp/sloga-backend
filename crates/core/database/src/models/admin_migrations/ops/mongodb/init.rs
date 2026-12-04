@@ -1,5 +1,5 @@
 use super::scripts::{
-    create_payment_indexes, create_prot_indexes, create_prot_store_indexes,
+    create_guest_indexes, create_payment_indexes, create_prot_indexes, create_prot_store_indexes,
     create_prot_tank_indexes, create_protected_blob_indexes, create_protected_egress_indexes,
     seed_cipher_numbers_table, LATEST_REVISION, PAYMENT_COLLECTIONS, PROTECTED_BLOB_COLLECTIONS,
     PROT_COLLECTIONS, PROT_STORE_COLLECTIONS, PROT_TANK_COLLECTIONS,
@@ -1611,6 +1611,12 @@ pub async fn create_database(db: &MongoDb) {
     create_protected_egress_indexes(&db)
         .await
         .expect("Failed to create protected channel egress indexes.");
+
+    // Guest accounts. The same helper revision 87 runs: two sparse indexes
+    // on `users`, beside the ones created above.
+    create_guest_indexes(&db)
+        .await
+        .expect("Failed to create guest indexes.");
 
     info!("Created database.");
 }

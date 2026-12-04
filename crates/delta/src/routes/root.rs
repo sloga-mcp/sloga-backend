@@ -466,6 +466,14 @@ pub fn passkeys_feature(
     }
 }
 
+/// # Guest Access
+#[derive(Serialize, JsonSchema, Debug)]
+pub struct GuestsFeature {
+    /// Whether guest access is on for this node. Its limits and counters
+    /// stay on the server
+    pub enabled: bool,
+}
+
 /// # Feature Configuration
 #[derive(Serialize, JsonSchema, Debug)]
 pub struct RevoltFeatures {
@@ -521,6 +529,9 @@ pub struct RevoltFeatures {
     /// Passkeys. Always sent by a server that has them; a reader that finds
     /// it missing must treat every field as false
     pub passkeys: PasskeysFeature,
+    /// Guest access. Always sent by a server that has it; a reader that
+    /// finds it missing must treat it as off
+    pub guests: GuestsFeature,
 }
 
 /// # Limits For Users
@@ -818,6 +829,11 @@ pub fn root_config(config: Settings, passkeys_usable: bool) -> RevoltConfig {
             },
             prot,
             passkeys,
+            // As configured, and only the switch: the lifetime, the captcha
+            // requirement and the caps are never advertised
+            guests: GuestsFeature {
+                enabled: config.features.guests.enabled,
+            },
         },
         ws: config.hosts.events,
         app: config.hosts.app,
@@ -2270,6 +2286,95 @@ mod test {
         // The shipped defaults: nobody can turn it on, and marks are enforced
         assert_eq!(body["features"]["e2ee"]["only"]["available"], false);
         assert_eq!(body["features"]["e2ee"]["only"]["enforced"], true);
+    }
+
+    fn guests_json(config: revolt_config::Settings) -> serde_json::Value {
+        serde_json::to_value(super::root_config(config, false)).unwrap()["features"]["guests"]
+            .clone()
+    }
+
+    /// `features.guests` is always on the wire, carries the switch as
+    /// configured, and the node's own config leaves guest access OFF
+    #[test]
+    fn root_advertises_guests() {
+        let config = crate::util::test::rt().block_on(revolt_config::config());
+        assert!(!config.features.guests.enabled, "guest access ships switched off");
+        assert_eq!(guests_json(config.clone()), serde_json::json!({ "enabled": false }));
+
+        let mut on = config;
+        on.features.guests.enabled = true;
+        assert_eq!(guests_json(on), serde_json::json!({ "enabled": true }));
+    }
+
+    /// The wire shape: the switch and nothing else. The lifetime, the
+    /// captcha requirement and the caps stay on the server, whether guest
+    /// access is on or off
+    #[test]
+    fn guests_advert_carries_the_switch_and_nothing_else() {
+        let mut config = crate::util::test::rt().block_on(revolt_config::config());
+        let guests = &mut config.features.guests;
+        guests.lifetime_days = 3_999_999_979;
+        guests.require_captcha = true;
+        guests.per_ip_hour = 3_999_999_937;
+        guests.site_hour = 3_999_999_893;
+        guests.site_day = 3_999_999_871;
+        guests.per_server_alive = 3_999_999_853;
+
+        for enabled in [false, true] {
+            let mut config = config.clone();
+            config.features.guests.enabled = enabled;
+            let body = serde_json::to_value(super::root_config(config, false)).unwrap();
+            assert_eq!(body["features"]["guests"], serde_json::json!({ "enabled": enabled }));
+
+            // Nothing else about the guest config is on the wire
+            let text = body.to_string();
+            for kept in [
+                "3999999979",
+                "3999999937",
+                "3999999893",
+                "3999999871",
+                "3999999853",
+                "lifetime_days",
+                "require_captcha",
+                "per_ip_hour",
+                "site_hour",
+                "site_day",
+                "per_server_alive",
+            ] {
+                assert!(!text.contains(kept), "GET / carries `{kept}`");
+            }
+        }
+    }
+
+    /// The published schema lists `guests` as always present, with the one
+    /// boolean
+    #[test]
+    fn schema_lists_guests_as_required() {
+        let schema = serde_json::to_value(schemars::schema_for!(super::RevoltFeatures)).unwrap();
+        let required = schema["required"].as_array().expect("required list");
+        assert!(required.contains(&serde_json::json!("guests")));
+
+        let guests = serde_json::to_value(schemars::schema_for!(super::GuestsFeature)).unwrap();
+        assert_eq!(guests["properties"]["enabled"]["type"], "boolean");
+        assert_eq!(guests["properties"].as_object().map(serde_json::Map::len), Some(1));
+    }
+
+    /// `GET /` carries the advert for the node's own config: guest access
+    /// off, and nothing else under `features.guests`
+    #[test]
+    fn root_serves_guests() {
+        crate::util::test::rt().block_on(root_serves_guests_case())
+    }
+
+    async fn root_serves_guests_case() {
+        let harness = crate::util::test::TestHarness::new().await;
+        let response = harness.client.get("/").dispatch().await;
+        assert_eq!(response.status(), Status::Ok);
+
+        // Raw JSON so the assertions cover the wire shape, not the typed struct
+        let body: serde_json::Value =
+            serde_json::from_str(&response.into_string().await.expect("body")).expect("json");
+        assert_eq!(body["features"]["guests"], serde_json::json!({ "enabled": false }));
     }
 
     /// The passkey advert for every combination of the four switches, the

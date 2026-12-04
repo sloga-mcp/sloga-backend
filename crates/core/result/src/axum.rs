@@ -216,6 +216,12 @@ impl IntoResponse for Error {
             ErrorType::ProtectedStorageFull { .. } => StatusCode::CONFLICT,
             ErrorType::ProtectedStorageShareFull { .. } => StatusCode::CONFLICT,
             ErrorType::ProtectedBlobInvalid => StatusCode::BAD_REQUEST,
+
+            // Refusals of a caller whose session is still good: 403, never a
+            // 401 (a 401 signs the client out)
+            ErrorType::GuestsDisabled => StatusCode::FORBIDDEN,
+            ErrorType::GuestNotAllowed => StatusCode::FORBIDDEN,
+            ErrorType::GuestCallEncrypted => StatusCode::FORBIDDEN,
         };
 
         // The body no longer carries the location, so log it for server
@@ -660,5 +666,41 @@ mod tests {
         let body = ready(axum::body::to_bytes(response.into_body(), usize::MAX)).expect("body");
         let body: serde_json::Value = serde_json::from_slice(&body).expect("JSON body");
         assert_eq!(body, serde_json::json!({ "type": "ProtectedBlobInvalid" }));
+    }
+
+    /// Pins the guest errors' statuses: each is a 403 refusal, never a 401
+    /// (a 401 signs the client out); `rocket.rs` pins the same table
+    #[test]
+    fn guest_error_statuses() {
+        let cases: [(Error, u16); 3] = [
+            (create_error!(GuestsDisabled), 403),
+            (create_error!(GuestNotAllowed), 403),
+            (create_error!(GuestCallEncrypted), 403),
+        ];
+
+        for (error, code) in cases {
+            let name = format!("{:?}", error.error_type);
+            assert_eq!(error.into_response().status().as_u16(), code, "{name}");
+        }
+    }
+
+    /// A refused guest gets a body that is the type alone; `rocket.rs` pins
+    /// the same answer
+    #[test]
+    fn guest_not_allowed_is_forbidden_with_type_only_body() {
+        let response = crate::create_error!(GuestNotAllowed).into_response();
+
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+        assert_eq!(
+            response
+                .headers()
+                .get(header::CONTENT_TYPE)
+                .map(|value| value.as_bytes()),
+            Some(&b"application/json"[..])
+        );
+
+        let body = ready(axum::body::to_bytes(response.into_body(), usize::MAX)).expect("body");
+        let body: serde_json::Value = serde_json::from_slice(&body).expect("JSON body");
+        assert_eq!(body, serde_json::json!({ "type": "GuestNotAllowed" }));
     }
 }

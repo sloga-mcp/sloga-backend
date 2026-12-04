@@ -67,6 +67,13 @@ auto_derived_partial!(
         /// Bot information
         #[serde(skip_serializing_if = "Option::is_none")]
         pub bot: Option<BotInformation>,
+        /// Guest information, present only while this is a guest account
+        ///
+        /// Public, like `bot`. Only the server writes it: no request body
+        /// maps onto it, and it has no `FieldsUser` entry, so no client can
+        /// set or clear it.
+        #[serde(skip_serializing_if = "Option::is_none", default)]
+        pub guest: Option<GuestInfo>,
 
         /// Whether this user has opted in to E2EE DMs
         ///
@@ -334,6 +341,14 @@ auto_derived!(
         pub owner: String,
     }
 
+    /// Guest information for if the user is a guest
+    pub struct GuestInfo {
+        /// When the guest account stops being accepted
+        pub expires_at: Timestamp,
+        /// Id of the only server the guest may be a member of
+        pub server: String,
+    }
+
     /// Enumeration providing a hint to the type of user we are handling
     pub enum UserHint {
         /// Could be either a user or a bot
@@ -389,6 +404,7 @@ impl Default for User {
             flags: Default::default(),
             privileged: Default::default(),
             bot: Default::default(),
+            guest: Default::default(),
             e2ee_enabled: Default::default(),
             e2ee_only: Default::default(),
             connections: Default::default(),
@@ -438,9 +454,27 @@ impl User {
         Ok(user)
     }
 
+    /// Whether this is a guest account
+    pub fn is_guest(&self) -> bool {
+        self.guest.is_some()
+    }
+
+    /// Whether this is a guest account whose time has run out
+    ///
+    /// Always false for an account that is not a guest.
+    pub fn guest_expired(&self) -> bool {
+        matches!(&self.guest, Some(guest) if guest.expires_at <= Timestamp::now_utc())
+    }
+
     /// Get limits for this user
     pub async fn limits(&self) -> FeaturesLimits {
         let config = config().await;
+
+        // A guest gets the guest limits whatever else is true of the
+        // account: no perk and no account age lifts them.
+        if self.is_guest() {
+            return config.features.limits.guest.clone();
+        }
 
         // The upload perk lays its sizes over `default`, so it also beats
         // `new_user`; it stays off until the config has a `perk` table.
@@ -609,6 +643,11 @@ impl User {
                     .fetch_user(&bot.id)
                     .await
                     .map_err(credential_lookup_error)?;
+                // A bot is never a guest. Should the two ever meet on one
+                // row, the guest rule wins.
+                if user.is_guest() {
+                    return Err(create_error!(GuestNotAllowed));
+                }
                 Ok((user, String::new()))
             }
             UserHint::User => {
@@ -616,14 +655,25 @@ impl User {
                     .fetch_session_by_token(token)
                     .await
                     .map_err(credential_lookup_error)?;
+                // No guest gets through here yet. The mark on the session
+                // and the mark on the user are each enough to refuse, so a
+                // guest account behind an unmarked session is refused too.
+                if session.guest {
+                    return Err(create_error!(GuestNotAllowed));
+                }
                 let user = db
                     .fetch_user(&session.user_id)
                     .await
                     .map_err(credential_lookup_error)?;
+                if user.is_guest() {
+                    return Err(create_error!(GuestNotAllowed));
+                }
                 Ok((user, session.id))
             }
             UserHint::Any => match User::from_token(db, token, UserHint::User).await {
-                // The bot fallback is only for a token that is not a session
+                // The bot fallback is only for a token that is not a session.
+                // A guest refusal is not `InvalidSession`, so it is returned
+                // as it is and never retried as a bot token.
                 Err(error) if is_invalid_session(&error) => {
                     User::from_token(db, token, UserHint::Bot).await
                 }
@@ -2222,6 +2272,7 @@ mod tests {
             last_seen: iso8601_timestamp::Timestamp::now_utc(),
             origin: None,
             subscription: None,
+            guest: false,
         }
     }
 
@@ -2360,6 +2411,287 @@ mod tests {
             from_token_assert_invalid_session(
                 User::from_token(&db, &bot.token, UserHint::Any).await,
                 "Any",
+            );
+        });
+    }
+
+    const GUEST_SERVER: &str = "01JA0000000000000000000GSV";
+
+    /// 2100-01-01, in whole milliseconds so it reads back unchanged from
+    /// either database
+    fn guest_far_future() -> iso8601_timestamp::Timestamp {
+        iso8601_timestamp::Timestamp::UNIX_EPOCH
+            .checked_add(iso8601_timestamp::Duration::milliseconds(4_102_444_800_000))
+            .unwrap()
+    }
+
+    fn guest_info(expires_at: iso8601_timestamp::Timestamp) -> crate::GuestInfo {
+        crate::GuestInfo {
+            expires_at,
+            server: GUEST_SERVER.to_string(),
+        }
+    }
+
+    fn from_token_assert_guest_refused(result: revolt_result::Result<(User, String)>, case: &str) {
+        match result {
+            Err(error) => assert!(
+                matches!(error.error_type, revolt_result::ErrorType::GuestNotAllowed),
+                "{case}: expected GuestNotAllowed, got {:?}",
+                error.error_type
+            ),
+            Ok((user, session_id)) => panic!(
+                "{case}: expected GuestNotAllowed, got user {} session {session_id:?}",
+                user.id
+            ),
+        }
+    }
+
+    #[test]
+    fn guest_marker_and_expiry() {
+        let ordinary = User::default();
+        assert!(!ordinary.is_guest());
+        assert!(
+            !ordinary.guest_expired(),
+            "an account that is not a guest never counts as an expired one"
+        );
+
+        let live = User {
+            guest: Some(guest_info(guest_far_future())),
+            ..Default::default()
+        };
+        assert!(live.is_guest());
+        assert!(!live.guest_expired());
+
+        let lapsed = User {
+            guest: Some(guest_info(iso8601_timestamp::Timestamp::UNIX_EPOCH)),
+            ..Default::default()
+        };
+        assert!(lapsed.is_guest(), "an expired guest is still a guest");
+        assert!(lapsed.guest_expired());
+    }
+
+    /// Fails if: an ordinary user starts carrying a `guest` key, a stored
+    /// user without the key stops loading, or the guest details do not
+    /// survive a round trip.
+    #[test]
+    fn guest_key_is_stored_only_for_a_guest() {
+        let ordinary = User {
+            id: "01JA0000000000000000000GS0".to_string(),
+            username: "Ordinary".to_string(),
+            discriminator: "1004".to_string(),
+            ..Default::default()
+        };
+        let document = serde_json::to_value(&ordinary).unwrap();
+        assert!(document.get("guest").is_none(), "an ordinary user wrote a guest key: {document}");
+        let parsed: User = serde_json::from_value(document).unwrap();
+        assert_eq!(parsed.guest, None);
+        assert!(!parsed.is_guest());
+
+        let guest = User {
+            guest: Some(guest_info(guest_far_future())),
+            ..ordinary
+        };
+        let document = serde_json::to_value(&guest).unwrap();
+        assert_eq!(document["guest"]["server"], GUEST_SERVER);
+        assert!(
+            document["guest"].get("expires_at").is_some(),
+            "the control: the guest details are written: {document}"
+        );
+        let parsed: User = serde_json::from_value(document).unwrap();
+        assert_eq!(parsed.guest, guest.guest);
+
+        // An update that does not name the field does not touch it
+        let partial = serde_json::to_value(PartialUser::default()).unwrap();
+        assert!(partial.get("guest").is_none(), "an empty update wrote a guest key: {partial}");
+    }
+
+    /// Fails if: the guest test stops being the first one in `limits`. The
+    /// id here is not a ULID, which the account-age test that follows
+    /// refuses to read, and the referral count would earn the upload perk.
+    #[tokio::test]
+    async fn limits_for_a_guest_are_the_guest_limits() {
+        let guest = User {
+            guest: Some(guest_info(guest_far_future())),
+            referral_count: Some(i32::MAX),
+            ..Default::default()
+        };
+
+        let limits = guest.limits().await;
+        let configured = revolt_config::config().await.features.limits.guest;
+        assert_eq!(limits.servers, configured.servers);
+        assert_eq!(limits.bots, configured.bots);
+        assert_eq!(limits.outgoing_friend_requests, configured.outgoing_friend_requests);
+        assert_eq!(limits.message_length, configured.message_length);
+        assert_eq!(limits.message_attachments, configured.message_attachments);
+        assert_eq!(limits.video, configured.video);
+        assert_eq!(limits.file_upload_size_limit, configured.file_upload_size_limit);
+    }
+
+    /// Fails if: removing a field, or an update that does not name the
+    /// guest details, clears them.
+    #[test]
+    fn no_field_removal_clears_the_guest_marker() {
+        let mut user = User {
+            guest: Some(guest_info(guest_far_future())),
+            ..Default::default()
+        };
+
+        for field in [
+            FieldsUser::Avatar,
+            FieldsUser::StatusText,
+            FieldsUser::StatusPresence,
+            FieldsUser::StatusActivity,
+            FieldsUser::ProfileContent,
+            FieldsUser::ProfileBackground,
+            FieldsUser::ProfileLinks,
+            FieldsUser::DisplayName,
+            FieldsUser::Pronouns,
+            FieldsUser::Connections,
+            FieldsUser::NameStyle,
+            FieldsUser::CustomBadge,
+            FieldsUser::Suspension,
+            FieldsUser::Supporter,
+            FieldsUser::ReferralPending,
+            FieldsUser::WelcomedAt,
+            FieldsUser::ReferralCount,
+            FieldsUser::DmGuard,
+            FieldsUser::None,
+            FieldsUser::Cipher,
+        ] {
+            user.remove_field(&field);
+        }
+        user.apply_options(PartialUser::default());
+
+        assert_eq!(user.guest, Some(guest_info(guest_far_future())));
+    }
+
+    #[tokio::test]
+    async fn from_token_refuses_a_guest_session() {
+        use crate::UserHint;
+
+        database_test!(|db| async move {
+            // An ordinary user behind a session that carries the guest mark
+            let user = User::create(&db, "Marked".to_string(), None, None)
+                .await
+                .unwrap();
+            assert!(!user.is_guest(), "the control: the user is not a guest");
+            let session = crate::Session {
+                guest: true,
+                ..from_token_session(
+                    "01SESSIONFROMTOKENGUESTS000",
+                    &user.id,
+                    "token-from-token-guest-session",
+                )
+            };
+            db.save_session(&session).await.unwrap();
+
+            for hint in [UserHint::User, UserHint::Any] {
+                let case = format!("{hint:?}");
+                from_token_assert_guest_refused(
+                    User::from_token(&db, &session.token, hint).await,
+                    &case,
+                );
+            }
+        });
+    }
+
+    #[tokio::test]
+    async fn from_token_refuses_a_guest_user() {
+        use crate::UserHint;
+
+        database_test!(|db| async move {
+            // A guest account behind a session that lost its guest mark
+            let user = User::create(
+                &db,
+                "Visitor".to_string(),
+                None,
+                PartialUser {
+                    guest: Some(guest_info(guest_far_future())),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+            assert_eq!(
+                db.fetch_user(&user.id).await.unwrap().guest,
+                Some(guest_info(guest_far_future())),
+                "the control: the guest details are stored"
+            );
+            let session = from_token_session(
+                "01SESSIONFROMTOKENGUESTU000",
+                &user.id,
+                "token-from-token-guest-user",
+            );
+            assert!(!session.guest, "the control: the session is not marked");
+            db.save_session(&session).await.unwrap();
+
+            for hint in [UserHint::User, UserHint::Any] {
+                let case = format!("{hint:?}");
+                from_token_assert_guest_refused(
+                    User::from_token(&db, &session.token, hint).await,
+                    &case,
+                );
+            }
+        });
+    }
+
+    #[tokio::test]
+    async fn from_token_refuses_a_bot_whose_user_is_a_guest() {
+        use crate::{Bot, PartialBot, UserHint};
+
+        database_test!(|db| async move {
+            let owner = User::create(&db, "Owner".to_string(), None, None)
+                .await
+                .unwrap();
+            let (bot, _) = Bot::create(&db, "Bot".to_string(), &owner, None::<PartialBot>)
+                .await
+                .unwrap();
+            User::from_token(&db, &bot.token, UserHint::Bot)
+                .await
+                .expect("the control: the bot token works before the mark");
+
+            // Nothing writes this today; the row is forced into the state
+            db.update_user(
+                &bot.id,
+                &PartialUser {
+                    guest: Some(guest_info(guest_far_future())),
+                    ..Default::default()
+                },
+                vec![],
+            )
+            .await
+            .unwrap();
+
+            for hint in [UserHint::Bot, UserHint::Any] {
+                let case = format!("{hint:?}");
+                from_token_assert_guest_refused(
+                    User::from_token(&db, &bot.token, hint).await,
+                    &case,
+                );
+            }
+        });
+    }
+
+    /// A deleted guest is still a guest, in memory and stored
+    #[tokio::test]
+    async fn mark_deleted_keeps_the_guest_marker() {
+        database_test!(|db| async move {
+            let mut user = User {
+                id: "01JA0000000000000000000GS1".to_string(),
+                username: "DeletedGuest".to_string(),
+                discriminator: "1005".to_string(),
+                guest: Some(guest_info(guest_far_future())),
+                ..Default::default()
+            };
+            db.insert_user(&user).await.unwrap();
+
+            user.mark_deleted(&db).await.unwrap();
+
+            assert!(user.is_guest(), "the in-memory user lost the marker");
+            assert_eq!(
+                db.fetch_user(&user.id).await.unwrap().guest,
+                Some(guest_info(guest_far_future())),
+                "the stored user lost the marker"
             );
         });
     }

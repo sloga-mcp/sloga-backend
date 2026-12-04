@@ -73,6 +73,7 @@ mod tests {
                 chats_only: None,
                 no_ring: None,
             }),
+            guest: false,
         }
     }
 

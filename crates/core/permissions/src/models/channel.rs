@@ -163,6 +163,21 @@ impl_op_ex_commutative!(+ |a: &u64, b: &ChannelPermission| -> u64 { *a | *b as u
 pub static ALLOW_IN_TIMEOUT: Lazy<u64> =
     Lazy::new(|| ChannelPermission::ViewChannel + ChannelPermission::ReadMessageHistory);
 
+/// Everything a temporary guest may ever hold in a server channel. The
+/// permission calculus restricts a guest to this as its last step, after
+/// roles, overrides and the owner and staff grants, so no role or override
+/// can hand a guest anything outside it: no files, embeds, video, invites,
+/// mass mentions or moderation.
+pub static GUEST_MASK: Lazy<u64> = Lazy::new(|| {
+    ChannelPermission::ViewChannel
+        + ChannelPermission::ReadMessageHistory
+        + ChannelPermission::Connect
+        + ChannelPermission::Speak
+        + ChannelPermission::Listen
+        + ChannelPermission::SendMessage
+        + ChannelPermission::React
+});
+
 pub static DEFAULT_PERMISSION_VIEW_ONLY: Lazy<u64> =
     Lazy::new(|| ChannelPermission::ViewChannel + ChannelPermission::ReadMessageHistory);
 

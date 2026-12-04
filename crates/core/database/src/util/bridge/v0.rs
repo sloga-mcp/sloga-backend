@@ -1411,6 +1411,7 @@ impl From<crate::Server> for Server {
             analytics: value.analytics,
             discoverable: value.discoverable,
             discovery_requested: value.discovery_requested,
+            allow_guests: value.allow_guests,
             boost_count: value.boost_count.unwrap_or_default() as u32,
             boost_tier: value.boost_tier.unwrap_or_default() as u32,
             voice_region: value.voice_region,
@@ -1445,6 +1446,7 @@ impl From<Server> for crate::Server {
             analytics: value.analytics,
             discoverable: value.discoverable,
             discovery_requested: value.discovery_requested,
+            allow_guests: value.allow_guests,
             boost_count: Some(value.boost_count as i32),
             boost_tier: Some(value.boost_tier as i32),
             voice_region: value.voice_region,
@@ -1477,6 +1479,7 @@ impl From<crate::PartialServer> for PartialServer {
             analytics: value.analytics,
             discoverable: value.discoverable,
             discovery_requested: value.discovery_requested,
+            allow_guests: value.allow_guests,
             boost_count: value.boost_count.map(|v| v as u32),
             boost_tier: value.boost_tier.map(|v| v as u32),
             voice_region: value.voice_region,
@@ -1509,6 +1512,7 @@ impl From<PartialServer> for crate::PartialServer {
             analytics: value.analytics,
             discoverable: value.discoverable,
             discovery_requested: value.discovery_requested,
+            allow_guests: value.allow_guests,
             boost_count: value.boost_count.map(|v| v as i32),
             boost_tier: value.boost_tier.map(|v| v as i32),
             voice_region: value.voice_region,
@@ -1750,6 +1754,7 @@ impl crate::User {
             flags: self.flags.unwrap_or_default() as u32,
             privileged: self.privileged,
             bot: self.bot.map(|bot| bot.into()),
+            guest: self.guest.map(|guest| guest.into()),
             e2ee_enabled: self.e2ee_enabled,
             e2ee_only: self.e2ee_only,
             name_style,
@@ -1841,6 +1846,7 @@ impl crate::User {
             flags: self.flags.unwrap_or_default() as u32,
             privileged: self.privileged,
             bot: self.bot.map(|bot| bot.into()),
+            guest: self.guest.map(|guest| guest.into()),
             e2ee_enabled: self.e2ee_enabled,
             e2ee_only: self.e2ee_only,
             name_style,
@@ -1888,6 +1894,7 @@ impl crate::User {
             flags: self.flags.unwrap_or_default() as u32,
             privileged: self.privileged,
             bot: self.bot.map(|bot| bot.into()),
+            guest: self.guest.map(|guest| guest.into()),
             e2ee_enabled: self.e2ee_enabled,
             e2ee_only: self.e2ee_only,
             name_style,
@@ -1943,6 +1950,7 @@ impl crate::User {
             flags: self.flags.unwrap_or_default() as u32,
             privileged: self.privileged,
             bot: self.bot.map(|bot| bot.into()),
+            guest: self.guest.map(|guest| guest.into()),
             e2ee_enabled: self.e2ee_enabled,
             e2ee_only: self.e2ee_only,
             name_style,
@@ -1985,6 +1993,8 @@ impl From<User> for crate::User {
             flags: Some(value.flags as i32),
             privileged: value.privileged,
             bot: value.bot.map(Into::into),
+            // Only the server marks an account as a guest, never an API value
+            guest: None,
             e2ee_enabled: value.e2ee_enabled,
             e2ee_only: value.e2ee_only,
             suspended_until: None,
@@ -2026,6 +2036,7 @@ impl From<crate::PartialUser> for PartialUser {
             flags: value.flags.map(|flags| flags as u32),
             privileged: value.privileged,
             bot: value.bot.map(|bot| bot.into()),
+            guest: value.guest.map(|guest| guest.into()),
             e2ee_enabled: value.e2ee_enabled,
             e2ee_only: value.e2ee_only,
             name_style: value.name_style,
@@ -2350,6 +2361,16 @@ impl From<BotInformation> for crate::BotInformation {
     fn from(value: BotInformation) -> crate::BotInformation {
         crate::BotInformation {
             owner: value.owner_id,
+        }
+    }
+}
+
+// One direction only: an API value is never turned into the database marker
+impl From<crate::GuestInfo> for GuestInfo {
+    fn from(value: crate::GuestInfo) -> Self {
+        GuestInfo {
+            expires_at: value.expires_at,
+            server: value.server,
         }
     }
 }
@@ -4454,6 +4475,187 @@ mod e2ee_only_bridge_tests {
             assert!(
                 matches!(back, crate::Channel::Group { e2ee_only, .. } if e2ee_only == mark)
             );
+        }
+    }
+}
+
+#[cfg(test)]
+mod guest_bridge_tests {
+    use iso8601_timestamp::Timestamp;
+    use revolt_models::v0;
+
+    use crate::Database;
+
+    const GUEST_SERVER: &str = "01JA0000000000000000SERVER";
+
+    fn guest_info() -> crate::GuestInfo {
+        crate::GuestInfo {
+            expires_at: Timestamp::UNIX_EPOCH,
+            server: GUEST_SERVER.to_string(),
+        }
+    }
+
+    fn expected() -> Option<v0::GuestInfo> {
+        Some(v0::GuestInfo {
+            expires_at: Timestamp::UNIX_EPOCH,
+            server: GUEST_SERVER.to_string(),
+        })
+    }
+
+    fn guest() -> crate::User {
+        crate::User {
+            id: "01JA00000000000000000GUEST".to_string(),
+            username: "Guest".to_string(),
+            discriminator: "1001".to_string(),
+            status: Some(crate::UserStatus {
+                text: Some("Just looking".to_string()),
+                presence: None,
+                activity: None,
+            }),
+            guest: Some(guest_info()),
+            ..Default::default()
+        }
+    }
+
+    fn stranger() -> crate::User {
+        crate::User {
+            id: "01JA00000000000000000USERB".to_string(),
+            username: "Stranger".to_string(),
+            discriminator: "1002".to_string(),
+            ..Default::default()
+        }
+    }
+
+    /// Fails if: a viewer who may not see the profile, or nobody in
+    /// particular, stops receiving the guest marker, so clients could no
+    /// longer tag the account as a guest.
+    #[tokio::test]
+    async fn the_guest_marker_is_public_in_every_view() {
+        let db = Database::Reference(Default::default());
+        let stranger = stranger();
+
+        for perspective in [None, Some(&stranger)] {
+            let seen = guest().into(&db, perspective).await;
+            assert_eq!(
+                seen.status, None,
+                "the control: this view may not see the profile"
+            );
+            assert_eq!(seen.guest, expected());
+
+            let json = serde_json::to_value(&seen).unwrap();
+            assert_eq!(
+                json["guest"]["server"],
+                serde_json::Value::String(GUEST_SERVER.to_string())
+            );
+            assert!(json["guest"]["expires_at"].is_string());
+
+            let known = guest().into_known(perspective, false).await;
+            assert_eq!(known.guest, expected());
+        }
+
+        // With no viewer at all, this conversion hides the profile too
+        let nobody = guest().into_known(None::<&crate::User>, false).await;
+        assert_eq!(nobody.status, None);
+        assert_eq!(nobody.guest, expected());
+
+        let known = guest().into_known_static(false).await;
+        assert!(
+            known.status.is_some(),
+            "the control: the status is there to hide"
+        );
+        assert_eq!(known.guest, expected());
+
+        let own = guest().into_self(true).await;
+        assert_eq!(own.guest, expected());
+    }
+
+    #[tokio::test]
+    async fn an_ordinary_user_has_no_guest_key() {
+        let seen = stranger().into_known_static(false).await;
+        assert_eq!(seen.guest, None);
+
+        let json = serde_json::to_value(&seen).unwrap();
+        assert_eq!(json.get("guest"), None);
+    }
+
+    #[test]
+    fn a_partial_user_carries_the_guest_marker() {
+        let partial: v0::PartialUser = crate::PartialUser {
+            guest: Some(guest_info()),
+            ..Default::default()
+        }
+        .into();
+        assert_eq!(partial.guest, expected());
+
+        let untouched: v0::PartialUser = crate::PartialUser::default().into();
+        assert_eq!(untouched.guest, None);
+        let json = serde_json::to_value(&untouched).unwrap();
+        assert_eq!(json.get("guest"), None);
+    }
+
+    /// Fails if: a user in its API form can be turned back into a database
+    /// user that is marked as a guest.
+    #[tokio::test]
+    async fn an_api_user_never_becomes_a_database_guest() {
+        let seen = guest().into_known_static(false).await;
+        assert_eq!(seen.guest, expected(), "the control: the marker went out");
+
+        let back: crate::User = seen.into();
+        assert!(back.guest.is_none());
+    }
+
+    fn server(allow_guests: bool) -> crate::Server {
+        let mut server: crate::Server = serde_json::from_value(serde_json::json!({
+            "_id": GUEST_SERVER,
+            "owner": "01JA00000000000000000USERB",
+            "name": "Server",
+            "channels": [],
+            "default_permissions": 0
+        }))
+        .unwrap();
+        server.allow_guests = allow_guests;
+        server
+    }
+
+    #[test]
+    fn a_server_keeps_its_guest_setting() {
+        let open: v0::Server = server(true).into();
+        assert!(open.allow_guests);
+        let json = serde_json::to_value(&open).unwrap();
+        assert_eq!(
+            json.get("allow_guests"),
+            Some(&serde_json::Value::Bool(true))
+        );
+
+        let back: crate::Server = open.into();
+        assert!(back.allow_guests);
+
+        let closed: v0::Server = server(false).into();
+        assert!(!closed.allow_guests);
+        let json = serde_json::to_value(&closed).unwrap();
+        assert_eq!(json.get("allow_guests"), None);
+    }
+
+    /// An explicit `false` is what tells clients the setting was switched
+    /// off, so the partial has to carry it
+    #[test]
+    fn a_partial_server_keeps_its_guest_setting() {
+        for setting in [Some(true), Some(false), None] {
+            let partial: v0::PartialServer = crate::PartialServer {
+                allow_guests: setting,
+                ..Default::default()
+            }
+            .into();
+            assert_eq!(partial.allow_guests, setting);
+
+            let json = serde_json::to_value(&partial).unwrap();
+            assert_eq!(
+                json.get("allow_guests"),
+                setting.map(serde_json::Value::Bool).as_ref()
+            );
+
+            let back: crate::PartialServer = partial.into();
+            assert_eq!(back.allow_guests, setting);
         }
     }
 }

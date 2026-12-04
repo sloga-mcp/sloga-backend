@@ -85,6 +85,13 @@ auto_derived_partial!(
             serde(skip_serializing_if = "crate::if_false", default)
         )]
         pub discovery_requested: bool,
+        /// Whether people may join this server as temporary guests from an
+        /// invite link, without an account (set by the owner only)
+        #[cfg_attr(
+            feature = "serde",
+            serde(skip_serializing_if = "crate::if_false", default)
+        )]
+        pub allow_guests: bool,
 
         /// Number of active boost slots applied to this server
         /// (server-computed; never client-writable)
@@ -291,6 +298,8 @@ auto_derived!(
         pub discoverable: Option<bool>,
         /// Whether the owner requests a public discovery listing (owner-only; admin approves via `discoverable`)
         pub discovery_requested: Option<bool>,
+        /// Whether people may join this server as temporary guests from an invite link, without an account (owner-only)
+        pub allow_guests: Option<bool>,
         /// Whether analytics should be collected for this server
         ///
         /// Must be enabled in order to show up on [Sloga Discover](https://sloga.gg/discover/).

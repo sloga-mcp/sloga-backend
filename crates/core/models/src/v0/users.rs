@@ -74,6 +74,12 @@ auto_derived_partial!(
         /// Bot information
         #[cfg_attr(feature = "serde", serde(skip_serializing_if = "Option::is_none"))]
         pub bot: Option<BotInformation>,
+        /// Guest information, present only on a temporary guest account
+        ///
+        /// Public. Set by the server when the guest is created; no user
+        /// edit can set, change or clear it.
+        #[cfg_attr(feature = "serde", serde(skip_serializing_if = "Option::is_none"))]
+        pub guest: Option<GuestInfo>,
 
         /// Whether this user has opted in to E2EE DMs
         ///
@@ -575,6 +581,14 @@ auto_derived!(
         pub owner_id: String,
     }
 
+    /// Guest information for if the user is a temporary guest
+    pub struct GuestInfo {
+        /// When the guest account expires
+        pub expires_at: Timestamp,
+        /// Id of the only server this guest may be in
+        pub server: String,
+    }
+
     /// User lookup information
     #[cfg_attr(feature = "validator", derive(Validate))]
     pub struct DataSendFriendRequest {
@@ -676,5 +690,76 @@ impl CheckRelationship for Vec<Relationship> {
         }
 
         RelationshipStatus::None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn user_json() -> serde_json::Value {
+        json!({
+            "_id": "01GUESTUSER",
+            "username": "guest",
+            "discriminator": "0001",
+            "relationship": "None",
+            "online": false
+        })
+    }
+
+    #[test]
+    fn user_without_guest_has_no_guest_key() {
+        let user: User = serde_json::from_value(user_json()).expect("`User`");
+        assert_eq!(user.guest, None);
+
+        let value = serde_json::to_value(&user).expect("`Value`");
+        assert!(value.get("guest").is_none());
+    }
+
+    #[test]
+    fn guest_info_round_trips_on_user() {
+        let mut input = user_json();
+        input["guest"] = json!({
+            "expires_at": "2026-12-11T00:00:00.000Z",
+            "server": "01GUESTSERVER"
+        });
+
+        let user: User = serde_json::from_value(input).expect("`User`");
+        let guest = user.guest.clone().expect("`GuestInfo`");
+        assert_eq!(guest.server, "01GUESTSERVER");
+
+        let value = serde_json::to_value(&user).expect("`Value`");
+        assert_eq!(value["guest"]["server"], "01GUESTSERVER");
+        assert!(value["guest"]["expires_at"].is_string());
+
+        let again: User = serde_json::from_value(value).expect("`User`");
+        assert_eq!(again, user);
+    }
+
+    #[test]
+    fn partial_user_carries_guest_and_skips_it_when_unset() {
+        let partial = PartialUser::default();
+        assert_eq!(partial.guest, None);
+
+        let value = serde_json::to_value(&partial).expect("`Value`");
+        assert!(value.get("guest").is_none());
+    }
+
+    /// The edit payload has no guest field, so a client that sends one
+    /// changes nothing.
+    #[test]
+    fn edit_payload_ignores_guest() {
+        let plain: DataEditUser = serde_json::from_value(json!({})).expect("`DataEditUser`");
+        let with_guest: DataEditUser = serde_json::from_value(json!({
+            "guest": {
+                "expires_at": "2026-12-11T00:00:00.000Z",
+                "server": "01GUESTSERVER"
+            }
+        }))
+        .expect("`DataEditUser`");
+        assert_eq!(plain, with_guest);
+
+        assert!(serde_json::from_value::<Vec<FieldsUser>>(json!(["Guest"])).is_err());
     }
 }

@@ -26,7 +26,7 @@ struct MigrationInfo {
     revision: i32,
 }
 
-pub const LATEST_REVISION: i32 = 84; // MUST BE +1 to last migration
+pub const LATEST_REVISION: i32 = 88; // MUST BE +1 to last migration
 
 pub async fn migrate_database(db: &MongoDb) {
     let migrations = db.col::<Document>("migrations");
@@ -3270,6 +3270,35 @@ pub async fn run_migrations(db: &MongoDb, revision: i32) -> i32 {
             .expect("Failed to create protected channel egress indexes.");
     }
 
+    // Guest accounts = 87/88, reserved with the merge steward. 84, 85 and 86
+    // are not in this tree: they belong to branches that land first
+    // (plain-ephemeral `<= 84` / 85, passkey P2 `<= 85` / 86, Slim M5
+    // `<= 86` / 87), each as its own top-level guard between the S3 block
+    // and this one. This block stays the last of the chain and must not be
+    // deployed ahead of them: a database it has taken to 88 would never run
+    // a block numbered below that.
+    //
+    // If the landing order changes the steward renumbers, and that is the
+    // steward's alone; it touches only this guard, LATEST_REVISION, the
+    // latest-revision pin, and the `revision_87_*` test names and literals
+    // (the 87 count and the 84 to 86 allowance in the guard-count pin of
+    // `afk_backfill_tests`, the stored revisions and the `migration_rev87_*`
+    // database names in `tests`, and the revision named in the doc comment
+    // of `create_guest_indexes` and in init.rs). `guest_migration_tests`
+    // finds this block by its content and needs no edit.
+    if revision <= 87 {
+        info!("Running migration [revision 87 / 04-12-2026]: Create the sparse guest_expires_at and guest_server indexes on users (guest accounts)");
+
+        // Indexes only: no document changes, and no collection is created
+        // (`users` always exists). Same contract as revision 83: the indexes
+        // come from the same helper as init.rs, a re-run is a no-op, and a
+        // failure (a same-named index with another spec included) panics, so
+        // the revision is not advanced without them.
+        create_guest_indexes(&db.db())
+            .await
+            .expect("Failed to create guest indexes.");
+    }
+
     // Reminder to update LATEST_REVISION when adding new migrations.
     LATEST_REVISION.max(revision)
 }
@@ -3766,6 +3795,41 @@ pub async fn create_protected_egress_indexes(
                 },
                 "name": "protected_channel_egress_expires",
                 "expireAfterSeconds": 0_i32
+            }
+        ]
+    })
+    .await?;
+
+    Ok(())
+}
+
+/// Revision 87: the guest account indexes on `users`, shared by the migration and `init.rs` (same
+/// shape as create_protected_egress_indexes). Re-running is a no-op.
+///
+/// Both are sparse: only a guest account carries the `guest` field, so every other user stays out
+/// of them. Neither is unique, and neither expires documents on its own: an expired guest is
+/// removed by the purge sweep, which has more to clean up than the user document.
+pub async fn create_guest_indexes(
+    db: &crate::mongodb::Database,
+) -> Result<(), crate::mongodb::error::Error> {
+    db.run_command(doc! {
+        "createIndexes": "users",
+        "indexes": [
+            // Serves the purge sweep: guests whose time has run out.
+            {
+                "key": {
+                    "guest.expires_at": 1_i32
+                },
+                "name": "guest_expires_at",
+                "sparse": true
+            },
+            // Serves the count of guests alive in one server.
+            {
+                "key": {
+                    "guest.server": 1_i32
+                },
+                "name": "guest_server",
+                "sparse": true
             }
         ]
     })
@@ -4326,8 +4390,8 @@ mod afk_backfill_tests {
     #[test]
     fn latest_revision_is_pinned() {
         assert_eq!(
-            LATEST_REVISION, 84,
-            "the AFK backfill is revision 72, the ViewAuditLog backfill 73, the payments collections 74, protected channels 75, the Prot collections 76, E2EE removal tombstones 77, protected channels S2 78, the Prot tanks (S5b) 79, protected channels S4 80, the Prot store (S6) 81, passkeys 82, protected channels S3 83"
+            LATEST_REVISION, 88,
+            "the AFK backfill is revision 72, the ViewAuditLog backfill 73, the payments collections 74, protected channels 75, the Prot collections 76, E2EE removal tombstones 77, protected channels S2 78, the Prot tanks (S5b) 79, protected channels S4 80, the Prot store (S6) 81, passkeys 82, protected channels S3 83, guest accounts 87 (84 to 86 are reserved for branches that land first)"
         );
     }
 
@@ -4379,11 +4443,14 @@ mod afk_backfill_tests {
     }
 
     /// The AFK backfill was the last migration when it landed; so were
-    /// revision 81 (the Prot store, S6) and the passkeys block (82), and
-    /// protected channels S3 (83) now is. The 72 to 83 guards are pinned to
-    /// exactly one block each, and the last guard to `LATEST_REVISION - 1`.
+    /// revision 81 (the Prot store, S6), the passkeys block (82) and
+    /// protected channels S3 (83), and guest accounts (87) now is. The 72 to
+    /// 83 guards and the 87 guard are pinned to exactly one block each, and
+    /// the last guard to `LATEST_REVISION - 1`. 84, 85 and 86 are reserved
+    /// for branches that land before guest accounts and are not in this
+    /// tree yet.
     #[test]
-    fn backfill_is_guarded_by_revision_72_and_revision_83_is_the_last_migration() {
+    fn backfill_is_guarded_by_revision_72_and_revision_87_is_the_last_migration() {
         let guards: Vec<i32> = shipping()
             .match_indices("if revision <= ")
             .map(|(at, needle)| {
@@ -4453,6 +4520,21 @@ mod afk_backfill_tests {
             guards.iter().filter(|guard| **guard == 83).count(),
             1,
             "exactly one `if revision <= 83` block"
+        );
+        // Reserved for queued branches (plain-ephemeral 84, passkey P2 85,
+        // Slim M5 86): a guard that has not landed is absent, one that has
+        // landed appears once. Remove this allowance as each lands, by
+        // moving its number to an exactly-one pin like the ones above.
+        for reserved in 84..=86 {
+            assert!(
+                guards.iter().filter(|guard| **guard == reserved).count() <= 1,
+                "at most one `if revision <= {reserved}` block"
+            );
+        }
+        assert_eq!(
+            guards.iter().filter(|guard| **guard == 87).count(),
+            1,
+            "exactly one `if revision <= 87` block"
         );
         assert_eq!(
             guards.iter().max(),
@@ -8322,6 +8404,224 @@ mod tests {
         db.drop_database().await;
         guard.disarm();
     }
+
+    /// The two guest indexes on `users`, spelled out here rather than read
+    /// from `create_guest_indexes()`, so a drift in the shared spec fails:
+    /// each is one ascending key whose only option is `sparse`.
+    async fn assert_has_the_guest_indexes(mongo: &crate::MongoDb) {
+        let ascending = Bson::Int32(1);
+        for (name, path) in [
+            ("guest_expires_at", "guest.expires_at"),
+            ("guest_server", "guest.server"),
+        ] {
+            let index = named_index(mongo, "users", name)
+                .await
+                .unwrap_or_else(|| panic!("users must carry {name}"));
+            let key: Vec<(&str, &Bson)> = index
+                .get_document("key")
+                .expect("key")
+                .iter()
+                .map(|(field, order)| (field.as_str(), order))
+                .collect();
+            assert_eq!(key, vec![(path, &ascending)], "the key of {name}");
+            let mut options = index.clone();
+            for known in ["v", "key", "name", "ns"] {
+                options.remove(known);
+            }
+            assert_eq!(options, doc! { "sparse": true }, "the options of {name}");
+        }
+    }
+
+    /// A fresh database (init.rs) carries both guest indexes on `users`.
+    #[tokio::test]
+    async fn init_creates_the_guest_indexes() {
+        // Named by hand for the same 63-character reason as above.
+        let db = crate::DatabaseInfo::Test("migration_init_guests".to_string())
+            .connect()
+            .await
+            .expect("Database connection failed.");
+        db.drop_database().await;
+        let guard = crate::test_teardown::TestDatabaseGuard::arm(&db).await;
+
+        {
+            #[allow(irrefutable_let_patterns)]
+            let Database::MongoDb(mongo) = db.clone() else {
+                // Indexes exist only on MongoDB.
+                db.drop_database().await;
+                guard.disarm();
+                return;
+            };
+
+            super::super::init::create_database(&mongo).await;
+            assert_has_the_guest_indexes(&mongo).await;
+        }
+
+        db.drop_database().await;
+        guard.disarm();
+    }
+
+    /// Revision 87 on a database stored at 87 creates both guest indexes and
+    /// returns LATEST_REVISION. A second run (the stored revision unadvanced
+    /// after a crash) is a no-op over them and over the user documents. A
+    /// database stored anywhere from 83 to 87 runs the block (84 to 86 are
+    /// reserved for blocks that are not in this tree), and a database at
+    /// LATEST_REVISION does not: a dropped index stays gone.
+    #[tokio::test]
+    async fn revision_87_creates_the_guest_indexes_and_is_rerunnable() {
+        // Named by hand for the same 63-character reason as above.
+        let db = crate::DatabaseInfo::Test("migration_rev87_guests".to_string())
+            .connect()
+            .await
+            .expect("Database connection failed.");
+        db.drop_database().await;
+        let guard = crate::test_teardown::TestDatabaseGuard::arm(&db).await;
+
+        {
+            #[allow(irrefutable_let_patterns)]
+            let Database::MongoDb(mongo) = db.clone() else {
+                // The migration scripts are MongoDB-only.
+                db.drop_database().await;
+                guard.disarm();
+                return;
+            };
+
+            assert_eq!(
+                super::run_migrations(&mongo, 87).await,
+                super::LATEST_REVISION
+            );
+            assert_has_the_guest_indexes(&mongo).await;
+
+            let users = mongo.col::<Document>("users");
+            let guest = doc! {
+                "_id": "G1",
+                "username": "guest",
+                "guest": { "expires_at": "2026-12-11T00:00:00.000Z", "server": "S1" }
+            };
+            let member = doc! { "_id": "U1", "username": "member" };
+            users
+                .insert_many(vec![guest.clone(), member.clone()])
+                .await
+                .expect("two user rows");
+
+            // Re-running over a populated collection changes nothing.
+            assert_eq!(
+                super::run_migrations(&mongo, 87).await,
+                super::LATEST_REVISION,
+                "a re-run"
+            );
+            assert_has_the_guest_indexes(&mongo).await;
+            assert_eq!(users.count_documents(doc! {}).await.expect("count"), 2);
+            assert_eq!(
+                users.find_one(doc! { "_id": "G1" }).await.expect("find"),
+                Some(guest)
+            );
+            assert_eq!(
+                users.find_one(doc! { "_id": "U1" }).await.expect("find"),
+                Some(member)
+            );
+
+            // Every stored revision below LATEST_REVISION runs the block.
+            for stored in 83..=87 {
+                mongo
+                    .db()
+                    .run_command(doc! { "dropIndexes": "users", "index": "guest_server" })
+                    .await
+                    .expect("drop a guest index");
+                assert_eq!(
+                    super::run_migrations(&mongo, stored).await,
+                    super::LATEST_REVISION,
+                    "stored at {stored}"
+                );
+                assert_has_the_guest_indexes(&mongo).await;
+            }
+
+            // At LATEST_REVISION the block does not run.
+            mongo
+                .db()
+                .run_command(doc! { "dropIndexes": "users", "index": "guest_server" })
+                .await
+                .expect("drop a guest index");
+            assert_eq!(
+                super::run_migrations(&mongo, super::LATEST_REVISION).await,
+                super::LATEST_REVISION
+            );
+            assert!(named_index(&mongo, "users", "guest_server")
+                .await
+                .is_none());
+        }
+
+        db.drop_database().await;
+        guard.disarm();
+    }
+
+    /// A same-named index that is not sparse makes revision 87 panic from
+    /// its index step, so the revision is never advanced over an index that
+    /// would hold every user.
+    #[tokio::test]
+    async fn revision_87_refuses_a_conflicting_guest_index() {
+        use futures::FutureExt;
+
+        let db = crate::DatabaseInfo::Test("migration_rev87_guest_conflict".to_string())
+            .connect()
+            .await
+            .expect("Database connection failed.");
+        db.drop_database().await;
+        let guard = crate::test_teardown::TestDatabaseGuard::arm(&db).await;
+
+        {
+            #[allow(irrefutable_let_patterns)]
+            let Database::MongoDb(mongo) = db.clone() else {
+                // The migration scripts are MongoDB-only.
+                db.drop_database().await;
+                guard.disarm();
+                return;
+            };
+
+            // The guest name without `sparse`.
+            mongo
+                .db()
+                .run_command(doc! {
+                    "createIndexes": "users",
+                    "indexes": [
+                        { "key": { "guest.server": 1_i32 }, "name": "guest_server" }
+                    ]
+                })
+                .await
+                .expect("create the conflicting index");
+
+            let migration = std::panic::AssertUnwindSafe(super::run_migrations(&mongo, 87))
+                .catch_unwind()
+                .await;
+            let Err(payload) = migration else {
+                panic!("revision 87 must refuse a conflicting guest index");
+            };
+            let message = payload
+                .downcast_ref::<String>()
+                .map(String::as_str)
+                .or_else(|| payload.downcast_ref::<&str>().copied())
+                .unwrap_or_default()
+                .to_string();
+            assert!(
+                message.starts_with("Failed to create guest indexes."),
+                "the panic must come from the index step: {message}"
+            );
+
+            // With the conflict gone, the block runs.
+            mongo
+                .db()
+                .run_command(doc! { "dropIndexes": "users", "index": "guest_server" })
+                .await
+                .expect("drop the conflicting index");
+            assert_eq!(
+                super::run_migrations(&mongo, 87).await,
+                super::LATEST_REVISION
+            );
+            assert_has_the_guest_indexes(&mongo).await;
+        }
+
+        db.drop_database().await;
+        guard.disarm();
+    }
 }
 
 #[cfg(test)]
@@ -9072,5 +9372,231 @@ mod passkeys_migration_tests {
             !shipping(SOURCE).to_lowercase().contains("password_absent"),
             "no migration may write the flag onto existing documents"
         );
+    }
+}
+
+/// The guest accounts block is found by its content, never through its own
+/// number, so a renumber leaves this module alone.
+#[cfg(test)]
+mod guest_migration_tests {
+    const SOURCE: &str = include_str!("scripts.rs");
+    const INIT: &str = include_str!("init.rs");
+    const OPEN: char = '\u{7b}';
+    const CLOSE: char = '\u{7d}';
+
+    /// Everything above the first test module: the shipping source.
+    fn shipping(source: &'static str) -> &'static str {
+        let end = source.find("#[cfg(test)]").unwrap_or(source.len());
+        &source[..end]
+    }
+
+    /// Text from the brace at `open` through its matching close.
+    fn braced(text: &str, open: usize) -> &str {
+        let mut depth = 0i64;
+        for (i, ch) in text[open..].char_indices() {
+            if ch == OPEN {
+                depth += 1;
+            } else if ch == CLOSE {
+                depth -= 1;
+                if depth == 0 {
+                    return &text[open..=open + i];
+                }
+            }
+        }
+        panic!("unbalanced braces from byte {open}");
+    }
+
+    /// Brace depth of the shipping source at byte `at`.
+    fn depth_at(at: usize) -> i64 {
+        shipping(SOURCE)[..at]
+            .chars()
+            .map(|ch| match ch {
+                OPEN => 1,
+                CLOSE => -1,
+                _ => 0,
+            })
+            .sum()
+    }
+
+    /// Where the one guard for `revision` starts, and its opening brace.
+    fn guard(revision: i32) -> (usize, usize) {
+        let needle = format!("if revision <= {revision} {OPEN}");
+        let text = shipping(SOURCE);
+        assert_eq!(text.matches(&needle).count(), 1, "exactly one `{needle}`");
+        let at = text.find(&needle).expect("the guard");
+        (at, at + needle.len() - 1)
+    }
+
+    /// Every numeric revision guard of `run_migrations`, in source order.
+    fn guards() -> Vec<i32> {
+        let text = shipping(SOURCE);
+        text.match_indices("if revision <= ")
+            .map(|(at, needle)| {
+                let digits: String = text[at + needle.len()..]
+                    .chars()
+                    .take_while(char::is_ascii_digit)
+                    .collect();
+                digits.parse().expect("a numeric revision guard")
+            })
+            .collect()
+    }
+
+    /// The revision of the guest block: the one guard after protected
+    /// channels S3 (83) whose block calls the shared helper.
+    fn guest_revision() -> i32 {
+        let revisions: Vec<i32> = guards()
+            .into_iter()
+            .filter(|revision| *revision > 83)
+            .filter(|revision| {
+                braced(shipping(SOURCE), guard(*revision).1).contains("create_guest_indexes(")
+            })
+            .collect();
+        assert_eq!(
+            revisions.len(),
+            1,
+            "exactly one block creates the guest indexes"
+        );
+        revisions[0]
+    }
+
+    /// The body of `create_guest_indexes`.
+    fn helper_body() -> &'static str {
+        let text = shipping(SOURCE);
+        let at = text
+            .find("pub async fn create_guest_indexes(")
+            .expect("the shared helper");
+        let open = at + text[at..].find(OPEN).expect("its body");
+        braced(text, open)
+    }
+
+    /// The nesting trap of the earlier pins: nested inside the 83 block (or
+    /// a later one), a database already past that block would never get the
+    /// guest indexes. The migrations call the helper once, from one block.
+    #[test]
+    fn the_guest_guard_is_a_top_level_sibling_after_the_83_block() {
+        let text = shipping(SOURCE);
+        let (at_83, open_83) = guard(83);
+        let (at_guest, _) = guard(guest_revision());
+
+        assert_eq!(
+            text.matches("create_guest_indexes(&db.db())").count(),
+            1,
+            "exactly one call of the helper in the migrations"
+        );
+
+        let block_83 = braced(text, open_83);
+        assert!(
+            !block_83.contains("create_guest_indexes("),
+            "the guest block must not be nested inside the 83 block"
+        );
+        assert!(
+            at_guest > open_83 + block_83.len(),
+            "the guest guard must come after the 83 block closes"
+        );
+
+        let body = text
+            .find("pub async fn run_migrations(")
+            .expect("run_migrations");
+        let body_open = body + text[body..].find(OPEN).expect("its body");
+        let top_level = depth_at(body_open) + 1;
+        assert_eq!(
+            (depth_at(at_83), depth_at(at_guest)),
+            (top_level, top_level),
+            "the 83 and guest guards must both sit at the top level of run_migrations"
+        );
+    }
+
+    /// Same contract as revision 83: the indexes come from the shared
+    /// helper and a failure panics, so the revision is never advanced
+    /// without them. Indexes only: the block writes, removes and creates
+    /// nothing else.
+    #[test]
+    fn the_guest_block_runs_the_shared_helper_and_nothing_else() {
+        let block = braced(shipping(SOURCE), guard(guest_revision()).1);
+        for needle in [
+            "create_guest_indexes(&db.db())",
+            ".expect(\"Failed to create guest indexes.\")",
+        ] {
+            assert!(
+                block.contains(needle),
+                "the guest block must contain {needle}"
+            );
+        }
+        assert!(
+            !block.contains(".ok()"),
+            "the guest block must not swallow a failure"
+        );
+        for needle in [
+            "update_",
+            "insert_",
+            "replace_",
+            "delete_",
+            "drop",
+            "create_collection",
+            "run_command",
+            ".col::<",
+        ] {
+            assert!(
+                !block.contains(needle),
+                "the guest block must only create the guest indexes; found {needle}"
+            );
+        }
+    }
+
+    /// The helper creates exactly two indexes, both on `users`, both
+    /// sparse, under their pinned names. Not unique (many guests share a
+    /// server and an expiry), and never a TTL index: that would remove the
+    /// user document alone and leave everything else the purge cleans up.
+    #[test]
+    fn the_guest_helper_creates_exactly_the_two_sparse_indexes() {
+        let body = helper_body();
+        let needles = [
+            "\"createIndexes\": \"users\"",
+            "\"guest.expires_at\": 1_i32",
+            "\"name\": \"guest_expires_at\"",
+            "\"sparse\": true",
+            "\"guest.server\": 1_i32",
+            "\"name\": \"guest_server\"",
+            "\"sparse\": true",
+        ];
+        let mut from = 0;
+        for needle in needles {
+            let at = body[from..]
+                .find(needle)
+                .unwrap_or_else(|| panic!("the guest helper must contain, in order: {needle}"));
+            from += at + needle.len();
+        }
+        for (needle, count) in [
+            ("\"createIndexes\"", 1),
+            ("\"key\"", 2),
+            ("\"name\"", 2),
+            ("\"sparse\": true", 2),
+            ("1_i32", 2),
+        ] {
+            assert_eq!(
+                body.matches(needle).count(),
+                count,
+                "the guest helper must contain {needle} exactly {count} times"
+            );
+        }
+        for needle in ["unique", "expireAfterSeconds", "partialFilterExpression"] {
+            assert!(
+                !body.contains(needle),
+                "the guest indexes are plain sparse indexes; found {needle}"
+            );
+        }
+    }
+
+    /// Fresh databases skip the migrations, so init.rs must build the same
+    /// guest indexes through the same helper.
+    #[test]
+    fn init_builds_the_guest_indexes_through_the_shared_helper() {
+        let init = shipping(INIT);
+        for needle in [
+            "create_guest_indexes(&db)",
+            ".expect(\"Failed to create guest indexes.\")",
+        ] {
+            assert!(init.contains(needle), "init.rs must contain {needle}");
+        }
     }
 }

@@ -684,6 +684,7 @@ impl Account {
 
             origin: Some(config.environment),
             subscription: None,
+            guest: false,
         };
 
         // Save to database

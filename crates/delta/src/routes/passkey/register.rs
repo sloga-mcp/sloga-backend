@@ -421,6 +421,7 @@ mod tests {
             last_seen: Timestamp::now_utc(),
             origin: None,
             subscription: None,
+            guest: false,
         };
         harness.db.save_session(&session).await.unwrap();
         session

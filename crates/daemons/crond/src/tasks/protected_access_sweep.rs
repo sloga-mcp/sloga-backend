@@ -717,6 +717,7 @@ mod tests {
             last_seen: at(0),
             origin: None,
             subscription: None,
+            guest: false,
         })
         .await
         .unwrap();

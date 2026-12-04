@@ -536,6 +536,17 @@ pub enum ErrorType {
     /// A file id is unknown in this channel, not the caller's (user and
     /// device), not uploaded yet, already attached or deleted; nothing was attached
     ProtectedBlobInvalid,
+
+    // ? Guest access errors
+    /// Guest access is switched off on this instance
+    /// (`[features.guests] enabled`)
+    GuestsDisabled,
+    /// A guest session tried something guests may not do, or a guest was
+    /// refused for this server. The session itself is still good, so this
+    /// is never a reason to sign the client out
+    GuestNotAllowed,
+    /// A guest tried to join a call that requires end-to-end encryption
+    GuestCallEncrypted,
 }
 
 #[macro_export]
@@ -1018,5 +1029,24 @@ mod tests {
 
         let decoded = serde_json::from_value::<crate::Error>(value).unwrap();
         assert!(matches!(decoded.error_type, ErrorType::ProtectedBlobInvalid));
+    }
+
+    /// The types the client keys its guest notices on; none carries a field
+    #[cfg(feature = "serde")]
+    #[test]
+    fn guest_errors_serialize_by_name() {
+        let cases = [
+            (create_error!(GuestsDisabled), "GuestsDisabled"),
+            (create_error!(GuestNotAllowed), "GuestNotAllowed"),
+            (create_error!(GuestCallEncrypted), "GuestCallEncrypted"),
+        ];
+
+        for (error, name) in cases {
+            let value = serde_json::to_value(&error).unwrap();
+            assert_eq!(value, serde_json::json!({ "type": name }));
+
+            let decoded = serde_json::from_value::<crate::Error>(value).unwrap();
+            assert_eq!(format!("{:?}", decoded.error_type), name);
+        }
     }
 }

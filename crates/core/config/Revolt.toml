@@ -957,3 +957,67 @@ proxy = ""
 pushd = ""
 crond = ""
 gifbox = ""
+
+[features.guests]
+# Guest access: a visitor joins one server from an invite, with no account of
+# their own. Ships OFF. With enabled = false no guest can be created, and any
+# guest account or guest session is refused everywhere. Prod sets it in
+# Revolt.overrides.toml under an explicit [features.guests] header, or with
+# REVOLT__FEATURES__GUESTS__ENABLED (and __LIFETIME_DAYS, __REQUIRE_CAPTCHA,
+# __PER_IP_HOUR, __SITE_HOUR, __SITE_DAY, __PER_SERVER_ALIVE), and RESTARTS
+# delta, bonfire, autumn, gifbox, crond, pushd AND voice-ingress: config is
+# frozen into each process at first access. A config without a key keeps the
+# value shown here. What a guest account may do is the guest limits table
+# below.
+enabled = false
+lifetime_days = 7          # days a guest account lives before it is removed
+require_captcha = true     # creating a guest needs a solved captcha
+per_ip_hour = 3            # guests one network address may create per hour
+site_hour = 200            # guests created site-wide per hour
+site_day = 1000            # guests created site-wide per day
+per_server_alive = 50      # guests alive in one server at a time
+
+[features.limits.guest]
+# Limits imposed on guest accounts (see [features.guests] above), a third
+# block next to new_user and default under [features.limits]. They apply for
+# as long as the account is a guest, whatever its age. This table has no
+# default in code: every key must stay here.
+
+# Number of outgoing friend requests permitted at any time
+outgoing_friend_requests = 0
+
+# Maximum number of owned bots
+bots = 0
+
+# Message content length
+message_length = 1000
+
+# Number of attachments that can be included
+message_attachments = 0
+
+# Maximum number of servers the user can create/join
+# (the one server the guest was invited to)
+servers = 1
+
+# Maximum audio frequency (Hz) in voice calls
+voice_quality = 16000
+
+# Whether the user can use video streams in voice calls
+video = false
+
+# Maximum resolution (width, height) of video streams in voice calls
+video_resolution = [1080, 720]
+
+# Minimum and maximum aspect ratio of video streams in voice calls
+video_aspect_ratio = [0.3, 2.5]
+
+[features.limits.guest.file_upload_size_limit]
+# Maximum file size limits (in bytes): a guest uploads nothing
+attachments = 0
+avatars = 0
+backgrounds = 0
+icons = 0
+banners = 0
+emojis = 0
+stickers = 0
+soundboard = 0

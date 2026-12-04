@@ -1482,6 +1482,13 @@ pub struct FeaturesLimitsCollection {
     pub new_user: FeaturesLimits,
     pub default: FeaturesLimits,
 
+    // Limits for a guest account (`[features.guests]`). A named field, so
+    // serde matches the `guest` key here before `roles` collects the rest.
+    // Required, like `new_user` and `default`: the values live in the
+    // embedded `Revolt.toml`, and a config that lost the table fails to load
+    // rather than handing a guest some other block.
+    pub guest: FeaturesLimits,
+
     // Must stay a named field: serde matches named keys before `roles`
     // collects the rest, and a partial `perk` table would not parse as a
     // full `FeaturesLimits` role. Absent = the perk is off.
@@ -2908,6 +2915,56 @@ fn takedown_list<'de, D: serde::Deserializer<'de>>(
         .collect())
 }
 
+/// `[features.guests]`: guest access (a visitor joins one server from an
+/// invite, with no account of their own), read at process start.
+///
+/// Ships OFF: with `enabled` false no guest can be created, and any guest
+/// account or guest session is refused everywhere. Prod sets it in
+/// Revolt.overrides.toml under an explicit `[features.guests]` header (env
+/// form `REVOLT__FEATURES__GUESTS__...`, double underscores), then RESTARTS
+/// delta, bonfire, autumn, gifbox, crond, pushd AND voice-ingress: config
+/// sources are frozen into each process at first access, so a process that
+/// was not restarted keeps the value it started with.
+///
+/// The defaults are written twice and must agree: in the embedded
+/// `Revolt.toml`, and in the hand-written `Default` below, which is what a
+/// config without the table, or without a key, reads. A derived default
+/// would read `require_captcha` as `false` and every number as 0.
+///
+/// The limits a guest account gets are `[features.limits.guest]`.
+#[derive(Deserialize, Debug, Clone)]
+#[serde(default)]
+pub struct FeaturesGuests {
+    /// Master switch
+    pub enabled: bool,
+    /// Days a guest account lives before it is removed
+    pub lifetime_days: u32,
+    /// Creating a guest needs a solved captcha
+    pub require_captcha: bool,
+    /// Guests one network address may create per hour
+    pub per_ip_hour: u32,
+    /// Guests created site-wide per hour
+    pub site_hour: u32,
+    /// Guests created site-wide per day
+    pub site_day: u32,
+    /// Guests alive in one server at a time
+    pub per_server_alive: u32,
+}
+
+impl Default for FeaturesGuests {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            lifetime_days: 7,
+            require_captcha: true,
+            per_ip_hour: 3,
+            site_hour: 200,
+            site_day: 1000,
+            per_server_alive: 50,
+        }
+    }
+}
+
 #[derive(Deserialize, Debug, Clone)]
 pub struct Features {
     pub limits: FeaturesLimitsCollection,
@@ -3059,6 +3116,11 @@ pub struct Features {
     /// as `payments`
     #[serde(default)]
     pub takedown: Box<FeaturesTakedown>,
+
+    /// Guest access (ships off; see FeaturesGuests docs); a missing table
+    /// keeps every default
+    #[serde(default)]
+    pub guests: FeaturesGuests,
 
     #[serde(default)]
     pub advanced: FeaturesAdvanced,
@@ -7600,5 +7662,291 @@ mod takedown_config_tests {
         assert!(printed.contains("staff_alert_emails: 1"));
         assert!(printed.contains("auto_hide_hour: 44"));
         assert!(format!("{:?}", FeaturesTakedown::default()).contains("data_key: \"<unset>\""));
+    }
+}
+
+// Guest access: the `[features.guests]` switches and the `limits.guest`
+// block. Built from in-process sources only, never the cached `config()`, so
+// no local Revolt.overrides.toml or environment variable can skew the result.
+#[cfg(test)]
+mod guests_config_tests {
+    use config::{Config, ConfigError, Environment, File, FileFormat};
+
+    use super::{FeaturesGuests, Settings};
+
+    const EMBEDDED: &str = include_str!("../Revolt.toml");
+    const TABLE: &str = "[features.guests]\n";
+    const LIMITS_TABLE: &str = "[features.limits.guest]\n";
+    const LIMITS_SIZES_TABLE: &str = "[features.limits.guest.file_upload_size_limit]\n";
+
+    fn try_build(toml: &[&str], env: &[(&str, &str)]) -> Result<Settings, ConfigError> {
+        let mut builder = Config::builder();
+        for source in toml {
+            builder = builder.add_source(File::from_str(source, FileFormat::Toml));
+        }
+        builder
+            .add_source(
+                Environment::with_prefix("REVOLT")
+                    .separator("__")
+                    .source(Some(
+                        env.iter()
+                            .map(|(key, value)| (key.to_string(), value.to_string()))
+                            .collect(),
+                    )),
+            )
+            .build()?
+            .try_deserialize()
+    }
+
+    fn build(toml: &[&str], env: &[(&str, &str)]) -> Settings {
+        try_build(toml, env).expect("the config builds and deserializes")
+    }
+
+    /// `toml` with one table cut out (up to the next table header, or to
+    /// the end when it is the last one)
+    fn without_table(toml: &str, table: &str) -> String {
+        let start = toml.find(table).expect("the table is in the config");
+        let end = toml[start + table.len()..]
+            .find("\n[")
+            .map_or(toml.len(), |at| start + table.len() + at + 1);
+        format!("{}{}", &toml[..start], &toml[end..])
+    }
+
+    /// The embedded Revolt.toml with its `[features.guests]` table cut out
+    fn embedded_without_the_table() -> String {
+        let cut = without_table(EMBEDDED, TABLE);
+        assert!(!cut.contains("per_server_alive"), "the cut left a key behind");
+        cut
+    }
+
+    /// Every field except `enabled` at the planned default
+    fn assert_defaults_except_enabled(guests: &FeaturesGuests) {
+        assert_eq!(guests.lifetime_days, 7);
+        assert!(guests.require_captcha);
+        assert_eq!(guests.per_ip_hour, 3);
+        assert_eq!(guests.site_hour, 200);
+        assert_eq!(guests.site_day, 1000);
+        assert_eq!(guests.per_server_alive, 50);
+    }
+
+    fn assert_defaults(guests: &FeaturesGuests) {
+        assert!(!guests.enabled);
+        assert_defaults_except_enabled(guests);
+    }
+
+    #[test]
+    fn hand_written_default_has_the_planned_values() {
+        assert_defaults(&FeaturesGuests::default());
+    }
+
+    /// The embedded config ships guest access off, with the captcha on and
+    /// the guest limits in place. The embedded table must not drift from the
+    /// code default either
+    #[test]
+    fn the_embedded_config_ships_guests_off() {
+        let settings = build(&[EMBEDDED], &[]);
+
+        let guests = &settings.features.guests;
+        assert!(!guests.enabled);
+        assert!(guests.require_captcha);
+        assert_eq!(guests.lifetime_days, 7);
+        assert_defaults(guests);
+
+        let limits = &settings.features.limits.guest;
+        assert_eq!(limits.servers, 1);
+        assert_eq!(limits.bots, 0);
+        assert_eq!(limits.message_attachments, 0);
+    }
+
+    /// A prod override file (or any config) without the table, or with an
+    /// empty one, reads the code defaults: off, and the captcha still
+    /// required (true, not bool's false)
+    #[test]
+    fn a_config_without_the_table_takes_the_defaults() {
+        let without_table = embedded_without_the_table();
+        assert_defaults(&build(&[without_table.as_str()], &[]).features.guests);
+
+        let empty_table = format!("{without_table}\n{TABLE}");
+        assert_defaults(&build(&[empty_table.as_str()], &[]).features.guests);
+    }
+
+    /// A partial table (what an overrides file holds) keeps every other
+    /// default: turning the feature on does not turn the captcha off
+    #[test]
+    fn a_partial_table_keeps_the_other_defaults() {
+        let without_table = embedded_without_the_table();
+        let guests = build(
+            &[without_table.as_str(), "[features.guests]\nenabled = true\n"],
+            &[],
+        )
+        .features
+        .guests;
+        assert!(guests.enabled);
+        assert_defaults_except_enabled(&guests);
+
+        // The same on top of the embedded table, as CONFIG_BUILDER layers it
+        let guests = build(&[EMBEDDED, "[features.guests]\nenabled = true\n"], &[])
+            .features
+            .guests;
+        assert!(guests.enabled);
+        assert_defaults_except_enabled(&guests);
+    }
+
+    #[test]
+    fn explicit_values_in_the_table_are_read() {
+        let guests = build(
+            &[
+                EMBEDDED,
+                concat!(
+                    "[features.guests]\n",
+                    "enabled = true\n",
+                    "lifetime_days = 3\n",
+                    "require_captcha = false\n",
+                    "per_ip_hour = 1\n",
+                    "site_hour = 20\n",
+                    "site_day = 100\n",
+                    "per_server_alive = 5\n",
+                ),
+            ],
+            &[],
+        )
+        .features
+        .guests;
+        assert!(guests.enabled);
+        assert_eq!(guests.lifetime_days, 3);
+        assert!(!guests.require_captcha);
+        assert_eq!(guests.per_ip_hour, 1);
+        assert_eq!(guests.site_hour, 20);
+        assert_eq!(guests.site_day, 100);
+        assert_eq!(guests.per_server_alive, 5);
+    }
+
+    /// The documented environment form (double underscores), on the embedded
+    /// config and on one without the table
+    #[test]
+    fn the_environment_overrides_are_read() {
+        let guests = build(
+            &[EMBEDDED],
+            &[
+                ("REVOLT__FEATURES__GUESTS__ENABLED", "true"),
+                ("REVOLT__FEATURES__GUESTS__LIFETIME_DAYS", "3"),
+                ("REVOLT__FEATURES__GUESTS__REQUIRE_CAPTCHA", "false"),
+                ("REVOLT__FEATURES__GUESTS__PER_IP_HOUR", "1"),
+                ("REVOLT__FEATURES__GUESTS__SITE_HOUR", "20"),
+                ("REVOLT__FEATURES__GUESTS__SITE_DAY", "100"),
+                ("REVOLT__FEATURES__GUESTS__PER_SERVER_ALIVE", "5"),
+            ],
+        )
+        .features
+        .guests;
+        assert!(guests.enabled);
+        assert_eq!(guests.lifetime_days, 3);
+        assert!(!guests.require_captcha);
+        assert_eq!(guests.per_ip_hour, 1);
+        assert_eq!(guests.site_hour, 20);
+        assert_eq!(guests.site_day, 100);
+        assert_eq!(guests.per_server_alive, 5);
+
+        // One variable on a config without the table
+        let without_table = embedded_without_the_table();
+        let guests = build(
+            &[without_table.as_str()],
+            &[("REVOLT__FEATURES__GUESTS__ENABLED", "true")],
+        )
+        .features
+        .guests;
+        assert!(guests.enabled);
+        assert_defaults_except_enabled(&guests);
+    }
+
+    /// The single-underscore form is dropped without a warning, so it
+    /// leaves guest access OFF
+    #[test]
+    fn a_single_underscore_prefix_is_ignored() {
+        let guests = build(
+            &[EMBEDDED],
+            &[("REVOLT_FEATURES__GUESTS__ENABLED", "true")],
+        )
+        .features
+        .guests;
+        assert_defaults(&guests);
+    }
+
+    /// One server (the one the guest was invited to), no friends, no bots,
+    /// no uploads, no video and a shorter message; the voice keys are the
+    /// new-user ones
+    #[test]
+    fn the_embedded_guest_limits_have_the_planned_values() {
+        let settings = build(&[EMBEDDED], &[]);
+        let guest = &settings.features.limits.guest;
+        let new_user = &settings.features.limits.new_user;
+
+        assert_eq!(guest.servers, 1);
+        assert_eq!(guest.outgoing_friend_requests, 0);
+        assert_eq!(guest.bots, 0);
+        assert_eq!(guest.message_attachments, 0);
+        assert_eq!(guest.message_length, 1000);
+        assert!(!guest.video);
+
+        assert_eq!(guest.voice_quality, new_user.voice_quality);
+        assert_eq!(guest.video_resolution, new_user.video_resolution);
+        assert_eq!(guest.video_aspect_ratio, new_user.video_aspect_ratio);
+
+        // Every upload tag a new user has is listed for a guest, at 0
+        let sizes = &guest.file_upload_size_limit;
+        assert!(sizes.values().all(|size| *size == 0), "{sizes:?}");
+        let mut tags: Vec<&String> = sizes.keys().collect();
+        tags.sort();
+        let mut expected: Vec<&String> = new_user.file_upload_size_limit.keys().collect();
+        expected.sort();
+        assert!(!expected.is_empty());
+        assert_eq!(tags, expected);
+    }
+
+    /// `guest` is its own field: the table does not also land in the
+    /// catch-all `roles` map, and it leaves the two other blocks alone
+    #[test]
+    fn the_guest_table_is_not_a_role() {
+        let limits = build(&[EMBEDDED], &[]).features.limits;
+        assert!(!limits.roles.contains_key("guest"));
+        assert_eq!(limits.new_user.servers, 50);
+        assert_eq!(limits.default.servers, 100);
+    }
+
+    /// An overrides file that names one guest limit moves only that one
+    #[test]
+    fn a_partial_guest_limits_table_keeps_the_other_values() {
+        let limits = build(
+            &[EMBEDDED, "[features.limits.guest]\nmessage_length = 500\n"],
+            &[],
+        )
+        .features
+        .limits;
+        assert_eq!(limits.guest.message_length, 500);
+        assert_eq!(limits.guest.servers, 1);
+        assert_eq!(limits.guest.bots, 0);
+        assert_eq!(limits.guest.message_attachments, 0);
+        assert!(!limits.guest.video);
+        assert_eq!(limits.new_user.message_length, 4000);
+    }
+
+    /// There is no code default for the guest limits: a config without the
+    /// table does not load, so a guest can never fall back to another block
+    #[test]
+    fn a_config_without_the_guest_limits_does_not_load() {
+        let cut = without_table(&without_table(EMBEDDED, LIMITS_TABLE), LIMITS_SIZES_TABLE);
+        assert!(
+            !cut.contains("[features.limits.guest"),
+            "the cut left a table behind"
+        );
+        // The neighbors are still there, so only the guest block is missing
+        assert!(cut.contains("[features.limits.new_user]"));
+        assert!(cut.contains("[features.limits.default]"));
+
+        let error = match try_build(&[cut.as_str()], &[]) {
+            Ok(_) => panic!("a config without [features.limits.guest] loaded"),
+            Err(error) => error.to_string(),
+        };
+        assert!(error.contains("guest"), "refused as {error}");
     }
 }

@@ -31,6 +31,14 @@ auto_derived_partial!(
         /// Web Push subscription
         #[serde(skip_serializing_if = "Option::is_none")]
         pub subscription: Option<WebPushSubscription>,
+
+        /// Whether this session belongs to a temporary guest
+        ///
+        /// Set once when the guest is created and never by a client. The
+        /// ordinary session guards refuse a session carrying it, so a guest
+        /// token only works on the routes that accept guests explicitly.
+        #[serde(default, skip_serializing_if = "crate::if_false")]
+        pub guest: bool,
     },
     "PartialSession"
 );

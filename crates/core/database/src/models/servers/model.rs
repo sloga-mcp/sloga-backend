@@ -65,6 +65,11 @@ auto_derived_partial!(
         /// (pending until a platform admin sets `discoverable`)
         #[serde(skip_serializing_if = "crate::if_false", default)]
         pub discovery_requested: bool,
+        /// Whether people may join this server as temporary guests from an
+        /// invite link. Only the owner can change it, and it is never
+        /// allowed on the Welcome server.
+        #[serde(skip_serializing_if = "crate::if_false", default)]
+        pub allow_guests: bool,
 
         /// Denormalized count of active boost slots — written ONLY by
         /// authoritative recounts (ServerBoost::recount_for_server), never
@@ -197,6 +202,7 @@ impl Server {
             categories: None,
             discoverable: false,
             discovery_requested: false,
+            allow_guests: false,
             flags: None,
             icon: None,
             roles: HashMap::new(),
