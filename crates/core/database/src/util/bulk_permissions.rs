@@ -2,7 +2,7 @@ use std::{collections::HashMap, hash::RandomState};
 
 use revolt_permissions::{
     ChannelPermission, ChannelType, Override, OverrideField, PermissionValue, ALLOW_IN_TIMEOUT,
-    DEFAULT_PERMISSION_DIRECT_MESSAGE,
+    DEFAULT_PERMISSION_DIRECT_MESSAGE, GUEST_MASK,
 };
 
 use crate::{Channel, Database, Member, Server, User};
@@ -24,6 +24,11 @@ pub struct BulkDatabasePermissionQuery<'a> {
     pub(crate) cached_members: Option<Vec<Member>>,
 
     cached_member_perms: Option<HashMap<String, PermissionValue>>,
+
+    /// Whether the question is about a thread. A thread is answered through
+    /// its parent channel, so once the parent has been substituted this is
+    /// the only record that the channel is one guests are kept out of.
+    asked_about_thread: bool,
 }
 
 impl<'z, 'x> BulkDatabasePermissionQuery<'x> {
@@ -70,6 +75,7 @@ impl<'z> BulkDatabasePermissionQuery<'z> {
             cached_members: None,
             cached_users: None,
             cached_member_perms: None,
+            asked_about_thread: false,
         }
     }
 
@@ -99,12 +105,30 @@ impl<'z> BulkDatabasePermissionQuery<'z> {
             cached_members: None,
             cached_users: None,
             cached_member_perms: None,
+            asked_about_thread: false,
         }
     }
 
     pub fn channel(self, channel: &'z Channel) -> BulkDatabasePermissionQuery<'z> {
+        let is_thread = matches!(channel, Channel::Thread { .. });
+
         BulkDatabasePermissionQuery {
             channel: Some(channel.clone()),
+            asked_about_thread: self.asked_about_thread || is_thread,
+            ..self
+        }
+    }
+
+    /// Record the channel the question is really about, for a caller that
+    /// swapped a thread for its parent itself (`Channel::permission_target`)
+    /// and passed the parent to [`Self::channel`]. Guests are kept out of
+    /// threads, and the parent alone does not say that a thread was meant.
+    /// Passing anything other than a thread changes nothing.
+    pub fn asked_about(self, channel: &Channel) -> BulkDatabasePermissionQuery<'z> {
+        let is_thread = matches!(channel, Channel::Thread { .. });
+
+        BulkDatabasePermissionQuery {
+            asked_about_thread: self.asked_about_thread || is_thread,
             ..self
         }
     }
@@ -133,7 +157,11 @@ impl<'z> BulkDatabasePermissionQuery<'z> {
         // (e.g. the pushd mass-mention consumer) evaluate the parent's
         // overrides. If the parent cannot be resolved the thread is kept and
         // the calculation fails closed (deny-all) instead of panicking.
-        let channel = if matches!(channel, Channel::Thread { .. }) {
+        //
+        // Guests are kept out of threads whatever the parent allows, so the
+        // fact that a thread was asked about outlives the substitution.
+        let is_thread = matches!(channel, Channel::Thread { .. });
+        let channel = if is_thread {
             match channel.permission_target(self.database).await {
                 Ok(parent) => parent.into_owned(),
                 Err(_) => channel,
@@ -144,6 +172,7 @@ impl<'z> BulkDatabasePermissionQuery<'z> {
 
         BulkDatabasePermissionQuery {
             channel: Some(channel),
+            asked_about_thread: self.asked_about_thread || is_thread,
             ..self
         }
     }
@@ -233,6 +262,13 @@ impl<'z> BulkDatabasePermissionQuery<'z> {
 }
 
 /// Calculate members permissions in a server channel.
+///
+/// This is a second copy of `revolt_permissions::calculate_channel_permissions`
+/// and has to give a temporary guest the same answer: nothing in a channel
+/// that is closed to guests, and at most `GUEST_MASK` anywhere else. Both
+/// rules are applied in one place at the end of the loop below, after the
+/// owner and staff grants, so no branch can skip them. Channels that are not
+/// server channels never get as far as the loop: nobody is given anything.
 async fn calculate_members_permissions<'a>(
     query: &'a mut BulkDatabasePermissionQuery<'a>,
 ) -> HashMap<String, PermissionValue> {
@@ -281,6 +317,14 @@ async fn calculate_members_permissions<'a>(
         );
         return resp;
     };
+
+    // The same for every guest in the list, so it is decided once. A missing
+    // channel cannot happen here (it returned above) and reads as closed.
+    let closed_to_guests = query.asked_about_thread
+        || match &query.channel {
+            Some(channel) => is_channel_closed_to_guests(&server, channel),
+            None => true,
+        };
 
     if query.users.is_none() {
         let ids: Vec<String> = query
@@ -346,46 +390,49 @@ async fn calculate_members_permissions<'a>(
 
         let member = *member.unwrap();
 
-        if user.privileged {
-            resp.insert(
-                user.id.clone(),
-                PermissionValue::from(ChannelPermission::GrantAllSafe),
-            );
-            continue;
-        }
+        // Staff and the server owner hold everything. This is a value, not
+        // an early exit: the guest rules below still apply to it.
+        let mut permission = if user.privileged || user.id == server.owner {
+            PermissionValue::from(ChannelPermission::GrantAllSafe)
+        } else {
+            // Get the user's server permissions
+            let mut permission = calculate_server_permissions(&server, user, member);
 
-        if user.id == server.owner {
-            resp.insert(
-                user.id.clone(),
-                PermissionValue::from(ChannelPermission::GrantAllSafe),
-            );
-            continue;
-        }
+            if let Some(defaults) = channel_default_permissions {
+                permission.apply(defaults.into());
+            }
 
-        // Get the user's server permissions
-        let mut permission = calculate_server_permissions(&server, user, member);
-
-        if let Some(defaults) = channel_default_permissions {
-            permission.apply(defaults.into());
-        }
-
-        // Get the applicable role overrides
-        let mut roles = channel_role_permissions
-            .iter()
-            .filter(|(id, _)| member.roles.contains(id))
-            .filter_map(|(id, permission)| {
-                server.roles.get(id).map(|role| {
-                    let v: Override = (*permission).into();
-                    (role.rank, v)
+            // Get the applicable role overrides
+            let mut roles = channel_role_permissions
+                .iter()
+                .filter(|(id, _)| member.roles.contains(id))
+                .filter_map(|(id, permission)| {
+                    server.roles.get(id).map(|role| {
+                        let v: Override = (*permission).into();
+                        (role.rank, v)
+                    })
                 })
-            })
-            .collect::<Vec<(i64, Override)>>();
+                .collect::<Vec<(i64, Override)>>();
 
-        roles.sort_by(|a, b| b.0.cmp(&a.0));
-        let overrides = roles.into_iter().map(|(_, v)| v);
+            roles.sort_by(|a, b| b.0.cmp(&a.0));
+            let overrides = roles.into_iter().map(|(_, v)| v);
 
-        for role_override in overrides {
-            permission.apply(role_override)
+            for role_override in overrides {
+                permission.apply(role_override)
+            }
+
+            permission
+        };
+
+        // Temporary guests, last of all: nothing in a channel that is closed
+        // to them, and never more than the guest mask in any other. Nothing
+        // above may insert a value for a member and skip this.
+        if user.is_guest() {
+            if closed_to_guests {
+                permission.revoke_all();
+            } else {
+                permission.restrict(*GUEST_MASK);
+            }
         }
 
         resp.insert(user.id.clone(), permission);
@@ -394,34 +441,718 @@ async fn calculate_members_permissions<'a>(
     resp
 }
 
+/// Whether a server channel is closed to temporary guests.
+///
+/// Open: a server text or voice channel that is not marked mature, is not
+/// protected, and whose server is not marked mature. Everything else is
+/// closed: threads, forum channels, mature and protected channels, every
+/// channel of a mature server, every channel that is not a server channel
+/// (groups, direct messages, saved notes) and any channel kind added later.
+///
+/// The single-user calculus answers the same question through
+/// `PermissionQuery::is_channel_closed_to_guests`; the two must agree.
+fn is_channel_closed_to_guests(server: &Server, channel: &Channel) -> bool {
+    match channel {
+        Channel::TextChannel {
+            nsfw: false,
+            protected: false,
+            ..
+        } => server.nsfw,
+        _ => true,
+    }
+}
+
 /// Calculates a member's server permissions
+///
+/// A temporary guest is restricted to `GUEST_MASK` as the last step, after
+/// the owner and staff grant, the roles and the timeout.
 fn calculate_server_permissions(server: &Server, user: &User, member: &Member) -> PermissionValue {
-    if user.privileged || server.owner == user.id {
-        return ChannelPermission::GrantAllSafe.into();
-    }
+    // Staff and the server owner hold everything. This is a value, not an
+    // early exit: the guest mask below still applies to it.
+    let mut permissions: PermissionValue = if user.privileged || server.owner == user.id {
+        ChannelPermission::GrantAllSafe.into()
+    } else {
+        let mut permissions: PermissionValue = server.default_permissions.into();
 
-    let mut permissions: PermissionValue = server.default_permissions.into();
+        let mut roles = server
+            .roles
+            .iter()
+            .filter(|(id, _)| member.roles.contains(id))
+            .map(|(_, role)| {
+                let v: Override = role.permissions.into();
+                (role.rank, v)
+            })
+            .collect::<Vec<(i64, Override)>>();
 
-    let mut roles = server
-        .roles
-        .iter()
-        .filter(|(id, _)| member.roles.contains(id))
-        .map(|(_, role)| {
-            let v: Override = role.permissions.into();
-            (role.rank, v)
-        })
-        .collect::<Vec<(i64, Override)>>();
+        roles.sort_by(|a, b| b.0.cmp(&a.0));
+        let role_overrides: Vec<Override> = roles.into_iter().map(|(_, v)| v).collect();
 
-    roles.sort_by(|a, b| b.0.cmp(&a.0));
-    let role_overrides: Vec<Override> = roles.into_iter().map(|(_, v)| v).collect();
+        for role in role_overrides {
+            permissions.apply(role);
+        }
 
-    for role in role_overrides {
-        permissions.apply(role);
-    }
+        if member.in_timeout() {
+            permissions.restrict(*ALLOW_IN_TIMEOUT);
+        }
 
-    if member.in_timeout() {
-        permissions.restrict(*ALLOW_IN_TIMEOUT);
+        permissions
+    };
+
+    if user.is_guest() {
+        permissions.restrict(*GUEST_MASK);
     }
 
     permissions
+}
+
+#[cfg(test)]
+#[allow(clippy::disallowed_methods)]
+mod tests {
+    use std::collections::HashMap;
+
+    use iso8601_timestamp::{Duration, Timestamp};
+    use revolt_models::v0::DataCreateServer;
+    use revolt_permissions::{
+        calculate_channel_permissions, ChannelPermission, OverrideField, PermissionValue,
+        ALLOW_IN_TIMEOUT, GUEST_MASK,
+    };
+    use ulid::Ulid;
+
+    use super::{calculate_members_permissions, BulkDatabasePermissionQuery};
+    use crate::{
+        util::permissions::DatabasePermissionQuery, Channel, Database, GuestInfo, Member,
+        MemberCompositeKey, Role, Server, User,
+    };
+
+    // ---- Fixtures ----------------------------------------------------------
+    //
+    // Rows are written directly, as the JSON fixture loader does: this file
+    // compares two permission calculations and must not depend on what the
+    // join path allows a guest to do.
+
+    /// A stored user; `guest_of` makes it a guest of that server
+    async fn new_user(
+        db: &Database,
+        name: &str,
+        guest_of: Option<&Server>,
+        privileged: bool,
+    ) -> User {
+        let user = User {
+            id: Ulid::new().to_string(),
+            username: name.to_string(),
+            discriminator: "0001".to_string(),
+            privileged,
+            guest: guest_of.map(|server| GuestInfo {
+                expires_at: Timestamp::now_utc() + Duration::days(1),
+                server: server.id.clone(),
+            }),
+            ..Default::default()
+        };
+
+        db.insert_user(&user).await.expect("`User`");
+        user
+    }
+
+    /// A stored membership, optionally with roles and a running timeout
+    async fn new_member(
+        db: &Database,
+        server: &Server,
+        user: &User,
+        roles: Vec<String>,
+        timed_out: bool,
+    ) {
+        let member = Member {
+            id: MemberCompositeKey {
+                server: server.id.clone(),
+                user: user.id.clone(),
+            },
+            roles,
+            timeout: timed_out.then(|| Timestamp::now_utc() + Duration::hours(1)),
+            ..Default::default()
+        };
+
+        db.insert_or_merge_member(&member).await.expect("`Member`");
+    }
+
+    /// A stored server with its owner as a member and one powerful role.
+    /// The returned server carries the role, like the stored one.
+    async fn new_server(db: &Database, name: &str, mature: bool) -> (User, Server, Role) {
+        let owner = new_user(db, &format!("{name}Owner"), None, false).await;
+
+        let mut server = Server::create(
+            db,
+            DataCreateServer {
+                name: name.to_string(),
+                description: None,
+                nsfw: Some(mature),
+            },
+            &owner,
+            false,
+        )
+        .await
+        .expect("`Server`")
+        .0;
+
+        let role = Role {
+            id: Ulid::new().to_string(),
+            name: "Moderator".to_string(),
+            permissions: OverrideField {
+                a: (ChannelPermission::ManageChannel
+                    + ChannelPermission::ManageMessages
+                    + ChannelPermission::KickMembers
+                    + ChannelPermission::Video
+                    + ChannelPermission::UploadFiles
+                    + ChannelPermission::MentionEveryone) as i64,
+                d: 0,
+            },
+            colour: None,
+            hoist: false,
+            rank: 1,
+            icon: None,
+        };
+
+        db.insert_role(&server.id, &role).await.expect("`Role`");
+        server.roles.insert(role.id.clone(), role.clone());
+
+        new_member(db, &server, &owner, vec![], false).await;
+
+        (owner, server, role)
+    }
+
+    fn text_channel(
+        server: &Server,
+        name: &str,
+        nsfw: bool,
+        protected: bool,
+        default_permissions: Option<OverrideField>,
+        role_permissions: HashMap<String, OverrideField>,
+    ) -> Channel {
+        Channel::TextChannel {
+            id: Ulid::new().to_string(),
+            server: server.id.clone(),
+            name: name.to_string(),
+            description: None,
+            icon: None,
+            last_message_id: None,
+            default_permissions,
+            role_permissions,
+            nsfw,
+            spoiler: false,
+            voice: None,
+            slowmode: None,
+            announcement: None,
+            protected,
+            protected_history: None,
+        }
+    }
+
+    fn forum_channel(server: &Server) -> Channel {
+        Channel::Forum {
+            id: Ulid::new().to_string(),
+            server: server.id.clone(),
+            name: "forum".to_string(),
+            description: None,
+            icon: None,
+            last_message_id: None,
+            default_permissions: None,
+            role_permissions: HashMap::new(),
+            nsfw: false,
+            spoiler: false,
+            tags: vec![],
+            require_tag: false,
+            default_sort: Default::default(),
+            force_sort: false,
+            default_layout: Default::default(),
+            default_auto_archive_minutes: Channel::default_forum_auto_archive_minutes(),
+        }
+    }
+
+    fn thread_channel(server: &Server, parent: &Channel, creator: &User) -> Channel {
+        Channel::Thread {
+            id: Ulid::new().to_string(),
+            server: server.id.clone(),
+            parent_channel: parent.id().to_string(),
+            name: "thread".to_string(),
+            creator: creator.id.clone(),
+            origin_message_id: None,
+            last_message_id: None,
+            archived: false,
+            archived_timestamp: None,
+            auto_archive_minutes: Channel::default_auto_archive_minutes(),
+            locked: false,
+            applied_tags: vec![],
+        }
+    }
+
+    // ---- The two calculations ----------------------------------------------
+
+    /// The bulk value of every one of `users` in `channel`.
+    ///
+    /// The public API only says who can see a channel, so whole values are
+    /// read from the private calculation behind it.
+    async fn bulk_values(
+        db: &Database,
+        server: &Server,
+        channel: &Channel,
+        users: &[User],
+    ) -> HashMap<String, PermissionValue> {
+        let mut query = BulkDatabasePermissionQuery::new(db, server.clone())
+            .channel(channel)
+            .users(users);
+
+        calculate_members_permissions(&mut query).await
+    }
+
+    /// The same, asked with member rows: the users (and so their guest
+    /// markers) are then read back from the database
+    async fn bulk_values_from_members(
+        db: &Database,
+        server: &Server,
+        channel: &Channel,
+        members: &[Member],
+    ) -> HashMap<String, PermissionValue> {
+        let mut query = BulkDatabasePermissionQuery::new(db, server.clone())
+            .channel(channel)
+            .members(members);
+
+        calculate_members_permissions(&mut query).await
+    }
+
+    /// What the public bulk API reports: who can see the channel
+    async fn bulk_visibility(
+        db: &Database,
+        server: &Server,
+        channel: &Channel,
+        users: &[User],
+    ) -> HashMap<String, bool> {
+        BulkDatabasePermissionQuery::new(db, server.clone())
+            .channel(channel)
+            .users(users)
+            .members_can_see_channel()
+            .await
+    }
+
+    /// The single-user calculus, as routes ask it
+    async fn single_value(db: &Database, user: &User, channel: &Channel) -> PermissionValue {
+        let mut query = DatabasePermissionQuery::new(db, user).channel(channel);
+        calculate_channel_permissions(&mut query).await
+    }
+
+    fn value_of(
+        values: &HashMap<String, PermissionValue>,
+        user: &User,
+        what: &str,
+    ) -> PermissionValue {
+        values
+            .get(&user.id)
+            .copied()
+            .unwrap_or_else(|| panic!("{what}: no bulk value for {}", user.username))
+    }
+
+    // ---- Parity ------------------------------------------------------------
+
+    /// The bulk calculation is a second, hand-written copy of the single-user
+    /// one. For every member and channel below the two must hold the same
+    /// value, and a guest must hold nothing outside the guest mask and
+    /// nothing at all in a channel that is closed to guests.
+    ///
+    /// Fails if: the guest rules are missing from either copy, either copy
+    /// returns the owner or staff grant to a guest unmasked, or the two
+    /// disagree about which channels are closed to guests.
+    #[tokio::test]
+    async fn bulk_calculus_matches_the_single_user_calculus() {
+        database_test!(|db| async move {
+            let (owner, server, role) = new_server(&db, "Parity", false).await;
+
+            let member = new_user(&db, "Member", None, false).await;
+            let moderator = new_user(&db, "Moderator", None, false).await;
+            let timed_out = new_user(&db, "TimedOut", None, false).await;
+            let staff = new_user(&db, "Staff", None, true).await;
+            let guest = new_user(&db, "Guest", Some(&server), false).await;
+            let guest_moderator = new_user(&db, "GuestModerator", Some(&server), false).await;
+            let guest_timed_out = new_user(&db, "GuestTimedOut", Some(&server), false).await;
+            // No real guest is staff. The grant must still not get past the
+            // mask if one ever is.
+            let guest_staff = new_user(&db, "GuestStaff", Some(&server), true).await;
+            // In no server at all.
+            let outsider = new_user(&db, "Outsider", None, false).await;
+
+            new_member(&db, &server, &member, vec![], false).await;
+            new_member(&db, &server, &moderator, vec![role.id.clone()], false).await;
+            new_member(&db, &server, &timed_out, vec![], true).await;
+            new_member(&db, &server, &staff, vec![], false).await;
+            new_member(&db, &server, &guest, vec![], false).await;
+            new_member(&db, &server, &guest_moderator, vec![role.id.clone()], false).await;
+            new_member(&db, &server, &guest_timed_out, vec![], true).await;
+            new_member(&db, &server, &guest_staff, vec![], false).await;
+
+            let general = text_channel(&server, "general", false, false, None, HashMap::new());
+            // Takes React from everyone; gives the role three more
+            // permissions and takes SendMessage from it.
+            let overridden = text_channel(
+                &server,
+                "overridden",
+                false,
+                false,
+                Some(OverrideField {
+                    a: 0,
+                    d: ChannelPermission::React as i64,
+                }),
+                HashMap::from([(
+                    role.id.clone(),
+                    OverrideField {
+                        a: (ChannelPermission::ManageWebhooks
+                            + ChannelPermission::Masquerade
+                            + ChannelPermission::MentionRoles) as i64,
+                        d: ChannelPermission::SendMessage as i64,
+                    },
+                )]),
+            );
+            let mature = text_channel(&server, "mature", true, false, None, HashMap::new());
+            let protected = text_channel(&server, "protected", false, true, None, HashMap::new());
+            let forum = forum_channel(&server);
+            let thread = thread_channel(&server, &overridden, &owner);
+
+            for channel in [&general, &overridden, &mature, &protected, &forum, &thread] {
+                db.insert_channel(channel).await.expect("`Channel`");
+            }
+
+            let users = vec![
+                owner.clone(),
+                member.clone(),
+                moderator.clone(),
+                timed_out.clone(),
+                staff.clone(),
+                guest.clone(),
+                guest_moderator.clone(),
+                guest_timed_out.clone(),
+                guest_staff.clone(),
+                outsider.clone(),
+            ];
+            let members = db.fetch_all_members(&server.id).await.expect("members");
+            assert_eq!(members.len(), users.len() - 1, "everyone but the outsider");
+
+            // Every member in every server channel.
+            for (name, channel, closed) in [
+                ("general", &general, false),
+                ("overridden", &overridden, false),
+                ("mature", &mature, true),
+                ("protected", &protected, true),
+                ("forum", &forum, true),
+            ] {
+                let by_users = bulk_values(&db, &server, channel, &users).await;
+                let by_members = bulk_values_from_members(&db, &server, channel, &members).await;
+                let visibility = bulk_visibility(&db, &server, channel, &users).await;
+
+                for user in &users {
+                    let what = format!("{name} / {}", user.username);
+                    let bulk = value_of(&by_users, user, &what);
+                    let single = single_value(&db, user, channel).await;
+
+                    assert_eq!(bulk, single, "{what}: the two calculations disagree");
+
+                    if user.id != outsider.id {
+                        assert_eq!(
+                            value_of(&by_members, user, &what),
+                            bulk,
+                            "{what}: asked by member rows"
+                        );
+                    }
+
+                    assert_eq!(
+                        visibility.get(&user.id).copied(),
+                        Some(single.has_channel_permission(ChannelPermission::ViewChannel)),
+                        "{what}: who can see the channel"
+                    );
+
+                    if user.is_guest() {
+                        assert_eq!(
+                            bulk.into_raw() & !*GUEST_MASK,
+                            0,
+                            "{what}: a guest got past the mask"
+                        );
+
+                        if closed {
+                            assert_eq!(bulk.into_raw(), 0, "{what}: closed to guests");
+                        }
+                    } else if user.id != outsider.id {
+                        assert!(
+                            bulk.has_channel_permission(ChannelPermission::ViewChannel),
+                            "{what}: the control, a member sees every channel here"
+                        );
+                    }
+                }
+            }
+
+            // Fixed points, so the comparison above cannot pass on two
+            // calculations that are wrong in the same way.
+            let values = bulk_values(&db, &server, &general, &users).await;
+            let all = PermissionValue::from(ChannelPermission::GrantAllSafe);
+            assert_eq!(value_of(&values, &owner, "general"), all);
+            assert_eq!(value_of(&values, &staff, "general"), all);
+            assert!(
+                value_of(&values, &member, "general")
+                    .has_channel_permission(ChannelPermission::UploadFiles),
+                "the control: a member holds something outside the guest mask"
+            );
+            assert!(
+                value_of(&values, &moderator, "general")
+                    .has_channel_permission(ChannelPermission::ManageChannel),
+                "the control: the role is powerful"
+            );
+            assert_eq!(value_of(&values, &timed_out, "general").into_raw(), *ALLOW_IN_TIMEOUT);
+            // The server defaults hold every bit of the mask, so a guest
+            // holds exactly the mask, with or without the role, and so does
+            // a guest with the staff grant.
+            assert_eq!(value_of(&values, &guest, "general").into_raw(), *GUEST_MASK);
+            assert_eq!(value_of(&values, &guest_moderator, "general").into_raw(), *GUEST_MASK);
+            assert_eq!(value_of(&values, &guest_staff, "general").into_raw(), *GUEST_MASK);
+            assert_eq!(
+                value_of(&values, &guest_timed_out, "general").into_raw(),
+                *ALLOW_IN_TIMEOUT
+            );
+            assert_eq!(value_of(&values, &outsider, "general").into_raw(), 0);
+
+            // Overrides still take from a guest, and never give past the mask.
+            let values = bulk_values(&db, &server, &overridden, &users).await;
+            assert!(
+                value_of(&values, &moderator, "overridden")
+                    .has_channel_permission(ChannelPermission::Masquerade),
+                "the control: the override gives the role more"
+            );
+            assert_eq!(
+                value_of(&values, &guest, "overridden").into_raw(),
+                *GUEST_MASK & !(ChannelPermission::React as u64)
+            );
+            assert_eq!(
+                value_of(&values, &guest_moderator, "overridden").into_raw(),
+                *GUEST_MASK
+                    & !(ChannelPermission::React as u64)
+                    & !(ChannelPermission::SendMessage as u64)
+            );
+
+            // A thread, asked the way the mass-mention consumer asks: by id,
+            // which swaps in the parent. Everyone else is answered through
+            // the parent, as routes do with `Channel::permission_target`. A
+            // guest holds nothing, and the single-user calculus says so when
+            // it is given the thread itself.
+            let by_thread = {
+                let mut query = BulkDatabasePermissionQuery::from_server_id(&db, &server.id)
+                    .await
+                    .from_channel_id(thread.id().to_string())
+                    .await
+                    .users(&users);
+
+                calculate_members_permissions(&mut query).await
+            };
+            let parent = thread.permission_target(&db).await.expect("parent");
+
+            for user in &users {
+                let what = format!("thread / {}", user.username);
+                let bulk = value_of(&by_thread, user, &what);
+
+                if user.is_guest() {
+                    assert_eq!(bulk.into_raw(), 0, "{what}: closed to guests");
+                    assert_eq!(
+                        single_value(&db, user, &thread).await.into_raw(),
+                        0,
+                        "{what}: the single-user calculus, given the thread"
+                    );
+                } else {
+                    assert_eq!(
+                        bulk,
+                        single_value(&db, user, &parent).await,
+                        "{what}: the two calculations disagree"
+                    );
+                }
+            }
+            assert!(
+                value_of(&by_thread, &moderator, "thread")
+                    .has_channel_permission(ChannelPermission::Masquerade),
+                "the control: the thread was answered through its parent"
+            );
+
+            // The same thread when the caller swapped in the parent itself
+            // and says which channel it meant.
+            let by_parent = {
+                let mut query = BulkDatabasePermissionQuery::new(&db, server.clone())
+                    .channel(&parent)
+                    .asked_about(&thread)
+                    .users(&users);
+
+                calculate_members_permissions(&mut query).await
+            };
+            assert_eq!(by_parent, by_thread);
+
+            // Not a server channel: the bulk calculation gives nobody
+            // anything, guests included.
+            let saved = Channel::SavedMessages {
+                id: Ulid::new().to_string(),
+                user: guest.id.clone(),
+            };
+            assert!(bulk_values(&db, &server, &saved, &users).await.is_empty());
+            assert!(bulk_visibility(&db, &server, &saved, &users).await.is_empty());
+        });
+    }
+
+    /// A server marked mature closes every one of its channels to guests,
+    /// in both calculations, and to nobody else.
+    #[tokio::test]
+    async fn a_mature_server_is_closed_to_guests_in_both_calculations() {
+        database_test!(|db| async move {
+            let (owner, server, _role) = new_server(&db, "Mature", true).await;
+            assert!(server.nsfw);
+
+            let member = new_user(&db, "Member", None, false).await;
+            let guest = new_user(&db, "Guest", Some(&server), false).await;
+            new_member(&db, &server, &member, vec![], false).await;
+            new_member(&db, &server, &guest, vec![], false).await;
+
+            let general = text_channel(&server, "general", false, false, None, HashMap::new());
+            db.insert_channel(&general).await.expect("`Channel`");
+
+            let users = vec![owner, member.clone(), guest.clone()];
+            let values = bulk_values(&db, &server, &general, &users).await;
+
+            for user in &users {
+                assert_eq!(
+                    value_of(&values, user, "general"),
+                    single_value(&db, user, &general).await,
+                    "{}: the two calculations disagree",
+                    user.username
+                );
+            }
+
+            assert!(
+                value_of(&values, &member, "general")
+                    .has_channel_permission(ChannelPermission::ViewChannel),
+                "the control: a member sees the channel"
+            );
+            assert_eq!(value_of(&values, &guest, "general").into_raw(), 0);
+        });
+    }
+
+    /// Where the two calculations hold different values, they still agree on
+    /// who can see a channel, which is all the bulk API reports.
+    ///
+    /// The bulk copy does not repeat the timeout restriction after the
+    /// channel overrides, does not clear a value that lacks ViewChannel, and
+    /// does not read the server-wide voice mute and deafen. That was so
+    /// before guests existed and none of it can move ViewChannel. Whole
+    /// values are therefore not compared here; a guest still never holds a
+    /// bit outside the mask.
+    #[tokio::test]
+    async fn bulk_and_single_agree_on_who_can_see_where_values_differ() {
+        database_test!(|db| async move {
+            let (owner, server, role) = new_server(&db, "View", false).await;
+
+            let member = new_user(&db, "Member", None, false).await;
+            let moderator = new_user(&db, "Moderator", None, false).await;
+            let timed_out_moderator = new_user(&db, "TimedOutModerator", None, false).await;
+            let guest = new_user(&db, "Guest", Some(&server), false).await;
+            let guest_moderator = new_user(&db, "GuestModerator", Some(&server), false).await;
+            let guest_timed_out_moderator =
+                new_user(&db, "GuestTimedOutModerator", Some(&server), false).await;
+
+            new_member(&db, &server, &member, vec![], false).await;
+            new_member(&db, &server, &moderator, vec![role.id.clone()], false).await;
+            new_member(&db, &server, &timed_out_moderator, vec![role.id.clone()], true).await;
+            new_member(&db, &server, &guest, vec![], false).await;
+            new_member(&db, &server, &guest_moderator, vec![role.id.clone()], false).await;
+            new_member(
+                &db,
+                &server,
+                &guest_timed_out_moderator,
+                vec![role.id.clone()],
+                true,
+            )
+            .await;
+
+            // Hidden from everyone but the role.
+            let hidden = text_channel(
+                &server,
+                "hidden",
+                false,
+                false,
+                Some(OverrideField {
+                    a: 0,
+                    d: ChannelPermission::ViewChannel as i64,
+                }),
+                HashMap::from([(
+                    role.id.clone(),
+                    OverrideField {
+                        a: ChannelPermission::ViewChannel as i64,
+                        d: 0,
+                    },
+                )]),
+            );
+            // Gives everyone more than a timeout allows.
+            let lifted = text_channel(
+                &server,
+                "lifted",
+                false,
+                false,
+                Some(OverrideField {
+                    a: (ChannelPermission::SendMessage + ChannelPermission::Masquerade) as i64,
+                    d: 0,
+                }),
+                HashMap::new(),
+            );
+
+            for channel in [&hidden, &lifted] {
+                db.insert_channel(channel).await.expect("`Channel`");
+            }
+
+            let users = vec![
+                owner,
+                member.clone(),
+                moderator.clone(),
+                timed_out_moderator.clone(),
+                guest.clone(),
+                guest_moderator.clone(),
+                guest_timed_out_moderator.clone(),
+            ];
+
+            for (name, channel) in [("hidden", &hidden), ("lifted", &lifted)] {
+                let values = bulk_values(&db, &server, channel, &users).await;
+                let visibility = bulk_visibility(&db, &server, channel, &users).await;
+
+                for user in &users {
+                    let what = format!("{name} / {}", user.username);
+                    let single = single_value(&db, user, channel).await;
+
+                    assert_eq!(
+                        visibility.get(&user.id).copied(),
+                        Some(single.has_channel_permission(ChannelPermission::ViewChannel)),
+                        "{what}: who can see the channel"
+                    );
+
+                    if user.is_guest() {
+                        assert_eq!(
+                            value_of(&values, user, &what).into_raw() & !*GUEST_MASK,
+                            0,
+                            "{what}: a guest got past the mask"
+                        );
+                    }
+                }
+            }
+
+            let visibility = bulk_visibility(&db, &server, &hidden, &users).await;
+            for (user, sees) in [
+                (&member, false),
+                (&moderator, true),
+                (&timed_out_moderator, true),
+                (&guest, false),
+                (&guest_moderator, true),
+                (&guest_timed_out_moderator, true),
+            ] {
+                assert_eq!(
+                    visibility.get(&user.id).copied(),
+                    Some(sees),
+                    "hidden / {}",
+                    user.username
+                );
+            }
+        });
+    }
 }

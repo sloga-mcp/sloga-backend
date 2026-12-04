@@ -2,7 +2,8 @@ use std::collections::HashSet;
 
 use revolt_database::{
     util::{
-        audit_reason::AuditLogReason, permissions::DatabasePermissionQuery, reference::Reference,
+        audit_reason::AuditLogReason, noemail_guard::is_welcome_server,
+        permissions::DatabasePermissionQuery, reference::Reference,
     },
     voice::{sync_afk_designation_change, VoiceClient},
     AuditLogAction, AuditLogChange, AuditLogDraft, AuditLogEntry, AuditValue, Database, File,
@@ -139,6 +140,29 @@ pub async fn edit(
         return Err(create_error!(NotPrivileged));
     }
 
+    // Guest access, fail closed like discovery above. `allow_guests` (any
+    // value) is the owner's decision - owner or privileged, NOT ManageServer:
+    // it lets people without an account into the community.
+    if data.allow_guests.is_some() && !is_owner_or_privileged {
+        return Err(create_error!(NotPrivileged));
+    }
+
+    // Turning it ON is refused for everyone, the owner and staff included, in
+    // two cases: while guest access is switched off for the whole deployment
+    // (so no server builds up an opt-in that would go live the moment the
+    // switch is flipped), and on the Welcome server, which never takes
+    // guests. Turning it OFF is always allowed.
+    if data.allow_guests == Some(true) {
+        let config = revolt_config::config().await;
+        if !config.features.guests.enabled {
+            return Err(create_error!(GuestsDisabled));
+        }
+
+        if is_welcome_server(&server.id, config.features.welcome_server.as_deref()) {
+            return Err(create_error!(GuestNotAllowed));
+        }
+    }
+
     // Changing categories requires manage channel
     if data.categories.is_some() {
         permissions.throw_if_lacking_channel_permission(ChannelPermission::ManageChannel)?;
@@ -168,6 +192,7 @@ pub async fn edit(
         // nsfw,
         discoverable,
         discovery_requested,
+        allow_guests,
         analytics,
         voice_region,
         afk_channel_id,
@@ -213,6 +238,7 @@ pub async fn edit(
         // nsfw,
         discoverable,
         discovery_requested,
+        allow_guests,
         analytics,
         voice_region,
         afk_channel_id,
@@ -295,6 +321,11 @@ pub async fn edit(
     // below: that sync can still return an error, which must not lose the
     // record of an edit that has already landed.
     record_audit_entries(db, &user, &server_before_edit, &server, reason).await;
+
+    // Not built yet: when this edit turned `allow_guests` off, the guests
+    // already in the server have to be removed. That removal belongs here,
+    // once the edit is persisted and recorded, and ahead of the voice re-sync
+    // below so that its `?` cannot skip it.
 
     // A5: re-sync voice permissions on BOTH sides of a designation change.
     // Without this, flagging an already-occupied channel is inert until some
@@ -469,6 +500,12 @@ fn server_update_changes(before: &Server, after: &Server) -> Vec<AuditLogChange>
     );
     push_if_changed(
         &mut changes,
+        "allow_guests",
+        Some(AuditValue::Bool(before.allow_guests)),
+        Some(AuditValue::Bool(after.allow_guests)),
+    );
+    push_if_changed(
+        &mut changes,
         "analytics",
         Some(AuditValue::Bool(before.analytics)),
         Some(AuditValue::Bool(after.analytics)),
@@ -546,9 +583,9 @@ enum EditAuthorization {
     /// At least one field in the request needs `ManageServer`.
     ManageServer,
     /// Only fields that carry their own gate further down the route: `flags`
-    /// (privileged), `discoverable` / `discovery_requested` (privileged or
-    /// owner), `owner` (owner plus a validated ticket) and `categories`
-    /// (`ManageChannel`).
+    /// (privileged), `discoverable` / `discovery_requested` / `allow_guests`
+    /// (privileged or owner), `owner` (owner plus a validated ticket) and
+    /// `categories` (`ManageChannel`).
     FieldGatesOnly,
 }
 
@@ -577,6 +614,7 @@ fn edit_authorization(data: &v0::DataEditServer) -> EditAuthorization {
         // nsfw,
         discoverable,
         discovery_requested,
+        allow_guests,
         analytics,
         voice_region,
         afk_channel_id,
@@ -596,6 +634,7 @@ fn edit_authorization(data: &v0::DataEditServer) -> EditAuthorization {
         && analytics.is_none()
         && discoverable.is_none()
         && discovery_requested.is_none()
+        && allow_guests.is_none()
         && voice_region.is_none()
         && afk_channel_id.is_none()
         && afk_timeout.is_none()
@@ -677,6 +716,7 @@ fn validate_afk_edit(
 
 #[cfg(test)]
 mod test {
+    use crate::routes::onboard::complete::welcome_fixtures::{new_welcome_id, store_server_as};
     use crate::util::test::TestHarness;
     use revolt_database::{
         events::client::EventV1, AuditLogAction, AuditLogChange, AuditLogEntry, AuditValue, File,
@@ -966,6 +1006,7 @@ mod test {
             // ManageServer field in the same request.
             json!({ "flags": 1, "afk_channel_id": "01ARZ3NDEKTSV4RRFFQ69G5FAV" }),
             json!({ "owner": "01ARZ3NDEKTSV4RRFFQ69G5FAV", "afk_timeout": 300 }),
+            json!({ "allow_guests": true, "analytics": true }),
         ] {
             assert_eq!(
                 authorization(body.clone()),
@@ -986,6 +1027,11 @@ mod test {
             json!({ "discoverable": true }),
             json!({ "discoverable": false }),
             json!({ "discovery_requested": true }),
+            json!({ "discovery_requested": false }),
+            // Either value is an edit (so never the no-op), and neither is a
+            // ManageServer one: the route gates it on the owner.
+            json!({ "allow_guests": true }),
+            json!({ "allow_guests": false }),
             json!({ "owner": "01ARZ3NDEKTSV4RRFFQ69G5FAV" }),
         ] {
             assert_eq!(
@@ -2024,5 +2070,472 @@ mod test {
         assert_eq!(status, Status::Ok, "{body}");
         let stored = harness.db.fetch_server(&server.id).await.expect("`Server`");
         assert_eq!(stored.owner, member.id);
+    }
+
+    // ---- guest access: the server's own switch ----------------------------
+
+    /// Where the `allow_guests` gates sit in the route. The value tests say
+    /// the field is an edit that skips `ManageServer`; this pins what it gets
+    /// instead:
+    /// - the owner-or-privileged refusal, word for word the one
+    ///   `discovery_requested` gets, off the same `is_owner_or_privileged`;
+    /// - then the two refusals that bind the owner and staff too (the
+    ///   deployment switch, then the Welcome server), for `Some(true)` only;
+    /// - all of it before anything is deleted, claimed or written;
+    /// - and the value travels from the request into the partial.
+    #[test]
+    fn the_route_gates_allow_guests_on_the_owner_before_any_write() {
+        let body = route_body();
+
+        assert_eq!(
+            body.matches(
+                "let is_owner_or_privileged = user.id == server.owner || user.privileged;"
+            )
+            .count(),
+            1,
+            "{body}"
+        );
+        assert_eq!(body.matches("let is_owner_or_privileged").count(), 1, "{body}");
+
+        let owner_gate_for = |field: &str| {
+            let gate = [
+                "if data.",
+                field,
+                ".is_some() && !is_owner_or_privileged \u{7b} \
+                 return Err(create_error!(NotPrivileged)); \u{7d}",
+            ]
+            .concat();
+            assert_eq!(
+                body.matches(gate.as_str()).count(),
+                1,
+                "`{}` must be refused to anyone but the owner or staff: {}",
+                field,
+                body
+            );
+            body.find(gate.as_str()).expect("counted above")
+        };
+        owner_gate_for("discovery_requested");
+        let owner_gate = owner_gate_for("allow_guests");
+
+        const SWITCH: &str = "if data.allow_guests == Some(true) \u{7b} \
+             let config = revolt_config::config().await; \
+             if !config.features.guests.enabled \u{7b} \
+             return Err(create_error!(GuestsDisabled)); \u{7d} \
+             if is_welcome_server(&server.id, config.features.welcome_server.as_deref()) \u{7b} \
+             return Err(create_error!(GuestNotAllowed)); \u{7d} \u{7d}";
+        assert_eq!(body.matches(SWITCH).count(), 1, "{body}");
+        let switch = body.find(SWITCH).expect("counted above");
+        assert!(owner_gate < switch, "the owner gate must come first: {}", body);
+        // The two gates above are the only places the route reads the
+        // request's value; everything else goes through the destructure.
+        assert_eq!(body.matches("data.allow_guests").count(), 2, "{body}");
+
+        for later in [
+            "db.mark_attachment_as_deleted(",
+            "File::use_server_icon(",
+            "File::use_server_banner(",
+            ".update(db, partial,",
+        ] {
+            let write = body
+                .find(later)
+                .unwrap_or_else(|| panic!("the route lost `{}`: {}", later, body));
+            assert!(switch < write, "the guest gates must precede `{}`: {}", later, body);
+        }
+
+        // Once in the destructure of the request, once in the partial.
+        assert_eq!(
+            body.matches("discovery_requested, allow_guests, analytics,").count(),
+            2,
+            "{body}"
+        );
+    }
+
+    /// PATCH `body` and return the status and the parsed answer (`Null` when
+    /// empty or not JSON)
+    async fn edit_answer(
+        harness: &TestHarness,
+        server_id: &str,
+        session: &Session,
+        body: serde_json::Value,
+    ) -> (Status, serde_json::Value) {
+        let (status, body) =
+            edit_with_headers(harness, server_id, session, body, None, None).await;
+        (status, serde_json::from_str(&body).unwrap_or_default())
+    }
+
+    async fn stored_allow_guests(harness: &TestHarness, server_id: &str) -> bool {
+        harness
+            .db
+            .fetch_server(server_id)
+            .await
+            .expect("`Server`")
+            .allow_guests
+    }
+
+    /// The session of a fresh privileged (staff) account
+    async fn new_privileged_session(harness: &TestHarness) -> Session {
+        let (_, session, mut admin) = harness.new_user().await;
+        admin
+            .update(
+                &harness.db,
+                PartialUser {
+                    privileged: Some(true),
+                    ..Default::default()
+                },
+                vec![],
+            )
+            .await
+            .expect("privileged admin");
+        session
+    }
+
+    /// With guest access switched on for the deployment (nextest only: the
+    /// override is per process), the owner turns the server's switch on and
+    /// off again.
+    ///
+    /// Fails if: an edit naming only `allow_guests` is answered as the no-op,
+    /// the value is not stored or not returned, or the change is missing
+    /// from the audit log (old and new value, the owner as actor); or saving
+    /// the value the server already has records an entry.
+    #[test]
+    fn the_owner_turns_guest_access_on_and_off() {
+        crate::util::test::rt().block_on(async {
+            revolt_config::overwrite_config(|settings| {
+                settings.features.guests.enabled = true;
+            })
+            .await;
+            the_owner_turns_guest_access_on_and_off_case().await
+        })
+    }
+
+    async fn the_owner_turns_guest_access_on_and_off_case() {
+        let harness = TestHarness::new().await;
+        let (_, owner_session, owner) = harness.new_user().await;
+        let (server, _) = harness.new_server(&owner).await;
+        assert!(!server.allow_guests, "a new server is closed to guests");
+
+        let (status, answer) = edit_answer(
+            &harness,
+            &server.id,
+            &owner_session,
+            json!({ "allow_guests": true }),
+        )
+        .await;
+        assert_eq!(status, Status::Ok, "{answer}");
+        assert_eq!(answer["allow_guests"], true, "{answer}");
+        assert!(stored_allow_guests(&harness, &server.id).await);
+
+        let (status, answer) = edit_answer(
+            &harness,
+            &server.id,
+            &owner_session,
+            json!({ "allow_guests": false }),
+        )
+        .await;
+        assert_eq!(status, Status::Ok, "{answer}");
+        assert_ne!(answer["allow_guests"], true, "{answer}");
+        assert!(!stored_allow_guests(&harness, &server.id).await);
+
+        let entries = audit_entries(&harness, &server.id).await;
+        assert_eq!(entries.len(), 2, "{entries:?}");
+        for (old, new) in [(false, true), (true, false)] {
+            let change = vec![AuditLogChange::new(
+                "allow_guests",
+                Some(AuditValue::Bool(old)),
+                Some(AuditValue::Bool(new)),
+            )];
+            let entry = entries
+                .iter()
+                .find(|entry| entry.changes == change)
+                .unwrap_or_else(|| panic!("no entry for {old} -> {new}: {entries:?}"));
+            assert_eq!(entry.action, AuditLogAction::ServerUpdate);
+            assert_eq!(entry.actor.as_deref(), Some(owner.id.as_str()));
+            assert_eq!(entry.target, None);
+        }
+
+        let (status, answer) = edit_answer(
+            &harness,
+            &server.id,
+            &owner_session,
+            json!({ "allow_guests": false }),
+        )
+        .await;
+        assert_eq!(status, Status::Ok, "{answer}");
+        assert_eq!(audit_entries(&harness, &server.id).await.len(), 2);
+    }
+
+    /// With guest access switched on for the deployment (nextest only), so
+    /// that the refusals below can only come from the owner gate.
+    ///
+    /// Fails if: a member who really holds `ManageServer` (the rename is the
+    /// control), or an account that is not a member at all, sets
+    /// `allow_guests` to either value, is refused with anything but the
+    /// `NotPrivileged` that `discovery_requested` gives, or carries it in
+    /// beside a `ManageServer` field; or a privileged account, which may set
+    /// `discovery_requested`, is refused `allow_guests`.
+    #[test]
+    fn allow_guests_is_the_owners_call_not_manage_server() {
+        crate::util::test::rt().block_on(async {
+            revolt_config::overwrite_config(|settings| {
+                settings.features.guests.enabled = true;
+            })
+            .await;
+            allow_guests_is_the_owners_call_not_manage_server_case().await
+        })
+    }
+
+    async fn allow_guests_is_the_owners_call_not_manage_server_case() {
+        use revolt_permissions::ChannelPermission;
+
+        let harness = TestHarness::new().await;
+        let (_, _, owner) = harness.new_user().await;
+        let (_, moderator_session, moderator) = harness.new_user().await;
+        let (_, outsider_session, _) = harness.new_user().await;
+        let admin_session = new_privileged_session(&harness).await;
+        let (server, _) = harness.new_server(&owner).await;
+        harness.join_server(&server, &moderator).await;
+
+        // Hand @everyone ManageServer directly, so the member holds it.
+        harness
+            .db
+            .update_server(
+                &server.id,
+                &PartialServer {
+                    default_permissions: Some(
+                        server.default_permissions | ChannelPermission::ManageServer as i64,
+                    ),
+                    ..Default::default()
+                },
+                vec![],
+            )
+            .await
+            .expect("the default is updated");
+
+        let (status, answer) = edit_answer(
+            &harness,
+            &server.id,
+            &moderator_session,
+            json!({ "name": "Moderated" }),
+        )
+        .await;
+        assert_eq!(status, Status::Ok, "the member must hold ManageServer: {answer}");
+
+        for session in [&moderator_session, &outsider_session] {
+            for body in [
+                json!({ "allow_guests": true }),
+                json!({ "allow_guests": false }),
+                json!({ "discovery_requested": true }),
+            ] {
+                let (status, answer) =
+                    edit_answer(&harness, &server.id, session, body.clone()).await;
+                assert_eq!(status, Status::Forbidden, "{body}: {answer}");
+                assert_eq!(answer["type"], "NotPrivileged", "{body}: {answer}");
+            }
+        }
+
+        // A ManageServer field in the same request carries nothing in.
+        let (status, answer) = edit_answer(
+            &harness,
+            &server.id,
+            &moderator_session,
+            json!({ "name": "Carried", "allow_guests": true }),
+        )
+        .await;
+        assert_eq!(status, Status::Forbidden, "{answer}");
+        assert_eq!(answer["type"], "NotPrivileged", "{answer}");
+
+        let stored = harness.db.fetch_server(&server.id).await.expect("`Server`");
+        assert!(!stored.allow_guests);
+        assert_eq!(stored.name, "Moderated", "nothing in the request may land");
+
+        // Staff follow the rule `discovery_requested` follows: allowed.
+        let (status, answer) = edit_answer(
+            &harness,
+            &server.id,
+            &admin_session,
+            json!({ "allow_guests": true }),
+        )
+        .await;
+        assert_eq!(status, Status::Ok, "{answer}");
+        assert!(stored_allow_guests(&harness, &server.id).await);
+    }
+
+    /// With `welcome_id` as the Welcome server and guest access switched on
+    /// for the deployment (nextest only).
+    ///
+    /// Fails if: the owner or a privileged account turns `allow_guests` on
+    /// for the Welcome server, or is refused with anything but
+    /// `GuestNotAllowed`, or the refusal leaves an audit entry; or turning
+    /// it off there is refused; or the owner's other server is refused.
+    #[test]
+    fn allow_guests_is_refused_on_the_welcome_server() {
+        crate::util::test::rt().block_on(async {
+            let welcome_id = new_welcome_id();
+            let configured = welcome_id.clone();
+            revolt_config::overwrite_config(move |settings| {
+                settings.features.guests.enabled = true;
+                settings.features.welcome_server = Some(configured);
+            })
+            .await;
+            allow_guests_is_refused_on_the_welcome_server_case(welcome_id).await
+        })
+    }
+
+    async fn allow_guests_is_refused_on_the_welcome_server_case(welcome_id: String) {
+        let harness = TestHarness::new().await;
+        let (_, owner_session, owner) = harness.new_user().await;
+        let admin_session = new_privileged_session(&harness).await;
+        let welcome = store_server_as(&harness, &owner, &welcome_id, false).await;
+        let (other, _) = harness.new_server(&owner).await;
+
+        for session in [&owner_session, &admin_session] {
+            let (status, answer) = edit_answer(
+                &harness,
+                &welcome.id,
+                session,
+                json!({ "allow_guests": true, "name": "Open house" }),
+            )
+            .await;
+            assert_eq!(status, Status::Forbidden, "{answer}");
+            assert_eq!(answer["type"], "GuestNotAllowed", "{answer}");
+        }
+        let stored = harness.db.fetch_server(&welcome.id).await.expect("`Server`");
+        assert!(!stored.allow_guests);
+        assert_eq!(stored.name, welcome.name, "nothing in the request may land");
+        assert_eq!(audit_entries(&harness, &welcome.id).await, vec![]);
+
+        // Off is harmless there, also for a row that somehow has it on.
+        let (status, answer) = edit_answer(
+            &harness,
+            &welcome.id,
+            &owner_session,
+            json!({ "allow_guests": false }),
+        )
+        .await;
+        assert_eq!(status, Status::Ok, "{answer}");
+
+        harness
+            .db
+            .update_server(
+                &welcome.id,
+                &PartialServer {
+                    allow_guests: Some(true),
+                    ..Default::default()
+                },
+                vec![],
+            )
+            .await
+            .expect("the switch is forced on in the database");
+        assert!(stored_allow_guests(&harness, &welcome.id).await);
+        let (status, answer) = edit_answer(
+            &harness,
+            &welcome.id,
+            &owner_session,
+            json!({ "allow_guests": false }),
+        )
+        .await;
+        assert_eq!(status, Status::Ok, "{answer}");
+        assert!(!stored_allow_guests(&harness, &welcome.id).await);
+
+        // Control: the same owner, any other server.
+        let (status, answer) = edit_answer(
+            &harness,
+            &other.id,
+            &owner_session,
+            json!({ "allow_guests": true }),
+        )
+        .await;
+        assert_eq!(status, Status::Ok, "{answer}");
+        assert!(stored_allow_guests(&harness, &other.id).await);
+    }
+
+    /// With guest access switched off for the deployment, which is how it
+    /// ships (set explicitly, so a local override file cannot skew it;
+    /// nextest only).
+    ///
+    /// Fails if: the owner or a privileged account turns `allow_guests` on,
+    /// or is refused with anything but `GuestsDisabled`, or anything else in
+    /// that request lands, or the refusal leaves an audit entry; or turning
+    /// it off is refused, for a server that has it off or one that has it on.
+    #[test]
+    fn allow_guests_cannot_be_turned_on_while_guest_access_is_off() {
+        crate::util::test::rt().block_on(async {
+            revolt_config::overwrite_config(|settings| {
+                settings.features.guests.enabled = false;
+            })
+            .await;
+            allow_guests_cannot_be_turned_on_while_guest_access_is_off_case().await
+        })
+    }
+
+    async fn allow_guests_cannot_be_turned_on_while_guest_access_is_off_case() {
+        let harness = TestHarness::new().await;
+        let (_, owner_session, owner) = harness.new_user().await;
+        let admin_session = new_privileged_session(&harness).await;
+        let (server, _) = harness.new_server(&owner).await;
+
+        for session in [&owner_session, &admin_session] {
+            let (status, answer) = edit_answer(
+                &harness,
+                &server.id,
+                session,
+                json!({ "allow_guests": true, "name": "Open house" }),
+            )
+            .await;
+            assert_eq!(status, Status::Forbidden, "{answer}");
+            assert_eq!(answer["type"], "GuestsDisabled", "{answer}");
+        }
+        let stored = harness.db.fetch_server(&server.id).await.expect("`Server`");
+        assert!(!stored.allow_guests);
+        assert_eq!(stored.name, "Test Server", "nothing in the request may land");
+        assert_eq!(audit_entries(&harness, &server.id).await, vec![]);
+
+        // Off is always allowed. Here it changes nothing, so records nothing.
+        let (status, answer) = edit_answer(
+            &harness,
+            &server.id,
+            &owner_session,
+            json!({ "allow_guests": false }),
+        )
+        .await;
+        assert_eq!(status, Status::Ok, "{answer}");
+        assert!(!stored_allow_guests(&harness, &server.id).await);
+        assert_eq!(audit_entries(&harness, &server.id).await, vec![]);
+
+        // A server that opted in before the switch went off can still opt out.
+        harness
+            .db
+            .update_server(
+                &server.id,
+                &PartialServer {
+                    allow_guests: Some(true),
+                    ..Default::default()
+                },
+                vec![],
+            )
+            .await
+            .expect("the switch is forced on in the database");
+        assert!(stored_allow_guests(&harness, &server.id).await);
+
+        let (status, answer) = edit_answer(
+            &harness,
+            &server.id,
+            &owner_session,
+            json!({ "allow_guests": false }),
+        )
+        .await;
+        assert_eq!(status, Status::Ok, "{answer}");
+        assert!(!stored_allow_guests(&harness, &server.id).await);
+
+        let entries = audit_entries(&harness, &server.id).await;
+        assert_eq!(entries.len(), 1, "{entries:?}");
+        assert_eq!(
+            entries[0].changes,
+            vec![AuditLogChange::new(
+                "allow_guests",
+                Some(AuditValue::Bool(true)),
+                Some(AuditValue::Bool(false)),
+            )]
+        );
     }
 }

@@ -659,8 +659,23 @@ impl Account {
     /// deletion has been confirmed (or the account deleted) by the time the
     /// session is stored, the session is removed again and the login fails
     /// with `InvalidSession`.
+    ///
+    /// A guest account is refused with `GuestNotAllowed`, whichever way it
+    /// signed in: the sessions made here are ordinary ones, and a guest's
+    /// only session is the marked one written when the guest is created.
     pub async fn create_session(&self, db: &Database, name: String) -> Result<Session> {
         let config = config().await;
+
+        // Before anything is written, so a refused guest changes nothing.
+        // An account that has not picked a username yet has no user, and
+        // that is not a guest; any other failure to read the user fails the
+        // login rather than letting a guest through unchecked.
+        match db.fetch_user(&self.id).await {
+            Ok(user) if user.is_guest() => return Err(create_error!(GuestNotAllowed)),
+            Ok(_) => {}
+            Err(error) if matches!(error.error_type, revolt_result::ErrorType::NotFound) => {}
+            Err(error) => return Err(error),
+        }
 
         // Cancel before any session exists; if this fails, so does the login.
         // An expired request was dead already, so only a live one is worth
@@ -1363,7 +1378,7 @@ mod tests {
 
     use crate::{
         util::password::hash_password, Account, DeletionInfo, E2EEIdentity, E2EESignedKey,
-        EmailVerification, MFAMethod, MFATicket, MfaPurpose, Passkey, Totp,
+        EmailVerification, GuestInfo, MFAMethod, MFATicket, MfaPurpose, Passkey, Totp, User,
     };
 
     /// An identity row for the session bookkeeping below; the keys are never
@@ -1625,6 +1640,103 @@ mod tests {
                 error.error_type
             );
             assert!(session_ids(&db, &acct.id).await.is_empty());
+        });
+    }
+
+    /// The user that belongs to an account, a guest if `guest` is given
+    fn user_of(account_id: &str, guest: Option<GuestInfo>) -> User {
+        User {
+            id: account_id.to_string(),
+            username: format!("u{account_id}"),
+            discriminator: "0001".to_string(),
+            guest,
+            ..Default::default()
+        }
+    }
+
+    /// Fails if: signing in to a guest account, by any route that ends in
+    /// `create_session`, hands out an ordinary session, or leaves anything
+    /// behind when it is refused. An expired guest is refused the same way.
+    #[tokio::test]
+    async fn create_session_refuses_a_guest_account() {
+        database_test!(|db| async move {
+            for (id, expires_at) in [
+                ("01ACCOUNTSIGNINGUEST000000", far_future()),
+                ("01ACCOUNTSIGNINGUESTDEAD00", long_ago()),
+            ] {
+                // Pending, to show the refusal comes before the cancel
+                let acct = seed(&db, id, waiting(far_future())).await;
+                db.insert_user(&user_of(
+                    id,
+                    Some(GuestInfo {
+                        expires_at,
+                        server: "01SERVERSIGNINGUEST0000000".to_string(),
+                    }),
+                ))
+                .await
+                .unwrap();
+                assert!(
+                    db.fetch_user(id).await.unwrap().is_guest(),
+                    "{id}: the control: the stored user is a guest"
+                );
+
+                let error = acct
+                    .create_session(&db, "web".to_string())
+                    .await
+                    .expect_err("a guest account must not be given a session");
+                assert!(
+                    matches!(error.error_type, ErrorType::GuestNotAllowed),
+                    "{id}: expected GuestNotAllowed, got {:?}",
+                    error.error_type
+                );
+                assert!(
+                    session_ids(&db, id).await.is_empty(),
+                    "{id}: a refused guest must leave no session"
+                );
+                assert_eq!(
+                    db.fetch_account(id).await.unwrap().deletion,
+                    waiting(far_future()),
+                    "{id}: a refused guest changes nothing"
+                );
+            }
+        });
+    }
+
+    /// Fails if: the guest check gets in the way of an account that is not
+    /// a guest, with or without a user.
+    #[tokio::test]
+    async fn create_session_still_works_for_accounts_that_are_not_guests() {
+        database_test!(|db| async move {
+            // No user yet: the account has not finished onboarding
+            let bare = seed(&db, "01ACCOUNTSIGNINNOUSER00000", waiting(long_ago())).await;
+            let missing = db
+                .fetch_user(&bare.id)
+                .await
+                .expect_err("the control: this account has no user");
+            assert!(
+                matches!(missing.error_type, ErrorType::NotFound),
+                "expected NotFound, got {:?}",
+                missing.error_type
+            );
+
+            let session = bare.create_session(&db, "web".to_string()).await.unwrap();
+            assert!(!session.guest);
+            assert_eq!(session.user_id, bare.id);
+            assert_eq!(db.fetch_account(&bare.id).await.unwrap().deletion, None);
+            assert_eq!(session_ids(&db, &bare.id).await, vec![session.id]);
+
+            let ordinary = seed(&db, "01ACCOUNTSIGNINORDINARY000", waiting(long_ago())).await;
+            db.insert_user(&user_of(&ordinary.id, None)).await.unwrap();
+
+            let session = ordinary.create_session(&db, "web".to_string()).await.unwrap();
+            assert!(!session.guest);
+            assert_eq!(session.user_id, ordinary.id);
+            assert_eq!(
+                db.fetch_account(&ordinary.id).await.unwrap().deletion,
+                None,
+                "signing in must still cancel a pending deletion"
+            );
+            assert_eq!(session_ids(&db, &ordinary.id).await, vec![session.id]);
         });
     }
 

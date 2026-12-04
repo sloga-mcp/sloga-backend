@@ -1,10 +1,13 @@
 use iso8601_timestamp::Timestamp;
+use revolt_config::config;
 use revolt_permissions::{calculate_channel_permissions, ChannelPermission};
 use revolt_result::{create_error, Result};
 
 use crate::{
-    events::client::EventV1, util::permissions::DatabasePermissionQuery, Channel, Database, File,
-    Server, SystemMessage, User, PROTECTED_SCOPE_SEATS, PROTECTED_SCOPE_TEXT_GROUP,
+    events::client::EventV1,
+    util::{noemail_guard::is_welcome_server, permissions::DatabasePermissionQuery},
+    Channel, Database, File, Server, SystemMessage, User, PROTECTED_SCOPE_SEATS,
+    PROTECTED_SCOPE_TEXT_GROUP,
 };
 
 fn default_true() -> bool {
@@ -127,15 +130,125 @@ impl Default for Member {
     }
 }
 
+/// Why a guest account is refused a membership
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum GuestJoinRefusal {
+    /// Guest access is switched off (`[features.guests] enabled`)
+    GuestsDisabled,
+    /// The server does not take this guest
+    GuestNotAllowed,
+}
+
+/// Whether the account joining `server_id` is refused for being a guest.
+/// `None` lets the join go on to the checks every account gets.
+///
+/// An account that is not a guest is never refused here. A guest gets in
+/// only when all of these hold: guest access is switched on, the server is
+/// not the Welcome server, it is the one server the guest was made for
+/// (`guest_server`, fixed when the guest is created), and that server's
+/// owner has turned "Allow guests" on (`allow_guests`).
+///
+/// A guest is never a member of the Welcome server. That is deliberate, and
+/// this is the one place the rule is enforced for every way of joining
+/// (invite, discovery, onboarding, the join after an email is confirmed, an
+/// import): they all go through [`Member::create`]. The Welcome server is
+/// looked at first, and both ways out of that branch refuse, so no setting
+/// below it (the switch, the guest's own server, "Allow guests") can let a
+/// guest in. Only the reason differs: `GuestsDisabled` while guest access
+/// is off, `GuestNotAllowed` otherwise. `welcome` is
+/// `[features] welcome_server`; unset or empty, no server is the Welcome
+/// server.
+fn guest_join_refusal(
+    is_guest: bool,
+    guest_server: Option<&str>,
+    server_id: &str,
+    allow_guests: bool,
+    welcome: Option<&str>,
+    guests_enabled: bool,
+) -> Option<GuestJoinRefusal> {
+    if !is_guest {
+        return None;
+    }
+
+    if is_welcome_server(server_id, welcome) {
+        return Some(if guests_enabled {
+            GuestJoinRefusal::GuestNotAllowed
+        } else {
+            GuestJoinRefusal::GuestsDisabled
+        });
+    }
+
+    if !guests_enabled {
+        return Some(GuestJoinRefusal::GuestsDisabled);
+    }
+
+    // A guest lives in exactly one server. A guest with no server on record
+    // matches none.
+    if guest_server != Some(server_id) {
+        return Some(GuestJoinRefusal::GuestNotAllowed);
+    }
+
+    if !allow_guests {
+        return Some(GuestJoinRefusal::GuestNotAllowed);
+    }
+
+    None
+}
+
 #[allow(clippy::disallowed_methods)]
 impl Member {
     /// Create a new member in a server
+    ///
+    /// Every join goes through here, so this is where a guest account is
+    /// held to its one server and kept out of the Welcome server (see
+    /// `guest_join_refusal`).
     pub async fn create(
         db: &Database,
         server: &Server,
         user: &User,
         channels: Option<Vec<Channel>>,
     ) -> Result<(Member, Vec<Channel>)> {
+        let config = config().await;
+
+        Self::create_with_guest_settings(
+            db,
+            server,
+            user,
+            channels,
+            config.features.welcome_server.as_deref(),
+            config.features.guests.enabled,
+        )
+        .await
+    }
+
+    /// [`Member::create`], given the two settings the guest rules read: the
+    /// Welcome server's id and whether guest access is switched on. Private,
+    /// and called only by `create` (and by this file's tests, which cannot
+    /// change the settings of a running process).
+    async fn create_with_guest_settings(
+        db: &Database,
+        server: &Server,
+        user: &User,
+        channels: Option<Vec<Channel>>,
+        welcome: Option<&str>,
+        guests_enabled: bool,
+    ) -> Result<(Member, Vec<Channel>)> {
+        // The guest rules come first, before the ban lookup and before
+        // anything is read or written for the join.
+        if let Some(refusal) = guest_join_refusal(
+            user.is_guest(),
+            user.guest.as_ref().map(|guest| guest.server.as_str()),
+            &server.id,
+            server.allow_guests,
+            welcome,
+            guests_enabled,
+        ) {
+            return Err(match refusal {
+                GuestJoinRefusal::GuestsDisabled => create_error!(GuestsDisabled),
+                GuestJoinRefusal::GuestNotAllowed => create_error!(GuestNotAllowed),
+            });
+        }
+
         if db.fetch_ban(&server.id, &user.id).await.is_ok() {
             return Err(create_error!(Banned));
         }
@@ -225,18 +338,23 @@ impl Member {
         .private(user.id.clone())
         .await;
 
-        if let Some(id) = server
-            .system_messages
-            .as_ref()
-            .and_then(|x| x.user_joined.as_ref())
-        {
-            SystemMessage::UserJoined {
-                id: user.id.clone(),
+        // A guest joining posts no "joined" notice: guests come and go in
+        // numbers and would flood the channel. Members still get
+        // `ServerMemberJoin` above, so their member lists update.
+        if !user.is_guest() {
+            if let Some(id) = server
+                .system_messages
+                .as_ref()
+                .and_then(|x| x.user_joined.as_ref())
+            {
+                SystemMessage::UserJoined {
+                    id: user.id.clone(),
+                }
+                .into_message(id.to_string())
+                .send_without_notifications(db, None, None, false, false, false)
+                .await
+                .ok();
             }
-            .into_message(id.to_string())
-            .send_without_notifications(db, None, None, false, false, false)
-            .await
-            .ok();
         }
 
         Ok((member, channels))
@@ -440,16 +558,30 @@ impl Member {
                     RemovalIntention::Ban => x.user_banned.as_ref(),
                 })
             {
-                match intention {
-                    RemovalIntention::Leave => SystemMessage::UserLeft { id: self.id.user },
-                    RemovalIntention::Kick => SystemMessage::UserKicked { id: self.id.user },
-                    RemovalIntention::Ban => SystemMessage::UserBanned { id: self.id.user },
+                // A guest leaving posts no "left" notice, as its join posted
+                // none. Members still get `ServerMemberLeave` above. A kick
+                // or a ban is a moderation action and is posted for a guest
+                // as for anyone. The account is read only for a leave that
+                // would post; when it cannot be read the notice is posted,
+                // as before.
+                let guest_leaving = matches!(intention, RemovalIntention::Leave)
+                    && db
+                        .fetch_user(&self.id.user)
+                        .await
+                        .is_ok_and(|user| user.is_guest());
+
+                if !guest_leaving {
+                    match intention {
+                        RemovalIntention::Leave => SystemMessage::UserLeft { id: self.id.user },
+                        RemovalIntention::Kick => SystemMessage::UserKicked { id: self.id.user },
+                        RemovalIntention::Ban => SystemMessage::UserBanned { id: self.id.user },
+                    }
+                    .into_message(id.to_string())
+                    // TODO: support notifications here in the future?
+                    .send_without_notifications(db, None, None, false, false, false)
+                    .await
+                    .ok();
                 }
-                .into_message(id.to_string())
-                // TODO: support notifications here in the future?
-                .send_without_notifications(db, None, None, false, false, false)
-                .await
-                .ok();
             }
         }
 
@@ -531,10 +663,12 @@ mod tests {
     use revolt_models::v0::DataCreateServer;
     use revolt_result::ErrorType;
 
+    use super::{guest_join_refusal, GuestJoinRefusal};
     use crate::{
         Channel, ChannelEntitlement, ChannelEntitlementSource, ChannelEntitlementState,
-        ChannelSeat, Database, Member, PartialMember, RemovalIntention, RemovalOutcome,
-        SeatReleaseCause, Server, User,
+        ChannelSeat, Database, GuestInfo, Member, MessageFilter, MessageQuery, MessageTimePeriod,
+        PartialMember, PartialUser, RemovalIntention, RemovalOutcome, SeatReleaseCause, Server,
+        SystemMessage, SystemMessageChannels, User,
     };
 
     #[tokio::test]
@@ -1412,10 +1546,14 @@ mod tests {
     /// whitespace kept only between two identifier characters, so the
     /// needles below do not depend on line breaks or a trailing comma
     fn fn_body(fn_name: &str) -> String {
+        body_from(&format!("pub async fn {fn_name}("))
+    }
+
+    /// As [`fn_body`], for the first fn in this file whose signature starts
+    /// with `signature`
+    fn body_from(signature: &str) -> String {
         const SOURCE: &str = include_str!("model.rs");
-        let at = SOURCE
-            .find(&format!("pub async fn {fn_name}("))
-            .expect("the fn is defined");
+        let at = SOURCE.find(signature).expect("the fn is defined");
         let open = at + SOURCE[at..].find('{').expect("a body");
         let mut depth = 0usize;
         let mut close = None;
@@ -1590,5 +1728,567 @@ mod tests {
                 "no flag may gate the removal's releases (`{flag}`): {body}"
             );
         }
+    }
+
+    // ---- guest accounts: who may join, and the join and leave notices ----
+
+    const GUEST_HOME: &str = "01MGHOME";
+    const GUEST_ELSEWHERE: &str = "01MGELSEWHERE";
+
+    /// Every row of the table, against the rules written out a second time.
+    ///
+    /// Fails if: an account that is not a guest is ever refused, a guest is
+    /// let in with guest access off, into the Welcome server, into a server
+    /// other than its own (or with no server on record), or into a server
+    /// whose owner has not opted in; or the one allowed row is refused.
+    #[test]
+    fn guest_join_refusal_matches_the_rules_on_every_row() {
+        let guest_servers = [None, Some(GUEST_HOME), Some(GUEST_ELSEWHERE)];
+        let welcomes = [None, Some(""), Some(GUEST_HOME), Some(GUEST_ELSEWHERE)];
+
+        let mut rows = 0;
+        for is_guest in [false, true] {
+            for guest_server in guest_servers {
+                for server_id in [GUEST_HOME, GUEST_ELSEWHERE] {
+                    for allow_guests in [false, true] {
+                        for welcome in welcomes {
+                            for guests_enabled in [false, true] {
+                                let expected = if !is_guest {
+                                    None
+                                } else if !guests_enabled {
+                                    Some(GuestJoinRefusal::GuestsDisabled)
+                                } else if welcome == Some(server_id)
+                                    || guest_server != Some(server_id)
+                                    || !allow_guests
+                                {
+                                    Some(GuestJoinRefusal::GuestNotAllowed)
+                                } else {
+                                    None
+                                };
+
+                                assert_eq!(
+                                    guest_join_refusal(
+                                        is_guest,
+                                        guest_server,
+                                        server_id,
+                                        allow_guests,
+                                        welcome,
+                                        guests_enabled,
+                                    ),
+                                    expected,
+                                    "guest {is_guest} of {guest_server:?} joining {server_id}, \
+                                     allow_guests {allow_guests}, welcome {welcome:?}, \
+                                     enabled {guests_enabled}"
+                                );
+                                rows += 1;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        assert_eq!(rows, 2 * 3 * 2 * 2 * 4 * 2, "the whole table was walked");
+    }
+
+    /// The owner's rule: a guest is refused the Welcome server under every
+    /// combination of the switch, the server's "Allow guests" and the
+    /// guest's own server, the Welcome server being the guest's own
+    /// included. Only the reason follows the switch. An account that is not
+    /// a guest is not refused. Control: the Welcome check dropped from
+    /// `guest_join_refusal` lets in the row with everything else in favor.
+    #[test]
+    fn a_guest_is_refused_the_welcome_server_under_every_setting() {
+        for guests_enabled in [false, true] {
+            for allow_guests in [false, true] {
+                for guest_server in [None, Some(GUEST_HOME), Some(GUEST_ELSEWHERE)] {
+                    let expected = if guests_enabled {
+                        GuestJoinRefusal::GuestNotAllowed
+                    } else {
+                        GuestJoinRefusal::GuestsDisabled
+                    };
+                    assert_eq!(
+                        guest_join_refusal(
+                            true,
+                            guest_server,
+                            GUEST_HOME,
+                            allow_guests,
+                            Some(GUEST_HOME),
+                            guests_enabled,
+                        ),
+                        Some(expected),
+                        "guest of {guest_server:?}, allow_guests {allow_guests}, \
+                         enabled {guests_enabled}"
+                    );
+                }
+            }
+        }
+
+        for guests_enabled in [false, true] {
+            assert_eq!(
+                guest_join_refusal(
+                    false,
+                    None,
+                    GUEST_HOME,
+                    false,
+                    Some(GUEST_HOME),
+                    guests_enabled,
+                ),
+                None,
+                "an account that is not a guest joins the Welcome server as before"
+            );
+        }
+    }
+
+    /// The rows one at a time: the one way in, and each single reason out
+    #[test]
+    fn a_guest_joins_only_its_own_opted_in_server() {
+        let home = Some(GUEST_HOME);
+
+        assert_eq!(
+            guest_join_refusal(true, home, GUEST_HOME, true, None, true),
+            None,
+            "its own server, opted in, guest access on"
+        );
+        assert_eq!(
+            guest_join_refusal(true, home, GUEST_HOME, true, Some(GUEST_ELSEWHERE), true),
+            None,
+            "another server being the Welcome server changes nothing"
+        );
+        assert_eq!(
+            guest_join_refusal(true, home, GUEST_ELSEWHERE, true, None, true),
+            Some(GuestJoinRefusal::GuestNotAllowed),
+            "a second server, even one that takes guests"
+        );
+        assert_eq!(
+            guest_join_refusal(true, None, GUEST_HOME, true, None, true),
+            Some(GuestJoinRefusal::GuestNotAllowed),
+            "a guest with no server on record matches no server"
+        );
+        assert_eq!(
+            guest_join_refusal(true, home, GUEST_HOME, false, None, true),
+            Some(GuestJoinRefusal::GuestNotAllowed),
+            "the owner has not opted in"
+        );
+        assert_eq!(
+            guest_join_refusal(true, home, GUEST_HOME, true, None, false),
+            Some(GuestJoinRefusal::GuestsDisabled),
+            "guest access is off"
+        );
+        assert_eq!(
+            guest_join_refusal(true, home, GUEST_ELSEWHERE, false, None, false),
+            Some(GuestJoinRefusal::GuestsDisabled),
+            "guest access off is the reason given before any other"
+        );
+    }
+
+    /// What makes a new user a guest of `server_id`
+    fn guest_of(server_id: &str) -> PartialUser {
+        PartialUser {
+            guest: Some(GuestInfo {
+                expires_at: Timestamp::now_utc() + Duration::days(7),
+                server: server_id.to_string(),
+            }),
+            ..Default::default()
+        }
+    }
+
+    /// A server with one text channel that takes every member notice, and
+    /// that channel's id. The notice channels are set on the returned copy
+    /// only: `Member::create` and `Member::remove` read them from the server
+    /// they are handed.
+    async fn server_with_notices(db: &Database, owner: &User, name: &str) -> (Server, String) {
+        let (mut server, channels) = Server::create(db, new_server(name), owner, true)
+            .await
+            .unwrap();
+        let channel_id = channels[0].id().to_string();
+        server.system_messages = Some(SystemMessageChannels {
+            user_joined: Some(channel_id.clone()),
+            user_left: Some(channel_id.clone()),
+            user_kicked: Some(channel_id.clone()),
+            user_banned: Some(channel_id.clone()),
+        });
+        (server, channel_id)
+    }
+
+    /// Every system notice stored in `channel_id`
+    async fn notices_in(db: &Database, channel_id: &str) -> Vec<SystemMessage> {
+        db.fetch_messages(MessageQuery {
+            limit: Some(50),
+            filter: MessageFilter {
+                channel: Some(channel_id.to_string()),
+                ..Default::default()
+            },
+            time_period: MessageTimePeriod::Absolute {
+                before: None,
+                after: None,
+                sort: None,
+            },
+        })
+        .await
+        .unwrap()
+        .into_iter()
+        .filter_map(|message| message.system)
+        .collect()
+    }
+
+    /// The error a refused join answered
+    fn refusal_of(joined: revolt_result::Result<(Member, Vec<Channel>)>) -> ErrorType {
+        joined.expect_err("the join must be refused").error_type
+    }
+
+    /// A guest joins its own opted-in server with guest access on, and
+    /// neither its join nor its leaving writes a notice; an ordinary member
+    /// of the same server gets both (the control: without it the test would
+    /// pass on a server that stores no notice at all). A kick and a ban of a
+    /// guest are still posted. Mutations: the guest test dropped from the
+    /// join notice, or from the leave notice; the leave test widened to
+    /// every intention.
+    #[tokio::test]
+    async fn a_guest_joins_and_leaves_without_a_notice() {
+        database_test!(|db| async move {
+            let owner = User::create(&db, "01MGN Owner".to_string(), None, None)
+                .await
+                .unwrap();
+            let (mut server, notices) = server_with_notices(&db, &owner, "01MGN S").await;
+            server.allow_guests = true;
+
+            let regular = User::create(&db, "01MGN Member".to_string(), None, None)
+                .await
+                .unwrap();
+            let guest = User::create(&db, "01MGN Visitor".to_string(), None, guest_of(&server.id))
+                .await
+                .unwrap();
+            let kicked = User::create(
+                &db,
+                "01MGN Visitor Two".to_string(),
+                None,
+                guest_of(&server.id),
+            )
+            .await
+            .unwrap();
+            let banned = User::create(
+                &db,
+                "01MGN Visitor Three".to_string(),
+                None,
+                guest_of(&server.id),
+            )
+            .await
+            .unwrap();
+            assert!(guest.is_guest() && !regular.is_guest());
+
+            // Control: an ordinary join is posted
+            let regular_member =
+                Member::create_with_guest_settings(&db, &server, &regular, None, None, true)
+                    .await
+                    .unwrap()
+                    .0;
+            assert_eq!(
+                notices_in(&db, &notices).await,
+                vec![SystemMessage::UserJoined {
+                    id: regular.id.clone()
+                }],
+                "control: an ordinary join writes its notice"
+            );
+
+            // The guests join: members, and nothing more is posted
+            let guest_member =
+                Member::create_with_guest_settings(&db, &server, &guest, None, None, true)
+                    .await
+                    .unwrap()
+                    .0;
+            let kicked_member =
+                Member::create_with_guest_settings(&db, &server, &kicked, None, None, true)
+                    .await
+                    .unwrap()
+                    .0;
+            let banned_member =
+                Member::create_with_guest_settings(&db, &server, &banned, None, None, true)
+                    .await
+                    .unwrap()
+                    .0;
+            for user in [&guest, &kicked, &banned] {
+                assert!(
+                    db.fetch_member(&server.id, &user.id).await.is_ok(),
+                    "the guest is a member"
+                );
+            }
+            assert_eq!(
+                notices_in(&db, &notices).await.len(),
+                1,
+                "a guest joining must not write a notice"
+            );
+
+            // The guest leaves: gone, and nothing is posted
+            guest_member
+                .remove(&db, &server, RemovalIntention::Leave, false)
+                .await
+                .unwrap();
+            assert!(db.fetch_member(&server.id, &guest.id).await.is_err());
+            assert_eq!(
+                notices_in(&db, &notices).await.len(),
+                1,
+                "a guest leaving must not write a notice"
+            );
+
+            // Control: an ordinary member leaving is posted
+            regular_member
+                .remove(&db, &server, RemovalIntention::Leave, false)
+                .await
+                .unwrap();
+            let seen = notices_in(&db, &notices).await;
+            assert_eq!(seen.len(), 2, "{seen:?}");
+            assert!(
+                seen.contains(&SystemMessage::UserLeft {
+                    id: regular.id.clone()
+                }),
+                "control: an ordinary leave writes its notice: {seen:?}"
+            );
+
+            // Moderation actions on a guest are posted as for anyone
+            kicked_member
+                .remove(&db, &server, RemovalIntention::Kick, false)
+                .await
+                .unwrap();
+            banned_member
+                .remove(&db, &server, RemovalIntention::Ban, false)
+                .await
+                .unwrap();
+            let seen = notices_in(&db, &notices).await;
+            assert_eq!(seen.len(), 4, "{seen:?}");
+            assert!(
+                seen.contains(&SystemMessage::UserKicked {
+                    id: kicked.id.clone()
+                }),
+                "a kicked guest is still announced: {seen:?}"
+            );
+            assert!(
+                seen.contains(&SystemMessage::UserBanned {
+                    id: banned.id.clone()
+                }),
+                "a banned guest is still announced: {seen:?}"
+            );
+        });
+    }
+
+    /// A guest is refused every server but its own opted-in one, and a
+    /// refused join writes no membership. The Welcome server and the switch
+    /// are handed in, as a test cannot change the settings of the process;
+    /// the last refusal goes through `Member::create` itself, with the
+    /// settings as they are, and holds whichever way the switch is set.
+    #[tokio::test]
+    async fn a_guest_is_refused_everywhere_but_its_own_opted_in_server() {
+        database_test!(|db| async move {
+            let owner = User::create(&db, "01MGR Owner".to_string(), None, None)
+                .await
+                .unwrap();
+            let mut home = Server::create(&db, new_server("01MGR Home"), &owner, false)
+                .await
+                .unwrap()
+                .0;
+            let mut other = Server::create(&db, new_server("01MGR Other"), &owner, false)
+                .await
+                .unwrap()
+                .0;
+            home.allow_guests = true;
+            other.allow_guests = true;
+
+            let guest = User::create(&db, "01MGR Visitor".to_string(), None, guest_of(&home.id))
+                .await
+                .unwrap();
+
+            // A second server, though it takes guests
+            let refusal = refusal_of(
+                Member::create_with_guest_settings(&db, &other, &guest, None, None, true).await,
+            );
+            assert!(
+                matches!(refusal, ErrorType::GuestNotAllowed),
+                "a second server: {refusal:?}"
+            );
+
+            // The Welcome server, though it is the guest's own and opted in
+            let refusal = refusal_of(
+                Member::create_with_guest_settings(
+                    &db,
+                    &home,
+                    &guest,
+                    None,
+                    Some(home.id.as_str()),
+                    true,
+                )
+                .await,
+            );
+            assert!(
+                matches!(refusal, ErrorType::GuestNotAllowed),
+                "the Welcome server: {refusal:?}"
+            );
+            let refusal = refusal_of(
+                Member::create_with_guest_settings(
+                    &db,
+                    &home,
+                    &guest,
+                    None,
+                    Some(home.id.as_str()),
+                    false,
+                )
+                .await,
+            );
+            assert!(
+                matches!(refusal, ErrorType::GuestsDisabled),
+                "the Welcome server with guest access off: {refusal:?}"
+            );
+
+            // Guest access off
+            let refusal = refusal_of(
+                Member::create_with_guest_settings(&db, &home, &guest, None, None, false).await,
+            );
+            assert!(
+                matches!(refusal, ErrorType::GuestsDisabled),
+                "guest access off: {refusal:?}"
+            );
+
+            // The owner has not opted in
+            home.allow_guests = false;
+            let refusal = refusal_of(
+                Member::create_with_guest_settings(&db, &home, &guest, None, None, true).await,
+            );
+            assert!(
+                matches!(refusal, ErrorType::GuestNotAllowed),
+                "the owner has not opted in: {refusal:?}"
+            );
+            home.allow_guests = true;
+
+            // `Member::create` runs the same rules: a second server is
+            // refused whether guest access is on or off in this process
+            let refusal = refusal_of(Member::create(&db, &other, &guest, None).await);
+            assert!(
+                matches!(
+                    refusal,
+                    ErrorType::GuestsDisabled | ErrorType::GuestNotAllowed
+                ),
+                "`Member::create` on a second server: {refusal:?}"
+            );
+
+            for server in [&home, &other] {
+                assert!(
+                    db.fetch_member(&server.id, &guest.id).await.is_err(),
+                    "a refused join must write no membership"
+                );
+            }
+
+            // And its own opted-in server, with guest access on, takes it
+            Member::create_with_guest_settings(&db, &home, &guest, None, None, true)
+                .await
+                .expect("the guest joins its own server");
+            assert!(db.fetch_member(&home.id, &guest.id).await.is_ok());
+        });
+    }
+
+    /// An account that is not a guest joins as it always did: the Welcome
+    /// server, a server that takes no guests and guest access being off are
+    /// nothing to it, and `Member::create` itself lets it in.
+    #[tokio::test]
+    async fn an_ordinary_user_is_untouched_by_the_guest_rules() {
+        database_test!(|db| async move {
+            let owner = User::create(&db, "01MGO Owner".to_string(), None, None)
+                .await
+                .unwrap();
+            let welcome = Server::create(&db, new_server("01MGO Welcome"), &owner, false)
+                .await
+                .unwrap()
+                .0;
+            let other = Server::create(&db, new_server("01MGO Other"), &owner, false)
+                .await
+                .unwrap()
+                .0;
+            assert!(!welcome.allow_guests && !other.allow_guests);
+
+            for (name, guests_enabled) in [("01MGO First", false), ("01MGO Second", true)] {
+                let user = User::create(&db, name.to_string(), None, None)
+                    .await
+                    .unwrap();
+                assert!(!user.is_guest());
+
+                Member::create_with_guest_settings(
+                    &db,
+                    &welcome,
+                    &user,
+                    None,
+                    Some(welcome.id.as_str()),
+                    guests_enabled,
+                )
+                .await
+                .expect("an ordinary user joins the Welcome server");
+                assert!(db.fetch_member(&welcome.id, &user.id).await.is_ok());
+
+                Member::create(&db, &other, &user, None)
+                    .await
+                    .expect("an ordinary user joins through `Member::create`");
+                assert!(db.fetch_member(&other.id, &user.id).await.is_ok());
+            }
+        });
+    }
+
+    /// Where `needle` first is in `body`
+    fn at_in(body: &str, needle: &str) -> usize {
+        body.find(needle)
+            .unwrap_or_else(|| panic!("`{needle}` is missing: {body}"))
+    }
+
+    /// On the text of `create`: it does nothing but read the two settings
+    /// and hand them on, so no join gets past the rules; the rules are the
+    /// first statement of the body, ahead of the ban lookup and of the
+    /// write; the member-join event goes out for everyone and only the
+    /// notice is kept from a guest. On `remove_with_outcome`: only a leave
+    /// is kept quiet for a guest, after the leave event. Mutations: the
+    /// guest check moved below the ban lookup; the join event moved inside
+    /// the guest test.
+    #[test]
+    fn create_runs_the_guest_rules_first_and_keeps_only_the_notices_from_a_guest() {
+        assert_eq!(
+            fn_body("create"),
+            "{let config=config().await;Self::create_with_guest_settings(db,server,user,channels,\
+             config.features.welcome_server.as_deref(),config.features.guests.enabled).await}",
+            "`create` must hand every join to the guest rules"
+        );
+
+        let body = body_from("async fn create_with_guest_settings(");
+        assert!(
+            body.starts_with(
+                "{if let Some(refusal)=guest_join_refusal(user.is_guest(),\
+                 user.guest.as_ref().map(|guest|guest.server.as_str()),&server.id,\
+                 server.allow_guests,welcome,guests_enabled){return Err("
+            ),
+            "the guest rules must be the first statement: {body}"
+        );
+        assert_eq!(
+            body.matches("guest_join_refusal(").count(),
+            1,
+            "one call of the rules: {body}"
+        );
+
+        let ban = at_in(&body, "db.fetch_ban(");
+        let write = at_in(&body, "db.insert_or_merge_member(");
+        let event = at_in(&body, "EventV1::ServerMemberJoin");
+        let notice = at_in(
+            &body,
+            "if!user.is_guest(){if let Some(id)=server.system_messages.as_ref()\
+             .and_then(|x|x.user_joined.as_ref()){SystemMessage::UserJoined{",
+        );
+        assert!(
+            ban < write && write < event && event < notice,
+            "ban lookup, write, join event, then the notice a guest does not get: {body}"
+        );
+
+        let remove = remove_body();
+        let quiet = at_in(
+            &remove,
+            "let guest_leaving=matches!(intention,RemovalIntention::Leave)\
+             &&db.fetch_user(&self.id.user).await.is_ok_and(|user|user.is_guest());\
+             if!guest_leaving{match intention{",
+        );
+        assert!(
+            at_in(&remove, "EventV1::ServerMemberLeave") < quiet,
+            "the leave event goes out for a guest as for anyone: {remove}"
+        );
     }
 }

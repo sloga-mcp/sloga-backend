@@ -26,6 +26,16 @@
 //!
 //! Bots and privileged (staff) users are never guarded: both checks answer
 //! "has an email" for them before anything is read.
+//!
+//! Guests (`User::is_guest`) are stricter than both rules. A guest never has
+//! a confirmed email, whatever its account row says, and it never enters the
+//! welcome server: [`welcome_join_allowed`] refuses it with
+//! `GuestNotAllowed` (not `EmailRequired`: adding an email is not what a
+//! guest is missing) and [`join_welcome_after_email`] does nothing for it.
+//! `Member::create` refuses the same join for every caller; the checks here
+//! are a second layer in front of it. Once a guest has upgraded to a full
+//! account the guest marker is gone and it is treated as any other account,
+//! welcome server included.
 
 use revolt_config::config;
 use revolt_result::{ErrorType, Result};
@@ -54,10 +64,16 @@ pub fn within_guard_days(user_id: &str, days: u32, now_ms: i64) -> bool {
 
 /// Whether `user` has no confirmed email.
 ///
-/// Bots and privileged users: `Ok(false)` with no read. Otherwise one read of
+/// A guest: `Ok(true)` with no read, asked first, so nothing else about the
+/// user or its account row can answer for it. Bots and privileged users:
+/// `Ok(false)` with no read. Otherwise one read of
 /// the account (an account's id is its user's): no account row counts as no
 /// email; any other failed read is returned, never guessed.
 pub async fn lacks_confirmed_email(db: &Database, user: &User) -> Result<bool> {
+    if user.is_guest() {
+        return Ok(true);
+    }
+
     if user.bot.is_some() || user.privileged {
         return Ok(false);
     }
@@ -99,9 +115,33 @@ pub fn is_welcome_server(server_id: &str, welcome: Option<&str>) -> bool {
 /// `EmailRequired { action: "join_server" }`. Every other server, and every
 /// account with a confirmed email (or a bot, or a privileged user), passes
 /// with no read.
+///
+/// A guest is refused the welcome server with `GuestNotAllowed`, before the
+/// email is looked at and with no read: nothing about its account can let it
+/// in. This function says nothing about any other server; which server a
+/// guest may be in is `Member::create`'s rule.
 pub async fn welcome_join_allowed(db: &Database, user: &User, server_id: &str) -> Result<()> {
     let welcome = config().await.features.welcome_server;
-    if is_welcome_server(server_id, welcome.as_deref()) && lacks_confirmed_email(db, user).await? {
+    welcome_join_check(db, user, server_id, welcome.as_deref()).await
+}
+
+/// [`welcome_join_allowed`] with the configured welcome server passed in
+async fn welcome_join_check(
+    db: &Database,
+    user: &User,
+    server_id: &str,
+    welcome: Option<&str>,
+) -> Result<()> {
+    if !is_welcome_server(server_id, welcome) {
+        return Ok(());
+    }
+
+    // A guest first: its answer must not depend on the email test below
+    if user.is_guest() {
+        return Err(create_error!(GuestNotAllowed));
+    }
+
+    if lacks_confirmed_email(db, user).await? {
         return Err(create_error!(EmailRequired {
             action: ACTION_JOIN_SERVER.to_string()
         }));
@@ -117,13 +157,25 @@ pub async fn welcome_join_allowed(db: &Database, user: &User, server_id: &str) -
 /// it, is left alone silently. Any other
 /// failure (the server is missing, the user is at its server limit, a
 /// database error) is logged with the user id and server id only.
+///
+/// Nothing happens for a guest, and nothing is logged: a guest never enters
+/// the welcome server, so a call for one is an expected no-op, not a failed
+/// join. A guest that has upgraded to a full account no longer carries the
+/// guest marker, so the call made at the end of the upgrade joins it like
+/// any other account.
 pub async fn join_welcome_after_email(db: &Database, user: &User) {
-    let Some(welcome_id) = config()
-        .await
-        .features
-        .welcome_server
-        .filter(|id| !id.is_empty())
-    else {
+    let welcome = config().await.features.welcome_server;
+    join_welcome(db, user, welcome).await
+}
+
+/// [`join_welcome_after_email`] with the configured welcome server passed in
+async fn join_welcome(db: &Database, user: &User, welcome: Option<String>) {
+    // Before anything is read or written
+    if user.is_guest() {
+        return;
+    }
+
+    let Some(welcome_id) = welcome.filter(|id| !id.is_empty()) else {
         return;
     };
 
@@ -166,10 +218,10 @@ pub async fn join_welcome_after_email(db: &Database, user: &User) {
 
 #[cfg(test)]
 mod tests {
-    use iso8601_timestamp::Timestamp;
+    use iso8601_timestamp::{Duration, Timestamp};
 
     use super::*;
-    use crate::{Account, BotInformation, EmailVerification};
+    use crate::{Account, BotInformation, EmailVerification, GuestInfo, Server};
 
     fn now_ms() -> i64 {
         Timestamp::now_utc()
@@ -211,6 +263,33 @@ mod tests {
             password_absent: false,
             email_absent: false,
         }
+    }
+
+    /// A live guest whose one server is `server_id`
+    fn guest_of(server_id: &str) -> User {
+        User {
+            guest: Some(GuestInfo {
+                expires_at: Timestamp::now_utc()
+                    .checked_add(Duration::days(7))
+                    .unwrap(),
+                server: server_id.to_string(),
+            }),
+            ..human()
+        }
+    }
+
+    /// A stored server with id `id`, no channels and no members
+    async fn store_server(db: &Database, id: &str) -> Server {
+        let server: Server = serde_json::from_value(serde_json::json!({
+            "_id": id,
+            "owner": Ulid::new().to_string(),
+            "name": "welcome",
+            "channels": [],
+            "default_permissions": 0,
+        }))
+        .unwrap();
+        db.insert_server(&server).await.unwrap();
+        server
     }
 
     /// Fails if: a young id is not guarded, an old one is, the boundary is
@@ -335,6 +414,186 @@ mod tests {
             .await
             .unwrap();
             assert!(!lacks_confirmed_email(&db, &moving).await.unwrap(), "Moving");
+        });
+    }
+
+    /// Fails if: a guest passes as having a confirmed email because its
+    /// account row has a verified address, or because the user is marked
+    /// privileged.
+    #[tokio::test]
+    async fn lacks_confirmed_email_is_true_for_every_guest() {
+        database_test!(|db| async move {
+            // No account row
+            let bare = guest_of("01OWN");
+            assert!(lacks_confirmed_email(&db, &bare).await.unwrap(), "no account");
+
+            // A verified address on the account row does not count
+            let with_email = guest_of("01OWN");
+            db.save_account(&verified_account(&with_email.id))
+                .await
+                .unwrap();
+            assert!(
+                lacks_confirmed_email(&db, &with_email).await.unwrap(),
+                "a guest with a verified address"
+            );
+
+            // The guest answer comes before the privileged one
+            let mut staff = guest_of("01OWN");
+            staff.privileged = true;
+            assert!(
+                lacks_confirmed_email(&db, &staff).await.unwrap(),
+                "a privileged guest"
+            );
+
+            // The control: the same verified account, without the marker
+            let upgraded = User {
+                guest: None,
+                ..with_email
+            };
+            assert!(
+                !lacks_confirmed_email(&db, &upgraded).await.unwrap(),
+                "the marker is gone"
+            );
+        });
+    }
+
+    /// The welcome server is passed in: this crate's tests cannot set
+    /// `features.welcome_server`, so the config read in
+    /// `welcome_join_allowed` itself is covered by the route tests only.
+    ///
+    /// Fails if: a guest is let into the welcome server (with no account,
+    /// with a verified address, marked privileged, or with the welcome
+    /// server as its own server), is refused it with anything but
+    /// `GuestNotAllowed`, or is refused another server or an unset welcome
+    /// server here; or an account that is not a guest stops getting
+    /// `EmailRequired` / `join_server` without a confirmed email, or stops
+    /// passing with one.
+    #[tokio::test]
+    async fn welcome_join_check_refuses_a_guest_as_a_guest() {
+        database_test!(|db| async move {
+            const WELCOME: &str = "01WELCOME";
+            const OWN: &str = "01OWN";
+
+            // No account row: the email test would say `EmailRequired`
+            let bare = guest_of(OWN);
+
+            // A verified address: the email test would let it in
+            let with_email = guest_of(OWN);
+            db.save_account(&verified_account(&with_email.id))
+                .await
+                .unwrap();
+
+            // Privileged: the email test would let it in with no read
+            let mut staff = guest_of(OWN);
+            staff.privileged = true;
+
+            // The welcome server recorded as the guest's own server
+            let of_welcome = guest_of(WELCOME);
+
+            for (case, guest) in [
+                ("no account", &bare),
+                ("verified address", &with_email),
+                ("privileged", &staff),
+                ("guest of the welcome server", &of_welcome),
+            ] {
+                let refusal = welcome_join_check(&db, guest, WELCOME, Some(WELCOME))
+                    .await
+                    .expect_err(case);
+                assert!(
+                    matches!(refusal.error_type, ErrorType::GuestNotAllowed),
+                    "{case}: expected GuestNotAllowed, got {:?}",
+                    refusal.error_type
+                );
+            }
+
+            // Its own server is not this function's business
+            for guest in [&bare, &with_email, &staff] {
+                welcome_join_check(&db, guest, OWN, Some(WELCOME))
+                    .await
+                    .expect("a guest's own server passes");
+            }
+
+            // No welcome server configured: nothing to refuse
+            for welcome in [None, Some("")] {
+                welcome_join_check(&db, &bare, WELCOME, welcome)
+                    .await
+                    .expect("no welcome server is set");
+            }
+
+            // The controls: accounts that are not guests keep today's answers
+            let no_email = human();
+            let refusal = welcome_join_check(&db, &no_email, WELCOME, Some(WELCOME))
+                .await
+                .expect_err("no confirmed email");
+            assert!(
+                matches!(
+                    &refusal.error_type,
+                    ErrorType::EmailRequired { action } if action == ACTION_JOIN_SERVER
+                ),
+                "expected EmailRequired / join_server, got {:?}",
+                refusal.error_type
+            );
+            welcome_join_check(&db, &no_email, OWN, Some(WELCOME))
+                .await
+                .expect("another server passes");
+
+            let verified = human();
+            db.save_account(&verified_account(&verified.id))
+                .await
+                .unwrap();
+            welcome_join_check(&db, &verified, WELCOME, Some(WELCOME))
+                .await
+                .expect("a confirmed email passes");
+        });
+    }
+
+    /// The welcome server is passed in, as above.
+    ///
+    /// The guest's own server is set to the welcome server on purpose, and
+    /// no welcome server is configured in this crate's tests, so
+    /// `Member::create` has no reason of its own to refuse: only the early
+    /// return in `join_welcome` keeps the guest out.
+    ///
+    /// Fails if: a guest becomes a member of the welcome server, an account
+    /// that is not a guest no longer does, or a former guest (the marker
+    /// gone) is still left out.
+    #[tokio::test]
+    async fn join_welcome_leaves_a_guest_out() {
+        database_test!(|db| async move {
+            let welcome_id = Ulid::new().to_string();
+            let server = store_server(&db, &welcome_id).await;
+
+            let guest = guest_of(&welcome_id);
+            db.insert_user(&guest).await.unwrap();
+            db.save_account(&verified_account(&guest.id))
+                .await
+                .unwrap();
+
+            join_welcome(&db, &guest, Some(welcome_id.clone())).await;
+            assert!(
+                db.fetch_member(&server.id, &guest.id).await.is_err(),
+                "a guest was joined to the welcome server"
+            );
+
+            // The control: the same call joins an account that is not a guest
+            let member = human();
+            db.insert_user(&member).await.unwrap();
+            join_welcome(&db, &member, Some(welcome_id.clone())).await;
+            assert!(
+                db.fetch_member(&server.id, &member.id).await.is_ok(),
+                "the control account was not joined"
+            );
+
+            // After the upgrade the marker is gone and the join runs
+            let upgraded = User {
+                guest: None,
+                ..guest
+            };
+            join_welcome(&db, &upgraded, Some(welcome_id)).await;
+            assert!(
+                db.fetch_member(&server.id, &upgraded.id).await.is_ok(),
+                "a former guest was not joined"
+            );
         });
     }
 }

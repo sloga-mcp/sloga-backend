@@ -11,7 +11,7 @@ use rocket::request::{FromRequest, Outcome};
 use rocket::serde::json::Json;
 use rocket::{Data, Request, Response, State};
 
-use revolt_database::{Session, util::ip::rocket::to_real_ip};
+use revolt_database::{RawSession, util::ip::rocket::to_real_ip};
 use revolt_rocket_okapi::r#gen::OpenApiGenerator;
 use revolt_rocket_okapi::request::{OpenApiFromRequest, RequestHeaderInput};
 
@@ -38,9 +38,12 @@ impl<'r> FromRequest<'r> for Ratelimiter {
 
                 let storage = request.guard::<&State<RatelimitStorage>>().await.unwrap();
 
-                let identifier = if let Outcome::Success(session) = request.guard::<Session>().await
+                // Keyed on the raw session lookup, not the `Session` guard: that guard
+                // refuses guest sessions, which would pool every guest behind one address.
+                let identifier = if let Outcome::Success(session) =
+                    request.guard::<RawSession>().await
                 {
-                    session.id
+                    session.0.id
                 } else {
                     to_real_ip(request).await
                 };

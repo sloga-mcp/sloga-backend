@@ -11,3 +11,5 @@ mod schema;
 pub use auth_error::*;
 pub use model::*;
 pub use ops::*;
+#[cfg(feature = "rocket-impl")]
+pub use self::rocket::RawSession;

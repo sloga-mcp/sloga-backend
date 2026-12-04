@@ -28,6 +28,9 @@ pub(crate) const BADGED_USER_FIELDS: &[&str] = &[
     "flags",
     "suspended_until",
     "bot",
+    // Without this a guest loaded here would read as an ordinary user, and
+    // every `is_guest()` check on it would let it through.
+    "guest",
     "profile_visibility",
     "connections",
     // Filter-only: the directory hides users whose DMs the anti-spam guard
@@ -328,8 +331,8 @@ mod tests {
     #[tokio::test]
     async fn fetch_badged_users_projects_to_the_listed_fields() {
         use crate::{
-            ConnectionPlatform, DmGuard, ProfileVisibility, Relationship, RelationshipStatus,
-            UserConnection, UserProfile, UserStatus,
+            ConnectionPlatform, DmGuard, GuestInfo, ProfileVisibility, Relationship,
+            RelationshipStatus, UserConnection, UserProfile, UserStatus,
         };
         use iso8601_timestamp::Timestamp;
 
@@ -357,6 +360,11 @@ mod tests {
                 cleared_at: None,
                 recipients: 5,
                 fingerprint: "fp".to_string(),
+            });
+            // Millisecond-exact, so it survives the stored round trip
+            full.guest = Some(GuestInfo {
+                expires_at: Timestamp::parse("2099-01-01T00:00:00.000Z").expect("valid timestamp"),
+                server: "01TEST00000000000000SERVER".to_string(),
             });
             // Dropped
             full.relations = Some(vec![Relationship {
@@ -400,6 +408,11 @@ mod tests {
                 guard(&full),
                 "dm_guard was projected away; the directory's pause filter would never fire"
             );
+            assert!(
+                fetched.is_guest(),
+                "guest was projected away; a guest would pass for an ordinary user"
+            );
+            assert_eq!(fetched.guest, full.guest);
 
             assert_eq!(fetched.relations, None, "relations were loaded");
             assert_eq!(fetched.status, None, "status was loaded");

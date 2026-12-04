@@ -564,6 +564,12 @@ async fn observe_fingerprint(
 /// the kill switch that lifts enforcement for everyone at once, while
 /// `dm_dupe_pause` only decides whether NEW flags pause (it is read when a
 /// guard is created, never here).
+///
+/// This answers for the pause alone. A guest account is not "paused": some
+/// callers turn `true` into `DirectMessagesPaused`, exempt friends, or hand
+/// back an existing DM, and none of that is right for a guest. Guests are
+/// refused by [`dm_send_allowed`], by the request guards and by the
+/// permission checks instead.
 pub fn dm_pause_enforced(cfg: &AntispamFeatures, author: &User) -> bool {
     cfg.dm_dupe_enabled && author.is_dm_paused()
 }
@@ -576,6 +582,20 @@ pub fn dm_pause_enforced(cfg: &AntispamFeatures, author: &User) -> bool {
 /// has never written in that channel; a real conversation stays usable.
 /// Always allowed while the detector is switched off (the kill switch lifts
 /// enforcement too).
+///
+/// A guest account is the one exception to all of the above: it has no
+/// direct messages, so it is refused with `GuestNotAllowed` first, whoever
+/// the peer is and whatever `cfg` says (the kill switch does not lift this).
+/// That is a second layer behind the permission checks, which already give a
+/// guest nothing in a DM, so that a route which reaches this point by mistake
+/// still refuses.
+///
+/// Only the author is checked here. Whether the PEER is a guest is not: this
+/// function is handed an id, and looking the account up would add a database
+/// read to every ordinary DM send. Writing to a guest is refused where the
+/// peer is already loaded: the user permission checks grant nobody
+/// `SendMessage` toward a guest, and the routes that open a DM, send a
+/// friend request or add a group member refuse a guest target themselves.
 pub async fn dm_send_allowed(
     db: &Database,
     cfg: &AntispamFeatures,
@@ -583,6 +603,11 @@ pub async fn dm_send_allowed(
     channel_id: &str,
     peer_id: &str,
 ) -> Result<()> {
+    // Before the self and friend shortcuts, and without reading `cfg`
+    if author.is_guest() {
+        return Err(create_error!(GuestNotAllowed));
+    }
+
     if !dm_pause_enforced(cfg, author) || peer_id == author.id || is_friend(author, peer_id) {
         return Ok(());
     }
@@ -1283,7 +1308,9 @@ mod tests {
     use revolt_result::ErrorType;
 
     use super::*;
-    use crate::{Account, EmailVerification, ForwardedSnapshot, Relationship, SYSTEM_USER_ID};
+    use crate::{
+        Account, EmailVerification, ForwardedSnapshot, GuestInfo, Relationship, SYSTEM_USER_ID,
+    };
 
     const TIFFANY: &str = "Hi! I love your profile picture, can I use it for an art project for my client? I'll pay you and credit you.";
 
@@ -1326,6 +1353,24 @@ mod tests {
             ),
             ..Default::default()
         }
+    }
+
+    /// `user`, marked as a guest account that runs out at `expires_at`
+    fn guest(friends: &[&str], expires_at: Timestamp) -> User {
+        User {
+            guest: Some(GuestInfo {
+                expires_at,
+                server: Ulid::new().to_string(),
+            }),
+            ..user(friends)
+        }
+    }
+
+    /// A week from now: a guest account still inside its lifetime
+    fn guest_live() -> Timestamp {
+        Timestamp::now_utc()
+            .checked_add(Duration::days(7))
+            .expect("a week from now")
     }
 
     fn message(channel: &str, author: &str, content: &str) -> Message {
@@ -1580,6 +1625,111 @@ mod tests {
         })
     }
 
+    /// A guest account has no direct messages: refused whatever the
+    /// anti-spam settings say, to anyone, paused or not, lapsed or not
+    #[test]
+    fn dm_send_allowed_refuses_a_guest_author_under_every_config() {
+        rt().block_on(async {
+            let db = Database::Reference(Default::default());
+            let friend = Ulid::new().to_string();
+            let stranger = Ulid::new().to_string();
+            let replier = Ulid::new().to_string();
+            let channel = Ulid::new().to_string();
+
+            // The replier has written in the channel, which keeps the
+            // conversation open for a paused ordinary account
+            db.insert_message(&message(&channel, &replier, "sure, what is it?"))
+                .await
+                .unwrap();
+
+            let off = AntispamFeatures::default();
+            assert!(!off.dm_dupe_enabled, "the detector is off by default");
+            let on = enabled();
+            let everything_on = AntispamFeatures {
+                dm_dupe_enabled: true,
+                dm_dupe_pause: true,
+                e2ee_fanout_enabled: true,
+                e2ee_fanout_pause: true,
+                daily_enabled: true,
+                ..Default::default()
+            };
+            let configs = [
+                ("everything off", &off),
+                ("the detector on", &on),
+                ("everything on", &everything_on),
+            ];
+
+            let mut paused_guest = guest(&[&friend], guest_live());
+            paused_guest.dm_guard = Some(paused_guard());
+            assert!(paused_guest.is_dm_paused());
+            let guests = [
+                ("a live guest", guest(&[&friend], guest_live())),
+                ("a lapsed guest", guest(&[&friend], Timestamp::UNIX_EPOCH)),
+                ("a paused guest", paused_guest),
+            ];
+
+            for (config_name, cfg) in configs {
+                for (guest_name, author) in &guests {
+                    assert!(author.is_guest());
+                    assert!(is_friend(author, &friend));
+
+                    let peers = [
+                        ("a stranger", &stranger),
+                        ("a friend", &friend),
+                        ("a peer who replied", &replier),
+                        ("itself", &author.id),
+                    ];
+                    for (peer_name, peer) in peers {
+                        let err = dm_send_allowed(&db, cfg, author, &channel, peer)
+                            .await
+                            .expect_err("a guest never writes into a DM");
+                        assert!(
+                            matches!(err.error_type, ErrorType::GuestNotAllowed),
+                            "{guest_name} to {peer_name} with {config_name}: {err:?}"
+                        );
+                    }
+                }
+            }
+
+            // Control: the same accounts without the guest marker are judged
+            // by the pause alone, exactly as before
+            let ordinary = user(&[&friend]);
+            assert!(!ordinary.is_guest());
+            let mut paused = user(&[&friend]);
+            paused.dm_guard = Some(paused_guard());
+            assert!(!paused.is_guest());
+
+            for (config_name, cfg) in configs {
+                for peer in [&stranger, &friend, &replier, &ordinary.id] {
+                    dm_send_allowed(&db, cfg, &ordinary, &channel, peer)
+                        .await
+                        .unwrap_or_else(|err| {
+                            panic!("an unpaused account with {config_name}: {err:?}")
+                        });
+                }
+
+                for peer in [&friend, &replier, &paused.id] {
+                    dm_send_allowed(&db, cfg, &paused, &channel, peer)
+                        .await
+                        .unwrap_or_else(|err| {
+                            panic!("a paused account with {config_name}: {err:?}")
+                        });
+                }
+
+                let to_stranger = dm_send_allowed(&db, cfg, &paused, &channel, &stranger).await;
+                if cfg.dm_dupe_enabled {
+                    let err = to_stranger.expect_err("the pause is enforced");
+                    assert!(
+                        matches!(err.error_type, ErrorType::DirectMessagesPaused),
+                        "{config_name}: {err:?}"
+                    );
+                } else {
+                    to_stranger.expect("a disabled detector never refuses");
+                }
+            }
+        })
+    }
+
     /// Send `text` from `author` to a fresh DM with each peer, observing each
     async fn send_to_all(
         db: &Database,
@@ -1775,6 +1925,22 @@ mod tests {
         assert!(!dm_pause_enforced(&enabled(), &cleared));
         assert!(!dm_pause_enforced(&AntispamFeatures::default(), &paused));
         assert!(!dm_pause_enforced(&AntispamFeatures::default(), &unpaused));
+    }
+
+    /// The pause check answers for the pause alone. Being a guest is not a
+    /// pause, so no caller of it reports a guest as paused; a guest is
+    /// refused by `dm_send_allowed` and by the request guards instead.
+    #[test]
+    fn pause_enforcement_does_not_read_the_guest_marker() {
+        let unpaused = guest(&[], guest_live());
+        let mut paused = guest(&[], guest_live());
+        paused.dm_guard = Some(paused_guard());
+        assert!(unpaused.is_guest() && paused.is_guest());
+
+        assert!(!dm_pause_enforced(&AntispamFeatures::default(), &unpaused));
+        assert!(!dm_pause_enforced(&enabled(), &unpaused));
+        assert!(dm_pause_enforced(&enabled(), &paused));
+        assert!(!dm_pause_enforced(&AntispamFeatures::default(), &paused));
     }
 
     /// Requires Redis (local default URI)

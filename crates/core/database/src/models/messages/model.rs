@@ -1077,6 +1077,9 @@ impl Message {
                                 BulkDatabasePermissionQuery::from_server_id(db, server)
                                     .await
                                     .channel(&permission_channel)
+                                    // the parent stands in for a thread here, and
+                                    // guests are kept out of threads
+                                    .asked_about(&channel)
                                     .members(&valid_members)
                                     .members_can_see_channel()
                                     .await;

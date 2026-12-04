@@ -1993,8 +1993,13 @@ impl From<User> for crate::User {
             flags: Some(value.flags as i32),
             privileged: value.privileged,
             bot: value.bot.map(Into::into),
-            // Only the server marks an account as a guest, never an API value
-            guest: None,
+            // The marker has to survive the trip back. A user rebuilt here
+            // becomes the acting user of permission checks (a message's
+            // author, the events server's user cache), and without the
+            // marker those checks would treat a guest as an ordinary user.
+            // Clients cannot use this to mint the marker: no route, socket
+            // frame or import reads an API user from them
+            guest: value.guest.map(Into::into),
             e2ee_enabled: value.e2ee_enabled,
             e2ee_only: value.e2ee_only,
             suspended_until: None,
@@ -2365,10 +2370,20 @@ impl From<BotInformation> for crate::BotInformation {
     }
 }
 
-// One direction only: an API value is never turned into the database marker
 impl From<crate::GuestInfo> for GuestInfo {
     fn from(value: crate::GuestInfo) -> Self {
         GuestInfo {
+            expires_at: value.expires_at,
+            server: value.server,
+        }
+    }
+}
+
+// Only for server-made API users on their way back to the database form;
+// see `From<User> for crate::User`
+impl From<GuestInfo> for crate::GuestInfo {
+    fn from(value: GuestInfo) -> crate::GuestInfo {
+        crate::GuestInfo {
             expires_at: value.expires_at,
             server: value.server,
         }
@@ -4593,15 +4608,29 @@ mod guest_bridge_tests {
         assert_eq!(json.get("guest"), None);
     }
 
-    /// Fails if: a user in its API form can be turned back into a database
-    /// user that is marked as a guest.
+    /// Fails if: a guest that went out in its API form comes back as an
+    /// ordinary user. The copy that comes back is the acting user of
+    /// permission checks, so it would escape every guest restriction.
     #[tokio::test]
-    async fn an_api_user_never_becomes_a_database_guest() {
+    async fn a_guest_is_still_a_guest_after_the_api_round_trip() {
+        let db = Database::Reference(Default::default());
+        let stranger = stranger();
+
         let seen = guest().into_known_static(false).await;
         assert_eq!(seen.guest, expected(), "the control: the marker went out");
 
         let back: crate::User = seen.into();
-        assert!(back.guest.is_none());
+        assert!(back.is_guest());
+        assert_eq!(back.guest, Some(guest_info()));
+
+        // The view a message author is built from
+        let seen = guest().into(&db, Some(&stranger)).await;
+        let back: crate::User = seen.into();
+        assert_eq!(back.guest, Some(guest_info()));
+
+        let ordinary: crate::User = stranger.clone().into_known_static(false).await.into();
+        assert_eq!(ordinary.guest, None);
+        assert!(!ordinary.is_guest());
     }
 
     fn server(allow_guests: bool) -> crate::Server {

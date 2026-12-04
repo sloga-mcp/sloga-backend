@@ -877,9 +877,13 @@ impl Channel {
     /// substituted mid-calculation). All other channel types are their own
     /// permission target. Fails closed (NotFound) when a thread's parent is
     /// missing or not a thread-capable channel.
+    ///
+    /// A route that admits guest accounts must call
+    /// [`Channel::refuse_guest_in_thread`] on the original channel before
+    /// calling this.
     pub async fn permission_target<'a>(&'a self, db: &Database) -> Result<Cow<'a, Channel>> {
-        match self {
-            Channel::Thread { parent_channel, .. } => {
+        match self.permission_parent_id() {
+            Some(parent_channel) => {
                 let parent = db.fetch_channel(parent_channel).await?;
                 if matches!(
                     parent,
@@ -890,8 +894,49 @@ impl Channel {
                     Err(create_error!(NotFound))
                 }
             }
-            _ => Ok(Cow::Borrowed(self)),
+            None => Ok(Cow::Borrowed(self)),
         }
+    }
+
+    /// Id of the parent channel that permission checks use in place of this
+    /// channel, or `None` when this channel is its own permission target.
+    ///
+    /// Only a thread has one, and a forum post is a thread. The match names
+    /// every variant on purpose: a new channel type has to say here whether
+    /// it borrows a parent's permissions, and `permission_target` and
+    /// `refuse_guest_in_thread` both follow the answer.
+    fn permission_parent_id(&self) -> Option<&str> {
+        match self {
+            Channel::Thread { parent_channel, .. } => Some(parent_channel.as_str()),
+            Channel::SavedMessages { .. }
+            | Channel::DirectMessage { .. }
+            | Channel::Group { .. }
+            | Channel::TextChannel { .. }
+            | Channel::Forum { .. } => None,
+        }
+    }
+
+    /// Refuse a guest account on a thread or forum post.
+    ///
+    /// Guests are not allowed in threads. The permission calculation
+    /// enforces that when it is given the thread itself, but routes hand it
+    /// the thread's parent instead (see [`Channel::permission_target`]), and
+    /// from the parent alone it cannot tell that the request was for a
+    /// thread: the guest would get whatever the parent channel allows. So
+    /// the rule has to be applied here, to the original channel.
+    ///
+    /// Any route that admits guests must call this on the channel it was
+    /// asked about before it calls `permission_target`. It refuses with
+    /// `GuestNotAllowed` when `user` is a guest and this channel's
+    /// permissions come from a parent. Everyone else passes, and so does a
+    /// guest on a channel that is its own permission target; those channels
+    /// are left to the permission calculation.
+    pub fn refuse_guest_in_thread(&self, user: &User) -> Result<()> {
+        if user.is_guest() && self.permission_parent_id().is_some() {
+            return Err(create_error!(GuestNotAllowed));
+        }
+
+        Ok(())
     }
 
     /// Create a group
@@ -3918,5 +3963,225 @@ mod e2ee_only_group_tests {
                 .await;
             assert_eq!(side_of(result), None);
         });
+    }
+}
+
+/// Guests in threads: `Channel::refuse_guest_in_thread`, and that it cannot
+/// drift from `Channel::permission_target`. No database.
+#[cfg(test)]
+mod guest_thread_tests {
+    use std::collections::HashMap;
+
+    use iso8601_timestamp::Timestamp;
+    use revolt_result::{ErrorType, Result};
+
+    use crate::{Channel, ForumLayout, ForumSortOrder, GuestInfo, User, VoiceInformation};
+
+    fn member() -> User {
+        User {
+            id: "01GUESTTHREADMEMBER0000000".to_string(),
+            ..Default::default()
+        }
+    }
+
+    fn guest(expires_at: Timestamp) -> User {
+        User {
+            id: "01GUESTTHREADGUEST00000000".to_string(),
+            guest: Some(GuestInfo {
+                expires_at,
+                server: "S".to_string(),
+            }),
+            ..Default::default()
+        }
+    }
+
+    /// 2100-01-01
+    fn far_future() -> Timestamp {
+        Timestamp::UNIX_EPOCH
+            .checked_add(iso8601_timestamp::Duration::milliseconds(4_102_444_800_000))
+            .unwrap()
+    }
+
+    fn text(voice: Option<VoiceInformation>) -> Channel {
+        Channel::TextChannel {
+            id: "T".to_string(),
+            server: "S".to_string(),
+            name: "text".to_string(),
+            description: None,
+            icon: None,
+            last_message_id: None,
+            default_permissions: None,
+            role_permissions: HashMap::new(),
+            nsfw: false,
+            spoiler: false,
+            voice,
+            slowmode: None,
+            announcement: None,
+            protected: false,
+            protected_history: None,
+        }
+    }
+
+    fn forum() -> Channel {
+        Channel::Forum {
+            id: "F".to_string(),
+            server: "S".to_string(),
+            name: "forum".to_string(),
+            description: None,
+            icon: None,
+            last_message_id: None,
+            default_permissions: None,
+            role_permissions: HashMap::new(),
+            nsfw: false,
+            spoiler: false,
+            tags: vec![],
+            require_tag: false,
+            default_sort: ForumSortOrder::default(),
+            force_sort: false,
+            default_layout: ForumLayout::default(),
+            default_auto_archive_minutes: Channel::default_forum_auto_archive_minutes(),
+        }
+    }
+
+    /// A thread under `parent`: a text channel's thread, or a forum's post
+    fn thread(parent: &str) -> Channel {
+        Channel::Thread {
+            id: "H".to_string(),
+            server: "S".to_string(),
+            parent_channel: parent.to_string(),
+            name: "thread".to_string(),
+            creator: "O".to_string(),
+            origin_message_id: None,
+            last_message_id: None,
+            archived: false,
+            archived_timestamp: None,
+            auto_archive_minutes: Channel::default_auto_archive_minutes(),
+            locked: false,
+            applied_tags: vec![],
+        }
+    }
+
+    /// Every channel that is its own permission target
+    fn own_targets() -> Vec<Channel> {
+        vec![
+            Channel::SavedMessages {
+                id: "M".to_string(),
+                user: "01GUESTTHREADGUEST00000000".to_string(),
+            },
+            Channel::DirectMessage {
+                id: "D".to_string(),
+                active: true,
+                recipients: vec!["A".to_string(), "B".to_string()],
+                last_message_id: None,
+            },
+            Channel::Group {
+                id: "G".to_string(),
+                name: "group".to_string(),
+                owner: "O".to_string(),
+                description: None,
+                recipients: vec![],
+                icon: None,
+                last_message_id: None,
+                permissions: None,
+                nsfw: false,
+                spoiler: false,
+                voice: None,
+                e2ee_only: false,
+            },
+            text(None),
+            text(Some(VoiceInformation::default())),
+            forum(),
+        ]
+    }
+
+    fn assert_refused(result: Result<()>, case: &str) {
+        match result {
+            Err(error) => assert!(
+                matches!(error.error_type, ErrorType::GuestNotAllowed),
+                "{case}: expected GuestNotAllowed, got {:?}",
+                error.error_type
+            ),
+            Ok(()) => panic!("{case}: expected GuestNotAllowed, got Ok"),
+        }
+    }
+
+    /// A guest is refused on a thread and on a forum post, whether or not
+    /// the guest account has run out
+    #[test]
+    fn guest_is_refused_in_a_thread() {
+        for (parent, case) in [("T", "thread"), ("F", "forum post")] {
+            let channel = thread(parent);
+            assert_refused(channel.refuse_guest_in_thread(&guest(far_future())), case);
+            assert_refused(channel.refuse_guest_in_thread(&guest(Timestamp::UNIX_EPOCH)), case);
+        }
+    }
+
+    /// The helper is only about the swap of a thread for its parent: a guest
+    /// passes on every channel that is its own permission target
+    #[test]
+    fn guest_passes_on_a_channel_that_is_its_own_target() {
+        let guest = guest(far_future());
+        for channel in own_targets() {
+            let result = channel.refuse_guest_in_thread(&guest);
+            assert!(result.is_ok(), "{channel:?}: {result:?}");
+        }
+    }
+
+    /// An ordinary account passes everywhere, threads included
+    #[test]
+    fn member_passes_everywhere() {
+        let member = member();
+        let mut channels = own_targets();
+        channels.push(thread("T"));
+        channels.push(thread("F"));
+        for channel in channels {
+            let result = channel.refuse_guest_in_thread(&member);
+            assert!(result.is_ok(), "{channel:?}: {result:?}");
+        }
+    }
+
+    /// The helper refuses exactly the channels `permission_target` swaps for
+    /// a parent
+    #[test]
+    fn refusal_follows_the_permission_parent() {
+        let guest = guest(far_future());
+        let mut channels = own_targets();
+        channels.push(thread("T"));
+        channels.push(thread("F"));
+        for channel in channels {
+            assert_eq!(
+                channel.refuse_guest_in_thread(&guest).is_err(),
+                channel.permission_parent_id().is_some(),
+                "{channel:?}"
+            );
+        }
+
+        assert_eq!(thread("T").permission_parent_id(), Some("T"));
+    }
+
+    /// `permission_target` decides which channels have a parent through
+    /// `permission_parent_id` and nowhere else, so the helper above cannot
+    /// fall out of step with it
+    #[test]
+    fn permission_target_uses_the_shared_predicate() {
+        let source = include_str!("model.rs");
+        let start = source
+            .find("pub async fn permission_target<'a>(")
+            .expect("permission_target");
+        let end = start
+            + source[start..]
+                .find("fn permission_parent_id(")
+                .expect("permission_parent_id follows permission_target");
+        let body = &source[start..end];
+
+        assert_eq!(
+            body.matches("match self.permission_parent_id() {").count(),
+            1,
+            "permission_target matches on the shared predicate"
+        );
+        assert!(
+            !body.contains("Channel::Thread"),
+            "permission_target picks out threads itself"
+        );
     }
 }

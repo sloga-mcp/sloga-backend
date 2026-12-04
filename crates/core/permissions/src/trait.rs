@@ -22,6 +22,20 @@ pub trait PermissionQuery {
     /// Do we have a mutual connection with the currently selected user?
     async fn have_mutual_connection(&mut self) -> bool;
 
+    /// Is our perspective user a temporary guest?
+    ///
+    /// The answer must depend only on the perspective user, never on the
+    /// selected user, server or channel: the channel calculation asks this
+    /// before it selects anything. A guest is restricted to `GUEST_MASK` in
+    /// server channels and holds nothing anywhere else.
+    async fn are_we_a_guest(&mut self) -> bool;
+
+    /// Is the currently selected user a temporary guest?
+    /// (false when no user is selected)
+    ///
+    /// Nobody holds more than `UserPermission::Access` toward a guest.
+    async fn is_target_a_guest(&mut self) -> bool;
+
     // * For calculating server permission
 
     /// Is our perspective user the server's owner?
@@ -56,6 +70,13 @@ pub trait PermissionQuery {
 
     /// Get the ordered role overrides (from lowest to highest) for this member in this channel
     async fn get_our_channel_role_overrides(&mut self) -> Vec<Override>;
+
+    /// Is the current channel closed to guests? True when it is a thread or
+    /// a forum channel, is marked mature, or is a protected channel. A guest
+    /// holds nothing in such a channel.
+    /// (this will only ever be called for server channels, after
+    /// `set_server_from_channel`, and only when our perspective user is a guest)
+    async fn is_channel_closed_to_guests(&mut self) -> bool;
 
     /// Do we own this group or saved messages channel if it is one of those?
     async fn do_we_own_the_channel(&mut self) -> bool;

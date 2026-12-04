@@ -39,6 +39,11 @@ impl PermissionQuery for DatabasePermissionQuery<'_> {
         self.perspective.bot.is_some()
     }
 
+    /// Is our perspective user a guest?
+    async fn are_we_a_guest(&mut self) -> bool {
+        self.perspective.is_guest()
+    }
+
     /// Is our perspective user and the currently selected user the same?
     async fn are_the_users_same(&mut self) -> bool {
         if let Some(other_user) = &self.user {
@@ -87,6 +92,15 @@ impl PermissionQuery for DatabasePermissionQuery<'_> {
     async fn user_is_bot(&mut self) -> bool {
         if let Some(other_user) = &self.user {
             other_user.bot.is_some()
+        } else {
+            false
+        }
+    }
+
+    /// Whether the currently selected user is a guest
+    async fn is_target_a_guest(&mut self) -> bool {
+        if let Some(other_user) = &self.user {
+            other_user.is_guest()
         } else {
             false
         }
@@ -343,6 +357,42 @@ impl PermissionQuery for DatabasePermissionQuery<'_> {
         }
     }
 
+    /// Is the current channel one a guest gets nothing in?
+    ///
+    /// Open to guests: a server text or voice channel that is not marked
+    /// mature, is not protected, and whose server is not marked mature.
+    /// Everything else is closed: threads and forum posts (whatever their
+    /// parent is), forum channels, mature channels, protected channels,
+    /// every channel of a mature server, every channel that is not a server
+    /// channel, and any channel kind added later. Also closed when no
+    /// channel is selected or its server cannot be loaded.
+    ///
+    /// This sees the channel the query was built with. A caller that swaps
+    /// a thread for its parent first (`Channel::permission_target`) is asking
+    /// about the parent, so it has to refuse a guest in the thread itself.
+    #[allow(deprecated)]
+    async fn is_channel_closed_to_guests(&mut self) -> bool {
+        let server_id = match self.channel.as_deref() {
+            Some(Channel::TextChannel {
+                server,
+                nsfw: false,
+                protected: false,
+                ..
+            }) => server.clone(),
+            _ => return true,
+        };
+
+        // The server's own mature flag closes every channel in it. Load the
+        // server here if nothing has yet, so the answer does not depend on
+        // what was called before.
+        self.set_server_from_channel().await;
+
+        match &self.server {
+            Some(server) if server.id == server_id => server.nsfw,
+            _ => true,
+        }
+    }
+
     /// Set the current user as the recipient of this channel
     /// (this will only ever be called for DirectMessage channels, use unimplemented!() for other code paths)
     async fn set_recipient_as_user(&mut self) {
@@ -508,4 +558,420 @@ impl<'a> DatabasePermissionQuery<'a> {
 /// Short-hand for creating a permission calculator
 pub fn perms<'a>(database: &'a Database, perspective: &'a User) -> DatabasePermissionQuery<'a> {
     DatabasePermissionQuery::new(database, perspective)
+}
+
+#[cfg(test)]
+#[allow(deprecated)]
+mod tests {
+    use revolt_permissions::{
+        calculate_channel_permissions, calculate_server_permissions, calculate_user_permissions,
+        ChannelPermission, PermissionQuery, UserPermission, GUEST_MASK,
+    };
+
+    use super::DatabasePermissionQuery;
+    use crate::{
+        util::test_fixtures::{load_fixture, FetchFixture},
+        Channel, Database, Relationship, RelationshipStatus, User,
+    };
+
+    /// 0 owner, 1 member, 2 guest (stored with the guest marker), 3 a user in
+    /// no server. 10 server A, 20 server B (marked mature). Users 0, 1 and 2
+    /// are members of both; the fixture loader writes the member rows
+    /// directly, so the guest's second membership is not refused here.
+    /// A: 11 text, 12 mature text, 13 protected text, 14 forum, 15 thread
+    /// under 11, 16 post under 14. B: 21 text. 17 text whose server does not
+    /// exist. 30 group owned by 0 with 1 and 2 in it, 31 group owned by the
+    /// guest, 32 saved messages of the guest.
+    const FIXTURE: &str = r#"[
+      { "_object_type": "User", "_id": "__ID:0__", "username": "Owner",
+        "last_acknowledged_policy_change": "2025-06-07T04:04:48+0000", "discriminator": "0001" },
+      { "_object_type": "User", "_id": "__ID:1__", "username": "Member",
+        "last_acknowledged_policy_change": "2025-06-07T04:04:48+0000", "discriminator": "0001" },
+      { "_object_type": "User", "_id": "__ID:2__", "username": "Guest",
+        "last_acknowledged_policy_change": "2025-06-07T04:04:48+0000", "discriminator": "0001",
+        "guest": { "expires_at": "2100-01-01T00:00:00+0000", "server": "__ID:10__" } },
+      { "_object_type": "User", "_id": "__ID:3__", "username": "Friend",
+        "last_acknowledged_policy_change": "2025-06-07T04:04:48+0000", "discriminator": "0001" },
+      { "_object_type": "Server", "_id": "__ID:10__", "owner": "__ID:0__", "name": "A",
+        "channels": ["__ID:11__", "__ID:12__", "__ID:13__", "__ID:14__"],
+        "default_permissions": 4000322560 },
+      { "_object_type": "Server", "_id": "__ID:20__", "owner": "__ID:0__", "name": "B",
+        "channels": ["__ID:21__"], "nsfw": true, "default_permissions": 4000322560 },
+      { "_object_type": "Channel", "_id": "__ID:11__", "channel_type": "TextChannel",
+        "server": "__ID:10__", "name": "text" },
+      { "_object_type": "Channel", "_id": "__ID:12__", "channel_type": "TextChannel",
+        "server": "__ID:10__", "name": "mature", "nsfw": true },
+      { "_object_type": "Channel", "_id": "__ID:13__", "channel_type": "TextChannel",
+        "server": "__ID:10__", "name": "protected", "protected": true },
+      { "_object_type": "Channel", "_id": "__ID:14__", "channel_type": "Forum",
+        "server": "__ID:10__", "name": "forum" },
+      { "_object_type": "Channel", "_id": "__ID:15__", "channel_type": "Thread",
+        "server": "__ID:10__", "parent_channel": "__ID:11__", "name": "thread",
+        "creator": "__ID:0__" },
+      { "_object_type": "Channel", "_id": "__ID:16__", "channel_type": "Thread",
+        "server": "__ID:10__", "parent_channel": "__ID:14__", "name": "post",
+        "creator": "__ID:0__" },
+      { "_object_type": "Channel", "_id": "__ID:17__", "channel_type": "TextChannel",
+        "server": "__ID:99__", "name": "no server" },
+      { "_object_type": "Channel", "_id": "__ID:21__", "channel_type": "TextChannel",
+        "server": "__ID:20__", "name": "text in a mature server" },
+      { "_object_type": "Channel", "_id": "__ID:30__", "channel_type": "Group",
+        "name": "group", "owner": "__ID:0__",
+        "recipients": ["__ID:0__", "__ID:1__", "__ID:2__"] },
+      { "_object_type": "Channel", "_id": "__ID:31__", "channel_type": "Group",
+        "name": "guest's group", "owner": "__ID:2__",
+        "recipients": ["__ID:2__", "__ID:1__"] },
+      { "_object_type": "Channel", "_id": "__ID:32__", "channel_type": "SavedMessages",
+        "user": "__ID:2__" },
+      { "_object_type": "ServerMember", "_id": { "user": "__ID:0__", "server": "__ID:10__" },
+        "joined_at": 1698318340195 },
+      { "_object_type": "ServerMember", "_id": { "user": "__ID:1__", "server": "__ID:10__" },
+        "joined_at": 1698318340195 },
+      { "_object_type": "ServerMember", "_id": { "user": "__ID:2__", "server": "__ID:10__" },
+        "joined_at": 1698318340195 },
+      { "_object_type": "ServerMember", "_id": { "user": "__ID:0__", "server": "__ID:20__" },
+        "joined_at": 1698318340195 },
+      { "_object_type": "ServerMember", "_id": { "user": "__ID:1__", "server": "__ID:20__" },
+        "joined_at": 1698318340195 },
+      { "_object_type": "ServerMember", "_id": { "user": "__ID:2__", "server": "__ID:20__" },
+        "joined_at": 1698318340195 }
+    ]"#;
+
+    async fn channel_value(db: &Database, user: &User, channel: &Channel) -> u64 {
+        let mut query = DatabasePermissionQuery::new(db, user).channel(channel);
+        calculate_channel_permissions(&mut query).await.into_raw()
+    }
+
+    fn can(value: u64, permission: ChannelPermission) -> bool {
+        (value & permission as u64) == permission as u64
+    }
+
+    /// The same account with the guest marker taken off: same id, so the
+    /// same member rows and the same seats in the groups.
+    fn without_guest(user: &User) -> User {
+        User {
+            guest: None,
+            ..user.clone()
+        }
+    }
+
+    fn direct_message(a: &User, b: &User) -> Channel {
+        Channel::DirectMessage {
+            id: "01JA0000000000000000000GDM".to_string(),
+            active: true,
+            recipients: vec![a.id.clone(), b.id.clone()],
+            last_message_id: None,
+        }
+    }
+
+    fn befriended(user: &User, friend: &User) -> User {
+        User {
+            relations: Some(vec![Relationship {
+                id: friend.id.clone(),
+                status: RelationshipStatus::Friend,
+                note: None,
+            }]),
+            ..user.clone()
+        }
+    }
+
+    /// Fails if: a guest holds anything outside the guest mask in an
+    /// ordinary text channel or in the server, the mask stops being the last
+    /// step, or an ordinary member is narrowed by it.
+    #[tokio::test]
+    async fn guest_is_masked_in_an_ordinary_text_channel() {
+        database_test!(|db| async move {
+            let ids = load_fixture(&db, FIXTURE).await;
+            let guest = ids.user(&db, 2).await;
+            assert!(guest.is_guest(), "the stored guest lost its marker");
+            let ordinary = without_guest(&guest);
+            let text = ids.channel(&db, 11).await;
+
+            let as_member = channel_value(&db, &ordinary, &text).await;
+            assert!(
+                can(as_member, ChannelPermission::UploadFiles),
+                "the control: an ordinary member holds something outside the mask"
+            );
+
+            let as_guest = channel_value(&db, &guest, &text).await;
+            assert_eq!(as_guest & !*GUEST_MASK, 0, "guest got past the mask");
+            assert_eq!(as_guest, as_member & *GUEST_MASK);
+            assert!(can(as_guest, ChannelPermission::ViewChannel));
+            assert!(can(as_guest, ChannelPermission::SendMessage));
+
+            let server = ids.server(&db, 10).await;
+            let mut query = DatabasePermissionQuery::new(&db, &ordinary).server(&server);
+            let as_member = calculate_server_permissions(&mut query).await.into_raw();
+            assert!(can(as_member, ChannelPermission::UploadFiles));
+
+            let mut query = DatabasePermissionQuery::new(&db, &guest).server(&server);
+            let as_guest = calculate_server_permissions(&mut query).await.into_raw();
+            assert_eq!(as_guest, as_member & *GUEST_MASK);
+        });
+    }
+
+    /// Fails if: the owner grant or the staff grant is returned to a guest
+    /// before the mask is applied. No real guest owns a server or is staff;
+    /// this pins that the mask does not depend on that staying true.
+    #[tokio::test]
+    async fn guest_mask_is_not_skipped_by_the_owner_or_staff_grant() {
+        database_test!(|db| async move {
+            let ids = load_fixture(&db, FIXTURE).await;
+            let guest = ids.user(&db, 2).await;
+            let owner = ids.user(&db, 0).await;
+            let server = ids.server(&db, 10).await;
+            let text = ids.channel(&db, 11).await;
+            let mature = ids.channel(&db, 12).await;
+
+            let guest_owner = User {
+                guest: guest.guest.clone(),
+                ..owner.clone()
+            };
+            let staff = User {
+                privileged: true,
+                ..without_guest(&guest)
+            };
+            let guest_staff = User {
+                privileged: true,
+                ..guest.clone()
+            };
+
+            for (name, plain, marked) in [
+                ("owner", &owner, &guest_owner),
+                ("staff", &staff, &guest_staff),
+            ] {
+                assert!(
+                    can(
+                        channel_value(&db, plain, &text).await,
+                        ChannelPermission::ManageChannel
+                    ),
+                    "the control: {name} holds the full grant"
+                );
+
+                for channel in [&text, &mature] {
+                    let value = channel_value(&db, marked, channel).await;
+                    assert_eq!(value & !*GUEST_MASK, 0, "{name} guest got past the mask");
+                }
+
+                let mut query = DatabasePermissionQuery::new(&db, marked).server(&server);
+                let value = calculate_server_permissions(&mut query).await.into_raw();
+                assert_eq!(
+                    value & !*GUEST_MASK,
+                    0,
+                    "{name} guest got past the mask on the server"
+                );
+            }
+        });
+    }
+
+    /// Fails if: a guest holds anything at all in a thread, a forum post, a
+    /// forum channel, a mature channel, a protected channel or a channel of
+    /// a mature server, or an ordinary member loses the channel.
+    #[tokio::test]
+    async fn guest_gets_nothing_in_a_closed_channel() {
+        database_test!(|db| async move {
+            let ids = load_fixture(&db, FIXTURE).await;
+            let guest = ids.user(&db, 2).await;
+            let ordinary = without_guest(&guest);
+
+            let post = ids.channel(&db, 16).await;
+            let post_target = post.permission_target(&db).await.unwrap().into_owned();
+            assert!(
+                matches!(post_target, Channel::Forum { .. }),
+                "a forum post resolves to its forum"
+            );
+
+            let closed = [
+                ("mature channel", ids.channel(&db, 12).await),
+                ("protected channel", ids.channel(&db, 13).await),
+                ("forum channel", ids.channel(&db, 14).await),
+                ("thread", ids.channel(&db, 15).await),
+                ("forum post", post),
+                ("forum post through its permission target", post_target),
+                ("channel of a mature server", ids.channel(&db, 21).await),
+            ];
+
+            for (name, channel) in &closed {
+                assert!(
+                    can(
+                        channel_value(&db, &ordinary, channel).await,
+                        ChannelPermission::ViewChannel
+                    ),
+                    "the control: an ordinary member sees the {name}"
+                );
+                assert_eq!(
+                    channel_value(&db, &guest, channel).await,
+                    0,
+                    "guest holds something in the {name}"
+                );
+            }
+        });
+    }
+
+    /// Fails if: a guest holds anything in a group (as a member or as its
+    /// owner), in saved messages or in a direct message, or an ordinary
+    /// account loses any of them.
+    #[tokio::test]
+    async fn guest_gets_nothing_outside_a_server() {
+        database_test!(|db| async move {
+            let ids = load_fixture(&db, FIXTURE).await;
+            let guest = ids.user(&db, 2).await;
+            let ordinary = without_guest(&guest);
+            let member = ids.user(&db, 1).await;
+
+            let group = ids.channel(&db, 30).await;
+            let own_group = ids.channel(&db, 31).await;
+            let saved = ids.channel(&db, 32).await;
+            let dm = direct_message(&guest, &member);
+
+            assert!(can(
+                channel_value(&db, &ordinary, &group).await,
+                ChannelPermission::ViewChannel
+            ));
+            assert!(
+                can(
+                    channel_value(&db, &ordinary, &own_group).await,
+                    ChannelPermission::ManageChannel
+                ),
+                "the control: a group's owner holds the full grant"
+            );
+            assert_ne!(channel_value(&db, &ordinary, &saved).await, 0);
+            assert!(can(
+                channel_value(&db, &ordinary, &dm).await,
+                ChannelPermission::ViewChannel
+            ));
+
+            for (name, channel) in [
+                ("group", &group),
+                ("group it owns", &own_group),
+                ("saved messages", &saved),
+                ("direct message", &dm),
+            ] {
+                assert_eq!(
+                    channel_value(&db, &guest, channel).await,
+                    0,
+                    "guest holds something in a {name}"
+                );
+            }
+        });
+    }
+
+    /// Fails if: the selected user's guest marker is not read, including
+    /// when the calculus selects the user itself from a direct message, or
+    /// a friendship opens messaging with a guest in either direction.
+    #[tokio::test]
+    async fn guest_target_is_recognized_and_cannot_be_messaged() {
+        database_test!(|db| async move {
+            let ids = load_fixture(&db, FIXTURE).await;
+            let guest = ids.user(&db, 2).await;
+            let member = ids.user(&db, 1).await;
+            let friend = ids.user(&db, 3).await;
+
+            let mut query = DatabasePermissionQuery::new(&db, &member);
+            assert!(!query.is_target_a_guest().await, "no user is selected");
+            assert!(!query.are_we_a_guest().await);
+
+            let mut query = DatabasePermissionQuery::new(&db, &member).user(&friend);
+            assert!(!query.is_target_a_guest().await);
+
+            let mut query = DatabasePermissionQuery::new(&db, &member).user(&guest);
+            assert!(query.is_target_a_guest().await);
+
+            let mut query = DatabasePermissionQuery::new(&db, &guest).user(&member);
+            assert!(query.are_we_a_guest().await);
+            assert!(!query.is_target_a_guest().await);
+
+            // A friend can be messaged; the same friendship with a guest
+            // opens nothing beyond seeing that the account exists.
+            let with_friend = befriended(&member, &friend);
+            let mut query = DatabasePermissionQuery::new(&db, &with_friend).user(&friend);
+            assert!(
+                calculate_user_permissions(&mut query)
+                    .await
+                    .has_user_permission(UserPermission::SendMessage),
+                "the control: a friend can be messaged"
+            );
+            assert!(can(
+                channel_value(&db, &with_friend, &direct_message(&member, &friend)).await,
+                ChannelPermission::SendMessage
+            ));
+
+            let with_guest = befriended(&member, &guest);
+            let mut query = DatabasePermissionQuery::new(&db, &with_guest).user(&guest);
+            let toward_guest = calculate_user_permissions(&mut query).await;
+            assert!(!toward_guest.has_user_permission(UserPermission::SendMessage));
+            assert!(!toward_guest.has_user_permission(UserPermission::ViewProfile));
+
+            // Here the calculus loads the guest from the database itself.
+            assert!(!can(
+                channel_value(&db, &with_guest, &direct_message(&member, &guest)).await,
+                ChannelPermission::SendMessage
+            ));
+
+            // The other way round: a guest toward a friend, and toward itself.
+            let guest_with_friend = befriended(&guest, &member);
+            let mut query = DatabasePermissionQuery::new(&db, &guest_with_friend).user(&member);
+            assert_eq!(calculate_user_permissions(&mut query).await.into_raw(), 0);
+
+            let mut query = DatabasePermissionQuery::new(&db, &guest).user(&guest);
+            assert!(calculate_user_permissions(&mut query)
+                .await
+                .has_user_permission(UserPermission::Access));
+        });
+    }
+
+    /// Fails if: a channel kind a guest must not enter reads as open, the
+    /// answer depends on the server having been loaded first, or a missing
+    /// channel or server reads as open.
+    #[tokio::test]
+    async fn closed_to_guests_covers_every_channel_kind() {
+        database_test!(|db| async move {
+            let ids = load_fixture(&db, FIXTURE).await;
+            let member = ids.user(&db, 1).await;
+            let text = ids.channel(&db, 11).await;
+
+            // Nothing has loaded the server yet.
+            let mut query = DatabasePermissionQuery::new(&db, &member).channel(&text);
+            assert!(
+                !query.is_channel_closed_to_guests().await,
+                "the control: an ordinary text channel is open"
+            );
+
+            // A server that is not this channel's is not trusted.
+            let other_server = ids.server(&db, 20).await;
+            let mut query = DatabasePermissionQuery::new(&db, &member)
+                .channel(&text)
+                .server(&other_server);
+            assert!(!query.is_channel_closed_to_guests().await);
+
+            let mut query = DatabasePermissionQuery::new(&db, &member);
+            assert!(
+                query.is_channel_closed_to_guests().await,
+                "no channel is selected"
+            );
+
+            for (name, id) in [
+                ("mature channel", 12),
+                ("protected channel", 13),
+                ("forum channel", 14),
+                ("thread", 15),
+                ("forum post", 16),
+                ("channel whose server is gone", 17),
+                ("channel of a mature server", 21),
+                ("group", 30),
+                ("saved messages", 32),
+            ] {
+                let channel = ids.channel(&db, id).await;
+                let mut query = DatabasePermissionQuery::new(&db, &member).channel(&channel);
+                assert!(
+                    query.is_channel_closed_to_guests().await,
+                    "the {name} reads as open to guests"
+                );
+            }
+
+            let dm = direct_message(&member, &ids.user(&db, 3).await);
+            let mut query = DatabasePermissionQuery::new(&db, &member).channel(&dm);
+            assert!(query.is_channel_closed_to_guests().await);
+        });
+    }
 }
