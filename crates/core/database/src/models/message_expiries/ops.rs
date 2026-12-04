@@ -14,7 +14,9 @@ mod reference;
 /// Hold semantics (pinned for Wave 2): a report does NOT stop the deletion.
 /// The report flow copies the message into the report, and the message is
 /// still deleted on schedule so its sender does not learn of the report;
-/// `hold_message_expiry` only makes the task keep the message's files. A
+/// `hold_message_expiry` only sends the task down the held file path, where
+/// the files a report or Take It Down request still holds at expiry are
+/// kept and the rest go (step 4 below). A
 /// hold also voids a claim in progress (the row goes back to `Pending`
 /// without a fence), so the task's next fenced call answers false and the
 /// row is re-claimed with `keep_files` visible. Once the task has begun
@@ -34,10 +36,16 @@ mod reference;
 /// 4. Files. If the row's state is already `Releasing`, or `keep_files` is
 ///    false and `begin_file_release` answers true: mark the message's
 ///    attachments, and its forwarded snapshot's attachments, deleted. If
-///    `keep_files` is true: hide the same files (`hide_attachments`: deleted
-///    and reported), so they stop being served but the deletion job keeps
-///    them as evidence. If `begin_file_release` answers false: stop and leave
-///    the row.
+///    `keep_files` is true, the holders alive now decide
+///    (`fetch_held_file_ids`: open reports and Take It Down holds): a held
+///    file is hidden (`hide_attachments`: deleted and reported), so it stops
+///    being served but the deletion job keeps it as evidence; any other file
+///    is only marked deleted, which leaves `reported` as it is (a report
+///    closed before the expiry has already released it); then the holders
+///    are read again and a hidden file no longer held is released
+///    (`release_attachment_hold`). A failed holder read stops the run and
+///    leaves the row, with nothing released. If `begin_file_release`
+///    answers false: stop and leave the row.
 /// 5. Remove the message's mentions and unreads, in the order
 ///    `crond/src/tasks/history_wipes.rs` uses.
 /// 6. `Message::delete_keeping_files` (the files were handled in 4).

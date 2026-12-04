@@ -405,7 +405,9 @@ pub async fn report_content(
         None => None,
     };
 
-    // Mark all the attachments as reported
+    // Mark all the attachments as reported. The list is kept to mark them
+    // again once the report is stored (below).
+    let reported_files = files.clone();
     for file in files {
         db.mark_attachment_as_reported(&file).await?;
     }
@@ -433,6 +435,24 @@ pub async fn report_content(
     };
 
     db.insert_report(&report).await?;
+
+    // Mark the files again now the report is stored. Until the insert no
+    // holder read sees this report, so a report closing (or a timed message
+    // expiring) in that gap can clear the first mark; from here on they see
+    // this report as a holder. A failure is logged and does not fail the
+    // filing: the report is stored, the first mark stands unless that race
+    // happened, and returning an error here would skip the timed-message
+    // hold and the linked Take It Down request below.
+    for file in &reported_files {
+        if let Err(error) = db.mark_attachment_as_reported(file).await {
+            log::warn!(
+                "Report {}: marking file {file} reported again failed: {:?} at {}",
+                report.id,
+                error.error_type,
+                error.location
+            );
+        }
+    }
 
     // A reported timed message is still deleted on schedule, so its sender
     // does not learn of the report; the report keeps its copy above, and the
@@ -2051,5 +2071,42 @@ mod timed_message_test {
                 "a hold never creates a row"
             );
         })
+    }
+}
+
+#[cfg(test)]
+mod remark_test {
+    /// The files are marked reported before the report is stored and again
+    /// after it, before the timed-message hold and the linked Take It Down
+    /// request. A test cannot race the gap between the first mark and the
+    /// insert, so the order is pinned on the source.
+    ///
+    /// Control: the second mark removed -> red.
+    #[test]
+    fn the_files_are_marked_again_once_the_report_is_stored() {
+        const SOURCE: &str = include_str!("report_content.rs");
+        let start = SOURCE
+            .find("pub async fn report_content(")
+            .expect("the route");
+        let end = start
+            + SOURCE[start..]
+                .find("fn takedown_contact_required(")
+                .expect("the route's end");
+        let body = &SOURCE[start..end];
+
+        let at = |needle: &str| body.find(needle).expect(needle);
+        assert!(body.contains("let reported_files = files.clone();"));
+        let first = at("db.mark_attachment_as_reported(&file).await?;");
+        let insert = at("db.insert_report(&report).await?;");
+        let again_loop = at("for file in &reported_files {");
+        let again = at("db.mark_attachment_as_reported(file).await");
+        let hold = at("db.hold_message_expiry(message_id)");
+        let takedown = at("insert_and_notify(");
+        assert!(first < insert, "first mark before the insert");
+        assert!(
+            insert < again_loop && again_loop < again,
+            "marked again after the insert"
+        );
+        assert!(again < hold && again < takedown, "and before the hold");
     }
 }

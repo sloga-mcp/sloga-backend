@@ -14,13 +14,17 @@
 //! 4. Files: the message's attachments and its forward snapshot's copies.
 //!    A row claimed in `Releasing` (a run crashed after the release began)
 //!    goes straight to marking them deleted; otherwise `begin_file_release`
-//!    must answer true first. A held row (`keep_files`) hides them instead
+//!    must answer true first. A held row (`keep_files`) decides each file
+//!    from the holders alive now (`fetch_held_file_ids`: open reports and
+//!    Take It Down holds; see `settle_held_files`): a held file is hidden
 //!    (`hide_attachments`: `deleted` and `reported`), so the upload server
-//!    stops serving them like any expired file, while the file deletion
-//!    task, which skips reported files, keeps the stored objects as the
-//!    report's evidence. Skipping a held row's files would leave its media
-//!    URL answering after the message is gone, which tells the sender their
-//!    message was reported. Marking or hiding twice is harmless.
+//!    stops serving it like any expired file while the file deletion task,
+//!    which skips reported files, keeps the stored object as evidence; a
+//!    file no holder holds any more (the report was closed before the
+//!    expiry) is only marked deleted, so the deletion task takes it.
+//!    Skipping a held row's files would leave its media URL answering
+//!    after the message is gone, which tells the sender their message was
+//!    reported. Marking or hiding twice is harmless.
 //! 5. The message's unread mentions are removed, before the message, as
 //!    `history_wipes` does: a crash between the two leaves a message the
 //!    next run deletes, never a mention of a message that is gone.
@@ -44,9 +48,13 @@
 //! already sent with a timer still disappears on schedule while the switch
 //! is off.
 
+use std::{collections::HashSet, future::Future};
+
 use iso8601_timestamp::{Duration, Timestamp};
 use log::{error, info, warn};
-use revolt_database::{Database, Message, MessageExpiry, MessageExpiryState, AMQP};
+use revolt_database::{
+    fetch_held_file_ids, Database, Message, MessageExpiry, MessageExpiryState, AMQP,
+};
 use revolt_result::{create_error, ErrorType, Result};
 use tokio::time::sleep;
 
@@ -82,8 +90,9 @@ pub enum Step {
 pub enum Files {
     /// Marked deleted
     Released,
-    /// Hidden but kept for a report (`keep_files`): `deleted` and
-    /// `reported` both set
+    /// The row was held (`keep_files`): each file a report or Take It Down
+    /// request still holds is hidden (`deleted` and `reported` both set),
+    /// every other one only marked deleted
     Hidden,
 }
 
@@ -238,6 +247,22 @@ pub async fn delete_under_claim(
     fence: Timestamp,
     message: Message,
 ) -> Result<Outcome> {
+    delete_under_claim_with(db, row, fence, message, || fetch_held_file_ids(db)).await
+}
+
+/// [`delete_under_claim`] with the holder read given, so a test can make it
+/// fail
+async fn delete_under_claim_with<F, Fut>(
+    db: &Database,
+    row: &MessageExpiry,
+    fence: Timestamp,
+    message: Message,
+    read_holders: F,
+) -> Result<Outcome>
+where
+    F: FnMut() -> Fut,
+    Fut: Future<Output = Result<HashSet<String>>>,
+{
     let files = if row.state == MessageExpiryState::Releasing {
         Files::Released
     } else if row.keep_files {
@@ -252,7 +277,7 @@ pub async fn delete_under_claim(
     if !ids.is_empty() {
         match files {
             Files::Released => db.mark_attachments_as_deleted(&ids).await?,
-            Files::Hidden => db.hide_attachments(&ids).await?,
+            Files::Hidden => settle_held_files(db, ids, read_holders).await?,
         }
     }
 
@@ -280,6 +305,55 @@ fn attachment_ids(message: &Message) -> Vec<String> {
     own.chain(forwarded).map(|file| file.id.clone()).collect()
 }
 
+/// A held row's files, decided from the holders alive now
+/// (`fetch_held_file_ids`: open reports and Take It Down holds), not from
+/// `keep_files` alone, which a report sets and nothing clears:
+///
+/// 1. Read the holders. A file one holds is hidden (`hide_attachments`:
+///    `deleted` and `reported`), so the upload server stops serving it and
+///    the file deletion task keeps it as evidence.
+/// 2. Every other file is only marked deleted (`mark_attachments_as_deleted`
+///    leaves `reported` as it is): a report closed before the expiry has
+///    already released it, so the file deletion task takes it, while a file
+///    a report being filed right now has already marked stays protected.
+/// 3. Read the holders again and release (`release_attachment_hold`) any
+///    hidden file none holds any more: its holder closed between the first
+///    read and the hide, and that close's release ran before the hide set
+///    `reported` again.
+///
+/// A failed read returns its error before anything else is written (the
+/// first: nothing changed; the second: hidden files stay hidden and
+/// reported), so nothing is ever released on a partial answer; the row is
+/// left for the reclaim, which runs the file step again.
+async fn settle_held_files<F, Fut>(
+    db: &Database,
+    ids: Vec<String>,
+    mut read_holders: F,
+) -> Result<()>
+where
+    F: FnMut() -> Fut,
+    Fut: Future<Output = Result<HashSet<String>>>,
+{
+    let held = read_holders().await?;
+    let (hide, delete): (Vec<String>, Vec<String>) =
+        ids.into_iter().partition(|id| held.contains(id));
+
+    if !hide.is_empty() {
+        db.hide_attachments(&hide).await?;
+    }
+    if !delete.is_empty() {
+        db.mark_attachments_as_deleted(&delete).await?;
+    }
+
+    let held = read_holders().await?;
+    let release: Vec<String> = hide.into_iter().filter(|id| !held.contains(id)).collect();
+    if !release.is_empty() {
+        db.release_attachment_hold(&release).await?;
+    }
+
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     //! Database tests run on the driver `TEST_DB` names, REFERENCE and
@@ -287,11 +361,15 @@ mod tests {
     //! reach the configured database). Published events are read off Redis
     //! on the channel's topic, up to a sentinel published after the tick.
 
+    use std::collections::VecDeque;
+
     use futures::StreamExt;
     use revolt_database::{
         events::client::EventV1, test_teardown::TestDatabaseGuard, Channel, DatabaseInfo, File,
-        ForwardedSnapshot, MessageEphemeral, Metadata, MESSAGE_EXPIRY_RECLAIM_AFTER,
+        ForwardedSnapshot, HeldFile, MessageEphemeral, Metadata, Report, Snapshot, SnapshotContent,
+        TakedownRequest, TakedownSource, TakedownStatus, MESSAGE_EXPIRY_RECLAIM_AFTER,
     };
+    use revolt_models::v0::{ReportStatus, ReportedContent, UserReportReason};
 
     use super::*;
 
@@ -547,6 +625,141 @@ mod tests {
         );
     }
 
+    /// File an open report holding the timed message's two files the way
+    /// the report route does: a snapshot of the stored message (its own
+    /// file and its forwarded copy), the expiry row held, and only the own
+    /// file marked reported, as `generate_from_message` returns only the
+    /// message's own attachments. The forwarded copy is held by the open
+    /// report's snapshot alone, so only the holder read keeps it. Returns
+    /// the report id.
+    async fn report_holding(db: &Database, timed: &Timed) -> String {
+        let report_id = new_id();
+        let message = db.fetch_message(&timed.id).await.unwrap();
+        db.insert_snapshot(&Snapshot {
+            id: new_id(),
+            report_id: report_id.clone(),
+            content: SnapshotContent::Message {
+                message,
+                prior_context: vec![],
+                leading_context: vec![],
+            },
+        })
+        .await
+        .unwrap();
+        db.insert_report(&Report {
+            id: report_id.clone(),
+            author_id: PEER.to_string(),
+            content: ReportedContent::User {
+                id: USER.to_string(),
+                report_reason: UserReportReason::SpamAbuse,
+                message_id: Some(timed.id.clone()),
+            },
+            additional_context: String::new(),
+            status: ReportStatus::Created {},
+            notes: String::new(),
+        })
+        .await
+        .unwrap();
+        db.mark_attachment_as_reported(&timed.own_file)
+            .await
+            .unwrap();
+        assert!(db.hold_message_expiry(&timed.id).await.unwrap());
+        report_id
+    }
+
+    /// Close a report the way the review does once its status is stored:
+    /// release its files that nothing else holds
+    async fn close_report(db: &Database, report_id: &str) {
+        let mut report = db.fetch_report(report_id).await.unwrap();
+        report.status = ReportStatus::Resolved {
+            closed_at: Some(Timestamp::now_utc()),
+        };
+        db.update_report(&report).await.unwrap();
+
+        let held = fetch_held_file_ids(db).await.unwrap();
+        let release: Vec<String> = db
+            .fetch_report_file_ids(report_id)
+            .await
+            .unwrap()
+            .into_iter()
+            .filter(|id| !held.contains(id))
+            .collect();
+        db.release_attachment_hold(&release).await.unwrap();
+    }
+
+    /// A Take It Down request under review holding `file_id`
+    async fn takedown_holding(db: &Database, file_id: &str) {
+        let now = Timestamp::now_utc();
+        db.insert_takedown_request(&TakedownRequest {
+            id: new_id(),
+            status: TakedownStatus::UnderReview,
+            source: TakedownSource::Web,
+            received_at: now,
+            deadline_at: now + Duration::hours(48),
+            sealed: "sealed".to_string(),
+            contact_fp: "fp".to_string(),
+            status_token_hash: "hash".to_string(),
+            locations: vec![],
+            minor_claimed: false,
+            resolved: true,
+            targets: vec![],
+            linked_request_ids: vec![],
+            held_files: vec![HeldFile {
+                id: file_id.to_string(),
+                was_deleted: false,
+                was_reported: true,
+            }],
+            auto_hidden_file_ids: vec![],
+            hold_until: Some(now + Duration::days(30)),
+            child_safety: false,
+            bad_faith: false,
+            throttled: false,
+            decline_reason: None,
+            first_opened_at: None,
+            removed_at: None,
+            closed_at: None,
+            requester_purged: false,
+            reviewer_note: None,
+            revision: 0,
+            markers: vec![],
+        })
+        .await
+        .unwrap();
+    }
+
+    /// Claim and confirm the one due row: the row, its fence, its message
+    async fn claim_confirmed(db: &Database, timed: &Timed) -> (MessageExpiry, Timestamp, Message) {
+        let mut claimed = db.claim_due_message_expiries(t0(), 10).await.unwrap();
+        assert_eq!(claimed.len(), 1);
+        let row = claimed.remove(0);
+        let fence = row.claimed_at.expect("a fence");
+        assert!(db
+            .confirm_message_expiry_claim(&timed.id, fence)
+            .await
+            .unwrap());
+        let message = db.fetch_message(&timed.id).await.unwrap();
+        (row, fence, message)
+    }
+
+    /// A holder read giving `answers` in turn; a read past them panics, so
+    /// a test also pins how many reads the file step makes
+    fn scripted(
+        answers: Vec<Result<HashSet<String>>>,
+    ) -> impl FnMut() -> std::future::Ready<Result<HashSet<String>>> {
+        let mut answers = VecDeque::from(answers);
+        move || std::future::ready(answers.pop_front().expect("an unexpected holder read"))
+    }
+
+    fn ids(ids: &[&String]) -> HashSet<String> {
+        ids.iter().map(|id| id.to_string()).collect()
+    }
+
+    /// `deleted` and `reported` of one file
+    async fn flags(db: &Database, file_id: &str) -> (bool, bool) {
+        let file = db.fetch_attachment("attachments", file_id).await.unwrap();
+        (file.deleted == Some(true), file.reported == Some(true))
+    }
+
     async fn mentions(db: &Database, channel: &str) -> Vec<String> {
         db.fetch_unread(USER, channel)
             .await
@@ -652,19 +865,22 @@ mod tests {
         );
     }
 
-    /// 2. A held row (`keep_files`): the message is still deleted on
-    /// schedule and the row finished. Its files are hidden like any expired
-    /// file (`deleted`, so a media URL probe cannot tell a reported message
-    /// from another) but kept as evidence (`reported`), so the file
-    /// deletion task never takes them.
+    /// 2. A held row (`keep_files`) whose report is still open: the message
+    /// is still deleted on schedule and the row finished. Its files are
+    /// hidden like any expired file (`deleted`, so a media URL probe cannot
+    /// tell a reported message from another) but kept as evidence
+    /// (`reported`), so the file deletion task never takes them. The
+    /// forwarded copy, which filing never marks, is kept only because the
+    /// open report's snapshot holds it.
     ///
     /// Controls: the held branch skips the files (the old code); the files
-    /// are marked deleted whatever the hold says.
+    /// are marked deleted whatever the hold says; open reports not counted
+    /// as holders.
     #[tokio::test]
     async fn a_held_row_deletes_the_message_and_keeps_its_files() {
         let (db, _guard) = test_db().await;
         let timed = timed(&db, t0() - Duration::seconds(1)).await;
-        assert!(db.hold_message_expiry(&timed.id).await.unwrap());
+        report_holding(&db, &timed).await;
 
         let ran = outcomes(run_once(&db, t0()).await);
 
@@ -847,10 +1063,11 @@ mod tests {
         assert!(stored.keep_files);
     }
 
-    /// 5c. A hold after the claim, before the run: the run stops at the
-    /// confirm with everything intact, and the next tick re-claims the row
-    /// with `keep_files`, deletes the message and hides its files as
-    /// evidence (`deleted` and `reported`, out of the deletion task's reach).
+    /// 5c. A report (and its hold) after the claim, before the run: the
+    /// run stops at the confirm with everything intact, and the next tick
+    /// re-claims the row with `keep_files`, deletes the message and hides
+    /// its files as evidence (`deleted` and `reported`, out of the deletion
+    /// task's reach) while the report is open.
     #[tokio::test]
     async fn a_hold_after_the_claim_stops_the_run_and_the_next_tick_keeps_the_files() {
         let (db, _guard) = test_db().await;
@@ -858,7 +1075,7 @@ mod tests {
 
         let claimed = db.claim_due_message_expiries(t0(), 10).await.unwrap();
         assert_eq!(claimed.len(), 1);
-        assert!(db.hold_message_expiry(&timed.id).await.unwrap());
+        report_holding(&db, &timed).await;
 
         assert_eq!(
             expire_one(&db, &claimed[0], t0()).await.unwrap(),
@@ -949,6 +1166,262 @@ mod tests {
             assert!(!exists(&db, id).await, "{id}");
             assert_eq!(row(&db, id).await, None, "{id}");
         }
+    }
+
+    /// 9. A held row whose report was closed before the expiry: the close
+    /// released the live files, and the expiry only marks them deleted
+    /// (not `reported`), so the file deletion task takes them. The hold
+    /// (`keep_files`) still stands on the row; the holders decide.
+    ///
+    /// Control: the held branch hides every file (the old code) -> they
+    /// stay reported and out of the sweep forever.
+    #[tokio::test]
+    async fn a_report_closed_before_the_expiry_lets_the_files_go() {
+        let (db, _guard) = test_db().await;
+        let timed = timed(&db, t0() - Duration::seconds(1)).await;
+        let report = report_holding(&db, &timed).await;
+        assert_eq!(reported(&db, &timed).await, [true, false]);
+
+        close_report(&db, &report).await;
+        assert_eq!(reported(&db, &timed).await, [false, false], "released");
+        assert!(row(&db, &timed.id).await.expect("the row").keep_files);
+
+        let ran = outcomes(run_once(&db, t0()).await);
+
+        assert_eq!(
+            ran,
+            vec![(
+                timed.id.clone(),
+                Outcome::Expired {
+                    files: Files::Hidden
+                }
+            )]
+        );
+        assert!(!exists(&db, &timed.id).await, "the message is gone");
+        assert_eq!(marked(&db, &timed).await, [true, true], "not served");
+        assert_eq!(reported(&db, &timed).await, [false, false]);
+        assert_eq!(
+            deletable(&db, &timed).await,
+            [true, true],
+            "the file deletion task takes them"
+        );
+        assert_eq!(row(&db, &timed.id).await, None, "the row is finished");
+    }
+
+    /// 10. A Take It Down request holds the message's own file; the report
+    /// is closed before the expiry. The held file is hidden and kept, the
+    /// forwarded copy nobody holds goes to the file deletion task.
+    ///
+    /// Control: Take It Down holds not counted -> the held file is only
+    /// marked deleted, `reported` cleared by the close, and swept.
+    #[tokio::test]
+    async fn a_takedown_hold_keeps_its_file_after_the_report_closes() {
+        let (db, _guard) = test_db().await;
+        let timed = timed(&db, t0() - Duration::seconds(1)).await;
+        let report = report_holding(&db, &timed).await;
+        takedown_holding(&db, &timed.own_file).await;
+
+        close_report(&db, &report).await;
+        assert_eq!(reported(&db, &timed).await, [true, false]);
+
+        let ran = outcomes(run_once(&db, t0()).await);
+
+        assert_eq!(
+            ran,
+            vec![(
+                timed.id.clone(),
+                Outcome::Expired {
+                    files: Files::Hidden
+                }
+            )]
+        );
+        assert!(!exists(&db, &timed.id).await);
+        assert_eq!(marked(&db, &timed).await, [true, true]);
+        assert_eq!(reported(&db, &timed).await, [true, false]);
+        assert_eq!(deletable(&db, &timed).await, [false, true]);
+        assert_eq!(row(&db, &timed.id).await, None);
+    }
+
+    /// 11. A file a report being filed right now has already marked (its
+    /// report row not stored yet, so no holder read sees it) stays
+    /// reported: the unheld files are only marked deleted, which never
+    /// clears `reported`, and only files this run hid are released.
+    ///
+    /// Control: every file nobody holds at the second read released, not
+    /// only the hidden ones -> the filing's mark is cleared.
+    #[tokio::test]
+    async fn a_file_a_filing_report_already_marked_stays_reported() {
+        let (db, _guard) = test_db().await;
+        let timed = timed(&db, t0() - Duration::seconds(1)).await;
+        assert!(db.hold_message_expiry(&timed.id).await.unwrap());
+        db.mark_attachment_as_reported(&timed.own_file)
+            .await
+            .unwrap();
+
+        let ran = outcomes(run_once(&db, t0()).await);
+
+        assert_eq!(
+            ran,
+            vec![(
+                timed.id.clone(),
+                Outcome::Expired {
+                    files: Files::Hidden
+                }
+            )]
+        );
+        assert_eq!(marked(&db, &timed).await, [true, true]);
+        assert_eq!(
+            reported(&db, &timed).await,
+            [true, false],
+            "the filing's mark stands"
+        );
+        assert_eq!(deletable(&db, &timed).await, [false, true]);
+    }
+
+    /// 12. The forwarded copy's holder goes between the two holder reads
+    /// (its report closed, its release ran before this run's hide set
+    /// `reported` again): the second read releases it. The own file, still
+    /// held, stays hidden and reported.
+    ///
+    /// Control: the second read and its release removed -> the copy stays
+    /// reported for good.
+    #[tokio::test]
+    async fn a_holder_gone_between_the_reads_releases_the_hidden_file() {
+        let (db, _guard) = test_db().await;
+        let timed = timed(&db, t0() - Duration::seconds(1)).await;
+        assert!(db.hold_message_expiry(&timed.id).await.unwrap());
+        let (row_claimed, fence, message) = claim_confirmed(&db, &timed).await;
+
+        let read = scripted(vec![
+            Ok(ids(&[&timed.own_file, &timed.forwarded_file])),
+            Ok(ids(&[&timed.own_file])),
+        ]);
+        assert_eq!(
+            delete_under_claim_with(&db, &row_claimed, fence, message, read)
+                .await
+                .unwrap(),
+            Outcome::Expired {
+                files: Files::Hidden
+            }
+        );
+
+        assert_eq!(flags(&db, &timed.own_file).await, (true, true));
+        assert_eq!(flags(&db, &timed.forwarded_file).await, (true, false));
+        assert_eq!(deletable(&db, &timed).await, [false, true]);
+        assert_eq!(row(&db, &timed.id).await, None);
+    }
+
+    /// 13. The first holder read fails: the run returns the error before
+    /// writing anything. The message, its mention and its files are as they
+    /// were and the row stays claimed for the reclaim.
+    ///
+    /// Control: a failed read taken as "no holders" -> the files are
+    /// marked deleted and the message goes.
+    #[tokio::test]
+    async fn a_failed_first_holder_read_changes_nothing() {
+        let (db, _guard) = test_db().await;
+        let timed = timed(&db, t0() - Duration::seconds(1)).await;
+        report_holding(&db, &timed).await;
+        let (row_claimed, fence, message) = claim_confirmed(&db, &timed).await;
+
+        let read = scripted(vec![Err(create_error!(InternalError))]);
+        assert!(
+            delete_under_claim_with(&db, &row_claimed, fence, message, read)
+                .await
+                .is_err()
+        );
+
+        assert!(exists(&db, &timed.id).await, "the message is intact");
+        assert_eq!(mentions(&db, &timed.channel).await, vec![timed.id.clone()]);
+        assert_eq!(marked(&db, &timed).await, [false, false]);
+        assert_eq!(reported(&db, &timed).await, [true, false], "as filed");
+        let stored = row(&db, &timed.id).await.expect("the row stays");
+        assert_eq!(stored.state, MessageExpiryState::Claimed);
+        assert_eq!(stored.claimed_at, Some(fence));
+        assert!(stored.keep_files);
+    }
+
+    /// 14. The second holder read fails after the hide: the run returns the
+    /// error, nothing is released (both files stay hidden and reported) and
+    /// the message and row stay. The reclaim then runs the file step again
+    /// with the real holders and finishes.
+    ///
+    /// Control: a failed second read taken as "no holders" -> both hidden
+    /// files are released while the report is open.
+    #[tokio::test]
+    async fn a_failed_second_holder_read_releases_nothing_and_the_reclaim_finishes() {
+        let (db, _guard) = test_db().await;
+        let timed = timed(&db, t0() - Duration::seconds(1)).await;
+        report_holding(&db, &timed).await;
+        let (row_claimed, fence, message) = claim_confirmed(&db, &timed).await;
+
+        let read = scripted(vec![
+            Ok(ids(&[&timed.own_file, &timed.forwarded_file])),
+            Err(create_error!(InternalError)),
+        ]);
+        assert!(
+            delete_under_claim_with(&db, &row_claimed, fence, message, read)
+                .await
+                .is_err()
+        );
+
+        assert_hidden_as_evidence(&db, &timed).await;
+        assert!(exists(&db, &timed.id).await, "the message stays");
+        let stored = row(&db, &timed.id).await.expect("the row stays");
+        assert_eq!(stored.state, MessageExpiryState::Claimed);
+
+        let later = t0() + MESSAGE_EXPIRY_RECLAIM_AFTER;
+        let ran = outcomes(run_once(&db, later).await);
+        assert_eq!(
+            ran,
+            vec![(
+                timed.id.clone(),
+                Outcome::Expired {
+                    files: Files::Hidden
+                }
+            )]
+        );
+        assert!(!exists(&db, &timed.id).await);
+        assert_hidden_as_evidence(&db, &timed).await;
+        assert_eq!(row(&db, &timed.id).await, None);
+    }
+
+    /// 15. MongoDB only: a report row the holder read cannot decode (a
+    /// non-string `_id`) fails the real `fetch_held_file_ids`, and the real
+    /// tick leaves the row with nothing changed. The Reference driver
+    /// stores typed rows and has no such failure; tests 13 and 14 cover the
+    /// path on both drivers.
+    ///
+    /// Control: as for 13.
+    #[tokio::test]
+    async fn a_holder_read_error_from_the_database_leaves_the_row() {
+        let (db, _guard) = test_db().await;
+        let Database::MongoDb(mongo) = &db else {
+            eprintln!("NOTE: MongoDB only, skipped on the Reference driver");
+            return;
+        };
+        let timed = timed(&db, t0() - Duration::seconds(1)).await;
+        report_holding(&db, &timed).await;
+        mongo
+            .col::<revolt_database::mongodb::bson::Document>("safety_reports")
+            .insert_one(revolt_database::mongodb::bson::doc! {
+                "_id": 5_i32,
+                "status": "Created",
+            })
+            .await
+            .expect("an unreadable report row");
+        assert!(fetch_held_file_ids(&db).await.is_err());
+
+        let ran = run_once(&db, t0()).await;
+        assert_eq!(ran.len(), 1);
+        assert_eq!(ran[0].0, timed.id);
+        assert!(ran[0].1.is_err(), "{:?}", ran[0].1);
+
+        assert!(exists(&db, &timed.id).await, "the message is intact");
+        assert_eq!(marked(&db, &timed).await, [false, false]);
+        assert_eq!(reported(&db, &timed).await, [true, false], "as filed");
+        let stored = row(&db, &timed.id).await.expect("the row stays");
+        assert_eq!(stored.state, MessageExpiryState::Claimed);
     }
 
     /// The shipped part of this file

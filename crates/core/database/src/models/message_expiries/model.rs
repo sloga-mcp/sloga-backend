@@ -39,10 +39,15 @@ auto_derived!(
     /// 4. Files. If the row's state is already `Releasing`, or `keep_files`
     ///    is false and `begin_file_release` answers true: mark the message's
     ///    attachments, and its forwarded snapshot's attachments, deleted. If
-    ///    `keep_files` is true: hide the same files (`hide_attachments`:
-    ///    deleted and reported), so they stop being served but the deletion
-    ///    job keeps them as evidence. If `begin_file_release` answers false:
-    ///    stop and leave the row.
+    ///    `keep_files` is true, the holders alive now decide
+    ///    (`fetch_held_file_ids`: open reports and Take It Down holds): a
+    ///    held file is hidden (`hide_attachments`: deleted and reported), so
+    ///    it stops being served but the deletion job keeps it as evidence;
+    ///    any other file is only marked deleted, which leaves `reported` as
+    ///    it is; then the holders are read again and a hidden file no longer
+    ///    held is released (`release_attachment_hold`). A failed holder read
+    ///    stops the run and leaves the row, with nothing released. If
+    ///    `begin_file_release` answers false: stop and leave the row.
     /// 5. Remove the message's mentions and unreads, in the order
     ///    `crond/src/tasks/history_wipes.rs` uses.
     /// 6. `Message::delete_keeping_files` (the files were handled in 4).
@@ -62,11 +67,16 @@ auto_derived!(
         /// taken again, so a run that crashed after claiming is retried
         #[serde(skip_serializing_if = "Option::is_none", default)]
         pub claimed_at: Option<Timestamp>,
-        /// Set by a report (`hold_message_expiry`): the message is still
-        /// deleted on schedule, so the sender does not learn of the report,
-        /// but its files are hidden and kept for the report's evidence.
-        /// Nothing releases them yet: like every reported file, they stay
-        /// stored until `release_attachment_hold` is called for them
+        /// Set by a report (`hold_message_expiry`); nothing clears it. The
+        /// message is still deleted on schedule, so the sender does not
+        /// learn of the report. The flag sends the task down the held file
+        /// path, where the holders alive at expiry decide each file: one an
+        /// open report or a Take It Down request still holds is hidden and
+        /// kept (and released by the report review when its last holder
+        /// closes); one no holder holds any more (the report was closed
+        /// before the expiry) is only marked deleted, so the file deletion
+        /// task takes it. It is also the claim fence: a hold voids a claim
+        /// in progress, and `begin_file_release` refuses a held row
         #[serde(skip_serializing_if = "crate::if_false", default)]
         pub keep_files: bool,
     }

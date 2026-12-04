@@ -1,9 +1,10 @@
 use std::collections::HashSet;
 
+use iso8601_timestamp::Timestamp;
 use revolt_models::v0::ReportStatusString;
 use revolt_result::Result;
 
-use crate::Report;
+use crate::{Database, Report};
 
 #[cfg(feature = "mongodb")]
 mod mongodb;
@@ -28,6 +29,35 @@ pub trait AbstractReport: Sync + Send {
     /// cannot be read fails the call rather than being skipped, so a hold is
     /// never released on a partial answer.
     async fn fetch_open_report_file_ids(&self) -> Result<HashSet<String>>;
+
+    /// Ids of every file embedded in a snapshot of one report, whatever its
+    /// status: the files the report holds while it is open, found the same
+    /// way as [`Self::fetch_open_report_file_ids`]. An unknown report, or
+    /// one without snapshots, gives an empty set. A row that cannot be read
+    /// fails the call.
+    async fn fetch_report_file_ids(&self, report_id: &str) -> Result<HashSet<String>>;
+}
+
+/// Ids of every file something still holds as evidence: a file embedded in
+/// a snapshot of an open (`Created`) report
+/// ([`AbstractReport::fetch_open_report_file_ids`]), or a file on the
+/// `held_files` of any Take It Down request, whatever its status (a removal
+/// holds its files until its hold ends, after the request has left the open
+/// statuses).
+///
+/// The one definition of "held" shared by the report review (releasing a
+/// closed report's files) and the timed-message expiry task (hiding or
+/// deleting an expired message's files). Either read failing fails the
+/// call, so a caller never releases a file on a partial answer.
+pub async fn fetch_held_file_ids(db: &Database) -> Result<HashSet<String>> {
+    let mut held = db.fetch_open_report_file_ids().await?;
+    for request in db
+        .fetch_recent_takedown_requests(Timestamp::UNIX_EPOCH)
+        .await?
+    {
+        held.extend(request.held_files.into_iter().map(|file| file.id));
+    }
+    Ok(held)
 }
 
 /// Collect the id of every file embedded anywhere in `value`.
@@ -316,6 +346,241 @@ mod tests {
             assert_eq!(
                 db.fetch_open_report_file_ids().await.unwrap(),
                 set(&["01REJECTEDATTACH0000000001"])
+            );
+        });
+    }
+
+    /// One report's files, whatever its status, and never another report's.
+    ///
+    /// Control: the report id filter dropped from either driver -> the
+    /// other report's files come back too.
+    #[tokio::test]
+    async fn report_file_ids_are_one_reports_whatever_its_status() {
+        database_test!(|db| async move {
+            let open = "01OPENREPORT00000000000011";
+            let resolved = "01RESOLVEDREPORT0000000011";
+            let bare = "01OPENREPORT00000000000012";
+
+            db.insert_report(&report(open, ReportStatus::Created {}))
+                .await
+                .unwrap();
+            db.insert_report(&report(
+                resolved,
+                ReportStatus::Resolved {
+                    closed_at: Some(Timestamp::now_utc()),
+                },
+            ))
+            .await
+            .unwrap();
+            db.insert_report(&report(bare, ReportStatus::Created {}))
+                .await
+                .unwrap();
+
+            // Nothing stored yet
+            assert!(db.fetch_report_file_ids(open).await.unwrap().is_empty());
+
+            let user = User {
+                id: "01REPORTED0000000000000011".to_string(),
+                username: "reported".to_string(),
+                discriminator: "0001".to_string(),
+                avatar: Some(file("01OPENAVATAR00000000000011", "avatars")),
+                ..Default::default()
+            };
+            let snapshots = [
+                message_snapshot(
+                    "01SNAPSHOT0000000000000011",
+                    open,
+                    message(
+                        "01SNAPMESSAGE0000000000012",
+                        &["01OPENATTACH00000000000011"],
+                        &["01OPENFORWARD0000000000011"],
+                    ),
+                    vec![message(
+                        "01SNAPMESSAGE0000000000011",
+                        &["01OPENCONTEXT0000000000011"],
+                        &[],
+                    )],
+                ),
+                Snapshot {
+                    id: "01SNAPSHOT0000000000000012".to_string(),
+                    report_id: open.to_string(),
+                    content: SnapshotContent::User(user),
+                },
+                message_snapshot(
+                    "01SNAPSHOT0000000000000013",
+                    resolved,
+                    message(
+                        "01SNAPMESSAGE0000000000013",
+                        &["01RESOLVEDATTACH0000000011", "01SHAREDATTACH000000000011"],
+                        &[],
+                    ),
+                    vec![],
+                ),
+                // A snapshot whose report row is missing still answers for
+                // its own id
+                message_snapshot(
+                    "01SNAPSHOT0000000000000014",
+                    "01NOSUCHREPORT000000000011",
+                    message(
+                        "01SNAPMESSAGE0000000000014",
+                        &["01ORPHANATTACH000000000011"],
+                        &[],
+                    ),
+                    vec![],
+                ),
+            ];
+            for row in &snapshots {
+                db.insert_snapshot(row).await.unwrap();
+            }
+
+            assert_eq!(
+                db.fetch_report_file_ids(open).await.unwrap(),
+                set(&[
+                    "01OPENATTACH00000000000011",
+                    "01OPENFORWARD0000000000011",
+                    "01OPENCONTEXT0000000000011",
+                    "01OPENAVATAR00000000000011",
+                ])
+            );
+
+            // A closed report still answers for its files
+            assert_eq!(
+                db.fetch_report_file_ids(resolved).await.unwrap(),
+                set(&["01RESOLVEDATTACH0000000011", "01SHAREDATTACH000000000011"])
+            );
+            assert_eq!(
+                db.fetch_report_file_ids("01NOSUCHREPORT000000000011")
+                    .await
+                    .unwrap(),
+                set(&["01ORPHANATTACH000000000011"])
+            );
+
+            // No snapshots, or no such report at all: nothing
+            assert!(db.fetch_report_file_ids(bare).await.unwrap().is_empty());
+            assert!(db
+                .fetch_report_file_ids("01UNKNOWNREPORT00000000011")
+                .await
+                .unwrap()
+                .is_empty());
+        });
+    }
+
+    /// A Take It Down request in `status` holding `files`
+    fn takedown(id: &str, status: crate::TakedownStatus, files: &[&str]) -> crate::TakedownRequest {
+        let now = Timestamp::now_utc();
+        crate::TakedownRequest {
+            id: id.to_string(),
+            status,
+            source: crate::TakedownSource::Web,
+            received_at: now,
+            deadline_at: now + iso8601_timestamp::Duration::hours(48),
+            sealed: "sealed".to_string(),
+            contact_fp: "fp".to_string(),
+            status_token_hash: "hash".to_string(),
+            locations: vec![],
+            minor_claimed: false,
+            resolved: true,
+            targets: vec![],
+            linked_request_ids: vec![],
+            held_files: files
+                .iter()
+                .map(|id| crate::HeldFile {
+                    id: id.to_string(),
+                    was_deleted: false,
+                    was_reported: false,
+                })
+                .collect(),
+            auto_hidden_file_ids: vec![],
+            hold_until: Some(now + iso8601_timestamp::Duration::days(30)),
+            child_safety: false,
+            bad_faith: false,
+            throttled: false,
+            decline_reason: None,
+            first_opened_at: None,
+            removed_at: None,
+            closed_at: None,
+            requester_purged: false,
+            reviewer_note: None,
+            revision: 0,
+            markers: vec![],
+        }
+    }
+
+    /// The shared "held" set: open reports' snapshot files plus every Take
+    /// It Down request's `held_files`, whatever the request's status; a
+    /// closed report's files are not in it.
+    ///
+    /// Controls: the takedown part dropped -> the request files are
+    /// missing; the open-report part dropped -> the report files are
+    /// missing.
+    #[tokio::test]
+    async fn held_file_ids_are_open_reports_and_takedown_holds() {
+        database_test!(|db| async move {
+            assert!(super::fetch_held_file_ids(&db).await.unwrap().is_empty());
+
+            let open = "01OPENREPORT00000000000021";
+            let resolved = "01RESOLVEDREPORT0000000021";
+            db.insert_report(&report(open, ReportStatus::Created {}))
+                .await
+                .unwrap();
+            db.insert_report(&report(
+                resolved,
+                ReportStatus::Resolved {
+                    closed_at: Some(Timestamp::now_utc()),
+                },
+            ))
+            .await
+            .unwrap();
+            for row in [
+                message_snapshot(
+                    "01SNAPSHOT0000000000000021",
+                    open,
+                    message(
+                        "01SNAPMESSAGE0000000000021",
+                        &["01OPENATTACH00000000000021"],
+                        &["01OPENFORWARD0000000000021"],
+                    ),
+                    vec![],
+                ),
+                message_snapshot(
+                    "01SNAPSHOT0000000000000022",
+                    resolved,
+                    message(
+                        "01SNAPMESSAGE0000000000022",
+                        &["01RESOLVEDATTACH0000000021"],
+                        &[],
+                    ),
+                    vec![],
+                ),
+            ] {
+                db.insert_snapshot(&row).await.unwrap();
+            }
+
+            for request in [
+                takedown(
+                    "01TAKEDOWN0000000000000021",
+                    crate::TakedownStatus::UnderReview,
+                    &["01TAKEDOWNHELD000000000021"],
+                ),
+                // A removal still holds its files after leaving the open
+                // statuses
+                takedown(
+                    "01TAKEDOWN0000000000000022",
+                    crate::TakedownStatus::Removed,
+                    &["01TAKEDOWNHELD000000000022"],
+                ),
+            ] {
+                db.insert_takedown_request(&request).await.unwrap();
+            }
+
+            assert_eq!(
+                super::fetch_held_file_ids(&db).await.unwrap(),
+                set(&[
+                    "01OPENATTACH00000000000021",
+                    "01OPENFORWARD0000000000021",
+                    "01TAKEDOWNHELD000000000021",
+                    "01TAKEDOWNHELD000000000022",
+                ])
             );
         });
     }

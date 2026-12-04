@@ -141,7 +141,9 @@ impl Report {
             kept.push(message_id.clone());
         }
 
-        // Mark all the attachments as reported so the evidence is kept
+        // Mark all the attachments as reported so the evidence is kept. The
+        // list is kept to mark them again once the report is stored (below).
+        let reported_files = files.clone();
         for file in files {
             db.mark_attachment_as_reported(&file).await?;
         }
@@ -181,6 +183,21 @@ impl Report {
         };
 
         db.insert_report(&report).await?;
+
+        // Mark the files again now the report is stored. Until the insert no
+        // holder read (`fetch_held_file_ids`) sees this report, so a report
+        // closing (or a timed message expiring) in that gap can clear the
+        // first mark; from here on they see this report as a holder. A
+        // failure is logged and does not fail the filing: the report is
+        // stored and the first mark stands unless that race happened.
+        for file in &reported_files {
+            if let Err(error) = db.mark_attachment_as_reported(file).await {
+                warn!(
+                    "System report {}: marking file {file} reported again failed: {:?} at {}",
+                    report.id, error.error_type, error.location
+                );
+            }
+        }
 
         // Same "global" topic as user-filed reports: only privileged
         // (moderator) sessions subscribe to it in bonfire
@@ -482,5 +499,34 @@ mod tests {
             assert_eq!(message_ids, vec![live.id.as_str()], "{snapshots:?}");
             assert_eq!(snapshots.len(), 2, "the user and the live message");
         });
+    }
+
+    /// The files are marked reported before the report is stored and again
+    /// after it, before the event. A test cannot race the gap between the
+    /// first mark and the insert, so the order is pinned on the source.
+    ///
+    /// Control: the second mark removed -> red.
+    #[test]
+    fn create_system_marks_the_files_again_once_the_report_is_stored() {
+        const SOURCE: &str = include_str!("model.rs");
+        let start = SOURCE
+            .find("pub async fn create_system(")
+            .expect("create_system");
+        let end = SOURCE.find("#[cfg(test)]").expect("the tests");
+        let body = &SOURCE[start..end];
+
+        let at = |needle: &str| body.find(needle).expect(needle);
+        assert!(body.contains("let reported_files = files.clone();"));
+        let first = at("db.mark_attachment_as_reported(&file).await?;");
+        let insert = at("db.insert_report(&report).await?;");
+        let again_loop = at("for file in &reported_files {");
+        let again = at("db.mark_attachment_as_reported(file).await");
+        let event = at("EventV1::ReportCreate");
+        assert!(first < insert, "first mark before the insert");
+        assert!(
+            insert < again_loop && again_loop < again,
+            "marked again after the insert"
+        );
+        assert!(again < event, "and before the event");
     }
 }
