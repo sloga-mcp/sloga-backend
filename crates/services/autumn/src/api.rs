@@ -109,7 +109,12 @@ pub async fn router() -> Router<AppState> {
                 .options(options)
                 .layer(DefaultBodyLimit::max(crate::e2ee::E2EE_BLOB_BODY_LIMIT)),
         )
-        .route("/e2ee/:blob_id", get(crate::e2ee::fetch_blob))
+        .route(
+            "/e2ee/:blob_id",
+            get(crate::e2ee::fetch_blob)
+                .delete(crate::e2ee::delete_blob)
+                .options(options),
+        )
         // Protected channel blobs: the literal `protected` and `blobs`
         // segments win over the tag routes below. The upload carries its own
         // body limit, one blob plus multipart slack.

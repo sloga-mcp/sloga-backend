@@ -703,6 +703,8 @@ mod tests {
             created_at: at(0),
             last_seen_at: at(last_seen),
             last_session_id: session_id.to_string(),
+            features: 0,
+            features_signature: None,
         }
     }
 

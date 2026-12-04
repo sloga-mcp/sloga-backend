@@ -64,6 +64,7 @@ async fn main() -> Result<(), std::io::Error> {
             upload::abort_upload,
             e2ee::upload_blob,
             e2ee::fetch_blob,
+            e2ee::delete_blob,
             protected_blobs::upload_protected_blob,
             protected_blobs::fetch_protected_blob
         ),

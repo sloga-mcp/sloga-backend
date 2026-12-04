@@ -72,6 +72,8 @@ pub(crate) fn make_device(user_id: &str) -> TestDevice {
             created_at: Timestamp::now_utc(),
             last_seen_at: Timestamp::now_utc(),
             last_session_id: "session0".to_string(),
+            features: 0,
+            features_signature: None,
         },
         signing_key,
     }
@@ -186,6 +188,224 @@ fn signature_verification_fails_closed() {
     let mut tampered = otk.clone();
     tampered.key = STANDARD_NO_PAD.encode(random_bytes::<32>());
     assert!(tampered.verify(&device.identity).is_err());
+}
+
+/// The canonical features payload, byte for byte (the native core pins the
+/// same string): a drift on either side refuses every features value
+#[test]
+fn features_payload_is_pinned() {
+    assert_eq!(
+        crate::E2EE_SIGN_CONTEXT_FEATURES.as_bytes(),
+        b"sloga:e2ee:features:v1"
+    );
+    assert_eq!(
+        E2EEIdentity::features_payload(1, "0123456789abcdef0123456789abcdef", "EDb64", 3)
+            .as_bytes(),
+        b"sloga:e2ee:features:v1\n1\n0123456789abcdef0123456789abcdef\nEDb64\n3"
+    );
+    assert_eq!(
+        E2EEIdentity::features_payload(-1, "d", "e", u32::MAX).as_bytes(),
+        b"sloga:e2ee:features:v1\n-1\nd\ne\n4294967295"
+    );
+}
+
+/// Sign `features` with the device's key and set both on its identity
+fn set_features(device: &mut TestDevice, features: u32) {
+    let payload = E2EEIdentity::features_payload(
+        device.identity.protocol_version,
+        &device.identity.device_id,
+        &device.identity.ed25519_key,
+        features,
+    );
+    device.identity.features = features;
+    device.identity.features_signature =
+        Some(STANDARD_NO_PAD.encode(device.signing_key.sign(payload.as_bytes()).to_bytes()));
+}
+
+#[test]
+fn features_verification_fails_closed() {
+    let mut device = make_device("user");
+    set_features(&mut device, 3);
+    device.identity.verify().expect("signed features verify");
+
+    // Signed by another device (over its own id and key)
+    let mut other = make_device("user");
+    set_features(&mut other, 3);
+
+    for (name, features, signature) in [
+        (
+            "another value",
+            1,
+            device.identity.features_signature.clone(),
+        ),
+        (
+            "another device",
+            3,
+            other.identity.features_signature.clone(),
+        ),
+        ("missing", 3, None),
+        ("empty", 3, Some(String::new())),
+        (
+            "random",
+            3,
+            Some(STANDARD_NO_PAD.encode(random_bytes::<64>())),
+        ),
+    ] {
+        let mut tampered = device.identity.clone();
+        tampered.features = features;
+        tampered.features_signature = signature;
+        assert!(tampered.verify().is_err(), "{name}");
+    }
+
+    // Nothing advertised, nothing to prove
+    let mut none = device.identity.clone();
+    none.features = 0;
+    none.features_signature = None;
+    none.verify().expect("no features verify");
+}
+
+/// Both drivers: features are stored and read back, kept by the writes that
+/// only touch the session bookkeeping (device claim, split), and reset by a
+/// replace without them
+#[tokio::test]
+async fn features_round_trip_keep_and_reset() {
+    database_test!(|db| async move {
+        for features in [1, 3, 0x8000_0000, u32::MAX] {
+            let mut device = make_device("user_features");
+            set_features(&mut device, features);
+            let identity = &device.identity;
+            let device_id = identity.device_id.as_str();
+            db.insert_e2ee_identity(identity).await.unwrap();
+
+            for step in ["insert", "claim", "unbind"] {
+                match step {
+                    "claim" => db
+                        .update_e2ee_identity_session(
+                            "user_features",
+                            device_id,
+                            "session_new",
+                            Timestamp::now_utc(),
+                        )
+                        .await
+                        .unwrap(),
+                    "unbind" => assert!(E2EEIdentity::unbind_session_if(
+                        &db,
+                        "user_features",
+                        device_id,
+                        "session_new"
+                    )
+                    .await
+                    .unwrap()),
+                    _ => {}
+                }
+
+                let row = db
+                    .fetch_e2ee_identity("user_features", device_id)
+                    .await
+                    .unwrap();
+                let listed = db.fetch_e2ee_identities("user_features").await.unwrap();
+                let listed = listed
+                    .into_iter()
+                    .find(|row| row.device_id == device_id)
+                    .expect("listed");
+                for row in [row, listed] {
+                    assert_eq!(row.features, features, "{step}");
+                    assert_eq!(
+                        row.features_signature, identity.features_signature,
+                        "{step}"
+                    );
+                    row.verify().expect("the row verifies");
+                }
+            }
+
+            // A republish with another value, then one without
+            let mut changed = identity.clone();
+            changed.features = 2;
+            changed.features_signature = Some("c2ln".to_string());
+            db.replace_e2ee_identity(&changed).await.unwrap();
+            let row = db
+                .fetch_e2ee_identity("user_features", device_id)
+                .await
+                .unwrap();
+            assert_eq!(row.features, 2);
+            assert_eq!(row.features_signature.as_deref(), Some("c2ln"));
+
+            changed.features = 0;
+            changed.features_signature = None;
+            db.replace_e2ee_identity(&changed).await.unwrap();
+            let row = db
+                .fetch_e2ee_identity("user_features", device_id)
+                .await
+                .unwrap();
+            assert_eq!(row.features, 0);
+            assert_eq!(row.features_signature, None);
+
+            #[cfg(feature = "mongodb")]
+            if let Database::MongoDb(mongo) = &db {
+                let raw = mongo
+                    .col::<bson::Document>("e2ee_identity")
+                    .find_one(bson::doc! { "_id": &changed.id })
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert!(!raw.contains_key("features"), "{raw}");
+                assert!(!raw.contains_key("features_signature"), "{raw}");
+            }
+        }
+    });
+}
+
+/// A row written before the fields existed reads as no features and still
+/// verifies; a row without features is written without the keys
+#[tokio::test]
+async fn features_absent_from_an_old_row() {
+    let identity = make_device("user_old").identity;
+    let json = serde_json::to_value(&identity).unwrap();
+    for key in ["features", "features_signature"] {
+        assert!(json.get(key).is_none(), "{key}: {json}");
+    }
+    let parsed: E2EEIdentity = serde_json::from_value(json).expect("an old row parses");
+    assert_eq!(parsed.features, 0);
+    assert_eq!(parsed.features_signature, None);
+    parsed.verify().expect("an old row verifies");
+
+    database_test!(|db| async move {
+        let identity = make_device("user_old").identity;
+        match &db {
+            Database::Reference(_) => db.insert_e2ee_identity(&identity).await.unwrap(),
+            #[cfg(feature = "mongodb")]
+            Database::MongoDb(mongo) => {
+                // The document as the previous build wrote it
+                let mut row = bson::to_document(&identity).unwrap();
+                row.remove("features");
+                row.remove("features_signature");
+                mongo
+                    .col::<bson::Document>("e2ee_identity")
+                    .insert_one(row)
+                    .await
+                    .unwrap();
+            }
+        }
+
+        let row = db
+            .fetch_e2ee_identity("user_old", &identity.device_id)
+            .await
+            .unwrap();
+        assert_eq!(row.features, 0);
+        assert_eq!(row.features_signature, None);
+
+        // The next publish of the same device sets them in place
+        let mut upgraded = row.clone();
+        upgraded.features = 3;
+        upgraded.features_signature = Some("c2ln".to_string());
+        db.replace_e2ee_identity(&upgraded).await.unwrap();
+        let row = db
+            .fetch_e2ee_identity("user_old", &identity.device_id)
+            .await
+            .unwrap();
+        assert_eq!(row.features, 3);
+        assert_eq!(row.features_signature.as_deref(), Some("c2ln"));
+    });
 }
 
 #[test]

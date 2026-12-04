@@ -40,6 +40,10 @@ fn check_signed_key(key: &v0::E2EESignedKey) -> Result<()> {
 /// device id removed with `DELETE /e2ee/keys/{device}` cannot be published
 /// again.
 ///
+/// `features` is set by every publish, first or not: a publish without it
+/// resets the stored value to 0. A non-zero value needs
+/// `features_signature` by the device identity key.
+///
 /// All signatures are verified server-side as a hygiene check; clients MUST
 /// still verify them on fetch — the server is outside the trust boundary.
 #[openapi(tag = "E2EE")]
@@ -96,6 +100,20 @@ pub async fn publish_keys(
         }
     }
 
+    // Set by every publish: absent features store as 0, which carries no
+    // signature (one sent with 0 is ignored). `identity.verify()` checks it
+    let (features, features_signature) = match (data.features, data.features_signature) {
+        (0, _) => (0, None),
+        (features, Some(signature)) if signature.len() <= MAX_SIGNATURE_LENGTH => {
+            (features, Some(signature))
+        }
+        _ => {
+            return Err(create_error!(FailedValidation {
+                error: "invalid features signature".to_string()
+            }))
+        }
+    };
+
     let existing = db.fetch_e2ee_identity(&user.id, &data.device_id).await.ok();
 
     let mut identity = E2EEIdentity {
@@ -113,10 +131,12 @@ pub async fn publish_keys(
         created_at: Timestamp::now_utc(),
         last_seen_at: Timestamp::now_utc(),
         last_session_id: session.id.clone(),
+        features,
+        features_signature,
     };
 
-    // Verify the identity self-signature and fallback-key signature;
-    // fails closed on any structural or signature error
+    // Verify the identity self-signature, fallback-key signature and
+    // features signature; fails closed on any structural or signature error
     identity.verify()?;
 
     let one_time_keys: Vec<E2EEOneTimeKey> = data
