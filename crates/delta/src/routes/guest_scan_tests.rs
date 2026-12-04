@@ -21,6 +21,14 @@
 //! parent's permissions inside a thread. A route that fetches the parent by
 //! hand is not seen by this rule (see `thread_rule` for its limits).
 //!
+//! Under the guards sit three layers that hand over a session without
+//! refusing a guest, each safe only because of the few files that use it:
+//! the `RawSession` lookup guard, the `fetch_session_by_token` call beneath
+//! it, and the writing of a session row. `RAW_SESSION_HOME`,
+//! `SESSION_LOOKUP_HOME` and `SESSION_MINT_HOME` list those files, over
+//! every crate, and fail the same two ways: on a file that uses the layer
+//! without a row, and on a row whose file no longer does.
+//!
 //! `GUEST_ROUTES` is EMPTY for now: guest access ships switched off and no
 //! route is open to a guest yet. The first routes are opened by the slice
 //! that adds guest creation.
@@ -150,8 +158,8 @@ fn thread_problem(file: &str, source: &str) -> Option<String> {
 }
 
 /// Every non-test `.rs` file under `root`, relative and `/`-separated, with
-/// whether it names the guard
-fn source_files(root: &Path) -> BTreeMap<String, bool> {
+/// what `uses` makes of its source
+fn source_files(root: &Path, uses: fn(&str) -> bool) -> BTreeMap<String, bool> {
     let mut found = BTreeMap::new();
     let mut pending = vec![root.to_path_buf()];
 
@@ -186,7 +194,7 @@ fn source_files(root: &Path) -> BTreeMap<String, bool> {
 
             let source = std::fs::read_to_string(&path)
                 .unwrap_or_else(|error| panic!("read {}: {}", path.display(), error));
-            found.insert(relative, uses_guard(&source));
+            found.insert(relative, uses(&source));
         }
     }
 
@@ -239,9 +247,309 @@ fn bad_rows(files: &BTreeMap<String, bool>, table: &[(&str, &str)], name: &str) 
     found
 }
 
-/// The route files, relative to the routes directory
+/// The lookup guard under `Session`, `User` and `Account`: the session a
+/// request's token belongs to, a guest's included. A use, an import, an
+/// alias and a qualified path all contain the name.
+const RAW_SESSION: &str = "RawSession";
+
+/// The database call under every guard, which returns a guest session like
+/// any other. Matched on code with every whitespace character removed.
+const LOOKS_UP_SESSION: &str = "fetch_session_by_token(";
+
+/// The database call that writes a session row, matched the same way
+const SAVES_SESSION: &str = "save_session(";
+
+/// How a struct literal of a type called `Session` starts, matched the same
+/// way
+const SESSION_LITERAL: &str = "Session{";
+
+/// The field the stored session has and the API session does not; see
+/// `builds_session`
+const SESSION_ONLY_FIELD: &str = "guest";
+
+/// The files that name `RawSession`, relative to `crates/`, each with why a
+/// guest session is safe there
+const RAW_SESSION_HOME: &[(&str, &str)] = &[
+    (
+        "core/database/src/models/sessions/rocket.rs",
+        "defines it, and builds the `Session` guard on it, which refuses a guest session",
+    ),
+    (
+        "core/database/src/models/sessions/mod.rs",
+        "exports it from the database crate",
+    ),
+    (
+        "core/database/src/models/users/guest_guard.rs",
+        "the `GuestOrUser` guard: loads the user and applies the guest rules itself",
+    ),
+    (
+        "core/ratelimits/src/rocket.rs",
+        "the rate limiter: reads the session id to pick a bucket, and nothing else",
+    ),
+];
+
+/// The files that contain `fetch_session_by_token(`, relative to `crates/`,
+/// each with why a guest session is safe there
+const SESSION_LOOKUP_HOME: &[(&str, &str)] = &[
+    (
+        "core/database/src/models/sessions/ops.rs",
+        "declares the call",
+    ),
+    (
+        "core/database/src/models/sessions/ops/mongodb.rs",
+        "the MongoDB driver's lookup",
+    ),
+    (
+        "core/database/src/models/sessions/ops/reference.rs",
+        "the reference driver's lookup",
+    ),
+    (
+        "core/database/src/models/sessions/rocket.rs",
+        "the one lookup behind `RawSession`; RAW_SESSION_HOME lists who may take that",
+    ),
+    (
+        "core/database/src/models/sessions/axum.rs",
+        "the axum `Session` guard: refuses a guest session right after the lookup",
+    ),
+    (
+        "core/database/src/models/users/axum.rs",
+        "the axum `User` guard: refuses a guest session, then a guest user",
+    ),
+    (
+        "core/database/src/models/users/model.rs",
+        "`User::from_token` (the events server): refuses a guest session, then a guest user",
+    ),
+];
+
+/// The files that build a `Session` or contain `save_session(`, relative to
+/// `crates/`, each with why no guest gets a session there
+const SESSION_MINT_HOME: &[(&str, &str)] = &[
+    (
+        "core/database/src/models/accounts/model.rs",
+        "`Account::create_session`, the one place a session is made: refuses a guest \
+         account and writes `guest: false`",
+    ),
+    (
+        "core/database/src/models/sessions/model.rs",
+        "`Session::save`: writes back a session the caller already holds, and builds none",
+    ),
+    (
+        "core/database/src/models/sessions/ops.rs",
+        "declares the call",
+    ),
+    (
+        "core/database/src/models/sessions/ops/mongodb.rs",
+        "the MongoDB driver's write",
+    ),
+    (
+        "core/database/src/models/sessions/ops/reference.rs",
+        "the reference driver's write",
+    ),
+];
+
+/// One of the layers under the guards that hand over a session without
+/// refusing a guest, as the messages describe it
+struct Layer {
+    /// The name of its table
+    table: &'static str,
+    /// What a file that uses it does, to follow "the file"
+    does: &'static str,
+    /// Why the files that use it are listed, and what to do instead
+    why: &'static str,
+}
+
+const RAW_SESSION_LAYER: Layer = Layer {
+    table: "RAW_SESSION_HOME",
+    does: "names `RawSession`",
+    why: "`RawSession` is the token lookup that accepts a guest session; the `Session`, \
+          `User` and `Account` guards are closed to guests only because they refuse one \
+          after it. Take `Session` or `User` instead",
+};
+
+const SESSION_LOOKUP_LAYER: Layer = Layer {
+    table: "SESSION_LOOKUP_HOME",
+    does: "calls `fetch_session_by_token`",
+    why: "The call returns a guest session like any other, so each caller has to refuse a \
+          guest itself, and one that forgets lets a guest token in. Go through a guard \
+          (`Session`, `User`) or `User::from_token` instead",
+};
+
+const SESSION_MINT_LAYER: Layer = Layer {
+    table: "SESSION_MINT_HOME",
+    does: "builds a `Session` or calls `save_session`",
+    why: "The `Session` and `Account` guards trust a session row without loading its user, \
+          which is safe only while every session is made by `Account::create_session`, \
+          which refuses a guest account. Call that instead; to change a session that \
+          exists, fetch it and call `Session::save`",
+};
+
+/// The code of `source`: comments and inline `#[cfg(test)]` modules cut,
+/// every whitespace character removed
+fn code_of(source: &str) -> String {
+    without_test_modules(&without_whitespace(&without_comments(source)))
+}
+
+/// Whether `source` names `RawSession` in code
+fn names_raw_session(source: &str) -> bool {
+    source.contains(RAW_SESSION) && code_of(source).contains(RAW_SESSION)
+}
+
+/// Whether `source` looks a session up by its token in code. The trait's
+/// declaration and the drivers' definitions of the call count as well.
+fn looks_up_session(source: &str) -> bool {
+    source.contains("fetch_session_by_token") && code_of(source).contains(LOOKS_UP_SESSION)
+}
+
+/// Whether `source` creates a session in code: it calls `save_session` (the
+/// trait's declaration and the drivers' definitions count as well), or it
+/// builds the stored session (see `builds_session`)
+fn mints_session(source: &str) -> bool {
+    // The plain search first, so the comment cutter only runs on the files
+    // that mention a session at all
+    if !source.contains("Session") && !source.contains("save_session") {
+        return false;
+    }
+
+    let code = code_of(source);
+    code.contains(SAVES_SESSION) || builds_session(&code)
+}
+
+/// Whether `code` (comments, whitespace and inline test modules cut) holds a
+/// struct literal of the stored session, `revolt_database::Session`.
+///
+/// Many things are called `Session`, and with the whitespace gone a keyword
+/// runs into the name, so `Session{` alone says little. An occurrence counts
+/// when all three hold:
+///
+/// 1. The name is `Session` on its own. The letters, digits and `_` right
+///    before it are read as one word, and that word must be empty or one of
+///    the keywords an expression can follow: `return`, `break`, `mut` (as in
+///    `&mut Session { .. }`). So `RawSession {`, `MFASession {` and
+///    `EventV1::DeleteSession {` are other names, and `struct Session {`,
+///    `impl Session {`, `impl X for Session {` and the pattern of
+///    `let Session { .. } = ..` or `if let Session { .. } = ..` are not
+///    literals.
+/// 2. It is not written `v0::Session {`, which is the API model.
+/// 3. Between its braces, at the top level, there is a field named `guest`
+///    (`guest: ..` or the shorthand `guest`), or the rest is filled in from
+///    another value (`..other`; the bare `..` of a pattern is not that). A
+///    literal has to name every field or fill the rest in, and only the
+///    stored session has that field. This is what tells it from the API
+///    model built as a bare `Session { .. }` where the two are converted,
+///    from an enum variant called `Session`, and from the body of a function
+///    that returns one (`-> Session { .. }`).
+///
+/// Known limits, because the scan is textual. Not seen: a session built as
+/// `Self { .. }` inside `impl Session`, under an alias (`use .. Session as
+/// S`), by a macro, or decoded from JSON or BSON, and a write to the
+/// `sessions` collection that does not go through `save_session`. Counted
+/// though it builds no session: a pattern that binds `guest` outside a `let`
+/// (a match arm, a function argument), and a literal of another type called
+/// `Session` that has a `guest` field or fills the rest in from another
+/// value. Those fail loudly and want a look.
+fn builds_session(code: &str) -> bool {
+    code.match_indices(SESSION_LITERAL).any(|(at, literal)| {
+        names_the_session_type(&code[..at]) && has_session_fields(&code[at + literal.len()..])
+    })
+}
+
+/// Rules 1 and 2 of `builds_session`, on the code before a `Session{`
+fn names_the_session_type(before: &str) -> bool {
+    let word_len: usize = before
+        .chars()
+        .rev()
+        .take_while(|c| c.is_alphanumeric() || *c == '_')
+        .map(char::len_utf8)
+        .sum();
+
+    match &before[before.len() - word_len..] {
+        "" => !before.ends_with("v0::"),
+        "return" | "break" | "mut" => true,
+        _ => false,
+    }
+}
+
+/// Rule 3 of `builds_session`, on the code after a `Session{`
+fn has_session_fields(body: &str) -> bool {
+    // The fields: what the top-level commas separate, up to the brace that
+    // closes the literal
+    let mut fields = vec![String::new()];
+    let mut depth = 0usize;
+    for c in body.chars() {
+        match c {
+            '{' | '(' | '[' => depth += 1,
+            '}' | ')' | ']' if depth == 0 => break,
+            '}' | ')' | ']' => depth -= 1,
+            ',' if depth == 0 => {
+                fields.push(String::new());
+                continue;
+            }
+            _ => {}
+        }
+        fields.last_mut().expect("never empty").push(c);
+    }
+
+    fields.iter().any(|field| {
+        let named = field
+            .strip_prefix(SESSION_ONLY_FIELD)
+            .is_some_and(|rest| rest.is_empty() || rest.starts_with(':'));
+        let filled_in = field.starts_with("..") && field.as_str() != "..";
+        named || filled_in
+    })
+}
+
+/// Everything wrong between one layer and its table: a file that uses the
+/// layer without a row, and every bad row (listed twice, no reason, file
+/// gone, or the file no longer uses the layer)
+fn layer_problems(
+    files: &BTreeMap<String, bool>,
+    table: &[(&str, &str)],
+    layer: &Layer,
+) -> Vec<String> {
+    let mut found = Vec::new();
+    let mut listed = BTreeSet::new();
+
+    for (file, reason) in table {
+        if !listed.insert(*file) {
+            found.push(format!("{}: listed in {} twice", file, layer.table));
+        }
+        if reason.trim().is_empty() {
+            found.push(format!("{}: {} row without a reason", file, layer.table));
+        }
+        match files.get(*file) {
+            None => found.push(format!(
+                "{}: {} row for a file that does not exist: drop it",
+                file, layer.table
+            )),
+            Some(false) => found.push(format!(
+                "{}: {} row, but the file no longer {}: drop it",
+                file, layer.table, layer.does
+            )),
+            Some(true) => {}
+        }
+    }
+
+    for (file, uses) in files {
+        if *uses && !listed.contains(file.as_str()) {
+            found.push(format!(
+                "{}: {} but has no row in {}. {}. Adding a row is a security decision, not a \
+                 way to make this test pass: a guest session reaches whatever is listed, so \
+                 the file has to be reviewed for what it does with one",
+                file, layer.does, layer.table, layer.why
+            ));
+        }
+    }
+
+    found
+}
+
+/// The route files, relative to the routes directory, with whether each
+/// names the guard
 fn route_files() -> BTreeMap<String, bool> {
-    let files = source_files(Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/src/routes")));
+    let files = source_files(
+        Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/src/routes")),
+        uses_guard,
+    );
 
     // The scan reads the real tree
     for file in ["users/fetch_self.rs", "channels/message_send.rs", "mod.rs"] {
@@ -256,9 +564,16 @@ fn route_files() -> BTreeMap<String, bool> {
     files
 }
 
-/// Every source file of the workspace's crates, relative to `crates/`
+/// Every source file of the workspace's crates, relative to `crates/`, with
+/// whether it names the guard
 fn workspace_files() -> BTreeMap<String, bool> {
-    let files = source_files(Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/..")));
+    workspace_files_where(uses_guard)
+}
+
+/// Every source file of the workspace's crates, relative to `crates/`, with
+/// what `uses` makes of its source
+fn workspace_files_where(uses: fn(&str) -> bool) -> BTreeMap<String, bool> {
+    let files = source_files(Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/..")), uses);
 
     // The scan reads the real tree: this crate, the crate that owns the
     // guards, and the other service that mounts Rocket routes
@@ -358,6 +673,55 @@ fn nothing_outside_the_route_files_names_the_guest_guard() {
     let mut found = unlisted(&outside, GUARD_HOME, "GUARD_HOME");
     found.extend(bad_rows(&outside, GUARD_HOME, "GUARD_HOME"));
     assert!(found.is_empty(), "Guest guard scan:\n{}", found.join("\n"));
+}
+
+#[test]
+fn only_the_listed_files_name_the_raw_session_lookup() {
+    let files = workspace_files_where(names_raw_session);
+    let found = layer_problems(&files, RAW_SESSION_HOME, &RAW_SESSION_LAYER);
+    assert!(found.is_empty(), "Raw session scan:\n{}", found.join("\n"));
+}
+
+#[test]
+fn only_the_listed_files_look_a_session_up_by_token() {
+    let files = workspace_files_where(looks_up_session);
+    let found = layer_problems(&files, SESSION_LOOKUP_HOME, &SESSION_LOOKUP_LAYER);
+    assert!(found.is_empty(), "Session lookup scan:\n{}", found.join("\n"));
+}
+
+#[test]
+fn only_the_listed_files_create_a_session() {
+    let files = workspace_files_where(mints_session);
+    let found = layer_problems(&files, SESSION_MINT_HOME, &SESSION_MINT_LAYER);
+    assert!(found.is_empty(), "Session creation scan:\n{}", found.join("\n"));
+
+    // A renamed call makes a row go stale, which fails above. The literal
+    // half of the rule has nothing like that: `save_session` alone keeps the
+    // one row with a literal alive. So pin what that half leans on: the
+    // stored session has the field, the API session does not, and the one
+    // real literal is seen as one.
+    let code = |file: &str| -> String {
+        let path = Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/..")).join(file);
+        let source = std::fs::read_to_string(&path)
+            .unwrap_or_else(|error| panic!("read {}: {}", path.display(), error));
+        code_of(&source)
+    };
+    let stored = code("core/database/src/models/sessions/model.rs");
+    assert!(
+        stored.contains("pubstructSession{") && stored.contains("pubguest:bool,"),
+        "the stored session no longer has a `{}: bool` field: was it renamed?",
+        SESSION_ONLY_FIELD
+    );
+    assert!(
+        !code("core/models/src/v0/sessions.rs").contains("pubguest:"),
+        "the API session has a `{}` field as well now, so the field no longer tells the \
+         stored session from it: `builds_session` needs another way",
+        SESSION_ONLY_FIELD
+    );
+    assert!(
+        builds_session(&code("core/database/src/models/accounts/model.rs")),
+        "the literal in `Account::create_session` is no longer seen as one"
+    );
 }
 
 #[test]
@@ -618,5 +982,235 @@ fn thread_scan_wants_the_refusal_before_the_parent_is_resolved() {
     }
     for sample in [first, no_parent, closed] {
         assert_eq!(thread_problem("channels/open.rs", sample), None);
+    }
+}
+
+#[test]
+fn session_layer_scans_see_code_and_nowhere_else() {
+    // `RawSession` as a route argument split over lines the way rustfmt may
+    // leave it, under a qualified path, under an alias, and in a guard call
+    for uses in [
+        "pub async fn fetch(\n    session:\n        RawSession,\n) -> Result<()> { Ok(()) }\n",
+        "pub async fn fetch(session: revolt_database::RawSession) -> Result<()> { Ok(()) }\n",
+        "use revolt_database::RawSession as AnySession;\n",
+        "let session = request.guard::<RawSession>().await;\n",
+    ] {
+        assert!(names_raw_session(uses), "{}", uses);
+    }
+    // Comments, inline test modules and other names do not count
+    for quiet in [
+        concat!(
+            "/// Takes `Session`, not `RawSession`.\n",
+            "pub async fn fetch(session: Session) -> Result<()> {\n",
+            "    // session: RawSession\n",
+            "    /* session: RawSession */\n",
+            "    Ok(())\n",
+            "}\n",
+            "#[cfg(test)]\n",
+            "mod tests {\n",
+            "    use revolt_database::RawSession;\n",
+            "    fn f(_session: RawSession) {}\n",
+            "}\n",
+        ),
+        "pub async fn fetch(session: Session, raw: Raw, other: Raw_Session) -> Result<()> { Ok(()) }\n",
+    ] {
+        assert!(!names_raw_session(quiet), "{}", quiet);
+    }
+
+    // The lookup, called over several lines, and declared
+    for uses in [
+        "let session = db\n    .fetch_session_by_token(token)\n    .await?;\n",
+        "async fn fetch_session_by_token(&self, token: &str) -> Result<Session>;\n",
+    ] {
+        assert!(looks_up_session(uses), "{}", uses);
+    }
+    // Comments, inline test modules and the other lookups (by id, by user,
+    // a bot's token) do not count
+    for quiet in [
+        concat!(
+            "// db.fetch_session_by_token(token).await?;\n",
+            "/* db.fetch_session_by_token(token).await?; */\n",
+            "fn f() {}\n",
+            "#[cfg(test)]\n",
+            "mod tests {\n",
+            "    async fn g(db: &Database) { db.fetch_session_by_token(\"t\").await.unwrap(); }\n",
+            "}\n",
+        ),
+        "db.fetch_session(id).await?; db.fetch_sessions(user).await?; db.fetch_bot_by_token(token).await?;\n",
+    ] {
+        assert!(!looks_up_session(quiet), "{}", quiet);
+    }
+
+    // A session row written (called and declared), and a session built
+    for uses in [
+        "db\n    .save_session(&session)\n    .await?;\n",
+        "async fn save_session(&self, session: &Session) -> Result<()>;\n",
+        "let session = Session {\n    id,\n    token,\n    guest: false,\n};\n",
+    ] {
+        assert!(mints_session(uses), "{}", uses);
+    }
+    // Comments, inline test modules and the other writes (another model, a
+    // delete, a session saved through its own method) do not count
+    for quiet in [
+        concat!(
+            "// let session = Session { id, token, guest: false };\n",
+            "/* db.save_session(&session).await?; */\n",
+            "fn f() {}\n",
+            "#[cfg(test)]\n",
+            "mod tests {\n",
+            "    async fn g(db: &Database) {\n",
+            "        let session = Session { id: \"a\".to_string(), guest: true };\n",
+            "        db.save_session(&session).await.unwrap();\n",
+            "    }\n",
+            "}\n",
+        ),
+        "db.save_user(&user).await?; db.delete_session(&id).await?; session.save(db).await?;\n",
+    ] {
+        assert!(!mints_session(quiet), "{}", quiet);
+    }
+
+    let files: BTreeMap<String, bool> = vec![
+        ("core/uses.rs", true),
+        ("core/listed.rs", true),
+        ("core/quiet.rs", false),
+        ("core/used_to.rs", false),
+    ]
+    .into_iter()
+    .map(|(file, uses)| (file.to_string(), uses))
+    .collect();
+
+    for layer in [
+        &RAW_SESSION_LAYER,
+        &SESSION_LOOKUP_LAYER,
+        &SESSION_MINT_LAYER,
+    ] {
+        // A file that uses the layer without a row: named, with why the
+        // table exists and what a row means
+        let found = layer_problems(&files, &[("core/listed.rs", "a real reason")], layer);
+        assert_eq!(found.len(), 1, "{:#?}", found);
+        let start = format!(
+            "core/uses.rs: {} but has no row in {}. {}. Adding a row is a security decision",
+            layer.does, layer.table, layer.why
+        );
+        assert!(found[0].starts_with(&start), "{:#?}", found);
+        assert!(
+            found[0].contains("a guest session reaches whatever is listed"),
+            "{:#?}",
+            found
+        );
+
+        // The empty table lists nothing, so both files that use the layer fail
+        assert_eq!(layer_problems(&files, &[], layer).len(), 2);
+
+        // Stale and malformed rows
+        let found = layer_problems(
+            &files,
+            &[
+                ("core/uses.rs", "a real reason"),
+                ("core/listed.rs", "a real reason"),
+                ("core/used_to.rs", "no longer uses the layer"),
+                ("core/gone.rs", "file removed"),
+                ("core/uses.rs", " "),
+            ],
+            layer,
+        );
+        let expected = [
+            format!(
+                "core/used_to.rs: {} row, but the file no longer {}: drop it",
+                layer.table, layer.does
+            ),
+            format!(
+                "core/gone.rs: {} row for a file that does not exist: drop it",
+                layer.table
+            ),
+            format!("core/uses.rs: {} row without a reason", layer.table),
+            format!("core/uses.rs: listed in {} twice", layer.table),
+        ];
+        assert_eq!(found.len(), expected.len(), "{:#?}", found);
+        for problem in &expected {
+            assert!(
+                found.contains(problem),
+                "`{}` not reported: {:#?}",
+                problem,
+                found
+            );
+        }
+
+        // Control: every file that uses the layer listed with a reason, and
+        // no stale row
+        let table = [
+            ("core/uses.rs", "a real reason"),
+            ("core/listed.rs", "a real reason"),
+        ];
+        assert!(layer_problems(&files, &table, layer).is_empty());
+    }
+}
+
+#[test]
+fn session_literal_rule_tells_a_session_from_its_look_alikes() {
+    let builds = |source: &str| builds_session(&code_of(source));
+
+    // The stored session, built: split over lines, with the field in
+    // shorthand, under a qualified path, filled in from another session,
+    // after a keyword, and with brackets nested ahead of the field
+    for literal in [
+        "let session = Session {\n    id,\n    token,\n    guest: false,\n};\n",
+        "Ok(Session { id, token, guest })\n",
+        "let session = crate::Session { guest: true, id, token };\n",
+        "let session = revolt_database::Session { id, token, guest: mark() };\n",
+        "let session = Session { token: fresh(), ..old };\n",
+        "return Session { id, token, guest: false };\n",
+        "store(&mut Session { id, token, guest: false });\n",
+        "let session = Session { id: make(a, b), origin: Some(Origin { a, b }), guest: false };\n",
+    ] {
+        assert!(builds(literal), "{}", literal);
+    }
+
+    for other in [
+        // Other names that end in `Session`
+        "let raw = RawSession { inner, guest: true };\n",
+        "let ticket = MFASession { id, guest: false };\n",
+        "let paid = CheckoutSession { id, ..other };\n",
+        "EventV1::DeleteSession { user_id, session_id, guest }.private(id).await;\n",
+        // The API model: qualified, and bare where the two are converted
+        "let api = v0::Session { id, token, name };\n",
+        "let api = v0::Session { id, ..other };\n",
+        concat!(
+            "impl From<crate::Session> for Session {\n",
+            "    fn from(value: crate::Session) -> Self {\n",
+            "        Session {\n",
+            "            id: value.id,\n",
+            "            token: value.token,\n",
+            "            name: value.name,\n",
+            "        }\n",
+            "    }\n",
+            "}\n",
+        ),
+        // The declaration and the impl blocks
+        "pub struct Session {\n    pub id: String,\n    pub guest: bool,\n}\n",
+        "impl Session {\n    fn marked(&self) -> bool { self.guest }\n}\n",
+        "impl<'r> FromRequest<'r> for Session {\n    type Error = Error;\n}\n",
+        // An enum variant called `Session`, declared and matched
+        concat!(
+            "enum MoveDelivery {\n",
+            "    Session {\n",
+            "        session_id: String,\n",
+            "        device_id: Option<String>,\n",
+            "    },\n",
+            "    Nobody,\n",
+            "}\n",
+        ),
+        "match delivery { MoveDelivery::Session { session_id, device_id } => 1, _ => 2 }\n",
+        // Patterns
+        "let Session { ref id, guest, .. } = session;\n",
+        "if let Session { guest, .. } = &session {}\n",
+        "match session { Session { ref id, .. } => id.len() }\n",
+        // A function that returns one
+        "fn load(guest: bool) -> Session {\n    fetch(guest)\n}\n",
+        // The field of a nested literal, and longer names that start alike
+        "let api = Session { id, inner: Inner { guest: true }, name };\n",
+        "let api = Session { id, guest_count: 2, guests, name };\n",
+    ] {
+        assert!(!builds(other), "{}", other);
     }
 }

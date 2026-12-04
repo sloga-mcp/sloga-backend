@@ -309,6 +309,12 @@ pub async fn edit(
             return Err(create_error!(InvalidOperation));
         }
 
+        // A guest never owns a server, whether its time has run out or not.
+        // This holds with guest access switched off for the deployment too.
+        if owner_user.is_guest() {
+            return Err(create_error!(GuestNotAllowed));
+        }
+
         server.owner = owner;
         partial.owner = Some(server.owner.clone());
     }
@@ -720,7 +726,7 @@ mod test {
     use crate::util::test::TestHarness;
     use revolt_database::{
         events::client::EventV1, AuditLogAction, AuditLogChange, AuditLogEntry, AuditValue, File,
-        MFATicket, Member, Metadata, PartialServer, PartialUser, Server, Session, User,
+        GuestInfo, MFATicket, Member, Metadata, PartialServer, PartialUser, Server, Session, User,
     };
     use revolt_models::v0;
     use revolt_result::ErrorType;
@@ -2537,5 +2543,149 @@ mod test {
                 Some(AuditValue::Bool(false)),
             )]
         );
+    }
+
+    // ---- guest access: a guest never owns a server -------------------------
+
+    /// The whole transfer block, word for word: the target must be a member,
+    /// then not a bot, then not a guest, and only then is the owner written
+    /// into `server` and the partial. That one in-place write is the only
+    /// one in the route, and the block sits ahead of the update.
+    #[test]
+    fn the_transfer_refuses_a_guest_right_after_the_bot_check() {
+        let body = route_body();
+        const TRANSFER: &str = "if let Some(owner) = owner \u{7b} \
+             let owner_reference = Reference::from_unchecked(&owner); \
+             owner_reference.as_member(db, &server.id).await?; \
+             let owner_user = owner_reference.as_user(db).await?; \
+             if owner_user.bot.is_some() \u{7b} \
+             return Err(create_error!(InvalidOperation)); \u{7d} \
+             if owner_user.is_guest() \u{7b} \
+             return Err(create_error!(GuestNotAllowed)); \u{7d} \
+             server.owner = owner; \
+             partial.owner = Some(server.owner.clone()); \u{7d}";
+
+        assert_eq!(
+            body.matches(TRANSFER).count(),
+            1,
+            "the guest refusal must directly follow the bot refusal: {body}"
+        );
+        assert_eq!(body.matches("server.owner = ").count(), 1, "{body}");
+        assert_eq!(body.matches("owner_user.is_guest()").count(), 1, "{body}");
+
+        let transfer = body.find(TRANSFER).expect("counted above");
+        let update = body
+            .find(".update(db, partial,")
+            .unwrap_or_else(|| panic!("the route lost its update: {}", body));
+        assert!(transfer < update, "the transfer must precede the update: {}", body);
+    }
+
+    /// A new member of `server` whose account is then marked as a guest of
+    /// it, running out at `expires_at`. Returns the user as stored.
+    ///
+    /// The account joins while it is still an ordinary one: `Member::create`
+    /// refuses a guest while guest access is switched off, and nothing
+    /// creates a guest yet.
+    async fn new_guest_member(
+        harness: &TestHarness,
+        server: &Server,
+        expires_at: iso8601_timestamp::Timestamp,
+    ) -> User {
+        let (_, _, mut user) = harness.new_user().await;
+        harness.join_server(server, &user).await;
+
+        user.update(
+            &harness.db,
+            PartialUser {
+                guest: Some(GuestInfo {
+                    expires_at,
+                    server: server.id.clone(),
+                }),
+                ..Default::default()
+            },
+            vec![],
+        )
+        .await
+        .expect("the guest mark on the user");
+
+        // Read back, so a mark the driver dropped fails here and not as a
+        // transfer that went through
+        let stored = harness.db.fetch_user(&user.id).await.expect("`User`");
+        assert!(stored.is_guest(), "the guest mark must be stored");
+        stored
+    }
+
+    /// Whatever the deployment's guest switch says (the refusal does not
+    /// read it).
+    ///
+    /// Fails if: the owner, holding a valid MFA ticket, hands the server to
+    /// a member whose account is a guest, live or run out; or the refusal is
+    /// anything but 403 `GuestNotAllowed`; or the owner moves, anything else
+    /// in that request lands, or the refusal leaves an audit entry. Control:
+    /// the same request naming an ordinary member lands and is recorded.
+    #[test]
+    fn ownership_cannot_be_transferred_to_a_guest() {
+        crate::util::test::rt().block_on(ownership_cannot_be_transferred_to_a_guest_case())
+    }
+
+    async fn ownership_cannot_be_transferred_to_a_guest_case() {
+        use iso8601_timestamp::{Duration, Timestamp};
+
+        let harness = TestHarness::new().await;
+        let (owner_account, owner_session, owner) = harness.new_user().await;
+        let (_, _, heir) = harness.new_user().await;
+        let (server, _) = harness.new_server(&owner).await;
+        harness.join_server(&server, &heir).await;
+
+        let in_an_hour = Timestamp::now_utc()
+            .checked_add(Duration::hours(1))
+            .unwrap();
+        let live = new_guest_member(&harness, &server, in_an_hour).await;
+        let lapsed = new_guest_member(&harness, &server, Timestamp::UNIX_EPOCH).await;
+        assert!(!live.guest_expired());
+        assert!(lapsed.guest_expired());
+
+        for guest in [&live, &lapsed] {
+            let (status, body) = edit_with_ticket(
+                &harness,
+                &server.id,
+                &owner_session,
+                &owner_account.id,
+                json!({ "owner": guest.id, "name": "Handed over" }),
+            )
+            .await;
+            assert_eq!(status, Status::Forbidden, "{body}");
+            let error: serde_json::Value = serde_json::from_str(&body).expect("an error body");
+            assert_eq!(error["type"], "GuestNotAllowed", "{body}");
+        }
+
+        let stored = harness.db.fetch_server(&server.id).await.expect("`Server`");
+        assert_eq!(stored.owner, owner.id, "ownership must not move");
+        assert_eq!(stored.name, "Test Server", "nothing in the request may land");
+        assert_eq!(audit_entries(&harness, &server.id).await, vec![]);
+
+        // Control: the same request, naming an ordinary member.
+        let (status, body) = edit_with_ticket(
+            &harness,
+            &server.id,
+            &owner_session,
+            &owner_account.id,
+            json!({ "owner": heir.id, "name": "Handed over" }),
+        )
+        .await;
+        assert_eq!(status, Status::Ok, "{body}");
+
+        let stored = harness.db.fetch_server(&server.id).await.expect("`Server`");
+        assert_eq!(stored.owner, heir.id);
+        assert_eq!(stored.name, "Handed over");
+
+        let entries = audit_entries(&harness, &server.id).await;
+        assert_eq!(entries.len(), 2, "{entries:?}");
+        let transfer = entries
+            .iter()
+            .find(|entry| entry.action == AuditLogAction::ServerOwnerTransfer)
+            .unwrap_or_else(|| panic!("no transfer entry: {entries:?}"));
+        assert_eq!(transfer.actor.as_deref(), Some(owner.id.as_str()));
+        assert_eq!(transfer.target.as_deref(), Some(heir.id.as_str()));
     }
 }
