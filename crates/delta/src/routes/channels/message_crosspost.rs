@@ -599,6 +599,78 @@ mod test {
             .expect("a protected follower is never reaped by a publish");
     }
 
+    /// Put `blob_ids` on a stored row through the driver: `insert_message`
+    /// refuses them outside a protected channel
+    async fn store_blob_ids(db: &Database, message_id: &str, ids: &[String]) {
+        match db {
+            Database::Reference(reference) => {
+                let mut messages = reference.messages.lock().await;
+                let message = messages.get_mut(message_id).expect("the stored message");
+                message.blob_ids = Some(ids.to_vec());
+            }
+            Database::MongoDb(mongo) => {
+                use revolt_database::mongodb::bson::{doc, Document};
+
+                let result = mongo
+                    .col::<Document>("messages")
+                    .update_one(
+                        doc! { "_id": message_id },
+                        doc! { "$set": { "blob_ids": ids.to_vec() } },
+                    )
+                    .await
+                    .expect("raw blob_ids");
+                assert_eq!(result.matched_count, 1);
+            }
+        }
+
+        let stored = db.fetch_message(message_id).await.expect("the message");
+        assert_eq!(stored.blob_ids.as_deref(), Some(ids));
+    }
+
+    /// A delivered copy never carries the origin's `blob_ids` (S3), even when
+    /// a stray origin row does. From a protected channel such a row is
+    /// refused like any other.
+    #[test]
+    fn crosspost_never_carries_blob_ids() {
+        crate::util::test::rt().block_on(Box::pin(crosspost_never_carries_blob_ids_case()))
+    }
+
+    async fn crosspost_never_carries_blob_ids_case() {
+        let harness = TestHarness::new().await;
+        let (_, session, owner) = harness.new_user().await;
+        let (_, source) = harness.new_protectable_channel(&owner).await;
+        announce(&harness.db, &source).await;
+        let (_, target) = harness.new_protectable_channel(&owner).await;
+        follow(&harness.db, &source, &target, &owner.id).await;
+
+        let origin = insert_plaintext(&harness.db, &source, &owner.id).await;
+        let second = insert_plaintext(&harness.db, &source, &owner.id).await;
+        let ids = vec![Ulid::new().to_string(), Ulid::new().to_string()];
+        store_blob_ids(&harness.db, &origin.id, &ids).await;
+        store_blob_ids(&harness.db, &second.id, &ids).await;
+
+        let (status, body) = crosspost(&harness, &session.token, source.id(), &origin.id).await;
+        assert_eq!(status, Status::Ok, "{}", body);
+
+        let delivered = channel_messages(&harness.db, target.id()).await;
+        assert_eq!(delivered.len(), 1, "{:?}", delivered);
+        assert_eq!(
+            delivered[0]
+                .crosspost
+                .as_ref()
+                .map(|c| c.message_id.as_str()),
+            Some(origin.id.as_str())
+        );
+        assert_eq!(delivered[0].blob_ids, None);
+
+        // Another such row once the channel is protected
+        protect_raw(&harness.db, source.id()).await;
+        let (status, body) = crosspost(&harness, &session.token, source.id(), &second.id).await;
+        assert_eq!(status, Status::BadRequest, "{}", body);
+        assert_eq!(error_type(&body), "ChannelProtected", "{}", body);
+        assert_eq!(channel_messages(&harness.db, target.id()).await.len(), 1);
+    }
+
     #[test]
     fn crosspost_by_a_non_publisher_answers_the_same_on_a_protected_channel() {
         crate::util::test::rt()

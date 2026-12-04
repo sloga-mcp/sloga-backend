@@ -40,6 +40,7 @@ mod server_boosts;
 mod server_legal_holds;
 mod history_wipe_leases;
 mod protected_channels;
+mod protected_blobs;
 mod server_members;
 mod servers;
 mod user_respect;
@@ -102,6 +103,7 @@ pub use server_boosts::*;
 pub use server_legal_holds::*;
 pub use history_wipe_leases::*;
 pub use protected_channels::*;
+pub use protected_blobs::*;
 pub use server_members::*;
 pub use servers::*;
 pub use user_respect::*;
@@ -169,6 +171,7 @@ pub trait AbstractDatabase:
     + server_legal_holds::AbstractServerLegalHolds
     + history_wipe_leases::AbstractHistoryWipeLeases
     + protected_channels::AbstractProtectedChannels
+    + protected_blobs::AbstractProtectedChannelBlobs
     + server_members::AbstractServerMembers
     + servers::AbstractServers
     + user_respect::AbstractUserRespect

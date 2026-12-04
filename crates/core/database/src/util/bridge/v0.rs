@@ -852,6 +852,7 @@ impl crate::Message {
             forwarded: self.forwarded.map(|forwarded| forwarded.into_model(expiry)),
             crosspost: self.crosspost,
             encrypted: self.encrypted.map(Into::into),
+            blob_ids: self.blob_ids,
         }
     }
 }
@@ -949,6 +950,7 @@ impl crate::PartialMessage {
                 .map(|forwarded| forwarded.into_model(expiry)),
             crosspost: value.crosspost,
             encrypted: value.encrypted.map(Into::into),
+            blob_ids: value.blob_ids,
         }
     }
 }
@@ -4296,6 +4298,60 @@ mod seat_list_authority_driver_tests {
             assert_eq!(stored.version, 3);
             assert_stored(&stored, &second);
         });
+    }
+}
+
+#[cfg(test)]
+mod message_blob_ids_bridge_tests {
+    use revolt_models::v0;
+
+    fn blob_ids() -> Vec<String> {
+        vec![
+            "01JA0000000000000000000B01".to_string(),
+            "01JA0000000000000000000B02".to_string(),
+        ]
+    }
+
+    /// The ids are served to channel members as stored, in order
+    #[test]
+    fn into_model_keeps_blob_ids() {
+        let row = crate::Message {
+            id: "01JA0000000000000000000MS1".to_string(),
+            channel: "01J9Z3K4M5N6P7Q8R9S0T1V2W3".to_string(),
+            author: "01HZXBBBBBBBBBBBBBBBBBBBBB".to_string(),
+            blob_ids: Some(blob_ids()),
+            ..Default::default()
+        };
+        let model = row.into_model(None, None, crate::AttachmentExpiry::none());
+        assert_eq!(model.blob_ids, Some(blob_ids()));
+
+        let json = serde_json::to_value(&model).unwrap();
+        assert_eq!(json.get("blob_ids"), Some(&serde_json::json!(blob_ids())));
+    }
+
+    #[test]
+    fn into_model_omits_absent_blob_ids() {
+        let model = crate::Message::default().into_model(None, None, crate::AttachmentExpiry::none());
+        assert_eq!(model.blob_ids, None);
+
+        let json = serde_json::to_value(&model).unwrap();
+        assert_eq!(json.get("blob_ids"), None);
+    }
+
+    /// Mechanical mapping; `Message::update` refuses a partial that sets it
+    #[test]
+    fn a_partial_message_maps_blob_ids_through() {
+        let partial: v0::PartialMessage = crate::PartialMessage {
+            blob_ids: Some(blob_ids()),
+            ..Default::default()
+        }
+        .into_model(crate::AttachmentExpiry::none());
+        assert_eq!(partial.blob_ids, Some(blob_ids()));
+
+        let untouched: v0::PartialMessage = crate::PartialMessage::default().into_model(crate::AttachmentExpiry::none());
+        assert_eq!(untouched.blob_ids, None);
+        let json = serde_json::to_value(&untouched).unwrap();
+        assert_eq!(json.get("blob_ids"), None);
     }
 }
 

@@ -4421,7 +4421,9 @@ mod tests {
     use std::collections::{BTreeSet, HashMap, HashSet};
 
     use base64::{prelude::BASE64_STANDARD, Engine};
-    use revolt_database::mongodb::bson::{doc, Bson};
+    use revolt_database::iso8601_timestamp::Timestamp;
+    use revolt_database::mongodb::bson::{doc, to_document, Bson};
+    use revolt_database::{ProtectedBlobState, ProtectedChannelBlob};
     use revolt_files::{FileKeyring, SegmentedStreamCipher, CHUNK_SIZE};
 
     use super::*;
@@ -5359,6 +5361,137 @@ mod tests {
             orphan_verdict("rk/k1/NEW", Some(NOW - day - 1), NOW, DAY, &ex),
             OrphanVerdict::Delete(OrphanClass::Rk)
         );
+    }
+
+    // ---- protected-channel blobs (stored raw under e2ee_pc/) ----
+
+    /// ULID-shaped ids, as the server mints them for channels and blobs
+    const PC_CHANNEL: &str = "01JDZ3K8Q4W7XN5T2B9V6RHCMA";
+    const PC_BLOB: &str = "01JE0A7YF3PG8S1D4M6KQ2ZT5X";
+
+    /// A channel blob row as autumn writes it: raw ciphertext, no file key
+    fn protected_blob_row() -> ProtectedChannelBlob {
+        let now = Timestamp::now_utc();
+        ProtectedChannelBlob {
+            id: PC_BLOB.to_string(),
+            channel_id: PC_CHANNEL.to_string(),
+            server_id: "01JDZ3K8Q4W7XN5T2B9V6RHCM0".to_string(),
+            uploader_user_id: "01JDZ3K8Q4W7XN5T2B9V6RHCM1".to_string(),
+            uploader_device_id: "01JDZ3K8Q4W7XN5T2B9V6RHCM2".to_string(),
+            size: 4096,
+            bucket_id: "attachments".to_string(),
+            path: ProtectedChannelBlob::object_path(PC_CHANNEL, PC_BLOB),
+            chunked: false,
+            state: ProtectedBlobState::Attached,
+            message_id: Some("01JE0A7YF3PG8S1D4M6KQ2ZT5Y".to_string()),
+            deleted_reason: None,
+            held: false,
+            created_at: now,
+            updated_at: now,
+        }
+    }
+
+    #[test]
+    fn protected_channel_blobs_are_kept() {
+        assert!(ulid::Ulid::from_string(PC_CHANNEL).is_ok());
+        assert!(ulid::Ulid::from_string(PC_BLOB).is_ok());
+        let path = ProtectedChannelBlob::object_path(PC_CHANNEL, PC_BLOB);
+        assert_eq!(path, format!("e2ee_pc/{PC_CHANNEL}/{PC_BLOB}"));
+        assert!(path.starts_with(E2EE_PREFIX));
+
+        // No collection the sweep reads names a channel blob, so nothing but
+        // the prefix stands between an old one and a delete
+        let none = OrphanExclusions::default();
+        for key in [path.as_str(), "e2ee_pc/C1/B1"] {
+            assert_eq!(
+                orphan_verdict(key, OLD, NOW, DAY, &none),
+                OrphanVerdict::Keep(KeepReason::E2eeBlob),
+                "{key}"
+            );
+            // The scratch override and a missing age change nothing
+            assert_eq!(
+                orphan_verdict(key, OLD, NOW, 0, &none),
+                OrphanVerdict::Keep(KeepReason::E2eeBlob),
+                "{key}"
+            );
+            assert_eq!(
+                orphan_verdict(key, None, NOW, DAY, &none),
+                OrphanVerdict::Keep(KeepReason::E2eeBlob),
+                "{key}"
+            );
+            assert_eq!(
+                orphan_verdict(key, OLD, NOW, DAY, &exclusions()),
+                OrphanVerdict::Keep(KeepReason::E2eeBlob),
+                "{key}"
+            );
+        }
+
+        // Control: the same ids, age and exclusions outside the prefix are
+        // swept as before, each in its own class
+        let swept = [
+            (format!("e2eepc/{PC_CHANNEL}/{PC_BLOB}"), OrphanClass::Other),
+            (
+                format!("e2ee-pc/{PC_CHANNEL}/{PC_BLOB}"),
+                OrphanClass::Other,
+            ),
+            (
+                format!("E2EE_pc/{PC_CHANNEL}/{PC_BLOB}"),
+                OrphanClass::Other,
+            ),
+            (format!("pc/{PC_CHANNEL}/{PC_BLOB}"), OrphanClass::Other),
+            (format!("{PC_CHANNEL}/{PC_BLOB}"), OrphanClass::Other),
+            (
+                format!("/e2ee_pc/{PC_CHANNEL}/{PC_BLOB}"),
+                OrphanClass::Other,
+            ),
+            (
+                format!("rk/k1/e2ee_pc/{PC_CHANNEL}/{PC_BLOB}"),
+                OrphanClass::Rk,
+            ),
+            (
+                format!("chunked/e2ee_pc/{PC_CHANNEL}/{PC_BLOB}"),
+                OrphanClass::Chunked,
+            ),
+        ];
+        for (key, class) in swept {
+            assert_eq!(
+                orphan_verdict(&key, OLD, NOW, DAY, &none),
+                OrphanVerdict::Delete(class),
+                "{key}"
+            );
+        }
+    }
+
+    #[test]
+    fn raw_protected_rows_are_never_selected_for_rekeying() {
+        let row = to_document(&protected_blob_row()).expect("a blob row serializes");
+        assert_eq!(
+            row.get_str("path"),
+            Ok(format!("e2ee_pc/{PC_CHANNEL}/{PC_BLOB}").as_str())
+        );
+        // Raw: the row names no key and has no iv, so no `distinct` over
+        // `key_id` can return a value for it
+        assert!(!row.contains_key("key_id"));
+        assert!(!row.contains_key("iv"));
+        // migrate counts a row it cannot read as an error and moves on
+        assert!(HashRow::from_doc(&row).is_err());
+
+        // `{key_id: null, iv != ""}` WOULD match such a row, so what keeps
+        // channel blobs out of migrate is that the tool never reads their
+        // collection: not through its constants, not through a literal
+        const PROTECTED_BLOBS: &str = "protected_channel_blobs";
+        for collection in [HASHES, BLOBS, SESSIONS, JOURNAL] {
+            assert_ne!(collection, PROTECTED_BLOBS);
+        }
+        let (tool, _tests) = include_str!("rekey_files.rs")
+            .split_once("#[cfg(test)]\nmod tests {")
+            .expect("the test module follows the tool");
+        assert!(!tool.contains("protected_channel"));
+        assert!(!tool.contains("e2ee_pc"));
+        // Control: the same scan does see the collections the tool reads
+        for collection in [HASHES, BLOBS, SESSIONS, JOURNAL] {
+            assert!(tool.contains(&format!("\"{collection}\"")), "{collection}");
+        }
     }
 
     // ---- guard and probe (mirroring autumn main.rs) ----

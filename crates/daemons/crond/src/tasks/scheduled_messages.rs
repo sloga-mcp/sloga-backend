@@ -36,6 +36,10 @@ const DM_PAUSED_REASON: &str =
 /// protected after it was scheduled.
 const CHANNEL_PROTECTED_REASON: &str = "the channel is now end-to-end encrypted";
 
+/// Failure reason for a row that carries the files of a protected channel
+/// (`blob_ids`). Delta refuses to schedule one.
+const BLOB_IDS_REASON: &str = "a scheduled message cannot carry encrypted channel files";
+
 /// Failure reason for a row whose conversation only takes end-to-end
 /// encrypted messages since it was scheduled (the author's or the DM peer's
 /// setting was turned on).
@@ -291,6 +295,21 @@ async fn deliver(
             row.channel
         );
         return Err(CHANNEL_PROTECTED_REASON.to_string());
+    }
+
+    // `blob_ids` (S3) belongs to a live encrypted send in a protected
+    // channel, never to a stored plaintext row. Delta refuses to schedule
+    // one; this covers a row that reached the store some other way. Placed
+    // like the protected check: before any attachment hand-over or insert.
+    // The database floor refuses the insert too, but only after the
+    // attachments were repointed at a message that is never written.
+    if row.data.blob_ids.is_some() {
+        log::info!(
+            "Dropped scheduled message {} to {}: it carries blob_ids",
+            row.id,
+            row.channel
+        );
+        return Err(BLOB_IDS_REASON.to_string());
     }
 
     // The same holds for a direct message or group that only takes
@@ -570,6 +589,7 @@ mod tests {
                 components: None,
                 sticker_ids: None,
                 encrypted: None,
+                blob_ids: None,
                 flags: None,
             },
             status: ScheduledMessageStatus::Sending,
@@ -853,6 +873,17 @@ mod tests {
         author: &User,
         target: &Channel,
     ) -> (ScheduledMessage, String) {
+        schedule_with_attachment_and(db, author, target, |_| {}).await
+    }
+
+    /// `schedule_with_attachment`, with `edit` applied to the row before it
+    /// is stored
+    async fn schedule_with_attachment_and(
+        db: &Database,
+        author: &User,
+        target: &Channel,
+        edit: impl FnOnce(&mut ScheduledMessage),
+    ) -> (ScheduledMessage, String) {
         let mut row = claimed_row(author, target.id());
         row.status = ScheduledMessageStatus::Pending;
         row.server = target.server().map(str::to_string);
@@ -882,6 +913,7 @@ mod tests {
             .await
             .expect("use_attachment");
         row.data.attachments = Some(vec![attachment.clone()]);
+        edit(&mut row);
 
         db.insert_scheduled_message(&row)
             .await
@@ -941,19 +973,27 @@ mod tests {
         settled: &ScheduledMessage,
         attachment: &str,
     ) {
+        assert_refused_early(db, settled, attachment, CHANNEL_PROTECTED_REASON).await;
+    }
+
+    /// `assert_refused_as_protected` for any refusal that answers with
+    /// `reason` before the attachment hand-over
+    async fn assert_refused_early(
+        db: &Database,
+        settled: &ScheduledMessage,
+        attachment: &str,
+        reason: &str,
+    ) {
         assert!(
             matches!(settled.status, ScheduledMessageStatus::Failed),
             "row ended {:?}: {:?}",
             settled.status,
             settled.failure_reason
         );
-        assert_eq!(
-            settled.failure_reason.as_deref(),
-            Some(CHANNEL_PROTECTED_REASON)
-        );
+        assert_eq!(settled.failure_reason.as_deref(), Some(reason));
         assert!(
             find_delivered(db, settled).await.is_none(),
-            "a plaintext scheduled message reached a protected channel"
+            "a refused scheduled message was delivered"
         );
         let stored = db
             .fetch_messages(MessageQuery {
@@ -1093,6 +1133,48 @@ mod tests {
                 );
                 assert_ne!(file.deleted, Some(true), "thread {thread}");
             }
+        });
+    }
+
+    /// A stored row carrying `blob_ids` is never delivered, to an ordinary
+    /// channel or to a thread: Failed with its own reason, before the
+    /// attachment hand-over. Control: with the check removed the row fails
+    /// on the send instead (another reason) after its attachment was
+    /// repointed at the minted message id.
+    #[test]
+    fn scheduled_row_carrying_blob_ids_is_not_delivered() {
+        rt().block_on(async {
+            let db = Database::Reference(Default::default());
+            for thread in [false, true] {
+                let (author, _, target) = server_fixture(&db, thread).await;
+                let (row, attachment) =
+                    schedule_with_attachment_and(&db, &author, &target, |row| {
+                        row.data.blob_ids = Some(vec![Ulid::new().to_string()]);
+                    })
+                    .await;
+
+                let settled = claim_and_settle(&db, &row).await;
+
+                assert_refused_early(&db, &settled, &attachment, BLOB_IDS_REASON).await;
+            }
+        });
+    }
+
+    /// On a protected channel the protected reason still answers first
+    #[test]
+    fn scheduled_row_carrying_blob_ids_for_a_protected_channel_fails_as_protected() {
+        rt().block_on(async {
+            let db = Database::Reference(Default::default());
+            let (author, parent, target) = server_fixture(&db, false).await;
+            let (row, attachment) = schedule_with_attachment_and(&db, &author, &target, |row| {
+                row.data.blob_ids = Some(vec![Ulid::new().to_string()]);
+            })
+            .await;
+            protect(&db, &parent).await;
+
+            let settled = claim_and_settle(&db, &row).await;
+
+            assert_refused_as_protected(&db, &settled, &attachment).await;
         });
     }
 

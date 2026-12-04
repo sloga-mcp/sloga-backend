@@ -2054,7 +2054,19 @@ impl AbstractProtectedChannels for MongoDb {
     }
 
     async fn delete_protected_channel_data(&self, channel_id: &str) -> Result<()> {
+        use crate::{AbstractProtectedChannelBlobs, ProtectedBlobDeletedReason};
+
         run_transaction!(self, |session| self
-            .delete_attempt(&mut session, channel_id))
+            .delete_attempt(&mut session, channel_id))?;
+
+        // S3: only once the cascade is committed. A cascade that fails (a
+        // Text group that does not decode, a spent retry budget) leaves the
+        // channel in place, and the sweep would destroy the files of a
+        // channel that lives on. Its own paged transactions: a channel can
+        // hold more blobs than one transaction should.
+        let reason = ProtectedBlobDeletedReason::ChannelDeleted;
+        self.mark_protected_blobs_deleted_for_channel(channel_id, reason)
+            .await?;
+        Ok(())
     }
 }

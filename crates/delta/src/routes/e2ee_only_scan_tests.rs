@@ -80,6 +80,10 @@ const EXEMPT: &[(&str, &str)] = &[
         "a ballot, writes no message; the protected check refuses a protected channel",
     ),
     (
+        "channels/protected_storage.rs",
+        "read only: storage numbers for a protected channel, writes nothing",
+    ),
+    (
         "channels/seats_put.rs",
         "server channels only: seat lists exist on protected server channels",
     ),

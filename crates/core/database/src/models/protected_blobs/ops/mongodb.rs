@@ -1,0 +1,1429 @@
+//! MongoDB driver for protected-channel files.
+//!
+//! Every write that moves a blob row and the storage counters is ONE
+//! multi-document transaction (snapshot reads, majority writes; the
+//! deployment runs the `rs0` replica set), retried as a whole on
+//! `TransientTransactionError` or a compare-and-set miss while
+//! `TRANSACTION_RETRY_BUDGET` allows, the commit retried on
+//! `UnknownTransactionCommitResult` at most `MAX_COMMIT_ATTEMPTS` times. The
+//! retry rules are those of `protected_channels/ops/mongodb.rs`.
+//!
+//! Every transaction that moves bytes (reserve, upload, release) writes the
+//! channel's storage document, so two of them on one channel always write a
+//! common document and one is retried and then reads the other's result:
+//! racing reservations cannot both pass the allowance or the share check.
+//!
+//! A claim moves no bytes and does not write it: the blob rows are what a
+//! claim shares with a rival claim or delete of the same blob, and the
+//! loser of that conflict is retried and refused.
+//!
+//! The bulk marks run one such transaction per page (`mark_deleted_paged`).
+
+use bson::{Bson, Document};
+use iso8601_timestamp::Timestamp;
+use mongodb::error::{TRANSIENT_TRANSACTION_ERROR, UNKNOWN_TRANSACTION_COMMIT_RESULT};
+use mongodb::options::{FindOptions, Hint, ReadConcern, WriteConcern};
+use mongodb::{ClientSession, Cursor};
+use revolt_result::Result;
+use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize};
+
+use crate::{
+    Message, MongoDb, ProtectedBlobDeletedReason, ProtectedBlobState, ProtectedChannelBlob,
+    ProtectedChannelEgress, ProtectedChannelStorage,
+};
+
+use super::{
+    check_egress, check_quota, check_reservable, check_share_pct, claim_ids, egress_fits,
+    is_corrupt, mark_page, recount_window, releases, single_delete_verdict, timestamp_millis,
+    uploader_list, AbstractProtectedChannelBlobs, Release, UploaderSum, RECOUNT_ATTEMPTS,
+};
+
+static BLOBS: &str = "protected_channel_blobs";
+static STORAGE: &str = "protected_channel_storage";
+static EGRESS: &str = "protected_channel_egress";
+
+/// How long one call keeps retrying its transaction
+const TRANSACTION_RETRY_BUDGET: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// How long the owner's list may run on the server (`maxTimeMS`). It reads
+/// one channel's `Attached` rows through a channel index and groups them, so
+/// a healthy database answers in milliseconds even for a channel with
+/// 100,000 files; past this something is wrong (an index missing, a server
+/// in trouble), and the route answers `InternalError` (the client shows no
+/// list, only its failed state) rather than keep a server thread busy.
+/// Crate-visible for the test that reads it back from the profiler.
+pub(crate) const BY_UPLOADER_MAX_TIME: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// Backstop on whole-transaction attempts inside the budget
+const MAX_TRANSACTION_ATTEMPTS: u32 = 100;
+
+/// Commit retries on `UnknownTransactionCommitResult` within one attempt
+const MAX_COMMIT_ATTEMPTS: u32 = 5;
+
+/// Backoff before the second attempt; doubled per attempt up to the cap
+const RETRY_BACKOFF_BASE_MS: u64 = 20;
+const RETRY_BACKOFF_CAP_MS: u64 = 320;
+
+/// Why one transaction attempt stopped
+pub(crate) enum TxnFail {
+    /// A driver error. Retried when it carries `TransientTransactionError`.
+    Mongo {
+        error: mongodb::error::Error,
+        operation: &'static str,
+        collection: &'static str,
+    },
+    /// A conflict detected here (a compare-and-set matched nothing, a
+    /// duplicate key): retry the whole transaction
+    Retry {
+        operation: &'static str,
+        collection: &'static str,
+    },
+    /// A refusal: abort and return it as-is
+    Refuse(revolt_result::Error),
+}
+
+impl From<revolt_result::Error> for TxnFail {
+    fn from(error: revolt_result::Error) -> Self {
+        TxnFail::Refuse(error)
+    }
+}
+
+impl TxnFail {
+    /// The error a caller returns once it stops retrying this attempt: a
+    /// refusal as-is and unreported, anything else a database error, which
+    /// is reported here. A conflict that a retry resolves never gets here.
+    /// Crate-visible for a transaction in another model that runs
+    /// `mark_deleted_in_session`.
+    pub(crate) fn into_error(self) -> revolt_result::Error {
+        match self {
+            TxnFail::Refuse(error) => error,
+            TxnFail::Retry {
+                operation,
+                collection,
+            } => {
+                revolt_config::capture_internal_error!(format!(
+                    "{operation} on {collection}: conflict not resolved by retries"
+                ));
+                create_database_error!(operation, collection)
+            }
+            TxnFail::Mongo {
+                error,
+                operation,
+                collection,
+            } => {
+                capture_driver_error(operation, collection, &error);
+                create_database_error!(operation, collection)
+            }
+        }
+    }
+}
+
+pub(crate) type Attempt<T> = std::result::Result<T, TxnFail>;
+
+fn db_err(
+    operation: &'static str,
+    collection: &'static str,
+) -> impl FnOnce(mongodb::error::Error) -> TxnFail {
+    move |error| TxnFail::Mongo {
+        error,
+        operation,
+        collection,
+    }
+}
+
+/// A duplicate key inside a transaction is a lost race: retried
+fn dup_or_db_err(
+    operation: &'static str,
+    collection: &'static str,
+) -> impl FnOnce(mongodb::error::Error) -> TxnFail {
+    move |error| {
+        if is_duplicate_key(&error) {
+            TxnFail::Retry {
+                operation,
+                collection,
+            }
+        } else {
+            TxnFail::Mongo {
+                error,
+                operation,
+                collection,
+            }
+        }
+    }
+}
+
+fn is_duplicate_key(error: &mongodb::error::Error) -> bool {
+    matches!(
+        *error.kind,
+        mongodb::error::ErrorKind::Write(mongodb::error::WriteFailure::WriteError(
+            ref write_error,
+        )) if write_error.code == 11000
+    )
+}
+
+/// The server's message without the key values of a duplicate key error
+/// (`... index: <name> dup key: { ... }`)
+fn without_key_values(message: &str) -> &str {
+    message
+        .split_once(" dup key")
+        .map_or(message, |(before, _)| before)
+}
+
+/// What to report of a driver error: its kind, code, message and labels. Not
+/// its `Debug` form, which carries the server's whole response document.
+pub(crate) fn error_summary(error: &mongodb::error::Error) -> String {
+    use mongodb::error::{ErrorKind, WriteFailure};
+
+    let summary = match error.kind.as_ref() {
+        ErrorKind::Write(WriteFailure::WriteError(write)) => format!(
+            "write error {}: {}",
+            write.code,
+            without_key_values(&write.message)
+        ),
+        ErrorKind::Write(WriteFailure::WriteConcernError(concern)) => format!(
+            "write concern error {} ({}): {}",
+            concern.code, concern.code_name, concern.message
+        ),
+        ErrorKind::Command(command) => format!(
+            "command error {} ({}): {}",
+            command.code,
+            command.code_name,
+            without_key_values(&command.message)
+        ),
+        kind => kind.to_string(),
+    };
+    format!("{summary}, labels {:?}", error.labels())
+}
+
+/// Report a driver error that its caller answers with a bare database error
+fn capture_driver_error(
+    operation: &'static str,
+    collection: &'static str,
+    error: &mongodb::error::Error,
+) {
+    let summary = error_summary(error);
+    revolt_config::capture_internal_error!(format!("{operation} on {collection}: {summary}"));
+}
+
+fn is_transient(error: &mongodb::error::Error) -> bool {
+    error.contains_label(TRANSIENT_TRANSACTION_ERROR)
+}
+
+/// Typed writes serialize `Timestamp` as Int64 unix milliseconds; a
+/// hand-built `$set` or `$lt` must use the same encoding (`bson::to_bson`
+/// would emit a string, and a `$lt` across BSON types matches nothing)
+fn timestamp_bson(at: &Timestamp) -> Bson {
+    Bson::Int64(timestamp_millis(at))
+}
+
+/// A BSON date, for a field a TTL index reads (a TTL index ignores Int64)
+fn date_bson(at: &Timestamp) -> Bson {
+    Bson::DateTime(bson::DateTime::from_millis(timestamp_millis(at)))
+}
+
+/// Add `bytes` to the egress counter document `id` if it then stays
+/// `<= budget`; `false` with nothing changed otherwise. `on_insert` is
+/// what the document gets besides `bytes` when this add creates it.
+async fn add_egress(
+    db: &MongoDb,
+    id: Bson,
+    on_insert: Document,
+    bytes: i64,
+    budget: i64,
+) -> Result<bool> {
+    // The most the counter may hold before this add
+    let room = match budget.checked_sub(bytes) {
+        Some(room) if room >= 0 => room,
+        _ => return Ok(false),
+    };
+
+    // One conditional upsert, atomic on the one document. When the
+    // filter misses, the upsert tries to insert the existing id and
+    // fails on the duplicate key: over the budget. A duplicate on the
+    // first attempt can also be a lost race to create the counter's
+    // document, so it is tried once more; the document exists by then.
+    for _ in 0..2 {
+        let outcome = db
+            .col::<Document>(EGRESS)
+            .update_one(
+                doc! { "_id": &id, "bytes": { "$lte": room } },
+                doc! {
+                    "$inc": { "bytes": bytes },
+                    "$setOnInsert": on_insert.clone()
+                },
+            )
+            .upsert(true)
+            .await;
+        match outcome {
+            Ok(result) => return Ok(result.matched_count == 1 || result.upserted_id.is_some()),
+            Err(error) if is_duplicate_key(&error) => continue,
+            Err(_) => return Err(create_database_error!("update_one", EGRESS)),
+        }
+    }
+    Ok(false)
+}
+
+/// The `_id` of `user_id`'s egress counter in `channel_id` on `day`: an
+/// embedded document. A channel's counter has a string `_id`, and no
+/// string equals a document, so the two kinds never meet whatever the
+/// ids contain; the fields keep different users, channels and days apart.
+fn user_egress_id(channel_id: &str, user_id: &str, day: i32) -> Bson {
+    Bson::Document(doc! {
+        "channel_id": channel_id,
+        "user_id": user_id,
+        "day": day
+    })
+}
+
+/// A unit enum as its stored string
+fn enum_bson<T: Serialize>(value: &T) -> Result<Bson> {
+    bson::to_bson(value).map_err(|_| create_error!(InternalError))
+}
+
+fn states_bson(states: &[ProtectedBlobState]) -> Result<Bson> {
+    Ok(Bson::Array(
+        states.iter().map(enum_bson).collect::<Result<Vec<_>>>()?,
+    ))
+}
+
+/// The live states as a `$in` list (also for callers of
+/// `mark_deleted_in_session` in other models)
+pub(crate) fn live_states() -> Result<Bson> {
+    states_bson(&[
+        ProtectedBlobState::Reserved,
+        ProtectedBlobState::Uploaded,
+        ProtectedBlobState::Attached,
+    ])
+}
+
+/// `$sum` answers Int32, Int64 or Double depending on its inputs
+fn bson_i64(value: Option<&Bson>) -> i64 {
+    match value {
+        Some(Bson::Int64(n)) => *n,
+        Some(Bson::Int32(n)) => *n as i64,
+        Some(Bson::Double(n)) => *n as i64,
+        _ => 0,
+    }
+}
+
+/// Back off before retrying a whole transaction, so the winner of a write
+/// conflict commits first. Exponential with the upper half jittered.
+async fn retry_backoff(attempt_no: u32) {
+    let ceiling =
+        (RETRY_BACKOFF_BASE_MS << attempt_no.saturating_sub(1).min(4)).min(RETRY_BACKOFF_CAP_MS);
+    let wait = {
+        use rand::Rng;
+        rand::thread_rng().gen_range(ceiling / 2..=ceiling)
+    };
+    tokio::time::sleep(std::time::Duration::from_millis(wait)).await;
+}
+
+/// The first attempt always gets one retry; later ones only inside the
+/// budget and the attempt backstop
+fn may_retry(attempt_no: u32, started: std::time::Instant) -> bool {
+    attempt_no == 1
+        || (attempt_no < MAX_TRANSACTION_ATTEMPTS && started.elapsed() < TRANSACTION_RETRY_BUDGET)
+}
+
+async fn commit_with_retry(session: &mut ClientSession) -> mongodb::error::Result<()> {
+    let mut tries = 0;
+    loop {
+        tries += 1;
+        match session.commit_transaction().await {
+            Ok(()) => return Ok(()),
+            Err(error)
+                if error.contains_label(UNKNOWN_TRANSACTION_COMMIT_RESULT)
+                    && tries < MAX_COMMIT_ATTEMPTS =>
+            {
+                continue
+            }
+            Err(error) => return Err(error),
+        }
+    }
+}
+
+async fn start_transaction(db: &MongoDb) -> Result<ClientSession> {
+    let mut session = db
+        .start_session()
+        .await
+        .map_err(|error| db_err("start_session", BLOBS)(error).into_error())?;
+    session
+        .start_transaction()
+        .read_concern(ReadConcern::snapshot())
+        .write_concern(WriteConcern::majority())
+        .await
+        .map_err(|error| db_err("start_transaction", BLOBS)(error).into_error())?;
+    Ok(session)
+}
+
+/// Run `$attempt` (an expression using the session ident) as one
+/// transaction, with the retry rules in the module docs
+macro_rules! run_transaction {
+    ($self:ident, |$session:ident| $attempt:expr) => {{
+        let started = std::time::Instant::now();
+        let mut attempt_no: u32 = 0;
+        loop {
+            attempt_no += 1;
+
+            let mut $session = match start_transaction($self).await {
+                Ok(session) => session,
+                Err(error) => break Err(error),
+            };
+
+            let outcome: Attempt<_> = $attempt.await;
+            match outcome {
+                Ok(value) => match commit_with_retry(&mut $session).await {
+                    Ok(()) => break Ok(value),
+                    Err(error) if is_transient(&error) && may_retry(attempt_no, started) => {
+                        retry_backoff(attempt_no).await;
+                        continue;
+                    }
+                    Err(error) => {
+                        break Err(db_err("commit_transaction", BLOBS)(error).into_error())
+                    }
+                },
+                Err(fail) => {
+                    // The server may already have aborted it
+                    let _ = $session.abort_transaction().await;
+                    let retry = match &fail {
+                        TxnFail::Refuse(_) => false,
+                        TxnFail::Retry { .. } => true,
+                        TxnFail::Mongo { error, .. } => is_transient(error),
+                    };
+                    if retry && may_retry(attempt_no, started) {
+                        retry_backoff(attempt_no).await;
+                        continue;
+                    }
+                    break Err(fail.into_error());
+                }
+            }
+        }
+    }};
+}
+
+async fn find_blobs(
+    db: &MongoDb,
+    session: &mut ClientSession,
+    filter: Document,
+) -> Attempt<Vec<ProtectedChannelBlob>> {
+    let mut cursor = db
+        .col::<ProtectedChannelBlob>(BLOBS)
+        .find(filter)
+        .session(&mut *session)
+        .await
+        .map_err(db_err("find", BLOBS))?;
+
+    let mut rows = Vec::new();
+    while let Some(row) = cursor.next(&mut *session).await {
+        rows.push(row.map_err(db_err("find", BLOBS))?);
+    }
+    Ok(rows)
+}
+
+async fn read_storage(
+    db: &MongoDb,
+    session: &mut ClientSession,
+    channel_id: &str,
+) -> Attempt<Option<ProtectedChannelStorage>> {
+    db.col::<ProtectedChannelStorage>(STORAGE)
+        .find_one(doc! { "_id": channel_id })
+        .session(&mut *session)
+        .await
+        .map_err(db_err("find_one", STORAGE))
+}
+
+/// Bytes of the uploader's live blobs in the channel
+async fn uploader_live_bytes(
+    db: &MongoDb,
+    session: &mut ClientSession,
+    channel_id: &str,
+    uploader_user_id: &str,
+) -> Attempt<i64> {
+    let mut cursor = db
+        .col::<Document>(BLOBS)
+        .aggregate(vec![
+            doc! { "$match": {
+                "channel_id": channel_id,
+                "uploader_user_id": uploader_user_id,
+                "state": { "$in": live_states()? }
+            } },
+            doc! { "$group": { "_id": Bson::Null, "total": { "$sum": "$size" } } },
+        ])
+        .session(&mut *session)
+        .await
+        .map_err(db_err("aggregate", BLOBS))?;
+
+    match cursor.next(&mut *session).await {
+        Some(row) => Ok(bson_i64(row.map_err(db_err("aggregate", BLOBS))?.get("total"))),
+        None => Ok(0),
+    }
+}
+
+/// The owner's list (design 7.7.16): the channel's `Attached` rows only,
+/// summed per uploader by the server. A row is countable when its uploader
+/// is a string and its size an integer `>= 0`; the others are counted apart
+/// (`skipped`) and add nothing. Leaving out, order and cut are
+/// `uploader_list`'s, as in the Reference driver. Crate-visible for the
+/// explain test.
+pub(crate) fn uploader_bytes_pipeline(channel_id: &str) -> Result<Vec<Document>> {
+    let attached = enum_bson(&ProtectedBlobState::Attached)?;
+    let countable = doc! { "$and": [
+        { "$eq": [{ "$type": "$uploader_user_id" }, "string"] },
+        { "$in": [{ "$type": "$size" }, ["int", "long"]] },
+        { "$gte": ["$size", 0_i32] },
+    ] };
+    Ok(vec![
+        doc! { "$match": { "channel_id": channel_id, "state": attached } },
+        doc! { "$group": {
+            "_id": "$uploader_user_id",
+            "total": { "$sum": { "$cond": [countable.clone(), "$size", 0_i32] } },
+            "counted": { "$sum": { "$cond": [countable.clone(), 1_i32, 0_i32] } },
+            "skipped": { "$sum": { "$cond": [countable, 0_i32, 1_i32] } },
+        } },
+    ])
+}
+
+/// A count read back from a `$sum`; anything else is none
+fn bson_count(value: Option<&Bson>) -> u64 {
+    u64::try_from(bson_i64(value)).unwrap_or(0)
+}
+
+/// The owner's list's answer to a failed read: past `BY_UPLOADER_MAX_TIME`
+/// (`MaxTimeMSExpired`, code 50) `InternalError`, anything else the usual
+/// database error
+fn by_uploader_error(channel_id: &str, error: mongodb::error::Error) -> revolt_result::Error {
+    let timed_out = matches!(
+        error.kind.as_ref(),
+        mongodb::error::ErrorKind::Command(command) if command.code == 50
+    );
+    if timed_out {
+        log::warn!("PROTECTED_STORAGE_MEMBERS_TIMEOUT channel={channel_id}");
+        return create_error!(InternalError);
+    }
+    create_database_error!("aggregate", BLOBS)
+}
+
+/// The true counters of a channel from its live rows
+async fn channel_live_totals(
+    db: &MongoDb,
+    session: &mut ClientSession,
+    channel_id: &str,
+) -> Attempt<Release> {
+    let reserved = enum_bson(&ProtectedBlobState::Reserved)?;
+    let mut cursor = db
+        .col::<Document>(BLOBS)
+        .aggregate(vec![
+            doc! { "$match": {
+                "channel_id": channel_id,
+                "state": { "$in": live_states()? }
+            } },
+            doc! { "$group": { "_id": "$state", "total": { "$sum": "$size" } } },
+        ])
+        .session(&mut *session)
+        .await
+        .map_err(db_err("aggregate", BLOBS))?;
+
+    let mut totals = Release::default();
+    while let Some(row) = cursor.next(&mut *session).await {
+        let row = row.map_err(db_err("aggregate", BLOBS))?;
+        let total = bson_i64(row.get("total"));
+        if row.get("_id") == Some(&reserved) {
+            totals.reserved = totals.reserved.saturating_add(total);
+        } else {
+            totals.used = totals.used.saturating_add(total);
+        }
+    }
+    Ok(totals)
+}
+
+/// Move bytes in a channel's counters and bump its version. Upserts, so
+/// every row move writes the storage document (a missing one is created
+/// with whatever the deltas say; the recount heals it).
+async fn adjust_storage(
+    db: &MongoDb,
+    session: &mut ClientSession,
+    channel_id: &str,
+    used: i64,
+    reserved: i64,
+) -> Attempt<()> {
+    db.col::<Document>(STORAGE)
+        .update_one(
+            doc! { "_id": channel_id },
+            doc! {
+                "$inc": { "used": used, "reserved": reserved, "version": 1_i64 },
+                "$setOnInsert": { "extra_bytes": 0_i64 }
+            },
+        )
+        .upsert(true)
+        .session(&mut *session)
+        .await
+        .map_err(dup_or_db_err("update_one", STORAGE))?;
+    Ok(())
+}
+
+/// What a release needs of a row
+#[derive(Deserialize)]
+struct LiveRow {
+    #[serde(rename = "_id")]
+    id: String,
+    channel_id: String,
+    state: ProtectedBlobState,
+    size: i64,
+}
+
+/// Up to `limit` rows matching `filter`, in no particular order, projected
+/// to what a release needs
+async fn find_live_rows(
+    db: &MongoDb,
+    session: &mut ClientSession,
+    filter: Document,
+    limit: u32,
+) -> Attempt<Vec<LiveRow>> {
+    // To Mongo a limit of 0 is no limit
+    if limit == 0 {
+        return Ok(Vec::new());
+    }
+    let mut cursor = db
+        .col::<LiveRow>(BLOBS)
+        .find(filter)
+        .projection(doc! { "channel_id": 1_i32, "state": 1_i32, "size": 1_i32 })
+        .limit(i64::from(limit))
+        .session(&mut *session)
+        .await
+        .map_err(db_err("find", BLOBS))?;
+
+    let mut rows = Vec::new();
+    while let Some(row) = cursor.next(&mut *session).await {
+        rows.push(row.map_err(db_err("find", BLOBS))?);
+    }
+    Ok(rows)
+}
+
+/// Mark at most `limit` of the unheld rows matching `filter` whose state is
+/// in `from` (a `$in` list of live states, e.g. `live_states()`)
+/// `Deleted { reason }` and release their bytes, inside `session`. Returns
+/// how many moved: every row it selected, or the attempt is retried.
+/// Crate-visible so another model can run it inside its own transaction;
+/// that caller aborts on any error and maps the final one with
+/// `TxnFail::into_error`.
+pub(crate) async fn mark_deleted_in_session(
+    db: &MongoDb,
+    session: &mut ClientSession,
+    mut filter: Document,
+    from: Bson,
+    reason: &ProtectedBlobDeletedReason,
+    limit: u32,
+) -> Attempt<u64> {
+    filter.insert("state", doc! { "$in": from.clone() });
+    filter.insert("held", doc! { "$ne": true });
+    let rows = find_live_rows(db, session, filter, limit).await?;
+    if rows.is_empty() {
+        return Ok(0);
+    }
+
+    let ids: Vec<&str> = rows.iter().map(|row| row.id.as_str()).collect();
+    let result = db
+        .col::<Document>(BLOBS)
+        .update_many(
+            doc! {
+                "_id": { "$in": ids },
+                "state": { "$in": from },
+                "held": { "$ne": true }
+            },
+            doc! {
+                "$set": {
+                    "state": enum_bson(&ProtectedBlobState::Deleted)?,
+                    "deleted_reason": enum_bson(reason)?,
+                    "updated_at": timestamp_bson(&Timestamp::now_utc())
+                }
+            },
+        )
+        .session(&mut *session)
+        .await
+        .map_err(db_err("update_many", BLOBS))?;
+    if result.modified_count != rows.len() as u64 {
+        return Err(TxnFail::Retry {
+            operation: "update_many",
+            collection: BLOBS,
+        });
+    }
+
+    let released = releases(
+        rows.iter()
+            .map(|row| (row.channel_id.as_str(), &row.state, row.size)),
+    );
+    for (channel_id, release) in released {
+        adjust_storage(
+            db,
+            session,
+            &channel_id,
+            release.used.saturating_neg(),
+            release.reserved.saturating_neg(),
+        )
+        .await?;
+    }
+    Ok(rows.len() as u64)
+}
+
+/// Mark every live, unheld row matching `filter` `Deleted { reason }`, at
+/// most `mark_page()` rows per transaction. Returns how many moved. A
+/// conflict retries its own page only; an error leaves the earlier pages
+/// committed and the rest for the next call.
+///
+/// It ends: a committed page moved every row it selected to `Deleted`, which
+/// nothing leaves and no page selects, and a page that cannot move its rows
+/// is an error once its retries are spent. A short page selected all there
+/// was in its snapshot (an empty one included), so it is the last; going on
+/// takes a full page of rows reserved while the last one ran. Nothing is
+/// skipped: each page selects from the start, with no sort and no resume
+/// key. Held rows are read past again by every page and never selected.
+async fn mark_deleted_paged(
+    db: &MongoDb,
+    filter: Document,
+    reason: &ProtectedBlobDeletedReason,
+) -> Result<u64> {
+    let from = live_states()?;
+    let page = mark_page();
+    let mut total: u64 = 0;
+    loop {
+        let moved: u64 = run_transaction!(db, |session| async {
+            mark_deleted_in_session(
+                db,
+                &mut session,
+                filter.clone(),
+                from.clone(),
+                reason,
+                page,
+            )
+            .await
+        })?;
+        total += moved;
+        if moved < u64::from(page) {
+            return Ok(total);
+        }
+    }
+}
+
+/// The claim CAS inside `session` (also the shape a send's `insert_message`
+/// transaction needs): every id `Uploaded`, unattached, in the channel and
+/// the caller's (user and device), or `ProtectedBlobInvalid`. The caller
+/// aborts the transaction on any error, which undoes a partial match.
+async fn claim_in_session(
+    db: &MongoDb,
+    session: &mut ClientSession,
+    channel_id: &str,
+    uploader_user_id: &str,
+    uploader_device_id: &str,
+    message_id: &str,
+    ids: &[String],
+) -> Attempt<()> {
+    let ids = claim_ids(ids)?;
+    if ids.is_empty() {
+        return Ok(());
+    }
+
+    let expected = ids.len() as u64;
+    let ids: Vec<&str> = ids.iter().map(String::as_str).collect();
+    let result = db
+        .col::<Document>(BLOBS)
+        .update_many(
+            doc! {
+                "_id": { "$in": ids },
+                "channel_id": channel_id,
+                "uploader_user_id": uploader_user_id,
+                "uploader_device_id": uploader_device_id,
+                "state": enum_bson(&ProtectedBlobState::Uploaded)?,
+                "message_id": Bson::Null
+            },
+            doc! {
+                "$set": {
+                    "state": enum_bson(&ProtectedBlobState::Attached)?,
+                    "message_id": message_id,
+                    "updated_at": timestamp_bson(&Timestamp::now_utc())
+                }
+            },
+        )
+        .session(&mut *session)
+        .await
+        .map_err(db_err("update_many", BLOBS))?;
+
+    if result.modified_count != expected {
+        return Err(TxnFail::Refuse(create_error!(ProtectedBlobInvalid)));
+    }
+    Ok(())
+}
+
+/// A send's insert and its blob claim as ONE transaction (B3), for
+/// `insert_message` in `messages/ops/mongodb.rs`: both commit or neither.
+/// Lives here because `run_transaction!` resolves its helpers in this module.
+///
+/// The message row is written first, so a replayed nonce answers
+/// `DuplicateNonce` (told by `is_nonce_duplicate`) before the claim is
+/// tried, and the stored message keeps its blobs. A claim miss is
+/// `ProtectedBlobInvalid`; the abort takes the message row back with it.
+/// The claim binds the blobs to `message.channel`, `message.author` and
+/// `uploader_device_id`.
+pub(crate) async fn insert_message_claiming(
+    db: &MongoDb,
+    collection: &'static str,
+    message: &Message,
+    uploader_device_id: &str,
+    ids: &[String],
+    is_nonce_duplicate: fn(&mongodb::error::Error) -> bool,
+) -> Result<()> {
+    run_transaction!(db, |session| async {
+        db.col::<Message>(collection)
+            .insert_one(message)
+            .session(&mut session)
+            .await
+            .map_err(|error| {
+                if is_nonce_duplicate(&error) {
+                    TxnFail::Refuse(create_error!(DuplicateNonce))
+                } else {
+                    db_err("insert_one", collection)(error)
+                }
+            })?;
+
+        let claim = claim_in_session(
+            db,
+            &mut session,
+            &message.channel,
+            &message.author,
+            uploader_device_id,
+            &message.id,
+            ids,
+        )
+        .await;
+        claim?;
+        Ok(())
+    })
+}
+
+/// One recount attempt: `Ok(true)` once written (or nothing to write),
+/// `Ok(false)` when it lost the compare-and-set
+async fn recount_once(db: &MongoDb, channel_id: &str) -> Result<bool> {
+    let mut session = start_transaction(db).await?;
+    let outcome: Attempt<()> = async {
+        let storage = read_storage(db, &mut session, channel_id).await?;
+        let totals = channel_live_totals(db, &mut session, channel_id).await?;
+
+        recount_window().await;
+
+        match storage {
+            None if totals == Release::default() => {}
+            None => {
+                let fresh = ProtectedChannelStorage {
+                    used: totals.used,
+                    reserved: totals.reserved,
+                    version: 1,
+                    ..ProtectedChannelStorage::empty(channel_id)
+                };
+                db.col::<ProtectedChannelStorage>(STORAGE)
+                    .insert_one(&fresh)
+                    .session(&mut session)
+                    .await
+                    .map_err(dup_or_db_err("insert_one", STORAGE))?;
+            }
+            Some(storage) if storage.used == totals.used && storage.reserved == totals.reserved => {
+            }
+            Some(storage) => {
+                let result = db
+                    .col::<Document>(STORAGE)
+                    .update_one(
+                        doc! { "_id": channel_id, "version": storage.version },
+                        doc! {
+                            "$set": { "used": totals.used, "reserved": totals.reserved },
+                            "$inc": { "version": 1_i64 }
+                        },
+                    )
+                    .session(&mut session)
+                    .await
+                    .map_err(db_err("update_one", STORAGE))?;
+                if result.matched_count == 0 {
+                    return Err(TxnFail::Retry {
+                        operation: "update_one",
+                        collection: STORAGE,
+                    });
+                }
+            }
+        }
+        Ok(())
+    }
+    .await;
+
+    match outcome {
+        Ok(()) => match commit_with_retry(&mut session).await {
+            Ok(()) => Ok(true),
+            Err(error) if is_transient(&error) => Ok(false),
+            Err(error) => Err(db_err("commit_transaction", STORAGE)(error).into_error()),
+        },
+        Err(fail) => {
+            let _ = session.abort_transaction().await;
+            match fail {
+                TxnFail::Retry { .. } => Ok(false),
+                TxnFail::Mongo { ref error, .. } if is_transient(error) => Ok(false),
+                fail => Err(fail.into_error()),
+            }
+        }
+    }
+}
+
+/// The order of the sweep and stale listings. `_id` breaks ties, so it is
+/// total and a cursor names one place in it. Crate-visible for the explain
+/// test, like `listing_filter`.
+pub(crate) fn update_sort() -> Document {
+    doc! { "updated_at": 1_i32, "_id": 1_i32 }
+}
+
+/// The unheld rows in `state` (one state, or a `$in` of several) last
+/// changed before `older_than`, strictly after `after` in `update_sort`
+/// order. Served by `{ state, updated_at, _id }`, which also gives the sort.
+pub(crate) fn listing_filter(
+    state: Bson,
+    older_than: Option<&Timestamp>,
+    after: Option<&(Timestamp, String)>,
+) -> Document {
+    let mut filter = doc! { "state": state, "held": { "$ne": true } };
+    let mut updated_at = Document::new();
+    if let Some(older_than) = older_than {
+        updated_at.insert("$lt", timestamp_bson(older_than));
+    }
+    if let Some((at, id)) = after {
+        let at = timestamp_bson(at);
+        // The `$or` already says it; this bounds the index scan
+        updated_at.insert("$gte", at.clone());
+        filter.insert(
+            "$or",
+            vec![
+                doc! { "updated_at": { "$gt": at.clone() } },
+                doc! { "updated_at": at, "_id": { "$gt": id } },
+            ],
+        );
+    }
+    if !updated_at.is_empty() {
+        filter.insert("updated_at", updated_at);
+    }
+    filter
+}
+
+/// The id of a document
+#[derive(Deserialize)]
+struct IdRow {
+    #[serde(rename = "_id")]
+    id: String,
+}
+
+/// `find` outside a transaction, with the sort in `options`: the first
+/// `limit` rows `decode` accepts.
+///
+/// One server cursor without a limit, read `limit` rows at a time, until
+/// the page is full or the cursor ends. A row `decode` refuses is logged by
+/// its id, left as it is and read past. How many is not capped: a capped
+/// page could end short, or hold no row to go on from, in front of rows that
+/// are never reached then. Memory stays at one batch and one page, and each
+/// refused row is read once per walk (the next page starts after a good
+/// row, so behind the refused ones before it). A driver error fails the call.
+async fn find_listing<T>(
+    db: &MongoDb,
+    collection: &'static str,
+    filter: Document,
+    mut options: FindOptions,
+    limit: i64,
+    decode: fn(&Cursor<T>) -> Option<T>,
+) -> Result<Vec<T>>
+where
+    T: DeserializeOwned + Send + Sync,
+{
+    if limit <= 0 {
+        return Ok(Vec::new());
+    }
+    // The driver refuses a batch size over an i32
+    options.batch_size = u32::try_from(limit.min(i64::from(i32::MAX))).ok();
+    let mut cursor = db
+        .col::<T>(collection)
+        .find(filter)
+        .with_options(options)
+        .await
+        .map_err(|_| create_database_error!("find", collection))?;
+
+    let mut rows = Vec::new();
+    let mut undecodable: u64 = 0;
+    let outcome = loop {
+        if rows.len() as i64 >= limit {
+            break Ok(());
+        }
+        match cursor.advance().await {
+            Ok(true) => {}
+            Ok(false) => break Ok(()),
+            Err(_) => break Err(create_database_error!("find", collection)),
+        }
+        match decode(&cursor) {
+            Some(row) => rows.push(row),
+            None => {
+                undecodable += 1;
+                // The id and nothing else of the document
+                let id = cursor.current().get_str("_id").unwrap_or("(not a string)");
+                log::error!("PROTECTED_ROW_UNDECODABLE collection={collection} id={id}");
+            }
+        }
+    };
+    if undecodable > 0 {
+        revolt_config::capture_internal_error!(format!(
+            "find on {collection}: {undecodable} undecodable rows skipped"
+        ));
+    }
+    outcome.map(|()| rows)
+}
+
+/// A listed blob row. `updated_at` must be stored as the Int64 every write
+/// stores: a string or a date that decodes sorts elsewhere than its value
+/// says, and the cursor taken from it would go back.
+fn decode_blob(cursor: &Cursor<ProtectedChannelBlob>) -> Option<ProtectedChannelBlob> {
+    cursor.current().get_i64("updated_at").ok()?;
+    cursor.deserialize_current().ok()
+}
+
+/// `find_listing` of blob rows
+async fn find_page(
+    db: &MongoDb,
+    filter: Document,
+    options: FindOptions,
+    limit: i64,
+) -> Result<Vec<ProtectedChannelBlob>> {
+    find_listing(db, BLOBS, filter, options, limit, decode_blob).await
+}
+
+#[async_trait]
+impl AbstractProtectedChannelBlobs for MongoDb {
+    async fn insert_protected_blob_reserved(
+        &self,
+        blob: &ProtectedChannelBlob,
+        allowance: i64,
+        max_share_pct: u8,
+    ) -> Result<()> {
+        check_reservable(blob)?;
+        check_share_pct(max_share_pct)?;
+
+        run_transaction!(self, |session| async {
+            let storage = read_storage(self, &mut session, &blob.channel_id).await?;
+            let mut counters = storage
+                .clone()
+                .unwrap_or_else(|| ProtectedChannelStorage::empty(&blob.channel_id));
+            // A negative counter is corrupt: decide on the rows instead
+            let healed = is_corrupt(&counters);
+            if healed {
+                log::warn!(
+                    "PROTECTED_STORAGE_NEGATIVE_COUNTER channel={} used={} reserved={}",
+                    blob.channel_id,
+                    counters.used,
+                    counters.reserved
+                );
+                let totals = channel_live_totals(self, &mut session, &blob.channel_id).await?;
+                counters.used = totals.used;
+                counters.reserved = totals.reserved;
+            }
+            let live =
+                uploader_live_bytes(self, &mut session, &blob.channel_id, &blob.uploader_user_id)
+                    .await?;
+            check_quota(&counters, live, blob.size, allowance, max_share_pct)?;
+
+            match storage {
+                Some(storage) => {
+                    let update = if healed {
+                        doc! {
+                            "$set": {
+                                "used": counters.used,
+                                "reserved": counters.reserved.saturating_add(blob.size)
+                            },
+                            "$inc": { "version": 1_i64 }
+                        }
+                    } else {
+                        doc! { "$inc": { "reserved": blob.size, "version": 1_i64 } }
+                    };
+                    let result = self
+                        .col::<Document>(STORAGE)
+                        .update_one(
+                            doc! { "_id": &blob.channel_id, "version": storage.version },
+                            update,
+                        )
+                        .session(&mut session)
+                        .await
+                        .map_err(db_err("update_one", STORAGE))?;
+                    if result.matched_count == 0 {
+                        return Err(TxnFail::Retry {
+                            operation: "update_one",
+                            collection: STORAGE,
+                        });
+                    }
+                }
+                None => {
+                    let fresh = ProtectedChannelStorage {
+                        reserved: blob.size,
+                        version: 1,
+                        ..ProtectedChannelStorage::empty(&blob.channel_id)
+                    };
+                    self.col::<ProtectedChannelStorage>(STORAGE)
+                        .insert_one(&fresh)
+                        .session(&mut session)
+                        .await
+                        .map_err(dup_or_db_err("insert_one", STORAGE))?;
+                }
+            }
+
+            // A taken id is refused, as in the Reference driver
+            self.col::<ProtectedChannelBlob>(BLOBS)
+                .insert_one(blob)
+                .session(&mut session)
+                .await
+                .map_err(|error| {
+                    if is_duplicate_key(&error) {
+                        TxnFail::Refuse(create_error!(InvalidOperation))
+                    } else {
+                        db_err("insert_one", BLOBS)(error)
+                    }
+                })?;
+            Ok(())
+        })
+    }
+
+    async fn mark_protected_blob_uploaded(&self, id: &str) -> Result<()> {
+        let reserved = enum_bson(&ProtectedBlobState::Reserved)?;
+        let uploaded = enum_bson(&ProtectedBlobState::Uploaded)?;
+
+        run_transaction!(self, |session| async {
+            let rows = find_blobs(self, &mut session, doc! { "_id": id }).await?;
+            let Some(row) = rows.into_iter().next() else {
+                return Err(TxnFail::Refuse(create_error!(NotFound)));
+            };
+            match row.state {
+                ProtectedBlobState::Uploaded => return Ok(()),
+                ProtectedBlobState::Reserved => {}
+                _ => return Err(TxnFail::Refuse(create_error!(NotFound))),
+            }
+
+            let result = self
+                .col::<Document>(BLOBS)
+                .update_one(
+                    doc! { "_id": id, "state": reserved.clone() },
+                    doc! { "$set": {
+                        "state": uploaded.clone(),
+                        "updated_at": timestamp_bson(&Timestamp::now_utc())
+                    } },
+                )
+                .session(&mut session)
+                .await
+                .map_err(db_err("update_one", BLOBS))?;
+            if result.modified_count != 1 {
+                return Err(TxnFail::Retry {
+                    operation: "update_one",
+                    collection: BLOBS,
+                });
+            }
+
+            adjust_storage(
+                self,
+                &mut session,
+                &row.channel_id,
+                row.size,
+                row.size.saturating_neg(),
+            )
+            .await
+        })
+    }
+
+    async fn fetch_protected_blob(
+        &self,
+        channel_id: &str,
+        id: &str,
+    ) -> Result<ProtectedChannelBlob> {
+        self.col::<ProtectedChannelBlob>(BLOBS)
+            .find_one(doc! { "_id": id, "channel_id": channel_id })
+            .await
+            .map_err(|_| create_database_error!("find_one", BLOBS))?
+            .ok_or_else(|| create_error!(NotFound))
+    }
+
+    async fn claim_protected_blobs(
+        &self,
+        channel_id: &str,
+        uploader_user_id: &str,
+        uploader_device_id: &str,
+        message_id: &str,
+        ids: &[String],
+    ) -> Result<()> {
+        if claim_ids(ids)?.is_empty() {
+            return Ok(());
+        }
+
+        run_transaction!(self, |session| async {
+            claim_in_session(
+                self,
+                &mut session,
+                channel_id,
+                uploader_user_id,
+                uploader_device_id,
+                message_id,
+                ids,
+            )
+            .await
+        })
+    }
+
+    async fn mark_protected_blobs_deleted_for_messages(
+        &self,
+        message_ids: &[String],
+        reason: ProtectedBlobDeletedReason,
+    ) -> Result<u64> {
+        if message_ids.is_empty() {
+            return Ok(0);
+        }
+        mark_deleted_paged(
+            self,
+            doc! { "message_id": { "$in": message_ids } },
+            &reason,
+        )
+        .await
+    }
+
+    async fn mark_protected_blobs_deleted_for_channel(
+        &self,
+        channel_id: &str,
+        reason: ProtectedBlobDeletedReason,
+    ) -> Result<u64> {
+        mark_deleted_paged(self, doc! { "channel_id": channel_id }, &reason).await
+    }
+
+    async fn mark_protected_blob_deleted(
+        &self,
+        id: &str,
+        reason: ProtectedBlobDeletedReason,
+    ) -> Result<()> {
+        let from = states_bson(&[ProtectedBlobState::Reserved, ProtectedBlobState::Uploaded])?;
+
+        run_transaction!(self, |session| async {
+            let rows = find_blobs(self, &mut session, doc! { "_id": id }).await?;
+            let Some(row) = rows.first() else {
+                return Err(TxnFail::Refuse(create_error!(NotFound)));
+            };
+            if !single_delete_verdict(row)? {
+                return Ok(());
+            }
+            let moved = mark_deleted_in_session(
+                self,
+                &mut session,
+                doc! { "_id": id },
+                from.clone(),
+                &reason,
+                1,
+            )
+            .await?;
+            if moved != 1 {
+                return Err(TxnFail::Retry {
+                    operation: "update_many",
+                    collection: BLOBS,
+                });
+            }
+            Ok(())
+        })
+    }
+
+    async fn fetch_protected_blobs_to_sweep(
+        &self,
+        after: Option<(Timestamp, String)>,
+        limit: i64,
+    ) -> Result<Vec<ProtectedChannelBlob>> {
+        let state = enum_bson(&ProtectedBlobState::Deleted)?;
+        let filter = listing_filter(state, None, after.as_ref());
+        let options = FindOptions::builder().sort(update_sort()).build();
+        find_page(self, filter, options, limit).await
+    }
+
+    async fn delete_protected_blob_row(&self, id: &str) -> Result<()> {
+        self.col::<Document>(BLOBS)
+            .delete_one(doc! {
+                "_id": id,
+                "state": enum_bson(&ProtectedBlobState::Deleted)?,
+                "held": { "$ne": true }
+            })
+            .await
+            .map(|_| ())
+            .map_err(|_| create_database_error!("delete_one", BLOBS))
+    }
+
+    async fn fetch_stale_protected_blobs(
+        &self,
+        older_than: Timestamp,
+        after: Option<(Timestamp, String)>,
+        limit: i64,
+    ) -> Result<Vec<ProtectedChannelBlob>> {
+        let states = states_bson(&[ProtectedBlobState::Reserved, ProtectedBlobState::Uploaded])?;
+        let filter = listing_filter(
+            Bson::Document(doc! { "$in": states }),
+            Some(&older_than),
+            after.as_ref(),
+        );
+        let options = FindOptions::builder().sort(update_sort()).build();
+        find_page(self, filter, options, limit).await
+    }
+
+    async fn fetch_attached_protected_blobs_page(
+        &self,
+        after_id: Option<String>,
+        older_than: Timestamp,
+        limit: i64,
+    ) -> Result<Vec<ProtectedChannelBlob>> {
+        let mut filter = doc! {
+            "state": enum_bson(&ProtectedBlobState::Attached)?,
+            "updated_at": { "$lt": timestamp_bson(&older_than) },
+            "held": { "$ne": true }
+        };
+        if let Some(after_id) = after_id {
+            filter.insert("_id", doc! { "$gt": after_id });
+        }
+        // The index is named because the find has no limit: another plan
+        // would sort every attached row for each page
+        let options = FindOptions::builder()
+            .sort(doc! { "_id": 1_i32 })
+            .hint(Hint::Keys(doc! { "_id": 1_i32 }))
+            .build();
+        find_page(self, filter, options, limit).await
+    }
+
+    async fn recount_protected_storage(&self, channel_id: &str) -> Result<()> {
+        for attempt_no in 1..=RECOUNT_ATTEMPTS {
+            if recount_once(self, channel_id).await? {
+                return Ok(());
+            }
+            if attempt_no < RECOUNT_ATTEMPTS {
+                retry_backoff(attempt_no).await;
+            }
+        }
+        log::warn!("PROTECTED_STORAGE_RECOUNT_GAVE_UP channel={channel_id}");
+        Ok(())
+    }
+
+    async fn fetch_protected_storage_channels_page(
+        &self,
+        after_id: Option<String>,
+        limit: i64,
+    ) -> Result<Vec<String>> {
+        let filter = match after_id {
+            Some(after_id) => doc! { "_id": { "$gt": after_id } },
+            None => doc! {},
+        };
+        let options = FindOptions::builder()
+            .sort(doc! { "_id": 1_i32 })
+            .projection(doc! { "_id": 1_i32 })
+            .build();
+        let rows = find_listing::<IdRow>(self, STORAGE, filter, options, limit, |cursor| {
+            cursor.deserialize_current().ok()
+        })
+        .await?;
+        Ok(rows.into_iter().map(|row| row.id).collect())
+    }
+
+    async fn fetch_protected_storage(&self, channel_id: &str) -> Result<ProtectedChannelStorage> {
+        Ok(self
+            .col::<ProtectedChannelStorage>(STORAGE)
+            .find_one(doc! { "_id": channel_id })
+            .await
+            .map_err(|_| create_database_error!("find_one", STORAGE))?
+            .unwrap_or_else(|| ProtectedChannelStorage::empty(channel_id)))
+    }
+
+    async fn fetch_protected_storage_by_uploader(
+        &self,
+        channel_id: &str,
+        limit: i64,
+    ) -> Result<(Vec<(String, i64)>, u64)> {
+        if limit <= 0 {
+            return Ok((Vec::new(), 0));
+        }
+        let fail = |error: mongodb::error::Error| by_uploader_error(channel_id, error);
+        let mut cursor = self
+            .col::<Document>(BLOBS)
+            .aggregate(uploader_bytes_pipeline(channel_id)?)
+            .max_time(BY_UPLOADER_MAX_TIME)
+            .await
+            .map_err(fail)?;
+
+        let mut sums = Vec::new();
+        while cursor.advance().await.map_err(fail)? {
+            let row = cursor.deserialize_current().map_err(fail)?;
+            let user_id = match row.get("_id") {
+                Some(Bson::String(user_id)) => Some(user_id.clone()),
+                _ => None,
+            };
+            sums.push(UploaderSum {
+                user_id,
+                total: bson_i64(row.get("total")),
+                counted: bson_count(row.get("counted")),
+                skipped: bson_count(row.get("skipped")),
+            });
+        }
+        Ok(uploader_list(sums, limit))
+    }
+
+    async fn add_protected_channel_egress(
+        &self,
+        channel_id: &str,
+        day: i32,
+        bytes: i64,
+        budget: i64,
+        expires_at: Timestamp,
+    ) -> Result<bool> {
+        check_egress(day, bytes)?;
+        add_egress(
+            self,
+            Bson::String(ProtectedChannelEgress::key(channel_id, day)),
+            doc! {
+                "channel_id": channel_id,
+                "day": day,
+                "expires_at": date_bson(&expires_at)
+            },
+            bytes,
+            budget,
+        )
+        .await
+    }
+
+    async fn add_protected_channel_egress_for_user(
+        &self,
+        channel_id: &str,
+        user_id: &str,
+        day: i32,
+        bytes: i64,
+        user_budget: i64,
+        channel_budget: i64,
+        expires_at: Timestamp,
+    ) -> Result<bool> {
+        check_egress(day, bytes)?;
+        // Never fits: refuse before either counter is written
+        if !egress_fits(user_budget, bytes) || !egress_fits(channel_budget, bytes) {
+            return Ok(false);
+        }
+
+        // The user's counter first; a refusal there never reaches the
+        // channel's. The two are separate atomic writes: a channel refusal
+        // keeps the user's charge.
+        let charged = add_egress(
+            self,
+            user_egress_id(channel_id, user_id, day),
+            doc! {
+                "channel_id": channel_id,
+                "user_id": user_id,
+                "day": day,
+                "expires_at": date_bson(&expires_at)
+            },
+            bytes,
+            user_budget,
+        )
+        .await?;
+        if !charged {
+            return Ok(false);
+        }
+        self.add_protected_channel_egress(channel_id, day, bytes, channel_budget, expires_at)
+            .await
+    }
+}

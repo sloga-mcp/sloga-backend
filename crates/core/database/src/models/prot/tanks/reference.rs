@@ -2642,6 +2642,39 @@ impl AbstractProtTanks for ReferenceDb {
     }
 
     async fn purge_protected_channel_content(&self, channel_id: &str) -> Result<ProtPurgeCounts> {
+        use crate::{AbstractProtectedChannelBlobs, ProtectedBlobDeletedReason};
+
+        // The tombstone is checked on its own lock first, so a refused purge
+        // marks nothing; it is checked again below under the purge's locks
+        let tombstoned = self
+            .channel_entitlements
+            .lock()
+            .await
+            .values()
+            .any(|entitlement| {
+                entitlement.channel_id == channel_id
+                    && entitlement.state == ChannelEntitlementState::Deleted
+            });
+        if !tombstoned {
+            log::error!("PROT_PURGE_REFUSED channel={channel_id} (no Deleted entitlement)");
+            return Err(create_error!(InvalidOperation));
+        }
+
+        // The blobs go before the messages (S3), as on Mongo. The mark takes
+        // its own locks, so it runs before the purge's (no trait method is
+        // called while a map is held). The tombstone never moves and the
+        // mark is idempotent: a re-run marks nothing twice. Held rows are
+        // skipped and keep counting, and the storage record stays. A send
+        // already past its checks can still land after the mark: before the
+        // message delete its blob stays live with its message gone, after it
+        // blob and message both stay. Such a late send is left to the next
+        // purge pass or to the reconciler, which must also treat a missing
+        // channel and a Deleted entitlement as gone.
+        let reason = ProtectedBlobDeletedReason::Purged;
+        let blobs = self
+            .mark_protected_blobs_deleted_for_channel(channel_id, reason)
+            .await?;
+
         let mut messages = self.messages.lock().await;
         let entitlements = self.channel_entitlements.lock().await;
         let mut groups = self.mls_groups.lock().await;
@@ -2692,6 +2725,7 @@ impl AbstractProtTanks for ReferenceDb {
             commits: commit_count as u64,
             join_intents: intent_count as u64,
             envelopes: envelope_count as u64,
+            blobs,
         })
     }
 

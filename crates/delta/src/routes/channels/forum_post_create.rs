@@ -39,6 +39,15 @@ pub async fn create_forum_post(
         })
     })?;
 
+    // The files of a protected channel (`blob_ids`, S3) never ride a forum
+    // post: a forum and its posts are never protected. Refused from the
+    // request alone, before the post or anything else is created.
+    if data.message.blob_ids.is_some() {
+        return Err(create_error!(ProtectedFieldRefused {
+            field: "blob_ids".to_string()
+        }));
+    }
+
     // Posts can only be created in forum channels (this is also the E2EE
     // fail-closed gate — DMs/groups can never be forums).
     let forum = target.as_channel(db).await?;
@@ -562,5 +571,66 @@ mod test {
             .collect();
         assert!(!active.contains(&never_id));
         assert!(active.contains(&day_id));
+    }
+
+    #[test]
+    fn create_post_refuses_blob_ids() {
+        crate::util::test::rt().block_on(create_post_refuses_blob_ids_case())
+    }
+
+    /// `blob_ids` in the starter message is refused with
+    /// `ProtectedFieldRefused` from the request alone: the same answer for a
+    /// forum and for a channel that takes no posts, and no post is created
+    async fn create_post_refuses_blob_ids_case() {
+        let harness = TestHarness::new().await;
+        let (_, session, user) = harness.new_user().await;
+        let (mut server, channels) = harness.new_server(&user).await;
+        let forum = new_forum(&harness, &mut server).await;
+        let text = channels.first().expect("a text channel");
+
+        let one = json!([ulid::Ulid::new().to_string()]);
+        let empty = json!([]);
+        for (channel_id, ids, case) in [
+            (forum.id(), &one, "a forum, one id"),
+            (forum.id(), &empty, "a forum, an empty list"),
+            (text.id(), &one, "not a forum"),
+        ] {
+            let response = harness
+                .client
+                .post(format!("/channels/{channel_id}/posts"))
+                .header(Header::new("x-session-token", session.token.to_string()))
+                .header(ContentType::JSON)
+                .body(
+                    json!({
+                        "title": "files",
+                        "message": { "content": "hi", "blob_ids": ids }
+                    })
+                    .to_string(),
+                )
+                .dispatch()
+                .await;
+            assert_eq!(response.status(), Status::BadRequest, "{case}");
+            let error: serde_json::Value = response.into_json().await.expect("error body");
+            assert_eq!(error["type"], "ProtectedFieldRefused", "{case}: {error}");
+            assert_eq!(error["field"], "blob_ids", "{case}: {error}");
+        }
+
+        // Nothing was posted: the forum's activity marker never moved
+        let refetched = harness
+            .db
+            .fetch_channel(forum.id())
+            .await
+            .expect("refetch forum");
+        assert!(matches!(
+            refetched,
+            Channel::Forum {
+                last_message_id: None,
+                ..
+            }
+        ));
+
+        // The same post without the ids is created
+        let response = post_forum_post(&harness, &session.token, &forum, "plain", None).await;
+        assert_eq!(response.status(), Status::Ok);
     }
 }

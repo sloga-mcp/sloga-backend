@@ -607,6 +607,8 @@ pub struct ProtPurgeCounts {
     pub commits: u64,
     pub join_intents: u64,
     pub envelopes: u64,
+    /// Blobs marked `Deleted { Purged }` (S3); their objects go later
+    pub blobs: u64,
 }
 
 /// One FIFO lot of a tank (9.2): a contribution, or a capture net of its launch return

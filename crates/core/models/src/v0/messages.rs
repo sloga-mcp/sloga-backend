@@ -147,6 +147,13 @@ auto_derived_partial!(
         #[serde(skip_serializing_if = "Option::is_none")]
         pub encrypted: Option<EncryptedPayload>,
 
+        /// Ids of the protected channel blobs this message carries.
+        ///
+        /// Protected channels only: 1 to 5 ids, set once when the message
+        /// is sent. The files themselves are opaque to the server.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        pub blob_ids: Option<Vec<String>>,
+
         /// Bitfield of message flags
         ///
         /// https://docs.rs/revolt-models/latest/revolt_models/v0/enum.MessageFlags.html
@@ -412,6 +419,14 @@ auto_derived!(
         /// Required on a protected channel and refused everywhere else.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub encrypted: Option<EncryptedPayload>,
+
+        /// Ids of the protected channel blobs this message carries
+        /// (protected channels only)
+        ///
+        /// 1 to 5 ids of files this device uploaded into the channel, no
+        /// duplicates. Refused everywhere else.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub blob_ids: Option<Vec<String>>,
 
         /// Bitfield of message flags
         ///
@@ -930,6 +945,7 @@ impl PushNotification {
             forwarded: None,
             crosspost: None,
             encrypted: None,
+            blob_ids: None,
             flags: msg.flags,
         }
     }
@@ -1556,7 +1572,7 @@ mod push_redaction_tests {
     const ALLOWED_KEYS: [&str; 5] = ["_id", "nonce", "channel", "author", "flags"];
 
     /// One distinct marker per populated field outside the allowlist
-    const SENTINELS: [&str; 30] = [
+    const SENTINELS: [&str; 31] = [
         "LEAK_CONTENT",
         "LEAK_USER_DISPLAY_NAME",
         "LEAK_USER_STATUS",
@@ -1585,6 +1601,7 @@ mod push_redaction_tests {
         "LEAK_SOFTRES_NOTE",
         "LEAK_FORWARDED_CONTENT",
         "LEAKCROSSPOSTMESSAGE",
+        "LEAKB10B1D",
         "\"edited\"",
         "\"pinned\"",
     ];
@@ -1673,6 +1690,7 @@ mod push_redaction_tests {
                 "channel_id": "01JA00000000000000CROSSCHAN",
                 "server_id": "01JA0000000000000CROSSSERVER",
             },
+            "blob_ids": ["LEAKB10B1D"],
             "flags": 5,
         })
     }
@@ -1723,6 +1741,49 @@ mod push_redaction_tests {
             assert_eq!(push.message.author, "01JA00000000000000000USERA");
             assert_eq!(push.message.flags, 5);
         }
+    }
+
+    /// S3: the ids of a protected message's files never reach a push
+    /// service, whichever of the two signs marks the message protected
+    #[test]
+    fn protected_notification_carries_no_blob_ids() {
+        const BLOB_A: &str = "01JA0000000000000000000B01";
+        const BLOB_B: &str = "01JA0000000000000000000B02";
+        let with_blobs = || {
+            message(serde_json::json!({
+                "encrypted": encrypted(),
+                "blob_ids": [BLOB_A, BLOB_B],
+            }))
+        };
+        assert_eq!(
+            with_blobs().blob_ids,
+            Some(vec![BLOB_A.to_string(), BLOB_B.to_string()])
+        );
+
+        for protected_channel in [true, false] {
+            let push = PushNotification::from_with_hosts(
+                with_blobs(),
+                None,
+                channel(protected_channel),
+                &hosts(),
+            );
+            assert_redacted(&push);
+            assert_eq!(push.message.blob_ids, None);
+
+            let serialized = serde_json::to_string(&push).unwrap();
+            for leak in ["blob_ids", BLOB_A, BLOB_B] {
+                assert!(
+                    !serialized.contains(leak),
+                    "{leak} leaked into {serialized}"
+                );
+            }
+        }
+
+        // A stray row without ciphertext in a protected channel loses them too
+        let stray = message(serde_json::json!({ "blob_ids": [BLOB_A] }));
+        let push = PushNotification::from_with_hosts(stray, None, channel(true), &hosts());
+        assert_eq!(push.message.blob_ids, None);
+        assert!(!serde_json::to_string(&push).unwrap().contains(BLOB_A));
     }
 
     /// The same message outside a protected channel passes through whole,

@@ -1696,10 +1696,13 @@ async fn land_or_abandon(
 
 /// One purge pass of an ended tank's channel (6.5), then `purge_passes += 1`.
 /// A channel the owner deleted (gone, or an owner delete that erased the
-/// entitlement with `delete_protected_channel_data`) has nothing left to
-/// purge: the channel delete removed its content, so the pass is only
-/// counted (contracts 26). Any other channel is purged behind its Deleted
-/// tombstone; the purge refuses without one, and the pass is not counted.
+/// entitlement with `delete_protected_channel_data`) is not purged here: the
+/// channel delete removes its content, and that call also marks its files
+/// `ChannelDeleted` (held ones aside), so the pass is only counted (contracts
+/// 26). A delete cut short is finished by its retry; a file whose send landed
+/// after the mark is the reconciler's. Any other channel is purged behind its
+/// Deleted tombstone; the purge refuses without one, and the pass is not
+/// counted.
 async fn purge_tank_content(db: &Database, tank: &ProtTank, now_ms: i64) -> Result<()> {
     if let Some(channel_id) = tank_channel(tank) {
         let channel_gone = match db.fetch_channel(channel_id).await {
@@ -1724,14 +1727,15 @@ async fn purge_tank_content(db: &Database, tank: &ProtTank, now_ms: i64) -> Resu
             let counts = db.purge_protected_channel_content(channel_id).await?;
             log::info!(
                 "prot: tank {} purge pass {}: {} messages, {} groups, {} commits, {} join \
-                 intents, {} envelopes",
+                 intents, {} envelopes, {} blobs",
                 tank.id,
                 tank.purge_passes + 1,
                 counts.messages,
                 counts.groups,
                 counts.commits,
                 counts.join_intents,
-                counts.envelopes
+                counts.envelopes,
+                counts.blobs
             );
         }
     }
