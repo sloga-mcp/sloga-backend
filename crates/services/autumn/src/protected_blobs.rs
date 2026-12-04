@@ -1209,6 +1209,8 @@ pub(crate) mod tests {
             created_at: Timestamp::now_utc(),
             last_seen_at: Timestamp::now_utc(),
             last_session_id: session_id.to_string(),
+            features: 0,
+            features_signature: None,
         }
     }
 
