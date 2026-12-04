@@ -131,6 +131,7 @@ mod test {
                 sticker_ids: None,
                 encrypted: None,
                 ephemeral: None,
+                blob_ids: None,
                 flags: None,
             },
             v0::MessageAuthor::User(&user.clone().into(&harness.db, Some(&user)).await),

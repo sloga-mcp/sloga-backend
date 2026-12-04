@@ -3573,6 +3573,8 @@ impl AbstractProtTanks for MongoDb {
     }
 
     async fn purge_protected_channel_content(&self, channel_id: &str) -> Result<ProtPurgeCounts> {
+        use crate::{AbstractProtectedChannelBlobs, ProtectedBlobDeletedReason};
+
         // NOT a transaction (a channel can hold 10^5 messages); idempotent.
         // Only behind a Deleted tombstone: a purge never touches a channel
         // that can still carry traffic.
@@ -3589,6 +3591,20 @@ impl AbstractProtTanks for MongoDb {
             log::error!("PROT_PURGE_REFUSED channel={channel_id} (no Deleted entitlement)");
             return Err(create_error!(InvalidOperation));
         }
+
+        // The blobs go before the messages (S3), so a purge cut short has
+        // already queued their objects. The mark is idempotent: a re-run
+        // marks nothing twice. Held rows are skipped and keep counting, and
+        // the storage record stays (it moves only by the bytes released).
+        // A send already past its checks can still commit after the mark:
+        // before the message delete its blob stays live with its message
+        // gone, after it blob and message both stay. Such a late send is
+        // left to the next purge pass or to the reconciler, which must also
+        // treat a missing channel and a Deleted entitlement as gone.
+        let reason = ProtectedBlobDeletedReason::Purged;
+        let blobs = self
+            .mark_protected_blobs_deleted_for_channel(channel_id, reason)
+            .await?;
 
         let messages = self
             .col::<Document>(MESSAGES)
@@ -3618,6 +3634,7 @@ impl AbstractProtTanks for MongoDb {
                 commits: 0,
                 join_intents: 0,
                 envelopes: 0,
+                blobs,
             });
         }
 
@@ -3653,6 +3670,7 @@ impl AbstractProtTanks for MongoDb {
             commits,
             join_intents,
             envelopes,
+            blobs,
         })
     }
 
@@ -4459,6 +4477,7 @@ mod tests {
                     commits: 1,
                     join_intents: 1,
                     envelopes: 1,
+                    blobs: 0,
                 }
             );
             assert_eq!(count(mongo, "messages", doc! { "_id": "m3" }).await, 1);
@@ -4489,6 +4508,7 @@ mod tests {
                     commits: 0,
                     join_intents: 0,
                     envelopes: 0,
+                    blobs: 0,
                 }
             );
         });

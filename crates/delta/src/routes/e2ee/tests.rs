@@ -75,6 +75,8 @@ impl TestDevice {
             replace_one_time_keys: false,
             split_from: None,
             split_proof: None,
+            features: 0,
+            features_signature: None,
         }
     }
 }
@@ -3267,6 +3269,425 @@ async fn own_listing_has_fallback_keys_and_session_name_peer_listing_does_not_ca
             .collect();
         assert_eq!(keys, identity_only, "{entry}");
     }
+}
+
+// ========================================================================
+// Device features
+// ========================================================================
+
+/// The features signature by `signer`, over values the caller picks.
+/// Spelled out here, not taken from the model, so a drift in the server's
+/// canonical string fails these tests
+fn sign_features(
+    signer: &SigningKey,
+    protocol_version: i32,
+    device_id: &str,
+    ed25519_key: &str,
+    features: u32,
+) -> String {
+    let payload = format!(
+        "sloga:e2ee:features:v1\n{protocol_version}\n{device_id}\n{ed25519_key}\n{features}"
+    );
+    STANDARD_NO_PAD.encode(signer.sign(payload.as_bytes()).to_bytes())
+}
+
+impl TestDevice {
+    /// A bundle advertising `features`, correctly signed
+    fn features_bundle(&self, one_time_keys: usize, features: u32) -> v0::DataPublishE2EEKeys {
+        let mut bundle = self.bundle(one_time_keys);
+        bundle.features = features;
+        bundle.features_signature = Some(sign_features(
+            &self.signing_key,
+            E2EE_PROTOCOL_VERSION,
+            &self.device_id,
+            &bundle.ed25519_key,
+            features,
+        ));
+        bundle
+    }
+}
+
+/// `PUT /e2ee/keys` with any JSON body (no MFA ticket): the status
+async fn put_keys_raw(
+    harness: &TestHarness,
+    session_token: &str,
+    body: &serde_json::Value,
+) -> Status {
+    harness
+        .client
+        .put("/e2ee/keys")
+        .header(ContentType::JSON)
+        .header(Header::new("x-session-token", session_token.to_string()))
+        .body(body.to_string())
+        .dispatch()
+        .await
+        .status()
+}
+
+/// Bind the device to a new session of the account, as a device claim does.
+/// The publish route allows 10 requests per window per session, so a test
+/// that needs more moves on to a new one
+async fn rebind(
+    harness: &TestHarness,
+    account: &revolt_database::Account,
+    user: &User,
+    device: &TestDevice,
+) -> revolt_database::Session {
+    let session = account
+        .create_session(&harness.db, "rebind".to_string())
+        .await
+        .unwrap();
+    harness
+        .db
+        .update_e2ee_identity_session(
+            &user.id,
+            &device.device_id,
+            &session.id,
+            iso8601_timestamp::Timestamp::now_utc(),
+        )
+        .await
+        .unwrap();
+    session
+}
+
+/// The one device entry of `user` as `session` gets it in the key bundle
+/// and in the device listing, raw
+async fn fetched_device(
+    harness: &TestHarness,
+    session: &revolt_database::Session,
+    user: &User,
+) -> Vec<serde_json::Value> {
+    let mut entries = vec![];
+    for (path, list) in [("keys", "/devices"), ("devices", "")] {
+        let response = TestHarness::with_session(
+            session.clone(),
+            harness.client.get(format!("/e2ee/{path}/{}", user.id)),
+        )
+        .await;
+        assert_eq!(response.status(), Status::Ok, "{path}");
+        let body: serde_json::Value =
+            serde_json::from_str(&response.into_string().await.unwrap()).unwrap();
+        let devices = body.pointer(list).unwrap().as_array().unwrap();
+        assert_eq!(devices.len(), 1, "{path}: {body}");
+        entries.push(devices[0].clone());
+    }
+    entries
+}
+
+/// Features are stored as published (unknown bits included) and returned to
+/// the owner and to peers, by both routes. A republish replaces them, and a
+/// publish without the fields resets them, first or not
+#[test]
+fn features_round_trip_and_reset() {
+    crate::util::test::rt().block_on(features_round_trip_and_reset_case())
+}
+
+async fn features_round_trip_and_reset_case() {
+    let harness = TestHarness::new().await;
+    let (account_a, session_a, user_a) = harness.new_user().await;
+    let (account_b, session_b, user_b) = harness.new_user().await;
+    make_dm_eligible(&harness, &user_a, &user_b).await;
+    publish_device(&harness, &account_b.id, &session_b.token, 1).await;
+
+    let device = TestDevice::new();
+    let mut first = true;
+    // 2^31 and above do not fit an i32
+    for features in [1, 3, 2, 0x8000_0000, u32::MAX] {
+        let bundle = device.features_bundle(1, features);
+        let (status, body) =
+            put_keys(&harness, &account_a.id, &session_a.token, first, &bundle).await;
+        assert_eq!(status, Status::Ok, "{features}: {body}");
+        first = false;
+
+        let stored = harness
+            .db
+            .fetch_e2ee_identity(&user_a.id, &device.device_id)
+            .await
+            .unwrap();
+        assert_eq!(stored.features, features);
+        assert_eq!(stored.features_signature, bundle.features_signature);
+        stored.verify().expect("the stored row verifies");
+
+        for session in [&session_a, &session_b] {
+            for entry in fetched_device(&harness, session, &user_a).await {
+                assert_eq!(entry["features"], serde_json::json!(features), "{entry}");
+                assert_eq!(
+                    entry["features_signature"].as_str(),
+                    bundle.features_signature.as_deref(),
+                    "{entry}"
+                );
+            }
+        }
+    }
+
+    // Ways to publish none: the body of a client that has never heard of the
+    // fields, an explicit 0, and 0 with a signature (valid or not)
+    let mut without = serde_json::to_value(device.bundle(1)).unwrap();
+    without.as_object_mut().unwrap().remove("features");
+    assert!(without.get("features_signature").is_none());
+    let zero = serde_json::to_value(device.bundle(1)).unwrap();
+    assert_eq!(zero["features"], 0);
+    let signed_zero = serde_json::to_value(device.features_bundle(1, 0)).unwrap();
+    assert!(signed_zero["features_signature"].is_string());
+    let mut garbage_zero = signed_zero.clone();
+    garbage_zero["features_signature"] = "x".repeat(4096).into();
+
+    let session_a = rebind(&harness, &account_a, &user_a, &device).await;
+    for body in [without, zero, signed_zero, garbage_zero] {
+        let (status, _) = put_keys(
+            &harness,
+            &account_a.id,
+            &session_a.token,
+            false,
+            &device.features_bundle(1, 3),
+        )
+        .await;
+        assert_eq!(status, Status::Ok);
+        let set = harness
+            .db
+            .fetch_e2ee_identity(&user_a.id, &device.device_id)
+            .await
+            .unwrap();
+        assert_eq!(set.features, 3);
+
+        assert_eq!(
+            put_keys_raw(&harness, &session_a.token, &body).await,
+            Status::Ok,
+            "{body}"
+        );
+        let reset = harness
+            .db
+            .fetch_e2ee_identity(&user_a.id, &device.device_id)
+            .await
+            .unwrap();
+        assert_eq!(reset.features, 0, "{body}");
+        assert_eq!(reset.features_signature, None, "{body}");
+
+        for entry in fetched_device(&harness, &session_b, &user_a).await {
+            assert!(entry.get("features").is_none(), "{}", entry);
+            assert!(entry.get("features_signature").is_none(), "{}", entry);
+        }
+    }
+
+    // The same device revoked, then published again without the fields
+    let session_a = rebind(&harness, &account_a, &user_a, &device).await;
+    let (status, _) = put_keys(
+        &harness,
+        &account_a.id,
+        &session_a.token,
+        false,
+        &device.features_bundle(1, 3),
+    )
+    .await;
+    assert_eq!(status, Status::Ok);
+    assert!(
+        E2EEIdentity::revoke_device(&harness.db, &user_a.id, &device.device_id)
+            .await
+            .unwrap()
+    );
+    let (status, body) = put_keys(
+        &harness,
+        &account_a.id,
+        &session_a.token,
+        true,
+        &device.bundle(1),
+    )
+    .await;
+    assert_eq!(status, Status::Ok, "{body}");
+    let stored = harness
+        .db
+        .fetch_e2ee_identity(&user_a.id, &device.device_id)
+        .await
+        .unwrap();
+    assert_eq!(stored.features, 0);
+    assert_eq!(stored.features_signature, None);
+}
+
+/// Every way a non-zero value (1) can come without proof by this device
+fn unproven_features(device: &TestDevice) -> Vec<(&'static str, Option<String>)> {
+    let other = TestDevice::new();
+    let key = &device.signing_key;
+    let id = device.device_id.as_str();
+    let ed25519 = device.ed25519_key();
+    let sign = |signer: &SigningKey, version: i32, id: &str, ed25519: &str, features: u32| {
+        Some(sign_features(signer, version, id, ed25519, features))
+    };
+    let sign_raw =
+        |payload: String| Some(STANDARD_NO_PAD.encode(key.sign(payload.as_bytes()).to_bytes()));
+    let valid = sign_features(key, 1, id, &ed25519, 1);
+    let valid_bytes = STANDARD_NO_PAD.decode(&valid).unwrap();
+
+    vec![
+        ("missing", None),
+        ("empty", Some(String::new())),
+        ("random", Some(STANDARD_NO_PAD.encode(random_bytes::<64>()))),
+        ("not base64", Some("*".repeat(86))),
+        ("padded", Some(format!("{valid}=="))),
+        ("short", Some(STANDARD_NO_PAD.encode(&valid_bytes[..63]))),
+        (
+            "too long",
+            Some("A".repeat(super::MAX_SIGNATURE_LENGTH + 1)),
+        ),
+        (
+            "another signer",
+            sign(&other.signing_key, 1, id, &ed25519, 1),
+        ),
+        (
+            "another device id",
+            sign(key, 1, &other.device_id, &ed25519, 1),
+        ),
+        ("another key", sign(key, 1, id, &other.ed25519_key(), 1)),
+        ("another version", sign(key, 2, id, &ed25519, 1)),
+        ("a smaller value", sign(key, 1, id, &ed25519, 0)),
+        ("a larger value", sign(key, 1, id, &ed25519, 3)),
+        ("a longer value", sign(key, 1, id, &ed25519, 11)),
+        ("the identity signature", Some(device.bundle(0).signature)),
+        ("no context", sign_raw(format!("1\n{id}\n{ed25519}\n1"))),
+        (
+            "a trailing newline",
+            sign_raw(format!("sloga:e2ee:features:v1\n1\n{id}\n{ed25519}\n1\n")),
+        ),
+    ]
+}
+
+/// A first publication with any unproven value is refused: no row, no
+/// one-time keys. The proven one is then accepted
+#[test]
+fn unproven_features_on_a_first_publication_store_nothing() {
+    crate::util::test::rt().block_on(unproven_features_on_a_first_publication_store_nothing_case())
+}
+
+async fn unproven_features_on_a_first_publication_store_nothing_case() {
+    let harness = TestHarness::new().await;
+    let (account, session, user) = harness.new_user().await;
+    let device = TestDevice::new();
+    let id = device.device_id.as_str();
+
+    // The publish route allows 10 requests per window per session
+    for cases in unproven_features(&device).chunks(8) {
+        let session = account
+            .create_session(&harness.db, "features".to_string())
+            .await
+            .unwrap();
+        for (name, signature) in cases {
+            let mut bundle = device.bundle(2);
+            bundle.features = 1;
+            bundle.features_signature = signature.clone();
+            let (status, body) =
+                put_keys(&harness, &account.id, &session.token, true, &bundle).await;
+            assert_eq!(status, Status::BadRequest, "{name}: {body}");
+            assert_eq!(body["type"], "FailedValidation", "{name}: {body}");
+            assert!(
+                harness.db.fetch_e2ee_identity(&user.id, id).await.is_err(),
+                "{}: a row was stored",
+                name
+            );
+            let one_time_keys = harness.db.count_e2ee_one_time_keys(&user.id, id).await;
+            assert_eq!(one_time_keys.unwrap(), 0, "{name}");
+        }
+    }
+
+    let bundle = device.features_bundle(2, 1);
+    let (status, body) = put_keys(&harness, &account.id, &session.token, true, &bundle).await;
+    assert_eq!(status, Status::Ok, "{body}");
+    let stored = harness.db.fetch_e2ee_identity(&user.id, id).await.unwrap();
+    assert_eq!(stored.features, 1);
+}
+
+/// A republish with any unproven value is refused: the row (fallback key,
+/// features and signature) and the one-time keys stay exactly as they were
+#[test]
+fn unproven_features_on_a_republish_change_nothing() {
+    crate::util::test::rt().block_on(unproven_features_on_a_republish_change_nothing_case())
+}
+
+async fn unproven_features_on_a_republish_change_nothing_case() {
+    let harness = TestHarness::new().await;
+    let (account, session, user) = harness.new_user().await;
+    let device = TestDevice::new();
+    let id = device.device_id.as_str();
+    let bundle = device.features_bundle(2, 1);
+    let (status, body) = put_keys(&harness, &account.id, &session.token, true, &bundle).await;
+    assert_eq!(status, Status::Ok, "{body}");
+
+    for cases in unproven_features(&device).chunks(8) {
+        let session = rebind(&harness, &account, &user, &device).await;
+        let before = harness.db.fetch_e2ee_identity(&user.id, id).await.unwrap();
+        assert_eq!(before.features, 1);
+
+        for (name, signature) in cases {
+            let mut bundle = device.bundle(0);
+            bundle.fallback_key = device.signed_key(E2EE_SIGN_CONTEXT_FALLBACK, "fallback1");
+            bundle.one_time_keys = vec![device.signed_key(E2EE_SIGN_CONTEXT_ONE_TIME, "late")];
+            bundle.replace_one_time_keys = true;
+            bundle.features = 1;
+            bundle.features_signature = signature.clone();
+            let (status, body) =
+                put_keys(&harness, &account.id, &session.token, false, &bundle).await;
+            assert_eq!(status, Status::BadRequest, "{name}: {body}");
+            assert_eq!(body["type"], "FailedValidation", "{name}: {body}");
+            let after = harness.db.fetch_e2ee_identity(&user.id, id).await.unwrap();
+            assert_eq!(after, before, "{name}");
+            let one_time_keys = harness.db.count_e2ee_one_time_keys(&user.id, id).await;
+            assert_eq!(one_time_keys.unwrap(), 2, "{name}");
+        }
+    }
+}
+
+/// A validly signed features value changes nothing about who may republish:
+/// an unbound session is refused, and so is another identity key under the
+/// same device id. Neither stores anything
+#[test]
+fn features_need_the_bound_session_and_the_bound_key() {
+    crate::util::test::rt().block_on(features_need_the_bound_session_and_the_bound_key_case())
+}
+
+async fn features_need_the_bound_session_and_the_bound_key_case() {
+    let harness = TestHarness::new().await;
+    let (account, session, user) = harness.new_user().await;
+    let device = TestDevice::new();
+    let (status, body) = put_keys(
+        &harness,
+        &account.id,
+        &session.token,
+        true,
+        &device.features_bundle(2, 1),
+    )
+    .await;
+    assert_eq!(status, Status::Ok, "{body}");
+    let before = harness
+        .db
+        .fetch_e2ee_identity(&user.id, &device.device_id)
+        .await
+        .unwrap();
+
+    let web = account
+        .create_session(&harness.db, "web".to_string())
+        .await
+        .unwrap();
+    for bundle in [device.features_bundle(1, 3), device.bundle(1)] {
+        let (status, body) = put_keys(&harness, &account.id, &web.token, true, &bundle).await;
+        assert_eq!(status, Status::Unauthorized, "{body}");
+    }
+
+    let mut impostor = TestDevice::new();
+    impostor.device_id = device.device_id.clone();
+    let (status, body) = put_keys(
+        &harness,
+        &account.id,
+        &session.token,
+        true,
+        &impostor.features_bundle(1, 3),
+    )
+    .await;
+    assert_eq!(status, Status::BadRequest, "{body}");
+
+    let after = harness
+        .db
+        .fetch_e2ee_identity(&user.id, &device.device_id)
+        .await
+        .unwrap();
+    assert_eq!(after, before);
 }
 
 /// D5: `GET /` advertises split support, so a client offers the split only

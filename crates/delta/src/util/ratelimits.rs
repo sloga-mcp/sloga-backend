@@ -192,6 +192,16 @@ impl<'a> RatelimitResolver<Request<'a>> for DeltaRatelimits {
                         return ("afk_idle", Some(id));
                     }
 
+                    // The storage meter of a protected channel: a read the
+                    // client makes when the meter opens or a file is picked.
+                    // Own bucket, so it neither spends nor is starved by the
+                    // plain channels bucket; the owner's breakdown
+                    // (.../members) shares it. Every method, so a HEAD lands
+                    // here too.
+                    if extra == Some("protected_storage") {
+                        return ("protected_storage", Some(id));
+                    }
+
                     // Following an announcement channel creates a webhook in
                     // the target and fans events to two server topics — bound
                     // it separately (both POST create and DELETE unfollow live
@@ -607,6 +617,9 @@ impl<'a> RatelimitResolver<Request<'a>> for DeltaRatelimits {
             // a withdrawal (plus up to three retries) when activity returns.
             // 10 per window is far above that and still bounds a script.
             "afk_idle" => 10,
+            // Storage meter: once per opened meter or picked file, and after
+            // a refusal. 10 is ample for a person.
+            "protected_storage" => 10,
             // Offer + respond are deliberate, user-paced actions.
             "remote_control_offer" => 2,
             // "Ask for a turn": user-paced, and request spam at a streamer
@@ -783,6 +796,11 @@ mod tests {
         ""
     }
 
+    #[rocket::get("/<_id>/protected_storage")]
+    fn protected_storage_get(_id: &str) -> &'static str {
+        ""
+    }
+
     /// The channel routes, on the same database-free Rocket as `client()`.
     fn channels_client() -> Client {
         let rocket = rocket::build()
@@ -791,7 +809,12 @@ mod tests {
             .mount("/", revolt_ratelimits::rocket::routes())
             .mount(
                 "/channels",
-                rocket::routes![afk_idle_put, afk_idle_delete, rc_capable_put],
+                rocket::routes![
+                    afk_idle_put,
+                    afk_idle_delete,
+                    rc_capable_put,
+                    protected_storage_get
+                ],
             );
         Client::untracked(rocket).expect("rocket builds without a database")
     }
@@ -978,6 +1001,62 @@ mod tests {
             delete.headers().get_one("X-RateLimit-Remaining"),
             Some("7"),
             "the afk_idle bucket has spent exactly its own three requests"
+        );
+    }
+
+    /// The storage meter's read has a counter of its own, per channel, with
+    /// and without the version prefix
+    #[test]
+    fn protected_storage_reads_have_their_own_bucket() {
+        use revolt_ratelimits::ratelimiter::RatelimitResolver;
+
+        let client = channels_client();
+
+        for request in [
+            client.get("/channels/01CHN/protected_storage"),
+            client.head("/channels/01CHN/protected_storage"),
+            client.get("/channels/01CHN/protected_storage/members"),
+            client.get("/0.8/channels/01CHN/protected_storage"),
+        ] {
+            assert_eq!(
+                DeltaRatelimits.resolve_bucket(&*request),
+                ("protected_storage", Some("01CHN"))
+            );
+        }
+        assert_eq!(
+            DeltaRatelimits.resolve_bucket(&*client.get("/channels/01CHN/seats")),
+            ("channels", Some("01CHN")),
+            "the seats route must still land on the channels bucket"
+        );
+
+        let read = client.get("/channels/01CHN/protected_storage").dispatch();
+        assert_eq!(read.status(), Status::Ok);
+        assert_eq!(limit(&read), 10);
+        let other = client.get("/channels/01OTHER/protected_storage").dispatch();
+        assert_ne!(bucket(&other), bucket(&read));
+
+        // Ten reads, then 429; the channels bucket is untouched
+        for _ in 0..9 {
+            assert_eq!(
+                client
+                    .get("/channels/01CHN/protected_storage")
+                    .dispatch()
+                    .status(),
+                Status::Ok
+            );
+        }
+        assert_eq!(
+            client
+                .get("/channels/01CHN/protected_storage")
+                .dispatch()
+                .status(),
+            Status::TooManyRequests
+        );
+        let channels = client.put("/channels/01CHN/rc_capable").dispatch();
+        assert_eq!(channels.status(), Status::Ok);
+        assert_eq!(
+            channels.headers().get_one("X-RateLimit-Remaining"),
+            Some("14")
         );
     }
 

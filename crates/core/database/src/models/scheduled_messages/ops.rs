@@ -101,6 +101,7 @@ mod tests {
                 sticker_ids: None,
                 encrypted: None,
                 ephemeral: None,
+                blob_ids: None,
                 flags: None,
             },
             status: ScheduledMessageStatus::Pending,

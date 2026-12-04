@@ -273,6 +273,87 @@ mod test {
             .assert_no_buffered_event(protected.id(), |event| matches!(event, EventV1::Message(_)));
     }
 
+    /// `blob_ids` (S3) belongs to a protected channel, where a webhook never
+    /// writes. An ordinary channel's webhook is refused it with
+    /// `ProtectedFieldRefused`: no message row, no event, the named
+    /// attachment not claimed, the nonce not consumed
+    #[test]
+    fn execute_with_blob_ids_is_refused_without_side_effects() {
+        crate::util::test::rt().block_on(Box::pin(
+            execute_with_blob_ids_is_refused_without_side_effects_case(),
+        ))
+    }
+
+    async fn execute_with_blob_ids_is_refused_without_side_effects_case() {
+        let mut harness = TestHarness::new().await;
+        let (_, _, owner) = harness.new_user().await;
+        let (server, _) = harness.new_server(&owner).await;
+        let channel = harness.new_channel(&server).await;
+        let hook = webhook(
+            &channel,
+            &owner.id,
+            *revolt_permissions::DEFAULT_WEBHOOK_PERMISSIONS
+                | ChannelPermission::UploadFiles as u64,
+        );
+        harness.db.insert_webhook(&hook).await.expect("`Webhook`");
+        let file_id = unclaimed_attachment(&harness, &hook.id).await;
+        let nonce = ulid::Ulid::new().to_string();
+
+        for (ids, case) in [
+            (json!([ulid::Ulid::new().to_string()]), "one id"),
+            (json!([]), "an empty list"),
+        ] {
+            let refused = execute(
+                &harness,
+                &hook.id,
+                token(&hook),
+                &json!({
+                    "content": "from a webhook",
+                    "nonce": nonce,
+                    "attachments": [file_id],
+                    "blob_ids": ids,
+                }),
+            )
+            .await;
+            assert_refused(&refused, Status::BadRequest, "ProtectedFieldRefused", case);
+            let error: Value = serde_json::from_str(&refused.1).expect("a JSON error body");
+            assert_eq!(error["field"], "blob_ids", "{case}: {}", refused.1);
+        }
+
+        assert_eq!(stored_messages(&harness, &channel).await, 0);
+        let file = harness
+            .db
+            .fetch_attachment("attachments", &file_id)
+            .await
+            .expect("the named attachment");
+        assert!(file.used_for.is_none(), "the named attachment was claimed");
+
+        // Positive control and marker: the same body without `blob_ids`
+        // sends, with the same nonce and attachment
+        let (status, sent) = execute(
+            &harness,
+            &hook.id,
+            token(&hook),
+            &json!({ "content": "from a webhook", "nonce": nonce, "attachments": [file_id] }),
+        )
+        .await;
+        assert_eq!(status, Status::Ok, "without blob_ids: {sent}");
+        let sent: Value = serde_json::from_str(&sent).expect("the sent message");
+        let sent_id = sent["_id"].as_str().expect("a message id").to_string();
+        assert_eq!(stored_messages(&harness, &channel).await, 1);
+
+        harness
+            .wait_for_event(channel.id(), |event| match event {
+                EventV1::Message(message) => message.id == sent_id,
+                _ => false,
+            })
+            .await;
+        harness.assert_no_buffered_event(channel.id(), |event| match event {
+            EventV1::Message(message) => message.id != sent_id,
+            _ => false,
+        });
+    }
+
     /// The refusal runs before the webhook's per-field permission checks: a
     /// webhook that may only send gets `ChannelProtected` in a protected
     /// channel and the pre-W2 `MissingPermission` in an ordinary one

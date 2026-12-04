@@ -42,6 +42,10 @@ pub const E2EE_SIGN_CONTEXT_IDENTITY: &str = "acutest:e2ee:identity";
 pub const E2EE_SIGN_CONTEXT_FALLBACK: &str = "acutest:e2ee:fallback";
 pub const E2EE_SIGN_CONTEXT_ONE_TIME: &str = "acutest:e2ee:one-time";
 
+/// Signature context of a device's advertised feature bits
+/// ([`E2EEIdentity::features_payload`]).
+pub const E2EE_SIGN_CONTEXT_FEATURES: &str = "sloga:e2ee:features:v1";
+
 auto_derived!(
     /// A signed Curve25519 public key (fallback or one-time)
     pub struct E2EESignedKey {
@@ -94,6 +98,14 @@ auto_derived!(
         /// Session that most recently published keys or proved possession of
         /// this device's identity key
         pub last_session_id: String,
+        /// Features this device advertised in its last publish, as a bit set
+        /// (unknown bits are kept). A publish without them resets this to 0
+        #[serde(default, skip_serializing_if = "crate::if_zero_u32")]
+        pub features: u32,
+        /// Ed25519 signature by the device identity key over
+        /// [`E2EEIdentity::features_payload`]; none when `features` is 0
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub features_signature: Option<String>,
     }
 );
 
@@ -560,15 +572,28 @@ impl E2EEIdentity {
         format!("{E2EE_SIGN_CONTEXT_IDENTITY}\nprotocol_version:{protocol_version}\ndevice_id:{device_id}\ned25519:{ed25519_key}\ncurve25519:{curve25519_key}")
     }
 
+    /// Canonical payload covered by the features signature (no trailing
+    /// newline, both numbers in decimal). Mirrored byte for byte in the
+    /// native core
+    pub fn features_payload(
+        protocol_version: i32,
+        device_id: &str,
+        ed25519_key: &str,
+        features: u32,
+    ) -> String {
+        format!("{E2EE_SIGN_CONTEXT_FEATURES}\n{protocol_version}\n{device_id}\n{ed25519_key}\n{features}")
+    }
+
     /// Parse and structurally validate this identity's Ed25519 key
     pub fn verifying_key(&self) -> Option<VerifyingKey> {
         let bytes = decode_exact(&self.ed25519_key, 32)?;
         VerifyingKey::from_bytes(&bytes.try_into().expect("32 bytes checked above")).ok()
     }
 
-    /// Verify the identity self-signature and every signed key attached to
-    /// this identity. Fails closed: any structural or signature failure is
-    /// a rejection.
+    /// Verify the identity self-signature, every signed key attached to
+    /// this identity and the features signature (required unless
+    /// `features` is 0). Fails closed: any structural or signature failure
+    /// is a rejection.
     pub fn verify(&self) -> Result<()> {
         let Some(verifying_key) = self.verifying_key() else {
             return Err(create_error!(FailedValidation {
@@ -609,6 +634,26 @@ impl E2EEIdentity {
                 self.protocol_version,
                 &self.device_id,
             )?;
+        }
+
+        if self.features != 0 {
+            let payload = Self::features_payload(
+                self.protocol_version,
+                &self.device_id,
+                &self.ed25519_key,
+                self.features,
+            );
+
+            let verified = self
+                .features_signature
+                .as_deref()
+                .is_some_and(|signature| verify_signature(&verifying_key, &payload, signature));
+
+            if !verified {
+                return Err(create_error!(FailedValidation {
+                    error: "invalid features signature".to_string()
+                }));
+            }
         }
 
         Ok(())

@@ -521,6 +521,7 @@ impl TestHarness {
                 sticker_ids: None,
                 encrypted: None,
                 ephemeral: None,
+                blob_ids: None,
                 flags: None,
             },
             v0::MessageAuthor::User(&user.clone().into(&self.db, Some(user)).await),
@@ -905,6 +906,8 @@ impl TestE2EEDevice {
             created_at: now,
             last_seen_at: now,
             last_session_id: session_id.to_string(),
+            features: 0,
+            features_signature: None,
         };
 
         TestE2EEDevice {
@@ -2349,6 +2352,7 @@ mod protected_fixture_tests {
                 sticker_ids: None,
                 encrypted: Some(member_device.encrypted_payload(&successor)),
                 ephemeral: None,
+                blob_ids: None,
                 flags: None,
             },
             false,

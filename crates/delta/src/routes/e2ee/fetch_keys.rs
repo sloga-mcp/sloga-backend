@@ -66,6 +66,8 @@ pub async fn fetch_keys(
             }),
             fallback_key: identity.fallback_key.into(),
             one_time_keys_remaining,
+            features: identity.features,
+            features_signature: identity.features_signature,
         });
     }
 

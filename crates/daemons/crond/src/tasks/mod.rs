@@ -30,6 +30,9 @@ pub mod prune_remote_control_grants;
 pub mod prune_mls_groups;
 pub mod prune_mls_key_packages;
 pub mod prune_mls_text_commits;
+pub mod prune_protected_blobs;
+#[cfg(test)]
+mod prune_protected_blobs_e2e;
 pub mod prune_upload_sessions;
 pub mod qualify_referrals;
 pub mod scheduled_messages;

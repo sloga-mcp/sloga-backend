@@ -19,6 +19,19 @@ impl RatelimitResolver<Parts> for AutumnRatelimits {
             // per-recipient downloads rather than public CDN traffic
             (&Method::POST, &["e2ee"]) => ("e2ee_upload", None),
             (&Method::GET, &["e2ee", _]) => ("e2ee_fetch", None),
+            // Releases arrive in the same bursts as fetches (a device that
+            // fetched a backlog releases it); the bucket is separate so that
+            // neither can starve the other
+            (&Method::DELETE, &["e2ee", _]) => ("e2ee_delete", None),
+            // Protected channel blobs (ciphertext only). Own buckets, so they
+            // never share accounting with the E2EE blob routes above. Both
+            // arms pin the literal `protected` and `blobs` segments and the
+            // exact segment count, so no other route can land in them. HEAD
+            // is served by the GET route, so it is metered with it
+            (&Method::POST, &["protected", _, "blobs"]) => ("protected_upload", None),
+            (&Method::GET | &Method::HEAD, &["protected", _, "blobs", _]) => {
+                ("protected_fetch", None)
+            }
             // Chunked uploads: session creation is scarce (each open session
             // can park gigabytes of parts); part PUTs must flow fast enough
             // for 150 parts at 3-way client concurrency plus retries;
@@ -41,8 +54,236 @@ impl RatelimitResolver<Parts> for AutumnRatelimits {
             "upload_session" => 20,
             "e2ee_upload" => 10,
             "e2ee_fetch" => 100,
+            "e2ee_delete" => 100,
+            "protected_upload" => 10,
+            "protected_fetch" => 100,
             "any" => u32::MAX,
             _ => unreachable!("Bucket defined but no limit set"),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::http::Request;
+
+    fn parts(method: Method, uri: &str) -> Parts {
+        Request::builder()
+            .method(method)
+            .uri(uri)
+            .body(())
+            .unwrap()
+            .into_parts()
+            .0
+    }
+
+    #[track_caller]
+    fn assert_bucket(method: Method, uri: &str, expected: (&str, Option<&str>)) {
+        let parts = parts(method.clone(), uri);
+        assert_eq!(
+            AutumnRatelimits.resolve_bucket(&parts),
+            expected,
+            "{method} {uri}"
+        );
+    }
+
+    /// Protected S3: the channel blob upload has its own bucket, as tight
+    /// as the E2EE blob upload it is modelled on.
+    #[test]
+    fn protected_upload_has_its_own_bucket() {
+        for uri in [
+            "/protected/01CHN/blobs",
+            "/protected/01CHN/blobs/",
+            "/protected/01CHN/blobs?x=1",
+        ] {
+            assert_bucket(Method::POST, uri, ("protected_upload", None));
+        }
+
+        assert_eq!(
+            AutumnRatelimits.resolve_bucket_limit("protected_upload"),
+            10
+        );
+        assert_eq!(
+            AutumnRatelimits.resolve_bucket_limit("protected_upload"),
+            AutumnRatelimits.resolve_bucket_limit("e2ee_upload"),
+            "the upload bucket must stay as tight as the E2EE blob upload"
+        );
+    }
+
+    /// Protected S3: the channel blob fetch has its own bucket. HEAD is
+    /// served by the GET route, so it must be metered with it.
+    #[test]
+    fn protected_fetch_has_its_own_bucket() {
+        for method in [Method::GET, Method::HEAD] {
+            for uri in [
+                "/protected/01CHN/blobs/01BLOB",
+                "/protected/01CHN/blobs/01BLOB/",
+            ] {
+                assert_bucket(method.clone(), uri, ("protected_fetch", None));
+            }
+        }
+
+        assert_eq!(
+            AutumnRatelimits.resolve_bucket_limit("protected_fetch"),
+            100
+        );
+        assert_eq!(
+            AutumnRatelimits.resolve_bucket_limit("protected_fetch"),
+            AutumnRatelimits.resolve_bucket_limit("e2ee_fetch"),
+        );
+    }
+
+    /// The two arms match one method and one exact path shape each. Anything
+    /// near them resolves to the bucket it had before the arms existed.
+    #[test]
+    fn protected_arms_match_the_exact_shape_only() {
+        // Right path, wrong method
+        assert_bucket(Method::GET, "/protected/01CHN/blobs", ("any", None));
+        assert_bucket(Method::PUT, "/protected/01CHN/blobs", ("any", None));
+        assert_bucket(Method::DELETE, "/protected/01CHN/blobs", ("any", None));
+        assert_bucket(Method::OPTIONS, "/protected/01CHN/blobs", ("any", None));
+        assert_bucket(Method::POST, "/protected/01CHN/blobs/01BLOB", ("any", None));
+        assert_bucket(Method::PUT, "/protected/01CHN/blobs/01BLOB", ("any", None));
+        assert_bucket(
+            Method::DELETE,
+            "/protected/01CHN/blobs/01BLOB",
+            ("any", None),
+        );
+
+        // Wrong literal segment
+        assert_bucket(Method::POST, "/other/01CHN/blobs", ("any", None));
+        assert_bucket(Method::POST, "/protected/01CHN/other", ("any", None));
+        assert_bucket(Method::POST, "/Protected/01CHN/blobs", ("any", None));
+        assert_bucket(Method::GET, "/other/01CHN/blobs/01BLOB", ("any", None));
+        assert_bucket(Method::GET, "/protected/01CHN/other/01BLOB", ("any", None));
+        assert_bucket(Method::GET, "/e2ee/01CHN/blobs/01BLOB", ("any", None));
+
+        // Wrong segment count
+        assert_bucket(Method::POST, "/protected/blobs", ("any", None));
+        assert_bucket(Method::GET, "/protected/01CHN", ("any", None));
+        assert_bucket(
+            Method::GET,
+            "/protected/01CHN/blobs/01BLOB/extra",
+            ("any", None),
+        );
+        assert_bucket(Method::POST, "/prefix/protected/01CHN/blobs", ("any", None));
+
+        // A single segment is still an upload to that tag
+        assert_bucket(Method::POST, "/protected", ("upload", Some("protected")));
+
+        // The chunked upload arms match any first segment, `protected` too
+        assert_bucket(
+            Method::POST,
+            "/protected/upload/create",
+            ("upload_create", None),
+        );
+        assert_bucket(
+            Method::GET,
+            "/protected/upload/01SESSION",
+            ("upload_session", None),
+        );
+    }
+
+    /// Every route that existed before the protected arms keeps its bucket
+    /// and its limit.
+    #[test]
+    fn existing_routes_keep_their_buckets() {
+        // E2EE blob transit storage
+        assert_bucket(Method::POST, "/e2ee", ("e2ee_upload", None));
+        assert_bucket(Method::GET, "/e2ee/01BLOB", ("e2ee_fetch", None));
+
+        // Plain upload and download
+        assert_bucket(
+            Method::POST,
+            "/attachments",
+            ("upload", Some("attachments")),
+        );
+        assert_bucket(Method::GET, "/attachments/01FILE", ("any", None));
+        assert_bucket(Method::GET, "/attachments/01FILE/name.png", ("any", None));
+
+        // Take It Down evidence
+        assert_bucket(Method::GET, "/takedown/evidence/01FILE", ("any", None));
+
+        // Chunked uploads
+        assert_bucket(
+            Method::POST,
+            "/attachments/upload/create",
+            ("upload_create", None),
+        );
+        assert_bucket(
+            Method::PUT,
+            "/attachments/upload/01SESSION/part/3",
+            ("upload_part", None),
+        );
+        assert_bucket(
+            Method::GET,
+            "/attachments/upload/01SESSION",
+            ("upload_session", None),
+        );
+        assert_bucket(
+            Method::POST,
+            "/attachments/upload/01SESSION/complete",
+            ("upload_session", None),
+        );
+        assert_bucket(
+            Method::DELETE,
+            "/attachments/upload/01SESSION",
+            ("upload_session", None),
+        );
+
+        assert_bucket(Method::GET, "/", ("any", None));
+        assert_bucket(Method::GET, "/ratelimit", ("any", None));
+
+        for (bucket, limit) in [
+            ("upload", 10),
+            ("upload_create", 5),
+            ("upload_part", 30),
+            ("upload_session", 20),
+            ("e2ee_upload", 10),
+            ("e2ee_fetch", 100),
+            ("any", u32::MAX),
+        ] {
+            assert_eq!(
+                AutumnRatelimits.resolve_bucket_limit(bucket),
+                limit,
+                "{bucket}"
+            );
+        }
+    }
+
+    fn bucket(method: Method, path: &str) -> (String, u32) {
+        let (parts, ()) = Request::builder()
+            .method(method)
+            .uri(path)
+            .body(())
+            .unwrap()
+            .into_parts();
+        let (bucket, resource) = AutumnRatelimits.resolve_bucket(&parts);
+        assert!(resource.is_none(), "one bucket per caller, not per blob");
+        let limit = AutumnRatelimits.resolve_bucket_limit(bucket);
+        (bucket.to_string(), limit)
+    }
+
+    #[test]
+    fn e2ee_blob_delete_has_its_own_bucket() {
+        assert_eq!(
+            bucket(Method::DELETE, "/e2ee/01BLOB"),
+            ("e2ee_delete".to_string(), 100)
+        );
+
+        // The siblings keep theirs
+        assert_eq!(
+            bucket(Method::GET, "/e2ee/01BLOB"),
+            ("e2ee_fetch".to_string(), 100)
+        );
+        assert_eq!(
+            bucket(Method::POST, "/e2ee"),
+            ("e2ee_upload".to_string(), 10)
+        );
+        assert_eq!(
+            bucket(Method::DELETE, "/attachments/upload/01SESSION"),
+            ("upload_session".to_string(), 20)
+        );
     }
 }

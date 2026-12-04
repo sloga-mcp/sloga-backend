@@ -212,6 +212,10 @@ impl IntoResponse for Error {
             ErrorType::ProtStoreProductUnknown => StatusCode::BAD_REQUEST,
             ErrorType::ProtStoreVerifyFailed => StatusCode::BAD_REQUEST,
             ErrorType::ProtStoreUnavailable => StatusCode::SERVICE_UNAVAILABLE,
+
+            ErrorType::ProtectedStorageFull { .. } => StatusCode::CONFLICT,
+            ErrorType::ProtectedStorageShareFull { .. } => StatusCode::CONFLICT,
+            ErrorType::ProtectedBlobInvalid => StatusCode::BAD_REQUEST,
         };
 
         // The body no longer carries the location, so log it for server
@@ -572,5 +576,89 @@ mod tests {
             body,
             serde_json::json!({ "type": "ProtectedClientOutdated", "min": 2 })
         );
+    }
+
+    /// S3: a full channel is a 409 state refusal (a 413 reads as a body limit
+    /// to proxies), `used` and `allowance` in the body and nothing else;
+    /// `rocket.rs` pins the same answer
+    #[test]
+    fn protected_storage_full_is_conflict_with_counts_in_body() {
+        let response = crate::create_error!(ProtectedStorageFull {
+            used: 4_900_000_000,
+            allowance: 5_000_000_000,
+        })
+        .into_response();
+
+        assert_eq!(response.status(), StatusCode::CONFLICT);
+        assert_eq!(
+            response
+                .headers()
+                .get(header::CONTENT_TYPE)
+                .map(|value| value.as_bytes()),
+            Some(&b"application/json"[..])
+        );
+
+        let body = ready(axum::body::to_bytes(response.into_body(), usize::MAX)).expect("body");
+        let body: serde_json::Value = serde_json::from_slice(&body).expect("JSON body");
+        assert_eq!(
+            body,
+            serde_json::json!({
+                "type": "ProtectedStorageFull",
+                "used": 4_900_000_000_i64,
+                "allowance": 5_000_000_000_i64,
+            })
+        );
+    }
+
+    /// S3: an uploader over their share is a 409 like a full channel, `used`
+    /// and `max_share` in the body and nothing else; `rocket.rs` pins the same
+    /// answer
+    #[test]
+    fn protected_storage_share_full_is_conflict_with_counts_in_body() {
+        let response = crate::create_error!(ProtectedStorageShareFull {
+            used: 4_400_000_000,
+            max_share: 4_500_000_000,
+        })
+        .into_response();
+
+        assert_eq!(response.status(), StatusCode::CONFLICT);
+        assert_eq!(
+            response
+                .headers()
+                .get(header::CONTENT_TYPE)
+                .map(|value| value.as_bytes()),
+            Some(&b"application/json"[..])
+        );
+
+        let body = ready(axum::body::to_bytes(response.into_body(), usize::MAX)).expect("body");
+        let body: serde_json::Value = serde_json::from_slice(&body).expect("JSON body");
+        assert_eq!(
+            body,
+            serde_json::json!({
+                "type": "ProtectedStorageShareFull",
+                "used": 4_400_000_000_i64,
+                "max_share": 4_500_000_000_i64,
+            })
+        );
+    }
+
+    /// S3: 400 and a body that is the type alone; `rocket.rs` pins the same
+    /// answer
+    #[test]
+    fn protected_blob_invalid_is_bad_request_with_type_only_body() {
+        let response = crate::create_error!(ProtectedBlobInvalid).into_response();
+
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(
+            response
+                .headers()
+                .get(header::CONTENT_TYPE)
+                .map(|value| value.as_bytes()),
+            Some(&b"application/json"[..])
+        );
+
+        let body = ready(axum::body::to_bytes(response.into_body(), usize::MAX)).expect("body");
+        let body: serde_json::Value = serde_json::from_slice(&body).expect("JSON body");
+        assert_eq!(body, serde_json::json!({ "type": "ProtectedBlobInvalid" }));
     }
 }

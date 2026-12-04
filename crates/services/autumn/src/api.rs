@@ -109,7 +109,27 @@ pub async fn router() -> Router<AppState> {
                 .options(options)
                 .layer(DefaultBodyLimit::max(crate::e2ee::E2EE_BLOB_BODY_LIMIT)),
         )
-        .route("/e2ee/:blob_id", get(crate::e2ee::fetch_blob))
+        .route(
+            "/e2ee/:blob_id",
+            get(crate::e2ee::fetch_blob)
+                .delete(crate::e2ee::delete_blob)
+                .options(options),
+        )
+        // Protected channel blobs: the literal `protected` and `blobs`
+        // segments win over the tag routes below. The upload carries its own
+        // body limit, one blob plus multipart slack.
+        .route(
+            "/protected/:channel_id/blobs",
+            post(crate::protected_blobs::upload_protected_blob)
+                .options(options)
+                .layer(DefaultBodyLimit::max(
+                    crate::protected_blobs::PROTECTED_BLOB_BODY_LIMIT,
+                )),
+        )
+        .route(
+            "/protected/:channel_id/blobs/:blob_id",
+            get(crate::protected_blobs::fetch_protected_blob),
+        )
         // Take It Down evidence, reviewers only; static segments win over
         // the tag routes below
         .route("/takedown/evidence/:file_id", get(evidence::fetch_evidence))
@@ -1207,5 +1227,843 @@ async fn fetch_file(
             let data = retrieve_file_by_hash(&hash).await?;
             crate::download::serve_legacy_buffer(&hash, data, range)
         }
+    }
+}
+
+#[cfg(test)]
+mod router_tests {
+    use std::{net::SocketAddr, panic::AssertUnwindSafe, time::Duration};
+
+    use axum::{http::StatusCode, Router};
+    use futures::FutureExt;
+    use revolt_database::{
+        Database, DatabaseInfo, ProtectedBlobDeletedReason, ProtectedBlobState,
+        ProtectedChannelBlob,
+    };
+    use revolt_files::{delete_from_s3, object_exists_in_s3};
+    use revolt_ratelimits::axum::RatelimitStorage;
+    use tokio::{
+        io::{AsyncReadExt, AsyncWriteExt},
+        net::{TcpListener, TcpSocket, TcpStream},
+    };
+
+    use crate::{
+        protected_blobs::{
+            tests::{
+                channel_egress, ensure_bucket, files_message, forget_store_reads,
+                override_settings, override_settings_for_large_files, override_total_timeout,
+                seed, store_reads, token, CHANNEL, MEMBER, OUTSIDER_SESSION, SECOND_SESSION,
+                SESSION, TEST_BUCKET, UNKNOWN_CHANNEL,
+            },
+            MAX_PROTECTED_BLOB_SIZE, PROTECTED_BLOB_BODY_LIMIT, UPLOAD_IDLE_TIMEOUT,
+        },
+        ratelimits::AutumnRatelimits,
+        AppState,
+    };
+
+    async fn serve() -> SocketAddr {
+        serve_with(Database::Reference(Default::default())).await
+    }
+
+    /// Serve the real router on a loopback port
+    async fn serve_with(database: Database) -> SocketAddr {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        serve_on(listener, database).await
+    }
+
+    /// Serve the real router on `listener`. Building it panics if two routes
+    /// overlap, so every test here also covers that.
+    async fn serve_on(listener: TcpListener, database: Database) -> SocketAddr {
+        // The config is read once per process: under `cargo test` a test here
+        // may be the one that reads it, and the S3 tests need this bucket
+        std::env::set_var("REVOLT__FILES__S3__DEFAULT_BUCKET", TEST_BUCKET);
+
+        let app: Router = super::router().await.with_state(AppState {
+            database,
+            ratelimit_storage: RatelimitStorage::new(AutumnRatelimits),
+        });
+        let address = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app.into_make_service()).await });
+        address
+    }
+
+    /// Status of one request sent with no credentials and no body
+    async fn status(address: SocketAddr, method: &str, path: &str) -> StatusCode {
+        let exchange = async {
+            let mut stream = TcpStream::connect(address).await.unwrap();
+            let request = format!(
+                "{method} {path} HTTP/1.1\r\nHost: localhost\r\n\
+                 Content-Length: 0\r\nConnection: close\r\n\r\n"
+            );
+            stream.write_all(request.as_bytes()).await.unwrap();
+            let mut response = Vec::new();
+            let _ = stream.read_to_end(&mut response).await;
+            response
+        };
+        let response = tokio::time::timeout(Duration::from_secs(10), exchange)
+            .await
+            .expect("no response from the router");
+        let text = String::from_utf8_lossy(&response);
+        let code = text
+            .split(' ')
+            .nth(1)
+            .unwrap_or_else(|| panic!("{method} {path}: no status line in {text:?}"));
+        StatusCode::from_bytes(code.as_bytes()).unwrap()
+    }
+
+    /// Both protected blob paths reach their own handler: with no credentials
+    /// the handler's first extractor answers 401. Without the routes the
+    /// upload path falls to the tag routes (405) and the fetch path matches
+    /// nothing (404).
+    #[tokio::test]
+    async fn protected_blob_routes_resolve() {
+        let address = serve().await;
+
+        assert_eq!(
+            status(address, "POST", "/protected/01CHN/blobs").await,
+            StatusCode::UNAUTHORIZED
+        );
+        assert_eq!(
+            status(address, "GET", "/protected/01CHN/blobs/01BLOB").await,
+            StatusCode::UNAUTHORIZED
+        );
+    }
+
+    /// The literal segments win over `/:tag/:file_id/:file_name`: a method
+    /// the protected paths do not take is refused there, never handed to the
+    /// tag routes. The neighbouring E2EE blob route still resolves.
+    #[tokio::test]
+    async fn protected_blob_paths_do_not_fall_through() {
+        let address = serve().await;
+
+        assert_eq!(
+            status(address, "GET", "/protected/01CHN/blobs").await,
+            StatusCode::METHOD_NOT_ALLOWED
+        );
+        assert_eq!(
+            status(address, "POST", "/protected/01CHN/blobs/01BLOB").await,
+            StatusCode::METHOD_NOT_ALLOWED
+        );
+        assert_eq!(
+            status(address, "GET", "/e2ee/01BLOB").await,
+            StatusCode::UNAUTHORIZED
+        );
+    }
+
+    // -----------------------------------------------------------------
+    // Protected channel files, over HTTP on a seeded channel. The settings
+    // are this thread's override, so these run under cargo test and nextest
+    // alike; the objects go to the scratch bucket.
+    // -----------------------------------------------------------------
+
+    const BOUNDARY: &str = "blobboundary";
+
+    /// One response, as it came over the wire
+    #[derive(Debug)]
+    struct Reply {
+        status: StatusCode,
+        /// Names in lower case
+        headers: Vec<(String, String)>,
+        body: Vec<u8>,
+    }
+
+    impl Reply {
+        fn header(&self, name: &str) -> Option<&str> {
+            self.headers
+                .iter()
+                .find(|(header, _)| header == name)
+                .map(|(_, value)| value.as_str())
+        }
+
+        /// Status and JSON body
+        fn json(&self) -> (u16, serde_json::Value) {
+            let body = serde_json::from_slice(&self.body).unwrap_or_else(|_| {
+                panic!("not JSON: {:?}", String::from_utf8_lossy(&self.body))
+            });
+            (self.status.as_u16(), body)
+        }
+
+        /// What every answer of the fetch route carries
+        #[track_caller]
+        fn assert_blob_headers(&self) {
+            for (name, value) in [
+                ("content-type", "application/octet-stream"),
+                ("content-disposition", "attachment"),
+                ("x-content-type-options", "nosniff"),
+                ("cache-control", "private, no-store"),
+                ("accept-ranges", "bytes"),
+            ] {
+                assert_eq!(self.header(name), Some(value), "{name}");
+            }
+        }
+    }
+
+    /// Send one request and read the response to the end of the connection
+    async fn send(
+        address: SocketAddr,
+        method: &str,
+        path: &str,
+        headers: &[(&str, &str)],
+        body: &[u8],
+    ) -> Reply {
+        let mut request = format!(
+            "{method} {path} HTTP/1.1\r\nHost: localhost\r\n\
+             Content-Length: {}\r\nConnection: close\r\n",
+            body.len()
+        );
+        for (name, value) in headers {
+            request.push_str(&format!("{name}: {value}\r\n"));
+        }
+        request.push_str("\r\n");
+        let mut request = request.into_bytes();
+        request.extend_from_slice(body);
+
+        let exchange = async {
+            let mut stream = TcpStream::connect(address).await.unwrap();
+            // A refusal may come before the whole body is taken
+            let _ = stream.write_all(&request).await;
+            let mut response = Vec::new();
+            let _ = stream.read_to_end(&mut response).await;
+            response
+        };
+        let response = tokio::time::timeout(Duration::from_secs(60), exchange)
+            .await
+            .expect("no response from the router");
+
+        let end = response
+            .windows(4)
+            .position(|window| window == b"\r\n\r\n")
+            .unwrap_or_else(|| panic!("{method} {path}: no response head in {response:?}"));
+        let head = String::from_utf8(response[..end].to_vec()).unwrap();
+        let mut lines = head.split("\r\n");
+        let code = lines.next().unwrap().split(' ').nth(1).unwrap();
+        let reply = Reply {
+            status: StatusCode::from_bytes(code.as_bytes()).unwrap(),
+            headers: lines
+                .map(|line| {
+                    let (name, value) = line.split_once(':').unwrap();
+                    (name.to_lowercase(), value.trim().to_string())
+                })
+                .collect(),
+            body: response[end + 4..].to_vec(),
+        };
+        // The body is the raw bytes, not chunks of them
+        assert_eq!(reply.header("transfer-encoding"), None);
+        reply
+    }
+
+    /// The `file` field, up to its first byte. `padding` spaces follow the
+    /// boundary, where a multipart reader skips them.
+    fn field_head(padding: usize) -> Vec<u8> {
+        let mut head = format!("--{BOUNDARY}").into_bytes();
+        head.resize(head.len() + padding, b' ');
+        head.extend_from_slice(
+            b"\r\nContent-Disposition: form-data; name=\"file\"; filename=\"blob\"\r\n\
+              Content-Type: application/octet-stream\r\n\r\n",
+        );
+        head
+    }
+
+    fn multipart(bytes: &[u8]) -> Vec<u8> {
+        let mut body = field_head(0);
+        body.extend_from_slice(bytes);
+        body.extend_from_slice(format!("\r\n--{BOUNDARY}--\r\n").as_bytes());
+        body
+    }
+
+    /// POST `body` to the upload route as the session `session_id`
+    async fn upload(
+        address: SocketAddr,
+        session_id: &str,
+        channel_id: &str,
+        declared: Option<&str>,
+        body: &[u8],
+    ) -> Reply {
+        let token = token(session_id);
+        let content_type = format!("multipart/form-data; boundary={BOUNDARY}");
+        let mut headers = vec![
+            ("x-session-token", token.as_str()),
+            ("content-type", content_type.as_str()),
+        ];
+        if let Some(declared) = declared {
+            headers.push(("x-blob-length", declared));
+        }
+
+        let path = format!("/protected/{channel_id}/blobs");
+        send(address, "POST", &path, &headers, body).await
+    }
+
+    /// Upload `bytes` as `MEMBER`, expecting `201 { id }`
+    async fn uploaded(address: SocketAddr, bytes: &[u8]) -> String {
+        let declared = bytes.len().to_string();
+        let body = multipart(bytes);
+        let reply = upload(address, SESSION, CHANNEL, Some(&declared), &body).await;
+
+        let (status, json) = reply.json();
+        assert_eq!(status, 201, "{json}");
+        let id = json["id"].as_str().expect("an id").to_string();
+        assert_eq!(json, serde_json::json!({ "id": id }));
+        assert!(ulid::Ulid::from_string(&id).is_ok(), "{id}");
+        id
+    }
+
+    /// GET or HEAD a blob of `CHANNEL` as the session `session_id`
+    async fn fetch(
+        address: SocketAddr,
+        method: &str,
+        session_id: &str,
+        blob_id: &str,
+        range: Option<&str>,
+    ) -> Reply {
+        let token = token(session_id);
+        let mut headers = vec![("x-session-token", token.as_str())];
+        if let Some(range) = range {
+            headers.push(("range", range));
+        }
+
+        let path = format!("/protected/{CHANNEL}/blobs/{blob_id}");
+        send(address, method, &path, &headers, b"").await
+    }
+
+    /// `(used, reserved)` of `CHANNEL`
+    async fn storage(db: &Database) -> (i64, i64) {
+        let storage = db.fetch_protected_storage(CHANNEL).await.unwrap();
+        (storage.used, storage.reserved)
+    }
+
+    /// Delete the object of `blob_id`
+    async fn discard(db: &Database, blob_id: &str) {
+        let row = db.fetch_protected_blob(CHANNEL, blob_id).await.unwrap();
+        let _ = delete_from_s3(&row.bucket_id, &row.path).await;
+    }
+
+    /// A seeded reference database behind the router
+    async fn seeded() -> (Database, SocketAddr) {
+        let db = Database::Reference(Default::default());
+        seed(&db).await;
+        let address = serve_with(db.clone()).await;
+        ensure_bucket().await;
+        (db, address)
+    }
+
+    #[tokio::test]
+    async fn protected_blob_round_trip_over_http() {
+        let _settings = override_settings(true);
+        let (db, address) = seeded().await;
+        let data: Vec<u8> = (0..200u8).collect();
+
+        let id = uploaded(address, &data).await;
+        let row = db.fetch_protected_blob(CHANNEL, &id).await.unwrap();
+        assert_eq!(row.state, ProtectedBlobState::Uploaded);
+        assert_eq!(row.uploader_user_id, MEMBER);
+        assert_eq!(row.size, 200);
+        assert_eq!(storage(&db).await, (200, 0));
+
+        // Whole
+        let reply = fetch(address, "GET", SESSION, &id, None).await;
+        assert_eq!(reply.status, StatusCode::OK);
+        reply.assert_blob_headers();
+        assert_eq!(reply.header("content-length"), Some("200"));
+        assert_eq!(reply.header("content-range"), None);
+        assert_eq!(reply.body, data);
+        assert_eq!(channel_egress(&db).await, 200);
+
+        // HEAD: the same headers, no body, nothing charged
+        let reply = fetch(address, "HEAD", SESSION, &id, None).await;
+        assert_eq!(reply.status, StatusCode::OK);
+        reply.assert_blob_headers();
+        assert_eq!(reply.header("content-length"), Some("200"));
+        assert!(reply.body.is_empty());
+        assert_eq!(channel_egress(&db).await, 200);
+
+        // A range
+        let reply = fetch(address, "GET", SESSION, &id, Some("bytes=10-19")).await;
+        assert_eq!(reply.status, StatusCode::PARTIAL_CONTENT);
+        reply.assert_blob_headers();
+        assert_eq!(reply.header("content-range"), Some("bytes 10-19/200"));
+        assert_eq!(reply.header("content-length"), Some("10"));
+        assert_eq!(reply.body, data[10..=19].to_vec());
+        assert_eq!(channel_egress(&db).await, 210);
+
+        // A range past the end
+        let reply = fetch(address, "GET", SESSION, &id, Some("bytes=200-")).await;
+        assert_eq!(reply.status, StatusCode::RANGE_NOT_SATISFIABLE);
+        reply.assert_blob_headers();
+        assert_eq!(reply.header("content-range"), Some("bytes */200"));
+        assert!(reply.body.is_empty());
+        assert_eq!(channel_egress(&db).await, 210);
+
+        discard(&db, &id).await;
+    }
+
+    /// With the files flag off every caller gets the flag refusal on both
+    /// routes, before any access check; the stored file is back with the flag
+    #[tokio::test]
+    async fn protected_blob_routes_follow_the_files_flag() {
+        let _on = override_settings(true);
+        let (db, address) = seeded().await;
+        let id = uploaded(address, b"kept").await;
+
+        let off = override_settings(false);
+        let refusal = (
+            400,
+            serde_json::json!({ "type": "FeatureDisabled", "feature": "protected_attachments" }),
+        );
+        for session_id in [SESSION, OUTSIDER_SESSION] {
+            let reply = upload(
+                address,
+                session_id,
+                CHANNEL,
+                Some("5"),
+                &multipart(b"hello"),
+            )
+            .await;
+            assert_eq!(reply.json(), refusal, "{session_id}");
+            let reply = fetch(address, "GET", session_id, &id, None).await;
+            assert_eq!(reply.json(), refusal, "{session_id}");
+            let reply = fetch(address, "HEAD", session_id, &id, None).await;
+            assert_eq!(reply.status, StatusCode::BAD_REQUEST, "{session_id}");
+        }
+        assert_eq!(storage(&db).await, (4, 0));
+        assert_eq!(channel_egress(&db).await, 0);
+
+        drop(off);
+        let _on = override_settings(true);
+        let reply = fetch(address, "GET", SESSION, &id, None).await;
+        assert_eq!(reply.status, StatusCode::OK);
+        assert_eq!(reply.body, b"kept");
+
+        discard(&db, &id).await;
+    }
+
+    /// A caller without access gets one answer on both routes: the very
+    /// bytes a seated member gets for a file that does not exist
+    #[tokio::test]
+    async fn protected_blob_outsider_gets_the_one_404() {
+        let _settings = override_settings(true);
+        let (db, address) = seeded().await;
+        let id = uploaded(address, b"secret").await;
+        let missing = ulid::Ulid::new().to_string();
+        let body = multipart(b"hello");
+
+        let replies = [
+            (
+                "upload",
+                upload(address, OUTSIDER_SESSION, CHANNEL, Some("5"), &body).await,
+            ),
+            (
+                "upload, unknown channel",
+                upload(address, OUTSIDER_SESSION, UNKNOWN_CHANNEL, Some("5"), &body).await,
+            ),
+            // The length is never looked at either
+            (
+                "upload, no length",
+                upload(address, OUTSIDER_SESSION, CHANNEL, None, &body).await,
+            ),
+            (
+                "fetch",
+                fetch(address, "GET", OUTSIDER_SESSION, &id, None).await,
+            ),
+            (
+                "fetch, missing file",
+                fetch(address, "GET", OUTSIDER_SESSION, &missing, None).await,
+            ),
+            (
+                "fetch, bad range",
+                fetch(address, "GET", OUTSIDER_SESSION, &id, Some("bytes=9-5")).await,
+            ),
+            // A seated member: a file that does not exist, and one that is
+            // still its uploader's only
+            (
+                "seated, missing file",
+                fetch(address, "GET", SESSION, &missing, None).await,
+            ),
+            (
+                "seated, not attached yet",
+                fetch(address, "GET", SECOND_SESSION, &id, None).await,
+            ),
+        ];
+        for (case, reply) in replies {
+            assert_eq!(
+                reply.json(),
+                (404, serde_json::json!({ "type": "NotFound" })),
+                "{case}"
+            );
+            assert_eq!(reply.body, br#"{"type":"NotFound"}"#, "{case}");
+        }
+        let reply = fetch(address, "HEAD", OUTSIDER_SESSION, &id, None).await;
+        assert_eq!(reply.status, StatusCode::NOT_FOUND);
+
+        // Nothing was reserved and nothing was charged
+        assert_eq!(storage(&db).await, (6, 0));
+        assert_eq!(channel_egress(&db).await, 0);
+
+        discard(&db, &id).await;
+    }
+
+    #[tokio::test]
+    async fn protected_blob_upload_needs_the_exact_length_header() {
+        let _settings = override_settings(true);
+        let (db, address) = seeded().await;
+        let body = multipart(&[7u8; 50]);
+
+        let invalid = serde_json::json!({ "type": "ProtectedBlobInvalid" });
+        let over = (MAX_PROTECTED_BLOB_SIZE + 1).to_string();
+        for (declared, status, json) in [
+            (None, 400, invalid.clone()),
+            (Some("fifty"), 400, invalid.clone()),
+            (Some("-50"), 400, invalid.clone()),
+            // One byte off either way: the body is read and given up
+            (Some("49"), 400, invalid.clone()),
+            (Some("51"), 400, invalid),
+            (Some("0"), 422, serde_json::json!({ "type": "FileTooSmall" })),
+            (
+                Some(over.as_str()),
+                422,
+                serde_json::json!({ "type": "FileTooLarge", "max": MAX_PROTECTED_BLOB_SIZE }),
+            ),
+        ] {
+            let reply = upload(address, SESSION, CHANNEL, declared, &body).await;
+            assert_eq!(reply.json(), (status, json), "{declared:?}");
+            assert_eq!(storage(&db).await, (0, 0), "{declared:?}");
+        }
+
+        // Control: the same body with its length is taken
+        let reply = upload(address, SESSION, CHANNEL, Some("50"), &body).await;
+        let (status, json) = reply.json();
+        assert_eq!(status, 201, "{json}");
+        assert_eq!(storage(&db).await, (50, 0));
+
+        discard(&db, json["id"].as_str().unwrap()).await;
+    }
+
+    /// The route takes a body of exactly `PROTECTED_BLOB_BODY_LIMIT` bytes
+    /// and not one more. The two bodies differ by one byte of padding in
+    /// front of the same small file, so the limit alone can refuse. They end
+    /// inside the closing delimiter, as soon as the file is known to be
+    /// complete, so no byte past the limit is left for the server not to read.
+    #[tokio::test]
+    async fn protected_blob_upload_has_its_own_body_limit() {
+        let _settings = override_settings(true);
+        let (db, address) = seeded().await;
+
+        let tail = format!("hello\r\n--{BOUNDARY}");
+        let bare = field_head(0).len() + tail.len();
+        let body_of_len = |len: usize| {
+            let mut body = field_head(len - bare);
+            body.extend_from_slice(tail.as_bytes());
+            assert_eq!(body.len(), len);
+            body
+        };
+
+        let over = body_of_len(PROTECTED_BLOB_BODY_LIMIT + 1);
+        let reply = upload(address, SESSION, CHANNEL, Some("5"), &over).await;
+        assert_eq!(
+            reply.json(),
+            (400, serde_json::json!({ "type": "ProtectedBlobInvalid" }))
+        );
+        assert_eq!(storage(&db).await, (0, 0));
+
+        // Far over axum's default of 2 MB, so the route's own limit holds
+        let exact = body_of_len(PROTECTED_BLOB_BODY_LIMIT);
+        let reply = upload(address, SESSION, CHANNEL, Some("5"), &exact).await;
+        let (status, json) = reply.json();
+        assert_eq!(status, 201, "{json}");
+        assert_eq!(storage(&db).await, (5, 0));
+
+        discard(&db, json["id"].as_str().unwrap()).await;
+    }
+
+    /// Socket buffer asked for on both ends of a stalled fetch, so the
+    /// kernel cannot take in a whole file by itself
+    const SOCKET_BUFFER: u32 = 256 * 1024;
+
+    /// The most a fetch may take from the store ahead of a client that does
+    /// not read. What can be in between is the server's write buffer (about
+    /// 400 KiB), one chunk of the store (about as much) and the two socket
+    /// buffers (the kernel doubles them): under 2 MiB.
+    const STALL_WINDOW: usize = 4 * 1024 * 1024;
+
+    /// Ask for a blob of `CHANNEL` and read no further than the response
+    /// head. Returns the open connection and what came over it so far.
+    async fn stalled_fetch(address: SocketAddr, blob_id: &str) -> (TcpStream, Vec<u8>) {
+        let socket = TcpSocket::new_v4().unwrap();
+        socket.set_recv_buffer_size(SOCKET_BUFFER).unwrap();
+        let mut stream = socket.connect(address).await.unwrap();
+        let request = format!(
+            "GET /protected/{CHANNEL}/blobs/{blob_id} HTTP/1.1\r\nHost: localhost\r\n\
+             x-session-token: {}\r\nConnection: close\r\n\r\n",
+            token(SESSION)
+        );
+        stream.write_all(request.as_bytes()).await.unwrap();
+
+        let mut received = Vec::new();
+        while !received.windows(4).any(|window| window == b"\r\n\r\n") {
+            let mut piece = [0u8; 1024];
+            let read = tokio::time::timeout(Duration::from_secs(60), stream.read(&mut piece))
+                .await
+                .expect("no response head")
+                .unwrap();
+            assert_ne!(read, 0, "closed inside the response head");
+            received.extend_from_slice(&piece[..read]);
+        }
+        assert!(
+            received.starts_with(b"HTTP/1.1 200 "),
+            "{:?}",
+            String::from_utf8_lossy(&received)
+        );
+        (stream, received)
+    }
+
+    /// The bytes each of `fetches` fetches has taken from the store, once
+    /// all have taken some and none has taken more for a second
+    async fn settled_store_reads(fetches: usize) -> Vec<usize> {
+        let mut last = store_reads();
+        let mut quiet = 0;
+        for _ in 0..600 {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            let now = store_reads();
+            let started = now.len() == fetches && now.iter().all(|read| *read > 0);
+            quiet = if started && now == last { quiet + 1 } else { 0 };
+            last = now;
+            if quiet == 20 {
+                return last;
+            }
+        }
+        panic!("the fetches never settled: {last:?}");
+    }
+
+    /// Several fetches of a file of the largest size at once, none of whose
+    /// clients reads: each takes a small window of the file from the store
+    /// and waits there. A client that reads on gets the whole file, and the
+    /// others still take no more.
+    #[tokio::test]
+    async fn concurrent_fetches_do_not_read_ahead_of_stalled_clients() {
+        const FETCHES: usize = 8;
+
+        let _settings = override_settings_for_large_files();
+        let db = Database::Reference(Default::default());
+        seed(&db).await;
+        // An accepted connection has the send buffer of its listener
+        let socket = TcpSocket::new_v4().unwrap();
+        socket.set_send_buffer_size(SOCKET_BUFFER).unwrap();
+        socket.bind(SocketAddr::from(([127, 0, 0, 1], 0))).unwrap();
+        let address = serve_on(socket.listen(64).unwrap(), db.clone()).await;
+        ensure_bucket().await;
+
+        let data: Vec<u8> = (0..MAX_PROTECTED_BLOB_SIZE)
+            .map(|n| (n % 251) as u8)
+            .collect();
+        let id = uploaded(address, &data).await;
+
+        forget_store_reads();
+        let mut clients =
+            futures::future::join_all((0..FETCHES).map(|_| stalled_fetch(address, &id))).await;
+        let reads = settled_store_reads(FETCHES).await;
+        eprintln!("taken from the store by stalled fetches: {reads:?}");
+        for read in &reads {
+            assert!(*read <= STALL_WINDOW, "{reads:?}");
+        }
+
+        // One client reads on
+        let (mut stream, mut response) = clients.pop().unwrap();
+        tokio::time::timeout(Duration::from_secs(60), stream.read_to_end(&mut response))
+            .await
+            .expect("the file never ended")
+            .unwrap();
+        let end = response
+            .windows(4)
+            .position(|window| window == b"\r\n\r\n")
+            .unwrap();
+        // Not `assert_eq`, which would print both
+        assert!(response[end + 4..] == data[..], "not the file");
+
+        // The meter saw that fetch whole, and the others wait where they were
+        let mut reads = settled_store_reads(FETCHES).await;
+        reads.sort_unstable();
+        assert_eq!(reads.pop(), Some(MAX_PROTECTED_BLOB_SIZE));
+        for read in &reads {
+            assert!(*read <= STALL_WINDOW, "{reads:?}");
+        }
+
+        drop(clients);
+        discard(&db, &id).await;
+    }
+
+    /// Every blob row of a reference database
+    async fn blob_rows(db: &Database) -> Vec<ProtectedChannelBlob> {
+        match db {
+            Database::Reference(reference) => reference
+                .protected_channel_blobs
+                .lock()
+                .await
+                .values()
+                .cloned()
+                .collect(),
+            _ => panic!("a test of the reference database"),
+        }
+    }
+
+    /// A client that sends a byte every 50 ms is never idle: the total
+    /// deadline ends its upload. It is answered, nothing is left at the
+    /// object's path, the reservation is released and the row is aborted.
+    #[tokio::test]
+    async fn trickled_upload_is_ended_by_the_total_deadline() {
+        const DECLARED: usize = 5_000;
+        let total = Duration::from_secs(2);
+        // Longer than the deadline, too short for the body to be completed
+        // and shorter than the idle limit
+        let patience = Duration::from_secs(20);
+        assert!(patience < UPLOAD_IDLE_TIMEOUT);
+
+        let _settings = override_settings(true);
+        let _total = override_total_timeout(total);
+        let (db, address) = seeded().await;
+
+        let mut request = format!(
+            "POST /protected/{CHANNEL}/blobs HTTP/1.1\r\nHost: localhost\r\n\
+             x-session-token: {}\r\nx-blob-length: {DECLARED}\r\n\
+             Content-Type: multipart/form-data; boundary={BOUNDARY}\r\n\
+             Content-Length: {}\r\nConnection: close\r\n\r\n",
+            token(SESSION),
+            multipart(&[7u8; DECLARED]).len()
+        )
+        .into_bytes();
+        request.extend_from_slice(&field_head(0));
+
+        let started = tokio::time::Instant::now();
+        let stream = TcpStream::connect(address).await.unwrap();
+        let (mut reader, mut writer) = stream.into_split();
+        writer.write_all(&request).await.unwrap();
+
+        // Ends when the server has closed the connection
+        let trickle = async {
+            let mut sent = 0_usize;
+            let mut held = false;
+            while writer.write_all(&[7u8]).await.is_ok() {
+                sent += 1;
+                held |= storage(&db).await == (0, DECLARED as i64);
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            (sent, held)
+        };
+        let answer = async {
+            let mut response = Vec::new();
+            let _ = reader.read_to_end(&mut response).await;
+            response
+        };
+        let (response, (sent, held)) =
+            tokio::time::timeout(patience, async { tokio::join!(answer, trickle) })
+                .await
+                .expect("the upload was not ended by its total deadline");
+        let took = started.elapsed();
+
+        let text = String::from_utf8_lossy(&response);
+        assert!(text.starts_with("HTTP/1.1 400 "), "{text:?}");
+        let (_, body) = text.split_once("\r\n\r\n").expect("a response head");
+        let body: serde_json::Value = serde_json::from_str(body).expect("a JSON body");
+        assert_eq!(body, serde_json::json!({ "type": "ProtectedBlobInvalid" }));
+        assert!(took >= total, "{took:?}");
+        // Some of the body came, far from all of it, with its bytes reserved
+        assert!((2..DECLARED / 2).contains(&sent), "{sent}");
+        assert!(held, "the reservation was never seen");
+
+        // The row is given up and its bytes are released
+        let rows = blob_rows(&db).await;
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].size, DECLARED as i64);
+        assert_eq!(rows[0].state, ProtectedBlobState::Deleted);
+        assert_eq!(
+            rows[0].deleted_reason,
+            Some(ProtectedBlobDeletedReason::Aborted)
+        );
+        assert_eq!(storage(&db).await, (0, 0));
+        // No object is left
+        assert!(!object_exists_in_s3(&rows[0].bucket_id, &rows[0].path)
+            .await
+            .unwrap());
+    }
+
+    /// Drop the throwaway database of a smoke test
+    async fn drop_test_database(db: &Database) {
+        if let Database::MongoDb(mongo) = db {
+            assert!(mongo.1.starts_with("revolt_test_"), "{}", mongo.1);
+            mongo.db().drop().await.unwrap();
+        }
+    }
+
+    /// Upload through the route, attach through `insert_message`, fetch as
+    /// another seated member; on the driver `TEST_DB` names
+    #[tokio::test]
+    async fn protected_blob_upload_attach_fetch_smoke() {
+        let _settings = override_settings(true);
+        // A name `test_teardown` and the sweep script know as throwaway
+        let name = format!("revolt_test_{:07}", ulid::Ulid::new().random() % 10_000_000);
+        let db = DatabaseInfo::Test(name).connect().await.unwrap();
+
+        let outcome = AssertUnwindSafe(upload_attach_fetch(db.clone()))
+            .catch_unwind()
+            .await;
+        drop_test_database(&db).await;
+        if let Err(panic) = outcome {
+            std::panic::resume_unwind(panic);
+        }
+    }
+
+    async fn upload_attach_fetch(db: Database) {
+        seed(&db).await;
+        let address = serve_with(db.clone()).await;
+        ensure_bucket().await;
+        let data: Vec<u8> = (0..200u8).rev().collect();
+
+        let id = uploaded(address, &data).await;
+        assert_eq!(storage(&db).await, (200, 0));
+        // Not attached: the uploading device's only
+        let reply = fetch(address, "GET", SECOND_SESSION, &id, None).await;
+        assert_eq!(reply.status, StatusCode::NOT_FOUND);
+
+        let message = files_message(&[id.as_str()]);
+        db.insert_message(&message).await.unwrap();
+        let row = db.fetch_protected_blob(CHANNEL, &id).await.unwrap();
+        assert_eq!(row.state, ProtectedBlobState::Attached);
+        assert_eq!(row.message_id.as_deref(), Some(message.id.as_str()));
+        assert_eq!(
+            db.fetch_message(&message.id).await.unwrap().blob_ids,
+            Some(vec![id.clone()])
+        );
+        // The bytes stay counted
+        assert_eq!(storage(&db).await, (200, 0));
+        assert_eq!(channel_egress(&db).await, 0);
+
+        // Attached: every seated member's
+        let reply = fetch(address, "GET", SECOND_SESSION, &id, None).await;
+        assert_eq!(reply.status, StatusCode::OK);
+        reply.assert_blob_headers();
+        assert_eq!(reply.body, data);
+        assert_eq!(channel_egress(&db).await, 200);
+        let reply = fetch(address, "GET", SECOND_SESSION, &id, Some("bytes=-5")).await;
+        assert_eq!(reply.status, StatusCode::PARTIAL_CONTENT);
+        assert_eq!(reply.body, data[195..].to_vec());
+        assert_eq!(channel_egress(&db).await, 205);
+
+        // And nobody else's
+        let reply = fetch(address, "GET", OUTSIDER_SESSION, &id, None).await;
+        assert_eq!(
+            reply.json(),
+            (404, serde_json::json!({ "type": "NotFound" }))
+        );
+        assert_eq!(channel_egress(&db).await, 205);
+
+        // A blob is attached once
+        let again = db.insert_message(&files_message(&[id.as_str()])).await;
+        assert!(
+            matches!(
+                again.as_ref().map_err(|error| &error.error_type),
+                Err(revolt_result::ErrorType::ProtectedBlobInvalid)
+            ),
+            "{again:?}"
+        );
+
+        discard(&db, &id).await;
     }
 }

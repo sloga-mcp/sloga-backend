@@ -765,6 +765,20 @@ restore_enabled = false
 # wiped list at protect, and the wipe route; flip it once every protected
 # device runs S4. ios = false keeps iPhone clients off protected channels
 # whatever enabled says (S8-O5; the client enforces it from the root advert).
+# attachments (S3 channel files) is OFF by default and stays off under the
+# protected-channels HOLD; flip it only once every protected device carries
+# the envelope v2 decoder. channel_egress_bytes_per_day is the served-bytes
+# budget per protected channel per UTC day: above it, file fetches for that
+# channel answer 429 until the next UTC day, and nothing is ever deleted; it
+# gets priced before attachments is flipped on. channel_egress_user_share_pct
+# is the share of that daily budget one member may use per UTC day, so one
+# member cannot spend the whole channel's budget. storage_per_slot_bytes and
+# channel_egress_bytes_per_day must be above 0, storage_max_share_pct and
+# channel_egress_user_share_pct 1 to 100, blob_orphan_hours and
+# blob_reconcile_grace_minutes at least 1: any
+# other value fails the config at load, so every service refuses to start. The env
+# form needs the double underscore, e.g.
+# REVOLT__FEATURES__PROTECTED_CHANNELS__STORAGE_PER_SLOT_BYTES=2000000000.
 #
 # [features.protected_channels]
 # enabled = false              # master switch for growth (grants, protect, seating, adds)
@@ -779,6 +793,13 @@ restore_enabled = false
 # history_link_user_cap_bytes = 13421772   # S4-RR-1: per writer user per holder group (64 MiB / 5)
 # history_wipe_batch = 1000                # S4-D22: rows per wipe batch; 0 is treated as 1
 # ios = false                              # S8-O5: iPhone-only server off switch for protected channels
+# attachments = false                      # S3: channel files; OFF by default, held with the protected-channels HOLD
+# storage_per_slot_bytes = 5000000000      # S3 D-3: ciphertext bytes per paid slot (pool = this x slot cap + extra); > 0
+# storage_max_share_pct = 50               # S3 D-5: most of the pool one uploader's live files may hold; 1 to 100
+# blob_orphan_hours = 6                    # S3: crond reaps Reserved/Uploaded blobs idle this long; >= 1
+# blob_reconcile_grace_minutes = 10        # S3: crond reaps an Attached blob whose message is gone only after this; >= 1
+# channel_egress_bytes_per_day = 50000000000  # S3: served bytes per channel per UTC day (50 GB); over it = 429, never a delete; > 0
+# channel_egress_user_share_pct = 25          # S3: share of that daily budget one member may use per UTC day; 1 to 100
 
 [features.limits]
 

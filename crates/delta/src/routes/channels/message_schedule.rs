@@ -38,7 +38,7 @@ fn now_ms() -> i64 {
 /// Pending scheduled messages are strictly private to their author.
 ///
 /// A protected channel (or a thread under one) refuses scheduling, and an
-/// encrypted payload is refused on every channel.
+/// encrypted payload or `blob_ids` is refused on every channel.
 #[openapi(tag = "Messaging")]
 #[post("/<target>/scheduled_messages", data = "<data>")]
 pub async fn message_schedule(
@@ -79,6 +79,16 @@ pub async fn message_schedule(
     if payload.ephemeral.is_some() {
         return Err(create_error!(FailedValidation {
             error: "ephemeral messages cannot be scheduled".to_string()
+        }));
+    }
+
+    // The files of a protected channel (`blob_ids`, S3) ride an encrypted
+    // send only, and a scheduled message is never one. Refused on every
+    // channel, from the request alone like the payload above, before the
+    // nonce, the attachment claims and the insert.
+    if payload.blob_ids.is_some() {
+        return Err(create_error!(ProtectedFieldRefused {
+            field: "blob_ids".to_string()
         }));
     }
 
@@ -456,6 +466,7 @@ mod test {
                         sticker_ids: None,
                         encrypted: None,
                         ephemeral: None,
+                        blob_ids: None,
                         flags: None,
                     },
                     status: revolt_database::ScheduledMessageStatus::Pending,
@@ -1031,5 +1042,77 @@ mod test {
         assert_eq!(pending_rows(&harness, dm.id(), &author).await, 1);
         assert_eq!(pending_rows(&harness, dm.id(), &peer).await, 1);
         assert_eq!(pending_rows(&harness, group.id(), &author).await, 1);
+    }
+
+    /// `blob_ids` is refused with `ProtectedFieldRefused` on an ordinary
+    /// channel and on a protected one, whatever the list holds: no row, and
+    /// the nonce is not consumed
+    async fn schedule_refuses_blob_ids_on_any_channel_case() {
+        let harness = TestHarness::new().await;
+        let (_, owner_session, owner) = harness.new_user().await;
+        let protected = harness
+            .new_protected_channel(&owner, &owner_session, &[])
+            .await;
+        let ordinary = harness.new_channel(&protected.server).await;
+
+        let nonce = Ulid::new().to_string();
+        let with_ids = |ids: Value| {
+            json!({
+                "content": "see you tomorrow",
+                "nonce": nonce,
+                "blob_ids": ids,
+                "scheduled_at": in_ms(60 * 60 * 1000)
+            })
+        };
+        let one = with_ids(json!([Ulid::new().to_string()]));
+        let empty = with_ids(json!([]));
+
+        for (channel_id, body, case) in [
+            (ordinary.id(), &one, "ordinary, one id"),
+            (ordinary.id(), &empty, "ordinary, an empty list"),
+            (protected.channel.id(), &one, "protected, one id"),
+        ] {
+            let answer = schedule(&harness, &owner_session, channel_id, body).await;
+            assert_eq!(answer.0, Status::BadRequest, "{case}: {}", answer.1);
+            assert_eq!(
+                answer.1["type"], "ProtectedFieldRefused",
+                "{case}: {}",
+                answer.1
+            );
+            assert_eq!(answer.1["field"], "blob_ids", "{case}: {}", answer.1);
+            assert_eq!(
+                pending_rows(&harness, channel_id, &owner).await,
+                0,
+                "{case}"
+            );
+        }
+
+        // Positive control, with the same nonce: the refusals consumed none
+        let plain = json!({
+            "content": "see you tomorrow",
+            "nonce": nonce,
+            "scheduled_at": in_ms(60 * 60 * 1000)
+        });
+        let answer = schedule(&harness, &owner_session, ordinary.id(), &plain).await;
+        assert_eq!(answer.0, Status::Ok, "no ids: {}", answer.1);
+        assert_eq!(pending_rows(&harness, ordinary.id(), &owner).await, 1);
+    }
+
+    #[test]
+    fn schedule_refuses_blob_ids_on_any_channel() {
+        crate::util::test::rt().block_on(Box::pin(schedule_refuses_blob_ids_on_any_channel_case()))
+    }
+
+    /// The same with the channel files flag on: the flag opens `blob_ids`
+    /// for a live protected send only
+    #[test]
+    fn schedule_refuses_blob_ids_with_attachments_on() {
+        crate::util::test::rt().block_on(async {
+            revolt_config::overwrite_config(|settings| {
+                settings.features.protected_channels.attachments = true;
+            })
+            .await;
+            Box::pin(schedule_refuses_blob_ids_on_any_channel_case()).await
+        })
     }
 }

@@ -66,6 +66,17 @@ auto_derived!(
         /// canonical split payload (old id, new id, new Ed25519 key, session)
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub split_proof: Option<String>,
+        /// Features this device can honor, as a bit set (bits are assigned
+        /// by the client core; the server stores unknown bits as they are).
+        /// Every publish sets the stored value: one without it resets it
+        /// to 0
+        #[serde(default)]
+        pub features: u32,
+        /// Ed25519 signature by the device identity key over the canonical
+        /// features payload. Required unless `features` is 0, ignored when
+        /// it is
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub features_signature: Option<String>,
     }
 
     /// Response to revoking one of the current user's E2EE devices
@@ -104,6 +115,13 @@ auto_derived!(
         pub fallback_key: E2EESignedKey,
         /// One-time keys remaining on the server after this fetch
         pub one_time_keys_remaining: u64,
+        /// Features this device can honor (0 when absent). Clients MUST
+        /// verify `features_signature` before use
+        #[serde(default, skip_serializing_if = "crate::if_zero_u32")]
+        pub features: u32,
+        /// Ed25519 signature over the canonical features payload
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub features_signature: Option<String>,
     }
 
     /// Key bundle for a user: one entry per registered device
@@ -155,6 +173,13 @@ auto_derived!(
         /// That session's name (own devices only)
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub session_name: Option<String>,
+        /// Features this device can honor (0 when absent; for peers too).
+        /// Clients MUST verify `features_signature` before use
+        #[serde(default, skip_serializing_if = "crate::if_zero_u32")]
+        pub features: u32,
+        /// Ed25519 signature over the canonical features payload
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub features_signature: Option<String>,
     }
 
     /// An encrypted envelope submitted for relay
@@ -572,6 +597,8 @@ mod tests {
             previous_fallback_key: None,
             session_id: None,
             session_name: None,
+            features: 0,
+            features_signature: None,
         };
         let value = serde_json::to_value(&peer).unwrap();
         assert_eq!(
@@ -594,6 +621,82 @@ mod tests {
             serde_json::from_value::<super::E2EEDeviceInfo>(value).unwrap(),
             own
         );
+    }
+
+    /// Device features: a publish body without them parses as 0 and none;
+    /// both travel under exactly these keys
+    #[test]
+    fn publish_features_are_optional_and_named() {
+        let old = serde_json::json!({
+            "device_id": "a".repeat(32),
+            "protocol_version": 1,
+            "ed25519_key": "ZWQ",
+            "curve25519_key": "Y3Vy",
+            "signature": "c2ln",
+            "fallback_key": { "key_id": "f0", "key": "a2V5", "signature": "c2ln" }
+        });
+        let parsed: super::DataPublishE2EEKeys =
+            serde_json::from_value(old).expect("a publish body without features parses");
+        assert_eq!(parsed.features, 0);
+        assert_eq!(parsed.features_signature, None);
+        let value = serde_json::to_value(&parsed).unwrap();
+        assert!(value.get("features_signature").is_none(), "{value}");
+
+        let with = super::DataPublishE2EEKeys {
+            features: u32::MAX,
+            features_signature: Some("c2ln".to_string()),
+            ..parsed
+        };
+        let value = serde_json::to_value(&with).unwrap();
+        assert_eq!(value["features"], serde_json::json!(4_294_967_295u64));
+        assert_eq!(value["features_signature"], "c2ln");
+        assert_eq!(
+            serde_json::from_value::<super::DataPublishE2EEKeys>(value).unwrap(),
+            with
+        );
+    }
+
+    /// Device features in a bundle and a listing: absent (not 0 or `null`)
+    /// when unset, and an entry without them parses as 0 and none
+    #[test]
+    fn device_features_are_absent_when_unset() {
+        let listed: E2EEDeviceInfo = serde_json::from_str(OWN_DEVICE_AT_B6643748).unwrap();
+        assert_eq!(listed.features, 0);
+        assert_eq!(listed.features_signature, None);
+        // `device_info_session_fields_are_optional` pins that it
+        // serializes back without either key
+
+        let bundle = serde_json::json!({
+            "device_id": "a".repeat(32),
+            "protocol_version": 1,
+            "ed25519_key": "ZWQ",
+            "curve25519_key": "Y3Vy",
+            "signature": "c2ln",
+            "fallback_key": { "key_id": "f0", "key": "a2V5", "signature": "c2ln" },
+            "one_time_keys_remaining": 0
+        });
+        let fetched: super::E2EEDeviceKeys = serde_json::from_value(bundle.clone()).unwrap();
+        assert_eq!(fetched.features, 0);
+        assert_eq!(fetched.features_signature, None);
+        assert_eq!(serde_json::to_value(&fetched).unwrap(), bundle);
+
+        let listed = E2EEDeviceInfo {
+            features: 3,
+            features_signature: Some("c2ln".to_string()),
+            ..listed
+        };
+        let fetched = super::E2EEDeviceKeys {
+            features: 3,
+            features_signature: Some("c2ln".to_string()),
+            ..fetched
+        };
+        for value in [
+            serde_json::to_value(&listed).unwrap(),
+            serde_json::to_value(&fetched).unwrap(),
+        ] {
+            assert_eq!(value["features"], 3);
+            assert_eq!(value["features_signature"], "c2ln");
+        }
     }
 
     /// Multi-device D7: the revoke response names its one field

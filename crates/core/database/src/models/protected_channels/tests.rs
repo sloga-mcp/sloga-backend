@@ -9646,3 +9646,274 @@ async fn s4_the_delete_cascade_removes_the_history_links_of_every_text_group() {
         );
     });
 }
+
+/// A fresh reservation of `size` bytes in `channel_id`, by A's device
+fn channel_blob(channel_id: &str, size: i64) -> crate::ProtectedChannelBlob {
+    let id = ulid::Ulid::new().to_string();
+    crate::ProtectedChannelBlob {
+        path: crate::ProtectedChannelBlob::object_path(channel_id, &id),
+        id,
+        channel_id: channel_id.to_string(),
+        server_id: SERVER.to_string(),
+        uploader_user_id: USER_A.to_string(),
+        uploader_device_id: DEVICE_A.to_string(),
+        size,
+        bucket_id: "attachments".to_string(),
+        chunked: false,
+        state: crate::ProtectedBlobState::Reserved,
+        message_id: None,
+        deleted_reason: None,
+        held: false,
+        created_at: at(0),
+        updated_at: at(0),
+    }
+}
+
+/// A blob of `size` bytes in `channel_id`, left `Reserved`; its id
+async fn reserved_blob(db: &Database, channel_id: &str, size: i64) -> String {
+    let blob = channel_blob(channel_id, size);
+    db.insert_protected_blob_reserved(&blob, 1_000_000, 100)
+        .await
+        .unwrap();
+    blob.id
+}
+
+/// A blob left `Uploaded`; its id
+async fn uploaded_blob(db: &Database, channel_id: &str, size: i64) -> String {
+    let id = reserved_blob(db, channel_id, size).await;
+    db.mark_protected_blob_uploaded(&id).await.unwrap();
+    id
+}
+
+/// A blob `Attached` to a message id of its own; its id
+async fn attached_blob(db: &Database, channel_id: &str, size: i64) -> String {
+    let id = uploaded_blob(db, channel_id, size).await;
+    let message_id = ulid::Ulid::new().to_string();
+    db.claim_protected_blobs(channel_id, USER_A, DEVICE_A, &message_id, &[id.clone()])
+        .await
+        .unwrap();
+    id
+}
+
+async fn blob_row(db: &Database, channel_id: &str, id: &str) -> crate::ProtectedChannelBlob {
+    db.fetch_protected_blob(channel_id, id).await.unwrap()
+}
+
+/// S9 sets `held`; there is no driver method for it yet, so write it directly
+async fn set_blob_held(db: &Database, id: &str) {
+    match db {
+        Database::Reference(reference) => {
+            reference
+                .protected_channel_blobs
+                .lock()
+                .await
+                .get_mut(id)
+                .unwrap()
+                .held = true;
+        }
+        #[cfg(feature = "mongodb")]
+        Database::MongoDb(mongo) => {
+            let result = mongo
+                .col::<bson::Document>("protected_channel_blobs")
+                .update_one(doc! { "_id": id }, doc! { "$set": { "held": true } })
+                .await
+                .unwrap();
+            assert_eq!(result.matched_count, 1);
+        }
+    }
+}
+
+async fn assert_channel_deleted(db: &Database, channel_id: &str, id: &str, case: &str) {
+    let row = blob_row(db, channel_id, id).await;
+    assert_eq!(
+        (row.state, row.deleted_reason),
+        (
+            crate::ProtectedBlobState::Deleted,
+            Some(crate::ProtectedBlobDeletedReason::ChannelDeleted)
+        ),
+        "{case}"
+    );
+}
+
+/// S3 (7.7.5): the delete cascade marks the channel's live blobs
+/// `ChannelDeleted` and releases their bytes; a held blob and another
+/// channel's blobs stay; a second run changes nothing. Control: the mark
+/// given another channel id.
+#[tokio::test]
+async fn s3_the_delete_cascade_marks_the_channels_blobs_channel_deleted() {
+    database_test!(|db| async move {
+        setup(&db, 10).await;
+        db.protect_channel(CHANNEL, &submit(1, &[USER_A]), at(0))
+            .await
+            .unwrap();
+        let other_channel = race_channel(9_801);
+        protected_in(&db, &other_channel, 10).await;
+
+        let reserved = reserved_blob(&db, CHANNEL, 7).await;
+        let uploaded = uploaded_blob(&db, CHANNEL, 300).await;
+        let attached = attached_blob(&db, CHANNEL, 50).await;
+        let held = attached_blob(&db, CHANNEL, 20).await;
+        set_blob_held(&db, &held).await;
+        let held_before = blob_row(&db, CHANNEL, &held).await;
+        assert_eq!(held_before.state, crate::ProtectedBlobState::Attached);
+
+        let elsewhere = [
+            reserved_blob(&db, &other_channel, 1).await,
+            uploaded_blob(&db, &other_channel, 2).await,
+            attached_blob(&db, &other_channel, 3).await,
+        ];
+        let mut elsewhere_before = Vec::new();
+        for id in &elsewhere {
+            elsewhere_before.push(blob_row(&db, &other_channel, id).await);
+        }
+        let other_storage = db.fetch_protected_storage(&other_channel).await.unwrap();
+        let storage = db.fetch_protected_storage(CHANNEL).await.unwrap();
+        assert_eq!((storage.used, storage.reserved), (370, 7));
+
+        db.delete_protected_channel_data(CHANNEL).await.unwrap();
+
+        let gone = [
+            ("reserved", &reserved),
+            ("uploaded", &uploaded),
+            ("attached", &attached),
+        ];
+        for (case, id) in gone {
+            assert_channel_deleted(&db, CHANNEL, id, case).await;
+        }
+        assert_eq!(blob_row(&db, CHANNEL, &held).await, held_before);
+        // The record stays and counts the held blob alone
+        let released = db.fetch_protected_storage(CHANNEL).await.unwrap();
+        assert_eq!((released.used, released.reserved), (20, 0));
+
+        for (id, before) in elsewhere.iter().zip(&elsewhere_before) {
+            assert_eq!(&blob_row(&db, &other_channel, id).await, before);
+        }
+        assert_eq!(
+            db.fetch_protected_storage(&other_channel).await.unwrap(),
+            other_storage
+        );
+
+        // The second run moves nothing and releases nothing
+        let mut marked = Vec::new();
+        for (_, id) in gone {
+            marked.push(blob_row(&db, CHANNEL, id).await);
+        }
+        db.delete_protected_channel_data(CHANNEL).await.unwrap();
+        for ((case, id), before) in gone.iter().zip(&marked) {
+            assert_eq!(&blob_row(&db, CHANNEL, id).await, before, "{case}");
+        }
+        assert_eq!(blob_row(&db, CHANNEL, &held).await, held_before);
+        assert_eq!(
+            db.fetch_protected_storage(CHANNEL).await.unwrap(),
+            released
+        );
+    });
+}
+
+/// S3 (7.7.5): `Channel::delete` and `Server::delete` both reach the mark.
+/// The server delete reaches it for a channel in `server.channels` without
+/// an entitlement and for an entitled channel missing from that list.
+#[tokio::test]
+async fn s3_channel_delete_and_server_delete_mark_the_channels_blobs() {
+    database_test!(|db| async move {
+        setup(&db, 10).await;
+        db.protect_channel(CHANNEL, &submit(1, &[USER_A]), at(0))
+            .await
+            .unwrap();
+        let (entitled, listed) = (race_channel(9_802), race_channel(9_803));
+        protected_in(&db, &entitled, 10).await;
+        let mut channel = text_channel(None);
+        if let Channel::TextChannel { id, .. } = &mut channel {
+            *id = listed.clone();
+        }
+        db.insert_channel(&channel).await.unwrap();
+
+        let first = attached_blob(&db, CHANNEL, 50).await;
+        let second = attached_blob(&db, &entitled, 60).await;
+        let third = uploaded_blob(&db, &listed, 70).await;
+
+        db.fetch_channel(CHANNEL)
+            .await
+            .unwrap()
+            .delete(&db)
+            .await
+            .expect("channel delete");
+        assert_channel_deleted(&db, CHANNEL, &first, "channel delete").await;
+        assert_eq!(
+            blob_row(&db, &entitled, &second).await.state,
+            crate::ProtectedBlobState::Attached
+        );
+        assert_eq!(
+            blob_row(&db, &listed, &third).await.state,
+            crate::ProtectedBlobState::Uploaded
+        );
+
+        db.update_server(
+            SERVER,
+            &crate::PartialServer {
+                channels: Some(vec![listed.clone()]),
+                ..Default::default()
+            },
+            vec![],
+        )
+        .await
+        .unwrap();
+        db.fetch_server(SERVER)
+            .await
+            .unwrap()
+            .delete(&db)
+            .await
+            .expect("server delete");
+        assert_channel_deleted(&db, &entitled, &second, "entitled, unlisted").await;
+        assert_channel_deleted(&db, &listed, &third, "listed, not entitled").await;
+    });
+}
+
+/// S3: a cascade that fails leaves the channel in place, so it marks no
+/// blob; the retry does. MONGODB only: Reference cannot hold an undecodable
+/// row, so under REFERENCE this test asserts nothing. Control: the mark moved
+/// before the cascade transaction.
+#[tokio::test]
+async fn s3_a_failed_delete_cascade_marks_no_blob() {
+    database_test!(|db| async move {
+        #[cfg(feature = "mongodb")]
+        if let Database::MongoDb(mongo) = &db {
+            setup(&db, 10).await;
+            let attached = attached_blob(&db, CHANNEL, 50).await;
+            let before = blob_row(&db, CHANNEL, &attached).await;
+            let storage = db.fetch_protected_storage(CHANNEL).await.unwrap();
+
+            // A Text group of the channel that cannot decode
+            let corrupt = "ee".repeat(32);
+            let groups = mongo.col::<bson::Document>("mls_groups");
+            groups
+                .insert_one(doc! { "_id": &corrupt, "channel_id": CHANNEL, "kind": "Text" })
+                .await
+                .unwrap();
+
+            let error = db
+                .fetch_channel(CHANNEL)
+                .await
+                .unwrap()
+                .delete(&db)
+                .await
+                .expect_err("the cascade must fail");
+            assert!(
+                matches!(error.error_type, ErrorType::DatabaseError { .. }),
+                "{error:?}"
+            );
+            db.fetch_channel(CHANNEL).await.expect("the channel stays");
+            assert_eq!(blob_row(&db, CHANNEL, &attached).await, before);
+            assert_eq!(db.fetch_protected_storage(CHANNEL).await.unwrap(), storage);
+
+            groups.delete_one(doc! { "_id": &corrupt }).await.unwrap();
+            db.fetch_channel(CHANNEL)
+                .await
+                .unwrap()
+                .delete(&db)
+                .await
+                .expect("the retry");
+            assert_channel_deleted(&db, CHANNEL, &attached, "retry").await;
+        }
+    });
+}

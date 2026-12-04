@@ -99,6 +99,9 @@ fn timed_message_ids(message: Message) -> Message {
         crosspost: None,
         encrypted: None,
         ephemeral: message.ephemeral,
+        // Timed messages are never protected (both checks refuse a timer
+        // there), so there are no channel files to keep
+        blob_ids: None,
         flags: message.flags,
     }
 }
@@ -113,6 +116,8 @@ pub mod fixtures {
     pub const MESSAGE_ID: &str = "01FD58YK5W7QRV5H3D64KTQYM1";
     pub const NONCE: &str = "01FD58YK5W7QRV5H3D64KTQYN1";
     pub const AUTHOR_ID: &str = "01FD58YK5W7QRV5H3D64KTQYA1";
+    /// A channel file of the message (S3)
+    pub const BLOB_ID: &str = "01FD58YK5W7QRV5H3D64KTQYB1";
     pub const AUTHOR_NAME: &str = "alice-author-name";
     pub const CHANNEL_NAME: &str = "secret-plans-channel";
     pub const AVATAR_URL: &str = "https://autumn.test/avatars/AVATARFILE01";
@@ -124,7 +129,7 @@ pub mod fixtures {
     pub const STRAY_CONTENT: &str = "stray plaintext content";
 
     /// Every value a protected push must not carry
-    pub const FORBIDDEN: [&str; 9] = [
+    pub const FORBIDDEN: [&str; 10] = [
         AUTHOR_NAME,
         CHANNEL_NAME,
         AVATAR_URL,
@@ -132,15 +137,17 @@ pub mod fixtures {
         AUTHOR_ID,
         NONCE,
         SERVER_ID,
+        BLOB_ID,
         STRAY_BODY,
         STRAY_CONTENT,
     ];
 
     /// A message notification on a server text channel. `protected` sets the
     /// channel flag; every name, avatar, id and stray text is filled in, so a
-    /// builder that forwards any of them is caught
+    /// builder that forwards any of them is caught. A protected one carries
+    /// `blob_ids` too, as if the producer had not stripped them
     pub fn notification(protected: bool) -> PushNotification {
-        serde_json::from_value(serde_json::json!({
+        let mut value = serde_json::json!({
             "author": AUTHOR_NAME,
             "icon": AVATAR_URL,
             "image": ATTACHMENT_URL,
@@ -165,8 +172,11 @@ pub mod fixtures {
                 "description": CHANNEL_NAME,
                 "protected": protected,
             },
-        }))
-        .expect("notification fixture")
+        });
+        if protected {
+            value["message"]["blob_ids"] = serde_json::json!([BLOB_ID]);
+        }
+        serde_json::from_value(value).expect("notification fixture")
     }
 
     /// An encrypted message on a channel copy that lacks the flag
@@ -181,6 +191,7 @@ pub mod fixtures {
             "ciphertext": "Q0lQSEVSVEVYVF9DSVBIRVJURVhUX0NJUEhFUlRFWFQ",
             "sig": "U0lHTkFUVVJFX1NJR05BVFVSRV9TSUdOQVRVUkVfU0lHTkFUVVJFX1NJR05BVFVSRV9TSUdOQVRVUkVfU0lH",
         });
+        value["message"]["blob_ids"] = serde_json::json!([BLOB_ID]);
         serde_json::from_value(value).expect("encrypted fixture")
     }
 
@@ -228,12 +239,71 @@ pub mod fixtures {
 
 #[cfg(test)]
 mod tests {
-    use revolt_models::v0::PROTECTED_PUSH_BODY;
+    use std::collections::HashMap;
+
+    use revolt_database::events::rabbit::{
+        MassMessageSentPayload, MessageSentPayload, PayloadKind, PayloadToService,
+    };
+    use revolt_models::v0::{PushNotification, PROTECTED_PUSH_BODY};
 
     use super::{
         fixtures, is_content_hidden, is_protected, is_timed, without_timed_content,
         PROTECTED_PUSH_TITLE,
     };
+
+    /// Everything that carries this notification through the queues: to the
+    /// two inbound consumers, and from them to each transport's queue
+    fn queued(notification: &PushNotification) -> [String; 3] {
+        [
+            serde_json::to_string(&MessageSentPayload {
+                notification: notification.clone(),
+                users: vec!["01FD58YK5W7QRV5H3D64KTQYU1".to_string()],
+            })
+            .unwrap(),
+            serde_json::to_string(&MassMessageSentPayload {
+                notifications: vec![notification.clone()],
+                server_id: fixtures::SERVER_ID.to_string(),
+            })
+            .unwrap(),
+            serde_json::to_string(&PayloadToService {
+                notification: PayloadKind::MessageNotification(notification.clone()),
+                user_id: "01FD58YK5W7QRV5H3D64KTQYU1".to_string(),
+                session_id: "01FD58YK5W7QRV5H3D64KTQYZ1".to_string(),
+                token: "token".to_string(),
+                extras: HashMap::new(),
+            })
+            .unwrap(),
+        ]
+    }
+
+    /// S3: the blob ids of a protected message reach no queue pushd reads or
+    /// writes. What the transports send is covered by their own tests, on
+    /// the same fixtures with the ids left in
+    #[tokio::test]
+    async fn protected_notification_is_queued_without_blob_ids() {
+        for raw in [
+            fixtures::notification(true),
+            fixtures::encrypted_on_unflagged_channel(),
+        ] {
+            // The ids are there, and a queue shows them, before the producer
+            // builds the notification
+            assert_eq!(
+                raw.message.blob_ids,
+                Some(vec![fixtures::BLOB_ID.to_string()])
+            );
+            for wire in queued(&raw) {
+                assert!(wire.contains(fixtures::BLOB_ID), "{wire}");
+            }
+
+            let push = PushNotification::from(raw.message, None, raw.channel).await;
+            assert!(is_protected(&push));
+            for wire in queued(&push) {
+                for leak in ["blob_ids", fixtures::BLOB_ID] {
+                    assert!(!wire.contains(leak), "{leak} in {wire}");
+                }
+            }
+        }
+    }
 
     #[test]
     fn protected_flag_or_ciphertext_marks_a_notification_protected() {

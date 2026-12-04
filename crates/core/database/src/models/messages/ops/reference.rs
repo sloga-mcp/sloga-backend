@@ -9,7 +9,9 @@ use std::collections::{HashMap, HashSet};
 use std::time::SystemTime;
 use ulid::Ulid;
 
-use super::{AbstractMessages, ThreadStats, UnreadSummary, UNREAD_SCAN_WINDOW};
+use crate::models::protected_blobs::ops::reference::claim_locked;
+
+use super::{blob_claim_device, AbstractMessages, ThreadStats, UnreadSummary, UNREAD_SCAN_WINDOW};
 
 #[async_trait]
 impl AbstractMessages for ReferenceDb {
@@ -29,6 +31,14 @@ impl AbstractMessages for ReferenceDb {
     ///
     /// The same channel read refuses a row that is not a system message in a
     /// group marked encrypted-only (`Message::validate_e2ee_only_insert`).
+    ///
+    /// A message with `blob_ids` (S3) claims its blobs under
+    /// `protected_channel_blobs`, taken after `messages` (the lock order in
+    /// `models/protected_blobs/mod.rs`), once the id and nonce checks have
+    /// passed and before the row is stored. A claim miss is
+    /// `ProtectedBlobInvalid` and changes nothing; a replayed nonce is
+    /// `DuplicateNonce` and claims nothing. A claim moves no bytes, so
+    /// `protected_channel_storage` is not taken.
     async fn insert_message(&self, message: &Message) -> Result<()> {
         let channels = self.channels.lock().await;
         let read = |id: &str| {
@@ -59,6 +69,20 @@ impl AbstractMessages for ReferenceDb {
         {
             Err(create_error!(DuplicateNonce))
         } else {
+            if let Some(blob_ids) = &message.blob_ids {
+                let device_id = blob_claim_device(message)?;
+                let mut blobs = self.protected_channel_blobs.lock().await;
+                let claim = claim_locked(
+                    &mut blobs,
+                    &message.channel,
+                    &message.author,
+                    device_id,
+                    &message.id,
+                    blob_ids,
+                );
+                claim?;
+            }
+
             messages.insert(message.id.to_string(), message.clone());
             Ok(())
         }

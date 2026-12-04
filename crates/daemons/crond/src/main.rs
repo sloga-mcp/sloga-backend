@@ -139,6 +139,7 @@ async fn main() {
         cron_task_wrapper(prot_store_reconcile::task, db.clone(), amqp.clone()),
         cron_task_wrapper(protected_access_sweep::task, db.clone(), amqp.clone()),
         cron_task_wrapper(history_wipes::task, db.clone(), amqp.clone()),
+        cron_task_wrapper(prune_protected_blobs::task, db.clone(), amqp.clone()),
         cron_task_wrapper(takedown::task, db.clone(), amqp.clone()),
     );
 }
@@ -230,5 +231,11 @@ mod tests {
     #[test]
     fn prot_goals_is_registered_once() {
         assert_registered_once("prot_goals");
+    }
+
+    /// S3 7.7.5: the reconciler of protected-channel files runs
+    #[test]
+    fn prune_protected_blobs_is_registered_once() {
+        assert_registered_once("prune_protected_blobs");
     }
 }
