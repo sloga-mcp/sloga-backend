@@ -1604,9 +1604,11 @@ impl Message {
 
     /// Send funnel half of the encrypted-only rule, ahead of the insert
     ///
-    /// Gives the answer `e2ee_only::plain_write_allowed` gives the routes,
-    /// for any caller that skips them. System and webhook rows are not
-    /// checked here (a marked group refuses a webhook row at the insert).
+    /// Gives the encrypted-only answer (`e2ee_only::only_rule`) the routes
+    /// get from `e2ee_only::plain_write_allowed`, for any caller that skips
+    /// them. The direct message mark is decided by the routes and crond,
+    /// which hold the session. System and webhook rows are not checked here
+    /// (a marked group refuses a webhook row at the insert).
     async fn validate_e2ee_only_send(
         &self,
         db: &Database,
@@ -1682,7 +1684,7 @@ impl Message {
             },
         };
 
-        e2ee_only::plain_write_allowed(db, cfg, &author, channel, None).await
+        e2ee_only::only_rule(db, cfg, &author, channel, None).await
     }
 
     /// Whether the send funnel needs any account to decide for `channel`.

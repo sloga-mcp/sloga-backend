@@ -209,8 +209,16 @@ pub async fn message_schedule(
     // the nonce, the attachment claims and the insert; the files the request
     // named will never be claimed, so they are released at once. Delivery
     // checks again, as the setting can be turned on in between.
-    if let Err(error) =
-        e2ee_only::plain_write_allowed(db, &config.features.e2ee, &user, &channel, None).await
+    if let Err(error) = e2ee_only::plain_write_allowed(
+        db,
+        &config.features.e2ee,
+        &user,
+        &channel,
+        None,
+        // No session: delivery has none, so a marked DM would always drop it
+        None,
+    )
+    .await
     {
         if matches!(error.error_type, ErrorType::EncryptionRequired { .. }) {
             let mut named: Vec<String> = payload.attachments.clone().unwrap_or_default();
@@ -1114,5 +1122,107 @@ mod test {
             .await;
             Box::pin(schedule_refuses_blob_ids_on_any_channel_case()).await
         })
+    }
+}
+
+/// The encrypted mark on a direct message: a scheduled message is stored
+/// plain and delivered plain, so scheduling into a marked DM is a plain
+/// write like a send. Delivery has no session (crond drops such a row, see
+/// `scheduled_messages.rs`), so the route decides without one: refused
+/// whatever session asks. Every flag case is its own `#[test]`
+/// (`overwrite_config` runs once per process).
+#[cfg(test)]
+mod passkey_first_dm_mark_tests {
+    use revolt_database::{E2EEIdentity, User};
+    use rocket::http::Method;
+    use serde_json::{json, Value};
+
+    use super::super::message_send::passkey_first_dm_mark_tests::{
+        assert_dm_mark_off, dm_mark_on, dm_with_author_device, is_marked, mark,
+    };
+    use super::super::message_send::test::{
+        assert_accepted, assert_encryption_required, e2ee_request,
+    };
+    use super::now_ms;
+    use crate::util::test::TestHarness;
+
+    /// A plain message due in an hour
+    fn in_an_hour() -> Value {
+        json!({ "content": "see you tomorrow", "scheduled_at": now_ms() + 60 * 60 * 1000 })
+    }
+
+    async fn pending(harness: &TestHarness, channel_id: &str, author: &User) -> usize {
+        harness
+            .db
+            .fetch_scheduled_messages_by_author(channel_id, &author.id)
+            .await
+            .expect("scheduled messages")
+            .len()
+    }
+
+    /// With the switch on, scheduling into a marked DM is refused with side
+    /// `dm` from every session, the author's bound one included, queues
+    /// nothing and keeps the mark. Before the mark, the bound session
+    /// schedules into the same DM, so the refusal is the mark's.
+    ///
+    /// Controls: the route's session passed instead of `None` → the bound
+    /// request is queued; the guard's mark rule removed → both are queued.
+    #[test]
+    fn dm_mark_refuses_a_schedule_from_every_session() {
+        crate::util::test::rt().block_on(async {
+            dm_mark_on().await;
+            Box::pin(dm_mark_refuses_a_schedule_from_every_session_case()).await
+        })
+    }
+
+    async fn dm_mark_refuses_a_schedule_from_every_session_case() {
+        let harness = TestHarness::new().await;
+        let (bound, unbound, author, _, _, dm) = dm_with_author_device(&harness).await;
+        let path = format!("/channels/{}/scheduled_messages", dm.id());
+        E2EEIdentity::require_device_bound_session(&harness.db, &author.id, &bound.id)
+            .await
+            .expect("the fixture's bound session is bound to a device");
+
+        let answer = e2ee_request(&harness, Method::Post, &path, &bound, Some(&in_an_hour())).await;
+        assert_accepted(&answer, "the bound session, before the mark");
+        assert_eq!(pending(&harness, dm.id(), &author).await, 1);
+
+        mark(&harness, &dm).await;
+        for (session, case) in [
+            (&unbound, "the author's unbound session"),
+            (&bound, "the author's bound session"),
+        ] {
+            let answer =
+                e2ee_request(&harness, Method::Post, &path, session, Some(&in_an_hour())).await;
+            assert_encryption_required(&answer, "dm", case);
+            assert_eq!(pending(&harness, dm.id(), &author).await, 1, "{}", case);
+        }
+        assert!(is_marked(&harness, &dm).await, "a refused schedule ended the mark");
+    }
+
+    /// With the switch off (as shipped) the unbound request is queued.
+    /// Control: a guard that ignores `dm_mark` → refused with `dm`.
+    #[test]
+    fn dm_mark_off_schedule_as_today() {
+        crate::util::test::rt().block_on(Box::pin(dm_mark_off_schedule_as_today_case()))
+    }
+
+    async fn dm_mark_off_schedule_as_today_case() {
+        assert_dm_mark_off().await;
+
+        let harness = TestHarness::new().await;
+        let (_, unbound, author, _, _, dm) = dm_with_author_device(&harness).await;
+        mark(&harness, &dm).await;
+
+        let answer = e2ee_request(
+            &harness,
+            Method::Post,
+            &format!("/channels/{}/scheduled_messages", dm.id()),
+            &unbound,
+            Some(&in_an_hour()),
+        )
+        .await;
+        assert_accepted(&answer, "the author's unbound session");
+        assert_eq!(pending(&harness, dm.id(), &author).await, 1);
     }
 }

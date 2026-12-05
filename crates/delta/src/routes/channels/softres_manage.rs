@@ -2,7 +2,7 @@ use revolt_config::config;
 use revolt_database::util::e2ee_only;
 use revolt_database::util::permissions::DatabasePermissionQuery;
 use revolt_database::util::reference::Reference;
-use revolt_database::{Channel, Database, SoftResSheet, User};
+use revolt_database::{Channel, Database, Session, SoftResSheet, User};
 use revolt_models::v0;
 use revolt_permissions::{calculate_channel_permissions, ChannelPermission, PermissionValue};
 use revolt_result::{create_error, Result};
@@ -61,6 +61,7 @@ async fn resolve_managed_sheet(
 pub async fn softres_edit(
     db: &State<Database>,
     user: User,
+    session: Option<Session>,
     target: Reference<'_>,
     sheet_id: String,
     data: Json<v0::DataSoftResEdit>,
@@ -79,9 +80,12 @@ pub async fn softres_edit(
     // that an encrypted-only account or group never takes. Refused right
     // after the channel, permission and manage checks, before the event
     // read and the write. Locking, unlocking and the export write no text
-    // and stay allowed.
+    // and stay allowed. A direct message marked encrypted takes an edit only
+    // from a session bound to one of the author's devices (a bot has no
+    // session).
     let e2ee_config = config().await.features.e2ee.clone();
-    e2ee_only::plain_write_allowed(db, &e2ee_config, &user, &channel, None).await?;
+    e2ee_only::plain_write_allowed(db, &e2ee_config, &user, &channel, None, session.as_ref())
+        .await?;
 
     if let Some(title) = data.title {
         sheet.title = title;
@@ -608,6 +612,126 @@ mod protected_test {
             Status::BadRequest,
             "ChannelProtected",
             "a lock in a thread under a protected parent",
+        );
+    }
+}
+
+/// Passkey-first Part 2: a sheet in a direct message carrying the encrypted
+/// mark takes an edit only from a session bound to one of the author's
+/// devices, while `[features.e2ee] dm_mark` is on
+#[cfg(test)]
+mod passkey_first_dm_mark_tests {
+    use revolt_config::config;
+    use rocket::http::Method;
+    use serde_json::json;
+
+    use super::super::message_send::test::{
+        assert_accepted, assert_encryption_required, e2ee_dm, e2ee_request,
+    };
+    use super::super::poll_create::passkey_first_dm_mark_tests::{
+        bind_author, dm_mark_on, mark_with_unbound_author,
+    };
+    use super::super::softres_reserve::test::create_sheet;
+    use crate::util::test::TestHarness;
+
+    /// With the switch on, an edit from a session that is not bound to any
+    /// of the author's devices is refused with `dm` and changes nothing.
+    /// Control: the same edit from a bound session is applied.
+    ///
+    /// Killing controls: the mark rule absent from `plain_write_allowed`
+    /// (the refusal fails), or the route passing `None` for the session
+    /// (the bound control is refused too).
+    #[test]
+    fn softres_edit_in_a_marked_dm_needs_a_bound_session() {
+        crate::util::test::rt().block_on(async {
+            dm_mark_on().await;
+            Box::pin(softres_edit_in_a_marked_dm_needs_a_bound_session_case()).await
+        })
+    }
+
+    async fn softres_edit_in_a_marked_dm_needs_a_bound_session_case() {
+        let harness = TestHarness::new().await;
+        let (author_session, author, _, _, dm) = e2ee_dm(&harness).await;
+        // Created while the conversation is not marked yet
+        let message = create_sheet(
+            &harness,
+            &author_session.token,
+            dm.id(),
+            json!({ "title": "Sunday MC", "edition": "classic", "raids": ["mc"] }),
+        )
+        .await;
+        let sheet_id = message.softres.expect("softres").id;
+        mark_with_unbound_author(&harness, &author, &dm).await;
+        let path = format!("/channels/{}/softres/{}", dm.id(), sheet_id);
+        let edit = json!({ "title": "Moved", "note": "bring flasks" });
+
+        let answer =
+            e2ee_request(&harness, Method::Patch, &path, &author_session, Some(&edit)).await;
+        assert_encryption_required(&answer, "dm", "an unbound session in a marked DM");
+        let sheet = harness.db.fetch_sheet(&sheet_id).await.expect("sheet");
+        assert_eq!(sheet.title, "Sunday MC", "a refused edit changed the title");
+        assert_eq!(sheet.note, None, "a refused edit changed the note");
+        assert_eq!(sheet.edited_at, None, "a refused edit was recorded");
+
+        bind_author(&harness, &author, &author_session).await;
+        let answer =
+            e2ee_request(&harness, Method::Patch, &path, &author_session, Some(&edit)).await;
+        assert_accepted(&answer, "a bound session");
+        assert_eq!(
+            harness
+                .db
+                .fetch_sheet(&sheet_id)
+                .await
+                .expect("sheet")
+                .title,
+            "Moved"
+        );
+    }
+
+    /// With the switch off (the default) the stored mark refuses nothing:
+    /// the same unbound edit is applied
+    #[test]
+    fn softres_edit_in_a_marked_dm_with_the_switch_off() {
+        crate::util::test::rt().block_on(Box::pin(
+            softres_edit_in_a_marked_dm_with_the_switch_off_case(),
+        ))
+    }
+
+    async fn softres_edit_in_a_marked_dm_with_the_switch_off_case() {
+        assert!(
+            !config().await.features.e2ee.dm_mark,
+            "precondition: dm_mark off"
+        );
+
+        let harness = TestHarness::new().await;
+        let (author_session, author, _, _, dm) = e2ee_dm(&harness).await;
+        let message = create_sheet(
+            &harness,
+            &author_session.token,
+            dm.id(),
+            json!({ "title": "Sunday MC", "edition": "classic", "raids": ["mc"] }),
+        )
+        .await;
+        let sheet_id = message.softres.expect("softres").id;
+        mark_with_unbound_author(&harness, &author, &dm).await;
+
+        let answer = e2ee_request(
+            &harness,
+            Method::Patch,
+            &format!("/channels/{}/softres/{}", dm.id(), sheet_id),
+            &author_session,
+            Some(&json!({ "title": "Moved" })),
+        )
+        .await;
+        assert_accepted(&answer, "an unbound session, switch off");
+        assert_eq!(
+            harness
+                .db
+                .fetch_sheet(&sheet_id)
+                .await
+                .expect("sheet")
+                .title,
+            "Moved"
         );
     }
 }

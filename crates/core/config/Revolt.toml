@@ -693,6 +693,14 @@ claim_lock = true
 # and RESTART delta AND crond.
 only_available = false
 only_enforced = true
+# Encrypted mark on direct messages: new apps set it when they send encrypted
+# text, and while this is on, plain writes into a marked direct message need a
+# session bound to one of the author's devices. Ships OFF, and a config without
+# the key keeps it off; off, marks are neither set nor enforced and E2EE pushes
+# use presence as before. Set it under an explicit [features.e2ee] header in
+# Revolt.overrides.toml, or with REVOLT__FEATURES__E2EE__DM_MARK, and RESTART
+# delta AND crond.
+dm_mark = false
 
 [features.passkeys]
 # Passkeys. Everything ships OFF, and a config without a key keeps that part

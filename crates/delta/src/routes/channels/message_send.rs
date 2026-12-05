@@ -143,7 +143,8 @@ pub async fn message_send(
     // claimed, so they are released at once.
     let e2ee_config = config().await.features.e2ee.clone();
     if let Err(error) =
-        e2ee_only::plain_write_allowed(db, &e2ee_config, &user, &channel, None).await
+        e2ee_only::plain_write_allowed(db, &e2ee_config, &user, &channel, None, session.as_ref())
+            .await
     {
         if matches!(error.error_type, ErrorType::EncryptionRequired { .. }) {
             let mut named: Vec<String> = data.attachments.clone().unwrap_or_default();
@@ -258,6 +259,9 @@ pub async fn message_send(
         None
     };
 
+    // A direct message, kept for the encrypted mark once the message is stored
+    let sent_dm = matches!(channel, Channel::DirectMessage { .. }).then(|| channel.clone());
+
     let message = Message::create_from_api(
         db,
         Some(amqp),
@@ -277,6 +281,13 @@ pub async fn message_send(
     // below can fail the request.
     if counts_for_referral {
         Referral::record_activity(db, &user, ReferralActivity::Message).await;
+    }
+
+    // A plain message stored from a session bound to one of the author's
+    // devices ends the direct message's encrypted mark (best effort)
+    if let Some(dm) = &sent_dm {
+        e2ee_only::dm_mark_clear_after_plain_send(db, &e2ee_config, &user, dm, session.as_ref())
+            .await;
     }
 
     // Copy-paste DM detection runs on the stored message (it carries the
@@ -4260,5 +4271,184 @@ mod protected_tests {
             attachments_on().await;
             Box::pin(blob_ids_refused_on_an_unprotected_channel_case()).await
         })
+    }
+}
+
+/// The encrypted mark on a direct message (passkey-first Part 2): while
+/// `[features.e2ee] dm_mark` is on, a plain write into a marked DM needs a
+/// session bound to one of the author's devices, and a plain send from such
+/// a session ends the mark. Every flag case is its own `#[test]`:
+/// `overwrite_config` runs once per process (nextest). The helpers are
+/// shared with the edit, forward and schedule routes' tests.
+#[cfg(test)]
+pub mod passkey_first_dm_mark_tests {
+    use revolt_config::config;
+    use revolt_database::iso8601_timestamp::Timestamp;
+    use revolt_database::{Channel, E2EEDmMark, Session, User};
+    use rocket::http::Method;
+    use serde_json::json;
+
+    use super::test::{
+        assert_accepted, assert_encryption_required, e2ee_dm, e2ee_messages_in, e2ee_request,
+    };
+    use crate::util::test::TestHarness;
+
+    /// Turn the mark rule on for this test process
+    pub async fn dm_mark_on() {
+        revolt_config::overwrite_config(|settings| {
+            settings.features.e2ee.dm_mark = true;
+        })
+        .await;
+        assert!(config().await.features.e2ee.dm_mark, "the switch is on");
+    }
+
+    /// The switch as shipped: off
+    pub async fn assert_dm_mark_off() {
+        assert!(
+            !config().await.features.e2ee.dm_mark,
+            "precondition: the mark rule is switched off"
+        );
+    }
+
+    /// Store the encrypted mark on `dm` directly (how a DM comes to be
+    /// marked is tested with the send-messages route)
+    pub async fn mark(harness: &TestHarness, dm: &Channel) {
+        let Channel::DirectMessage { id, recipients, .. } = dm else {
+            panic!("not a DM: {dm:?}");
+        };
+        let inserted = harness
+            .db
+            .set_e2ee_dm_mark(&E2EEDmMark {
+                id: id.clone(),
+                recipients: recipients.clone(),
+                marked_at: Timestamp::from_unix_timestamp_ms(
+                    Timestamp::now_utc().to_unix_timestamp_ms(),
+                ),
+            })
+            .await
+            .expect("set_e2ee_dm_mark");
+        assert!(inserted, "the DM was already marked");
+    }
+
+    pub async fn is_marked(harness: &TestHarness, dm: &Channel) -> bool {
+        harness
+            .db
+            .fetch_e2ee_dm_mark(dm.id())
+            .await
+            .expect("fetch_e2ee_dm_mark")
+            .is_some()
+    }
+
+    /// The DM fixture of `e2ee_dm` with one published device of the
+    /// author's, bound to `bound`, and a second session of the author's
+    /// that no device is bound to. The peer has no device. Returns
+    /// (bound, unbound, author, peer session, peer, DM); the DM is unmarked.
+    pub async fn dm_with_author_device(
+        harness: &TestHarness,
+    ) -> (Session, Session, User, Session, User, Channel) {
+        let (bound, author, peer_session, peer, dm) = e2ee_dm(harness).await;
+        harness.new_e2ee_device(&author, &bound.id, 41).await;
+        let unbound = harness
+            .db
+            .fetch_account(&author.id)
+            .await
+            .expect("the author's account")
+            .create_session(&harness.db, String::new())
+            .await
+            .expect("a second session");
+        assert_ne!(bound.id, unbound.id);
+        (bound, unbound, author, peer_session, peer, dm)
+    }
+
+    /// With the switch on, a marked DM refuses plain sends from a session
+    /// no device of the author's is bound to (the author's second session,
+    /// and the peer, who has no device while the author has one) with side
+    /// `dm`, stores nothing and keeps the mark. A send from the author's
+    /// bound session is stored and ends the mark, after which the peer's
+    /// plain send goes through.
+    ///
+    /// Controls: `None` passed instead of the route's session → the bound
+    /// send is refused too; the `dm_mark_clear_after_plain_send` call
+    /// removed → the mark survives the bound send and the peer's last send
+    /// is refused.
+    #[test]
+    fn dm_mark_send_needs_a_bound_session_and_a_bound_send_ends_the_mark() {
+        crate::util::test::rt().block_on(async {
+            dm_mark_on().await;
+            Box::pin(dm_mark_send_needs_a_bound_session_and_a_bound_send_ends_the_mark_case()).await
+        })
+    }
+
+    async fn dm_mark_send_needs_a_bound_session_and_a_bound_send_ends_the_mark_case() {
+        let harness = TestHarness::new().await;
+        let (bound, unbound, _, peer_session, _, dm) = dm_with_author_device(&harness).await;
+        let path = format!("/channels/{}/messages", dm.id());
+        let plain = json!({ "content": "plain" });
+        mark(&harness, &dm).await;
+
+        for (session, case) in [
+            (&unbound, "the author's unbound session"),
+            (&peer_session, "the peer, who has no device"),
+        ] {
+            let answer = e2ee_request(&harness, Method::Post, &path, session, Some(&plain)).await;
+            assert_encryption_required(&answer, "dm", case);
+            assert!(
+                is_marked(&harness, &dm).await,
+                "{case}: the mark was cleared"
+            );
+        }
+        assert_eq!(e2ee_messages_in(&harness, dm.id()).await, 0);
+
+        let answer = e2ee_request(&harness, Method::Post, &path, &bound, Some(&plain)).await;
+        assert_accepted(&answer, "the author's bound session");
+        assert_eq!(e2ee_messages_in(&harness, dm.id()).await, 1);
+        assert!(
+            !is_marked(&harness, &dm).await,
+            "a stored plain send from a bound session left the mark"
+        );
+
+        let answer = e2ee_request(&harness, Method::Post, &path, &peer_session, Some(&plain)).await;
+        assert_accepted(&answer, "the peer once the mark is gone");
+        assert_eq!(e2ee_messages_in(&harness, dm.id()).await, 2);
+    }
+
+    /// With the switch off (as shipped) a stored mark refuses nothing and
+    /// no send ends it, the author's bound session included.
+    ///
+    /// Controls: a guard that ignores `dm_mark` → the first two sends are
+    /// refused with `dm`; a clear that ignores it → the mark is gone.
+    #[test]
+    fn dm_mark_off_sends_as_today() {
+        crate::util::test::rt().block_on(Box::pin(dm_mark_off_sends_as_today_case()))
+    }
+
+    async fn dm_mark_off_sends_as_today_case() {
+        assert_dm_mark_off().await;
+
+        let harness = TestHarness::new().await;
+        let (bound, unbound, _, peer_session, _, dm) = dm_with_author_device(&harness).await;
+        let path = format!("/channels/{}/messages", dm.id());
+        mark(&harness, &dm).await;
+
+        for (session, case) in [
+            (&unbound, "the author's unbound session"),
+            (&peer_session, "the peer, who has no device"),
+            (&bound, "the author's bound session"),
+        ] {
+            let answer = e2ee_request(
+                &harness,
+                Method::Post,
+                &path,
+                session,
+                Some(&json!({ "content": "plain" })),
+            )
+            .await;
+            assert_accepted(&answer, case);
+        }
+        assert_eq!(e2ee_messages_in(&harness, dm.id()).await, 3);
+        assert!(
+            is_marked(&harness, &dm).await,
+            "the switched-off route ended the mark"
+        );
     }
 }

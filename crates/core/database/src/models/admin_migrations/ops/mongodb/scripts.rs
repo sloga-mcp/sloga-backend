@@ -3299,18 +3299,68 @@ pub async fn run_migrations(db: &MongoDb, revision: i32) -> i32 {
             .expect("Failed to create message_expiries indexes.");
     }
 
-    // Guest accounts = 87/88, reserved with the merge steward. 85 and 86
-    // are not in this tree: they belong to branches that land first
-    // (passkey P2 `<= 85` / 86, Slim M5 `<= 86` / 87), each as its own
-    // top-level guard between the message_expiries block (84) and this
-    // one. This block stays the last of the chain and must not be
-    // deployed ahead of them: a database it has taken to 88 would never run
-    // a block numbered below that.
+    // Encrypted direct-message marks. Its own top-level guard, numbered
+    // 85 (LATEST 86), after message_expiries' block 84. The number lives
+    // in this guard, LATEST_REVISION, the latest-revision pin and the
+    // literals in `e2ee_dm_marks_migration_tests`.
+    //
+    // This block creates the e2ee_dm_marks collection with its recipients
+    // index and sets `has_devices` on every account that has at least one
+    // published E2EE device, nothing else. Accounts without a device are
+    // left as they are: a missing flag reads as false.
+    if revision <= 85 {
+        info!("Running migration [e2ee_dm_marks / 03-12-2026]: Create e2ee_dm_marks collection with its recipients index, set has_devices on accounts with an E2EE device");
+
+        // Same contract as the collection migrations above: every step is
+        // idempotent and a failure panics, so the revision is not advanced
+        // without the index or the backfill, and the next boot re-runs the
+        // whole block.
+        db.db()
+            .create_collection(super::init::E2EE_DM_MARKS_COLLECTION)
+            .await
+            .ok();
+
+        db.db()
+            .run_command(doc! {
+                "createIndexes": super::init::E2EE_DM_MARKS_COLLECTION,
+                "indexes": [super::init::e2ee_dm_marks_index()]
+            })
+            .await
+            .expect("Failed to create e2ee_dm_marks recipients index.");
+
+        // Every account with an identity row (e2ee_identity, one row per
+        // published device)
+        let user_ids: Vec<String> = db
+            .col::<Document>("e2ee_identity")
+            .distinct("user_id", doc! {})
+            .await
+            .expect("Failed to read the accounts with an E2EE device.")
+            .into_iter()
+            .filter_map(|value| value.as_str().map(str::to_string))
+            .collect();
+
+        for chunk in user_ids.chunks(1000) {
+            db.col::<Document>("users")
+                .update_many(
+                    doc! { "_id": { "$in": chunk } },
+                    doc! { "$set": { "has_devices": true } },
+                )
+                .await
+                .expect("Failed to set has_devices on accounts with an E2EE device.");
+        }
+    }
+
+    // Guest accounts = 87/88, reserved with the merge steward. 86 is not
+    // in this tree: it belongs to a branch that lands first (Slim M5
+    // `<= 86` / 87), as its own top-level guard between the e2ee_dm_marks
+    // block (85) and this one. This block stays the last of the chain and
+    // must not be deployed ahead of it: a database it has taken to 88 would
+    // never run a block numbered below that.
     //
     // If the landing order changes the steward renumbers, and that is the
     // steward's alone; it touches only this guard, LATEST_REVISION, the
     // latest-revision pin, and the `revision_87_*` test names and literals
-    // (the 87 count and the 85 to 86 allowance in the guard-count pin of
+    // (the 87 count and the 86 allowance in the guard-count pin of
     // `afk_backfill_tests`, the stored revisions and the `migration_rev87_*`
     // database names in `tests`, and the revision named in the doc comment
     // of `create_guest_indexes` and in init.rs). `guest_migration_tests`
@@ -4420,7 +4470,7 @@ mod afk_backfill_tests {
     fn latest_revision_is_pinned() {
         assert_eq!(
             LATEST_REVISION, 88,
-            "the AFK backfill is revision 72, the ViewAuditLog backfill 73, the payments collections 74, protected channels 75, the Prot collections 76, E2EE removal tombstones 77, protected channels S2 78, the Prot tanks (S5b) 79, protected channels S4 80, the Prot store (S6) 81, passkeys 82, protected channels S3 83, message_expiries 84, guest accounts 87 (85 and 86 are reserved for branches that land first)"
+            "the AFK backfill is revision 72, the ViewAuditLog backfill 73, the payments collections 74, protected channels 75, the Prot collections 76, E2EE removal tombstones 77, protected channels S2 78, the Prot tanks (S5b) 79, protected channels S4 80, the Prot store (S6) 81, passkeys 82, protected channels S3 83, message_expiries 84, e2ee_dm_marks 85, guest accounts 87 (86 is reserved for a branch that lands first)"
         );
     }
 
@@ -4472,12 +4522,12 @@ mod afk_backfill_tests {
     }
 
     /// The AFK backfill was the last migration when it landed; so were
-    /// revision 81 (the Prot store, S6), the passkeys block (82) and
-    /// protected channels S3 (83) and message_expiries (84), and guest
-    /// accounts (87) now is. The 72 to 84 guards and the 87 guard are pinned
-    /// to exactly one block each, and the last guard to
-    /// `LATEST_REVISION - 1`. 85 and 86 are reserved for branches that land
-    /// before guest accounts and are not in this tree yet.
+    /// revision 81 (the Prot store, S6), the passkeys block (82),
+    /// protected channels S3 (83), message_expiries (84) and
+    /// e2ee_dm_marks (85), and guest accounts (87) now is. The 72 to 85
+    /// guards and the 87 guard are pinned to exactly one block each, and
+    /// the last guard to `LATEST_REVISION - 1`. 86 is reserved for a
+    /// branch that lands before guest accounts and is not in this tree yet.
     #[test]
     fn backfill_is_guarded_by_revision_72_and_revision_87_is_the_last_migration() {
         let guards: Vec<i32> = shipping()
@@ -4550,11 +4600,11 @@ mod afk_backfill_tests {
             1,
             "exactly one `if revision <= 83` block"
         );
-        // Reserved for queued branches (passkey P2 85, Slim M5 86): a guard
-        // that has not landed is absent, one that has landed appears once.
-        // Remove this allowance as each lands, by moving its number to an
-        // exactly-one pin like the ones around it.
-        for reserved in 85..=86 {
+        // Reserved for a queued branch (Slim M5 86): a guard that has not
+        // landed is absent, one that has landed appears once. Remove this
+        // allowance when it lands, by moving its number to an exactly-one
+        // pin like the ones around it.
+        for reserved in 86..=86 {
             assert!(
                 guards.iter().filter(|guard| **guard == reserved).count() <= 1,
                 "at most one `if revision <= {reserved}` block"
@@ -4569,6 +4619,11 @@ mod afk_backfill_tests {
             guards.iter().filter(|guard| **guard == 84).count(),
             1,
             "exactly one `if revision <= 84` block"
+        );
+        assert_eq!(
+            guards.iter().filter(|guard| **guard == 85).count(),
+            1,
+            "exactly one `if revision <= 85` block"
         );
         assert_eq!(
             guards.iter().max(),
@@ -7710,8 +7765,8 @@ mod tests {
                 .await
                 .expect("a first passkey");
 
-            // The passkeys block and the blocks after it (S3, then
-            // message_expiries): a database at 82
+            // The passkeys block and the blocks after it (S3,
+            // message_expiries, then e2ee_dm_marks): a database at 82
             assert_eq!(
                 super::run_migrations(&mongo, 82).await,
                 super::LATEST_REVISION,
@@ -9203,8 +9258,8 @@ mod prot_migration_tests {
 
 /// The passkeys block is found by its content, never through its own
 /// number: it was found through `LATEST_REVISION - 1` until protected
-/// channels S3 (83) and then message_expiries (84) followed it. The
-/// last-guard tests below still read the constant.
+/// channels S3 (83), message_expiries (84) and e2ee_dm_marks (85)
+/// followed it. The last-guard tests below still read the constant.
 #[cfg(test)]
 mod passkeys_migration_tests {
     use super::LATEST_REVISION;
@@ -9672,10 +9727,11 @@ mod message_expiries_migration_tests {
         panic!("unbalanced braces from byte {open}");
     }
 
-    /// The message_expiries block, guarded by 84. It was the last migration
-    /// when it landed; guest accounts (87) sits after it now.
+    /// The message_expiries block, guarded by 84. It was the last block
+    /// until e2ee_dm_marks (85) followed it, so it is found by its own
+    /// number.
     fn last_block() -> &'static str {
-        let needle = format!("if revision <= {} {OPEN}", 84);
+        let needle = format!("if revision <= 84 {OPEN}");
         let text = shipping(SOURCE);
         assert_eq!(text.matches(&needle).count(), 1, "exactly one `{needle}`");
         let at = text.find(&needle).expect("the guard");
@@ -9691,14 +9747,14 @@ mod message_expiries_migration_tests {
     #[test]
     fn no_revision_guard_is_missing_below_the_last() {
         let text = shipping(SOURCE);
-        // 85 and 86 are reserved for branches that land before guest
-        // accounts (87): absent until then, never repeated.
+        // 86 is reserved for a branch that lands before guest accounts
+        // (87): absent until then, never repeated.
         let missing: Vec<i32> = (72..LATEST_REVISION)
             .filter(|revision| {
                 let count = text
                     .matches(&format!("if revision <= {revision} {OPEN}"))
                     .count();
-                if (85..=86).contains(revision) {
+                if *revision == 86 {
                     count > 1
                 } else {
                     count != 1
@@ -9707,16 +9763,16 @@ mod message_expiries_migration_tests {
             .collect();
         assert!(
             missing.is_empty(),
-            "revision guards missing or repeated: {missing:?}. 83 is protected channels S3's block, 84 is message_expiries"
+            "revision guards missing or repeated: {missing:?}. 83 is protected channels S3's block, 84 is message_expiries, 85 is e2ee_dm_marks"
         );
     }
 
-    /// The last block is the message_expiries block, and it builds the
-    /// collection and its index from the spec init.rs uses; a failed
-    /// createIndexes panics, so the revision is never advanced without it.
+    /// The message_expiries block builds the collection and its index
+    /// from the spec init.rs uses; a failed createIndexes panics, so the
+    /// revision is never advanced without it.
     #[test]
-    fn the_message_expiries_block_is_last_and_builds_the_shared_spec() {
-        assert!(LATEST_REVISION > 84, "the message_expiries guard is 84");
+    fn the_message_expiries_block_builds_the_shared_spec() {
+        assert!(LATEST_REVISION - 1 >= 84, "the message_expiries guard");
         let block = last_block();
         let needles = [
             ".create_collection(super::init::MESSAGE_EXPIRIES_COLLECTION)",
@@ -9832,7 +9888,7 @@ mod message_expiries_migration_tests {
 
     /// The block takes a database at 84 to LATEST_REVISION and builds the
     /// collection and index; a database at 82 runs the passkeys block, S3's
-    /// block and then this one; a re-run keeps the rows; a database at
+    /// block, this one and then e2ee_dm_marks; a re-run keeps the rows; a database at
     /// LATEST_REVISION runs nothing (a dropped index stays dropped)
     #[tokio::test]
     async fn the_message_expiries_migration_creates_the_index_and_is_rerunnable() {
@@ -9864,7 +9920,7 @@ mod message_expiries_migration_tests {
             assert_eq!(
                 super::run_migrations(&mongo, 82).await,
                 LATEST_REVISION,
-                "from 82: passkeys, S3, then message_expiries again"
+                "from 82: passkeys, S3, message_expiries again, then e2ee_dm_marks"
             );
             assert_has_the_message_expiries_schema(&mongo).await;
             assert_eq!(
@@ -9892,6 +9948,332 @@ mod message_expiries_migration_tests {
                 .await
                 .expect("list indexes");
             assert_eq!(names, ["_id_"], "a database at the latest revision runs nothing");
+        }
+
+        db.drop_database().await;
+        guard.disarm();
+    }
+}
+
+/// The e2ee_dm_marks block (85, LATEST 86) is found through
+/// `LATEST_REVISION - 1`; a renumber at land time changes the guard, the
+/// constant, the pin above and the `85` literals below.
+#[cfg(test)]
+mod e2ee_dm_marks_migration_tests {
+    use super::LATEST_REVISION;
+    use crate::{
+        mongodb::bson::{doc, Bson, Document},
+        Database,
+    };
+
+    const SOURCE: &str = include_str!("scripts.rs");
+    const INIT: &str = include_str!("init.rs");
+    const OPEN: char = 0x7b_u8 as char;
+    const CLOSE: char = 0x7d_u8 as char;
+
+    /// Everything above the first test module: the shipping source.
+    fn shipping(source: &'static str) -> &'static str {
+        let end = source.find("#[cfg(test)]").unwrap_or(source.len());
+        &source[..end]
+    }
+
+    /// Text from the brace at `open` through its matching close.
+    fn braced(text: &str, open: usize) -> &str {
+        let mut depth = 0i64;
+        for (i, ch) in text[open..].char_indices() {
+            if ch == OPEN {
+                depth += 1;
+            } else if ch == CLOSE {
+                depth -= 1;
+                if depth == 0 {
+                    return &text[open..=open + i];
+                }
+            }
+        }
+        panic!("unbalanced braces from byte {open}");
+    }
+
+    /// The e2ee_dm_marks block, guarded by 85. It was the last block until
+    /// guest accounts (87) followed it, so it is found by its own number.
+    fn last_block() -> &'static str {
+        let needle = format!("if revision <= 85 {OPEN}");
+        let text = shipping(SOURCE);
+        assert_eq!(text.matches(&needle).count(), 1, "exactly one `{needle}`");
+        let at = text.find(&needle).expect("the guard");
+        braced(text, at + needle.len() - 1)
+    }
+
+    /// The last block is the e2ee_dm_marks block: it builds the collection
+    /// and the recipients index from the spec init.rs uses (a failed
+    /// createIndexes panics), then reads the device owners from
+    /// e2ee_identity and sets `has_devices` on them in chunks of 1000.
+    ///
+    /// Controls: the backfill or the index step removed from the block, or
+    /// the block renumbered without the constant.
+    #[test]
+    fn the_e2ee_dm_marks_block_is_last_and_builds_the_shared_spec() {
+        assert!(LATEST_REVISION - 1 >= 85, "the e2ee_dm_marks guard");
+        let block = last_block();
+        let needles = [
+            ".create_collection(super::init::E2EE_DM_MARKS_COLLECTION)",
+            "\"createIndexes\": super::init::E2EE_DM_MARKS_COLLECTION",
+            "\"indexes\": [super::init::e2ee_dm_marks_index()]",
+            ".expect(\"Failed to create e2ee_dm_marks recipients index.\")",
+            ".col::<Document>(\"e2ee_identity\")",
+            ".distinct(\"user_id\", doc! {})",
+            ".chunks(1000)",
+            ".col::<Document>(\"users\")",
+            "\"$set\": { \"has_devices\": true }",
+        ];
+        let mut from = 0;
+        for needle in needles {
+            let at = block[from..].find(needle).unwrap_or_else(|| {
+                panic!("the e2ee_dm_marks block must contain, in order: {needle}")
+            });
+            from += at + needle.len();
+        }
+        assert!(
+            !block.contains("PASSKEYS_COLLECTION"),
+            "the passkeys block is a separate guard"
+        );
+    }
+
+    /// Fresh databases skip the migrations, so init.rs builds the same
+    /// collection and index from the same spec.
+    #[test]
+    fn init_builds_the_e2ee_dm_marks_schema_from_the_shared_spec() {
+        let init = shipping(INIT);
+        for needle in [
+            "db.create_collection(E2EE_DM_MARKS_COLLECTION)",
+            "\"createIndexes\": E2EE_DM_MARKS_COLLECTION",
+            "\"indexes\": [e2ee_dm_marks_index()]",
+            ".expect(\"Failed to create e2ee_dm_marks recipients index.\")",
+        ] {
+            assert!(init.contains(needle), "init.rs must contain {needle}");
+        }
+    }
+
+    /// The indexes of `e2ee_dm_marks`, spelled out here rather than read
+    /// from `init::e2ee_dm_marks_index()`, so a drift in the shared spec
+    /// fails: `_id_` and `recipients` on `{ recipients: 1 }`
+    async fn assert_has_the_e2ee_dm_marks_schema(mongo: &crate::MongoDb) {
+        let collections = mongo
+            .db()
+            .list_collection_names()
+            .await
+            .expect("list collections");
+        assert!(
+            collections.iter().any(|name| name == "e2ee_dm_marks"),
+            "e2ee_dm_marks missing from {collections:?}"
+        );
+
+        let listed = mongo
+            .db()
+            .run_command(doc! { "listIndexes": "e2ee_dm_marks" })
+            .await
+            .expect("listIndexes");
+        let mut indexes: Vec<Document> = listed
+            .get_document("cursor")
+            .and_then(|cursor| cursor.get_array("firstBatch"))
+            .expect("a listIndexes first batch")
+            .iter()
+            .filter_map(|index| index.as_document().cloned())
+            .collect();
+        indexes.sort_by(|a, b| a.get_str("name").ok().cmp(&b.get_str("name").ok()));
+        let names: Vec<&str> = indexes
+            .iter()
+            .map(|index| index.get_str("name").expect("name"))
+            .collect();
+        assert_eq!(names, ["_id_", "recipients"], "{indexes:?}");
+
+        let key: Vec<(String, Bson)> = indexes[1]
+            .get_document("key")
+            .expect("key")
+            .iter()
+            .map(|(field, order)| (field.clone(), order.clone()))
+            .collect();
+        assert_eq!(
+            key,
+            vec![("recipients".to_string(), Bson::Int32(1))],
+            "keyed on recipients alone"
+        );
+    }
+
+    /// A fresh database (init.rs) carries the collection and its index
+    #[tokio::test]
+    async fn init_creates_the_e2ee_dm_marks_index() {
+        // Named by hand: `database_test!` names the database after this
+        // file's path and line, past MongoDB's 63-character limit.
+        let db = crate::DatabaseInfo::Test("migration_init_dm_marks".to_string())
+            .connect()
+            .await
+            .expect("Database connection failed.");
+        db.drop_database().await;
+        let guard = crate::test_teardown::TestDatabaseGuard::arm(&db).await;
+
+        {
+            #[allow(irrefutable_let_patterns)]
+            let Database::MongoDb(mongo) = db.clone() else {
+                // Indexes exist only on MongoDB.
+                db.drop_database().await;
+                guard.disarm();
+                return;
+            };
+
+            super::super::init::create_database(&mongo).await;
+            assert_has_the_e2ee_dm_marks_schema(&mongo).await;
+        }
+
+        db.drop_database().await;
+        guard.disarm();
+    }
+
+    /// Accounts holding `has_devices: true`, sorted
+    async fn flagged(mongo: &crate::MongoDb) -> Vec<String> {
+        let mut cursor = mongo
+            .col::<Document>("users")
+            .find(doc! { "has_devices": true })
+            .await
+            .expect("find flagged users");
+        let mut ids = Vec::new();
+        while cursor.advance().await.expect("advance") {
+            let row = cursor.deserialize_current().expect("a user row");
+            ids.push(row.get_str("_id").expect("a string _id").to_string());
+        }
+        ids.sort_unstable();
+        ids
+    }
+
+    /// The block takes a database at 85 to LATEST_REVISION, builds the
+    /// index and sets `has_devices` on exactly the accounts with an identity
+    /// row (1001 of them, so the backfill crosses a chunk boundary), and on
+    /// no other account. A re-run from 82 (passkeys, protected channels S3, message_expiries,
+    /// then this block) keeps the marks and the flags; a database at
+    /// LATEST_REVISION runs nothing.
+    ///
+    /// Controls: the backfill removed (no account flagged), the chunk loop
+    /// stopping after the first chunk (1000, not 1001), the `$in` filter
+    /// dropped (U-NONE flagged), the index step removed (schema assertion).
+    #[tokio::test]
+    async fn the_e2ee_dm_marks_migration_builds_the_index_and_backfills_the_flag() {
+        let db = crate::DatabaseInfo::Test("migration_rev85_dm_marks".to_string())
+            .connect()
+            .await
+            .expect("Database connection failed.");
+        db.drop_database().await;
+        let guard = crate::test_teardown::TestDatabaseGuard::arm(&db).await;
+
+        {
+            #[allow(irrefutable_let_patterns)]
+            let Database::MongoDb(mongo) = db.clone() else {
+                // The migration scripts are MongoDB-only.
+                db.drop_database().await;
+                guard.disarm();
+                return;
+            };
+
+            // 1001 accounts with one device each, one of them with a second
+            // device, and one account with none
+            let with_device: Vec<String> = (0..1001).map(|n| format!("U{n:04}")).collect();
+            let mut identities: Vec<Document> = with_device
+                .iter()
+                .map(|user| {
+                    doc! {
+                        "_id": format!("{user}:D1"),
+                        "user_id": user.as_str(),
+                        "device_id": "D1"
+                    }
+                })
+                .collect();
+            identities.push(doc! { "_id": "U0000:D2", "user_id": "U0000", "device_id": "D2" });
+            mongo
+                .col::<Document>("e2ee_identity")
+                .insert_many(identities)
+                .await
+                .expect("insert identities");
+            let mut users: Vec<Document> = with_device
+                .iter()
+                .map(|user| doc! { "_id": user.as_str(), "username": user.as_str() })
+                .collect();
+            users.push(doc! { "_id": "U-NONE", "username": "none" });
+            mongo
+                .col::<Document>("users")
+                .insert_many(users)
+                .await
+                .expect("insert users");
+
+            assert_eq!(super::run_migrations(&mongo, 85).await, LATEST_REVISION);
+            assert_has_the_e2ee_dm_marks_schema(&mongo).await;
+            assert_eq!(
+                flagged(&mongo).await,
+                with_device,
+                "exactly the device owners"
+            );
+            let none = mongo
+                .col::<Document>("users")
+                .find_one(doc! { "_id": "U-NONE" })
+                .await
+                .expect("find")
+                .expect("the account without a device");
+            assert!(
+                !none.contains_key("has_devices"),
+                "an account without a device is left as it is: {none:?}"
+            );
+
+            mongo
+                .col::<Document>("e2ee_dm_marks")
+                .insert_one(doc! { "_id": "C1", "recipients": ["U0000", "U0001"] })
+                .await
+                .expect("insert a mark");
+
+            assert_eq!(
+                super::run_migrations(&mongo, 82).await,
+                LATEST_REVISION,
+                "from 82: passkeys, protected channels S3, message_expiries, then e2ee_dm_marks again"
+            );
+            assert_has_the_e2ee_dm_marks_schema(&mongo).await;
+            assert_eq!(
+                flagged(&mongo).await,
+                with_device,
+                "a re-run changes no flag"
+            );
+            assert_eq!(
+                mongo
+                    .col::<Document>("e2ee_dm_marks")
+                    .count_documents(doc! {})
+                    .await
+                    .expect("count"),
+                1,
+                "a re-run keeps the marks"
+            );
+
+            // At LATEST_REVISION nothing runs: a dropped index stays dropped
+            // and a new device owner is not flagged
+            mongo
+                .db()
+                .run_command(doc! { "dropIndexes": "e2ee_dm_marks", "index": "recipients" })
+                .await
+                .expect("drop the index");
+            mongo
+                .col::<Document>("e2ee_identity")
+                .insert_one(doc! { "_id": "U-NONE:D1", "user_id": "U-NONE", "device_id": "D1" })
+                .await
+                .expect("insert an identity");
+            assert_eq!(
+                super::run_migrations(&mongo, LATEST_REVISION).await,
+                LATEST_REVISION
+            );
+            let names = mongo
+                .col::<Document>("e2ee_dm_marks")
+                .list_index_names()
+                .await
+                .expect("list indexes");
+            assert_eq!(
+                names,
+                ["_id_"],
+                "a database at the latest revision runs nothing"
+            );
+            assert_eq!(flagged(&mongo).await, with_device);
         }
 
         db.drop_database().await;

@@ -4,7 +4,9 @@ use revolt_database::util::e2ee_only;
 use revolt_database::util::idempotency::IdempotencyKey;
 use revolt_database::util::permissions::DatabasePermissionQuery;
 use revolt_database::util::reference::Reference;
-use revolt_database::{Channel, Database, Message, MessageFlagsValue, SoftResSheet, User, AMQP};
+use revolt_database::{
+    Channel, Database, Message, MessageFlagsValue, Session, SoftResSheet, User, AMQP,
+};
 use revolt_models::v0::{self, MessageFlags};
 use revolt_permissions::{calculate_channel_permissions, ChannelPermission, PermissionQuery};
 use revolt_result::{create_error, Result};
@@ -32,6 +34,7 @@ pub async fn softres_create(
     db: &State<Database>,
     amqp: &State<AMQP>,
     user: User,
+    session: Option<Session>,
     target: Reference<'_>,
     data: Json<v0::DataSoftResCreate>,
     idempotency: IdempotencyKey,
@@ -80,9 +83,12 @@ pub async fn softres_create(
 
     // An encrypted-only account or group never takes a sheet either: its
     // title, note and hard reserves are plain text. Refused in the same
-    // place, before slowmode, the nonce, the sheet row and the message.
+    // place, before slowmode, the nonce, the sheet row and the message. A
+    // direct message marked encrypted takes one only from a session bound
+    // to one of the author's devices (a bot has no session).
     let e2ee_config = config().await.features.e2ee.clone();
-    e2ee_only::plain_write_allowed(db, &e2ee_config, &user, &channel, None).await?;
+    e2ee_only::plain_write_allowed(db, &e2ee_config, &user, &channel, None, session.as_ref())
+        .await?;
 
     // Archived or locked threads reject sheets exactly like normal messages.
     crate::util::threads::ensure_thread_writable(&channel, &permissions)?;
@@ -982,7 +988,7 @@ mod test {
 
         let gate = statement_at(
             &code,
-            "e2ee_only::plain_write_allowed(db,&e2ee_config,&user,&channel,None).await?;",
+            "e2ee_only::plain_write_allowed(db,&e2ee_config,&user,&channel,None,session.as_ref()).await?;",
         );
         for side_effect in [
             "antispam::dm_send_allowed(db,&antispam,&user,channel.id(),peer).await?;",
@@ -996,5 +1002,105 @@ mod test {
                 side_effect
             );
         }
+    }
+}
+
+/// Passkey-first Part 2: a direct message carrying the encrypted mark takes
+/// a sheet only from a session bound to one of the author's devices, while
+/// `[features.e2ee] dm_mark` is on
+#[cfg(test)]
+mod passkey_first_dm_mark_tests {
+    use revolt_config::config;
+    use rocket::http::Method;
+    use serde_json::json;
+
+    use super::super::message_send::test::{
+        assert_accepted, assert_encryption_required, e2ee_messages_in, e2ee_request,
+    };
+    use super::super::poll_create::passkey_first_dm_mark_tests::{
+        bind_author, dm_mark_on, marked_dm_with_unbound_author,
+    };
+    use crate::util::test::TestHarness;
+
+    fn sheet() -> serde_json::Value {
+        json!({
+            "nonce": ulid::Ulid::new().to_string(),
+            "title": "Sunday MC",
+            "edition": "classic",
+            "raids": ["mc"]
+        })
+    }
+
+    /// With the switch on, a sheet from a session that is not bound to any
+    /// of the author's devices is refused with `dm` and stores no message.
+    /// Control: the same author's sheet from a bound session is created.
+    ///
+    /// Killing controls: the mark rule absent from `plain_write_allowed`
+    /// (the refusal fails), or the route passing `None` for the session
+    /// (the bound control is refused too).
+    #[test]
+    fn softres_in_a_marked_dm_needs_a_bound_session() {
+        crate::util::test::rt().block_on(async {
+            dm_mark_on().await;
+            Box::pin(softres_in_a_marked_dm_needs_a_bound_session_case()).await
+        })
+    }
+
+    async fn softres_in_a_marked_dm_needs_a_bound_session_case() {
+        let harness = TestHarness::new().await;
+        let (author_session, author, _, _, dm) = marked_dm_with_unbound_author(&harness).await;
+        let path = format!("/channels/{}/softres", dm.id());
+
+        let answer = e2ee_request(
+            &harness,
+            Method::Post,
+            &path,
+            &author_session,
+            Some(&sheet()),
+        )
+        .await;
+        assert_encryption_required(&answer, "dm", "an unbound session in a marked DM");
+        assert_eq!(e2ee_messages_in(&harness, dm.id()).await, 0, "message");
+
+        bind_author(&harness, &author, &author_session).await;
+        let answer = e2ee_request(
+            &harness,
+            Method::Post,
+            &path,
+            &author_session,
+            Some(&sheet()),
+        )
+        .await;
+        assert_accepted(&answer, "a bound session");
+        assert!(answer.1["softres"].is_object(), "{}", answer.1);
+        assert_eq!(e2ee_messages_in(&harness, dm.id()).await, 1);
+    }
+
+    /// With the switch off (the default) the stored mark refuses nothing:
+    /// the same unbound sheet is created
+    #[test]
+    fn softres_in_a_marked_dm_with_the_switch_off() {
+        crate::util::test::rt()
+            .block_on(Box::pin(softres_in_a_marked_dm_with_the_switch_off_case()))
+    }
+
+    async fn softres_in_a_marked_dm_with_the_switch_off_case() {
+        assert!(
+            !config().await.features.e2ee.dm_mark,
+            "precondition: dm_mark off"
+        );
+
+        let harness = TestHarness::new().await;
+        let (author_session, _, _, _, dm) = marked_dm_with_unbound_author(&harness).await;
+        let answer = e2ee_request(
+            &harness,
+            Method::Post,
+            &format!("/channels/{}/softres", dm.id()),
+            &author_session,
+            Some(&sheet()),
+        )
+        .await;
+        assert_accepted(&answer, "an unbound session, switch off");
+        assert_eq!(e2ee_messages_in(&harness, dm.id()).await, 1);
     }
 }

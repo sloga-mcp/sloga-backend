@@ -275,6 +275,12 @@ pub async fn publish_keys(
         // duplicate publish loses the race here
         db.insert_e2ee_identity(&identity).await?;
 
+        // The account now holds a device (`User.has_devices`). Best effort:
+        // the device is stored, so a failed write never fails the publish
+        if let Err(error) = E2EEIdentity::sync_has_devices(db, &user.id).await {
+            revolt_config::capture_error(&error);
+        }
+
         // Device-list changes are loud: notify the account's other devices
         // and DM peers
         E2EEIdentity::broadcast_device_change(

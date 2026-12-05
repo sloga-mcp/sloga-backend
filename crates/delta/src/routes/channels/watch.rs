@@ -30,7 +30,7 @@ use revolt_database::{
         },
         UserVoiceChannel,
     },
-    Channel, Database, User,
+    Channel, Database, Session, User,
 };
 use revolt_models::v0;
 use revolt_permissions::{calculate_channel_permissions, ChannelPermission, PermissionValue};
@@ -76,9 +76,17 @@ fn require_start_permission(channel: &Channel, permissions: &PermissionValue) ->
 /// fanned through the server, so a direct message or group that takes
 /// encrypted messages only takes none. Only the writes that carry media
 /// call this; host handoff, the watching flag, end and fetch carry none.
-async fn require_plain_media_allowed(db: &Database, user: &User, channel: &Channel) -> Result<()> {
+/// A direct message marked encrypted takes media only from a session bound
+/// to one of the caller's devices (`auth_session`, the caller's login
+/// session; a bot has none).
+async fn require_plain_media_allowed(
+    db: &Database,
+    user: &User,
+    channel: &Channel,
+    auth_session: Option<&Session>,
+) -> Result<()> {
     let e2ee_config = config().await.features.e2ee.clone();
-    e2ee_only::plain_write_allowed(db, &e2ee_config, user, channel, None).await
+    e2ee_only::plain_write_allowed(db, &e2ee_config, user, channel, None, auth_session).await
 }
 
 /// Host, or a channel manager (the moderation override).
@@ -114,6 +122,7 @@ fn respond(session: v0::WatchSession) -> Json<v0::WatchSessionResponse> {
 pub async fn watch_create(
     db: &State<Database>,
     user: User,
+    auth_session: Option<Session>,
     target: Reference<'_>,
     data: Json<v0::DataWatchCreate>,
 ) -> Result<Json<v0::WatchSessionResponse>> {
@@ -121,7 +130,7 @@ pub async fn watch_create(
     let channel = target.as_channel(db).await?;
     let (voice_channel, permissions) = require_call_participant(db, &user, &channel).await?;
     require_start_permission(&channel, &permissions)?;
-    require_plain_media_allowed(db, &user, &channel).await?;
+    require_plain_media_allowed(db, &user, &channel, auth_session.as_ref()).await?;
     validate_media(&data.media)?;
 
     let session = create_watch_session(channel.id(), &user.id, data.media)
@@ -145,6 +154,7 @@ pub async fn watch_create(
 pub async fn watch_update(
     db: &State<Database>,
     user: User,
+    auth_session: Option<Session>,
     target: Reference<'_>,
     data: Json<v0::DataWatchUpdate>,
 ) -> Result<Json<v0::WatchSessionResponse>> {
@@ -169,7 +179,7 @@ pub async fn watch_update(
     // Only a write that names new media is refused; a heartbeat carries
     // control state alone and stays allowed.
     if data.media.is_some() {
-        require_plain_media_allowed(db, &user, &channel).await?;
+        require_plain_media_allowed(db, &user, &channel, auth_session.as_ref()).await?;
     }
 
     let session = update_watch_session(channel.id(), |session| {
@@ -1622,6 +1632,155 @@ mod test {
         assert_eq!(response.status(), Status::NoContent);
 
         delete_channel_voice_state(&uvc, &[user_a.id.clone(), user_b.id.clone()])
+            .await
+            .expect("teardown");
+    }
+}
+
+/// Passkey-first Part 2: a direct message carrying the encrypted mark takes
+/// watch-together media only from a session bound to one of the caller's
+/// devices, while `[features.e2ee] dm_mark` is on
+#[cfg(test)]
+mod passkey_first_dm_mark_tests {
+    use iso8601_timestamp::Timestamp;
+    use revolt_config::config;
+    use revolt_database::{
+        voice::{
+            create_voice_state, delete_channel_voice_state, watch::fetch_watch_session,
+            UserVoiceChannel,
+        },
+        Channel, Session, User,
+    };
+    use rocket::http::{Method, Status};
+    use serde_json::json;
+
+    use super::super::message_send::test::{
+        assert_accepted, assert_encryption_required, e2ee_request,
+    };
+    use super::super::poll_create::passkey_first_dm_mark_tests::{
+        bind_author, dm_mark_on, marked_dm_with_unbound_author,
+    };
+    use crate::util::test::TestHarness;
+
+    /// A marked direct message with both accounts in its call: the author's
+    /// session (not bound), the author, the peer, the DM and its voice key
+    async fn marked_dm_call(
+        harness: &TestHarness,
+    ) -> (Session, User, User, Channel, UserVoiceChannel) {
+        let (author_session, author, _, peer, dm) = marked_dm_with_unbound_author(harness).await;
+        let uvc = UserVoiceChannel::from_channel(&dm);
+        for user in [&author, &peer] {
+            create_voice_state(&uvc, &user.id, Timestamp::now_utc())
+                .await
+                .expect("voice state");
+        }
+        (author_session, author, peer, dm, uvc)
+    }
+
+    async fn start(
+        harness: &TestHarness,
+        session: &Session,
+        channel_id: &str,
+    ) -> (Status, serde_json::Value) {
+        e2ee_request(
+            harness,
+            Method::Post,
+            &format!("/channels/{channel_id}/watch"),
+            session,
+            Some(&json!({ "media": { "provider": "youtube", "video_id": "YE7VzlLtp-4" } })),
+        )
+        .await
+    }
+
+    async fn end(harness: &TestHarness, session: &Session, channel_id: &str) {
+        let answer = e2ee_request(
+            harness,
+            Method::Delete,
+            &format!("/channels/{channel_id}/watch"),
+            session,
+            None,
+        )
+        .await;
+        assert_eq!(answer.0, Status::NoContent, "{}", answer.1);
+    }
+
+    /// With the switch on, starting a session from a login session that is
+    /// not bound to any of the caller's devices is refused with `dm` and
+    /// leaves no watch session. Control: from a bound session the same start
+    /// succeeds, and so does a write naming new media.
+    ///
+    /// Killing controls: the mark rule absent from `plain_write_allowed`
+    /// (the refusal fails), or either route passing `None` for the session
+    /// (the bound start or the bound media swap is refused too).
+    // Shared runtime: live Redis voice state through the global pool (see
+    // `util::test::rt`).
+    #[test]
+    fn watch_media_in_a_marked_dm_needs_a_bound_session() {
+        crate::util::test::rt().block_on(async {
+            dm_mark_on().await;
+            Box::pin(watch_media_in_a_marked_dm_needs_a_bound_session_case()).await
+        })
+    }
+
+    async fn watch_media_in_a_marked_dm_needs_a_bound_session_case() {
+        let harness = TestHarness::new().await;
+        let (author_session, author, peer, dm, uvc) = marked_dm_call(&harness).await;
+
+        let refused = start(&harness, &author_session, dm.id()).await;
+        assert_encryption_required(&refused, "dm", "an unbound session in a marked DM");
+        assert!(fetch_watch_session(dm.id())
+            .await
+            .expect("session read")
+            .is_none());
+
+        bind_author(&harness, &author, &author_session).await;
+        let started = start(&harness, &author_session, dm.id()).await;
+        assert_accepted(&started, "a bound start");
+
+        let swap = e2ee_request(
+            &harness,
+            Method::Patch,
+            &format!("/channels/{}/watch", dm.id()),
+            &author_session,
+            Some(&json!({
+                "playing": true,
+                "position_ms": 0,
+                "rate_permille": 1000,
+                "media": { "provider": "youtube", "video_id": "aaaaaaaaaaa" }
+            })),
+        )
+        .await;
+        assert_accepted(&swap, "a bound media swap");
+
+        end(&harness, &author_session, dm.id()).await;
+        delete_channel_voice_state(&uvc, &[author.id.clone(), peer.id.clone()])
+            .await
+            .expect("teardown");
+    }
+
+    /// With the switch off (the default) the stored mark refuses nothing:
+    /// the same unbound start succeeds
+    #[test]
+    fn watch_media_in_a_marked_dm_with_the_switch_off() {
+        crate::util::test::rt().block_on(Box::pin(
+            watch_media_in_a_marked_dm_with_the_switch_off_case(),
+        ))
+    }
+
+    async fn watch_media_in_a_marked_dm_with_the_switch_off_case() {
+        assert!(
+            !config().await.features.e2ee.dm_mark,
+            "precondition: dm_mark off"
+        );
+
+        let harness = TestHarness::new().await;
+        let (author_session, author, peer, dm, uvc) = marked_dm_call(&harness).await;
+
+        let started = start(&harness, &author_session, dm.id()).await;
+        assert_accepted(&started, "an unbound start, switch off");
+
+        end(&harness, &author_session, dm.id()).await;
+        delete_channel_voice_state(&uvc, &[author.id.clone(), peer.id.clone()])
             .await
             .expect("teardown");
     }

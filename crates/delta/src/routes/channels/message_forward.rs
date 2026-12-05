@@ -29,10 +29,12 @@ use validator::Validate;
 /// guaranteed-authentic provenance (same mechanism as the DiceRoll flag).
 #[openapi(tag = "Messaging")]
 #[post("/<target>/messages/<msg>/forward", data = "<data>")]
+#[allow(clippy::too_many_arguments)]
 pub async fn message_forward(
     db: &State<Database>,
     amqp: &State<AMQP>,
     user: User,
+    session: Option<revolt_database::Session>,
     target: Reference<'_>,
     msg: Reference<'_>,
     data: Json<v0::DataMessageForward>,
@@ -118,7 +120,15 @@ pub async fn message_forward(
     // snapshot is written. Refused in the same place as above, before the
     // slowmode claim, the nonce and the attachment copies.
     let e2ee_config = config().await.features.e2ee.clone();
-    e2ee_only::plain_write_allowed(db, &e2ee_config, &user, &destination, None).await?;
+    e2ee_only::plain_write_allowed(
+        db,
+        &e2ee_config,
+        &user,
+        &destination,
+        None,
+        session.as_ref(),
+    )
+    .await?;
 
     // Archived or locked threads reject forwards exactly like normal
     // messages.
@@ -1654,5 +1664,101 @@ mod test {
         )
         .await;
         assert_eq!(answer, baseline);
+    }
+}
+
+/// The encrypted mark on a direct message: a forward into a marked DM is a
+/// plain write like a send. Every flag case is its own `#[test]`
+/// (`overwrite_config` runs once per process).
+#[cfg(test)]
+mod passkey_first_dm_mark_tests {
+    use revolt_database::{Session, User};
+    use rocket::http::Method;
+    use serde_json::json;
+
+    use super::super::message_send::passkey_first_dm_mark_tests::{
+        assert_dm_mark_off, dm_mark_on, dm_with_author_device, is_marked, mark,
+    };
+    use super::super::message_send::test::{
+        assert_accepted, assert_encryption_required, e2ee_messages_in, e2ee_request,
+    };
+    use crate::util::test::TestHarness;
+
+    /// A message of the author's in a server channel of their own. Returns
+    /// the forward route's path for it.
+    async fn forward_source(harness: &TestHarness, author: &User, session: &Session) -> String {
+        let (server, _) = harness.new_server(author).await;
+        let source = harness.new_channel(&server).await;
+        let answer = e2ee_request(
+            harness,
+            Method::Post,
+            &format!("/channels/{}/messages", source.id()),
+            session,
+            Some(&json!({ "content": "worth forwarding" })),
+        )
+        .await;
+        assert_accepted(&answer, "the source message");
+        let message_id = answer.1["_id"].as_str().expect("message id");
+        format!("/channels/{}/messages/{message_id}/forward", source.id())
+    }
+
+    /// With the switch on, a forward into a marked DM is refused with side
+    /// `dm` for the author's unbound session and stores nothing; from the
+    /// author's bound session it is sent, and a forward never ends the mark.
+    ///
+    /// Controls: `None` passed instead of the route's session → the bound
+    /// forward is refused too; a mark clear added to the forward route →
+    /// the mark is gone after the bound forward.
+    #[test]
+    fn dm_mark_forward_needs_a_bound_session() {
+        crate::util::test::rt().block_on(async {
+            dm_mark_on().await;
+            Box::pin(dm_mark_forward_needs_a_bound_session_case()).await
+        })
+    }
+
+    async fn dm_mark_forward_needs_a_bound_session_case() {
+        let harness = TestHarness::new().await;
+        let (bound, unbound, author, _, _, dm) = dm_with_author_device(&harness).await;
+        let path = forward_source(&harness, &author, &bound).await;
+        let to_dm = json!({ "destination": dm.id() });
+        mark(&harness, &dm).await;
+
+        let answer = e2ee_request(&harness, Method::Post, &path, &unbound, Some(&to_dm)).await;
+        assert_encryption_required(&answer, "dm", "the author's unbound session");
+        assert_eq!(e2ee_messages_in(&harness, dm.id()).await, 0);
+
+        let answer = e2ee_request(&harness, Method::Post, &path, &bound, Some(&to_dm)).await;
+        assert_accepted(&answer, "the author's bound session");
+        assert_eq!(e2ee_messages_in(&harness, dm.id()).await, 1);
+        assert!(is_marked(&harness, &dm).await, "a forward ended the mark");
+    }
+
+    /// With the switch off (as shipped) the unbound forward is sent.
+    /// Control: a guard that ignores `dm_mark` → refused with `dm`.
+    #[test]
+    fn dm_mark_off_forward_as_today() {
+        crate::util::test::rt().block_on(Box::pin(dm_mark_off_forward_as_today_case()))
+    }
+
+    async fn dm_mark_off_forward_as_today_case() {
+        assert_dm_mark_off().await;
+
+        let harness = TestHarness::new().await;
+        let (bound, unbound, author, _, _, dm) = dm_with_author_device(&harness).await;
+        let path = forward_source(&harness, &author, &bound).await;
+        mark(&harness, &dm).await;
+
+        let answer = e2ee_request(
+            &harness,
+            Method::Post,
+            &path,
+            &unbound,
+            Some(&json!({ "destination": dm.id() })),
+        )
+        .await;
+        assert_accepted(&answer, "the author's unbound session");
+        assert_eq!(e2ee_messages_in(&harness, dm.id()).await, 1);
+        assert!(is_marked(&harness, &dm).await);
     }
 }

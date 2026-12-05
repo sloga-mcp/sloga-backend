@@ -202,6 +202,18 @@ auto_derived!(
         pub protocol_version: i32,
         /// Envelopes to relay
         pub envelopes: Vec<DataE2EEEnvelope>,
+        /// Direct message this send is a text message in. Set by apps on
+        /// direct-message TEXT only, never on control messages.
+        ///
+        /// The mark it sets is an input to the server's plain-write check
+        /// only: an app's own encrypted state for a conversation never
+        /// comes from the mark list, and a missing mark never means plain
+        /// text is allowed. A plain `POST /channels/{id}/messages` from a
+        /// session bound to one of the author's devices ends the mark, so
+        /// apps send plain text there only after the person chose plain
+        /// text
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub mark_dm: Option<String>,
     }
 
     /// Delivery status for one submitted envelope
@@ -234,6 +246,12 @@ auto_derived!(
     pub struct ResponseSendE2EEMessages {
         /// One receipt per submitted envelope, in submission order
         pub receipts: Vec<E2EEDeliveryReceipt>,
+    }
+
+    /// Direct messages the current user is in that carry the encrypted mark
+    pub struct ResponseE2EEDmMarks {
+        /// Direct message channel ids
+        pub channels: Vec<String>,
     }
 
     /// Data to upload (upsert) this device's key-backup blob (slice 5.5 §5).
@@ -707,5 +725,50 @@ mod tests {
         })
         .unwrap();
         assert_eq!(value, serde_json::json!({ "remaining_devices": 2 }));
+    }
+
+    /// A send body from an older app (no `mark_dm`) parses with it absent
+    /// and serializes back byte for byte; a marked send carries it under
+    /// exactly this key
+    #[test]
+    fn send_mark_dm_is_optional_and_named() {
+        let old = serde_json::json!({
+            "device_id": "a".repeat(32),
+            "protocol_version": 1,
+            "envelopes": [{
+                "recipient_user_id": "01JA00000000000000000USERB",
+                "recipient_device_id": "b".repeat(32),
+                "sequence": 1,
+                "ciphertext": "Y2lwaGVy"
+            }]
+        });
+        let parsed: super::DataSendE2EEMessages =
+            serde_json::from_value(old.clone()).expect("a send body without mark_dm parses");
+        assert_eq!(parsed.mark_dm, None);
+        assert_eq!(serde_json::to_value(&parsed).unwrap(), old);
+
+        let marked = super::DataSendE2EEMessages {
+            mark_dm: Some("01JA00000000000000000000DM".to_string()),
+            ..parsed
+        };
+        let value = serde_json::to_value(&marked).unwrap();
+        assert_eq!(value["mark_dm"], "01JA00000000000000000000DM");
+        assert_eq!(
+            serde_json::from_value::<super::DataSendE2EEMessages>(value).unwrap(),
+            marked
+        );
+    }
+
+    /// The mark listing names its one field
+    #[test]
+    fn dm_marks_response_carries_channels() {
+        let value = serde_json::to_value(super::ResponseE2EEDmMarks {
+            channels: vec!["01JA00000000000000000000DM".to_string()],
+        })
+        .unwrap();
+        assert_eq!(
+            value,
+            serde_json::json!({ "channels": ["01JA00000000000000000000DM"] })
+        );
     }
 }

@@ -376,6 +376,7 @@ async fn group_comembers_can_fetch_and_send_without_friendship_case() {
 
     // A can deliver an envelope to B
     let body = v0::DataSendE2EEMessages {
+        mark_dm: None,
         device_id: device_a.device_id.clone(),
         protocol_version: E2EE_PROTOCOL_VERSION,
         envelopes: vec![v0::DataE2EEEnvelope {
@@ -463,6 +464,7 @@ async fn blocked_pair_in_a_group_can_deliver_but_not_fetch_case() {
     // DELIVERY still works (E2EE must not be weaker OR stronger than
     // plaintext group behaviour — blocked co-members see plaintext today)
     let body = v0::DataSendE2EEMessages {
+        mark_dm: None,
         device_id: device_b.device_id.clone(),
         protocol_version: E2EE_PROTOCOL_VERSION,
         envelopes: vec![v0::DataE2EEEnvelope {
@@ -505,6 +507,7 @@ async fn send_stamps_sender_and_reports_per_device_status_case() {
     let device_b = publish_device(&harness, &account_b.id, &session_b.token, 1).await;
 
     let body = v0::DataSendE2EEMessages {
+        mark_dm: None,
         device_id: device_a.device_id.clone(),
         protocol_version: E2EE_PROTOCOL_VERSION,
         envelopes: vec![
@@ -559,6 +562,7 @@ async fn send_stamps_sender_and_reports_per_device_status_case() {
 
     // Sending from a device that is not registered to the sender fails
     let mut forged = v0::DataSendE2EEMessages {
+        mark_dm: None,
         device_id: device_b.device_id.clone(),
         protocol_version: E2EE_PROTOCOL_VERSION,
         envelopes: vec![v0::DataE2EEEnvelope {
@@ -622,6 +626,7 @@ async fn queue_depth_cap_reports_queue_full_case() {
     harness.db.insert_e2ee_envelopes(&envelopes).await.unwrap();
 
     let body = v0::DataSendE2EEMessages {
+        mark_dm: None,
         device_id: device_a.device_id.clone(),
         protocol_version: E2EE_PROTOCOL_VERSION,
         envelopes: vec![v0::DataE2EEEnvelope {
@@ -653,6 +658,7 @@ async fn queue_depth_cap_reports_queue_full_case() {
     let device_b2 = publish_device(&harness, &account_b.id, &session_b.token, 1).await;
 
     let body = v0::DataSendE2EEMessages {
+        mark_dm: None,
         device_id: device_a.device_id,
         protocol_version: E2EE_PROTOCOL_VERSION,
         envelopes: vec![v0::DataE2EEEnvelope {
@@ -770,6 +776,7 @@ async fn queue_depth_cap_holds_within_a_single_request_case() {
     // A burst of envelopes to the same device in ONE request must not blow
     // through the cap on the stale pre-request count: exactly one fits
     let body = v0::DataSendE2EEMessages {
+        mark_dm: None,
         device_id: device_a.device_id.clone(),
         protocol_version: E2EE_PROTOCOL_VERSION,
         envelopes: (0..4u64)
@@ -931,6 +938,7 @@ async fn unbound_session_is_refused_on_e2ee_routes_case() {
 
     // Sending as the account's device: refused (session not bound to it)
     let body = v0::DataSendE2EEMessages {
+        mark_dm: None,
         device_id: device_a.device_id.clone(),
         protocol_version: E2EE_PROTOCOL_VERSION,
         envelopes: vec![v0::DataE2EEEnvelope {
@@ -1698,6 +1706,7 @@ async fn post_envelopes(
     envelopes: Vec<v0::DataE2EEEnvelope>,
 ) -> (Status, String) {
     let body = v0::DataSendE2EEMessages {
+        mark_dm: None,
         device_id: device.device_id.clone(),
         protocol_version: E2EE_PROTOCOL_VERSION,
         envelopes,
