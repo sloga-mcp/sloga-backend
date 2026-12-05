@@ -22,15 +22,21 @@ pub async fn message_unpin(
 ) -> Result<EmptyResponse> {
     let channel = target.as_channel(db).await?;
     // Threads inherit their parent channel's permission overrides (a DM is
-    // its own target, read here only for the protected check below).
+    // its own target).
     let permission_channel = channel.permission_target(db).await?.into_owned();
+    let mut query = DatabasePermissionQuery::new(db, &user).channel(&permission_channel);
+    let permissions = calculate_channel_permissions(&mut query).await;
 
-    if !matches!(channel, Channel::DirectMessage { .. }) {
-        let mut query = DatabasePermissionQuery::new(db, &user).channel(&permission_channel);
-        calculate_channel_permissions(&mut query)
-            .await
-            .throw_if_lacking_channel_permission(ChannelPermission::ManageMessages)?;
-    }
+    // A DM grants no ManageMessages, so either recipient may unpin there,
+    // but only a recipient: anyone else gets the answer a message fetch in
+    // that DM gives them, before the message is looked up.
+    permissions.throw_if_lacking_channel_permission(
+        if matches!(channel, Channel::DirectMessage { .. }) {
+            ChannelPermission::ViewChannel
+        } else {
+            ChannelPermission::ManageMessages
+        },
+    )?;
 
     let mut message = msg.as_message_in_channel(db, channel.id()).await?;
 
@@ -204,6 +210,104 @@ mod test {
             .expect("Failed to find updated message");
 
         assert_eq!(updated_message.pinned, None);
+    }
+
+    /// Only a recipient may unpin in a DM. Someone outside it who knows the
+    /// DM's id and a pinned message's id gets the answer a message fetch in
+    /// that DM gives them, the message stays pinned and no system message
+    /// is stored. A recipient still unpins (positive control).
+    ///
+    /// Control: the `da871857` route, which skips every check for a DM,
+    /// answers the outsider 204 and posts `MessageUnpinned` into the DM.
+    #[test]
+    fn unpin_in_a_dm_by_an_outsider_is_refused() {
+        crate::util::test::rt().block_on(unpin_in_a_dm_by_an_outsider_is_refused_case())
+    }
+
+    async fn unpin_in_a_dm_by_an_outsider_is_refused_case() {
+        let harness = TestHarness::new().await;
+        let (_, _, alice) = harness.new_user().await;
+        let (_, bob_session, bob) = harness.new_user().await;
+        let (_, outsider_session, _) = harness.new_user().await;
+
+        let dm = Ulid::new().to_string();
+        harness
+            .db
+            .insert_channel(&revolt_database::Channel::DirectMessage {
+                id: dm.clone(),
+                active: true,
+                recipients: vec![alice.id.clone(), bob.id.clone()],
+                last_message_id: None,
+            })
+            .await
+            .expect("dm");
+        let message = Message {
+            id: Ulid::new().to_string(),
+            channel: dm.clone(),
+            author: alice.id.clone(),
+            content: Some("Between the two of us".to_string()),
+            ..Default::default()
+        };
+        harness.db.insert_message(&message).await.expect("message");
+        pin_raw(&harness, &message.id).await;
+
+        let refused = unpin(&harness, &outsider_session, &dm, &message.id).await;
+
+        let fetched = harness
+            .client
+            .get(format!("/channels/{}/messages/{}", dm, message.id))
+            .header(Header::new(
+                "x-session-token",
+                outsider_session.token.clone(),
+            ))
+            .dispatch()
+            .await;
+        let fetch_answer = (
+            fetched.status(),
+            fetched.into_string().await.unwrap_or_default(),
+        );
+
+        assert_eq!(refused.0, Status::Forbidden, "{:?}", refused);
+        let value: serde_json::Value =
+            serde_json::from_str(&refused.1).unwrap_or_else(|_| panic!("not JSON: {:?}", refused));
+        assert_eq!(value["type"], "MissingPermission", "{}", refused.1);
+        assert_eq!(value["permission"], "ViewChannel", "{}", refused.1);
+        assert_eq!(refused, fetch_answer);
+
+        let stored = harness
+            .db
+            .fetch_message(&message.id)
+            .await
+            .expect("message");
+        assert_eq!(stored.pinned, Some(true));
+        let rows = stored_in(&harness, &dm).await;
+        assert!(
+            rows.iter().all(|row| row.system.is_none()),
+            "a system message was stored: {:?}",
+            rows
+        );
+
+        let answer = unpin(&harness, &bob_session, &dm, &message.id).await;
+        assert_eq!(answer.0, Status::NoContent, "{:?}", answer);
+
+        let stored = harness
+            .db
+            .fetch_message(&message.id)
+            .await
+            .expect("message");
+        assert_eq!(stored.pinned, None);
+        let unpinned_by_bob = stored_in(&harness, &dm)
+            .await
+            .iter()
+            .filter(|row| {
+                matches!(
+                    &row.system,
+                    Some(revolt_database::SystemMessage::MessageUnpinned { id, by })
+                        if id == &message.id && by == &bob.id
+                )
+            })
+            .count();
+        assert_eq!(unpinned_by_bob, 1);
     }
 
     /// Mark `msg` pinned, raw
