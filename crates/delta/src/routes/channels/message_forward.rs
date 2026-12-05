@@ -72,6 +72,16 @@ pub async fn message_forward(
         return Err(create_error!(ChannelProtected));
     }
 
+    // A timed message never leaves its DM as a snapshot that would outlive
+    // it. Refused once the forwarder can read the source (so a caller who
+    // cannot learns nothing about it) and before the destination checks,
+    // the nonce and the attachment copies.
+    if source_message.ephemeral.is_some() {
+        return Err(create_error!(FailedValidation {
+            error: "ephemeral messages cannot be forwarded".to_string()
+        }));
+    }
+
     // System messages and polls don't forward (poll state wouldn't travel
     // with the snapshot; system messages are channel-local narration).
     if source_message.system.is_some() || source_message.poll.is_some() {
@@ -1507,6 +1517,153 @@ mod test {
 
         assert_eq!(e2ee_messages_in(&harness, dm.id()).await, 1);
         assert_eq!(e2ee_messages_in(&harness, group.id()).await, 1);
+    }
+
+    /// Send `body` into the DM `dm` as `session` through the send route; the
+    /// new message's id
+    async fn dm_send(
+        harness: &TestHarness,
+        session: &Session,
+        dm: &Channel,
+        body: Value,
+    ) -> String {
+        let answer = e2ee_request(
+            harness,
+            Method::Post,
+            &format!("/channels/{}/messages", dm.id()),
+            session,
+            Some(&body),
+        )
+        .await;
+        assert_accepted(&answer, "the DM message");
+        answer.1["_id"].as_str().expect("message id").to_string()
+    }
+
+    /// A timed DM message is never forwarded, into a server channel or back
+    /// into its own DM: the route's own `FailedValidation`, nothing stored
+    /// in either destination and the nonce unspent. Positive control: the
+    /// same request for a plain message of the same DM, with the refused
+    /// forwards' nonce, is sent.
+    ///
+    /// Control: the check removed → the timed forward answers 200.
+    #[test]
+    fn forward_of_a_timed_message_is_refused_without_side_effects() {
+        crate::util::test::rt().block_on(Box::pin(
+            forward_of_a_timed_message_is_refused_without_side_effects_case(),
+        ))
+    }
+
+    async fn forward_of_a_timed_message_is_refused_without_side_effects_case() {
+        let harness = TestHarness::new().await;
+        let (session, author, _, _, dm) = e2ee_dm(&harness).await;
+        let (server, _) = harness.new_server(&author).await;
+        let destination = harness.new_channel(&server).await;
+
+        let timed_id = dm_send(
+            &harness,
+            &session,
+            &dm,
+            json!({ "content": "timed", "ephemeral": { "ttl_s": 60 } }),
+        )
+        .await;
+        let plain_id = dm_send(&harness, &session, &dm, json!({ "content": "plain" })).await;
+        assert!(
+            harness
+                .db
+                .fetch_message(&timed_id)
+                .await
+                .expect("stored")
+                .ephemeral
+                .is_some(),
+            "precondition: a timed message"
+        );
+        assert_eq!(messages_in(&harness, dm.id(), &author.id).await, 2);
+
+        let nonce = Ulid::new().to_string();
+        for (case, target) in [("server channel", destination.id()), ("own DM", dm.id())] {
+            let answer = forward(
+                &harness,
+                &session,
+                dm.id(),
+                &timed_id,
+                json!({ "destination": target, "nonce": nonce }),
+            )
+            .await;
+            assert_eq!(answer.0, Status::BadRequest, "{}: {:?}", case, answer);
+            let value = body(&answer);
+            assert_eq!(value["type"], "FailedValidation", "{}: {}", case, answer.1);
+            assert_eq!(
+                value["error"], "ephemeral messages cannot be forwarded",
+                "{}: {}",
+                case, answer.1
+            );
+        }
+        assert_eq!(messages_in(&harness, destination.id(), &author.id).await, 0);
+        assert_eq!(messages_in(&harness, dm.id(), &author.id).await, 2);
+
+        let answer = forward(
+            &harness,
+            &session,
+            dm.id(),
+            &plain_id,
+            json!({ "destination": destination.id(), "nonce": nonce }),
+        )
+        .await;
+        assert_eq!(answer.0, Status::Ok, "{:?}", answer);
+        assert_eq!(body(&answer)["forwarded"]["message_id"], plain_id.as_str());
+        assert_eq!(messages_in(&harness, destination.id(), &author.id).await, 1);
+    }
+
+    /// A caller who cannot read the DM gets the same answer for a timed
+    /// message as for a plain one: the timer is never disclosed to them
+    #[test]
+    fn non_readers_get_the_same_answer_for_a_timed_message() {
+        crate::util::test::rt().block_on(Box::pin(
+            non_readers_get_the_same_answer_for_a_timed_message_case(),
+        ))
+    }
+
+    async fn non_readers_get_the_same_answer_for_a_timed_message_case() {
+        let harness = TestHarness::new().await;
+        let (session, _, _, _, dm) = e2ee_dm(&harness).await;
+        let (_, outsider_session, outsider) = harness.new_user().await;
+        let (server, _) = harness.new_server(&outsider).await;
+        let destination = harness.new_channel(&server).await;
+
+        let timed_id = dm_send(
+            &harness,
+            &session,
+            &dm,
+            json!({ "content": "timed", "ephemeral": { "ttl_s": 60 } }),
+        )
+        .await;
+        let plain_id = dm_send(&harness, &session, &dm, json!({ "content": "plain" })).await;
+
+        let baseline = forward(
+            &harness,
+            &outsider_session,
+            dm.id(),
+            &plain_id,
+            json!({ "destination": destination.id() }),
+        )
+        .await;
+        assert_eq!(baseline.0, Status::Forbidden, "{:?}", baseline);
+        assert_eq!(
+            body(&baseline)["type"],
+            "MissingPermission",
+            "{}",
+            baseline.1
+        );
+
+        let answer = forward(
+            &harness,
+            &outsider_session,
+            dm.id(),
+            &timed_id,
+            json!({ "destination": destination.id() }),
+        )
+        .await;
+        assert_eq!(answer, baseline);
     }
 }
 

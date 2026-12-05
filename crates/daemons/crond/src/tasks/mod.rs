@@ -9,6 +9,7 @@ pub mod file_deletion;
 pub mod fluxer_import;
 pub mod history_wipes;
 pub mod import_http;
+pub mod message_expiries;
 pub mod payments_reconcile;
 pub mod poll_expiry;
 pub mod prot_cipher_backfill;

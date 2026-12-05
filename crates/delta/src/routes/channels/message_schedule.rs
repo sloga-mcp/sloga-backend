@@ -73,6 +73,15 @@ pub async fn message_schedule(
         }));
     }
 
+    // A timed message is never scheduled: its deadline runs from the send,
+    // and the delivery daemon refuses a timer as well. Depends on the
+    // request alone, like the check above.
+    if payload.ephemeral.is_some() {
+        return Err(create_error!(FailedValidation {
+            error: "ephemeral messages cannot be scheduled".to_string()
+        }));
+    }
+
     // The files of a protected channel (`blob_ids`, S3) ride an encrypted
     // send only, and a scheduled message is never one. Refused on every
     // channel, from the request alone like the payload above, before the
@@ -464,6 +473,7 @@ mod test {
                         components: None,
                         sticker_ids: None,
                         encrypted: None,
+                        ephemeral: None,
                         blob_ids: None,
                         flags: None,
                     },

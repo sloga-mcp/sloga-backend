@@ -10,7 +10,7 @@ use std::{
 
 use crate::{
     consumers::outbound::fcm::{notification_data, NotificationData},
-    utils::{call_push_ttl, now_unix, CallPushTtl, Consumer},
+    utils::{call_push_ttl, now_unix, push_still_wanted, CallPushTtl, Consumer},
 };
 
 use super::up_limiter::{Admit, Bucket, DestKey, Offender, Rejected, SubKey, UpLimiter};
@@ -224,6 +224,11 @@ impl Consumer for UnifiedPushOutboundConsumer {
             }
             _ => None,
         };
+
+        // A timed message that is gone or whose time is up is not sent
+        if !push_still_wanted(&self.db, &payload.notification).await {
+            return Ok(());
+        }
 
         // A call push is the same map of strings the FCM arm sends: one app
         // reads both. It names the caller and the conversation by id only.
@@ -1698,6 +1703,38 @@ mod tests {
             fixtures::notification(true),
             fixtures::encrypted_on_unflagged_channel(),
         ] {
+            let data = notification_data(PayloadKind::MessageNotification(alert))
+                .await
+                .unwrap()
+                .expect("UnifiedPush sends message pushes");
+            let (ty, bytes) = encode_payload(data).unwrap();
+            assert_eq!(ty, "push.message");
+
+            let wire = String::from_utf8(bytes).unwrap();
+            fixtures::assert_carries_nothing_forbidden("unifiedpush", &wire);
+
+            let json: Value = serde_json::from_str(&wire).unwrap();
+            assert_eq!(
+                json,
+                serde_json::json!({
+                    "type": "push.message",
+                    "message": fixtures::MESSAGE_ID,
+                    "channel": fixtures::CHANNEL_ID,
+                    "author_name": PROTECTED_PUSH_TITLE,
+                    "body": PROTECTED_PUSH_BODY,
+                })
+            );
+        }
+    }
+
+    /// UnifiedPush shares FCM's mapping, so a timed message goes out like a
+    /// protected one: the generic title and body and the routing ids only
+    #[tokio::test]
+    async fn unifiedpush_timed_message_is_generic() {
+        use crate::utils::{protected::fixtures, PROTECTED_PUSH_TITLE};
+        use revolt_models::v0::PROTECTED_PUSH_BODY;
+
+        for alert in fixtures::timed() {
             let data = notification_data(PayloadKind::MessageNotification(alert))
                 .await
                 .unwrap()

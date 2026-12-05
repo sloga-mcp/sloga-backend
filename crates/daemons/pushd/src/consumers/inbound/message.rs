@@ -1,6 +1,9 @@
 use std::{collections::HashMap, sync::Arc};
 
-use crate::utils::{message_push_class, render_notification_content, session_wants, Consumer};
+use crate::utils::{
+    message_push_class, message_push_still_wanted, render_notification_content, session_wants,
+    without_timed_content, Consumer,
+};
 use anyhow::Result;
 use async_trait::async_trait;
 use lapin::{message::Delivery, Channel, Connection};
@@ -48,6 +51,14 @@ impl Consumer for MessageConsumer {
     /// This consumer handles delegating messages into their respective platform queues.
     async fn consume(&self, delivery: Delivery) -> Result<()> {
         let mut payload: MessageSentPayload = serde_json::from_slice(&delivery.data)?;
+
+        // A timed message that is gone or whose time is up gets no push at
+        // all; one that is still live is queued without its content. Neither
+        // costs anything for a message that is not timed
+        if !message_push_still_wanted(&self.db, &payload.notification).await {
+            return Ok(());
+        }
+        payload.notification = without_timed_content(payload.notification);
 
         if let Ok(body) = render_notification_content(&payload.notification, &self.db).await {
             payload.notification.raw_body = Some(payload.notification.body);
