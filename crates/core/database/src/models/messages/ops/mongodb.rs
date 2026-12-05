@@ -21,6 +21,9 @@ use super::{blob_claim_device, AbstractMessages, ThreadStats, UnreadSummary, UNR
 static COL: &str = "messages";
 static COL_CHANNELS: &str = "channels";
 
+/// The most message ids one blob mark of a bulk delete names
+const BLOB_MARK_BATCH: usize = 1_000;
+
 /// Whether `error` is a duplicate key on the protected replay index
 /// (`PROTECTED_NONCE_INDEX_NAME`, W2 Decision 15) and on nothing else
 ///
@@ -822,6 +825,9 @@ impl AbstractMessages for MongoDb {
             deleted_messages.insert(item.channel, item.message_ids);
         }
 
+        // The messages that carry protected files, read before they go
+        let with_blobs = self.messages_with_blobs(filter.clone()).await?;
+
         // Mark attachments as deleted before deleting messages
         if !attachment_ids.is_empty() {
             self.col::<Document>("attachments")
@@ -846,14 +852,24 @@ impl AbstractMessages for MongoDb {
             .await
             .map_err(|_| create_database_error!("delete_many", COL))?;
 
+        self.mark_blobs_of_deleted(&with_blobs).await;
+
         Ok(deleted_messages)
     }
 
     async fn delete_messages_by_user(&self, user_id: &str) -> Result<()> {
+        // The messages that carry protected files, read before they go
+        let with_blobs = self
+            .messages_with_blobs(doc! { "author": user_id })
+            .await?;
+
         self.delete_bulk_messages(doc! {
             "author": user_id,
         })
-        .await
+        .await?;
+
+        self.mark_blobs_of_deleted(&with_blobs).await;
+        Ok(())
     }
 
     async fn remove_message_attachment(&self, message_id: &str, file_id: &str) -> Result<()> {
@@ -1026,6 +1042,52 @@ impl IntoDocumentPath for FieldsMessage {
 }
 
 impl MongoDb {
+    /// The ids of the messages matching `filter` that carry `blob_ids`,
+    /// read ahead of a delete of those messages. A failed read fails the
+    /// call, so the caller deletes nothing.
+    async fn messages_with_blobs(&self, mut filter: Document) -> Result<Vec<String>> {
+        filter.insert("blob_ids", doc! { "$type": "array" });
+        let mut cursor = self
+            .col::<Document>(COL)
+            .find(filter)
+            .projection(doc! { "_id": 1_i32 })
+            .await
+            .map_err(|_| create_database_error!("find", COL))?;
+
+        let mut ids: Vec<String> = Vec::new();
+        while let Some(row) = cursor.next().await {
+            let row = row.map_err(|_| create_database_error!("find", COL))?;
+            if let Ok(id) = row.get_str("_id") {
+                ids.push(id.to_string());
+            }
+        }
+        Ok(ids)
+    }
+
+    /// Mark the protected blobs of messages that were just deleted
+    /// `Deleted { MessageGone }`, `BLOB_MARK_BATCH` message ids at a time.
+    ///
+    /// This runs after the delete, never before it: a mark is final, so one
+    /// made ahead of a delete that then failed would destroy the files of
+    /// messages that are still there. A mark that fails here is reported and
+    /// passed over. Its rows stay attached to a message that no longer
+    /// exists, which the reconciler finds and removes.
+    async fn mark_blobs_of_deleted(&self, message_ids: &[String]) {
+        use crate::{AbstractProtectedChannelBlobs, ProtectedBlobDeletedReason};
+
+        for batch in message_ids.chunks(BLOB_MARK_BATCH) {
+            if let Err(error) = self
+                .mark_protected_blobs_deleted_for_messages(
+                    batch,
+                    ProtectedBlobDeletedReason::MessageGone,
+                )
+                .await
+            {
+                revolt_config::capture_internal_error!(error);
+            }
+        }
+    }
+
     pub async fn delete_bulk_messages(&self, projection: Document) -> Result<()> {
         let mut for_attachments = projection.clone();
         for_attachments.insert(

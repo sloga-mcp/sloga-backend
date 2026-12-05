@@ -4,11 +4,12 @@
 //! object is gone from the store, the row is gone and the storage counters
 //! are right, while the control files keep their bytes.
 //!
-//! Two kinds of path (design 7.7.5). One that marks is checked at once and
-//! must be through `SWEEP_MIN_AGE` later, long before the reconciler's own
-//! mark could have finished the job, so a mark that is lost fails the test
-//! instead of being made up for. One that marks nothing is the anti-join's,
-//! and its objects must outlast a day.
+//! Every delete path marks its files (design 7.7.5). It is checked at once
+//! and must be through `SWEEP_MIN_AGE` later, long before the reconciler's
+//! own mark could have finished the job, so a mark that is lost fails the
+//! test instead of being made up for. What no path marked is the
+//! anti-join's: a message row removed with no delete path stands for it, and
+//! its objects must outlast a day.
 //!
 //! The tests run on the driver `TEST_DB` names, REFERENCE and MONGODB, in a
 //! throwaway database, and against the scratch bucket autumn's store tests
@@ -369,6 +370,18 @@ impl World {
         file
     }
 
+    /// Remove the message of `file` and nothing else: the driver's row
+    /// delete, which marks no file. It leaves what a send that lost its race
+    /// with a delete leaves, an attached file whose message is gone.
+    async fn unsend(&self, file: &File) {
+        let row = self.row(file).await.expect("row");
+        let message_id = row.message_id.expect("a sent file");
+        self.db
+            .delete_message(&message_id)
+            .await
+            .expect("remove the message");
+    }
+
     // -----------------------------------------------------------------
     // Time and the reconciler
     // -----------------------------------------------------------------
@@ -657,8 +670,8 @@ async fn a_bulk_delete_destroys_its_files() {
     world.finish().await;
 }
 
-/// `Message::bulk_delete_by_author_since` (a ban) marks nothing: the
-/// anti-join finds the files
+/// `Message::bulk_delete_by_author_since` (a ban) marks the files of the
+/// messages it deletes
 #[tokio::test]
 async fn a_delete_by_author_destroys_its_files() {
     let mut world = world().await;
@@ -688,6 +701,34 @@ async fn a_delete_by_author_destroys_its_files() {
 
     world
         .assert_destroyed(
+            How::Marked(ProtectedBlobDeletedReason::MessageGone),
+            &[&first, &second],
+            &[&beside, &neighbour, &elsewhere],
+        )
+        .await;
+    world.finish().await;
+}
+
+/// A message whose row went without any delete path marks nothing: the
+/// anti-join finds its file, and the file waits its day
+#[tokio::test]
+async fn a_message_gone_without_a_mark_loses_its_files() {
+    let mut world = world().await;
+    let place = world.place().await;
+    let first = world.sent(&place, 1_000).await;
+    let second = world.sent(&place, 2_000).await;
+
+    let beside = world.sent(&place, 300).await;
+    let neighbour = world.neighbour(&place).await;
+    let neighbour = world.sent(&neighbour, 400).await;
+    let elsewhere = world.place().await;
+    let elsewhere = world.sent(&elsewhere, 500).await;
+
+    world.unsend(&first).await;
+    world.unsend(&second).await;
+
+    world
+        .assert_destroyed(
             How::Unmarked,
             &[&first, &second],
             &[&beside, &neighbour, &elsewhere],
@@ -696,9 +737,9 @@ async fn a_delete_by_author_destroys_its_files() {
     world.finish().await;
 }
 
-/// `delete_messages_by_user` (an account deletion) marks nothing: the
-/// anti-join finds the files, in every channel. Both drivers delete the
-/// messages; what Reference leaves to do there is the ordinary attachments.
+/// `delete_messages_by_user` (an account deletion) marks the files of the
+/// user's messages, in every channel. Both drivers delete the messages; what
+/// Reference leaves to do there is the ordinary attachments.
 #[tokio::test]
 async fn a_delete_by_user_destroys_its_files() {
     let mut world = world().await;
@@ -722,7 +763,11 @@ async fn a_delete_by_user_destroys_its_files() {
         .expect("delete by user");
 
     world
-        .assert_destroyed(How::Unmarked, &[&first, &second], &[&beside, &elsewhere])
+        .assert_destroyed(
+            How::Marked(ProtectedBlobDeletedReason::MessageGone),
+            &[&first, &second],
+            &[&beside, &elsewhere],
+        )
         .await;
     world.finish().await;
 }
@@ -1026,8 +1071,9 @@ async fn set_held(db: &Database, file: &File, held: bool) {
     }
 }
 
-/// A held row keeps its object, whether the delete that reached its message
-/// marks or not, and loses it once the hold is off
+/// A held row keeps its object through the delete of its message, a single
+/// delete or a ban's, both of which pass over it, and loses it once the hold
+/// is off
 #[tokio::test]
 async fn a_held_row_keeps_its_object() {
     let mut world = world().await;
@@ -1112,14 +1158,8 @@ async fn a_server_under_legal_hold_keeps_its_objects() {
 
     message.delete(&world.db).await.expect("delete");
     free_message.delete(&world.db).await.expect("delete");
-    Message::bulk_delete_by_author_since(
-        &world.db,
-        std::slice::from_ref(&by_author.channel),
-        &by_author.author,
-        SystemTime::now() - StdDuration::from_secs(3_600),
-    )
-    .await
-    .expect("delete by author");
+    // No delete path leaves a file unmarked any more: only the row goes
+    world.unsend(&unmarked).await;
 
     world.pass(SHORTLY).await;
     let report = world.tick().await;

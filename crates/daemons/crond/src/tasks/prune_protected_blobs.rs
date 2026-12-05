@@ -26,7 +26,9 @@
 //!   hold on the row's server, or a failed read of it, deletes nothing of
 //!   that server; it is read again for every page, and again right before an
 //!   object delete once the answer is `Limits::hold_age` old.
-//! - (d) recount: the storage counters are rebuilt from the rows.
+//! - (d) recount: the storage counters are rebuilt from the rows. A channel
+//!   whose recount lost every compare-and-set is counted apart (`busy`), and
+//!   raises an alert when that happens on two walks in a row.
 //!
 //! Held rows (S9) are skipped by every arm: the driver never lists them, and
 //! the sweep reads each row again before it deletes the object.
@@ -41,8 +43,10 @@
 //! replaced in place by a new grant, and removed only with its channel or
 //! (a launch that never happened) while the channel is not protected, so
 //! protecting a channel never leaves `Attached` rows without one. `Deleted`
-//! is terminal. The reads use the client's read preference, which is primary
-//! unless the connection string says otherwise.
+//! is terminal. The reads a row is judged gone on (message, channel,
+//! entitlement) and the sweep's last reads (the row again, the legal hold) go
+//! to the primary with read concern `majority`, set in the driver
+//! (`fetch_*_majority`) and not left to the connection string.
 //!
 //! Messages and channels are read one at a time: the `$in` reads drop a row
 //! that does not decode, which here would read as "gone".
@@ -70,7 +74,8 @@ use log::{debug, error, info, warn};
 use revolt_config::ProtectedChannelFeatures;
 use revolt_database::{
     Channel, ChannelEntitlement, ChannelEntitlementState, Database, Message,
-    ProtectedBlobDeletedReason, ProtectedBlobState, ProtectedChannelBlob, ServerLegalHold, AMQP,
+    ProtectedBlobDeletedReason, ProtectedBlobState, ProtectedChannelBlob, ProtectedRecount,
+    ServerLegalHold, AMQP,
 };
 use revolt_files::delete_from_s3;
 use revolt_result::{create_error, Error, ErrorType, Result};
@@ -162,6 +167,8 @@ pub(super) struct Cursors {
     attached: Option<String>,
     sweep: Option<(Timestamp, String)>,
     recount: Option<String>,
+    /// The channels whose last recount gave up
+    busy: HashSet<String>,
     /// How many walks arm (b) has ended. It marks the gone rows of a page
     /// from this one on, so message ids that can never be marked do not use
     /// up the tries of the ones behind them on every walk.
@@ -181,6 +188,8 @@ pub(super) struct Counts {
     pub(super) young: u64,
     /// Rows that do not add up; left alone
     pub(super) corrupt: u64,
+    /// Channels whose recount lost every compare-and-set; not recounted
+    pub(super) busy: u64,
     /// Failed reads, writes and object deletes
     pub(super) failed: u64,
 }
@@ -201,14 +210,17 @@ impl Counts {
             held,
             young,
             corrupt,
+            busy,
             failed,
         } = self;
         let summary = format!(
             "protected blobs, {arm}: {seen} seen, {done} done, {held} held, {young} young, \
-             {corrupt} corrupt, {failed} failed"
+             {corrupt} corrupt, {busy} busy, {failed} failed"
         );
         if *failed > 0 || *corrupt > 0 {
             error!("{summary}");
+        } else if *busy > 0 {
+            warn!("{summary}");
         } else if *done > 0 {
             info!("{summary}");
         } else {
@@ -349,28 +361,33 @@ pub(super) trait Backend {
             .await
     }
 
+    // The five reads below decide what is destroyed: each goes to the
+    // primary with read concern `majority`, never through the plain read
+
     async fn blob(&self, row: &ProtectedChannelBlob) -> Result<Option<ProtectedChannelBlob>> {
         found(
             self.db()
-                .fetch_protected_blob(&row.channel_id, &row.id)
+                .fetch_protected_blob_majority(&row.channel_id, &row.id)
                 .await,
         )
     }
 
     async fn message(&self, id: &str) -> Result<Option<Message>> {
-        found(self.db().fetch_message(id).await)
+        found(self.db().fetch_message_majority(id).await)
     }
 
     async fn channel(&self, id: &str) -> Result<Option<Channel>> {
-        found(self.db().fetch_channel(id).await)
+        found(self.db().fetch_channel_majority(id).await)
     }
 
     async fn entitlement(&self, channel_id: &str) -> Result<Option<ChannelEntitlement>> {
-        self.db().fetch_channel_entitlement(channel_id).await
+        self.db()
+            .fetch_channel_entitlement_majority(channel_id)
+            .await
     }
 
     async fn legal_hold(&self, server_id: &str) -> Result<Option<ServerLegalHold>> {
-        self.db().fetch_server_legal_hold(server_id).await
+        self.db().fetch_server_legal_hold_majority(server_id).await
     }
 
     async fn delete_object(&self, bucket_id: &str, path: &str) -> Result<()> {
@@ -381,7 +398,7 @@ pub(super) trait Backend {
         self.db().delete_protected_blob_row(id).await
     }
 
-    async fn recount(&self, channel_id: &str) -> Result<()> {
+    async fn recount(&self, channel_id: &str) -> Result<ProtectedRecount> {
         self.db().recount_protected_storage(channel_id).await
     }
 }
@@ -441,7 +458,13 @@ pub(super) async fn tick<B: Backend>(
         }
     }
     report.sweep = sweep(backend, now, limits, &mut cursors.sweep).await;
-    report.recount = recount(backend, limits, &mut cursors.recount).await;
+    report.recount = recount(
+        backend,
+        limits,
+        &mut cursors.recount,
+        &mut cursors.busy,
+    )
+    .await;
 
     report.orphans.log("orphans");
     report.attached.log("anti-join");
@@ -1193,8 +1216,15 @@ async fn sweep<B: Backend>(
     run.counts
 }
 
-/// Arm (d)
-async fn recount<B: Backend>(backend: &B, limits: &Limits, cursor: &mut Option<String>) -> Counts {
+/// Arm (d). `busy` holds the channels whose last recount gave up: one that
+/// gives up again raises an alert, since its counters have then gone a whole
+/// walk without the rows being asked.
+async fn recount<B: Backend>(
+    backend: &B,
+    limits: &Limits,
+    cursor: &mut Option<String>,
+    busy: &mut HashSet<String>,
+) -> Counts {
     let mut counts = Counts::default();
 
     while let Some(limit) = limits.next(counts.seen) {
@@ -1212,7 +1242,24 @@ async fn recount<B: Backend>(backend: &B, limits: &Limits, cursor: &mut Option<S
         for channel_id in page {
             counts.seen += 1;
             match backend.recount(&channel_id).await {
-                Ok(()) => counts.done += 1,
+                Ok(ProtectedRecount::Unchanged | ProtectedRecount::Healed) => {
+                    busy.remove(&channel_id);
+                    counts.done += 1;
+                }
+                Ok(ProtectedRecount::GaveUp) => {
+                    counts.busy += 1;
+                    if busy.insert(channel_id.clone()) {
+                        warn!(
+                            "PROTECTED_STORAGE_RECOUNT_BUSY channel={channel_id}: not recounted, \
+                             retrying next tick"
+                        );
+                    } else {
+                        backend.alert(&format!(
+                            "PROTECTED_STORAGE_RECOUNT_BUSY channel={channel_id}: not recounted \
+                             on two walks in a row"
+                        ));
+                    }
+                }
                 Err(error) => {
                     error!(
                         "PROTECTED_STORAGE_RECOUNT_FAILED channel={channel_id}, retrying next \
@@ -1591,6 +1638,8 @@ mod tests {
         remove_listed: Option<String>,
         /// Put this row under hold once it has been listed for the sweep
         hold_listed: Option<String>,
+        /// Channels whose recount gives up
+        busy: RefCell<HashSet<String>>,
     }
 
     impl<'a> Fake<'a> {
@@ -1612,6 +1661,7 @@ mod tests {
                 claim_listed: None,
                 remove_listed: None,
                 hold_listed: None,
+                busy: Default::default(),
             }
         }
 
@@ -1808,8 +1858,11 @@ mod tests {
             self.live.delete_row(id).await
         }
 
-        async fn recount(&self, channel_id: &str) -> Result<()> {
+        async fn recount(&self, channel_id: &str) -> Result<ProtectedRecount> {
             self.check(format!("recount:{channel_id}"))?;
+            if self.busy.borrow().contains(channel_id) {
+                return Ok(ProtectedRecount::GaveUp);
+            }
             self.live.recount(channel_id).await
         }
     }
@@ -2616,6 +2669,53 @@ mod tests {
         fake.heal();
         fake.tick().await;
         assert_eq!(counters(&db, CHANNEL).await, (10, 10));
+    }
+
+    /// Arm (d): a recount that gave up is not counted as done, and one that
+    /// gives up on the next walk too raises an alert. Once it lands the
+    /// channel is healed and forgotten.
+    #[tokio::test]
+    async fn a_recount_that_gives_up_is_counted_and_then_alerts() {
+        let (db, _guard) = test_db().await;
+        for channel_id in [CHANNEL, OTHER_CHANNEL] {
+            channel(&db, channel_id).await;
+            entitlement(&db, channel_id, ChannelEntitlementState::Active).await;
+            put(&db, &blob(channel_id, ProtectedBlobState::Uploaded, 0)).await;
+            corrupt_storage(&db, channel_id, 999).await;
+        }
+
+        let fake = Fake::new(&db);
+        fake.busy.borrow_mut().insert(CHANNEL.to_string());
+        let mut cursors = Cursors::default();
+
+        let report = fake.tick_from(&SMALL, &mut cursors).await;
+        assert_eq!(report.recount.seen, 2);
+        assert_eq!(
+            (report.recount.done, report.recount.busy, report.recount.failed),
+            (1, 1, 0)
+        );
+        assert_eq!(counters(&db, CHANNEL).await, (999, 0));
+        assert_eq!(counters(&db, OTHER_CHANNEL).await, (10, 0));
+        assert!(fake.alerts.borrow().is_empty(), "{:?}", fake.alerts);
+
+        // Again on the next walk: somebody is told, once per walk
+        let report = fake.tick_from(&SMALL, &mut cursors).await;
+        assert_eq!((report.recount.done, report.recount.busy), (1, 1));
+        {
+            let alerts = fake.alerts.borrow();
+            assert_eq!(alerts.len(), 1, "{alerts:?}");
+            assert!(alerts[0].contains("PROTECTED_STORAGE_RECOUNT_BUSY"));
+            assert!(alerts[0].contains(CHANNEL));
+        }
+
+        // It lands: healed, and a later miss starts over without an alert
+        fake.busy.borrow_mut().clear();
+        let report = fake.tick_from(&SMALL, &mut cursors).await;
+        assert_eq!((report.recount.done, report.recount.busy), (2, 0));
+        assert_eq!(counters(&db, CHANNEL).await, (10, 0));
+        fake.busy.borrow_mut().insert(CHANNEL.to_string());
+        fake.tick_from(&SMALL, &mut cursors).await;
+        assert_eq!(fake.alerts.borrow().len(), 1);
     }
 
     /// An arm whose listing fails does not stop the next ones
