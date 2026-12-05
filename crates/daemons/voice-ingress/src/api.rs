@@ -112,7 +112,7 @@ pub async fn ingress(
             "participant_joined" => {
                 let channel = UserVoiceChannel {
                     id: channel_id.clone(),
-                    server_id: room_metadata.to_internal_error()?.server,
+                    server_id: room_server_id(db, room_metadata, channel_id).await?,
                 };
 
                 // Channel-precise owner check (BE-1). The voice-state check
@@ -217,7 +217,7 @@ pub async fn ingress(
             "participant_left" => {
                 let channel = UserVoiceChannel {
                     id: channel_id.clone(),
-                    server_id: room_metadata.to_internal_error()?.server,
+                    server_id: room_server_id(db, room_metadata, channel_id).await?,
                 };
 
                 let sid = &event.participant.as_ref().to_internal_error()?.sid;
@@ -518,7 +518,7 @@ pub async fn ingress(
         "participant_joined" => {
             let channel_id = channel_id.to_internal_error()?;
             let user_id = user_id.to_internal_error()?;
-            let server_id = room_metadata.to_internal_error()?.server;
+            let server_id = room_server_id(db, room_metadata, channel_id).await?;
             let channel = UserVoiceChannel {
                 id: channel_id.clone(),
                 server_id: server_id.clone(),
@@ -963,7 +963,7 @@ pub async fn ingress(
         "participant_left" => {
             let channel_id = channel_id.to_internal_error()?;
             let user_id = user_id.to_internal_error()?;
-            let server_id = room_metadata.to_internal_error()?.server;
+            let server_id = room_server_id(db, room_metadata, channel_id).await?;
             let channel = UserVoiceChannel {
                 id: channel_id.clone(),
                 server_id: server_id.clone(),
@@ -1436,7 +1436,7 @@ pub async fn ingress(
         }
         "room_finished" => {
             let channel_id = channel_id.to_internal_error()?;
-            let server_id = room_metadata.to_internal_error()?.server;
+            let server_id = room_server_id(db, room_metadata, channel_id).await?;
             let channel = UserVoiceChannel {
                 id: channel_id.clone(),
                 server_id: server_id.clone(),
@@ -1487,6 +1487,41 @@ pub async fn ingress(
     };
 
     Ok(EmptyResponse)
+}
+
+/// The server the call room `channel_id` belongs to: `None` for a DM or group
+/// call.
+///
+/// The room's metadata answers when it is there, with no database read. A
+/// room can exist without it (one LiveKit made by itself, which `create_room`
+/// never wrote), and then the channel answers: the database is the authority
+/// for which server a channel is in, and the room name is the channel id of a
+/// signed webhook. That fallback is logged at WARN, naming the channel, so
+/// its rate is visible.
+///
+/// A room that maps to no channel is an internal error, as a room without
+/// metadata used to be: the webhook answers 500 and nothing is admitted for
+/// it. Any other read failure is returned as it is.
+async fn room_server_id(
+    db: &Database,
+    room_metadata: Option<RoomMetadata>,
+    channel_id: &str,
+) -> Result<Option<String>> {
+    if let Some(metadata) = room_metadata {
+        return Ok(metadata.server);
+    }
+
+    let channel = match Reference::from_unchecked(channel_id).as_channel(db).await {
+        Ok(channel) => channel,
+        Err(error) if matches!(error.error_type, ErrorType::NotFound) => {
+            log::error!("Room {channel_id} has no metadata and is not a channel.");
+            return Err(revolt_result::create_error!(InternalError));
+        }
+        Err(error) => return Err(error),
+    };
+    log::warn!("Room {channel_id} has no metadata; its server is read from the channel.");
+
+    Ok(channel.server().map(str::to_string))
 }
 
 /// Whether the OWNER of a screen leg may still publish it in `channel_id`,
@@ -3124,6 +3159,82 @@ mod tests {
         );
     }
 
+    /// A room can reach the ingress with no metadata (one LiveKit made by
+    /// itself after a refused reconnect). Every arm that needs the room's
+    /// server used to answer 500 for it, so the join was never recorded and
+    /// the call could not be encrypted until the room closed. Each of the
+    /// five now asks `room_server_id`, once, for THIS room and channel, and
+    /// nothing in the shipping code reads the server off the metadata with an
+    /// internal error any more. Mutations this catches: any one arm put back
+    /// on `room_metadata.to_internal_error()?.server`, an arm that never
+    /// resolves the server, and a sixth caller added without a pin.
+    #[test]
+    fn every_arm_that_needs_the_server_asks_room_server_id() {
+        let call = "room_server_id(db, room_metadata, channel_id).await?";
+        for (arm, body) in [
+            ("leg participant_joined", leg_arm("\"participant_joined\"")),
+            ("leg participant_left", leg_arm("\"participant_left\"")),
+            ("participant_joined", member_arm("participant_joined")),
+            ("participant_left", member_arm("participant_left")),
+            ("room_finished", member_arm("room_finished")),
+        ] {
+            assert_eq!(
+                body.matches(call).count(),
+                1,
+                "the {arm} arm must resolve the server through `room_server_id`: {body}"
+            );
+        }
+
+        let squeezed: String = code().split_whitespace().collect();
+        assert!(
+            !squeezed.contains("room_metadata.to_internal_error()"),
+            "a room without metadata must not be an internal error"
+        );
+        assert_eq!(
+            squeezed.matches("room_server_id(").count(),
+            6,
+            "the definition and its five callers"
+        );
+    }
+
+    /// `room_server_id` answers from the metadata before anything is read,
+    /// and reads the channel only for a room without it; a room that is not a
+    /// channel stays an internal error. Mutations this catches: the metadata
+    /// branch falling through to the read, the read dropped or handed another
+    /// id, the fallback no longer logged, NotFound passed through as a 404,
+    /// and the answer taken from anything but the channel's server.
+    #[test]
+    fn room_server_id_reads_the_channel_only_without_metadata() {
+        let body = fn_body("async fn room_server_id(");
+        assert!(
+            body.starts_with(
+                "if let Some(metadata) = room_metadata \u{7b} return Ok(metadata.server); \u{7d}"
+            ),
+            "{body}"
+        );
+        let fetch = once(
+            &body,
+            "match Reference::from_unchecked(channel_id).as_channel(db).await \u{7b}",
+        );
+        let missing = once(
+            &body,
+            "Err(error) if matches!(error.error_type, ErrorType::NotFound) => \u{7b}",
+        );
+        let refused = once(
+            &body,
+            "return Err(revolt_result::create_error!(InternalError));",
+        );
+        let warned = once(&body, "log::warn!(");
+        assert!(
+            fetch < missing && missing < refused && refused < warned,
+            "{body}"
+        );
+        assert!(
+            body.ends_with("Ok(channel.server().map(str::to_string))"),
+            "{body}"
+        );
+    }
+
     /// BE-1: the screen-leg JOIN ejects a leg whose owner is not in THIS
     /// channel, read from `vc:{user}` (`is_in_voice_channel`, the set the
     /// route checked before minting), and it does so before the leg is
@@ -3142,7 +3253,7 @@ mod tests {
         assert!(
             body.starts_with(
                 "let channel = UserVoiceChannel \u{7b} id: channel_id.clone(), \
-                 server_id: room_metadata.to_internal_error()?.server, \u{7d};"
+                 server_id: room_server_id(db, room_metadata, channel_id).await?, \u{7d};"
             ),
             "the check must be handed THIS channel: {body}"
         );
@@ -3913,6 +4024,81 @@ mod tests {
                     "`{identity}`"
                 );
             }
+        });
+    }
+
+    use super::{room_server_id, RoomMetadata};
+    use revolt_database::Channel;
+
+    fn channel_row(row: serde_json::Value) -> Channel {
+        serde_json::from_value(row).expect("a channel row")
+    }
+
+    fn metadata(server: Option<&str>) -> Option<RoomMetadata> {
+        Some(RoomMetadata {
+            server: server.map(str::to_string),
+        })
+    }
+
+    /// `room_server_id` on the reference database. Metadata wins and nothing
+    /// is read for it: it answers for a room that is not a channel at all,
+    /// and over what the channel row says. Without metadata a server channel
+    /// answers its server, a DM and a group answer `None`, and a room that is
+    /// not a channel is an InternalError (a 500, as before), not a NotFound.
+    /// Mutations this catches: the channel read ahead of the metadata, the
+    /// fallback answering `None` for a server channel (the join would be
+    /// recorded as a DM call), and the missing channel answering `Ok`.
+    #[test]
+    fn room_server_id_answers_from_metadata_then_the_channel() {
+        rt().block_on(async {
+            let db = Database::Reference(Default::default());
+            for row in [
+                serde_json::json!({
+                    "channel_type": "TextChannel",
+                    "_id": "RTEXT",
+                    "server": "RSERVER",
+                    "name": "voice",
+                }),
+                serde_json::json!({
+                    "channel_type": "DirectMessage",
+                    "_id": "RDM",
+                    "active": true,
+                    "recipients": ["RUSER1", "RUSER2"],
+                }),
+                serde_json::json!({
+                    "channel_type": "Group",
+                    "_id": "RGROUP",
+                    "name": "group",
+                    "owner": "RUSER1",
+                    "recipients": ["RUSER1", "RUSER2"],
+                }),
+            ] {
+                db.insert_channel(&channel_row(row)).await.unwrap();
+            }
+
+            for (room_metadata, channel_id, want) in [
+                (metadata(Some("ROTHER")), "RMISSING", Some("ROTHER")),
+                (metadata(Some("ROTHER")), "RTEXT", Some("ROTHER")),
+                (metadata(None), "RTEXT", None),
+                (None, "RTEXT", Some("RSERVER")),
+                (None, "RDM", None),
+                (None, "RGROUP", None),
+            ] {
+                assert_eq!(
+                    room_server_id(&db, room_metadata.clone(), channel_id)
+                        .await
+                        .unwrap()
+                        .as_deref(),
+                    want,
+                    "{room_metadata:?} in `{channel_id}`"
+                );
+            }
+
+            let missing = room_server_id(&db, None, "RMISSING").await.unwrap_err();
+            assert!(
+                matches!(missing.error_type, revolt_result::ErrorType::InternalError),
+                "{missing:?}"
+            );
         });
     }
 
