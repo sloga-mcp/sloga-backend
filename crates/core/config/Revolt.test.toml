@@ -19,6 +19,8 @@ message_status = true
 events_enabled = true
 remote_control = true
 screen_leg = true
+# Timed DM messages on for the send-path tests (off tests pass the flag)
+ephemeral_dm = true
 
 # Protected channels growth ON for the route tests (needs e2ee_enabled above).
 # An explicit header: a bare key under [features] is silently ignored.

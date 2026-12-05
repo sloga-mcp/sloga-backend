@@ -11,7 +11,7 @@ use std::{
 };
 use tokio::join;
 
-use super::is_protected;
+use super::is_content_hidden;
 
 async fn get_connection() -> Result<Conn> {
     _get_conn().await.map_err(|_| create_error!(InternalError))
@@ -21,11 +21,11 @@ pub async fn render_notification_content(
     notification: &PushNotification,
     db: &Database,
 ) -> Result<String> {
-    // Protected-channel notifications are never rendered (decision 10,
-    // defense in depth behind `PushNotification::from`): whatever body
-    // arrives, nothing is parsed and nothing is resolved against the
-    // database or the cache
-    if is_protected(notification) {
+    // Protected-channel and timed notifications are never rendered
+    // (decision 10, defense in depth behind `PushNotification::from`):
+    // whatever body arrives, nothing is parsed and nothing is resolved
+    // against the database or the cache
+    if is_content_hidden(notification) {
         return Ok(PROTECTED_PUSH_BODY.to_string());
     }
 
@@ -436,6 +436,22 @@ mod tests {
         assert_eq!(rendered.len(), 2);
         for body in rendered {
             assert_eq!(body, PROTECTED_PUSH_BODY);
+        }
+    }
+
+    /// A timed message's body is never rendered: its tokens are not resolved
+    /// and the generic body comes back
+    #[tokio::test]
+    async fn timed_notification_is_not_rendered() {
+        for mut notification in crate::utils::protected::fixtures::timed() {
+            notification.body = TOKEN_BODY.to_string();
+            assert!(notification.message.ephemeral.is_some());
+
+            let rendered = render_both(notification).await;
+            assert_eq!(rendered.len(), 2);
+            for body in rendered {
+                assert_eq!(body, PROTECTED_PUSH_BODY);
+            }
         }
     }
 

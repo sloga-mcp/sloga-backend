@@ -18,30 +18,44 @@
 //! loser of that conflict is retried and refused.
 //!
 //! The bulk marks run one such transaction per page (`mark_deleted_paged`).
+//! They read a row's fields leniently (`live_row`), so a row that does not
+//! decode is marked too.
+//!
+//! The reads the reconciler destroys on (`*_majority`) go to the primary
+//! with read concern `majority` (`find_one_majority`).
 
 use bson::{Bson, Document};
 use iso8601_timestamp::Timestamp;
 use mongodb::error::{TRANSIENT_TRANSACTION_ERROR, UNKNOWN_TRANSACTION_COMMIT_RESULT};
-use mongodb::options::{FindOptions, Hint, ReadConcern, WriteConcern};
+use mongodb::options::{
+    FindOptions, Hint, ReadConcern, ReadPreference, SelectionCriteria, WriteConcern,
+};
 use mongodb::{ClientSession, Cursor};
 use revolt_result::Result;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    Message, MongoDb, ProtectedBlobDeletedReason, ProtectedBlobState, ProtectedChannelBlob,
-    ProtectedChannelEgress, ProtectedChannelStorage,
+    Channel, ChannelEntitlement, Message, MongoDb, ProtectedBlobDeletedReason, ProtectedBlobState,
+    ProtectedChannelBlob, ProtectedChannelEgress, ProtectedChannelStorage, ServerLegalHold,
 };
 
 use super::{
     check_egress, check_quota, check_reservable, check_share_pct, claim_ids, egress_fits,
-    is_corrupt, mark_page, recount_window, releases, single_delete_verdict, timestamp_millis,
-    uploader_list, AbstractProtectedChannelBlobs, Release, UploaderSum, RECOUNT_ATTEMPTS,
+    egress_fits_after, is_corrupt, log_recount_healed, mark_page, recount_window, releases,
+    single_delete_verdict, timestamp_millis, uploader_list, AbstractProtectedChannelBlobs,
+    ProtectedRecount, Release, UploaderSum, RECOUNT_ATTEMPTS,
 };
 
 static BLOBS: &str = "protected_channel_blobs";
 static STORAGE: &str = "protected_channel_storage";
 static EGRESS: &str = "protected_channel_egress";
+
+// The collections the reconciler's reads name; each is its model's own
+static MESSAGES: &str = "messages";
+static CHANNELS: &str = "channels";
+static ENTITLEMENTS: &str = "channel_entitlements";
+static LEGAL_HOLDS: &str = "server_legal_holds";
 
 /// How long one call keeps retrying its transaction
 const TRANSACTION_RETRY_BUDGET: std::time::Duration = std::time::Duration::from_secs(10);
@@ -262,6 +276,19 @@ async fn add_egress(
         }
     }
     Ok(false)
+}
+
+/// The bytes the egress counter `id` holds; one that is not stored holds
+/// none. Read as a plain document, never through the typed struct, whose
+/// `expires_at` does not decode the stored BSON date.
+async fn egress_bytes(db: &MongoDb, id: Bson) -> Result<i64> {
+    let row = db
+        .col::<Document>(EGRESS)
+        .find_one(doc! { "_id": id })
+        .projection(doc! { "bytes": 1_i32 })
+        .await
+        .map_err(|_| create_database_error!("find_one", EGRESS))?;
+    Ok(row.map_or(0, |row| bson_i64(row.get("bytes"))))
 }
 
 /// The `_id` of `user_id`'s egress counter in `channel_id` on `day`: an
@@ -562,18 +589,45 @@ async fn adjust_storage(
     Ok(())
 }
 
-/// What a release needs of a row
-#[derive(Deserialize)]
+/// What a bulk mark needs of a row
 struct LiveRow {
-    #[serde(rename = "_id")]
-    id: String,
-    channel_id: String,
-    state: ProtectedBlobState,
-    size: i64,
+    /// As stored, whatever its type: the mark selects the row by it
+    id: Bson,
+    /// The row's channel, where it names one
+    channel_id: Option<String>,
+    /// The bytes the row holds in that channel's counters; `None` when its
+    /// channel, state or size does not say
+    held_bytes: Option<(ProtectedBlobState, i64)>,
+}
+
+/// A stored integer
+fn bson_integer(value: Option<&Bson>) -> Option<i64> {
+    match value {
+        Some(Bson::Int64(n)) => Some(*n),
+        Some(Bson::Int32(n)) => Some(i64::from(*n)),
+        _ => None,
+    }
+}
+
+/// Read what a bulk mark needs of a stored row, field by field. No row is
+/// refused: one whose channel, state or size cannot be read is moved like
+/// the others and releases nothing, so a bad row never fails the delete that
+/// selects it. A size below zero is no size.
+fn live_row(row: &Document) -> LiveRow {
+    let channel_id = row.get_str("channel_id").ok().map(str::to_string);
+    let state = row
+        .get("state")
+        .and_then(|state| bson::from_bson::<ProtectedBlobState>(state.clone()).ok());
+    let size = bson_integer(row.get("size")).filter(|size| *size >= 0);
+    LiveRow {
+        id: row.get("_id").cloned().unwrap_or(Bson::Null),
+        held_bytes: channel_id.as_ref().and(state).zip(size),
+        channel_id,
+    }
 }
 
 /// Up to `limit` rows matching `filter`, in no particular order, projected
-/// to what a release needs
+/// to what a bulk mark needs
 async fn find_live_rows(
     db: &MongoDb,
     session: &mut ClientSession,
@@ -585,7 +639,7 @@ async fn find_live_rows(
         return Ok(Vec::new());
     }
     let mut cursor = db
-        .col::<LiveRow>(BLOBS)
+        .col::<Document>(BLOBS)
         .find(filter)
         .projection(doc! { "channel_id": 1_i32, "state": 1_i32, "size": 1_i32 })
         .limit(i64::from(limit))
@@ -595,7 +649,7 @@ async fn find_live_rows(
 
     let mut rows = Vec::new();
     while let Some(row) = cursor.next(&mut *session).await {
-        rows.push(row.map_err(db_err("find", BLOBS))?);
+        rows.push(live_row(&row.map_err(db_err("find", BLOBS))?));
     }
     Ok(rows)
 }
@@ -604,6 +658,13 @@ async fn find_live_rows(
 /// in `from` (a `$in` list of live states, e.g. `live_states()`)
 /// `Deleted { reason }` and release their bytes, inside `session`. Returns
 /// how many moved: every row it selected, or the attempt is retried.
+///
+/// A row that does not say what it holds (`live_row`) is moved and logged
+/// (`PROTECTED_BLOB_MARKED_UNREAD`), and releases nothing: the counters keep
+/// its bytes until the next recount, which no longer counts the row. Its
+/// channel's storage document is written all the same, where the row names
+/// one, like for every other row.
+///
 /// Crate-visible so another model can run it inside its own transaction;
 /// that caller aborts on any error and maps the final one with
 /// `TxnFail::into_error`.
@@ -622,7 +683,7 @@ pub(crate) async fn mark_deleted_in_session(
         return Ok(0);
     }
 
-    let ids: Vec<&str> = rows.iter().map(|row| row.id.as_str()).collect();
+    let ids: Vec<Bson> = rows.iter().map(|row| row.id.clone()).collect();
     let result = db
         .col::<Document>(BLOBS)
         .update_many(
@@ -649,10 +710,21 @@ pub(crate) async fn mark_deleted_in_session(
         });
     }
 
-    let released = releases(
-        rows.iter()
-            .map(|row| (row.channel_id.as_str(), &row.state, row.size)),
-    );
+    let mut released = releases(rows.iter().filter_map(|row| {
+        let (state, size) = row.held_bytes.as_ref()?;
+        Some((row.channel_id.as_deref()?, state, *size))
+    }));
+    for row in rows.iter().filter(|row| row.held_bytes.is_none()) {
+        log::error!(
+            "PROTECTED_BLOB_MARKED_UNREAD id={} channel={}: marked without a release, the \
+             recount corrects the counters",
+            row.id,
+            row.channel_id.as_deref().unwrap_or("(not a string)")
+        );
+        if let Some(channel_id) = &row.channel_id {
+            released.entry(channel_id.clone()).or_default();
+        }
+    }
     for (channel_id, release) in released {
         adjust_storage(
             db,
@@ -800,73 +872,174 @@ pub(crate) async fn insert_message_claiming(
     })
 }
 
-/// One recount attempt: `Ok(true)` once written (or nothing to write),
-/// `Ok(false)` when it lost the compare-and-set
-async fn recount_once(db: &MongoDb, channel_id: &str) -> Result<bool> {
+/// A counter of a stored storage document as the typed read takes it: an
+/// integer, or zero where the field is missing. `None` for anything else,
+/// which fails every typed read of the document.
+fn stored_counter(storage: &Document, field: &str) -> Option<i64> {
+    match storage.get(field) {
+        None => Some(0),
+        value => bson_integer(value),
+    }
+}
+
+/// What one recount attempt did
+enum Recounted {
+    /// The counters were right
+    Right,
+    /// Written from the rows; the counters before, where there was a document
+    Written(Option<(i64, i64)>),
+    /// The document had a counter that is not an integer and is rewritten
+    Repaired,
+}
+
+/// One recount attempt: what it did once that is committed, `Ok(None)` when
+/// it lost the compare-and-set.
+///
+/// The document is read as stored, not through the typed struct, so one that
+/// does not decode is repaired here instead of failing every recount.
+async fn recount_once(db: &MongoDb, channel_id: &str) -> Result<Option<ProtectedRecount>> {
     let mut session = start_transaction(db).await?;
-    let outcome: Attempt<()> = async {
-        let storage = read_storage(db, &mut session, channel_id).await?;
+    let outcome: Attempt<(Recounted, Release)> = async {
+        let stored = db
+            .col::<Document>(STORAGE)
+            .find_one(doc! { "_id": channel_id })
+            .session(&mut session)
+            .await
+            .map_err(db_err("find_one", STORAGE))?;
         let totals = channel_live_totals(db, &mut session, channel_id).await?;
 
         recount_window().await;
 
-        match storage {
-            None if totals == Release::default() => {}
-            None => {
-                let fresh = ProtectedChannelStorage {
-                    used: totals.used,
-                    reserved: totals.reserved,
-                    version: 1,
-                    ..ProtectedChannelStorage::empty(channel_id)
-                };
-                db.col::<ProtectedChannelStorage>(STORAGE)
-                    .insert_one(&fresh)
-                    .session(&mut session)
-                    .await
-                    .map_err(dup_or_db_err("insert_one", STORAGE))?;
+        let Some(stored) = stored else {
+            if totals == Release::default() {
+                return Ok((Recounted::Right, totals));
             }
-            Some(storage) if storage.used == totals.used && storage.reserved == totals.reserved => {
+            let fresh = ProtectedChannelStorage {
+                used: totals.used,
+                reserved: totals.reserved,
+                version: 1,
+                ..ProtectedChannelStorage::empty(channel_id)
+            };
+            db.col::<ProtectedChannelStorage>(STORAGE)
+                .insert_one(&fresh)
+                .session(&mut session)
+                .await
+                .map_err(dup_or_db_err("insert_one", STORAGE))?;
+            return Ok((Recounted::Written(None), totals));
+        };
+
+        let counters = (
+            stored_counter(&stored, "used"),
+            stored_counter(&stored, "reserved"),
+            stored_counter(&stored, "version"),
+            stored_counter(&stored, "extra_bytes"),
+        );
+        let (filter, update, recounted) = match counters {
+            (Some(used), Some(reserved), Some(_), Some(_))
+                if used == totals.used && reserved == totals.reserved =>
+            {
+                return Ok((Recounted::Right, totals));
             }
-            Some(storage) => {
-                let result = db
-                    .col::<Document>(STORAGE)
-                    .update_one(
-                        doc! { "_id": channel_id, "version": storage.version },
-                        doc! {
-                            "$set": { "used": totals.used, "reserved": totals.reserved },
-                            "$inc": { "version": 1_i64 }
-                        },
-                    )
-                    .session(&mut session)
-                    .await
-                    .map_err(db_err("update_one", STORAGE))?;
-                if result.matched_count == 0 {
-                    return Err(TxnFail::Retry {
-                        operation: "update_one",
-                        collection: STORAGE,
-                    });
-                }
+            (Some(used), Some(reserved), Some(_), Some(_)) => {
+                // The version as stored; a missing one matches `null`
+                let version = stored.get("version").cloned().unwrap_or(Bson::Null);
+                (
+                    doc! { "_id": channel_id, "version": version },
+                    doc! {
+                        "$set": { "used": totals.used, "reserved": totals.reserved },
+                        "$inc": { "version": 1_i64 }
+                    },
+                    Recounted::Written(Some((used, reserved))),
+                )
             }
+            // No reservation passes a document its typed read refuses, and a
+            // mark that wrote it since the snapshot is a write conflict here,
+            // so this one write needs no version to compare
+            (_, _, version, extra_bytes) => {
+                let version: i64 = version.map_or(1, |version| version.saturating_add(1));
+                let extra_bytes: i64 = extra_bytes.unwrap_or(0);
+                (
+                    doc! { "_id": channel_id },
+                    doc! { "$set": {
+                        "used": totals.used,
+                        "reserved": totals.reserved,
+                        "version": version,
+                        "extra_bytes": extra_bytes
+                    } },
+                    Recounted::Repaired,
+                )
+            }
+        };
+        let result = db
+            .col::<Document>(STORAGE)
+            .update_one(filter, update)
+            .session(&mut session)
+            .await
+            .map_err(db_err("update_one", STORAGE))?;
+        if result.matched_count == 0 {
+            return Err(TxnFail::Retry {
+                operation: "update_one",
+                collection: STORAGE,
+            });
         }
-        Ok(())
+        Ok((recounted, totals))
     }
     .await;
 
-    match outcome {
-        Ok(()) => match commit_with_retry(&mut session).await {
-            Ok(()) => Ok(true),
-            Err(error) if is_transient(&error) => Ok(false),
-            Err(error) => Err(db_err("commit_transaction", STORAGE)(error).into_error()),
+    let (recounted, totals) = match outcome {
+        Ok(done) => match commit_with_retry(&mut session).await {
+            Ok(()) => done,
+            Err(error) if is_transient(&error) => return Ok(None),
+            Err(error) => {
+                return Err(db_err("commit_transaction", STORAGE)(error).into_error())
+            }
         },
         Err(fail) => {
             let _ = session.abort_transaction().await;
-            match fail {
-                TxnFail::Retry { .. } => Ok(false),
-                TxnFail::Mongo { ref error, .. } if is_transient(error) => Ok(false),
+            return match fail {
+                TxnFail::Retry { .. } => Ok(None),
+                TxnFail::Mongo { ref error, .. } if is_transient(error) => Ok(None),
                 fail => Err(fail.into_error()),
-            }
+            };
         }
-    }
+    };
+
+    Ok(Some(match recounted {
+        Recounted::Right => ProtectedRecount::Unchanged,
+        Recounted::Written(before) => {
+            log_recount_healed(channel_id, before, totals);
+            ProtectedRecount::Healed
+        }
+        Recounted::Repaired => {
+            log::error!(
+                "PROTECTED_STORAGE_DOCUMENT_REPAIRED channel={channel_id}: a counter was not an \
+                 integer; now: used={} reserved={}",
+                totals.used,
+                totals.reserved
+            );
+            ProtectedRecount::Healed
+        }
+    }))
+}
+
+/// `find_one` for the reconciler: on the primary and with read concern
+/// `majority`, both named here so that neither is left to the connection
+/// string. The reconciler destroys files on these answers; a secondary that
+/// lags would hide a message that exists, or a legal hold.
+async fn find_one_majority<T>(
+    db: &MongoDb,
+    collection: &'static str,
+    filter: Document,
+) -> Result<Option<T>>
+where
+    T: DeserializeOwned + Unpin + Send + Sync,
+{
+    db.col::<T>(collection)
+        .find_one(filter)
+        .selection_criteria(SelectionCriteria::ReadPreference(ReadPreference::Primary))
+        .read_concern(ReadConcern::majority())
+        .await
+        .map_err(|_| create_database_error!("find_one", collection))
 }
 
 /// The order of the sweep and stale listings. `_id` breaks ties, so it is
@@ -1290,17 +1463,17 @@ impl AbstractProtectedChannelBlobs for MongoDb {
         find_page(self, filter, options, limit).await
     }
 
-    async fn recount_protected_storage(&self, channel_id: &str) -> Result<()> {
+    async fn recount_protected_storage(&self, channel_id: &str) -> Result<ProtectedRecount> {
         for attempt_no in 1..=RECOUNT_ATTEMPTS {
-            if recount_once(self, channel_id).await? {
-                return Ok(());
+            if let Some(recounted) = recount_once(self, channel_id).await? {
+                return Ok(recounted);
             }
             if attempt_no < RECOUNT_ATTEMPTS {
                 retry_backoff(attempt_no).await;
             }
         }
         log::warn!("PROTECTED_STORAGE_RECOUNT_GAVE_UP channel={channel_id}");
-        Ok(())
+        Ok(ProtectedRecount::GaveUp)
     }
 
     async fn fetch_protected_storage_channels_page(
@@ -1425,5 +1598,68 @@ impl AbstractProtectedChannelBlobs for MongoDb {
         }
         self.add_protected_channel_egress(channel_id, day, bytes, channel_budget, expires_at)
             .await
+    }
+
+    async fn protected_channel_egress_fits_for_user(
+        &self,
+        channel_id: &str,
+        user_id: &str,
+        day: i32,
+        bytes: i64,
+        user_budget: i64,
+        channel_budget: i64,
+    ) -> Result<bool> {
+        check_egress(day, bytes)?;
+        if !egress_fits(user_budget, bytes) || !egress_fits(channel_budget, bytes) {
+            return Ok(false);
+        }
+
+        // The user's counter first, as the add does
+        let user = egress_bytes(self, user_egress_id(channel_id, user_id, day)).await?;
+        if !egress_fits_after(user, bytes, user_budget) {
+            return Ok(false);
+        }
+        let channel = egress_bytes(
+            self,
+            Bson::String(ProtectedChannelEgress::key(channel_id, day)),
+        )
+        .await?;
+        Ok(egress_fits_after(channel, bytes, channel_budget))
+    }
+
+    async fn fetch_protected_blob_majority(
+        &self,
+        channel_id: &str,
+        id: &str,
+    ) -> Result<ProtectedChannelBlob> {
+        find_one_majority(self, BLOBS, doc! { "_id": id, "channel_id": channel_id })
+            .await?
+            .ok_or_else(|| create_error!(NotFound))
+    }
+
+    async fn fetch_message_majority(&self, id: &str) -> Result<Message> {
+        find_one_majority(self, MESSAGES, doc! { "_id": id })
+            .await?
+            .ok_or_else(|| create_error!(NotFound))
+    }
+
+    async fn fetch_channel_majority(&self, id: &str) -> Result<Channel> {
+        find_one_majority(self, CHANNELS, doc! { "_id": id })
+            .await?
+            .ok_or_else(|| create_error!(NotFound))
+    }
+
+    async fn fetch_channel_entitlement_majority(
+        &self,
+        channel_id: &str,
+    ) -> Result<Option<ChannelEntitlement>> {
+        find_one_majority(self, ENTITLEMENTS, doc! { "channel_id": channel_id }).await
+    }
+
+    async fn fetch_server_legal_hold_majority(
+        &self,
+        server_id: &str,
+    ) -> Result<Option<ServerLegalHold>> {
+        find_one_majority(self, LEGAL_HOLDS, doc! { "_id": server_id }).await
     }
 }

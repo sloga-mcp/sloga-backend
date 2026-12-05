@@ -9,15 +9,17 @@ use iso8601_timestamp::Timestamp;
 use revolt_result::Result;
 
 use crate::{
-    ProtectedBlobDeletedReason, ProtectedBlobState, ProtectedChannelBlob, ProtectedChannelEgress,
-    ProtectedChannelStorage, ReferenceDb,
+    AbstractChannels, AbstractMessages, AbstractProtectedChannels, AbstractServerLegalHolds,
+    Channel, ChannelEntitlement, Message, ProtectedBlobDeletedReason, ProtectedBlobState,
+    ProtectedChannelBlob, ProtectedChannelEgress, ProtectedChannelStorage, ReferenceDb,
+    ServerLegalHold,
 };
 
 use super::{
     check_egress, check_quota, check_reservable, check_share_pct, claim_ids, egress_fits,
-    is_claimable, is_corrupt, live_totals, recount_window, releases, single_delete_verdict,
-    timestamp_millis, uploader_list, AbstractProtectedChannelBlobs, Release, UploaderSum,
-    RECOUNT_ATTEMPTS,
+    egress_fits_after, is_claimable, is_corrupt, live_totals, log_recount_healed, recount_window,
+    releases, single_delete_verdict, timestamp_millis, uploader_list,
+    AbstractProtectedChannelBlobs, ProtectedRecount, Release, UploaderSum, RECOUNT_ATTEMPTS,
 };
 
 /// Move bytes in a channel's counters and bump its version; a missing
@@ -417,7 +419,7 @@ impl AbstractProtectedChannelBlobs for ReferenceDb {
         ))
     }
 
-    async fn recount_protected_storage(&self, channel_id: &str) -> Result<()> {
+    async fn recount_protected_storage(&self, channel_id: &str) -> Result<ProtectedRecount> {
         // Read, then compare-and-set under a second hold of the locks, like
         // the Mongo driver: a reserve that lands in between bumps the
         // version and this attempt is retried
@@ -437,32 +439,37 @@ impl AbstractProtectedChannelBlobs for ReferenceDb {
             let mut storage = self.protected_channel_storage.lock().await;
             match (storage.get_mut(channel_id), seen_version) {
                 (None, None) => {
-                    if totals != Release::default() {
-                        storage.insert(
-                            channel_id.to_string(),
-                            ProtectedChannelStorage {
-                                used: totals.used,
-                                reserved: totals.reserved,
-                                version: 1,
-                                ..ProtectedChannelStorage::empty(channel_id)
-                            },
-                        );
+                    if totals == Release::default() {
+                        return Ok(ProtectedRecount::Unchanged);
                     }
-                    return Ok(());
+                    storage.insert(
+                        channel_id.to_string(),
+                        ProtectedChannelStorage {
+                            used: totals.used,
+                            reserved: totals.reserved,
+                            version: 1,
+                            ..ProtectedChannelStorage::empty(channel_id)
+                        },
+                    );
+                    log_recount_healed(channel_id, None, totals);
+                    return Ok(ProtectedRecount::Healed);
                 }
                 (Some(row), Some(version)) if row.version == version => {
-                    if row.used != totals.used || row.reserved != totals.reserved {
-                        row.used = totals.used;
-                        row.reserved = totals.reserved;
-                        row.version += 1;
+                    if row.used == totals.used && row.reserved == totals.reserved {
+                        return Ok(ProtectedRecount::Unchanged);
                     }
-                    return Ok(());
+                    let before = (row.used, row.reserved);
+                    row.used = totals.used;
+                    row.reserved = totals.reserved;
+                    row.version += 1;
+                    log_recount_healed(channel_id, Some(before), totals);
+                    return Ok(ProtectedRecount::Healed);
                 }
                 _ => continue,
             }
         }
         log::warn!("PROTECTED_STORAGE_RECOUNT_GAVE_UP channel={channel_id}");
-        Ok(())
+        Ok(ProtectedRecount::GaveUp)
     }
 
     async fn fetch_protected_storage_channels_page(
@@ -588,5 +595,60 @@ impl AbstractProtectedChannelBlobs for ReferenceDb {
             channel_budget,
             expires_at,
         ))
+    }
+
+    async fn protected_channel_egress_fits_for_user(
+        &self,
+        channel_id: &str,
+        user_id: &str,
+        day: i32,
+        bytes: i64,
+        user_budget: i64,
+        channel_budget: i64,
+    ) -> Result<bool> {
+        check_egress(day, bytes)?;
+        if !egress_fits(user_budget, bytes) || !egress_fits(channel_budget, bytes) {
+            return Ok(false);
+        }
+
+        let egress = self.protected_channel_egress.lock().await;
+        let held = |id: String| egress.get(&id).map_or(0, |row| row.bytes);
+        let user = held(ProtectedChannelEgress::user_key(channel_id, user_id, day));
+        let channel = held(ProtectedChannelEgress::key(channel_id, day));
+        Ok(egress_fits_after(user, bytes, user_budget)
+            && egress_fits_after(channel, bytes, channel_budget))
+    }
+
+    // One process and one copy of every map: the plain reads are what the
+    // Mongo driver pins to the primary
+
+    async fn fetch_protected_blob_majority(
+        &self,
+        channel_id: &str,
+        id: &str,
+    ) -> Result<ProtectedChannelBlob> {
+        self.fetch_protected_blob(channel_id, id).await
+    }
+
+    async fn fetch_message_majority(&self, id: &str) -> Result<Message> {
+        self.fetch_message(id).await
+    }
+
+    async fn fetch_channel_majority(&self, id: &str) -> Result<Channel> {
+        self.fetch_channel(id).await
+    }
+
+    async fn fetch_channel_entitlement_majority(
+        &self,
+        channel_id: &str,
+    ) -> Result<Option<ChannelEntitlement>> {
+        self.fetch_channel_entitlement(channel_id).await
+    }
+
+    async fn fetch_server_legal_hold_majority(
+        &self,
+        server_id: &str,
+    ) -> Result<Option<ServerLegalHold>> {
+        self.fetch_server_legal_hold(server_id).await
     }
 }

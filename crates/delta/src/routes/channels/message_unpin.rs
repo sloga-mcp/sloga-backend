@@ -136,6 +136,7 @@ mod test {
                 components: None,
                 sticker_ids: None,
                 encrypted: None,
+                ephemeral: None,
                 blob_ids: None,
                 flags: None,
             },

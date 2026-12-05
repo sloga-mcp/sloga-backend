@@ -94,4 +94,21 @@ impl AbstractReport for ReferenceDb {
 
         Ok(file_ids)
     }
+
+    /// Ids of every file embedded in a snapshot of one report
+    async fn fetch_report_file_ids(&self, report_id: &str) -> Result<HashSet<String>> {
+        let mut file_ids = HashSet::new();
+
+        // Serialized to the same JSON shape the MongoDB driver walks
+        let snapshots = self.safety_snapshots.lock().await;
+        for snapshot in snapshots
+            .values()
+            .filter(|snapshot| snapshot.report_id == report_id)
+        {
+            let value = serde_json::to_value(snapshot).map_err(|_| create_error!(InternalError))?;
+            collect_file_ids(&value, &mut file_ids);
+        }
+
+        Ok(file_ids)
+    }
 }

@@ -1,6 +1,8 @@
 use std::{borrow::Cow, collections::BTreeMap, io::Cursor, sync::Arc};
 
-use crate::utils::{is_protected, CallPushTtl, Consumer, PROTECTED_PUSH_TITLE};
+use crate::utils::{
+    is_content_hidden, push_still_wanted, CallPushTtl, Consumer, PROTECTED_PUSH_TITLE,
+};
 use anyhow::Result;
 use async_trait::async_trait;
 use base64::{
@@ -45,9 +47,9 @@ impl<'a> PayloadLike for MessagePayload<'a> {
     }
 }
 
-/// A protected-channel message (S8-O4): the generic alert, the channel as
-/// the thread, and the url that opens the message. No author, avatar,
-/// channel name or message object
+/// A protected-channel message (S8-O4) or a timed one: the generic alert,
+/// the channel as the thread, and the url that opens the message. No author,
+/// avatar, channel name or message object
 #[derive(Serialize, Debug)]
 struct ProtectedMessagePayload<'a> {
     aps: APS<'a>,
@@ -75,7 +77,7 @@ enum MessageAlert<'a> {
 }
 
 /// The payload of a message notification. `title` is `format_title`'s and
-/// is used only for an unprotected message
+/// is used only for a message whose content may be shown
 fn message_payload<'a>(
     alert: &'a PushNotification,
     title: &'a str,
@@ -83,7 +85,7 @@ fn message_payload<'a>(
     device_token: &'a str,
     options: NotificationOptions<'a>,
 ) -> MessageAlert<'a> {
-    if is_protected(alert) {
+    if is_content_hidden(alert) {
         return MessageAlert::Protected(ProtectedMessagePayload {
             aps: APS {
                 alert: Some(APSAlert::Default(DefaultAlert {
@@ -368,6 +370,11 @@ impl Consumer for ApnsOutboundConsumer {
             apns_topic: Some(&self.topic),
             apns_collapse_id: None,
         };
+
+        // A timed message that is gone or whose time is up is not sent
+        if !push_still_wanted(&self.db, &payload.notification).await {
+            return Ok(());
+        }
 
         let resp = match payload.notification {
             PayloadKind::FRReceived(alert) => {
@@ -686,6 +693,24 @@ mod tests {
             fixtures::assert_carries_nothing_forbidden("apn", &wire);
 
             let wire: Value = serde_json::from_str(&wire).unwrap();
+            assert_eq!(key_set(&wire), BTreeSet::from(["aps", "url"]), "{wire}");
+            assert_eq!(wire["url"], URL);
+            assert_eq!(wire["aps"]["thread-id"], CHANNEL_ID);
+        }
+    }
+
+    /// A timed message goes out exactly like a protected one
+    #[test]
+    fn apn_timed_payload_is_generic_and_carries_only_routing_ids() {
+        for alert in fixtures::timed() {
+            let wire = sent(&alert);
+            fixtures::assert_carries_nothing_forbidden("apn", &wire);
+
+            let wire: Value = serde_json::from_str(&wire).unwrap();
+            let shown = &wire["aps"]["alert"];
+            assert_eq!(shown["title"], PROTECTED_PUSH_TITLE, "{wire}");
+            assert_eq!(shown["body"], PROTECTED_PUSH_BODY, "{wire}");
+            assert_eq!(key_set(shown), BTreeSet::from(["title", "body"]), "{wire}");
             assert_eq!(key_set(&wire), BTreeSet::from(["aps", "url"]), "{wire}");
             assert_eq!(wire["url"], URL);
             assert_eq!(wire["aps"]["thread-id"], CHANNEL_ID);

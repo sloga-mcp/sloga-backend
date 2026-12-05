@@ -16,6 +16,7 @@ mod file_hashes;
 mod files;
 mod interactions;
 mod messages;
+mod message_expiries;
 mod mls;
 mod polls;
 mod scheduled_messages;
@@ -75,6 +76,7 @@ pub use file_hashes::*;
 pub use files::*;
 pub use interactions::*;
 pub use messages::*;
+pub use message_expiries::*;
 pub use mls::*;
 pub use polls::*;
 pub use scheduled_messages::*;
@@ -149,6 +151,7 @@ pub trait AbstractDatabase:
     + upload_sessions::AbstractUploadSessions
     + interactions::AbstractInteractions
     + messages::AbstractMessages
+    + message_expiries::AbstractMessageExpiries
     + polls::AbstractPolls
     + scheduled_messages::AbstractScheduledMessages
     + softres::AbstractSoftRes

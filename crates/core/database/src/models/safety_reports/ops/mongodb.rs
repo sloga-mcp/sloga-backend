@@ -95,4 +95,22 @@ impl AbstractReport for MongoDb {
 
         Ok(file_ids)
     }
+
+    /// Ids of every file embedded in a snapshot of one report
+    async fn fetch_report_file_ids(&self, report_id: &str) -> Result<HashSet<String>> {
+        // Raw documents, as for open reports
+        let mut snapshots = self
+            .col::<Document>(COL_SNAPSHOTS)
+            .find(doc! { "report_id": report_id })
+            .await
+            .map_err(|_| create_database_error!("find", COL_SNAPSHOTS))?;
+
+        let mut file_ids = HashSet::new();
+        while let Some(row) = snapshots.next().await {
+            let row = row.map_err(|_| create_database_error!("find", COL_SNAPSHOTS))?;
+            collect_file_ids(&Bson::Document(row).into_relaxed_extjson(), &mut file_ids);
+        }
+
+        Ok(file_ids)
+    }
 }
