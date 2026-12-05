@@ -16,5 +16,5 @@ mod tests;
 pub use model::*;
 pub use ops::{
     protected_slot_allowance, protected_storage_quota, AbstractProtectedChannelBlobs,
-    ProtectedStorageQuota,
+    ProtectedRecount, ProtectedStorageQuota,
 };

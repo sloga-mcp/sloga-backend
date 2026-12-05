@@ -5474,6 +5474,143 @@ mod encrypted_payload_tests {
         });
     }
 
+    /// The messages the two author-wide deletes are tried on
+    struct AuthorFiles {
+        /// Of `FILES_AUTHOR` in `PROTECTED_CHANNEL`, two files
+        first: Message,
+        first_blobs: Vec<String>,
+        /// Of `FILES_AUTHOR` in `PROTECTED_CHANNEL`, its file held
+        held: Message,
+        held_blob: String,
+        /// Of `FILES_AUTHOR` in `FILES_OTHER_CHANNEL`
+        elsewhere: Message,
+        elsewhere_blob: String,
+        /// Of `FILES_OTHER_USER` in `PROTECTED_CHANNEL`
+        other: Message,
+        other_blob: String,
+    }
+
+    async fn author_files(db: &Database) -> AuthorFiles {
+        for channel in [PROTECTED_CHANNEL, FILES_OTHER_CHANNEL] {
+            db.insert_channel(&text_channel(channel, true))
+                .await
+                .expect("protected channel");
+        }
+
+        let first_blobs = vec![own_blob(db).await, own_blob(db).await];
+        let first = files_message(&first_blobs);
+        let held_blob = own_blob(db).await;
+        let held = files_message(std::slice::from_ref(&held_blob));
+        let elsewhere_blob =
+            uploaded_blob(db, FILES_OTHER_CHANNEL, FILES_AUTHOR, FILES_DEVICE).await;
+        let elsewhere = Message {
+            channel: FILES_OTHER_CHANNEL.to_string(),
+            ..files_message(std::slice::from_ref(&elsewhere_blob))
+        };
+        let other_blob =
+            uploaded_blob(db, PROTECTED_CHANNEL, FILES_OTHER_USER, FILES_DEVICE).await;
+        let other = Message {
+            author: FILES_OTHER_USER.to_string(),
+            ..files_message(std::slice::from_ref(&other_blob))
+        };
+        // A message without files goes as before
+        let bare = Message {
+            id: Ulid::new().to_string(),
+            nonce: Some(Ulid::new().to_string()),
+            ..protected_message()
+        };
+        for message in [&first, &held, &elsewhere, &other, &bare] {
+            db.insert_message(message).await.expect("message");
+        }
+        hold_blob(db, &held_blob).await;
+        assert_eq!(used_bytes(db, PROTECTED_CHANNEL).await, 4 * FILE_SIZE);
+        assert_eq!(used_bytes(db, FILES_OTHER_CHANNEL).await, FILE_SIZE);
+
+        AuthorFiles {
+            first,
+            first_blobs,
+            held,
+            held_blob,
+            elsewhere,
+            elsewhere_blob,
+            other,
+            other_blob,
+        }
+    }
+
+    /// A ban's prune marks the files of the messages it deletes, and of no
+    /// other: not another author's, not those of a channel it was not given.
+    /// A held file stays attached.
+    #[tokio::test]
+    async fn delete_by_author_since_marks_the_blobs_of_the_deleted_messages() {
+        database_test!(|db| async move {
+            let files = author_files(&db).await;
+
+            Message::bulk_delete_by_author_since(
+                &db,
+                &[PROTECTED_CHANNEL.to_string()],
+                FILES_AUTHOR,
+                std::time::SystemTime::now() - std::time::Duration::from_secs(3_600),
+            )
+            .await
+            .expect("delete by author");
+
+            for message in [&files.first, &files.held] {
+                assert!(db.fetch_message(&message.id).await.is_err());
+            }
+            for id in &files.first_blobs {
+                assert_blob_message_gone(&db, PROTECTED_CHANNEL, id).await;
+            }
+            assert_blob_attached(&db, PROTECTED_CHANNEL, &files.held_blob, &files.held.id).await;
+
+            for message in [&files.elsewhere, &files.other] {
+                db.fetch_message(&message.id).await.expect("not deleted");
+            }
+            assert_blob_attached(
+                &db,
+                FILES_OTHER_CHANNEL,
+                &files.elsewhere_blob,
+                &files.elsewhere.id,
+            )
+            .await;
+            assert_blob_attached(&db, PROTECTED_CHANNEL, &files.other_blob, &files.other.id)
+                .await;
+            // The held file and the other author's still count
+            assert_eq!(used_bytes(&db, PROTECTED_CHANNEL).await, 2 * FILE_SIZE);
+            assert_eq!(used_bytes(&db, FILES_OTHER_CHANNEL).await, FILE_SIZE);
+        });
+    }
+
+    /// An account deletion marks the files of every message of the user, in
+    /// every channel, and of no other user. A held file stays attached.
+    #[tokio::test]
+    async fn delete_by_user_marks_the_blobs_of_the_deleted_messages() {
+        database_test!(|db| async move {
+            let files = author_files(&db).await;
+
+            db.delete_messages_by_user(FILES_AUTHOR)
+                .await
+                .expect("delete by user");
+
+            for message in [&files.first, &files.held, &files.elsewhere] {
+                assert!(db.fetch_message(&message.id).await.is_err());
+            }
+            for id in &files.first_blobs {
+                assert_blob_message_gone(&db, PROTECTED_CHANNEL, id).await;
+            }
+            assert_blob_message_gone(&db, FILES_OTHER_CHANNEL, &files.elsewhere_blob).await;
+            assert_blob_attached(&db, PROTECTED_CHANNEL, &files.held_blob, &files.held.id).await;
+
+            db.fetch_message(&files.other.id)
+                .await
+                .expect("another user's message");
+            assert_blob_attached(&db, PROTECTED_CHANNEL, &files.other_blob, &files.other.id)
+                .await;
+            assert_eq!(used_bytes(&db, PROTECTED_CHANNEL).await, 2 * FILE_SIZE);
+            assert_eq!(used_bytes(&db, FILES_OTHER_CHANNEL).await, 0);
+        });
+    }
+
     #[cfg(feature = "mongodb")]
     #[test]
     fn blob_ids_round_trip_through_bson() {

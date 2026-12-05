@@ -182,6 +182,12 @@ pub trait AbstractMessages: Sync + Send {
     /// Delete all messages from a specific author in a server from a certain ULID onwards.
     /// If the scan of matching messages fails, this returns an error before anything is
     /// marked or deleted.
+    ///
+    /// The protected blobs of those messages are marked `Deleted { MessageGone }`
+    /// once the rows are gone, never before: a mark is final, and a delete
+    /// that failed after it would leave messages whose files are destroyed.
+    /// A mark that fails is reported and does not fail the call; the
+    /// reconciler removes blobs left attached to a deleted message.
     async fn delete_messages_by_author_since(
         &self,
         channels: &[String],
@@ -189,6 +195,10 @@ pub trait AbstractMessages: Sync + Send {
         since: SystemTime
     ) -> Result<HashMap<String, Vec<String>>>;
 
+    /// Delete every message of a user
+    ///
+    /// Their protected blobs are marked `Deleted { MessageGone }` once the
+    /// rows are gone, as in `delete_messages_by_author_since`.
     async fn delete_messages_by_user(&self, user_id: &str) -> Result<()>;
 
     /// One batch of the `history_wipes` job (design 7.5 "S4"): the plaintext
