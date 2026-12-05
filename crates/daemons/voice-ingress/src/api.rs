@@ -110,9 +110,21 @@ pub async fn ingress(
 
         match event.event.as_str() {
             "participant_joined" => {
+                // A room with no metadata whose channel is gone has no call
+                // for the leg to join: it is ejected, as an orphan is below,
+                // propagating the eviction's error, and nothing is recorded.
+                let RoomServer::Known(server_id) =
+                    room_server_id(db, room_metadata, channel_id).await?
+                else {
+                    voice_client
+                        .remove_connection_if_present(node, identity, channel_id)
+                        .await?;
+                    log::info!("Ejected {identity} from {channel_id}: its channel is gone.");
+                    return Ok(EmptyResponse);
+                };
                 let channel = UserVoiceChannel {
                     id: channel_id.clone(),
-                    server_id: room_server_id(db, room_metadata, channel_id).await?,
+                    server_id,
                 };
 
                 // Channel-precise owner check (BE-1). The voice-state check
@@ -215,9 +227,17 @@ pub async fn ingress(
                 record_screen_leg(channel_id, user_id, sid).await?;
             }
             "participant_left" => {
-                let channel = UserVoiceChannel {
-                    id: channel_id.clone(),
-                    server_id: room_server_id(db, room_metadata, channel_id).await?,
+                // A gone channel is read from the OWNER's stored channels.
+                // An owner who holds none here is not in this call, which
+                // the check below answers by forgetting this leg only.
+                let channel = match room_server_id(db, room_metadata, channel_id).await? {
+                    RoomServer::Known(server_id) => UserVoiceChannel {
+                        id: channel_id.clone(),
+                        server_id,
+                    },
+                    RoomServer::ChannelGone => {
+                        stored_room_channel(channel_id, std::slice::from_ref(user_id)).await?
+                    }
                 };
 
                 let sid = &event.participant.as_ref().to_internal_error()?.sid;
@@ -518,7 +538,14 @@ pub async fn ingress(
         "participant_joined" => {
             let channel_id = channel_id.to_internal_error()?;
             let user_id = user_id.to_internal_error()?;
-            let server_id = room_server_id(db, room_metadata, channel_id).await?;
+            // A room whose channel is gone is keyed to no server: it is
+            // evicted right after the ring switch below, before anything is
+            // written.
+            let room_server = room_server_id(db, room_metadata, channel_id).await?;
+            let server_id = match &room_server {
+                RoomServer::Known(server_id) => server_id.clone(),
+                RoomServer::ChannelGone => None,
+            };
             let channel = UserVoiceChannel {
                 id: channel_id.clone(),
                 server_id: server_id.clone(),
@@ -537,6 +564,23 @@ pub async fn ingress(
             // off no marker is read, no record is read or written, and the
             // ring below is the push it has always been.
             let ring_signals = config.features.call_signals && channel.server_id.is_none();
+
+            // A room with no metadata whose channel is gone has no call to
+            // join. Evicted by its exact identity before anything is written,
+            // as a refused connection is below (whose re-check would refuse
+            // it too). A failed eviction answers 500 so LiveKit retries. The
+            // markers are drained as on every exit of this join; the channel
+            // reads as one with no server, so they are whenever the feature
+            // is on, which is right for a gone direct message or group.
+            if room_server == RoomServer::ChannelGone {
+                voice_client
+                    .remove_connection_if_present(node, identity, channel_id)
+                    .await?;
+                let _ = get_user_moved_to_voice(channel_id, user_id).await;
+                log::info!("Evicted {identity} from {channel_id}: its channel is gone.");
+                take_join_markers(ring_signals, channel_id, user_id).await;
+                return Ok(EmptyResponse);
+            }
 
             // Connect re-check (AFK S-3 D-3), FIRST, before anything is
             // written. A join token lives for seconds, so a ban, kick or
@@ -963,10 +1007,16 @@ pub async fn ingress(
         "participant_left" => {
             let channel_id = channel_id.to_internal_error()?;
             let user_id = user_id.to_internal_error()?;
-            let server_id = room_server_id(db, room_metadata, channel_id).await?;
-            let channel = UserVoiceChannel {
-                id: channel_id.clone(),
-                server_id: server_id.clone(),
+            // A gone channel is read from this user's stored channels, so
+            // the leave still clears what the join wrote.
+            let channel = match room_server_id(db, room_metadata, channel_id).await? {
+                RoomServer::Known(server_id) => UserVoiceChannel {
+                    id: channel_id.clone(),
+                    server_id,
+                },
+                RoomServer::ChannelGone => {
+                    stored_room_channel(channel_id, std::slice::from_ref(user_id)).await?
+                }
             };
             let identity = identity.to_internal_error()?;
             let sid = &event.participant.as_ref().to_internal_error()?.sid;
@@ -1436,10 +1486,25 @@ pub async fn ingress(
         }
         "room_finished" => {
             let channel_id = channel_id.to_internal_error()?;
-            let server_id = room_server_id(db, room_metadata, channel_id).await?;
-            let channel = UserVoiceChannel {
-                id: channel_id.clone(),
-                server_id: server_id.clone(),
+            // A gone channel's server is read from the stored channels of
+            // whoever is still on its roster; it feeds the watch-flag clear
+            // below. The channel-wide delete names no users, so per-user
+            // state is not cleared here, gone or not.
+            let channel = match room_server_id(db, room_metadata, channel_id).await? {
+                RoomServer::Known(server_id) => UserVoiceChannel {
+                    id: channel_id.clone(),
+                    server_id,
+                },
+                RoomServer::ChannelGone => {
+                    let unknown = UserVoiceChannel {
+                        id: channel_id.clone(),
+                        server_id: None,
+                    };
+                    let roster = get_voice_channel_members(&unknown)
+                        .await?
+                        .unwrap_or_default();
+                    stored_room_channel(channel_id, &roster).await?
+                }
             };
 
             // Remote-control release hook: the room is gone, so no SFU
@@ -1489,8 +1554,16 @@ pub async fn ingress(
     Ok(EmptyResponse)
 }
 
-/// The server the call room `channel_id` belongs to: `None` for a DM or group
-/// call.
+/// The server of a call room, as [`room_server_id`] finds it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum RoomServer {
+    /// The server the room belongs to: `None` for a DM or group call.
+    Known(Option<String>),
+    /// The room has no metadata and no channel goes by its name.
+    ChannelGone,
+}
+
+/// The server the call room `channel_id` belongs to.
 ///
 /// The room's metadata answers when it is there, with no database read. A
 /// room can exist without it (one LiveKit made by itself, which `create_room`
@@ -1499,29 +1572,54 @@ pub async fn ingress(
 /// signed webhook. That fallback is logged at WARN, naming the channel, so
 /// its rate is visible.
 ///
-/// A room that maps to no channel is an internal error, as a room without
-/// metadata used to be: the webhook answers 500 and nothing is admitted for
-/// it. Any other read failure is returned as it is.
+/// A room with no metadata whose channel row is gone is
+/// [`RoomServer::ChannelGone`]: the joins evict the connection, and the
+/// leaves and `room_finished` read the channel from stored voice state
+/// ([`stored_room_channel`]). Any other read failure is returned as it is,
+/// so the webhook answers 500 and LiveKit retries it; it is never read as a
+/// DM call.
 async fn room_server_id(
     db: &Database,
     room_metadata: Option<RoomMetadata>,
     channel_id: &str,
-) -> Result<Option<String>> {
+) -> Result<RoomServer> {
     if let Some(metadata) = room_metadata {
-        return Ok(metadata.server);
+        return Ok(RoomServer::Known(metadata.server));
     }
 
     let channel = match Reference::from_unchecked(channel_id).as_channel(db).await {
         Ok(channel) => channel,
         Err(error) if matches!(error.error_type, ErrorType::NotFound) => {
-            log::error!("Room {channel_id} has no metadata and is not a channel.");
-            return Err(revolt_result::create_error!(InternalError));
+            log::warn!("Room {channel_id} has no metadata and its channel is gone.");
+            return Ok(RoomServer::ChannelGone);
         }
         Err(error) => return Err(error),
     };
     log::warn!("Room {channel_id} has no metadata; its server is read from the channel.");
 
-    Ok(channel.server().map(str::to_string))
+    Ok(RoomServer::Known(channel.server().map(str::to_string)))
+}
+
+/// The channel of a room whose channel row is gone
+/// ([`RoomServer::ChannelGone`]), server included, as the stored voice state
+/// names it: from the `vc:{user}` set of the first of `user_ids` that holds
+/// it. With none, the channel with no server, under which everything the
+/// call keyed by the channel id alone is still found.
+async fn stored_room_channel(channel_id: &str, user_ids: &[String]) -> Result<UserVoiceChannel> {
+    for user_id in user_ids {
+        if let Some(channel) = get_user_voice_channels(user_id)
+            .await?
+            .into_iter()
+            .find(|channel| channel.id == channel_id)
+        {
+            return Ok(channel);
+        }
+    }
+
+    Ok(UserVoiceChannel {
+        id: channel_id.to_string(),
+        server_id: None,
+    })
 }
 
 /// Whether the OWNER of a screen leg may still publish it in `channel_id`,
@@ -2861,8 +2959,10 @@ mod tests {
     /// orphan ejects (Wave 4j: the join's BE-1 and voice-state checks, and a
     /// track going live with its owner elsewhere), whose leg would otherwise
     /// stay live with nothing left to catch it; the eighth is the member
-    /// join's registration check. The one leg eject still best-effort, the
-    /// limits disconnect's `remove_identity`, is not counted.
+    /// join's registration check; the ninth and tenth are the member and leg
+    /// joins of a room whose channel is gone. The one leg eject still
+    /// best-effort, the limits disconnect's `remove_identity`, is not
+    /// counted.
     #[test]
     fn every_ingress_enforcement_addresses_the_event_identity() {
         let dense = dense();
@@ -2870,9 +2970,10 @@ mod tests {
         let mutes = call_args(&dense, "mute_track_identity(");
         assert_eq!(
             removals.len(),
-            8,
+            10,
             "the three member eviction sites, the leg's BE-3 eviction, its \
-             three orphan ejects and the member join's registration check"
+             three orphan ejects, the member join's registration check and \
+             the two gone-channel evictions"
         );
         assert_eq!(mutes.len(), 4, "two leg mutes and two member mutes");
         for args in removals.iter().chain(&mutes) {
@@ -3164,26 +3265,85 @@ mod tests {
     /// server used to answer 500 for it, so the join was never recorded and
     /// the call could not be encrypted until the room closed. Each of the
     /// five now asks `room_server_id`, once, for THIS room and channel, and
-    /// nothing in the shipping code reads the server off the metadata with an
-    /// internal error any more. Mutations this catches: any one arm put back
-    /// on `room_metadata.to_internal_error()?.server`, an arm that never
-    /// resolves the server, and a sixth caller added without a pin.
+    /// opens by handing its answer to the channel it works on. A room whose
+    /// channel is gone is evicted by the two joins (pinned in
+    /// `a_join_into_a_gone_channel_evicts_and_returns`) and read from stored
+    /// voice state by the two leaves and `room_finished`. Mutations this
+    /// catches: any one arm put back on
+    /// `room_metadata.to_internal_error()?.server`, an arm that resolves the
+    /// server and drops the answer, a cleanup arm that does not fall back to
+    /// the stored channel, and a sixth caller added without a pin.
     #[test]
     fn every_arm_that_needs_the_server_asks_room_server_id() {
         let call = "room_server_id(db, room_metadata, channel_id).await?";
-        for (arm, body) in [
-            ("leg participant_joined", leg_arm("\"participant_joined\"")),
-            ("leg participant_left", leg_arm("\"participant_left\"")),
-            ("participant_joined", member_arm("participant_joined")),
-            ("participant_left", member_arm("participant_left")),
-            ("room_finished", member_arm("room_finished")),
+        let known =
+            "RoomServer::Known(server_id) => UserVoiceChannel \u{7b} id: channel_id.clone(), \
+                     server_id, \u{7d},";
+        let (open, close) = ('\u{7b}', '\u{7d}');
+        let leg_leave = format!(
+            "let channel = match {call} {open} {known} RoomServer::ChannelGone => {open} \
+             stored_room_channel(channel_id, std::slice::from_ref(user_id)).await? {close} {close};"
+        );
+        let finished = format!(
+            "let channel = match {call} {open} {known} RoomServer::ChannelGone => {open} \
+             let unknown = UserVoiceChannel {open} id: channel_id.clone(), server_id: None, {close}; \
+             let roster = get_voice_channel_members(&unknown) .await? .unwrap_or_default(); \
+             stored_room_channel(channel_id, &roster).await? {close} {close};"
+        );
+        for (arm, body, opening) in [
+            (
+                "leg participant_joined",
+                leg_arm("\"participant_joined\""),
+                format!("let RoomServer::Known(server_id) = {call} else {open}"),
+            ),
+            (
+                "leg participant_left",
+                leg_arm("\"participant_left\""),
+                leg_leave.clone(),
+            ),
+            (
+                "participant_joined",
+                member_arm("participant_joined"),
+                format!(
+                    "let channel_id = channel_id.to_internal_error()?; \
+                     let user_id = user_id.to_internal_error()?; \
+                     let room_server = {call}; \
+                     let server_id = match &room_server {open} \
+                     RoomServer::Known(server_id) => server_id.clone(), \
+                     RoomServer::ChannelGone => None, {close}; \
+                     let channel = UserVoiceChannel {open} id: channel_id.clone(), \
+                     server_id: server_id.clone(), {close};"
+                ),
+            ),
+            (
+                "participant_left",
+                member_arm("participant_left"),
+                format!(
+                    "let channel_id = channel_id.to_internal_error()?; \
+                     let user_id = user_id.to_internal_error()?; {leg_leave}"
+                ),
+            ),
+            (
+                "room_finished",
+                member_arm("room_finished"),
+                format!("let channel_id = channel_id.to_internal_error()?; {finished}"),
+            ),
         ] {
-            assert_eq!(
-                body.matches(call).count(),
-                1,
-                "the {arm} arm must resolve the server through `room_server_id`: {body}"
+            assert_eq!(body.matches(call).count(), 1, "the {arm} arm: {body}");
+            assert!(
+                body.starts_with(&opening),
+                "the {arm} arm must open by resolving its channel through \
+                 `room_server_id`:\n{opening}\n{body}"
             );
         }
+        let member_join = member_arm("participant_joined");
+        assert!(
+            member_join.contains(
+                "let channel = UserVoiceChannel \u{7b} id: channel_id.clone(), \
+                 server_id: server_id.clone(), \u{7d};"
+            ),
+            "{member_join}"
+        );
 
         let squeezed: String = code().split_whitespace().collect();
         assert!(
@@ -3195,20 +3355,91 @@ mod tests {
             6,
             "the definition and its five callers"
         );
+        assert_eq!(
+            squeezed.matches("stored_room_channel(").count(),
+            4,
+            "the definition and the three cleanup arms"
+        );
+    }
+
+    /// The two joins evict a connection to a room whose channel is gone, by
+    /// the EVENT identity, propagating the eviction's error, and return
+    /// before anything is written or announced. Mutations this catches: the
+    /// eviction dropped or its error discarded, the `return` deleted (the
+    /// join then records a call keyed to no server), and the member join's
+    /// eviction moved after a write.
+    #[test]
+    fn a_join_into_a_gone_channel_evicts_and_returns() {
+        let leg = leg_arm("\"participant_joined\"");
+        let gone = once(&leg, "let RoomServer::Known(server_id) =");
+        let channel = once(&leg, "let channel = UserVoiceChannel");
+        assert!(
+            leg[gone..channel].ends_with(
+                "else \u{7b} voice_client .remove_connection_if_present(node, identity, channel_id) \
+                 .await?; log::info!(\"Ejected \u{7b}identity\u{7d} from \
+                 \u{7b}channel_id\u{7d}: its channel is gone.\"); \
+                 return Ok(EmptyResponse); \u{7d}; "
+            ),
+            "{leg}"
+        );
+
+        let member = member_arm("participant_joined");
+        let switch = once(
+            &member,
+            "let ring_signals = config.features.call_signals && channel.server_id.is_none();",
+        );
+        let gone = once(&member, "if room_server == RoomServer::ChannelGone \u{7b}");
+        let end = gone
+            + member[gone..]
+                .find("return Ok(EmptyResponse); \u{7d}")
+                .expect("the gone-channel branch returns");
+        let branch = &member[gone..end];
+        assert!(
+            branch.starts_with(
+                "if room_server == RoomServer::ChannelGone \u{7b} \
+                 voice_client .remove_connection_if_present(node, identity, channel_id) \
+                 .await?;"
+            ),
+            "{branch}"
+        );
+        for banned in [
+            "let _ = voice_client",
+            "record_",
+            "set_voice_",
+            "create_voice_state(",
+            "EventV1::",
+            "publish_call_signal(",
+        ] {
+            assert!(!branch.contains(banned), "`{banned}` in {branch}");
+        }
+        assert!(
+            switch < gone && end < once(&member, "voice_connect_still_allowed("),
+            "the gone-channel eviction follows the switch and precedes the re-check: {member}"
+        );
+        for write in [
+            "set_voice_participant_identity(",
+            "record_voice_connection(",
+            "create_voice_state(",
+        ] {
+            assert!(gone < once(&member, write), "`{write}`: {member}");
+        }
     }
 
     /// `room_server_id` answers from the metadata before anything is read,
-    /// and reads the channel only for a room without it; a room that is not a
-    /// channel stays an internal error. Mutations this catches: the metadata
-    /// branch falling through to the read, the read dropped or handed another
-    /// id, the fallback no longer logged, NotFound passed through as a 404,
-    /// and the answer taken from anything but the channel's server.
+    /// and reads the channel only for a room without it; a channel that is
+    /// gone is told apart, and every other read failure is returned, never
+    /// read as a DM call. Mutations this catches: the metadata branch falling
+    /// through to the read, the read dropped or handed another id, NotFound
+    /// passed through (a 404 LiveKit never retries) or read as a DM call, a
+    /// failed read answered as anything but its error, the fallback no longer
+    /// logged, and the answer taken from anything but the channel's server.
     #[test]
     fn room_server_id_reads_the_channel_only_without_metadata() {
         let body = fn_body("async fn room_server_id(");
         assert!(
             body.starts_with(
-                "if let Some(metadata) = room_metadata \u{7b} return Ok(metadata.server); \u{7d}"
+                "if let Some(metadata) = room_metadata \u{7b} \
+                 return Ok(RoomServer::Known(metadata.server)); \u{7d}"
             ),
             "{body}"
         );
@@ -3220,17 +3451,16 @@ mod tests {
             &body,
             "Err(error) if matches!(error.error_type, ErrorType::NotFound) => \u{7b}",
         );
-        let refused = once(
-            &body,
-            "return Err(revolt_result::create_error!(InternalError));",
-        );
-        let warned = once(&body, "log::warn!(");
+        let gone = once(&body, "return Ok(RoomServer::ChannelGone);");
+        let failed = once(&body, "Err(error) => return Err(error),");
+        let warned = body.rfind("log::warn!(").expect("the fallback is logged");
         assert!(
-            fetch < missing && missing < refused && refused < warned,
+            fetch < missing && missing < gone && gone < failed && failed < warned,
             "{body}"
         );
+        assert_eq!(body.matches("Ok(").count(), 4, "{body}");
         assert!(
-            body.ends_with("Ok(channel.server().map(str::to_string))"),
+            body.ends_with("Ok(RoomServer::Known(channel.server().map(str::to_string)))"),
             "{body}"
         );
     }
@@ -3252,8 +3482,13 @@ mod tests {
         let body = leg_arm("\"participant_joined\"");
         assert!(
             body.starts_with(
-                "let channel = UserVoiceChannel \u{7b} id: channel_id.clone(), \
-                 server_id: room_server_id(db, room_metadata, channel_id).await?, \u{7d};"
+                "let RoomServer::Known(server_id) = \
+                 room_server_id(db, room_metadata, channel_id).await? else \u{7b} \
+                 voice_client .remove_connection_if_present(node, identity, channel_id) \
+                 .await?; log::info!(\"Ejected \u{7b}identity\u{7d} from \
+                 \u{7b}channel_id\u{7d}: its channel is gone.\"); \
+                 return Ok(EmptyResponse); \u{7d}; \
+                 let channel = UserVoiceChannel \u{7b} id: channel_id.clone(), server_id, \u{7d};"
             ),
             "the check must be handed THIS channel: {body}"
         );
@@ -3717,7 +3952,7 @@ mod tests {
         assert!(!retried_join(None, at, &record(&[]), "PA_a"));
     }
 
-    /// One process-lifetime runtime for the Redis-backed test below.
+    /// One process-lifetime runtime for the async tests below.
     /// `redis_kiss` pools connections globally, and a pooled connection made
     /// on a runtime that has since shut down is dead; the db crate's voice
     /// tests share one runtime for the same reason.
@@ -4027,7 +4262,7 @@ mod tests {
         });
     }
 
-    use super::{room_server_id, RoomMetadata};
+    use super::{room_server_id, stored_room_channel, RoomMetadata, RoomServer};
     use revolt_database::Channel;
 
     fn channel_row(row: serde_json::Value) -> Channel {
@@ -4044,10 +4279,10 @@ mod tests {
     /// is read for it: it answers for a room that is not a channel at all,
     /// and over what the channel row says. Without metadata a server channel
     /// answers its server, a DM and a group answer `None`, and a room that is
-    /// not a channel is an InternalError (a 500, as before), not a NotFound.
-    /// Mutations this catches: the channel read ahead of the metadata, the
-    /// fallback answering `None` for a server channel (the join would be
-    /// recorded as a DM call), and the missing channel answering `Ok`.
+    /// not a channel is `ChannelGone`, never a DM call. Mutations this
+    /// catches: the channel read ahead of the metadata, the fallback
+    /// answering `None` for a server channel (the join would be recorded as a
+    /// DM call), and a missing channel read as a DM call or an error.
     #[test]
     fn room_server_id_answers_from_metadata_then_the_channel() {
         rt().block_on(async {
@@ -4076,29 +4311,97 @@ mod tests {
                 db.insert_channel(&channel_row(row)).await.unwrap();
             }
 
+            let known = |server: Option<&str>| RoomServer::Known(server.map(str::to_string));
             for (room_metadata, channel_id, want) in [
-                (metadata(Some("ROTHER")), "RMISSING", Some("ROTHER")),
-                (metadata(Some("ROTHER")), "RTEXT", Some("ROTHER")),
-                (metadata(None), "RTEXT", None),
-                (None, "RTEXT", Some("RSERVER")),
-                (None, "RDM", None),
-                (None, "RGROUP", None),
+                (metadata(Some("ROTHER")), "RMISSING", known(Some("ROTHER"))),
+                (metadata(Some("ROTHER")), "RTEXT", known(Some("ROTHER"))),
+                (metadata(None), "RTEXT", known(None)),
+                (None, "RTEXT", known(Some("RSERVER"))),
+                (None, "RDM", known(None)),
+                (None, "RGROUP", known(None)),
+                (None, "RMISSING", RoomServer::ChannelGone),
             ] {
                 assert_eq!(
                     room_server_id(&db, room_metadata.clone(), channel_id)
                         .await
-                        .unwrap()
-                        .as_deref(),
+                        .unwrap(),
                     want,
                     "{room_metadata:?} in `{channel_id}`"
                 );
             }
+        });
+    }
 
-            let missing = room_server_id(&db, None, "RMISSING").await.unwrap_err();
-            assert!(
-                matches!(missing.error_type, revolt_result::ErrorType::InternalError),
-                "{missing:?}"
-            );
+    /// `stored_room_channel` passes a failed Redis read through (500, so
+    /// LiveKit retries) and falls back to the channel with no server only
+    /// after every user was read. Mutations this catches: the read's error
+    /// swallowed (a blip then tears down under the wrong keys and answers
+    /// 200), the match on the channel id dropped, and the fallback moved
+    /// into the loop.
+    #[test]
+    fn stored_room_channel_passes_its_read_error_through() {
+        let body = fn_body("async fn stored_room_channel(");
+        assert!(body.starts_with("for user_id in user_ids \u{7b}"), "{body}");
+        let read = once(&body, "get_user_voice_channels(user_id) .await?");
+        let found = once(&body, ".find(|channel| channel.id == channel_id)");
+        let held = once(&body, "return Ok(channel);");
+        assert!(read < found && found < held, "{body}");
+        assert!(
+            body.ends_with(
+                "\u{7d} \u{7d} Ok(UserVoiceChannel \u{7b} id: channel_id.to_string(), \
+                 server_id: None, \u{7d})"
+            ),
+            "{body}"
+        );
+        assert_eq!(body.matches("Ok(").count(), 2, "{body}");
+        for banned in ["unwrap_or", ".ok()", "let _ =", "Err("] {
+            assert!(!body.contains(banned), "`{banned}` in {body}");
+        }
+    }
+
+    /// `stored_room_channel` on live Redis (like the retried-join test
+    /// above): the channel as the first listed user who holds it stores it,
+    /// server included, skipping a user who holds none; with nobody holding
+    /// it, the channel with no server. Mutations this catches: the server
+    /// dropped from the stored channel, a user who holds no state answering
+    /// for the room, and another channel of the same user answering.
+    #[test]
+    fn stored_room_channel_reads_the_server_from_stored_voice_state() {
+        rt().block_on(async {
+            let channel = UserVoiceChannel {
+                id: format!("C2GONE{}", ulid::Ulid::new()),
+                server_id: Some(format!("C2SERVER{}", ulid::Ulid::new())),
+            };
+            let other = UserVoiceChannel {
+                id: format!("C2OTHER{}", ulid::Ulid::new()),
+                server_id: None,
+            };
+            let holder = format!("C2USER{}", ulid::Ulid::new());
+            let stranger = format!("C2USER{}", ulid::Ulid::new());
+
+            let created =
+                create_voice_state(&channel, &holder, event_joined_at(1_790_000_000)).await;
+            let created_other =
+                create_voice_state(&other, &stranger, event_joined_at(1_790_000_000)).await;
+            let both = stored_room_channel(&channel.id, &[stranger.clone(), holder.clone()]).await;
+            let nobody = stored_room_channel(&channel.id, std::slice::from_ref(&stranger)).await;
+            let empty = stored_room_channel(&channel.id, &[]).await;
+
+            let cleanup = delete_channel_voice_state(&channel, std::slice::from_ref(&holder)).await;
+            let cleanup_other =
+                delete_channel_voice_state(&other, std::slice::from_ref(&stranger)).await;
+
+            created.unwrap();
+            created_other.unwrap();
+            cleanup.unwrap();
+            cleanup_other.unwrap();
+            let unknown = UserVoiceChannel {
+                id: channel.id.clone(),
+                server_id: None,
+            };
+            assert_eq!(both.unwrap(), channel);
+            assert_eq!(nobody.unwrap(), unknown);
+            assert_eq!(empty.unwrap(), unknown);
         });
     }
 
@@ -4232,13 +4535,14 @@ mod tests {
         once_squeezed(&after, "match lone_join(markers, stored.as_ref(), user_id,");
     }
 
-    /// No exit of the member join leaves a marker behind: each of its four
-    /// early returns (the refused connection, the unregistered device, the
-    /// second connection, the cap backstop) drains the markers right before
+    /// No exit of the member join leaves a marker behind: each of its five
+    /// early returns (a channel that is gone, the refused connection, the
+    /// unregistered device, the second connection, the cap backstop) drains
+    /// the markers right before
     /// it returns, and the announced join collects them. One left behind
     /// would be read by that user's next join of the channel, up to two
     /// minutes later, and an answer marker read by a join that starts a call
-    /// makes it ring nobody. Mutation this catches: any one of the four
+    /// makes it ring nobody. Mutation this catches: any one of the five
     /// drains deleted.
     #[test]
     fn every_exit_of_the_member_join_drains_the_markers() {
@@ -4246,8 +4550,9 @@ mod tests {
         let drain = "take_join_markers(ring_signals, channel_id, user_id).await;";
         let exits = body.matches("return Ok(EmptyResponse);").count();
         assert_eq!(
-            exits, 4,
-            "the refusal, the registration check, the second connection and the cap backstop: {body}"
+            exits, 5,
+            "a gone channel, the refusal, the registration check, the second connection \
+             and the cap backstop: {body}"
         );
         assert_eq!(
             body.matches(&format!("{drain} return Ok(EmptyResponse);"))
