@@ -8,7 +8,8 @@ use std::{
 };
 
 use crate::utils::{
-    call_push_ttl, is_protected, now_unix, CallPushTtl, Consumer, PROTECTED_PUSH_TITLE,
+    call_push_ttl, is_content_hidden, now_unix, push_still_wanted, CallPushTtl, Consumer,
+    PROTECTED_PUSH_TITLE,
 };
 
 use anyhow::{anyhow, bail, Result};
@@ -247,10 +248,11 @@ fn web_push_client(timeout: Duration, connect_timeout: Duration) -> IsahcWebPush
 }
 
 /// The web-push body of a message notification. A protected-channel message
-/// (S8-O4) carries only the generic title and body, the channel as the tag
-/// and the url that opens the message; any other is the notification as is
+/// (S8-O4) or a timed one carries only the generic title and body, the
+/// channel as the tag and the url that opens the message; any other is the
+/// notification as is
 fn message_body(alert: &PushNotification) -> Result<String> {
-    if is_protected(alert) {
+    if is_content_hidden(alert) {
         return Ok(serde_json::to_string(&serde_json::json!({
             "title": PROTECTED_PUSH_TITLE,
             "body": PROTECTED_PUSH_BODY,
@@ -429,6 +431,11 @@ impl Consumer for VapidOutboundConsumer {
                     .clone(),
             },
         };
+
+        // A timed message that is gone or whose time is up is not sent
+        if !push_still_wanted(&self.db, &payload.notification).await {
+            return Ok(());
+        }
 
         // Only a ring sets this; every other push keeps the crate's default lifetime
         let mut ttl: Option<u32> = None;
@@ -925,6 +932,26 @@ mod tests {
             fixtures::notification(true),
             fixtures::encrypted_on_unflagged_channel(),
         ] {
+            let wire = message_body(&alert).unwrap();
+            fixtures::assert_carries_nothing_forbidden("vapid", &wire);
+
+            let wire: serde_json::Value = serde_json::from_str(&wire).unwrap();
+            assert_eq!(
+                wire,
+                serde_json::json!({
+                    "title": PROTECTED_PUSH_TITLE,
+                    "body": PROTECTED_PUSH_BODY,
+                    "tag": fixtures::CHANNEL_ID,
+                    "url": fixtures::URL,
+                })
+            );
+        }
+    }
+
+    /// A timed message goes out exactly like a protected one
+    #[test]
+    fn vapid_timed_message_is_generic_and_carries_only_routing_ids() {
+        for alert in fixtures::timed() {
             let wire = message_body(&alert).unwrap();
             fixtures::assert_carries_nothing_forbidden("vapid", &wire);
 

@@ -65,6 +65,16 @@ pub async fn message_crosspost(
         return Err(create_error!(ChannelProtected));
     }
 
+    // A timed message never publishes: the copies would outlive it. Only a
+    // 1:1 DM holds timed messages and only an announcement channel reaches
+    // this point, so this is defence in depth. After the permission check,
+    // before any write.
+    if origin.ephemeral.is_some() {
+        return Err(create_error!(FailedValidation {
+            error: "ephemeral messages cannot be crossposted".to_string()
+        }));
+    }
+
     // System messages don't publish.
     if origin.system.is_some() {
         return Err(create_error!(InvalidOperation));
@@ -200,8 +210,9 @@ pub async fn message_crosspost(
 mod test {
     use crate::{rocket, util::test::TestHarness};
     use revolt_database::{
-        events::client::EventV1, Channel, ChannelFollow, Database, Message, MessageFilter,
-        MessageFlagsValue, MessageQuery, MessageTimePeriod, PartialChannel, Webhook,
+        events::client::EventV1, iso8601_timestamp::Timestamp, Channel, ChannelFollow, Database,
+        Message, MessageEphemeral, MessageFilter, MessageFlagsValue, MessageQuery,
+        MessageTimePeriod, PartialChannel, Webhook,
     };
     use revolt_models::v0::{self, MessageFlags};
     use rocket::http::{ContentType, Header, Status};
@@ -719,5 +730,86 @@ mod test {
         assert_ne!(open_answer.0, Status::Ok, "{}", open_answer.1);
         assert_ne!(error_type(&open_answer.1), "ChannelProtected");
         assert_eq!(protected_answer, open_answer);
+    }
+
+    /// Defence in depth: only a 1:1 DM holds timed messages and a DM is never
+    /// an announcement channel, so no route can put a timed message where a
+    /// publish reaches this check. The row is stored directly instead. The
+    /// publish is refused with the route's own `FailedValidation` and writes
+    /// nothing: the origin is not flagged and no copy is delivered. A caller
+    /// who may not publish gets the same answer as for a plain message.
+    /// Positive control: a plain message of the same channel publishes.
+    ///
+    /// Control: the check removed → the timed publish answers 200.
+    #[test]
+    fn crosspost_of_a_timed_message_is_refused_without_side_effects() {
+        crate::util::test::rt()
+            .block_on(crosspost_of_a_timed_message_is_refused_without_side_effects_case())
+    }
+
+    async fn crosspost_of_a_timed_message_is_refused_without_side_effects_case() {
+        let harness = TestHarness::new().await;
+        let (_, session, owner) = harness.new_user().await;
+        let (_, outsider_session, _) = harness.new_user().await;
+        let (_, source) = harness.new_protectable_channel(&owner).await;
+        announce(&harness.db, &source).await;
+        let (_, target) = harness.new_protectable_channel(&owner).await;
+        follow(&harness.db, &source, &target, &owner.id).await;
+
+        let timed = Message {
+            id: Ulid::new().to_string(),
+            channel: source.id().to_string(),
+            author: owner.id.clone(),
+            content: Some("Timed".to_string()),
+            ephemeral: Some(MessageEphemeral {
+                expires_at: Timestamp::now_utc()
+                    + revolt_database::iso8601_timestamp::Duration::seconds(60),
+            }),
+            ..Default::default()
+        };
+        harness
+            .db
+            .insert_message(&timed)
+            .await
+            .expect("Failed to store the timed message");
+        let timed = harness.db.fetch_message(&timed.id).await.expect("stored");
+        assert!(timed.ephemeral.is_some(), "precondition: a timed message");
+        let plain = insert_plaintext(&harness.db, &source, &owner.id).await;
+
+        // A caller who may not publish learns nothing about the timer
+        let plain_answer =
+            crosspost(&harness, &outsider_session.token, source.id(), &plain.id).await;
+        let timed_answer =
+            crosspost(&harness, &outsider_session.token, source.id(), &timed.id).await;
+        assert_ne!(plain_answer.0, Status::Ok, "{}", plain_answer.1);
+        assert_eq!(timed_answer, plain_answer);
+
+        let (status, body) = crosspost(&harness, &session.token, source.id(), &timed.id).await;
+        assert_eq!(status, Status::BadRequest, "{}", body);
+        assert_eq!(error_type(&body), "FailedValidation", "{}", body);
+        let value: serde_json::Value = serde_json::from_str(&body).expect("an error body");
+        assert_eq!(
+            value["error"], "ephemeral messages cannot be crossposted",
+            "{}",
+            body
+        );
+        assert_eq!(
+            harness.db.fetch_message(&timed.id).await.expect("stored"),
+            timed,
+            "the refused publish left the origin unchanged"
+        );
+        assert!(channel_messages(&harness.db, target.id()).await.is_empty());
+
+        let (status, body) = crosspost(&harness, &session.token, source.id(), &plain.id).await;
+        assert_eq!(status, Status::Ok, "{}", body);
+        let delivered = channel_messages(&harness.db, target.id()).await;
+        assert_eq!(delivered.len(), 1, "{:?}", delivered);
+        assert_eq!(
+            delivered[0]
+                .crosspost
+                .as_ref()
+                .map(|c| c.message_id.as_str()),
+            Some(plain.id.as_str())
+        );
     }
 }

@@ -1,10 +1,12 @@
 mod renderer;
 mod consumer;
 pub mod protected;
+mod timed;
 
 pub use renderer::render_notification_content;
 pub use consumer::{Consumer, Delegate};
-pub use protected::{is_protected, PROTECTED_PUSH_TITLE};
+pub use protected::{is_content_hidden, without_timed_content, PROTECTED_PUSH_TITLE};
+pub use timed::{message_push_still_wanted, push_still_wanted};
 
 use std::time::{SystemTime, UNIX_EPOCH};
 

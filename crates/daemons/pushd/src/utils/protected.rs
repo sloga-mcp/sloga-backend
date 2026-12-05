@@ -1,12 +1,13 @@
-use revolt_models::v0::{Channel, PushNotification};
+use revolt_models::v0::{Channel, Message, PushNotification, PROTECTED_PUSH_BODY};
 
-/// Title of every protected-channel push (S8-O4). The body is
-/// `PROTECTED_PUSH_BODY`; neither names the author or the channel
+/// Title of every content-free push: a protected-channel message (S8-O4) or
+/// a timed one. The body is `PROTECTED_PUSH_BODY`; neither names the author
+/// or the channel
 pub const PROTECTED_PUSH_TITLE: &str = "New message";
 
 /// An encrypted message, or any message in a protected channel, even if the
 /// channel copy is stale and lacks the flag
-pub fn is_protected(notification: &PushNotification) -> bool {
+fn is_protected(notification: &PushNotification) -> bool {
     notification.message.encrypted.is_some()
         || matches!(
             notification.channel,
@@ -15,6 +16,94 @@ pub fn is_protected(notification: &PushNotification) -> bool {
                 ..
             }
         )
+}
+
+/// A timed (disappearing) message. Its text must not outlive it on a lock
+/// screen or in a push service's store
+fn is_timed(notification: &PushNotification) -> bool {
+    notification.message.ephemeral.is_some()
+}
+
+/// Whether a message push goes out content-free: the generic title and body
+/// and the routing ids only. The one predicate every transport and the
+/// renderer read, so none of them can handle one case and miss the other
+pub fn is_content_hidden(notification: &PushNotification) -> bool {
+    is_protected(notification) || is_timed(notification)
+}
+
+/// A timed message's push cut down, before it is queued for the transports,
+/// to what the content-free alert is built from: the generic title and body,
+/// no avatar and no attachment, and a message that keeps only its ids, flags
+/// and timer. The timer stays so every transport still reads the push as
+/// content-hidden. Timed messages exist only in 1:1 direct messages, whose
+/// channel carries ids and no name, so the channel is kept. Any other push is
+/// returned as it is
+pub fn without_timed_content(notification: PushNotification) -> PushNotification {
+    if !is_timed(&notification) {
+        return notification;
+    }
+
+    let PushNotification {
+        tag,
+        timestamp,
+        url,
+        message,
+        channel,
+        ..
+    } = notification;
+
+    PushNotification {
+        author: PROTECTED_PUSH_TITLE.to_string(),
+        icon: String::new(),
+        image: None,
+        body: PROTECTED_PUSH_BODY.to_string(),
+        raw_body: None,
+        tag,
+        timestamp,
+        url,
+        message: timed_message_ids(message),
+        channel,
+    }
+}
+
+/// The message a timed push keeps. Every field is spelled out, so a field
+/// added to `Message` later fails to compile here instead of passing through
+fn timed_message_ids(message: Message) -> Message {
+    Message {
+        id: message.id,
+        nonce: None,
+        channel: message.channel,
+        author: message.author,
+        user: None,
+        member: None,
+        webhook: None,
+        content: None,
+        system: None,
+        attachments: None,
+        edited: None,
+        embeds: None,
+        mentions: None,
+        role_mentions: None,
+        replies: None,
+        reactions: Default::default(),
+        interactions: Default::default(),
+        masquerade: None,
+        pinned: None,
+        thread_id: None,
+        command_context: None,
+        components: None,
+        sticker_ids: None,
+        poll: None,
+        softres: None,
+        forwarded: None,
+        crosspost: None,
+        encrypted: None,
+        ephemeral: message.ephemeral,
+        // Timed messages are never protected (both checks refuse a timer
+        // there), so there are no channel files to keep
+        blob_ids: None,
+        flags: message.flags,
+    }
 }
 
 /// Notifications as they reach the outbound builders, for the builder tests
@@ -115,6 +204,37 @@ pub mod fixtures {
             );
         }
     }
+
+    /// The timer a timed fixture carries
+    pub const EXPIRES_AT: &str = "2099-01-01T00:00:00.000Z";
+
+    /// A timed message on an unprotected server text channel. Timed messages
+    /// only exist in direct messages, but the channel's name and server are
+    /// filled in here, so the timer alone must be what hides the content
+    pub fn timed_on_unflagged_channel() -> PushNotification {
+        let mut value = serde_json::to_value(notification(false)).unwrap();
+        value["message"]["ephemeral"] = serde_json::json!({ "expires_at": EXPIRES_AT });
+        serde_json::from_value(value).expect("timed fixture")
+    }
+
+    /// A timed message in a direct message, as the producer builds it: the
+    /// full content, the author's name and avatar, an attachment. The
+    /// recipients name the author by id
+    pub fn timed_direct_message() -> PushNotification {
+        let mut value = serde_json::to_value(timed_on_unflagged_channel()).unwrap();
+        value["channel"] = serde_json::json!({
+            "channel_type": "DirectMessage",
+            "_id": CHANNEL_ID,
+            "active": true,
+            "recipients": [AUTHOR_ID, "01FD58YK5W7QRV5H3D64KTQYR1"],
+        });
+        serde_json::from_value(value).expect("timed DM fixture")
+    }
+
+    /// Both timed fixtures
+    pub fn timed() -> [PushNotification; 2] {
+        [timed_on_unflagged_channel(), timed_direct_message()]
+    }
 }
 
 #[cfg(test)]
@@ -124,9 +244,12 @@ mod tests {
     use revolt_database::events::rabbit::{
         MassMessageSentPayload, MessageSentPayload, PayloadKind, PayloadToService,
     };
-    use revolt_models::v0::PushNotification;
+    use revolt_models::v0::{PushNotification, PROTECTED_PUSH_BODY};
 
-    use super::{fixtures, is_protected};
+    use super::{
+        fixtures, is_content_hidden, is_protected, is_timed, without_timed_content,
+        PROTECTED_PUSH_TITLE,
+    };
 
     /// Everything that carries this notification through the queues: to the
     /// two inbound consumers, and from them to each transport's queue
@@ -187,5 +310,64 @@ mod tests {
         assert!(is_protected(&fixtures::notification(true)));
         assert!(is_protected(&fixtures::encrypted_on_unflagged_channel()));
         assert!(!is_protected(&fixtures::notification(false)));
+    }
+
+    #[test]
+    fn a_timer_alone_hides_the_content() {
+        for alert in fixtures::timed() {
+            assert!(is_timed(&alert));
+            assert!(!is_protected(&alert), "the timer is the only reason");
+            assert!(is_content_hidden(&alert));
+        }
+
+        assert!(is_content_hidden(&fixtures::notification(true)));
+        assert!(is_content_hidden(
+            &fixtures::encrypted_on_unflagged_channel()
+        ));
+        assert!(!is_content_hidden(&fixtures::notification(false)));
+    }
+
+    /// What pushd queues for the transports keeps no text, name, avatar,
+    /// attachment or nonce of a timed message, and still reads as timed
+    #[test]
+    fn a_timed_push_is_queued_without_its_content() {
+        let stripped = without_timed_content(fixtures::timed_direct_message());
+        let wire = serde_json::to_string(&stripped).unwrap();
+
+        for value in [
+            fixtures::AUTHOR_NAME,
+            fixtures::AVATAR_URL,
+            fixtures::ATTACHMENT_URL,
+            fixtures::NONCE,
+            fixtures::STRAY_BODY,
+            fixtures::STRAY_CONTENT,
+        ] {
+            assert!(
+                !wire.contains(value),
+                "a queued timed push carries {value:?}: {wire}"
+            );
+        }
+
+        assert!(is_content_hidden(&stripped));
+        assert_eq!(stripped.author, PROTECTED_PUSH_TITLE);
+        assert_eq!(stripped.body, PROTECTED_PUSH_BODY);
+        assert_eq!(stripped.raw_body, None);
+        assert_eq!(stripped.image, None);
+        assert_eq!(stripped.message.id, fixtures::MESSAGE_ID);
+        assert_eq!(stripped.message.channel, fixtures::CHANNEL_ID);
+        assert_eq!(stripped.url, fixtures::URL);
+        assert_eq!(stripped.tag, fixtures::CHANNEL_ID);
+    }
+
+    /// Anything that is not timed is queued exactly as it arrived
+    #[test]
+    fn a_push_that_is_not_timed_is_queued_as_it_is() {
+        for alert in [
+            fixtures::notification(false),
+            fixtures::notification(true),
+            fixtures::encrypted_on_unflagged_channel(),
+        ] {
+            assert_eq!(without_timed_content(alert.clone()), alert);
+        }
     }
 }

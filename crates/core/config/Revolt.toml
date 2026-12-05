@@ -463,6 +463,13 @@ remote_control = false
 # process at first access. voice-ingress is intentionally NOT gated on this
 # flag: its leg branches must run for a hand-minted probe leg.
 screen_leg = false
+# Timed (disappearing) messages in plain 1:1 direct messages (`ephemeral` on a
+# send), advertised to clients as features.ephemeral_dm on GET /. Ships OFF
+# (the field's serde default is false as well). Turn it on in
+# Revolt.overrides.toml under an explicit [features] header, or
+# REVOLT__FEATURES__EPHEMERAL_DM=true, and RESTART delta. Off, delta refuses
+# every send that asks for a timer; messages already sent keep their deadline.
+ephemeral_dm = false
 # AFK auto-move (AFK-channel plan, D-5b2-3): members idle past their server's
 # AFK timeout are moved into its AFK channel. ON by default; this line is where
 # the default lives (the field's serde default is false). This is the kill

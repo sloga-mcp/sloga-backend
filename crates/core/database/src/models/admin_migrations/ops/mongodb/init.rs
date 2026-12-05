@@ -125,6 +125,25 @@ pub(crate) fn passkeys_indexes() -> Vec<bson::Document> {
     ]
 }
 
+/// Collection of timed (disappearing) message deadlines, one row per
+/// timed message, keyed by the message id
+pub(crate) const MESSAGE_EXPIRIES_COLLECTION: &str = "message_expiries";
+
+/// The `message_expiries` indexes, as the "indexes" array of a
+/// `createIndexes`. Serves the expiry task's claim (due pending rows by
+/// deadline, stale claimed rows).
+///
+/// The one spec for this file and the message_expiries migration block.
+pub(crate) fn message_expiries_indexes() -> Vec<bson::Document> {
+    vec![doc! {
+        "key": {
+            "state": 1_i32,
+            "expires_at": 1_i32
+        },
+        "name": "state_expires_at"
+    }]
+}
+
 /// Name of the `mls_history_links` index the history-link routes read
 /// through
 pub(crate) const HISTORY_LINKS_INDEX_NAME: &str = "history_links_by_holder";
@@ -282,6 +301,10 @@ pub async fn create_database(db: &MongoDb) {
     db.create_collection(PASSKEYS_COLLECTION)
         .await
         .expect("Failed to create passkeys collection.");
+
+    db.create_collection(MESSAGE_EXPIRIES_COLLECTION)
+        .await
+        .expect("Failed to create message_expiries collection.");
 
     db.create_collection("mls_key_packages")
         .await
@@ -1358,6 +1381,14 @@ pub async fn create_database(db: &MongoDb) {
     })
     .await
     .expect("Failed to create passkeys indexes.");
+
+    // The same spec the message_expiries migration block builds
+    db.run_command(doc! {
+        "createIndexes": MESSAGE_EXPIRIES_COLLECTION,
+        "indexes": message_expiries_indexes()
+    })
+    .await
+    .expect("Failed to create message_expiries indexes.");
 
     db.run_command(doc! {
         "createIndexes": "calendar_events",

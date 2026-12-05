@@ -1,6 +1,9 @@
 use std::{collections::HashMap, sync::Arc, time::Duration};
 
-use crate::utils::{call_push_ttl, is_protected, CallPushTtl, Consumer, PROTECTED_PUSH_TITLE};
+use crate::utils::{
+    call_push_ttl, is_content_hidden, push_still_wanted, CallPushTtl, Consumer,
+    PROTECTED_PUSH_TITLE,
+};
 use anyhow::{bail, Result};
 use async_trait::async_trait;
 use fcm_v1::{
@@ -73,8 +76,9 @@ pub enum NotificationData {
         author: String,
         author_name: String,
     },
-    /// A protected-channel message (S8-O4): the routing ids and the generic
-    /// title and body. Same type as `Message`, so clients route it the same
+    /// A protected-channel message (S8-O4) or a timed one: the routing ids
+    /// and the generic title and body. Same type as `Message`, so clients
+    /// route it the same
     ProtectedMessage {
         message: String,
         channel: String,
@@ -273,7 +277,7 @@ pub(crate) async fn notification_data(kind: PayloadKind) -> Result<Option<Notifi
             image: alert.icon,
         },
 
-        PayloadKind::MessageNotification(alert) if is_protected(&alert) => {
+        PayloadKind::MessageNotification(alert) if is_content_hidden(&alert) => {
             NotificationData::ProtectedMessage {
                 message: alert.message.id,
                 channel: alert.message.channel,
@@ -375,6 +379,11 @@ impl Consumer for FcmOutboundConsumer {
             Some(CallPushTtl::Secs(secs)) => Some(secs),
             None => None,
         };
+
+        // A timed message that is gone or whose time is up is not sent
+        if !push_still_wanted(&self.db, &payload.notification).await {
+            return Ok(());
+        }
 
         let Some(data) = notification_data(payload.notification).await? else {
             bail!("FCM cannot handle badge updates and they should not be sent here.");
@@ -822,6 +831,31 @@ mod tests {
             fixtures::notification(true),
             fixtures::encrypted_on_unflagged_channel(),
         ] {
+            let data = sent(alert).await;
+            fixtures::assert_carries_nothing_forbidden(
+                "fcm",
+                &serde_json::to_string(&data).unwrap(),
+            );
+
+            let expected: HashMap<String, Value> = [
+                ("type", "push.message"),
+                ("message", MESSAGE_ID),
+                ("channel", CHANNEL_ID),
+                ("author_name", PROTECTED_PUSH_TITLE),
+                ("body", PROTECTED_PUSH_BODY),
+            ]
+            .into_iter()
+            .map(|(k, v)| (k.to_string(), Value::String(v.to_string())))
+            .collect();
+            assert_eq!(data, expected);
+        }
+    }
+
+    /// A timed message goes out exactly like a protected one: the generic
+    /// title and body and the routing ids, nothing else
+    #[tokio::test]
+    async fn fcm_timed_message_carries_only_routing_ids() {
+        for alert in fixtures::timed() {
             let data = sent(alert).await;
             fixtures::assert_carries_nothing_forbidden(
                 "fcm",

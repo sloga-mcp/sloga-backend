@@ -248,14 +248,15 @@ async fn authorize(
     Ok((device_id, access))
 }
 
-/// Step 5b (upload only): a file is part of a send, so the caller needs
-/// `SendMessage`, computed as the send route computes it. It runs after
-/// steps 3 to 5, so a caller without access still gets the 404.
-async fn require_send_message(db: &Database, user: &User, channel: &Channel) -> Result<()> {
+/// Step 5b (upload only): a file is part of a send with files, so the
+/// caller needs `SendMessage` and `UploadFiles`, computed as the send route
+/// computes them and refused in its order. It runs after steps 3 to 5, so a
+/// caller without access still gets the 404.
+async fn require_send_with_files(db: &Database, user: &User, channel: &Channel) -> Result<()> {
     let mut query = DatabasePermissionQuery::new(db, user).channel(channel);
-    calculate_channel_permissions(&mut query)
-        .await
-        .throw_if_lacking_channel_permission(ChannelPermission::SendMessage)
+    let permissions = calculate_channel_permissions(&mut query).await;
+    permissions.throw_if_lacking_channel_permission(ChannelPermission::SendMessage)?;
+    permissions.throw_if_lacking_channel_permission(ChannelPermission::UploadFiles)
 }
 
 /// Step 6: files need an entitlement that allows text traffic (Active or
@@ -447,7 +448,7 @@ async fn upload(
     let (device_id, access) = authorize(db, user, session, channel_id).await?;
 
     // 5b
-    require_send_message(db, user, &access.channel).await?;
+    require_send_with_files(db, user, &access.channel).await?;
 
     // 6, 6b
     let entitlement = db.fetch_channel_entitlement(access.channel.id()).await?;
@@ -755,6 +756,66 @@ fn user_egress_budget(channel_budget: i64, share_pct: u8) -> Result<i64> {
         .map_err(|_| create_error!(InternalError))
 }
 
+/// What one fetch asks of the egress counters
+struct EgressTerms {
+    window: EgressWindow,
+    bytes: i64,
+    user_budget: i64,
+    expires_at: Timestamp,
+}
+
+/// The terms of a fetch of `bytes` at `now_secs`, the same for the check
+/// and for the charge
+fn egress_terms(
+    bytes: u64,
+    now_secs: i64,
+    budget: i64,
+    user_share_pct: u8,
+) -> Result<EgressTerms> {
+    let window = egress_window(now_secs).ok_or_else(|| create_error!(InternalError))?;
+    let bytes = i64::try_from(bytes).map_err(|_| create_error!(InternalError))?;
+    let expires_at = Timestamp::UNIX_EPOCH
+        .checked_add(Duration::seconds(window.expires_at_secs))
+        .ok_or_else(|| create_error!(InternalError))?;
+    let user_budget = user_egress_budget(budget, user_share_pct)?;
+
+    Ok(EgressTerms {
+        window,
+        bytes,
+        user_budget,
+        expires_at,
+    })
+}
+
+/// Fetch step 7b, first half: whether `bytes` still fit under the caller's
+/// share and under the channel's budget. Asked before the store, so a
+/// caller over either costs no store call. It counts nothing and its answer
+/// can be old; `charge_channel_egress` decides. The refusal is the charge's.
+async fn check_channel_egress(
+    db: &Database,
+    channel_id: &str,
+    user_id: &str,
+    bytes: u64,
+    now_secs: i64,
+    budget: i64,
+    user_share_pct: u8,
+) -> Result<()> {
+    let terms = egress_terms(bytes, now_secs, budget, user_share_pct)?;
+
+    egress_verdict(
+        db.protected_channel_egress_fits_for_user(
+            channel_id,
+            user_id,
+            terms.window.day,
+            terms.bytes,
+            terms.user_budget,
+            budget,
+        )
+        .await,
+        terms.window.retry_after,
+    )
+}
+
 /// Fetch step 7b: count `bytes` against the caller's share of the channel's
 /// daily budget, then against the budget itself. Both refusals are the
 /// same 429, and a refused caller leaves the channel's counter as it was.
@@ -767,25 +828,20 @@ async fn charge_channel_egress(
     budget: i64,
     user_share_pct: u8,
 ) -> Result<()> {
-    let window = egress_window(now_secs).ok_or_else(|| create_error!(InternalError))?;
-    let bytes = i64::try_from(bytes).map_err(|_| create_error!(InternalError))?;
-    let expires_at = Timestamp::UNIX_EPOCH
-        .checked_add(Duration::seconds(window.expires_at_secs))
-        .ok_or_else(|| create_error!(InternalError))?;
-    let user_budget = user_egress_budget(budget, user_share_pct)?;
+    let terms = egress_terms(bytes, now_secs, budget, user_share_pct)?;
 
     egress_verdict(
         db.add_protected_channel_egress_for_user(
             channel_id,
             user_id,
-            window.day,
-            bytes,
-            user_budget,
+            terms.window.day,
+            terms.bytes,
+            terms.user_budget,
             budget,
-            expires_at,
+            terms.expires_at,
         )
         .await,
-        window.retry_after,
+        terms.window.retry_after,
     )
 }
 
@@ -799,9 +855,10 @@ fn blob_response() -> axum::http::response::Builder {
         .header(header::ACCEPT_RANGES, "bytes")
 }
 
-/// Fetch steps 7b and 8: open the object at the row's path, charge the
-/// bytes this response serves, then stream them. A `HEAD` and a 416 serve
-/// nothing, are charged nothing and never reach the store.
+/// Fetch steps 7b and 8: ask whether the bytes this response serves still
+/// fit the budget, open the object at the row's path, charge the bytes, then
+/// stream them. A `HEAD` and a 416 serve nothing, are neither checked nor
+/// charged and never reach the store.
 async fn serve_blob(
     db: &Database,
     blob: &ProtectedChannelBlob,
@@ -839,6 +896,19 @@ async fn serve_blob(
         return report_internal_error!(builder.body(Body::empty()));
     }
 
+    // 7b. The budget is asked before the store: a caller over it is refused
+    // here and costs no store call. Nothing is counted yet.
+    check_channel_egress(
+        db,
+        &blob.channel_id,
+        user_id,
+        length,
+        now_secs,
+        settings.egress_bytes_per_day,
+        settings.egress_user_share_pct,
+    )
+    .await?;
+
     // 8. The object comes before the charge. A row without one is a miss
     // like any other, and a store that fails is a 500; neither is charged.
     if !object_exists_in_s3(&blob.bucket_id, &blob.path).await? {
@@ -850,7 +920,8 @@ async fn serve_blob(
         fetch_stream_from_s3(&blob.bucket_id, &blob.path).await?
     };
 
-    // 7b. Charged before the first byte and never refunded
+    // 7b. Charged before the first byte and never refunded. The one atomic
+    // add decides: a fetch that passed the check above can still lose here.
     charge_channel_egress(
         db,
         &blob.channel_id,
@@ -2893,6 +2964,81 @@ pub(crate) mod tests {
         );
     }
 
+    /// An upload is a send with files: it needs `UploadFiles` as the send
+    /// gate does for `blob_ids`, answered after `SendMessage` and before the
+    /// tank, and never instead of the 404
+    #[tokio::test]
+    async fn upload_needs_upload_files() {
+        let denied = (
+            403,
+            serde_json::json!({ "type": "MissingPermission", "permission": "UploadFiles" }),
+        );
+        let deny = |permissions: i64| {
+            channel(
+                CHANNEL,
+                true,
+                Some(OverrideField {
+                    a: 0,
+                    d: permissions,
+                }),
+            )
+        };
+
+        let case = world().await;
+        case.put_row(blob_row("attached", CHANNEL, ProtectedBlobState::Attached))
+            .await;
+        reference!(case.db).channels.lock().await.insert(
+            CHANNEL.to_string(),
+            deny(ChannelPermission::UploadFiles as i64),
+        );
+        let refusal = refused(case.upload(Some("5"), unread_body().await).await);
+        match &refusal.error_type {
+            ErrorType::MissingPermission { permission } => assert_eq!(permission, "UploadFiles"),
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(wire(refusal).await, denied);
+        // Nothing was reserved
+        assert_eq!(case.rows().await.len(), 1);
+        assert_eq!(case.storage().await, (0, 0));
+
+        // The fetch is not held to it: it gets as far as its Range check
+        let response = case
+            .fetch("attached", false, Some("bytes=100-"))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 416);
+
+        // It answers before the frozen stage, as `SendMessage` does
+        case.set_state(Some(ChannelEntitlementState::Frozen)).await;
+        assert_eq!(
+            wire(refused(case.upload(Some("5"), unread_body().await).await)).await,
+            denied
+        );
+        case.set_state(Some(ChannelEntitlementState::Active)).await;
+
+        // Without both, `SendMessage` answers first, as in the send route
+        reference!(case.db).channels.lock().await.insert(
+            CHANNEL.to_string(),
+            deny(ChannelPermission::UploadFiles as i64 | ChannelPermission::SendMessage as i64),
+        );
+        match kind(case.upload(Some("5"), unread_body().await).await) {
+            ErrorType::MissingPermission { permission } => assert_eq!(permission, "SendMessage"),
+            other => panic!("{other:?}"),
+        }
+
+        // Without a seat it is the 404, never the permission
+        reference!(case.db).channels.lock().await.insert(
+            CHANNEL.to_string(),
+            deny(ChannelPermission::UploadFiles as i64),
+        );
+        reference!(case.db).channel_seats.lock().await.clear();
+        assert_eq!(
+            wire(refused(case.upload(Some("5"), unread_body().await).await)).await,
+            wire(not_found()).await
+        );
+        assert_eq!(case.rows().await.len(), 1);
+    }
+
     #[tokio::test]
     async fn lost_signer_refuses_the_upload_not_the_fetch() {
         let case = world().await;
@@ -3368,6 +3514,92 @@ pub(crate) mod tests {
         assert_eq!(response.status(), 416);
         assert_eq!(world.egress().await, 0);
         assert_eq!(world.user_egress(MEMBER).await, 0);
+    }
+
+    /// The budget is asked before the store. Over it, a row with no object
+    /// and a row whose bucket only answers errors both get the 429, never
+    /// the store's 404 or 500, and nothing is counted. What still fits goes
+    /// on to the store and gets its answer.
+    #[tokio::test]
+    async fn over_budget_fetch_is_refused_before_the_store() {
+        ensure_bucket().await;
+        let world = world().await;
+
+        // Nothing was ever stored at this path
+        let missing = ulid::Ulid::new().to_string();
+        world
+            .put_row(blob_row(&missing, CHANNEL, ProtectedBlobState::Attached))
+            .await;
+        assert!(!object_exists(&world.row(&missing).await.unwrap()).await);
+        // An invalid bucket name: the store answers 400 to any call
+        let broken = ulid::Ulid::new().to_string();
+        let mut row = blob_row(&broken, CHANNEL, ProtectedBlobState::Attached);
+        row.bucket_id = "ab".to_string();
+        assert!(
+            revolt_files::object_exists_in_s3(&row.bucket_id, &row.path)
+                .await
+                .is_err(),
+            "the setup needs a store error"
+        );
+        world.put_row(row).await;
+
+        // 50 bytes are left of the day's 10 000; the rows are 100 long
+        charge_channel_egress(&world.db, CHANNEL, MEMBER, 9_950, NOW_SECS, 10_000, 100)
+            .await
+            .unwrap();
+
+        for id in [&missing, &broken] {
+            let refusal = refused(world.fetch(id, false, None).await);
+            match &refusal.error_type {
+                ErrorType::InSlowmode { retry_after } => assert_eq!(*retry_after, 32_155),
+                other => panic!("{id}: {other:?}"),
+            }
+            assert_eq!(wire(refusal).await.0, 429, "{id}");
+            assert!(matches!(
+                kind(world.fetch(id, false, Some("bytes=0-50")).await),
+                ErrorType::InSlowmode { .. }
+            ));
+        }
+        assert_eq!(world.egress().await, 9_950);
+        assert_eq!(world.user_egress(MEMBER).await, 9_950);
+
+        // Ten bytes still fit: these fetches reach the store
+        assert!(matches!(
+            kind(world.fetch(&missing, false, Some("bytes=0-9")).await),
+            ErrorType::NotFound
+        ));
+        assert!(matches!(
+            kind(world.fetch(&broken, false, Some("bytes=0-9")).await),
+            ErrorType::InternalError
+        ));
+        // HEAD and 416 stay free and are not held to the budget
+        let response = world.fetch(&missing, true, None).await.unwrap();
+        assert_eq!(response.status(), 200);
+        let response = world
+            .fetch(&missing, false, Some("bytes=100-"))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 416);
+        assert_eq!(world.egress().await, 9_950);
+        assert_eq!(world.user_egress(MEMBER).await, 9_950);
+
+        // The member's own share refuses the same way, the channel's
+        // budget far from spent
+        let shared = Settings {
+            egress_bytes_per_day: 1_000_000,
+            egress_user_share_pct: 1,
+            ..settings()
+        };
+        let refusal = refused(
+            world
+                .fetch_as(&world.user, &world.session, &broken, None, &shared)
+                .await,
+        );
+        assert!(
+            matches!(refusal.error_type, ErrorType::InSlowmode { .. }),
+            "{refusal:?}"
+        );
+        assert_eq!(world.user_egress(MEMBER).await, 9_950);
     }
 
     #[tokio::test]

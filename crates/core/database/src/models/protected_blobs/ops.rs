@@ -4,7 +4,8 @@ use iso8601_timestamp::Timestamp;
 use revolt_result::Result;
 
 use crate::{
-    ProtectedBlobDeletedReason, ProtectedBlobState, ProtectedChannelBlob, ProtectedChannelStorage,
+    Channel, ChannelEntitlement, Message, ProtectedBlobDeletedReason, ProtectedBlobState,
+    ProtectedChannelBlob, ProtectedChannelStorage, ServerLegalHold,
 };
 
 // Crate-visible so a send or a message delete can run the claim and the
@@ -16,6 +17,17 @@ pub(crate) mod reference;
 /// How many times a recount tries its version compare-and-set before it
 /// gives up until the next tick
 pub(super) const RECOUNT_ATTEMPTS: u32 = 3;
+
+/// What a recount did to a channel's counters
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProtectedRecount {
+    /// They were right, or there was nothing to count and no document
+    Unchanged,
+    /// They were wrong, or missing, and are written from the rows
+    Healed,
+    /// Every attempt lost its compare-and-set: nothing was written
+    GaveUp,
+}
 
 /// The most rows one Mongo transaction of a bulk mark moves
 #[cfg(feature = "mongodb")]
@@ -47,6 +59,10 @@ pub(super) fn mark_page() -> u32 {
 /// page: on Mongo they move at most `MARK_PAGE` rows per transaction, so a
 /// channel with any number of files can be marked. An error part way leaves
 /// the earlier pages done, and calling again moves the rest.
+///
+/// A bulk mark moves a stored row whatever its other fields hold. On Mongo
+/// a row whose channel or size cannot be read is marked like the others and
+/// releases nothing: the counters keep its bytes until the next recount.
 ///
 /// Rows with `held` set (legal hold, S9) are never moved, swept or listed
 /// for the reconciler.
@@ -198,9 +214,15 @@ pub trait AbstractProtectedChannelBlobs: Sync + Send {
 
     /// Recompute `used` / `reserved` of `channel_id` from its live rows and
     /// write them with a compare-and-set on the `version` read first. Tries
-    /// `RECOUNT_ATTEMPTS` times, then gives up quietly (`Ok`) until the
-    /// next tick.
-    async fn recount_protected_storage(&self, channel_id: &str) -> Result<()>;
+    /// `RECOUNT_ATTEMPTS` times, then gives up until the next tick and says
+    /// so (`ProtectedRecount::GaveUp`). A change is logged with the old and
+    /// the new counters (`PROTECTED_STORAGE_RECOUNT_HEALED`).
+    ///
+    /// On Mongo a storage document with a counter that is not an integer,
+    /// which no typed read decodes, is rewritten here as well: `used` and
+    /// `reserved` from the rows, `version` and `extra_bytes` kept where they
+    /// are integers, else 1 and 0.
+    async fn recount_protected_storage(&self, channel_id: &str) -> Result<ProtectedRecount>;
 
     /// Up to `limit` ids of the channels that have a storage document,
     /// ascending, strictly after `after_id` (the last id of the previous
@@ -285,6 +307,53 @@ pub trait AbstractProtectedChannelBlobs: Sync + Send {
         channel_budget: i64,
         expires_at: Timestamp,
     ) -> Result<bool>;
+
+    /// Whether `add_protected_channel_egress_for_user` with these arguments
+    /// would add right now: `bytes` fit under both budgets on top of what
+    /// the two counters hold. It reads and writes nothing; a counter that is
+    /// not stored yet counts as zero. The answer can be old by the time of
+    /// the add, which alone decides.
+    ///
+    /// The same arguments are `InvalidOperation` as for
+    /// `add_protected_channel_egress`.
+    async fn protected_channel_egress_fits_for_user(
+        &self,
+        channel_id: &str,
+        user_id: &str,
+        day: i32,
+        bytes: i64,
+        user_budget: i64,
+        channel_budget: i64,
+    ) -> Result<bool>;
+
+    /// `fetch_protected_blob` for the reconciler's sweep, which destroys an
+    /// object on its answer. Like the four reads below it answers as the
+    /// plain read of its name does; on Mongo it goes to the primary with
+    /// read concern `majority`, whatever the connection string says, so it
+    /// is never served by a secondary that lags.
+    async fn fetch_protected_blob_majority(
+        &self,
+        channel_id: &str,
+        id: &str,
+    ) -> Result<ProtectedChannelBlob>;
+
+    /// `fetch_message` for the reconciler's anti-join
+    async fn fetch_message_majority(&self, id: &str) -> Result<Message>;
+
+    /// `fetch_channel` for the reconciler's anti-join
+    async fn fetch_channel_majority(&self, id: &str) -> Result<Channel>;
+
+    /// `fetch_channel_entitlement` for the reconciler's anti-join
+    async fn fetch_channel_entitlement_majority(
+        &self,
+        channel_id: &str,
+    ) -> Result<Option<ChannelEntitlement>>;
+
+    /// `fetch_server_legal_hold` for the reconciler's sweep
+    async fn fetch_server_legal_hold_majority(
+        &self,
+        server_id: &str,
+    ) -> Result<Option<ServerLegalHold>>;
 }
 
 /// A timestamp at the precision the rows are stored with. Both drivers
@@ -489,6 +558,27 @@ pub(super) fn check_egress(day: i32, bytes: i64) -> Result<()> {
 /// Whether `bytes` on an empty counter stays within `budget`
 pub(super) fn egress_fits(budget: i64, bytes: i64) -> bool {
     budget.checked_sub(bytes).is_some_and(|room| room >= 0)
+}
+
+/// Whether `bytes` on a counter that holds `so_far` stays within `budget`
+pub(super) fn egress_fits_after(so_far: i64, bytes: i64, budget: i64) -> bool {
+    so_far
+        .checked_add(bytes)
+        .is_some_and(|total| total <= budget)
+}
+
+/// The log line of a recount that changed a channel's counters
+pub(super) fn log_recount_healed(channel_id: &str, before: Option<(i64, i64)>, after: Release) {
+    let before = match before {
+        Some((used, reserved)) => format!("used={used} reserved={reserved}"),
+        None => "no document".to_string(),
+    };
+    log::warn!(
+        "PROTECTED_STORAGE_RECOUNT_HEALED channel={channel_id} before: {before}; now: used={} \
+         reserved={}",
+        after.used,
+        after.reserved
+    );
 }
 
 /// Validate a claim's id list: no repeats. Returns the ids as a set.
