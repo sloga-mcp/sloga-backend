@@ -213,6 +213,21 @@ impl<'a> RatelimitResolver<Request<'a>> for DeltaRatelimits {
                         return ("follow", Some(id));
                     }
 
+                    // Message status (PUT …/delivered/<message>, GET
+                    // …/status): the delivered report is sent by every app
+                    // after each burst of incoming DM messages and on
+                    // reconnect, and the status read each time a DM opens.
+                    // One counter per channel for both, so a chatty DM
+                    // neither spends nor is starved by the plain channels
+                    // bucket that its acks use. Outside the POST-only block
+                    // below, which neither method reaches.
+                    if matches!(
+                        (extra, request.method()),
+                        (Some("delivered"), Method::Put) | (Some("status"), Method::Get)
+                    ) {
+                        return ("dm_status", Some(id));
+                    }
+
                     if request.method() == Method::Post {
                         // Component clicks wake a bot per call — bounded
                         // separately from plain messaging. (Segment index
@@ -620,6 +635,12 @@ impl<'a> RatelimitResolver<Request<'a>> for DeltaRatelimits {
             // Storage meter: once per opened meter or picked file, and after
             // a refusal. 10 is ample for a person.
             "protected_storage" => 10,
+            // Message status, per channel: the app sends one delivered report
+            // per burst (1.5 s trailing) and reads the status when the DM
+            // opens, so 20 per window is several times a fast conversation.
+            // Each accepted report can publish one event to the other person,
+            // so this also caps that fan-out.
+            "dm_status" => 20,
             // Offer + respond are deliberate, user-paced actions.
             "remote_control_offer" => 2,
             // "Ask for a turn": user-paced, and request spam at a streamer
@@ -1058,6 +1079,44 @@ mod tests {
             channels.headers().get_one("X-RateLimit-Remaining"),
             Some("14")
         );
+    }
+
+    /// The message status routes share one `dm_status` counter per channel
+    /// (limit 20), and the ack next to them stays on `channels`.
+    ///
+    /// Control: the `dm_status` arm removed.
+    #[test]
+    fn message_status_routes_have_their_own_bucket() {
+        use revolt_ratelimits::ratelimiter::RatelimitResolver;
+
+        let client = channels_client();
+        for prefix in ["", "/0.8"] {
+            let delivered = format!("{prefix}/channels/01CHN/delivered/01MSG");
+            let status = format!("{prefix}/channels/01CHN/status");
+            let ack = format!("{prefix}/channels/01CHN/ack/01MSG");
+            assert_eq!(
+                DeltaRatelimits.resolve_bucket(&*client.put(delivered.as_str())),
+                ("dm_status", Some("01CHN")),
+                "{delivered}"
+            );
+            assert_eq!(
+                DeltaRatelimits.resolve_bucket(&*client.get(status.as_str())),
+                ("dm_status", Some("01CHN")),
+                "{status}"
+            );
+            assert_eq!(
+                DeltaRatelimits.resolve_bucket(&*client.put(ack.as_str())),
+                ("channels", Some("01CHN")),
+                "{ack}"
+            );
+            // Other methods on the same paths are not status traffic
+            assert_eq!(
+                DeltaRatelimits.resolve_bucket(&*client.delete(delivered.as_str())),
+                ("channels", Some("01CHN")),
+                "DELETE {delivered}"
+            );
+        }
+        assert_eq!(DeltaRatelimits.resolve_bucket_limit("dm_status"), 20);
     }
 
     #[test]

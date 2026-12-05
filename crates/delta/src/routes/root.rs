@@ -498,6 +498,11 @@ pub struct RevoltFeatures {
     /// sent; a reader that finds it missing must treat it as true
     #[serde(default = "revolt_config::default_ios_call_e2ee")]
     pub ios_call_e2ee: bool,
+    /// Whether this server keeps message status (delivered / opened marks)
+    /// in 1:1 direct messages: the `features.message_status` kill switch,
+    /// off by default. A reader that finds it missing must treat it as
+    /// false and offer nothing
+    pub message_status: bool,
     /// Whether this server is invite only
     pub invite_only: bool,
     /// File server service configuration
@@ -721,6 +726,7 @@ pub fn root_config(config: Settings, passkeys_usable: bool) -> RevoltConfig {
             // plumbing, not a mirror of an existing pattern.
             remote_control: config.features.remote_control,
             ios_call_e2ee: config.features.ios_call_e2ee,
+            message_status: config.features.message_status,
             invite_only: config.api.registration.invite_only,
             autumn: Feature {
                 enabled: !config.hosts.autumn.is_empty(),
@@ -1157,6 +1163,25 @@ mod test {
             "advert: {advert:?}"
         );
         assert_eq!(advert["ios"].as_bool(), Some(ios), "advert: {advert:?}");
+    }
+
+    /// The message status advert is the kill switch's value: on in the test
+    /// config, off when the setting is off.
+    ///
+    /// Control: the advert hard-coded to true.
+    #[test]
+    fn root_advertises_message_status() {
+        crate::util::test::rt().block_on(async {
+            let config = revolt_config::config().await;
+            assert!(config.features.message_status, "on in Revolt.test.toml");
+            let body = serde_json::to_value(super::root_config(config.clone(), false)).unwrap();
+            assert_eq!(body["features"]["message_status"], serde_json::json!(true));
+
+            let mut off = config;
+            off.features.message_status = false;
+            let body = serde_json::to_value(super::root_config(off, false)).unwrap();
+            assert_eq!(body["features"]["message_status"], serde_json::json!(false));
+        })
     }
 
     /// The test config sets neither S4 key on (and names no `ios` at all),

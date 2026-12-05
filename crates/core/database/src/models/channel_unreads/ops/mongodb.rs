@@ -177,6 +177,57 @@ impl AbstractChannelUnreads for MongoDb {
         Ok(())
     }
 
+    /// Move the message status pointers forward; see the trait.
+    ///
+    /// One `$max` upsert, so two writers racing each other can only ever
+    /// leave the greater value, and the other fields of the row are never
+    /// touched. The gone-channel check runs after the write, as for the
+    /// other writes (see `discard_unreads_if_channel_gone`).
+    async fn advance_dm_status(
+        &self,
+        channel_id: &str,
+        user_id: &str,
+        delivered: Option<&str>,
+        opened: Option<&str>,
+    ) -> Result<Option<ChannelUnread>> {
+        let (delivered, opened) = super::dm_status_targets(delivered, opened);
+
+        let mut max = Document::new();
+        if let Some(delivered) = delivered {
+            max.insert("delivered_to", delivered);
+        }
+        if let Some(opened) = opened {
+            max.insert("opened_to", opened);
+        }
+
+        let unread = if max.is_empty() {
+            self.fetch_unread(user_id, channel_id).await?
+        } else {
+            self.col::<ChannelUnread>(COL)
+                .find_one_and_update(
+                    doc! {
+                        "_id.channel": channel_id,
+                        "_id.user": user_id,
+                    },
+                    doc! { "$max": max },
+                )
+                .with_options(
+                    FindOneAndUpdateOptions::builder()
+                        .upsert(true)
+                        .return_document(ReturnDocument::After)
+                        .build(),
+                )
+                .await
+                .map_err(|_| create_database_error!("find_one_and_update", COL))?
+        };
+
+        if self.discard_unreads_if_channel_gone(channel_id).await? {
+            return Ok(None);
+        }
+
+        Ok(unread)
+    }
+
     /// Add a mention.
     async fn add_mention_to_unread<'a>(
         &self,

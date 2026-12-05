@@ -1760,6 +1760,7 @@ impl crate::User {
                 label: badge.label,
             }),
             profile_visibility: None,
+            privacy: None,
             relationship,
             relationship_note,
             id: self.id,
@@ -1851,6 +1852,7 @@ impl crate::User {
                 label: badge.label,
             }),
             profile_visibility: None,
+            privacy: None,
             relationship,
             relationship_note,
             id: self.id,
@@ -1898,6 +1900,7 @@ impl crate::User {
                 label: badge.label,
             }),
             profile_visibility: None,
+            privacy: None,
             relationship: RelationshipStatus::None, // events client will populate this from cache
             relationship_note: None,
             id: self.id,
@@ -1953,6 +1956,7 @@ impl crate::User {
                 label: badge.label,
             }),
             profile_visibility: self.profile_visibility.map(Into::into),
+            privacy: self.privacy.map(Into::into),
             relationship: RelationshipStatus::User,
             relationship_note: None,
             id: self.id,
@@ -1981,6 +1985,7 @@ impl From<User> for crate::User {
             status: value.status.map(Into::into),
             profile: None,
             profile_visibility: value.profile_visibility.map(Into::into),
+            privacy: value.privacy.map(Into::into),
             connections: None,
             flags: Some(value.flags as i32),
             privileged: value.privileged,
@@ -2036,6 +2041,7 @@ impl From<crate::PartialUser> for PartialUser {
                 label: badge.label,
             }),
             profile_visibility: None,
+            privacy: None,
             relationship: None,
             relationship_note: None,
             online: None,
@@ -2104,6 +2110,22 @@ impl From<crate::RelationshipStatus> for RelationshipStatus {
             crate::RelationshipStatus::Incoming => RelationshipStatus::Incoming,
             crate::RelationshipStatus::Blocked => RelationshipStatus::Blocked,
             crate::RelationshipStatus::BlockedOther => RelationshipStatus::BlockedOther,
+        }
+    }
+}
+
+impl From<crate::UserPrivacy> for UserPrivacy {
+    fn from(value: crate::UserPrivacy) -> Self {
+        UserPrivacy {
+            message_status: value.message_status,
+        }
+    }
+}
+
+impl From<UserPrivacy> for crate::UserPrivacy {
+    fn from(value: UserPrivacy) -> Self {
+        crate::UserPrivacy {
+            message_status: value.message_status,
         }
     }
 }

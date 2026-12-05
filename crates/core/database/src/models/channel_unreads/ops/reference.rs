@@ -39,6 +39,8 @@ impl AbstractChannelUnreads for ReferenceDb {
                     id: key.clone(),
                     last_id: Some(message_id.to_string()),
                     mentions: None,
+                    delivered_to: None,
+                    opened_to: None,
                 },
             );
         }
@@ -56,6 +58,58 @@ impl AbstractChannelUnreads for ReferenceDb {
         }
 
         Ok(())
+    }
+
+    /// Move the message status pointers forward; see the trait.
+    async fn advance_dm_status(
+        &self,
+        channel_id: &str,
+        user_id: &str,
+        delivered: Option<&str>,
+        opened: Option<&str>,
+    ) -> Result<Option<ChannelUnread>> {
+        let (delivered, opened) = super::dm_status_targets(delivered, opened);
+
+        // Same lock order and deleted-channel check as acknowledge_message.
+        let channels = self.channels.lock().await;
+        let mut unreads = self.channel_unreads.lock().await;
+        if !channels.contains_key(channel_id) {
+            unreads.retain(|key, _| key.channel != channel_id);
+            warn!("Channel {channel_id} is gone; discarded its unread rows");
+            return Ok(None);
+        }
+
+        let key = ChannelCompositeKey {
+            channel: channel_id.to_string(),
+            user: user_id.to_string(),
+        };
+
+        // Nothing to write: report the row as it is, creating none
+        if delivered.is_none() && opened.is_none() {
+            return Ok(unreads.get(&key).cloned());
+        }
+
+        let unread = unreads.entry(key.clone()).or_insert_with(|| ChannelUnread {
+            id: key,
+            last_id: None,
+            mentions: None,
+            delivered_to: None,
+            opened_to: None,
+        });
+
+        // `$max` semantics: the stored value stays unless the new one is
+        // greater, and a missing one is set
+        fn raise(stored: &mut Option<String>, new: Option<&str>) {
+            if let Some(new) = new {
+                if stored.as_deref().map_or(true, |stored| new > stored) {
+                    *stored = Some(new.to_string());
+                }
+            }
+        }
+        raise(&mut unread.delivered_to, delivered);
+        raise(&mut unread.opened_to, opened);
+
+        Ok(Some(unread.clone()))
     }
 
     /// Add a mention.
@@ -88,6 +142,8 @@ impl AbstractChannelUnreads for ReferenceDb {
                     id: key,
                     last_id: None,
                     mentions: Some(message_ids.to_vec()),
+                    delivered_to: None,
+                    opened_to: None,
                 },
             );
         }
@@ -126,6 +182,8 @@ impl AbstractChannelUnreads for ReferenceDb {
                         id: key,
                         last_id: None,
                         mentions: Some(message_ids.to_vec()),
+                        delivered_to: None,
+                        opened_to: None,
                     },
                 );
             }

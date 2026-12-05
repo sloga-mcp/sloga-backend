@@ -472,6 +472,15 @@ screen_leg = false
 # delta refuses new idle claims (PUT /channels/{id}/afk_idle answers
 # InvalidOperation) and the crond sweep moves nobody.
 afk_auto_move = true
+# Message status (Sent / Delivered / Opened marks) in 1:1 direct messages,
+# advertised to clients as features.message_status on GET /. Ships OFF (the
+# field's serde default is false as well). Turn it on in Revolt.overrides.toml
+# under an explicit [features] header, or REVOLT__FEATURES__MESSAGE_STATUS=true,
+# and RESTART delta. Off, PUT /channels/{id}/delivered/{message} and
+# GET /channels/{id}/status refuse (FeatureDisabled, 400), the ack route writes
+# no status pointer, and no ChannelStatus event is sent. Pointers already
+# stored stay, unread by anyone, until the flag comes back on.
+message_status = false
 # Encrypted calls on iOS (ios-call-e2ee phase 2, D14), advertised to clients
 # as features.ios_call_e2ee on GET /. ON by default (the field's serde default
 # is true as well, so a config without this line also reads ON). This is the

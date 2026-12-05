@@ -38,6 +38,22 @@ auto_derived!(
         pub attachments: bool,
     }
 
+    /// Message status in a 1:1 direct message, as the session user sees it
+    /// (`GET /channels/{id}/status`)
+    pub struct ChannelStatus {
+        /// Whether message status is on between the two people: both have it
+        /// on, neither is a bot, neither blocked the other, and the server
+        /// has the feature on
+        pub enabled: bool,
+        /// Newest message id the other person's apps received; only sent
+        /// while enabled
+        #[cfg_attr(feature = "serde", serde(skip_serializing_if = "Option::is_none"))]
+        pub delivered_to: Option<String>,
+        /// Newest message id the other person opened; only sent while enabled
+        #[cfg_attr(feature = "serde", serde(skip_serializing_if = "Option::is_none"))]
+        pub opened_to: Option<String>,
+    }
+
     /// Composite primary key consisting of channel and user id
     #[derive(Hash)]
     pub struct ChannelCompositeKey {

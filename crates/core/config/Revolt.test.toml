@@ -14,6 +14,8 @@ password = "rabbitpass"
 webhooks_enabled = true
 e2ee_enabled = true
 media_e2ee_enabled = true
+# Message status on for the route tests (flag-off tests pass the flag)
+message_status = true
 events_enabled = true
 remote_control = true
 screen_leg = true

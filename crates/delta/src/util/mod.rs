@@ -1,5 +1,6 @@
 pub mod boosts;
 pub mod dice;
+pub mod dm_status;
 pub mod email_code;
 pub mod interactions;
 pub mod passkey;
