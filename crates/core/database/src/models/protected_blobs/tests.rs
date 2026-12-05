@@ -7,7 +7,7 @@ use revolt_result::ErrorType;
 
 use crate::{
     Channel, Database, EncryptedPayload, Message, ProtectedBlobDeletedReason, ProtectedBlobState,
-    ProtectedChannelBlob, ProtectedChannelStorage,
+    ProtectedChannelBlob, ProtectedChannelStorage, ProtectedRecount, ServerLegalHold,
 };
 
 const CHANNEL: &str = "01PROTCHANNEL000000000000A";
@@ -2844,7 +2844,10 @@ async fn listings_are_served_in_index_order() {
 async fn recount_heals_the_counters() {
     database_test!(|db| async move {
         // No rows, no document: nothing written
-        db.recount_protected_storage(CHANNEL).await.unwrap();
+        assert_eq!(
+            db.recount_protected_storage(CHANNEL).await.unwrap(),
+            ProtectedRecount::Unchanged
+        );
         assert_eq!(
             db.fetch_protected_storage(CHANNEL).await.unwrap(),
             ProtectedChannelStorage::empty(CHANNEL)
@@ -2865,13 +2868,19 @@ async fn recount_heals_the_counters() {
         // A corrupted counter is healed and the version bumped
         corrupt_storage(&db, CHANNEL, Some(9_999)).await;
         let before = db.fetch_protected_storage(CHANNEL).await.unwrap();
-        db.recount_protected_storage(CHANNEL).await.unwrap();
+        assert_eq!(
+            db.recount_protected_storage(CHANNEL).await.unwrap(),
+            ProtectedRecount::Healed
+        );
         let storage = db.fetch_protected_storage(CHANNEL).await.unwrap();
         assert_eq!((storage.used, storage.reserved), (100, 50));
         assert_eq!(storage.version, before.version + 1);
 
-        // Already right: no write
-        db.recount_protected_storage(CHANNEL).await.unwrap();
+        // Already right: no write, and it says so
+        assert_eq!(
+            db.recount_protected_storage(CHANNEL).await.unwrap(),
+            ProtectedRecount::Unchanged
+        );
         assert_eq!(db.fetch_protected_storage(CHANNEL).await.unwrap(), storage);
 
         // A missing document reads as zeros and is recreated by the recount
@@ -2880,7 +2889,10 @@ async fn recount_heals_the_counters() {
             db.fetch_protected_storage(CHANNEL).await.unwrap(),
             ProtectedChannelStorage::empty(CHANNEL)
         );
-        db.recount_protected_storage(CHANNEL).await.unwrap();
+        assert_eq!(
+            db.recount_protected_storage(CHANNEL).await.unwrap(),
+            ProtectedRecount::Healed
+        );
         let storage = db.fetch_protected_storage(CHANNEL).await.unwrap();
         assert_eq!(
             (storage.used, storage.reserved, storage.version),
@@ -2918,15 +2930,16 @@ async fn recount_loses_to_a_concurrent_reservation() {
                 })
             })
         };
-        with_recount_hook(hook, db.recount_protected_storage(CHANNEL))
+        let recounted = with_recount_hook(hook, db.recount_protected_storage(CHANNEL))
             .await
             .unwrap();
+        assert_eq!(recounted, ProtectedRecount::Healed);
         assert_eq!(calls.load(Ordering::SeqCst), 2);
         let storage = db.fetch_protected_storage(CHANNEL).await.unwrap();
         assert_eq!((storage.used, storage.reserved), (100, 25));
 
-        // A reservation in every window: the recount gives up quietly
-        // after three attempts and never overwrites the counters
+        // A reservation in every window: the recount gives up after three
+        // attempts, says so, and never overwrites the counters
         corrupt_storage(&db, CHANNEL, Some(9_999)).await;
         let calls = Arc::new(AtomicUsize::new(0));
         let hook: Hook = {
@@ -2947,15 +2960,19 @@ async fn recount_loses_to_a_concurrent_reservation() {
                 })
             })
         };
-        with_recount_hook(hook, db.recount_protected_storage(CHANNEL))
+        let recounted = with_recount_hook(hook, db.recount_protected_storage(CHANNEL))
             .await
             .unwrap();
+        assert_eq!(recounted, ProtectedRecount::GaveUp);
         assert_eq!(calls.load(Ordering::SeqCst), 3);
         let storage = db.fetch_protected_storage(CHANNEL).await.unwrap();
         assert_eq!((storage.used, storage.reserved), (9_999, 28));
 
         // Left alone, the next tick heals it
-        db.recount_protected_storage(CHANNEL).await.unwrap();
+        assert_eq!(
+            db.recount_protected_storage(CHANNEL).await.unwrap(),
+            ProtectedRecount::Healed
+        );
         let storage = db.fetch_protected_storage(CHANNEL).await.unwrap();
         assert_eq!((storage.used, storage.reserved), (100, 28));
     });
@@ -3646,5 +3663,417 @@ async fn user_egress_refuses_what_the_channel_method_refuses() {
             1_000
         );
         assert_eq!(egress_row(&db, CHANNEL, DAY).await.unwrap().0, 1_000);
+    });
+}
+
+/// Mongo: a bulk mark moves the rows it cannot decode with the others, by
+/// message and by channel, page after page. Such a row releases nothing:
+/// its bytes stay in the counters until the recount.
+#[cfg(feature = "mongodb")]
+#[tokio::test]
+async fn a_bulk_mark_moves_rows_that_do_not_decode() {
+    database_test!(|db| async move {
+        let Database::MongoDb(mongo) = &db else {
+            eprintln!("NOTE a_bulk_mark_moves_rows_that_do_not_decode: Mongo only");
+            return;
+        };
+        let blobs = mongo.col::<bson::Document>("protected_channel_blobs");
+        let spoil = |id: String, change: bson::Document| {
+            let blobs = blobs.clone();
+            async move {
+                let spoiled = blobs
+                    .update_one(doc! { "_id": &id }, change)
+                    .await
+                    .unwrap();
+                assert_eq!(spoiled.modified_count, 1, "{id}");
+            }
+        };
+        let assert_marked = |ids: Vec<String>, reason: &'static str| {
+            let blobs = blobs.clone();
+            async move {
+                for id in ids {
+                    let row = blobs.find_one(doc! { "_id": &id }).await.unwrap().unwrap();
+                    assert_eq!(row.get_str("state").ok(), Some("Deleted"), "{row:?}");
+                    assert_eq!(row.get_str("deleted_reason").ok(), Some(reason), "{row:?}");
+                }
+            }
+        };
+
+        // One message: a good row, three that do not say what they hold and
+        // one that is broken elsewhere; and a message that is not named
+        let good = attached(&db, blob(CHANNEL, USER_A, DEVICE_1, 1), "01MSGBAD").await;
+        let bad_size = attached(&db, blob(CHANNEL, USER_A, DEVICE_1, 2), "01MSGBAD").await;
+        let no_size = attached(&db, blob(CHANNEL, USER_A, DEVICE_1, 4), "01MSGBAD").await;
+        let no_channel = attached(&db, blob(CHANNEL, USER_A, DEVICE_1, 8), "01MSGBAD").await;
+        let no_path = attached(&db, blob(CHANNEL, USER_A, DEVICE_1, 16), "01MSGBAD").await;
+        let kept = attached(&db, blob(CHANNEL, USER_A, DEVICE_1, 32), "01MSGKEPT").await;
+        spoil(bad_size.clone(), doc! { "$set": { "size": "ten" } }).await;
+        spoil(no_size.clone(), doc! { "$unset": { "size": "" } }).await;
+        spoil(no_channel.clone(), doc! { "$set": { "channel_id": 5_i32 } }).await;
+        spoil(no_path.clone(), doc! { "$unset": { "path": "" } }).await;
+        assert_eq!(
+            db.fetch_protected_storage(CHANNEL).await.unwrap().used,
+            63
+        );
+
+        let moved = with_mark_page(
+            2,
+            db.mark_protected_blobs_deleted_for_messages(
+                &["01MSGBAD".to_string()],
+                ProtectedBlobDeletedReason::MessageGone,
+            ),
+        )
+        .await
+        .expect("a row that does not decode must not fail the mark");
+        assert_eq!(moved, 5);
+        assert_marked(
+            vec![
+                good.clone(),
+                bad_size.clone(),
+                no_size.clone(),
+                no_channel.clone(),
+                no_path.clone(),
+            ],
+            "MessageGone",
+        )
+        .await;
+        assert_eq!(
+            state_of(&db, CHANNEL, &kept).await.state,
+            ProtectedBlobState::Attached
+        );
+        // The two rows that say what they hold are released, the three
+        // others are not
+        let storage = db.fetch_protected_storage(CHANNEL).await.unwrap();
+        assert_eq!((storage.used, storage.reserved), (63 - 1 - 16, 0));
+        // Again: nothing left to move
+        let again = db
+            .mark_protected_blobs_deleted_for_messages(
+                &["01MSGBAD".to_string()],
+                ProtectedBlobDeletedReason::MessageGone,
+            )
+            .await
+            .unwrap();
+        assert_eq!(again, 0);
+        // The recount takes the rest out
+        assert_eq!(
+            db.recount_protected_storage(CHANNEL).await.unwrap(),
+            ProtectedRecount::Healed
+        );
+        let storage = db.fetch_protected_storage(CHANNEL).await.unwrap();
+        assert_eq!((storage.used, storage.reserved), (32, 0));
+
+        // The channel mark, as a channel delete and a purge run it
+        let fine = uploaded(&db, blob(OTHER_CHANNEL, USER_A, DEVICE_1, 1)).await;
+        let broken = uploaded(&db, blob(OTHER_CHANNEL, USER_A, DEVICE_1, 2)).await;
+        spoil(broken.clone(), doc! { "$set": { "size": -7_i64 } }).await;
+        let moved = db
+            .mark_protected_blobs_deleted_for_channel(
+                OTHER_CHANNEL,
+                ProtectedBlobDeletedReason::Purged,
+            )
+            .await
+            .expect("a row that does not decode must not fail the mark");
+        assert_eq!(moved, 2);
+        assert_marked(vec![fine, broken], "Purged").await;
+        let storage = db.fetch_protected_storage(OTHER_CHANNEL).await.unwrap();
+        assert_eq!((storage.used, storage.reserved), (2, 0));
+        db.recount_protected_storage(OTHER_CHANNEL).await.unwrap();
+        let storage = db.fetch_protected_storage(OTHER_CHANNEL).await.unwrap();
+        assert_eq!((storage.used, storage.reserved), (0, 0));
+    });
+}
+
+/// Mongo: a storage document with a counter that is not an integer, which
+/// no typed read decodes, is rewritten by the recount from the rows
+#[cfg(feature = "mongodb")]
+#[tokio::test]
+async fn recount_repairs_a_storage_document_that_does_not_decode() {
+    database_test!(|db| async move {
+        let Database::MongoDb(mongo) = &db else {
+            eprintln!("NOTE recount_repairs_a_storage_document_that_does_not_decode: Mongo only");
+            return;
+        };
+        uploaded(&db, blob(CHANNEL, USER_A, DEVICE_1, 100)).await;
+        reserved(&db, blob(CHANNEL, USER_A, DEVICE_1, 50)).await;
+        let storage = mongo.col::<bson::Document>("protected_channel_storage");
+
+        // What is spoiled, and the `extra_bytes` the repair leaves
+        let spoils = [
+            (doc! { "$set": { "used": "many" } }, 7),
+            (doc! { "$set": { "reserved": 1.5_f64 } }, 7),
+            (doc! { "$set": { "version": "three" } }, 7),
+            (doc! { "$set": { "extra_bytes": bson::Bson::Null } }, 0),
+        ];
+        for (spoil, extra_bytes) in spoils {
+            set_storage_field(&db, CHANNEL, "extra_bytes", 7).await;
+            storage
+                .update_one(doc! { "_id": CHANNEL }, spoil.clone())
+                .await
+                .unwrap();
+            assert!(
+                db.fetch_protected_storage(CHANNEL).await.is_err(),
+                "{spoil:?}: the setup needs a document that does not decode"
+            );
+
+            assert_eq!(
+                db.recount_protected_storage(CHANNEL)
+                    .await
+                    .expect("the recount must repair the document"),
+                ProtectedRecount::Healed,
+                "{spoil:?}"
+            );
+            let healed = db.fetch_protected_storage(CHANNEL).await.unwrap();
+            assert_eq!(
+                (healed.used, healed.reserved, healed.extra_bytes),
+                (100, 50, extra_bytes),
+                "{spoil:?}"
+            );
+            assert!(healed.version >= 1, "{spoil:?}");
+            assert_eq!(
+                db.recount_protected_storage(CHANNEL).await.unwrap(),
+                ProtectedRecount::Unchanged
+            );
+        }
+
+        // A document without a version is healed too, not passed over
+        storage
+            .update_one(
+                doc! { "_id": CHANNEL },
+                doc! { "$unset": { "version": "" }, "$set": { "used": 9_999_i64 } },
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            db.recount_protected_storage(CHANNEL).await.unwrap(),
+            ProtectedRecount::Healed
+        );
+        let healed = db.fetch_protected_storage(CHANNEL).await.unwrap();
+        assert_eq!((healed.used, healed.reserved, healed.version), (100, 50, 1));
+
+        // Reservations pass again
+        db.insert_protected_blob_reserved(&blob(CHANNEL, USER_B, DEVICE_1, 1), LOTS, 100)
+            .await
+            .unwrap();
+    });
+}
+
+/// The reconciler's reads answer as the plain reads do, on both drivers
+#[tokio::test]
+async fn the_reconcilers_reads_answer_as_the_plain_reads() {
+    database_test!(|db| async move {
+        protected_channel(&db).await;
+        let id = uploaded(&db, blob(CHANNEL, USER_A, DEVICE_1, 10)).await;
+        let message = files_message(&[&id]);
+        db.insert_message(&message).await.unwrap();
+        let not_found =
+            |error: revolt_result::Error| matches!(error.error_type, ErrorType::NotFound);
+
+        assert_eq!(
+            db.fetch_protected_blob_majority(CHANNEL, &id).await.unwrap(),
+            db.fetch_protected_blob(CHANNEL, &id).await.unwrap()
+        );
+        assert!(not_found(
+            db.fetch_protected_blob_majority(OTHER_CHANNEL, &id)
+                .await
+                .unwrap_err()
+        ));
+        assert!(not_found(
+            db.fetch_protected_blob_majority(CHANNEL, "01NONE")
+                .await
+                .unwrap_err()
+        ));
+
+        assert_eq!(
+            db.fetch_message_majority(&message.id).await.unwrap(),
+            db.fetch_message(&message.id).await.unwrap()
+        );
+        assert!(not_found(
+            db.fetch_message_majority("01NONE").await.unwrap_err()
+        ));
+
+        assert_eq!(
+            db.fetch_channel_majority(CHANNEL).await.unwrap(),
+            db.fetch_channel(CHANNEL).await.unwrap()
+        );
+        assert!(not_found(
+            db.fetch_channel_majority(OTHER_CHANNEL).await.unwrap_err()
+        ));
+
+        assert!(db
+            .fetch_channel_entitlement_majority(CHANNEL)
+            .await
+            .unwrap()
+            .is_none());
+
+        assert!(db
+            .fetch_server_legal_hold_majority(SERVER)
+            .await
+            .unwrap()
+            .is_none());
+        let hold = ServerLegalHold {
+            id: SERVER.to_string(),
+            set_at: Timestamp::now_utc(),
+            set_by: USER_B.to_string(),
+            note: None,
+        };
+        db.set_server_legal_hold(&hold).await.unwrap();
+        assert_eq!(
+            db.fetch_server_legal_hold_majority(SERVER).await.unwrap(),
+            db.fetch_server_legal_hold(SERVER).await.unwrap()
+        );
+        assert!(db
+            .fetch_server_legal_hold_majority(SERVER)
+            .await
+            .unwrap()
+            .is_some());
+    });
+}
+
+/// Mongo: each of the reconciler's reads reaches the server with read
+/// concern `majority`, and the plain read of the same collection without
+/// one. Read back from the database profiler, so it is the command as sent.
+#[cfg(feature = "mongodb")]
+#[tokio::test]
+async fn the_reconcilers_reads_are_sent_with_read_concern_majority() {
+    database_test!(|db| async move {
+        let Database::MongoDb(mongo) = &db else {
+            eprintln!(
+                "NOTE the_reconcilers_reads_are_sent_with_read_concern_majority: Mongo only"
+            );
+            return;
+        };
+        protected_channel(&db).await;
+        let id = uploaded(&db, blob(CHANNEL, USER_A, DEVICE_1, 10)).await;
+
+        let database = mongo.db();
+        let profile = |level: i32| database.run_command(doc! { "profile": level });
+        profile(2).await.expect("profiler on");
+        let pinned = (
+            db.fetch_protected_blob_majority(CHANNEL, &id).await.is_ok(),
+            db.fetch_message_majority("01NONE").await.is_err(),
+            db.fetch_channel_majority(CHANNEL).await.is_ok(),
+            db.fetch_channel_entitlement_majority(CHANNEL).await.is_ok(),
+            db.fetch_server_legal_hold_majority(SERVER).await.is_ok(),
+        );
+        let plain = (
+            db.fetch_protected_blob(CHANNEL, &id).await.is_ok(),
+            db.fetch_message("01NONE").await.is_err(),
+            db.fetch_channel(CHANNEL).await.is_ok(),
+            db.fetch_channel_entitlement(CHANNEL).await.is_ok(),
+            db.fetch_server_legal_hold(SERVER).await.is_ok(),
+        );
+        profile(0).await.expect("profiler off");
+        assert_eq!(pinned, (true, true, true, true, true));
+        assert_eq!(plain, (true, true, true, true, true));
+
+        let recorded = stored_documents(mongo, "system.profile").await;
+        for collection in [
+            "protected_channel_blobs",
+            "messages",
+            "channels",
+            "channel_entitlements",
+            "server_legal_holds",
+        ] {
+            let levels: Vec<Option<&str>> = recorded
+                .iter()
+                .filter_map(|entry| entry.get_document("command").ok())
+                .filter(|command| command.get_str("find").ok() == Some(collection))
+                .map(|command| {
+                    command
+                        .get_document("readConcern")
+                        .ok()
+                        .and_then(|concern| concern.get_str("level").ok())
+                })
+                .collect();
+            assert_eq!(levels.len(), 2, "{collection}: {recorded:?}");
+            assert_eq!(
+                levels
+                    .iter()
+                    .filter(|level| **level == Some("majority"))
+                    .count(),
+                1,
+                "{collection}: {levels:?}"
+            );
+        }
+    });
+}
+
+/// The fit check answers what the add would, on both counters, and writes
+/// nothing
+#[tokio::test]
+async fn the_egress_fit_check_answers_as_the_add_and_writes_nothing() {
+    database_test!(|db| async move {
+        let expires = later(3 * 86_400);
+
+        // No counter yet: only the budgets decide, and none is created
+        for (bytes, fits) in [(1_000, true), (1_001, false)] {
+            let answer = db
+                .protected_channel_egress_fits_for_user(CHANNEL, USER_A, DAY, bytes, 1_000, 1_000)
+                .await
+                .unwrap();
+            assert_eq!(answer, fits, "{bytes}");
+        }
+        assert_eq!(egress_count(&db).await, 0);
+
+        assert!(db
+            .add_protected_channel_egress_for_user(CHANNEL, USER_A, DAY, 600, 1_000, 1_000, expires)
+            .await
+            .unwrap());
+
+        // (user, day, bytes, user budget, channel budget, fits)
+        let cases = [
+            // The channel's counter
+            (USER_A, DAY, 400, 1_000, 1_000, true),
+            (USER_A, DAY, 401, 1_000, 1_000, false),
+            (USER_B, DAY, 400, 1_000, 1_000, true),
+            (USER_B, DAY, 401, 1_000, 1_000, false),
+            // The user's own
+            (USER_A, DAY, 50, 650, 10_000, true),
+            (USER_A, DAY, 51, 650, 10_000, false),
+            (USER_B, DAY, 650, 650, 10_000, true),
+            // Bytes that never fit, and a total that overflows
+            (USER_B, DAY, 1, 0, 10_000, false),
+            (USER_B, DAY, 1, 10_000, -1, false),
+            (USER_A, DAY, i64::MAX, i64::MAX, i64::MAX, false),
+            // Another day starts empty
+            (USER_A, NEXT_DAY, 1_000, 1_000, 1_000, true),
+        ];
+        for (user_id, day, bytes, user_budget, channel_budget, fits) in cases {
+            let answer = db
+                .protected_channel_egress_fits_for_user(
+                    CHANNEL,
+                    user_id,
+                    day,
+                    bytes,
+                    user_budget,
+                    channel_budget,
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                answer, fits,
+                "{user_id} {day} {bytes} {user_budget} {channel_budget}"
+            );
+        }
+
+        // Not positive bytes, not a yyyymmdd day, as for the add
+        for (day, bytes) in [(DAY, 0), (DAY, -1), (2026_13_01, 1), (1, 1)] {
+            let error = db
+                .protected_channel_egress_fits_for_user(CHANNEL, USER_A, day, bytes, 1_000, 1_000)
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(error.error_type, ErrorType::InvalidOperation),
+                "{day} {bytes}"
+            );
+        }
+
+        // Nothing was written by any of it
+        assert_eq!(egress_count(&db).await, 2);
+        assert_eq!(
+            user_egress_row(&db, CHANNEL, USER_A, DAY).await.unwrap().0,
+            600
+        );
+        assert_eq!(egress_row(&db, CHANNEL, DAY).await.unwrap().0, 600);
     });
 }

@@ -1,6 +1,6 @@
 use crate::{
-    AppendMessage, Channel, FieldsMessage, Message, MessageQuery, MessageTimePeriod,
-    PartialMessage, ProtectedReadView, ReferenceDb,
+    AbstractProtectedChannelBlobs, AppendMessage, Channel, FieldsMessage, Message, MessageQuery,
+    MessageTimePeriod, PartialMessage, ProtectedBlobDeletedReason, ProtectedReadView, ReferenceDb,
 };
 use indexmap::IndexSet;
 use revolt_models::v0::{MessageSort, UNREAD_COUNT_CAP};
@@ -472,6 +472,7 @@ impl AbstractMessages for ReferenceDb {
         let threshold_ulid = Ulid::from_datetime(since).to_string();
         let mut deleted_messages: HashMap<String, Vec<String>> = HashMap::new();
         let mut attachment_ids: Vec<String> = Vec::new();
+        let mut with_blobs: Vec<String> = Vec::new();
 
         let messages = self.messages.lock().await;
 
@@ -487,6 +488,9 @@ impl AbstractMessages for ReferenceDb {
                     for attachment in attachments {
                         attachment_ids.push(attachment.id.clone());
                     }
+                }
+                if message.blob_ids.is_some() {
+                    with_blobs.push(id.clone());
                 }
 
                 deleted_messages
@@ -515,15 +519,49 @@ impl AbstractMessages for ReferenceDb {
             should_keep
         });
 
+        // Protected files are marked once their messages are gone. No map
+        // is held here: the mark takes the blob maps itself.
+        if let Err(error) = self
+            .mark_protected_blobs_deleted_for_messages(
+                &with_blobs,
+                ProtectedBlobDeletedReason::MessageGone,
+            )
+            .await
+        {
+            revolt_config::capture_internal_error!(error);
+        }
+
         Ok(deleted_messages)
     }
 
     async fn delete_messages_by_user(&self, user_id: &str) -> Result<()> {
-        let mut messages = self.messages.lock().await;
-
-        messages.retain(|_, message| message.author != user_id);
+        // The messages that carry protected files, read before they go
+        let with_blobs: Vec<String> = {
+            let messages = self.messages.lock().await;
+            messages
+                .values()
+                .filter(|message| message.author == user_id && message.blob_ids.is_some())
+                .map(|message| message.id.clone())
+                .collect()
+        };
+        {
+            let mut messages = self.messages.lock().await;
+            messages.retain(|_, message| message.author != user_id);
+        }
 
         // TODO: remove attachments as well
+
+        // Protected files are marked once their messages are gone. The mark
+        // takes the blob maps itself, so `messages` is let go for it.
+        if let Err(error) = self
+            .mark_protected_blobs_deleted_for_messages(
+                &with_blobs,
+                ProtectedBlobDeletedReason::MessageGone,
+            )
+            .await
+        {
+            revolt_config::capture_internal_error!(error);
+        }
 
         Ok(())
     }
