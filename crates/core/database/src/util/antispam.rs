@@ -623,6 +623,13 @@ pub async fn dm_send_allowed(
 //   guard, so the copy-paste detector stays live. Its reports are
 //   de-duplicated by their own key instead.
 // - Only recipients with at least one queued envelope are passed in.
+// - A control send (`POST /e2ee/messages/control`: a receipt, a delete) is
+//   counted like any other send, but it is never a reply: it writes nothing
+//   into the recipients' reply memory. Receipts go out automatically, so a
+//   receipt taken as a write would let every stranger who got a fan-out
+//   answer it without typing a word, and its author would never be counted.
+//   Friends and co-members are dropped for controls exactly as for any send,
+//   and the DM pause (in the route) applies to controls unchanged.
 // - `e2ee_fanout_pause` defaults to false (D14: report only at first).
 // - The keys are bucketed (`antispam:e2ee:in:{user}:{day}`,
 //   `antispam:e2ee:out:{author}:{hour}`), each bucket with a fixed expiry, so
@@ -836,6 +843,8 @@ async fn without_staff<'a>(db: &Database, ids: &[&'a str]) -> Result<Vec<&'a str
 /// - The send is a write to each of them: the author goes into their
 ///   `antispam:e2ee:in:{stranger}:{day}` (two commands each). That is how a
 ///   reply answers their fan-out: their candidate filter and re-check read it.
+///   Not for a `control` send (`POST /e2ee/messages/control`): a receipt or a
+///   delete is not a reply, and is counted below without being one.
 /// - Unless the author is staff, or holds a DM guard that cannot re-arm yet,
 ///   each stranger who has not written to the author (encrypted within the
 ///   reply memory, or in plaintext in their DM) and is not staff goes into
@@ -858,6 +867,7 @@ pub async fn observe_e2ee_fanout(
     cfg: &AntispamFeatures,
     author: &User,
     recipient_ids: &HashSet<String>,
+    control: bool,
 ) {
     if !cfg.e2ee_fanout_active() || author.bot.is_some() {
         return;
@@ -873,7 +883,7 @@ pub async fn observe_e2ee_fanout(
         return;
     }
 
-    if let Err(failure) = observe_fanout(db, cfg, author, &recipients, now_ms()).await {
+    if let Err(failure) = observe_fanout(db, cfg, author, &recipients, now_ms(), control).await {
         match failure {
             ObserveFailure::Redis(err) => warn!(
                 "Anti-spam E2EE fan-out observation skipped, Redis failed: {:?}",
@@ -893,6 +903,7 @@ async fn observe_fanout(
     author: &User,
     recipients: &[&str],
     now: i64,
+    control: bool,
 ) -> std::result::Result<(), ObserveFailure> {
     // Friends and co-members are never recorded, in either direction
     let non_friends: Vec<&str> = recipients
@@ -927,22 +938,25 @@ async fn observe_fanout(
     // reply). Two commands per stranger. MULTI because a SADD that landed
     // without its EXPIREAT (a connection lost mid-pipeline) would leave a
     // bucket that never expires; it adds two commands per send, not per
-    // stranger.
-    let mut pipeline = Pipeline::new();
-    pipeline.atomic();
-    for stranger in &strangers {
-        let their_in_key = e2ee_fanout_in_key(stranger, day);
-        pipeline
-            .cmd("SADD")
-            .arg(&their_in_key)
-            .arg(&author.id)
-            .ignore()
-            .cmd("EXPIREAT")
-            .arg(&their_in_key)
-            .arg(spans.in_expire_at(day))
-            .ignore();
+    // stranger. A control send is not a write to them (see the deviations
+    // above): it is counted below, never remembered as a reply.
+    if !control {
+        let mut pipeline = Pipeline::new();
+        pipeline.atomic();
+        for stranger in &strangers {
+            let their_in_key = e2ee_fanout_in_key(stranger, day);
+            pipeline
+                .cmd("SADD")
+                .arg(&their_in_key)
+                .arg(&author.id)
+                .ignore()
+                .cmd("EXPIREAT")
+                .arg(&their_in_key)
+                .arg(spans.in_expire_at(day))
+                .ignore();
+        }
+        let _: () = pipeline.query_async(&mut *conn).await?;
     }
-    let _: () = pipeline.query_async(&mut *conn).await?;
 
     // Staff are never counted, and an author whose guard cannot re-arm yet is
     // not counted again (the bookkeeping above still runs for both)
@@ -2134,7 +2148,19 @@ mod tests {
     /// One `POST /e2ee/messages` from `author` to `recipients`, observed
     async fn fan_out(db: &Database, cfg: &AntispamFeatures, author: &User, recipients: &[String]) {
         let recipient_ids: HashSet<String> = recipients.iter().cloned().collect();
-        observe_e2ee_fanout(db, cfg, author, &recipient_ids).await;
+        observe_e2ee_fanout(db, cfg, author, &recipient_ids, false).await;
+    }
+
+    /// One `POST /e2ee/messages/control` (a receipt, a delete) from `author`
+    /// to `recipients`, observed
+    async fn fan_out_control(
+        db: &Database,
+        cfg: &AntispamFeatures,
+        author: &User,
+        recipients: &[String],
+    ) {
+        let recipient_ids: HashSet<String> = recipients.iter().cloned().collect();
+        observe_e2ee_fanout(db, cfg, author, &recipient_ids, true).await;
     }
 
     /// The same at a chosen instant, through the inner observer
@@ -2146,7 +2172,7 @@ mod tests {
         now: i64,
     ) {
         let recipients: Vec<&str> = recipients.iter().map(String::as_str).collect();
-        if observe_fanout(db, cfg, author, &recipients, now)
+        if observe_fanout(db, cfg, author, &recipients, now, false)
             .await
             .is_err()
         {
@@ -2776,6 +2802,93 @@ mod tests {
         })
     }
 
+    /// Slice 3 (audit A-M3): a control send (a receipt, a delete) counts
+    /// every stranger it reaches, exactly as an ordinary send does, and drops
+    /// only friends and shared-group co-members, the pause rule's own
+    /// exemption. It is never remembered as a write to anyone. Requires Redis
+    /// (local default URI).
+    ///
+    /// Control: skip the observer for control sends (the strangers are not
+    /// counted), or drop the `!control` guard (the strangers get the author
+    /// in their reply memory).
+    #[test]
+    fn e2ee_fanout_control_counts_strangers_not_friends_or_co_members() {
+        rt().block_on(async {
+            let db = Database::Reference(Default::default());
+            let cfg = fanout_on();
+
+            let friend = Ulid::new().to_string();
+            let author = user(&[&friend]);
+            db.insert_user(&author).await.unwrap();
+
+            let co_member = Ulid::new().to_string();
+            group_with(&db, &author.id, std::slice::from_ref(&co_member)).await;
+
+            let peers = strangers(2);
+            let mut recipients = peers.clone();
+            recipients.extend([friend.clone(), co_member.clone()]);
+            fan_out_control(&db, &cfg, &author, &recipients).await;
+
+            let counted = out_members(&author.id, now_ms()).await;
+            assert_eq!(
+                counted,
+                peers.iter().cloned().collect::<HashSet<_>>(),
+                "every stranger counts, friend and co-member do not"
+            );
+            for peer in peers.iter().chain([&friend, &co_member]) {
+                assert!(
+                    !in_contains(peer, &author.id).await,
+                    "a control is not a write to {peer}"
+                );
+            }
+        })
+    }
+
+    /// Slice 3: receipts go out on their own, so a stranger's receipt must
+    /// not answer the fan-out it acknowledges. A new account writes to four
+    /// strangers, each of them sends it a control (as their apps do once the
+    /// message arrives), and a fifth stranger still flags it; none of the
+    /// four is in its reply memory, and none of them is counted for
+    /// acknowledging a message they were sent. Requires Redis (local default
+    /// URI).
+    ///
+    /// Control: drop the `!control` guard in `observe_fanout`; the four
+    /// receipts become replies and the author is never flagged.
+    #[test]
+    fn e2ee_fanout_a_control_is_never_a_reply() {
+        rt().block_on(async {
+            let db = Database::Reference(Default::default());
+            let cfg = fanout_pausing();
+            let author = stored_user_aged(&db, 0).await;
+
+            let peers = strangers(4);
+            fan_out(&db, &cfg, &author, &peers).await;
+            assert_eq!(out_count(&author.id).await, 4);
+
+            for peer in &peers {
+                let recipient = User {
+                    id: peer.clone(),
+                    ..user(&[])
+                };
+                fan_out_control(&db, &cfg, &recipient, std::slice::from_ref(&author.id)).await;
+                assert!(
+                    !in_contains(&author.id, peer).await,
+                    "a receipt is not a reply"
+                );
+                assert_eq!(
+                    out_count(peer).await,
+                    0,
+                    "acknowledging a message they were sent is not fan-out"
+                );
+            }
+            assert_not_flagged(&db, &author, "four strangers are below five").await;
+
+            fan_out(&db, &cfg, &author, &strangers(1)).await;
+            let guard = fanout_guard(&db, &author, "the receipts answered nothing").await;
+            assert_eq!(guard.recipients, 5);
+        })
+    }
+
     /// Requires Redis (local default URI), to prove nothing was written
     #[test]
     fn e2ee_fanout_disabled_by_default_writes_nothing() {
@@ -3105,7 +3218,7 @@ mod tests {
             .collect();
         assert_eq!(
             signature,
-            "pubasyncfnobserve_e2ee_fanout(db:&Database,cfg:&AntispamFeatures,author:&User,recipient_ids:&HashSet<String>,)"
+            "pubasyncfnobserve_e2ee_fanout(db:&Database,cfg:&AntispamFeatures,author:&User,recipient_ids:&HashSet<String>,control:bool,)"
         );
 
         // Code only: the comments above describe what is NOT read

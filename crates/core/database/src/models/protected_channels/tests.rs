@@ -3403,6 +3403,7 @@ async fn squat(db: &Database, group_id: &str, call_channel: &str) {
         removed: vec![],
         rejoin_intents: vec![],
         removed_reasons: vec![],
+        control: false,
     }])
     .await
     .unwrap();

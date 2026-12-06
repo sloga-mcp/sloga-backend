@@ -11,7 +11,10 @@ use revolt_result::{create_error, Result};
 use rocket::{serde::json::Json, State};
 use ulid::Ulid;
 
-use super::{MAX_CIPHERTEXT_LENGTH, MAX_ENVELOPES_PER_REQUEST, MAX_QUEUE_DEPTH};
+use super::{
+    MAX_CIPHERTEXT_LENGTH, MAX_CONTROL_CIPHERTEXT_LENGTH, MAX_ENVELOPES_PER_REQUEST,
+    MAX_QUEUE_DEPTH,
+};
 
 /// # Send E2EE Messages
 ///
@@ -34,6 +37,45 @@ pub async fn send_messages(
     user: User,
     session: Session,
     data: Json<v0::DataSendE2EEMessages>,
+) -> Result<Json<v0::ResponseSendE2EEMessages>> {
+    relay(db, amqp, user, session, data, false).await
+}
+
+/// # Send E2EE Control Messages
+///
+/// Submit encrypted control envelopes (message status receipts, delete for
+/// everyone) for relay. The body, the checks and the delivery are those of
+/// `POST /e2ee/messages`, with these differences only: no push notification
+/// is sent to offline recipients, no referral activity is counted, the
+/// request has its own rate limit, and each ciphertext is capped far below
+/// the general limit. Every envelope is delivered with `control: true`.
+///
+/// Control-ness comes from this path alone; nothing in the body sets it. It
+/// is a server-side hint, never authenticated: the recipient decides what an
+/// envelope is from its ciphertext. The anti-spam checks apply as to any
+/// send: a paused sender reaches only friends and shared-group co-members,
+/// and every other recipient is counted by the fan-out signal.
+#[openapi(tag = "E2EE")]
+#[post("/messages/control", data = "<data>")]
+pub async fn send_control_messages(
+    db: &State<Database>,
+    amqp: &State<AMQP>,
+    user: User,
+    session: Session,
+    data: Json<v0::DataSendE2EEMessages>,
+) -> Result<Json<v0::ResponseSendE2EEMessages>> {
+    relay(db, amqp, user, session, data, true).await
+}
+
+/// Both routes. `control` is set by the route that was called, never from
+/// the request body.
+async fn relay(
+    db: &State<Database>,
+    amqp: &State<AMQP>,
+    user: User,
+    session: Session,
+    data: Json<v0::DataSendE2EEMessages>,
+    control: bool,
 ) -> Result<Json<v0::ResponseSendE2EEMessages>> {
     super::require_e2ee_enabled().await?;
 
@@ -58,6 +100,17 @@ pub async fn send_messages(
     if data.envelopes.iter().any(|envelope| {
         envelope.ciphertext.is_empty() || envelope.ciphertext.len() > MAX_CIPHERTEXT_LENGTH
     }) {
+        return Err(create_error!(PayloadTooLarge));
+    }
+
+    // A control is small (see the cap). Refused whole, before anything is
+    // read or queued, like any other oversize envelope
+    if control
+        && data
+            .envelopes
+            .iter()
+            .any(|envelope| envelope.ciphertext.len() > MAX_CONTROL_CIPHERTEXT_LENGTH)
+    {
         return Err(create_error!(PayloadTooLarge));
     }
 
@@ -202,6 +255,8 @@ pub async fn send_messages(
             removed: vec![],
             rejoin_intents: vec![],
             removed_reasons: vec![],
+            // From the route, never from the payload
+            control,
         };
 
         receipts.push(v0::E2EEDeliveryReceipt {
@@ -236,7 +291,8 @@ pub async fn send_messages(
     // or delays the send. It gets the sender and the delivered recipient ids
     // only (the sender's own devices are not in the set), never an envelope,
     // its ciphertext or its size. Off unless `e2ee_fanout_enabled` (and
-    // `dm_dupe_enabled`): then nothing is cloned or spawned.
+    // `dm_dupe_enabled`): then nothing is cloned or spawned. A control send
+    // is observed too: its strangers count, but it is never taken as a reply.
     if reached_other_user {
         let antispam_config = revolt_config::config().await.features.antispam;
         if antispam_config.e2ee_fanout_active() {
@@ -248,6 +304,7 @@ pub async fn send_messages(
                     &antispam_config,
                     &user,
                     &delivered_recipient_ids,
+                    control,
                 )
                 .await;
             });
@@ -263,8 +320,10 @@ pub async fn send_messages(
             .await;
 
         // Push notification with no preview — "New message" only. Offline
-        // recipients only; own devices are not notified about own sends.
-        if recipient_user_id != user.id
+        // recipients only; own devices are not notified about own sends. A
+        // control (a receipt, a delete) never buzzes anyone.
+        if !control
+            && recipient_user_id != user.id
             && notified.insert(recipient_user_id.clone())
             && !revolt_presence::is_online(&recipient_user_id).await
         {
@@ -281,7 +340,8 @@ pub async fn send_messages(
         }
     }
 
-    if reached_other_user {
+    // A control is not a message the sender wrote
+    if reached_other_user && !control {
         Referral::record_activity(db, &user, ReferralActivity::Message).await;
     }
 

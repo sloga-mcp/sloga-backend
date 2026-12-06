@@ -617,6 +617,7 @@ async fn queue_depth_cap_reports_queue_full_case() {
             removed: vec![],
             rejoin_intents: vec![],
             removed_reasons: vec![],
+            control: false,
         })
         .collect();
     harness.db.insert_e2ee_envelopes(&envelopes).await.unwrap();
@@ -763,6 +764,7 @@ async fn queue_depth_cap_holds_within_a_single_request_case() {
             removed: vec![],
             rejoin_intents: vec![],
             removed_reasons: vec![],
+            control: false,
         })
         .collect();
     harness.db.insert_e2ee_envelopes(&envelopes).await.unwrap();
@@ -2002,8 +2004,9 @@ fn e2ee_pause_gate_reads_no_envelope_content() {
     assert!(gate_start < insert, "refused before anything is queued");
 
     // The fan-out signal: called exactly once, after the queue insert, for a
-    // send that reached another user, with the route's own `user` and the
-    // ids of the other users that got a queued envelope, and nothing else
+    // send that reached another user, with the route's own `user`, the ids
+    // of the other users that got a queued envelope and whether the route
+    // was the control one (never read from the body), and nothing else
     assert_eq!(code.matches("antispam::observe_").count(), 1, "{code}");
     assert_eq!(code.matches("observe_e2ee_fanout").count(), 1, "{code}");
     let delivered_set = statement_at(
@@ -2016,7 +2019,7 @@ fn e2ee_pause_gate_reads_no_envelope_content() {
     let user_clone = statement_at(&code, "letuser=user.clone();");
     let observe = statement_at(
         &code,
-        "antispam::observe_e2ee_fanout(&db,&antispam_config,&user,&delivered_recipient_ids,).await;",
+        "antispam::observe_e2ee_fanout(&db,&antispam_config,&user,&delivered_recipient_ids,control,).await;",
     );
     let config = statement_at(
         &code,
@@ -2077,13 +2080,14 @@ fn e2ee_pause_gate_reads_no_envelope_content() {
         );
     }
 
-    // Its signature takes recipient ids, never an envelope type
+    // Its signature takes recipient ids and the route's control flag, never
+    // an envelope type
     let antispam = without_whitespace(&without_comments(include_str!(
         "../../../../core/database/src/util/antispam.rs"
     )));
     assert_eq!(
         antispam
-            .matches("pubasyncfnobserve_e2ee_fanout(db:&Database,cfg:&AntispamFeatures,author:&User,recipient_ids:&HashSet<String>,){")
+            .matches("pubasyncfnobserve_e2ee_fanout(db:&Database,cfg:&AntispamFeatures,author:&User,recipient_ids:&HashSet<String>,control:bool,){")
             .count(),
         1,
         "the observer's signature changed"
@@ -2433,6 +2437,641 @@ async fn one_send_shares_the_envelope_id_millisecond_case() {
         stamps.iter().all(|stamp| *stamp == stamps[0]),
         "every row stamped from the one request instant: {:?}",
         stamps
+    );
+}
+
+// ========================================================================
+// Slice 3: control envelopes (POST /e2ee/messages/control)
+// ========================================================================
+
+/// POST a raw JSON `body` to `path` as `session`; returns the status and the
+/// raw response body
+async fn post_raw(
+    harness: &TestHarness,
+    session: &revolt_database::Session,
+    path: &str,
+    body: String,
+) -> (Status, String) {
+    let response = TestHarness::with_session(
+        session.clone(),
+        harness
+            .client
+            .post(path.to_string())
+            .header(ContentType::JSON)
+            .body(body),
+    )
+    .await;
+    let status = response.status();
+    (status, response.into_string().await.unwrap_or_default())
+}
+
+/// How many envelopes are queued for `user`'s `device`
+async fn queue_len(harness: &TestHarness, user: &User, device: &TestDevice) -> u64 {
+    harness
+        .db
+        .count_e2ee_envelopes(&user.id, &device.device_id)
+        .await
+        .unwrap()
+}
+
+/// POST /e2ee/messages/control as `session`, with the same body as
+/// [`post_envelopes`]; returns the status and the raw body
+async fn post_control_envelopes(
+    harness: &TestHarness,
+    session: &revolt_database::Session,
+    device: &TestDevice,
+    envelopes: Vec<v0::DataE2EEEnvelope>,
+) -> (Status, String) {
+    let body = v0::DataSendE2EEMessages {
+        device_id: device.device_id.clone(),
+        protocol_version: E2EE_PROTOCOL_VERSION,
+        envelopes,
+    };
+    post_raw(
+        harness,
+        session,
+        "/e2ee/messages/control",
+        serde_json::to_string(&body).unwrap(),
+    )
+    .await
+}
+
+/// The id the server queued the single envelope of `body` under
+fn queued_id(body: &str) -> String {
+    let result: v0::ResponseSendE2EEMessages = serde_json::from_str(body).expect("receipts");
+    assert_eq!(result.receipts.len(), 1, "{body}");
+    match &result.receipts[0].status {
+        v0::E2EEDeliveryStatus::Queued { id } => id.clone(),
+        _ => panic!("not queued: {}", body),
+    }
+}
+
+/// The queued row `id` for `user`'s `device`, as the drain reads it
+async fn queued_row(
+    harness: &TestHarness,
+    user: &User,
+    device: &TestDevice,
+    id: &str,
+) -> revolt_database::E2EEEnvelope {
+    harness
+        .db
+        .fetch_e2ee_envelopes(&user.id, &device.device_id, 100)
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|row| row.id == id)
+        .expect("the queued row")
+}
+
+/// The live envelope event `id` on `user`'s private topic
+async fn live_envelope(harness: &mut TestHarness, user: &User, id: &str) -> v0::E2EEMessage {
+    use revolt_database::events::client::EventV1;
+
+    match harness
+        .wait_for_event(
+            &format!("{}!", user.id),
+            |event| matches!(event, EventV1::E2EEMessage(envelope) if envelope.id == id),
+        )
+        .await
+    {
+        EventV1::E2EEMessage(envelope) => envelope,
+        _ => unreachable!(),
+    }
+}
+
+/// How many messages a pending invitee has been credited with
+async fn referral_messages(harness: &TestHarness, invitee_id: &str) -> i32 {
+    harness
+        .db
+        .fetch_referral(invitee_id)
+        .await
+        .expect("referral")
+        .expect("a referral")
+        .message_count
+}
+
+/// A private queue on the push exchange, bound under the generic routing
+/// key: it receives a copy of every "New message" push published while it
+/// exists, whoever else consumes them. Requires RabbitMQ, like every
+/// harness.
+struct PushTap {
+    channel: lapin::Channel,
+    queue: lapin::types::ShortString,
+    _connection: lapin::Connection,
+}
+
+impl PushTap {
+    async fn open() -> PushTap {
+        use lapin::{
+            options::{ExchangeDeclareOptions, QueueBindOptions, QueueDeclareOptions},
+            types::FieldTable,
+            Connection, ConnectionProperties, ExchangeKind,
+        };
+
+        let config = revolt_config::config().await;
+        let connection = Connection::connect(
+            &format!(
+                "amqp://{}:{}@{}:{}",
+                config.rabbit.username,
+                config.rabbit.password,
+                config.rabbit.host,
+                config.rabbit.port,
+            ),
+            ConnectionProperties::default(),
+        )
+        .await
+        .expect("rabbit");
+        let channel = connection.create_channel().await.expect("channel");
+
+        // Declared as pushd declares it, so a broker that never ran pushd
+        // routes the pushes too
+        channel
+            .exchange_declare(
+                config.pushd.exchange.clone().into(),
+                ExchangeKind::Direct,
+                ExchangeDeclareOptions {
+                    durable: true,
+                    ..Default::default()
+                },
+                FieldTable::default(),
+            )
+            .await
+            .expect("exchange");
+        let queue = channel
+            .queue_declare(
+                "".into(),
+                QueueDeclareOptions {
+                    exclusive: true,
+                    auto_delete: true,
+                    ..Default::default()
+                },
+                FieldTable::default(),
+            )
+            .await
+            .expect("queue")
+            .name()
+            .clone();
+        channel
+            .queue_bind(
+                queue.clone(),
+                config.pushd.exchange.clone().into(),
+                config.pushd.get_generic_routing_key().into(),
+                QueueBindOptions::default(),
+                FieldTable::default(),
+            )
+            .await
+            .expect("bind");
+
+        PushTap {
+            channel,
+            queue,
+            _connection: connection,
+        }
+    }
+
+    /// The pushes to `user_id` taken off the queue before the first push to
+    /// `sentinel_id`. The route publishes every push on one channel, so all
+    /// it published before the sentinel's push are queued ahead of it.
+    async fn pushes_before(&self, user_id: &str, sentinel_id: &str) -> usize {
+        use lapin::options::BasicGetOptions;
+
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+        let mut pushes = 0;
+        loop {
+            let message = self
+                .channel
+                .basic_get(self.queue.clone(), BasicGetOptions { no_ack: true })
+                .await
+                .expect("basic_get");
+            let Some(message) = message else {
+                assert!(
+                    tokio::time::Instant::now() < deadline,
+                    "no push to the sentinel within 10 s"
+                );
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                continue;
+            };
+            let payload: serde_json::Value =
+                serde_json::from_slice(&message.delivery.data).expect("a JSON push");
+            match payload["user"]["_id"].as_str() {
+                Some(id) if id == sentinel_id => return pushes,
+                Some(id) if id == user_id => pushes += 1,
+                _ => {}
+            }
+        }
+    }
+}
+
+/// Slice 3 (D2, audit A-M1): one sender, one recipient, one sentinel friend.
+/// An ordinary send pushes the offline recipient, counts referral activity
+/// and is stored, drained and evented without `control`, as before. The same
+/// body posted to the control route pushes nobody and counts nothing, and is
+/// stored, drained and evented with `control: true`. A `control` key in the
+/// body of an ordinary send changes nothing: only the path sets it.
+///
+/// Controls: route the control path through the push or the referral, set
+/// the stored flag from anything but the route, or drop the flag from the
+/// v0 conversion.
+#[test]
+fn control_send_skips_push_and_referral_and_is_relayed_as_control() {
+    crate::util::test::rt()
+        .block_on(control_send_skips_push_and_referral_and_is_relayed_as_control_case())
+}
+
+async fn control_send_skips_push_and_referral_and_is_relayed_as_control_case() {
+    let mut harness = TestHarness::new().await;
+    let (_, _, referrer) = harness.new_user().await;
+    let (account_a, session_a, mut user_a) = harness.new_user().await;
+    let (account_b, session_b, user_b) = harness.new_user().await;
+    let (account_c, session_c, user_c) = harness.new_user().await;
+
+    make_dm_eligible(&harness, &user_a, &user_b).await;
+    make_dm_eligible(&harness, &user_a, &user_c).await;
+
+    // The sender is a pending invitee, so a counted send shows
+    assert!(revolt_database::Referral::create_for_invitee(
+        &harness.db,
+        &user_a.id,
+        &referrer.id,
+        revolt_database::ReferralSource::Code,
+    )
+    .await
+    .expect("referral"));
+    user_a
+        .update(
+            &harness.db,
+            revolt_database::PartialUser {
+                referral_pending: Some(true),
+                ..Default::default()
+            },
+            vec![],
+        )
+        .await
+        .expect("pending");
+
+    let device_a = publish_device(&harness, &account_a.id, &session_a.token, 1).await;
+    let device_b = publish_device(&harness, &account_b.id, &session_b.token, 1).await;
+    let device_c = publish_device(&harness, &account_c.id, &session_c.token, 1).await;
+
+    let tap = PushTap::open().await;
+
+    // The sentinel: an ordinary send to C, pushed after anything before it
+    let mut sentinel_sequence = 0u64;
+    let sentinel = |sequence: &mut u64| {
+        *sequence += 1;
+        vec![envelope_to(&user_c, &device_c, *sequence)]
+    };
+
+    // Regression: an ordinary send, as before
+    let (status, body) = post_envelopes(
+        &harness,
+        &session_a,
+        &device_a,
+        vec![envelope_to(&user_b, &device_b, 1)],
+    )
+    .await;
+    assert_eq!(status, Status::Ok, "{body}");
+    let ordinary = queued_id(&body);
+    assert_eq!(referral_messages(&harness, &user_a.id).await, 1);
+    let (status, body) = post_envelopes(
+        &harness,
+        &session_a,
+        &device_a,
+        sentinel(&mut sentinel_sequence),
+    )
+    .await;
+    assert_eq!(status, Status::Ok, "{body}");
+    assert_eq!(
+        tap.pushes_before(&user_b.id, &user_c.id).await,
+        1,
+        "an ordinary send pushes the offline recipient"
+    );
+    assert!(
+        !queued_row(&harness, &user_b, &device_b, &ordinary)
+            .await
+            .control
+    );
+    let event = live_envelope(&mut harness, &user_b, &ordinary).await;
+    assert!(!event.control);
+    let wire = serde_json::to_value(&event).unwrap();
+    assert!(wire.get("control").is_none(), "{}", wire);
+
+    // The control route: same body, no push, no referral, flagged
+    let referred = referral_messages(&harness, &user_a.id).await;
+    assert_eq!(referred, 2, "the sentinel counted");
+    let (status, body) = post_control_envelopes(
+        &harness,
+        &session_a,
+        &device_a,
+        vec![envelope_to(&user_b, &device_b, 2)],
+    )
+    .await;
+    assert_eq!(status, Status::Ok, "{body}");
+    let control = queued_id(&body);
+    assert_eq!(
+        referral_messages(&harness, &user_a.id).await,
+        referred,
+        "a control counts no referral activity"
+    );
+    let (status, body) = post_envelopes(
+        &harness,
+        &session_a,
+        &device_a,
+        sentinel(&mut sentinel_sequence),
+    )
+    .await;
+    assert_eq!(status, Status::Ok, "{body}");
+    assert_eq!(
+        tap.pushes_before(&user_b.id, &user_c.id).await,
+        0,
+        "a control pushes nobody"
+    );
+
+    // Stored, drained and evented with the flag
+    let row = queued_row(&harness, &user_b, &device_b, &control).await;
+    assert!(row.control);
+    assert_eq!(row.sender_user_id, user_a.id);
+    let drained: v0::E2EEMessage = row.into();
+    assert!(drained.control, "the drain delivers the flag");
+    let event = live_envelope(&mut harness, &user_b, &control).await;
+    assert!(event.control, "the live event carries the flag");
+    assert_eq!(
+        serde_json::to_value(&event).unwrap()["control"],
+        serde_json::json!(true)
+    );
+
+    // A `control` key in an ordinary send's body is not read
+    let referred = referral_messages(&harness, &user_a.id).await;
+    let mut forged = serde_json::to_value(v0::DataSendE2EEMessages {
+        device_id: device_a.device_id.clone(),
+        protocol_version: E2EE_PROTOCOL_VERSION,
+        envelopes: vec![envelope_to(&user_b, &device_b, 3)],
+    })
+    .unwrap();
+    forged["control"] = serde_json::json!(true);
+    forged["envelopes"][0]["control"] = serde_json::json!(true);
+    let (status, body) = post_raw(&harness, &session_a, "/e2ee/messages", forged.to_string()).await;
+    assert_eq!(status, Status::Ok, "{body}");
+    let forged = queued_id(&body);
+    assert!(
+        !queued_row(&harness, &user_b, &device_b, &forged)
+            .await
+            .control
+    );
+    assert_eq!(referral_messages(&harness, &user_a.id).await, referred + 1);
+    let (status, body) = post_envelopes(
+        &harness,
+        &session_a,
+        &device_a,
+        sentinel(&mut sentinel_sequence),
+    )
+    .await;
+    assert_eq!(status, Status::Ok, "{body}");
+    assert_eq!(
+        tap.pushes_before(&user_b.id, &user_c.id).await,
+        1,
+        "the body cannot make a send a control"
+    );
+    assert!(!live_envelope(&mut harness, &user_b, &forged).await.control);
+}
+
+/// Slice 3 (audit A-M4): each control ciphertext is capped at
+/// `MAX_CONTROL_CIPHERTEXT_LENGTH`. One over the cap refuses the whole
+/// request in the house style (422 PayloadTooLarge) with nothing queued; at
+/// the cap it is accepted; and the cap does not touch ordinary sends.
+///
+/// Control: drop the cap.
+#[test]
+fn oversize_control_is_refused_and_nothing_is_queued() {
+    crate::util::test::rt().block_on(oversize_control_is_refused_and_nothing_is_queued_case())
+}
+
+async fn oversize_control_is_refused_and_nothing_is_queued_case() {
+    use super::MAX_CONTROL_CIPHERTEXT_LENGTH;
+
+    let harness = TestHarness::new().await;
+    let (account_a, session_a, user_a) = harness.new_user().await;
+    let (account_b, session_b, user_b) = harness.new_user().await;
+    make_dm_eligible(&harness, &user_a, &user_b).await;
+    let device_a = publish_device(&harness, &account_a.id, &session_a.token, 1).await;
+    let device_b = publish_device(&harness, &account_b.id, &session_b.token, 1).await;
+
+    let sized = |sequence: u64, length: usize| v0::DataE2EEEnvelope {
+        ciphertext: "A".repeat(length),
+        ..envelope_to(&user_b, &device_b, sequence)
+    };
+    for envelopes in [
+        vec![sized(1, MAX_CONTROL_CIPHERTEXT_LENGTH + 1)],
+        // One oversize envelope refuses the request whole
+        vec![sized(1, 16), sized(2, MAX_CONTROL_CIPHERTEXT_LENGTH + 1)],
+    ] {
+        let (status, body) =
+            post_control_envelopes(&harness, &session_a, &device_a, envelopes).await;
+        assert_eq!(status, Status::UnprocessableEntity, "{body}");
+        let error: revolt_result::Error = serde_json::from_str(&body).expect("error body");
+        assert!(
+            matches!(error.error_type, revolt_result::ErrorType::PayloadTooLarge),
+            "{}",
+            body
+        );
+        assert_eq!(
+            queue_len(&harness, &user_b, &device_b).await,
+            0,
+            "nothing stored"
+        );
+    }
+
+    let (status, body) = post_control_envelopes(
+        &harness,
+        &session_a,
+        &device_a,
+        vec![sized(3, MAX_CONTROL_CIPHERTEXT_LENGTH)],
+    )
+    .await;
+    assert_eq!(status, Status::Ok, "{body}");
+    assert_eq!(queue_len(&harness, &user_b, &device_b).await, 1);
+
+    let (status, body) = post_envelopes(
+        &harness,
+        &session_a,
+        &device_a,
+        vec![sized(4, MAX_CONTROL_CIPHERTEXT_LENGTH + 1)],
+    )
+    .await;
+    assert_eq!(status, Status::Ok, "the cap is for controls only: {body}");
+    assert_eq!(queue_len(&harness, &user_b, &device_b).await, 2);
+}
+
+/// Slice 3 (audit A-M3): a paused sender's controls get no exemption from
+/// the pause. A stranger who only shares a server is refused with nothing
+/// queued; friends and shared-group co-members, the pause rule's own
+/// exemption, are reached.
+///
+/// Control: skip the pause gate for control sends.
+#[test]
+#[ignore = "needs REVOLT__FEATURES__ANTISPAM__DM_DUPE_ENABLED=true"]
+fn antispam_route_e2ee_control_paused_stranger_refused() {
+    crate::util::test::rt().block_on(antispam_route_e2ee_control_paused_stranger_refused_case())
+}
+
+async fn antispam_route_e2ee_control_paused_stranger_refused_case() {
+    assert!(
+        revolt_config::config()
+            .await
+            .features
+            .antispam
+            .dm_dupe_enabled,
+        "run with REVOLT__FEATURES__ANTISPAM__DM_DUPE_ENABLED=true"
+    );
+
+    let harness = TestHarness::new().await;
+    let (account_a, session_a, user_a) = harness.new_user().await;
+    let (account_s, session_s, stranger) = harness.new_user().await;
+    let (account_f, session_f, friend) = harness.new_user().await;
+    let (account_g, session_g, co_member) = harness.new_user().await;
+
+    share_server(&harness, &user_a, &stranger).await;
+    make_dm_eligible(&harness, &user_a, &friend).await;
+    make_group(&harness, &user_a, &co_member).await;
+
+    let device_a = publish_device(&harness, &account_a.id, &session_a.token, 1).await;
+    let device_s = publish_device(&harness, &account_s.id, &session_s.token, 1).await;
+    let device_f = publish_device(&harness, &account_f.id, &session_f.token, 1).await;
+    let device_g = publish_device(&harness, &account_g.id, &session_g.token, 1).await;
+
+    // Reachable before the pause, so the refusal below is the pause's
+    let (status, body) = post_control_envelopes(
+        &harness,
+        &session_a,
+        &device_a,
+        vec![envelope_to(&stranger, &device_s, 1)],
+    )
+    .await;
+    assert_eq!(status, Status::Ok, "{body}");
+    assert_all_queued(&body, 1);
+
+    pause_dms(&harness, &user_a).await;
+
+    let (status, body) = post_control_envelopes(
+        &harness,
+        &session_a,
+        &device_a,
+        vec![envelope_to(&stranger, &device_s, 2)],
+    )
+    .await;
+    assert_dms_paused(status, &body);
+    let (status, body) = post_control_envelopes(
+        &harness,
+        &session_a,
+        &device_a,
+        vec![
+            envelope_to(&friend, &device_f, 1),
+            envelope_to(&stranger, &device_s, 3),
+        ],
+    )
+    .await;
+    assert_dms_paused(status, &body);
+    assert_eq!(
+        harness
+            .db
+            .count_e2ee_envelopes(&stranger.id, &device_s.device_id)
+            .await
+            .unwrap(),
+        1,
+        "only the control sent before the pause"
+    );
+    assert_eq!(
+        harness
+            .db
+            .count_e2ee_envelopes(&friend.id, &device_f.device_id)
+            .await
+            .unwrap(),
+        0,
+        "nothing from a refused batch"
+    );
+
+    let (status, body) = post_control_envelopes(
+        &harness,
+        &session_a,
+        &device_a,
+        vec![
+            envelope_to(&friend, &device_f, 2),
+            envelope_to(&co_member, &device_g, 1),
+        ],
+    )
+    .await;
+    assert_eq!(status, Status::Ok, "{body}");
+    assert_all_queued(&body, 2);
+}
+
+/// Slice 3 (audit A-M3), through the route: a control send counts the
+/// stranger it reaches in the sender's fan-out window, and not the friend in
+/// the same request. Requires Redis.
+///
+/// Control: skip the observer for control sends.
+#[test]
+#[ignore = "needs REVOLT__FEATURES__ANTISPAM__DM_DUPE_ENABLED=true and REVOLT__FEATURES__ANTISPAM__E2EE_FANOUT_ENABLED=true"]
+fn antispam_route_e2ee_control_counts_strangers() {
+    crate::util::test::rt().block_on(antispam_route_e2ee_control_counts_strangers_case())
+}
+
+async fn antispam_route_e2ee_control_counts_strangers_case() {
+    use revolt_database::util::antispam::{e2ee_fanout_hour, e2ee_fanout_out_key};
+
+    assert!(
+        revolt_config::config()
+            .await
+            .features
+            .antispam
+            .e2ee_fanout_active(),
+        "run with REVOLT__FEATURES__ANTISPAM__DM_DUPE_ENABLED=true and \
+         REVOLT__FEATURES__ANTISPAM__E2EE_FANOUT_ENABLED=true"
+    );
+
+    let harness = TestHarness::new().await;
+    let (account_a, session_a, user_a) = harness.new_user().await;
+    let (account_s, session_s, stranger) = harness.new_user().await;
+    let (account_f, session_f, friend) = harness.new_user().await;
+
+    share_server(&harness, &user_a, &stranger).await;
+    make_dm_eligible(&harness, &user_a, &friend).await;
+
+    let device_a = publish_device(&harness, &account_a.id, &session_a.token, 1).await;
+    let device_s = publish_device(&harness, &account_s.id, &session_s.token, 1).await;
+    let device_f = publish_device(&harness, &account_f.id, &session_f.token, 1).await;
+
+    let (status, body) = post_control_envelopes(
+        &harness,
+        &session_a,
+        &device_a,
+        vec![
+            envelope_to(&stranger, &device_s, 1),
+            envelope_to(&friend, &device_f, 1),
+        ],
+    )
+    .await;
+    assert_eq!(status, Status::Ok, "{body}");
+    assert_all_queued(&body, 2);
+
+    // The observer runs in a spawned task
+    let out_key = e2ee_fanout_out_key(&user_a.id, e2ee_fanout_hour(revolt_database::now_ms()));
+    let mut counted: Vec<String> = vec![];
+    for _ in 0..50 {
+        let mut conn = redis_kiss::get_connection().await.expect("redis");
+        counted = redis_kiss::redis::cmd("SMEMBERS")
+            .arg(&out_key)
+            .query_async(&mut *conn)
+            .await
+            .expect("SMEMBERS");
+        if !counted.is_empty() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    assert_eq!(
+        counted,
+        vec![stranger.id.clone()],
+        "the stranger, not the friend"
     );
 }
 

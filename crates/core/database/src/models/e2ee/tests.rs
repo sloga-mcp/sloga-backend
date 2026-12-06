@@ -138,6 +138,7 @@ fn make_envelope(recipient_user: &str, recipient_device: &str) -> E2EEEnvelope {
         removed: vec![],
         rejoin_intents: vec![],
         removed_reasons: vec![],
+        control: false,
     }
 }
 
@@ -600,6 +601,85 @@ async fn envelope_queue_ordering_ack_scoping_and_ttl() {
         assert_eq!(
             db.count_e2ee_envelopes(recipient.0, recipient.1).await.unwrap(),
             0
+        );
+    });
+}
+
+/// Slice 3: an envelope posted through the control route keeps its flag in
+/// the queue and comes back with it on the drain; an ordinary one stores no
+/// flag at all, and on MongoDB a row written before the flag existed drains
+/// as an ordinary envelope. Nothing else about the queue changes: the two
+/// drain in id order and ack the same way.
+///
+/// Control: drop the flag from `E2EEEnvelope` (or its `default`).
+#[tokio::test]
+async fn control_flag_is_stored_and_drained() {
+    database_test!(|db| async move {
+        let recipient = ("user_c", "devicecccccccccccccccccccccccccc");
+
+        let ordinary = make_envelope(recipient.0, recipient.1);
+        let control = E2EEEnvelope {
+            id: Ulid::new().to_string(),
+            control: true,
+            ..make_envelope(recipient.0, recipient.1)
+        };
+        db.insert_e2ee_envelopes(&[ordinary.clone(), control.clone()])
+            .await
+            .unwrap();
+
+        #[cfg(feature = "mongodb")]
+        if let Database::MongoDb(mongo) = &db {
+            // The stored shape: the flag is written only when set
+            for (envelope, stored) in [(&ordinary, None), (&control, Some(true))] {
+                let document = mongo
+                    .col::<bson::Document>("e2ee_queue")
+                    .find_one(bson::doc! { "_id": &envelope.id })
+                    .await
+                    .unwrap()
+                    .expect("the queued row");
+                assert_eq!(document.get_bool("control").ok(), stored, "{document}");
+            }
+
+            // A row queued before the flag existed
+            let old = make_envelope(recipient.0, recipient.1);
+            let mut document = bson::to_document(&old).unwrap();
+            assert!(document.remove("control").is_none());
+            mongo
+                .col::<bson::Document>("e2ee_queue")
+                .insert_one(document)
+                .await
+                .unwrap();
+        }
+
+        let drained = db
+            .fetch_e2ee_envelopes(recipient.0, recipient.1, 100)
+            .await
+            .unwrap();
+        let flags: HashMap<&str, bool> = drained
+            .iter()
+            .map(|envelope| (envelope.id.as_str(), envelope.control))
+            .collect();
+        assert_eq!(flags.get(ordinary.id.as_str()), Some(&false));
+        assert_eq!(flags.get(control.id.as_str()), Some(&true));
+        assert_eq!(
+            drained.iter().filter(|envelope| envelope.control).count(),
+            1,
+            "only the control row carries the flag"
+        );
+        let mut sorted = drained.clone();
+        sorted.sort_by(|a, b| a.id.cmp(&b.id));
+        assert_eq!(drained, sorted, "one queue, one order");
+
+        // Acknowledged like any other envelope
+        assert!(db
+            .delete_e2ee_envelope(&control.id, recipient.0, recipient.1)
+            .await
+            .unwrap());
+        assert_eq!(
+            db.count_e2ee_envelopes(recipient.0, recipient.1)
+                .await
+                .unwrap() as usize,
+            drained.len() - 1
         );
     });
 }

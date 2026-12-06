@@ -395,6 +395,18 @@ impl<'a> RatelimitResolver<Request<'a>> for DeltaRatelimits {
                 // refused. The listing is a cheap eligibility-gated read, so
                 // headroom costs nothing.
                 ("e2ee", Some("devices"), Method::Get) => ("e2ee_devices", None),
+                // Encrypted controls (POST /e2ee/messages/control: message
+                // status receipts, delete for everyone) are sent by the app
+                // on its own, one per conversation per burst, so they get a
+                // counter of their own: a reconnect that acknowledges many
+                // conversations must not spend the budget of typed messages,
+                // and typing must not starve the receipts. The bucket is
+                // chosen from the path before the body is read, which is why
+                // controls have a route of their own. This arm must sit ABOVE
+                // the e2ee_messages arm, which would otherwise swallow it.
+                ("e2ee", Some("messages"), Method::Post) if extra == Some("control") => {
+                    ("e2ee_controls", None)
+                }
                 ("e2ee", Some("messages"), Method::Post) => ("e2ee_messages", None),
                 // The MFA-gated key-backup RESTORE fetch (`GET /e2ee/backup`)
                 // gets a tight dedicated bucket — it is rare. The metadata
@@ -547,6 +559,20 @@ impl<'a> RatelimitResolver<Request<'a>> for DeltaRatelimits {
             "import" => 30,
             "e2ee_fetch_keys" => 10,
             "e2ee_messages" => 30,
+            // Encrypted controls, per caller. Receipts are merged per
+            // conversation (delivered 1.5 s after the last incoming message,
+            // opened when the chat is read), so a steady conversation sends
+            // well under one a second. The burst is a reconnect: the queued
+            // backlog drains and each conversation with new messages sends
+            // one delivered receipt, then an opened one as the user reads.
+            // 60 covers that for 60 conversations in one window, twice the
+            // typed-message budget. A control refused here is kept and sent
+            // again with the same bytes, so a larger burst is delayed to the
+            // next window, never lost. Each control is at most
+            // MAX_CONTROL_CIPHERTEXT_LENGTH per envelope, a quarter of a
+            // message, so the bytes a sender can queue per window stay below
+            // the typed-message bucket's.
+            "e2ee_controls" => 60,
             "e2ee_backup_get" => 3,
             "e2ee" => 10,
             // Device listings: see the resolver. The admitter's roster
@@ -1117,6 +1143,41 @@ mod tests {
             );
         }
         assert_eq!(DeltaRatelimits.resolve_bucket_limit("dm_status"), 20);
+    }
+
+    /// Slice 3 (audit A-M1): encrypted controls spend `e2ee_controls`, typed
+    /// encrypted messages keep `e2ee_messages`, and neither spends the
+    /// other's counter, with and without the version prefix.
+    ///
+    /// Control: put the `e2ee_controls` arm below the `e2ee_messages` arm
+    /// (it never matches), or drop it.
+    #[test]
+    fn encrypted_controls_have_their_own_bucket() {
+        use revolt_ratelimits::ratelimiter::RatelimitResolver;
+
+        let client = client();
+        for prefix in ["", "/0.8"] {
+            let control = format!("{prefix}/e2ee/messages/control");
+            let messages = format!("{prefix}/e2ee/messages");
+            assert_eq!(
+                DeltaRatelimits.resolve_bucket(&*client.post(control.as_str())),
+                ("e2ee_controls", None),
+                "{control}"
+            );
+            assert_eq!(
+                DeltaRatelimits.resolve_bucket(&*client.post(messages.as_str())),
+                ("e2ee_messages", None),
+                "{messages}"
+            );
+            // Only the POST is a control send
+            assert_eq!(
+                DeltaRatelimits.resolve_bucket(&*client.get(control.as_str())),
+                ("e2ee", None),
+                "GET {control}"
+            );
+        }
+        assert_eq!(DeltaRatelimits.resolve_bucket_limit("e2ee_controls"), 60);
+        assert_eq!(DeltaRatelimits.resolve_bucket_limit("e2ee_messages"), 30);
     }
 
     #[test]

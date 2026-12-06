@@ -2602,6 +2602,7 @@ impl From<crate::E2EEEnvelope> for E2EEMessage {
             removed: value.removed.into_iter().map(Into::into).collect(),
             rejoin_intents: value.rejoin_intents.into_iter().map(Into::into).collect(),
             removed_reasons: value.removed_reasons.into_iter().map(Into::into).collect(),
+            control: value.control,
         }
     }
 }

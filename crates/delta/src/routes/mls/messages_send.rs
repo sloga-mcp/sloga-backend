@@ -187,6 +187,7 @@ pub async fn send_message(
             removed: vec![],
             rejoin_intents: vec![],
             removed_reasons: vec![],
+            control: false,
         });
     }
 

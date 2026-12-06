@@ -257,6 +257,16 @@ auto_derived!(
         /// `removed_reasons` (B48; never read for admission)
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         pub removed_reasons: Vec<MlsRemovedReason>,
+        /// Submitted through `POST /e2ee/messages/control` (a receipt or a
+        /// delete). Set from the route the sender used, never from the
+        /// request body, and relayed to the recipient as a hint only: the
+        /// server sent no push and counted no referral activity for it.
+        /// Storage, acknowledgement, expiry and per-device delivery are those
+        /// of any other envelope. Absent on every other row, so their stored
+        /// and delivered shape is unchanged, and rows queued before the field
+        /// existed read as false
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        pub control: bool,
     }
 );
 
@@ -1103,6 +1113,7 @@ mod envelope_shape_tests {
             removed: vec![],
             rejoin_intents: vec![],
             removed_reasons: vec![],
+            control: false,
         }
     }
 
@@ -1237,6 +1248,73 @@ mod envelope_shape_tests {
         ] {
             assert!(value.get(key).is_none(), "{key} on a Call envelope");
         }
+    }
+
+    /// An olm row as `POST /e2ee/messages` queued it before `control`
+    /// existed
+    const OLM_ROW_BEFORE_CONTROL: &str = r#"{"_id":"01JA0000000000000000000ENV","recipient_user_id":"01JA00000000000000000USERB","recipient_device_id":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","sender_user_id":"01JA00000000000000000USERA","sender_device_id":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","protocol_version":1,"sequence":7,"ciphertext":"b2xt","timestamp":"1970-01-01T00:00:00.000Z","content_type":"olm"}"#;
+
+    fn olm_row() -> E2EEEnvelope {
+        E2EEEnvelope {
+            sequence: 7,
+            ciphertext: "b2xt".to_string(),
+            content_type: E2EEContentType::Olm,
+            group_id: None,
+            epoch: None,
+            ..call_commit_row()
+        }
+    }
+
+    /// Slice 3: a row queued before the control flag reads as an ordinary
+    /// envelope, a false flag is never written (so an ordinary row keeps the
+    /// shape it had), and a control row keeps its flag through JSON, BSON and
+    /// the v0 envelope that the drain and the live event deliver.
+    ///
+    /// Control: drop `skip_serializing_if` (the false flag is written) or
+    /// `default` (the old row fails to parse).
+    #[test]
+    fn control_flag_is_absent_unless_set_and_old_rows_read_false() {
+        let old: E2EEEnvelope =
+            serde_json::from_str(OLM_ROW_BEFORE_CONTROL).expect("an old row must deserialize");
+        assert!(!old.control);
+        assert_eq!(old, olm_row());
+
+        let document = bson::to_document(&olm_row()).unwrap();
+        assert!(!document.contains_key("control"), "{document}");
+        assert!(
+            !bson::from_document::<E2EEEnvelope>(document)
+                .unwrap()
+                .control
+        );
+        assert_eq!(
+            serde_json::to_string(&olm_row()).unwrap(),
+            OLM_ROW_BEFORE_CONTROL
+        );
+
+        let control = E2EEEnvelope {
+            control: true,
+            ..olm_row()
+        };
+        let document = bson::to_document(&control).unwrap();
+        assert!(
+            matches!(document.get_bool("control"), Ok(true)),
+            "{document}"
+        );
+        assert_eq!(
+            bson::from_document::<E2EEEnvelope>(document).unwrap(),
+            control
+        );
+        let json = serde_json::to_value(&control).unwrap();
+        assert_eq!(json["control"], serde_json::json!(true));
+        assert_eq!(
+            serde_json::from_value::<E2EEEnvelope>(json).unwrap(),
+            control
+        );
+
+        let delivered: v0::E2EEMessage = control.into();
+        assert!(delivered.control);
+        let delivered: v0::E2EEMessage = olm_row().into();
+        assert!(!delivered.control);
     }
 }
 
