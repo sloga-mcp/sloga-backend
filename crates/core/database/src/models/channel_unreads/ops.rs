@@ -366,9 +366,295 @@ mod tests {
                 assert!(writer.await.unwrap().is_ok(), "a racing write failed");
             }
 
+            let rows = rows_by_channel(&db, &user).await;
+            assert_eq!(rows.len(), channels.len());
             for id in &channels {
+                assert_eq!(rows[id].len(), 1, "twin rows for {id}: {:?}", rows[id]);
                 let stored = db.fetch_unread(&user, id).await.unwrap();
                 assert_eq!(pointers(stored), (some(M2), some(M2)), "{id}");
+            }
+        });
+    }
+
+    /// A user's rows, grouped by channel. `fetch_unread` returns one row and
+    /// would hide a twin (a second row for the same channel and user);
+    /// `fetch_unreads` returns them all, as the client gets them.
+    async fn rows_by_channel(
+        db: &crate::Database,
+        user: &str,
+    ) -> std::collections::HashMap<String, Vec<crate::ChannelUnread>> {
+        let mut rows = std::collections::HashMap::<String, Vec<crate::ChannelUnread>>::new();
+        for row in db.fetch_unreads(user).await.unwrap() {
+            rows.entry(row.id.channel.clone()).or_default().push(row);
+        }
+        rows
+    }
+
+    /// Rounds of fresh channels for the race tests below, so the race is
+    /// actually run many times
+    const RACE_ROUNDS: usize = 4;
+    const RACE_CHANNELS: usize = 64;
+
+    /// The first status writes and the first ack of a fresh DM, racing (a
+    /// delivered report arriving with the ack of the first open): every
+    /// write lands on ONE row per (channel, user), so `last_id` and the
+    /// status pointers are on the same row. A twin holding only the
+    /// pointers would make the DM read as unread on every reload (the client
+    /// keeps the last row per channel).
+    ///
+    /// Control (MongoDB): d6d6c6f5, where `acknowledge_message` upserts on
+    /// the dotted `_id` paths.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[allow(clippy::disallowed_methods)]
+    async fn dm_status_racing_an_ack_lands_on_one_row() {
+        database_test!(|db| async move {
+            for _ in 0..RACE_ROUNDS {
+                let user = new_id();
+                let channels: Vec<String> = (0..RACE_CHANNELS).map(|_| new_id()).collect();
+                for id in &channels {
+                    db.insert_channel(&thread(id)).await.unwrap();
+                }
+
+                let mut writers = Vec::new();
+                for id in &channels {
+                    for writer in 0..3 {
+                        let (db, id, user) = (db.clone(), id.clone(), user.clone());
+                        writers.push(tokio::spawn(async move {
+                            match writer {
+                                0 => db.acknowledge_message(&id, &user, M3).await.map(|_| ()),
+                                1 => db
+                                    .advance_dm_status(&id, &user, Some(M1), None)
+                                    .await
+                                    .map(|_| ()),
+                                _ => db
+                                    .advance_dm_status(&id, &user, None, Some(M2))
+                                    .await
+                                    .map(|_| ()),
+                            }
+                        }));
+                    }
+                }
+                for writer in writers {
+                    writer.await.unwrap().expect("a racing write failed");
+                }
+
+                let rows = rows_by_channel(&db, &user).await;
+                assert_eq!(rows.len(), channels.len());
+                for id in &channels {
+                    let rows = &rows[id];
+                    assert_eq!(rows.len(), 1, "twin rows for {id}: {rows:?}");
+                    assert_eq!(rows[0].last_id, some(M3), "{id}");
+                    assert_eq!(pointers(Some(rows[0].clone())), (some(M2), some(M2)), "{id}");
+                }
+            }
+        });
+    }
+
+    /// Every writer that can create a row, racing on fresh channels: two
+    /// acks, both mention pushes and a status write. They all land on one
+    /// row per (channel, user).
+    ///
+    /// Mentions are not compared: the drivers differ there (the reference
+    /// ack clears them, and its push replaces where MongoDB appends).
+    ///
+    /// Control (MongoDB): d6d6c6f5, where the ack and both mention writes
+    /// upsert on the dotted `_id` paths.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[allow(clippy::disallowed_methods)]
+    async fn racing_first_writes_of_every_writer_land_on_one_row() {
+        database_test!(|db| async move {
+            for _ in 0..RACE_ROUNDS {
+                let user = new_id();
+                let channels: Vec<String> = (0..RACE_CHANNELS).map(|_| new_id()).collect();
+                for id in &channels {
+                    db.insert_channel(&thread(id)).await.unwrap();
+                }
+
+                let mut writers = Vec::new();
+                for id in &channels {
+                    for writer in 0..5 {
+                        let (db, id, user) = (db.clone(), id.clone(), user.clone());
+                        writers.push(tokio::spawn(async move {
+                            match writer {
+                                0 | 1 => db.acknowledge_message(&id, &user, M3).await.map(|_| ()),
+                                2 => db.add_mention_to_unread(&id, &user, &[new_id()]).await,
+                                3 => {
+                                    db.add_mention_to_many_unreads(
+                                        &id,
+                                        std::slice::from_ref(&user),
+                                        &[new_id()],
+                                    )
+                                    .await
+                                }
+                                _ => db
+                                    .advance_dm_status(&id, &user, Some(M1), Some(M2))
+                                    .await
+                                    .map(|_| ()),
+                            }
+                        }));
+                    }
+                }
+                for writer in writers {
+                    writer.await.unwrap().expect("a racing write failed");
+                }
+
+                let rows = rows_by_channel(&db, &user).await;
+                assert_eq!(rows.len(), channels.len());
+                for id in &channels {
+                    let rows = &rows[id];
+                    assert_eq!(rows.len(), 1, "twin rows for {id}: {rows:?}");
+                    assert_eq!(rows[0].last_id, some(M3), "{id}");
+                    assert_eq!(pointers(Some(rows[0].clone())), (some(M2), some(M2)), "{id}");
+                }
+            }
+        });
+    }
+
+    /// Marking channels read (delete, then insert) racing itself, acks and
+    /// mention pushes on fresh channels: every write succeeds and lands on
+    /// one row per channel, which ends acknowledged. A row another writer
+    /// creates between the delete and the insert is acknowledged in place,
+    /// not twinned and not a failed insert.
+    ///
+    /// Control (MongoDB): d6d6c6f5, whose ordered insert fails the whole
+    /// call on such a row.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[allow(clippy::disallowed_methods)]
+    async fn acknowledging_channels_racing_other_writers_lands_on_one_row() {
+        database_test!(|db| async move {
+            for _ in 0..RACE_ROUNDS {
+                let user = new_id();
+                let channels: Vec<String> = (0..RACE_CHANNELS).map(|_| new_id()).collect();
+                for id in &channels {
+                    db.insert_channel(&thread(id)).await.unwrap();
+                }
+
+                let mut writers = Vec::new();
+                for _ in 0..2 {
+                    let (db, channels, user) = (db.clone(), channels.clone(), user.clone());
+                    writers.push(tokio::spawn(async move {
+                        db.acknowledge_channels(&user, &channels).await
+                    }));
+                }
+                for id in &channels {
+                    for writer in 0..2 {
+                        let (db, id, user) = (db.clone(), id.clone(), user.clone());
+                        writers.push(tokio::spawn(async move {
+                            match writer {
+                                0 => db.acknowledge_message(&id, &user, M3).await.map(|_| ()),
+                                _ => db.add_mention_to_unread(&id, &user, &[new_id()]).await,
+                            }
+                        }));
+                    }
+                }
+                for writer in writers {
+                    writer.await.unwrap().expect("a racing write failed");
+                }
+
+                let rows = rows_by_channel(&db, &user).await;
+                assert_eq!(rows.len(), channels.len());
+                for id in &channels {
+                    let rows = &rows[id];
+                    assert_eq!(rows.len(), 1, "twin rows for {id}: {rows:?}");
+                    assert!(rows[0].last_id.is_some(), "{id}: {rows:?}");
+                }
+            }
+        });
+    }
+
+    /// A mention for many users reaches each of them once: a user with a
+    /// row, users without one, and a user listed twice.
+    ///
+    /// Control (MongoDB): d6d6c6f5, whose one `$in` upsert creates no row
+    /// for anyone once one user has a row.
+    #[tokio::test]
+    #[allow(clippy::disallowed_methods)]
+    async fn many_mentions_reach_users_with_and_without_a_row() {
+        database_test!(|db| async move {
+            let id = new_id();
+            let (alice, bob, carol) = (new_id(), new_id(), new_id());
+            let mention = new_id();
+            db.insert_channel(&thread(&id)).await.unwrap();
+            db.acknowledge_message(&id, &alice, M1).await.unwrap();
+
+            db.add_mention_to_many_unreads(
+                &id,
+                &[alice.clone(), bob.clone(), carol.clone(), bob.clone()],
+                std::slice::from_ref(&mention),
+            )
+            .await
+            .unwrap();
+
+            for user in [&alice, &bob, &carol] {
+                let rows = rows_by_channel(&db, user).await;
+                let rows = &rows[&id];
+                assert_eq!(rows.len(), 1, "{rows:?}");
+                assert_eq!(rows[0].mentions, Some(vec![mention.clone()]), "{user}");
+            }
+            let alice_row = db.fetch_unread(&alice, &id).await.unwrap();
+            assert_eq!(alice_row.and_then(|row| row.last_id), some(M1));
+        });
+    }
+
+    /// Every writer that creates a row builds its `_id` as `{channel,
+    /// user}`, in that order, and creates exactly one row per user. That is
+    /// what makes two racing creates collide on the `_id` index instead of
+    /// both inserting. MongoDB only (the reference driver keys a map by the
+    /// struct); passes trivially on REFERENCE.
+    ///
+    /// Control (MongoDB): d6d6c6f5, where the dotted upserts pick the order.
+    #[cfg(feature = "mongodb")]
+    #[tokio::test]
+    #[allow(clippy::disallowed_methods)]
+    async fn every_writer_creates_its_row_id_in_one_field_order() {
+        database_test!(|db| async move {
+            use futures::TryStreamExt;
+
+            let crate::Database::MongoDb(mongo) = &db else {
+                return;
+            };
+            let id = new_id();
+            db.insert_channel(&thread(&id)).await.unwrap();
+            let users: Vec<String> = (0..7).map(|_| new_id()).collect();
+
+            db.acknowledge_message(&id, &users[0], M1).await.unwrap();
+            db.add_mention_to_unread(&id, &users[1], &[new_id()])
+                .await
+                .unwrap();
+            db.add_mention_to_many_unreads(&id, std::slice::from_ref(&users[2]), &[new_id()])
+                .await
+                .unwrap();
+            db.add_mention_to_many_unreads(&id, &users[3..5], &[new_id()])
+                .await
+                .unwrap();
+            db.advance_dm_status(&id, &users[5], Some(M1), None)
+                .await
+                .unwrap();
+            db.acknowledge_channels(&users[6], std::slice::from_ref(&id))
+                .await
+                .unwrap();
+            // No users: no row at all
+            db.add_mention_to_many_unreads(&id, &[], &[new_id()])
+                .await
+                .unwrap();
+
+            let rows: Vec<bson::Document> = mongo
+                .col::<bson::Document>("channel_unreads")
+                .find(bson::doc! { "_id.channel": &id })
+                .await
+                .unwrap()
+                .try_collect()
+                .await
+                .unwrap();
+            assert_eq!(rows.len(), users.len(), "{rows:#?}");
+            for row in &rows {
+                let keys: Vec<&str> = row
+                    .get_document("_id")
+                    .unwrap()
+                    .keys()
+                    .map(String::as_str)
+                    .collect();
+                assert_eq!(keys, ["channel", "user"], "{row:?}");
             }
         });
     }
