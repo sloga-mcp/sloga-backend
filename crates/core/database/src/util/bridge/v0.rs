@@ -1108,7 +1108,11 @@ impl crate::Snapshot {
                 },
                 crate::SnapshotContent::Server(server) => SnapshotContent::Server(server.into()),
                 crate::SnapshotContent::User(user) => {
-                    SnapshotContent::User(user.into_self(false).await)
+                    // Staff read this; the reported user's own settings are
+                    // theirs alone
+                    let mut user = user.into_self(false).await;
+                    user.privacy = None;
+                    SnapshotContent::User(user)
                 }
                 crate::SnapshotContent::ReporterMessage { message, context } => {
                     SnapshotContent::ReporterMessage { message, context }
@@ -4429,6 +4433,42 @@ mod e2ee_only_bridge_tests {
         let untouched: v0::PartialUser = crate::PartialUser::default().into();
         let json = serde_json::to_value(&untouched).unwrap();
         assert_eq!(json.get("e2ee_only"), None);
+    }
+
+    /// A user snapshot shown to staff in a report never carries the reported
+    /// user's privacy settings (they are on the user's own object only).
+    ///
+    /// Control: convert the snapshot with `into_self` as is.
+    #[tokio::test]
+    async fn a_user_snapshot_carries_no_privacy() {
+        let reported = crate::User {
+            privacy: Some(crate::UserPrivacy {
+                message_status: false,
+            }),
+            ..user(false)
+        };
+        assert!(
+            reported.clone().into_self(false).await.privacy.is_some(),
+            "the own object carries it, so the snapshot must clear it"
+        );
+
+        let snapshot = crate::Snapshot {
+            id: "01JA0000000000000000SNAPSHOT".to_string(),
+            report_id: "01JA00000000000000000REPORT".to_string(),
+            content: crate::SnapshotContent::User(reported),
+        }
+        .into_v0()
+        .await;
+        match snapshot.content {
+            v0::SnapshotContent::User(user) => {
+                assert!(user.privacy.is_none());
+                assert!(serde_json::to_value(&user)
+                    .unwrap()
+                    .get("privacy")
+                    .is_none());
+            }
+            _ => panic!("a user snapshot"),
+        }
     }
 
     #[tokio::test]

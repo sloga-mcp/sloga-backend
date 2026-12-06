@@ -18,6 +18,17 @@ use super::AbstractChannelUnreads;
 static COL: &str = "channel_unreads";
 static CHANNELS: &str = "channels";
 
+/// 11000, as a write error or a command error
+fn is_duplicate_key(error: &mongodb::error::Error) -> bool {
+    match &*error.kind {
+        mongodb::error::ErrorKind::Write(mongodb::error::WriteFailure::WriteError(write_error)) => {
+            write_error.code == 11000
+        }
+        mongodb::error::ErrorKind::Command(command_error) => command_error.code == 11000,
+        _ => false,
+    }
+}
+
 impl MongoDb {
     /// Delete every unread row for a channel if the channel no longer exists.
     /// Returns true if the channel is gone.
@@ -179,9 +190,9 @@ impl AbstractChannelUnreads for MongoDb {
 
     /// Move the message status pointers forward; see the trait.
     ///
-    /// One `$max` upsert, so two writers racing each other can only ever
-    /// leave the greater value, and the other fields of the row are never
-    /// touched. The gone-channel check runs after the write, as for the
+    /// `$max` writes only (an update of the existing row, else a create), so
+    /// two writers racing each other can only ever leave the greater value,
+    /// and the other fields of the row are never touched. The gone-channel check runs after the write, as for the
     /// other writes (see `discard_unreads_if_channel_gone`).
     async fn advance_dm_status(
         &self,
@@ -203,22 +214,71 @@ impl AbstractChannelUnreads for MongoDb {
         let unread = if max.is_empty() {
             self.fetch_unread(user_id, channel_id).await?
         } else {
-            self.col::<ChannelUnread>(COL)
-                .find_one_and_update(
-                    doc! {
-                        "_id.channel": channel_id,
-                        "_id.user": user_id,
-                    },
-                    doc! { "$max": max },
-                )
-                .with_options(
-                    FindOneAndUpdateOptions::builder()
-                        .upsert(true)
-                        .return_document(ReturnDocument::After)
-                        .build(),
-                )
+            // Not one upsert on the dotted paths. A row an upsert creates from
+            // `_id.channel` / `_id.user` gets its `_id` fields in no fixed
+            // order (observed on 8.2: both `{channel, user}` and
+            // `{user, channel}`), and whole-document equality is
+            // order-sensitive, so two such upserts racing for a missing row
+            // can insert TWO rows for one (channel, user) instead of failing
+            // with a duplicate key, and a later read sees either one.
+            //
+            // So: update an existing row, whatever its field order, by the
+            // dotted paths without upserting; only if there is none, create
+            // it by equality on the whole `_id` in the struct's order. Two
+            // creates racing then collide on that one `_id`; the server
+            // retries the loser as an update, and should it not, the loser
+            // is retried here as the plain update. (`acknowledge_message` and
+            // the mention upserts still upsert on the dotted paths and can
+            // create such a twin row, pre-existing and left as is.)
+            let collection = self.col::<ChannelUnread>(COL);
+            let update_existing = || {
+                collection
+                    .find_one_and_update(
+                        doc! {
+                            "_id.channel": channel_id,
+                            "_id.user": user_id,
+                        },
+                        doc! { "$max": max.clone() },
+                    )
+                    .with_options(
+                        FindOneAndUpdateOptions::builder()
+                            .return_document(ReturnDocument::After)
+                            .build(),
+                    )
+            };
+
+            match update_existing()
                 .await
                 .map_err(|_| create_database_error!("find_one_and_update", COL))?
+            {
+                Some(row) => Some(row),
+                None => {
+                    let created = collection
+                        .find_one_and_update(
+                            doc! {
+                                "_id": {
+                                    "channel": channel_id,
+                                    "user": user_id,
+                                },
+                            },
+                            doc! { "$max": max.clone() },
+                        )
+                        .with_options(
+                            FindOneAndUpdateOptions::builder()
+                                .upsert(true)
+                                .return_document(ReturnDocument::After)
+                                .build(),
+                        )
+                        .await;
+                    match created {
+                        Ok(row) => row,
+                        Err(error) if is_duplicate_key(&error) => update_existing()
+                            .await
+                            .map_err(|_| create_database_error!("find_one_and_update", COL))?,
+                        Err(_) => return Err(create_database_error!("find_one_and_update", COL)),
+                    }
+                }
+            }
         };
 
         if self.discard_unreads_if_channel_gone(channel_id).await? {

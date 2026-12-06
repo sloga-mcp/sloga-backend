@@ -273,6 +273,16 @@ pub async fn status(
 
 /// Generation of the newest settings-change fan-out per user. A newer
 /// change supersedes the running one, which stops before its next DM.
+///
+/// Per process: this cancels only a fan-out that the same delta replica
+/// started. With more than one replica, two changes landing on different
+/// replicas both run to the end, each telling the partners its own answer,
+/// and the later one may finish first. And because the superseded check
+/// runs once per DM, before its events, a fan-out superseded while it is
+/// on a DM still sends that DM's events: one stale "off" (or "on") can get
+/// through per change. Each event carries the answer at the time it was
+/// computed; a client that fetches `GET /channels/:c/status` gets the
+/// current one.
 static FANOUTS: Lazy<Mutex<HashMap<String, u64>>> = Lazy::new(Default::default);
 static NEXT_FANOUT: AtomicU64 = AtomicU64::new(1);
 
@@ -318,7 +328,10 @@ fn end_fanout(user_id: &str, generation: u64) {
 /// [`TOGGLE_FANOUT_CAP`] most recent DMs; a later change by the same user
 /// cancels this one before its next DM (the edit bucket allows two changes
 /// per 10 s, so a change within 10 s always finds the earlier fan-out
-/// cancellable).
+/// cancellable). Single-replica only: the cancel state is this process's
+/// [`FANOUTS`], so a change handled by another replica does not cancel this
+/// one, and a superseded fan-out can still send one stale answer for the DM
+/// it is on (see [`FANOUTS`]).
 pub fn spawn_toggle_fanout(db: Database, before: User, after: User) {
     let generation = begin_fanout(&after.id);
     tokio::spawn(async move {

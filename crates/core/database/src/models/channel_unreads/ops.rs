@@ -336,6 +336,43 @@ mod tests {
         });
     }
 
+    /// Two status writes racing for a row that does not exist yet (a
+    /// delivered report and an opened ack arriving together) both succeed and
+    /// both land: the loser of the insert is retried, not failed with a
+    /// duplicate key. Many fresh rows at once, two writers each, so the race
+    /// is actually run.
+    ///
+    /// Control (MongoDB): no retry of the duplicate key.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[allow(clippy::disallowed_methods)]
+    async fn dm_status_racing_first_writes_both_land() {
+        database_test!(|db| async move {
+            let user = new_id();
+            let channels: Vec<String> = (0..64).map(|_| new_id()).collect();
+            for id in &channels {
+                db.insert_channel(&thread(id)).await.unwrap();
+            }
+
+            let mut writers = Vec::new();
+            for id in &channels {
+                for (delivered, opened) in [(Some(M1), None), (None, Some(M2))] {
+                    let (db, id, user) = (db.clone(), id.clone(), user.clone());
+                    writers.push(tokio::spawn(async move {
+                        db.advance_dm_status(&id, &user, delivered, opened).await
+                    }));
+                }
+            }
+            for writer in writers {
+                assert!(writer.await.unwrap().is_ok(), "a racing write failed");
+            }
+
+            for id in &channels {
+                let stored = db.fetch_unread(&user, id).await.unwrap();
+                assert_eq!(pointers(stored), (some(M2), some(M2)), "{id}");
+            }
+        });
+    }
+
     /// The ack upsert, a mention push and a later ack with an older id
     /// (mark unread) all leave the status pointers in place.
     ///

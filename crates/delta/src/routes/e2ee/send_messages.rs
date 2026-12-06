@@ -292,7 +292,8 @@ async fn relay(
     // only (the sender's own devices are not in the set), never an envelope,
     // its ciphertext or its size. Off unless `e2ee_fanout_enabled` (and
     // `dm_dupe_enabled`): then nothing is cloned or spawned. A control send
-    // is observed too: its strangers count, but it is never taken as a reply.
+    // is observed too: its strangers count, and one answering a stranger
+    // who wrote first is never taken as a reply.
     if reached_other_user {
         let antispam_config = revolt_config::config().await.features.antispam;
         if antispam_config.e2ee_fanout_active() {

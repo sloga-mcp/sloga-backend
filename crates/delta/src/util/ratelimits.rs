@@ -566,12 +566,13 @@ impl<'a> RatelimitResolver<Request<'a>> for DeltaRatelimits {
             // backlog drains and each conversation with new messages sends
             // one delivered receipt, then an opened one as the user reads.
             // 60 covers that for 60 conversations in one window, twice the
-            // typed-message budget. A control refused here is kept and sent
-            // again with the same bytes, so a larger burst is delayed to the
-            // next window, never lost. Each control is at most
-            // MAX_CONTROL_CIPHERTEXT_LENGTH per envelope, a quarter of a
-            // message, so the bytes a sender can queue per window stay below
-            // the typed-message bucket's.
+            // typed-message budget. A control refused here is not re-posted:
+            // the app rebuilds and sends a fresh one later (the next receipt,
+            // or its reconnect resend), never the same bytes again, which the
+            // peer could not decrypt. So a larger burst only delays receipts.
+            // Each control is at most MAX_CONTROL_CIPHERTEXT_LENGTH per
+            // envelope, a quarter of a message, so the bytes a sender can
+            // queue per window stay below the typed-message bucket's.
             "e2ee_controls" => 60,
             "e2ee_backup_get" => 3,
             "e2ee" => 10,
