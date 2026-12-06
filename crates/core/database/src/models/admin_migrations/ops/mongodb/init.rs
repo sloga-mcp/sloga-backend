@@ -97,6 +97,27 @@ pub(crate) fn e2ee_removed_devices_index() -> bson::Document {
     }
 }
 
+/// Collection of encrypted marks on direct messages, one row per channel
+/// keyed by the channel id
+pub(crate) const E2EE_DM_MARKS_COLLECTION: &str = "e2ee_dm_marks";
+
+/// Name of the `e2ee_dm_marks` index on `recipients`
+pub(crate) const E2EE_DM_MARKS_INDEX_NAME: &str = "recipients";
+
+/// Serves one account's mark list and the account-deletion cascade, both
+/// matching one id against the `recipients` array (a multikey index), as
+/// one element of a `createIndexes` "indexes" array.
+///
+/// The one spec for this file and the dm-mark migration block.
+pub(crate) fn e2ee_dm_marks_index() -> bson::Document {
+    doc! {
+        "key": {
+            "recipients": 1_i32
+        },
+        "name": E2EE_DM_MARKS_INDEX_NAME
+    }
+}
+
 /// Collection of WebAuthn passkeys, one row per credential
 pub(crate) const PASSKEYS_COLLECTION: &str = "passkeys";
 
@@ -297,6 +318,10 @@ pub async fn create_database(db: &MongoDb) {
     db.create_collection(E2EE_REMOVED_DEVICES_COLLECTION)
         .await
         .expect("Failed to create e2ee_removed_devices collection.");
+
+    db.create_collection(E2EE_DM_MARKS_COLLECTION)
+        .await
+        .expect("Failed to create e2ee_dm_marks collection.");
 
     db.create_collection(PASSKEYS_COLLECTION)
         .await
@@ -1373,6 +1398,14 @@ pub async fn create_database(db: &MongoDb) {
     })
     .await
     .expect("Failed to create e2ee_removed_devices index.");
+
+    // The same spec the dm-mark migration block builds
+    db.run_command(doc! {
+        "createIndexes": E2EE_DM_MARKS_COLLECTION,
+        "indexes": [e2ee_dm_marks_index()]
+    })
+    .await
+    .expect("Failed to create e2ee_dm_marks recipients index.");
 
     // The same spec the passkeys migration block builds
     db.run_command(doc! {

@@ -1,7 +1,7 @@
 use revolt_database::events::client::EventV1;
 use revolt_database::util::permissions::DatabasePermissionQuery;
 use revolt_database::util::reference::Reference;
-use revolt_database::{Channel, Database, Interaction, InteractionKind, User};
+use revolt_database::{Channel, Database, Interaction, InteractionKind, Session, User};
 use revolt_models::v0;
 use revolt_permissions::{calculate_channel_permissions, ChannelPermission};
 use revolt_result::{create_error, Result};
@@ -25,6 +25,7 @@ use ulid::Ulid;
 pub async fn message_interact(
     db: &State<Database>,
     user: User,
+    session: Option<Session>,
     target: Reference<'_>,
     msg: Reference<'_>,
     data: Json<v0::DataMessageInteract>,
@@ -67,6 +68,7 @@ pub async fn message_interact(
         &user,
         &channel,
         &permission_channel,
+        session.as_ref(),
     )
     .await?;
 

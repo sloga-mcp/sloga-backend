@@ -4,7 +4,7 @@ use revolt_database::util::e2ee_only;
 use revolt_database::util::idempotency::IdempotencyKey;
 use revolt_database::util::permissions::DatabasePermissionQuery;
 use revolt_database::util::reference::Reference;
-use revolt_database::{Channel, Database, Message, MessageFlagsValue, Poll, User, AMQP};
+use revolt_database::{Channel, Database, Message, MessageFlagsValue, Poll, Session, User, AMQP};
 use revolt_models::v0::{self, MessageFlags};
 use revolt_permissions::{calculate_channel_permissions, ChannelPermission, PermissionQuery};
 use revolt_result::{create_error, Result};
@@ -29,6 +29,7 @@ pub async fn poll_create(
     db: &State<Database>,
     amqp: &State<AMQP>,
     user: User,
+    session: Option<Session>,
     target: Reference<'_>,
     data: Json<v0::DataPollCreate>,
     idempotency: IdempotencyKey,
@@ -77,9 +78,12 @@ pub async fn poll_create(
 
     // An encrypted-only account or group never takes a poll either: the
     // question and the answers are plain text. Refused in the same place,
-    // before slowmode, the nonce, the poll row and the message.
+    // before slowmode, the nonce, the poll row and the message. A direct
+    // message marked encrypted takes one only from a session bound to one
+    // of the author's devices (a bot has no session).
     let e2ee_config = config().await.features.e2ee.clone();
-    e2ee_only::plain_write_allowed(db, &e2ee_config, &user, &channel, None).await?;
+    e2ee_only::plain_write_allowed(db, &e2ee_config, &user, &channel, None, session.as_ref())
+        .await?;
 
     // Archived or locked threads reject polls exactly like normal messages.
     crate::util::threads::ensure_thread_writable(&channel, &permissions)?;
@@ -999,5 +1003,184 @@ mod protected_test {
         );
         assert!(ordinary.1.get("location").is_none(), "{}", ordinary.1);
         assert_eq!(protected, ordinary, "protected vs ordinary");
+    }
+}
+
+/// Passkey-first Part 2: a direct message carrying the encrypted mark takes
+/// a poll only from a session bound to one of the author's devices, while
+/// `[features.e2ee] dm_mark` is on. The helpers are shared with the tests of
+/// the other plain write routes.
+#[cfg(test)]
+pub mod passkey_first_dm_mark_tests {
+    use revolt_config::config;
+    use revolt_database::{iso8601_timestamp::Timestamp, Channel, E2EEDmMark, Session, User};
+    use rocket::http::Method;
+    use serde_json::json;
+    use ulid::Ulid;
+
+    use super::super::message_send::test::{
+        assert_accepted, assert_encryption_required, e2ee_dm, e2ee_messages_in, e2ee_request,
+    };
+    use crate::util::test::TestHarness;
+
+    /// Seed of the author's device bound to another session
+    pub const UNBOUND_SEED: u8 = 61;
+
+    /// Seed of the author's device bound to the session of the request
+    pub const BOUND_SEED: u8 = 62;
+
+    /// Store the encrypted mark on `dm`, through the database primitive
+    pub async fn mark_dm(harness: &TestHarness, dm: &Channel) {
+        let Channel::DirectMessage { recipients, .. } = dm else {
+            panic!("not a DM: {dm:?}");
+        };
+        assert!(
+            harness
+                .db
+                .set_e2ee_dm_mark(&E2EEDmMark {
+                    id: dm.id().to_string(),
+                    recipients: recipients.clone(),
+                    marked_at: Timestamp::from_unix_timestamp_ms(
+                        Timestamp::now_utc().to_unix_timestamp_ms(),
+                    ),
+                })
+                .await
+                .expect("set_e2ee_dm_mark"),
+            "the mark was not inserted"
+        );
+    }
+
+    /// A direct message between two accounts who share a server, with the
+    /// encrypted mark, and a device of the author bound to some other
+    /// session: the author's session is not bound
+    pub async fn marked_dm_with_unbound_author(
+        harness: &TestHarness,
+    ) -> (Session, User, Session, User, Channel) {
+        let (author_session, author, peer_session, peer, dm) = e2ee_dm(harness).await;
+        mark_with_unbound_author(harness, &author, &dm).await;
+        (author_session, author, peer_session, peer, dm)
+    }
+
+    /// Store the encrypted mark on `dm` and a device of `author` bound to
+    /// some other session (the stored `has_devices` stays false, so the
+    /// guard takes its live read)
+    pub async fn mark_with_unbound_author(harness: &TestHarness, author: &User, dm: &Channel) {
+        mark_dm(harness, dm).await;
+        harness
+            .new_e2ee_device(author, &Ulid::new().to_string(), UNBOUND_SEED)
+            .await;
+    }
+
+    /// Bind a second device of `author` to `session`
+    pub async fn bind_author(harness: &TestHarness, author: &User, session: &Session) {
+        harness
+            .new_e2ee_device(author, &session.id, BOUND_SEED)
+            .await;
+    }
+
+    /// Overwrite the config with `dm_mark` on; before the harness reads it
+    pub async fn dm_mark_on() {
+        revolt_config::overwrite_config(|settings| {
+            settings.features.e2ee.dm_mark = true;
+        })
+        .await;
+        assert!(
+            config().await.features.e2ee.dm_mark,
+            "precondition: dm_mark on"
+        );
+    }
+
+    /// Open poll rows of `channel_id`
+    async fn open_polls_in(harness: &TestHarness, channel_id: &str) -> usize {
+        harness
+            .db
+            .fetch_expired_open_polls(i64::MAX)
+            .await
+            .expect("polls")
+            .iter()
+            .filter(|poll| poll.channel == channel_id)
+            .count()
+    }
+
+    fn poll() -> serde_json::Value {
+        json!({
+            "question": "Lunch?",
+            "answers": [{ "text": "Yes" }, { "text": "No" }],
+            "nonce": Ulid::new().to_string()
+        })
+    }
+
+    /// With the switch on, a poll from a session that is not bound to any of
+    /// the author's devices is refused with `dm` and writes no poll row and
+    /// no message. Control: the same author's poll from a bound session is
+    /// created.
+    ///
+    /// Killing controls: the mark rule absent from `plain_write_allowed`
+    /// (the refusal fails), or the route passing `None` for the session
+    /// (the bound control is refused too).
+    #[test]
+    fn poll_in_a_marked_dm_needs_a_bound_session() {
+        crate::util::test::rt().block_on(async {
+            dm_mark_on().await;
+            Box::pin(poll_in_a_marked_dm_needs_a_bound_session_case()).await
+        })
+    }
+
+    async fn poll_in_a_marked_dm_needs_a_bound_session_case() {
+        let harness = TestHarness::new().await;
+        let (author_session, author, _, _, dm) = marked_dm_with_unbound_author(&harness).await;
+        let path = format!("/channels/{}/polls", dm.id());
+
+        let answer = e2ee_request(
+            &harness,
+            Method::Post,
+            &path,
+            &author_session,
+            Some(&poll()),
+        )
+        .await;
+        assert_encryption_required(&answer, "dm", "an unbound session in a marked DM");
+        assert_eq!(e2ee_messages_in(&harness, dm.id()).await, 0, "message");
+        assert_eq!(open_polls_in(&harness, dm.id()).await, 0, "poll row");
+
+        bind_author(&harness, &author, &author_session).await;
+        let answer = e2ee_request(
+            &harness,
+            Method::Post,
+            &path,
+            &author_session,
+            Some(&poll()),
+        )
+        .await;
+        assert_accepted(&answer, "a bound session");
+        assert_eq!(e2ee_messages_in(&harness, dm.id()).await, 1);
+        assert_eq!(open_polls_in(&harness, dm.id()).await, 1);
+    }
+
+    /// With the switch off (the default) the stored mark refuses nothing:
+    /// the same unbound poll is created
+    #[test]
+    fn poll_in_a_marked_dm_with_the_switch_off() {
+        crate::util::test::rt().block_on(Box::pin(poll_in_a_marked_dm_with_the_switch_off_case()))
+    }
+
+    async fn poll_in_a_marked_dm_with_the_switch_off_case() {
+        assert!(
+            !config().await.features.e2ee.dm_mark,
+            "precondition: dm_mark off"
+        );
+
+        let harness = TestHarness::new().await;
+        let (author_session, _, _, _, dm) = marked_dm_with_unbound_author(&harness).await;
+        let answer = e2ee_request(
+            &harness,
+            Method::Post,
+            &format!("/channels/{}/polls", dm.id()),
+            &author_session,
+            Some(&poll()),
+        )
+        .await;
+        assert_accepted(&answer, "an unbound session, switch off");
+        assert_eq!(open_polls_in(&harness, dm.id()).await, 1);
     }
 }

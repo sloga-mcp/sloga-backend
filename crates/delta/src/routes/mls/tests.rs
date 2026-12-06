@@ -1509,6 +1509,7 @@ async fn commit_size_caps_and_welcome_pairing_case() {
         &session_a,
         "/e2ee/messages".to_string(),
         serde_json::to_string(&v0::DataSendE2EEMessages {
+            mark_dm: None,
             device_id: device_a.device.device_id.clone(),
             protocol_version: E2EE_PROTOCOL_VERSION,
             envelopes: vec![v0::DataE2EEEnvelope {

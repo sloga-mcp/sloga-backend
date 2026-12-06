@@ -820,6 +820,28 @@ impl E2EEIdentity {
         }
     }
 
+    /// Write the account's stored device flag (`User.has_devices`) from
+    /// its current device list and return it: true while at least one
+    /// device identity is published. A plain store write with no event;
+    /// the flag is server-side only.
+    ///
+    /// Called after a first publication and after every revocation that
+    /// removed a device (see [`Self::revoke_device`]).
+    pub async fn sync_has_devices(db: &Database, user_id: &str) -> Result<bool> {
+        let has_devices = !db.fetch_e2ee_identities(user_id).await?.is_empty();
+        db.update_user(
+            user_id,
+            &crate::PartialUser {
+                has_devices: Some(has_devices),
+                ..Default::default()
+            },
+            vec![],
+        )
+        .await?;
+
+        Ok(has_devices)
+    }
+
     /// Revoke a device: delete its identity, one-time keys and queued
     /// envelopes, then notify. Idempotent; returns whether the device existed.
     ///
@@ -923,7 +945,9 @@ impl E2EEIdentity {
         Ok(())
     }
 
-    /// The S1 revocation (delete, KeyPackages, `E2EEDeviceDelete`) with,
+    /// The S1 revocation (delete, KeyPackages, `E2EEDeviceDelete`; the
+    /// stored device flag is re-synced right after a delete that removed
+    /// a row, best-effort) with,
     /// while `formats_v2` is on, the second pending pass between the
     /// KeyPackage delete and the broadcast: it catches a Text commit that
     /// added the device after the first pass. If that pass fails the device
@@ -939,6 +963,15 @@ impl E2EEIdentity {
         changed: &mut BTreeSet<String>,
     ) -> Result<bool> {
         let existed = db.delete_e2ee_device(user_id, device_id).await?;
+
+        // The account's stored device flag follows the removal. Best-effort:
+        // the device is already gone, so a failed write never fails the
+        // revocation
+        if existed {
+            if let Err(error) = Self::sync_has_devices(db, user_id).await {
+                revolt_config::capture_error(&error);
+            }
+        }
 
         // A revoked device's MLS KeyPackages must leave the directory with
         // it — a claim against a dead device would brick the joiner's
@@ -1580,6 +1613,144 @@ mod multi_device_tests {
 }
 
 #[cfg(test)]
+mod device_flag_tests {
+    use super::super::tests::make_device;
+    use super::E2EEIdentity;
+    use crate::{Database, User};
+
+    async fn insert_user(db: &Database, id: &str, has_devices: bool) {
+        db.insert_user(&User {
+            id: id.to_string(),
+            username: format!("Flag{id}"),
+            discriminator: "1001".to_string(),
+            has_devices,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    }
+
+    async fn stored_flag(db: &Database, id: &str) -> bool {
+        db.fetch_user(id).await.unwrap().has_devices
+    }
+
+    /// A publication followed by the sync stores `true` and returns it.
+    /// Mutations: the sync not writing, or writing a constant `false`.
+    #[tokio::test]
+    async fn sync_after_a_publication_stores_true() {
+        database_test!(|db| async move {
+            let user = "user_flag_publish";
+            insert_user(&db, user, false).await;
+            assert!(!stored_flag(&db, user).await, "the control: no flag yet");
+
+            db.insert_e2ee_identity(&make_device(user).identity)
+                .await
+                .unwrap();
+            assert!(E2EEIdentity::sync_has_devices(&db, user).await.unwrap());
+            assert!(stored_flag(&db, user).await, "the flag was not stored");
+        });
+    }
+
+    /// A sync on an account with no device writes `false` over a stale
+    /// `true`, and another account's device does not count. Mutations: the
+    /// sync skipping the write when the list is empty, or reading devices
+    /// across accounts.
+    #[tokio::test]
+    async fn sync_without_devices_stores_false() {
+        database_test!(|db| async move {
+            let user = "user_flag_none";
+            insert_user(&db, user, true).await;
+            db.insert_e2ee_identity(&make_device("user_flag_someone_else").identity)
+                .await
+                .unwrap();
+            assert!(stored_flag(&db, user).await, "the control: a stale flag");
+
+            assert!(!E2EEIdentity::sync_has_devices(&db, user).await.unwrap());
+            assert!(!stored_flag(&db, user).await, "the stale flag survived");
+        });
+    }
+
+    /// Revoking the account's last device clears the stored flag.
+    /// Mutation: the sync call removed from `delete_revoked_device`.
+    #[tokio::test]
+    async fn revoking_the_last_device_clears_the_flag() {
+        database_test!(|db| async move {
+            let user = "user_flag_last";
+            insert_user(&db, user, false).await;
+            let device = make_device(user).identity;
+            db.insert_e2ee_identity(&device).await.unwrap();
+            assert!(E2EEIdentity::sync_has_devices(&db, user).await.unwrap());
+            assert!(stored_flag(&db, user).await, "the control: flag set");
+
+            assert!(E2EEIdentity::revoke_device(&db, user, &device.device_id)
+                .await
+                .unwrap());
+            assert!(
+                !stored_flag(&db, user).await,
+                "the flag outlived the last device"
+            );
+        });
+    }
+
+    /// Revoking one of two devices keeps the stored flag. Mutation: the
+    /// revocation writing `false` instead of syncing from the device list.
+    #[tokio::test]
+    async fn revoking_one_of_two_devices_keeps_the_flag() {
+        database_test!(|db| async move {
+            let user = "user_flag_two";
+            insert_user(&db, user, false).await;
+            let (gone, kept) = (make_device(user).identity, make_device(user).identity);
+            db.insert_e2ee_identity(&gone).await.unwrap();
+            db.insert_e2ee_identity(&kept).await.unwrap();
+            assert!(E2EEIdentity::sync_has_devices(&db, user).await.unwrap());
+
+            assert!(E2EEIdentity::revoke_device(&db, user, &gone.device_id)
+                .await
+                .unwrap());
+            assert!(stored_flag(&db, user).await, "a device remains");
+            assert!(db.fetch_e2ee_identity(user, &kept.device_id).await.is_ok());
+        });
+    }
+
+    /// A failed flag write never fails the revocation: the device is gone
+    /// and the call answers that it existed. The reference store fails the
+    /// write for an account with no user row (Mongo test builds panic on a
+    /// failed write instead, see the match). Mutation: the sync error
+    /// propagated (`?`) instead of captured.
+    #[tokio::test]
+    async fn a_failed_flag_write_never_fails_the_revocation() {
+        database_test!(|db| async move {
+            let user = "user_flag_failing";
+            let device = make_device(user).identity;
+            db.insert_e2ee_identity(&device).await.unwrap();
+
+            match &db {
+                // No user row: the reference store answers the write NotFound
+                Database::Reference(_) => {
+                    assert!(
+                        E2EEIdentity::sync_has_devices(&db, user).await.is_err(),
+                        "the control: the write fails without a user row"
+                    );
+                }
+                // The Mongo driver's `query!` unwraps a failed write in debug
+                // builds (release builds return the error), so a failed flag
+                // write is only observable on the reference store in tests
+                #[cfg(feature = "mongodb")]
+                Database::MongoDb(_) => return,
+            }
+
+            assert!(E2EEIdentity::revoke_device(&db, user, &device.device_id)
+                .await
+                .expect("a failed flag write must not fail the revocation"));
+            assert!(db
+                .fetch_e2ee_identity(user, &device.device_id)
+                .await
+                .is_err());
+        });
+    }
+}
+
+#[cfg(test)]
 mod revoke_eviction_wiring_tests {
     /// The body of `async fn fn_name` in this file: comment lines dropped,
     /// and whitespace kept only between two identifier characters, so the
@@ -1698,5 +1869,38 @@ mod revoke_eviction_wiring_tests {
         let eviction = inner.find(evict).expect("the eviction");
         let done = inner.find("second_pass.map(|()|existed)").expect("the result");
         assert!(broadcast < eviction && eviction < done, "{inner}");
+    }
+
+    /// The stored device flag is re-synced right after the delete, only
+    /// for a device this call removed, with its error captured and never
+    /// returned, and before the KeyPackage delete. Mutations: the hook
+    /// removed, moved, ungated, or its error propagated with `?`.
+    #[test]
+    fn revocation_resyncs_the_device_flag_after_the_delete() {
+        let inner = fn_body("delete_revoked_device");
+        let hook = "let existed=db.delete_e2ee_device(user_id,device_id).await?;\
+                    if existed{if let Err(error)=Self::sync_has_devices(db,user_id).await{\
+                    revolt_config::capture_error(&error);}}\
+                    db.delete_mls_key_packages(user_id,device_id).await?;";
+        assert_eq!(inner.matches(hook).count(), 1, "{inner}");
+        assert_eq!(inner.matches("sync_has_devices(").count(), 1, "{inner}");
+    }
+
+    /// The sync is a plain store write: no event, no `User::update`.
+    /// Mutation: the write routed through `User::update` or a publish.
+    #[test]
+    fn device_flag_sync_writes_without_an_event() {
+        let sync = fn_body("sync_has_devices");
+        assert!(
+            sync.contains(
+                "db.update_user(user_id,&crate::PartialUser{has_devices:Some(has_devices),\
+                 ..Default::default()},vec![]).await?;"
+            ),
+            "{sync}"
+        );
+        assert_eq!(sync.matches(".update").count(), 1, "{sync}");
+        for publish in ["EventV1", ".p(", ".private(", "broadcast_device_change"] {
+            assert!(!sync.contains(publish), "{publish} in {sync}");
+        }
     }
 }

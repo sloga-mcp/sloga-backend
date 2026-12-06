@@ -84,6 +84,13 @@ auto_derived_partial!(
         /// Public. Only `PUT /e2ee/only` and account deletion write it.
         #[serde(skip_serializing_if = "crate::if_false", default)]
         pub e2ee_only: bool,
+        /// Whether the account has at least one published E2EE device
+        ///
+        /// Derived by the server (publish, removal, sweeps, backfill);
+        /// never set by a client, separate from `e2ee_enabled`. Server-side
+        /// only: not in the v0 user.
+        #[serde(skip_serializing_if = "crate::if_false", default)]
+        pub has_devices: bool,
 
         /// Linked streaming channels (public denormalized copy; tokens live
         /// ONLY in the private user_stream_connections collection)
@@ -409,6 +416,7 @@ impl Default for User {
             bot: Default::default(),
             e2ee_enabled: Default::default(),
             e2ee_only: Default::default(),
+            has_devices: Default::default(),
             connections: Default::default(),
             name_style: Default::default(),
             custom_badge: Default::default(),
@@ -1656,6 +1664,9 @@ impl User {
         // Removal tombstones (multi-device D8) outlive device revocation by
         // design; they die with the account.
         db.delete_all_e2ee_removed_devices(&self.id).await?;
+
+        // Encrypted marks on the account's direct messages die with it.
+        db.delete_e2ee_dm_marks_for_user(&self.id).await?;
 
         // Passkeys die with the account: a deleted account keeps no
         // credential, and a discoverable login must not resolve to it.
@@ -2955,6 +2966,112 @@ mod tests {
                 "another account's passkey was removed"
             );
         });
+    }
+
+    /// Deleting the account removes the encrypted marks of its direct
+    /// messages, and no mark between two other accounts
+    #[tokio::test]
+    async fn delete_removes_the_accounts_dm_marks() {
+        database_test!(|db| async move {
+            const PEER: &str = "01JA00000000000000000PEERM";
+            const OTHER: &str = "01JA00000000000000000OTHMK";
+            const THIRD: &str = "01JA00000000000000000THRMK";
+            let mut user = User {
+                id: "01JA0000000000000000000MKD".to_string(),
+                username: "Marked".to_string(),
+                discriminator: "1005".to_string(),
+                ..Default::default()
+            };
+            db.insert_user(&user).await.unwrap();
+
+            for (channel_id, recipients) in [
+                ("01JA0000000000000000000DM1", [user.id.as_str(), PEER]),
+                ("01JA0000000000000000000DM2", [OTHER, user.id.as_str()]),
+                ("01JA0000000000000000000DM3", [OTHER, THIRD]),
+            ] {
+                db.set_e2ee_dm_mark(&crate::E2EEDmMark {
+                    id: channel_id.to_string(),
+                    recipients: recipients.iter().map(|id| id.to_string()).collect(),
+                    marked_at: iso8601_timestamp::Timestamp::from_unix_timestamp_ms(
+                        iso8601_timestamp::Timestamp::now_utc().to_unix_timestamp_ms(),
+                    ),
+                })
+                .await
+                .unwrap();
+            }
+            assert!(
+                db.fetch_e2ee_dm_mark("01JA0000000000000000000DM1")
+                    .await
+                    .unwrap()
+                    .is_some(),
+                "the control: the marks are stored"
+            );
+
+            user.delete(&db).await.unwrap();
+
+            for channel_id in ["01JA0000000000000000000DM1", "01JA0000000000000000000DM2"] {
+                assert!(
+                    db.fetch_e2ee_dm_mark(channel_id).await.unwrap().is_none(),
+                    "the deleted account's mark on {channel_id} survived"
+                );
+            }
+            assert!(
+                db.fetch_e2ee_dm_mark("01JA0000000000000000000DM3")
+                    .await
+                    .unwrap()
+                    .is_some(),
+                "a mark between two other accounts was removed"
+            );
+        });
+    }
+
+    /// The stored device flag is server-side only: it round-trips through
+    /// the stored user, is left out of the stored document while false, and
+    /// never reaches the v0 user (own view or anyone else's)
+    #[tokio::test]
+    async fn has_devices_is_stored_but_never_in_the_v0_user() {
+        let user = User {
+            id: "01JA0000000000000000000HD1".to_string(),
+            username: "Enrolled".to_string(),
+            discriminator: "1006".to_string(),
+            has_devices: true,
+            ..Default::default()
+        };
+
+        let stored = serde_json::to_value(&user).unwrap();
+        assert_eq!(
+            stored.get("has_devices"),
+            Some(&serde_json::Value::Bool(true))
+        );
+        let back: User = serde_json::from_value(stored).unwrap();
+        assert!(back.has_devices);
+
+        let off = User {
+            has_devices: false,
+            ..user.clone()
+        };
+        let stored = serde_json::to_value(&off).unwrap();
+        assert_eq!(stored.get("has_devices"), None);
+        let back: User = serde_json::from_value(stored).unwrap();
+        assert!(!back.has_devices, "a missing key reads as false");
+
+        // Each v0 view of an account that has devices leaves the flag out
+        let own = user.clone().into_self(true).await;
+        let own = serde_json::to_value(own).unwrap();
+        assert_eq!(own.get("has_devices"), None, "own view");
+        let seen = user.clone().into_known(None::<&User>, false).await;
+        let seen = serde_json::to_value(seen).unwrap();
+        assert_eq!(seen.get("has_devices"), None, "another view");
+        let known = user.clone().into_known_static(false).await;
+        let known = serde_json::to_value(known).unwrap();
+        assert_eq!(known.get("has_devices"), None, "static view");
+        let partial: v0::PartialUser = PartialUser {
+            has_devices: Some(true),
+            ..Default::default()
+        }
+        .into();
+        let partial = serde_json::to_value(partial).unwrap();
+        assert_eq!(partial.get("has_devices"), None, "v0 partial");
     }
 
     /// A deleted account does not stay encrypted-only, in memory or stored

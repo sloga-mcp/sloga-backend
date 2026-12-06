@@ -378,7 +378,7 @@ fn scan_catches_an_ungated_writer_and_stale_rows() {
     // A guard named only in a comment is not a guard
     let ungated = scanned(concat!(
         "async fn route(db: &Database, channel: &Channel) -> Result<()> {\n",
-        "    // plain_write_allowed(db, cfg, user, channel, None).await?;\n",
+        "    // plain_write_allowed(db, cfg, user, channel, None, session.as_ref()).await?;\n",
         "    let mut message = Message::default();\n",
         "    message\n",
         "        .send(db, None, author, None, None, channel, true)\n",
@@ -390,7 +390,7 @@ fn scan_catches_an_ungated_writer_and_stale_rows() {
 
     let gated = scanned(concat!(
         "async fn route(db: &Database, cfg: &E2EEFeatures, user: &User, channel: &Channel) -> Result<()> {\n",
-        "    e2ee_only::plain_write_allowed(db, cfg, user, channel, None).await?;\n",
+        "    e2ee_only::plain_write_allowed(db, cfg, user, channel, None, session.as_ref()).await?;\n",
         "    if channel.is_protected() {\n",
         "        return Err(create_error!(ChannelProtected));\n",
         "    }\n",
@@ -496,7 +496,7 @@ fn scan_catches_a_must_guard_file_without_a_guard() {
         "}\n",
         "#[cfg(test)]\n",
         "mod tests {\n",
-        "    fn f() { e2ee_only::plain_write_allowed(db, cfg, user, channel, None); }\n",
+        "    fn f() { e2ee_only::plain_write_allowed(db, cfg, user, channel, None, None); }\n",
         "}\n",
     ));
     assert!(unguarded.triggers.is_empty(), "{:?}", unguarded);
@@ -504,7 +504,7 @@ fn scan_catches_a_must_guard_file_without_a_guard() {
 
     let guarded = scanned(concat!(
         "async fn caption(db: &Database, cfg: &E2EEFeatures, user: &User, channel: &Channel, text: String) -> Result<()> {\n",
-        "    e2ee_only::plain_write_allowed(db, cfg, user, channel, None).await?;\n",
+        "    e2ee_only::plain_write_allowed(db, cfg, user, channel, None, session.as_ref()).await?;\n",
         "    broadcast(text).await\n",
         "}\n",
     ));
@@ -574,4 +574,501 @@ fn without_test_modules_cuts_test_modules_only() {
     assert!(!kept.contains("fnb()"), "{}", kept);
     assert!(!kept.contains("fne()"), "{}", kept);
     assert!(!kept.contains("fnf()"), "{}", kept);
+}
+
+/// Calls that carry the caller's session to the guard's direct message mark
+/// rule, each with the position of the session argument (1-based, the last
+/// one). A route passes the session it was called with, so a marked direct
+/// message can tell an app session bound to a device from everything else.
+/// A route-file helper that takes a session and hands it to the guard is
+/// listed too (the watch-together media helper), so its callers are read.
+const SESSION_CALLS: &[(&str, usize)] = &[
+    ("plain_write_allowed(", 6),
+    ("ensure_interactions_allowed_in(", 5),
+    ("require_plain_media_allowed(", 4),
+];
+
+/// Route calls that pass no session, each with the reason: (file, call,
+/// reason). A row fails when its file is gone or that call no longer passes
+/// `None`, so the table cannot go stale. Every other route a person calls
+/// passes its session; crond is outside delta and passes `None`.
+const SESSIONLESS: &[(&str, &str, &str)] = &[
+    (
+        "channels/message_schedule.rs",
+        "plain_write_allowed(",
+        "delivery is sessionless (crond), so a marked direct message would always drop \
+         the row: decided at schedule time without a session, refused whatever session asks",
+    ),
+    (
+        "interactions/modal.rs",
+        "ensure_interactions_allowed_in(",
+        "bot-authenticated: a bot holds no session",
+    ),
+    (
+        "interactions/respond.rs",
+        "ensure_interactions_allowed_in(",
+        "bot-authenticated: a bot holds no session",
+    ),
+];
+
+/// One occurrence of a call name in code without comments or whitespace
+#[derive(Debug, PartialEq)]
+enum CallSite {
+    /// A call, its arguments split at top-level commas
+    Call(Vec<String>),
+    /// The name right after an identifier the scan cannot tell from a call
+    /// (`return name(` reads `returnname(`), with that identifier
+    Unreadable(String),
+}
+
+/// Every occurrence of `name` (ending in `(`) in `code` (no comments, no
+/// whitespace). One right after `fn` is a definition and one right after
+/// `_` is part of a longer name: both are skipped. Any other identifier
+/// right before it makes it `Unreadable`, so a call the scan cannot read is
+/// reported, never passed over.
+fn call_sites(code: &str, name: &str) -> Vec<CallSite> {
+    let mut sites = Vec::new();
+
+    for (at, _) in code.match_indices(name) {
+        let before = &code[..at];
+        let start = before
+            .char_indices()
+            .rev()
+            .find(|(_, c)| !(c.is_alphanumeric() || *c == '_'))
+            .map_or(0, |(end, c)| end + c.len_utf8());
+        let identifier = &before[start..];
+        if identifier.ends_with("fn") || identifier.ends_with('_') {
+            continue;
+        }
+        if !identifier.is_empty() {
+            sites.push(CallSite::Unreadable(identifier.to_string()));
+            continue;
+        }
+
+        let mut arguments = vec![String::new()];
+        let mut depth = 0usize;
+        for c in code[at + name.len()..].chars() {
+            match c {
+                '(' | '[' | '{' => depth += 1,
+                ')' | ']' | '}' if depth == 0 => break,
+                ')' | ']' | '}' => depth -= 1,
+                ',' if depth == 0 => {
+                    arguments.push(String::new());
+                    continue;
+                }
+                _ => {}
+            }
+            arguments.last_mut().expect("never empty").push(c);
+        }
+        // rustfmt's trailing comma
+        if arguments.len() > 1 && arguments.last().is_some_and(String::is_empty) {
+            arguments.pop();
+        }
+        sites.push(CallSite::Call(arguments));
+    }
+
+    sites
+}
+
+/// Whether `argument` (no whitespace) is the literal `None`, path and
+/// turbofish forms included (`Option::None`, `None::<&Session>`)
+fn is_literal_none(argument: &str) -> bool {
+    let mut path = String::new();
+    let mut depth = 0usize;
+    for c in argument.chars() {
+        match c {
+            '<' => depth += 1,
+            '>' => depth = depth.saturating_sub(1),
+            _ if depth == 0 => path.push(c),
+            _ => {}
+        }
+    }
+
+    let path = path.trim_end_matches("::");
+    path.chars()
+        .all(|c| c.is_alphanumeric() || c == '_' || c == ':')
+        && (path == "None" || path.ends_with("::None"))
+}
+
+/// Every call in `SESSION_CALLS` across `files` (code without comments,
+/// whitespace or test modules) that passes no session and has no row in
+/// `sessionless`, every such call the scan cannot read, and every bad
+/// `sessionless` row
+fn session_problems(
+    files: &BTreeMap<String, String>,
+    sessionless: &[(&str, &str, &str)],
+) -> Vec<String> {
+    let mut found = Vec::new();
+    let mut listed = BTreeSet::new();
+
+    for (file, call, reason) in sessionless {
+        if !listed.insert((*file, *call)) {
+            found.push(format!("{}: {} listed in SESSIONLESS twice", file, call));
+        }
+        if reason.trim().is_empty() {
+            found.push(format!("{}: SESSIONLESS row without a reason", file));
+        }
+        let position = SESSION_CALLS
+            .iter()
+            .find(|(name, _)| name == call)
+            .map(|(_, position)| *position);
+        match (files.get(*file), position) {
+            (_, None) => found.push(format!(
+                "{}: SESSIONLESS row for {}, which is not in SESSION_CALLS",
+                file, call
+            )),
+            (None, _) => found.push(format!(
+                "{}: SESSIONLESS row for a route file that does not exist: drop it",
+                file
+            )),
+            (Some(code), Some(position)) => {
+                let passes_none = call_sites(code, call).iter().any(|site| {
+                    matches!(site, CallSite::Call(arguments)
+                        if arguments.len() == position
+                            && is_literal_none(&arguments[position - 1]))
+                });
+                if !passes_none {
+                    found.push(format!(
+                        "{}: SESSIONLESS row, but {}..) no longer passes None: drop it",
+                        file, call
+                    ));
+                }
+            }
+        }
+    }
+
+    for (file, code) in files {
+        for (call, position) in SESSION_CALLS {
+            for site in call_sites(code, call) {
+                let arguments = match site {
+                    CallSite::Call(arguments) => arguments,
+                    CallSite::Unreadable(identifier) => {
+                        found.push(format!(
+                            "{}: {}..) follows `{}`, which the scan cannot read: call it by its path",
+                            file, call, identifier
+                        ));
+                        continue;
+                    }
+                };
+                if arguments.len() != *position {
+                    found.push(format!(
+                        "{}: {}..) has {} arguments, the session is argument {}",
+                        file,
+                        call,
+                        arguments.len(),
+                        position
+                    ));
+                    continue;
+                }
+
+                let session = &arguments[position - 1];
+                if is_literal_none(session) {
+                    if !listed.contains(&(file.as_str(), *call)) {
+                        found.push(format!(
+                            "{}: {}..) passes None as the session: pass the caller's session, \
+                             or add a SESSIONLESS row with a reason",
+                            file, call
+                        ));
+                    }
+                } else if !session.to_lowercase().contains("session") {
+                    found.push(format!(
+                        "{}: {}..) passes `{}` as the session: pass the caller's session",
+                        file, call, session
+                    ));
+                }
+            }
+        }
+    }
+
+    found
+}
+
+/// Code (no comments, no whitespace, no test modules) of every non-test
+/// route file under `root`, relative and `/`-separated
+fn route_code(root: &Path) -> BTreeMap<String, String> {
+    let mut found = BTreeMap::new();
+    let mut pending = vec![root.to_path_buf()];
+
+    while let Some(dir) = pending.pop() {
+        let entries = std::fs::read_dir(&dir)
+            .unwrap_or_else(|error| panic!("read {}: {}", dir.display(), error));
+        for entry in entries {
+            let path = entry.expect("a directory entry").path();
+            if path.is_dir() {
+                pending.push(path);
+                continue;
+            }
+            if path.extension().and_then(|extension| extension.to_str()) != Some("rs") {
+                continue;
+            }
+
+            let relative = path
+                .strip_prefix(root)
+                .expect("under the routes directory")
+                .to_string_lossy()
+                .replace('\\', "/");
+            if is_test_only(&relative) {
+                continue;
+            }
+
+            let source = std::fs::read_to_string(&path)
+                .unwrap_or_else(|error| panic!("read {}: {}", path.display(), error));
+            found.insert(
+                relative,
+                without_test_modules(&without_whitespace(&without_comments(&source))),
+            );
+        }
+    }
+
+    found
+}
+
+/// Every plain-write route passes its caller's session to the guard; the
+/// bot-authenticated interaction routes and the schedule route (its
+/// delivery has no session) are the listed exceptions.
+///
+/// Controls: any route's `session.as_ref()` argument replaced with `None`
+/// (or a call left at five arguments) → a problem for that file; a
+/// `require_plain_media_allowed(..)` call in `watch.rs` passing `None` → a
+/// problem for `watch.rs`; the schedule route passing its session while its
+/// row stays → a stale row.
+#[test]
+fn every_plain_write_passes_the_callers_session() {
+    let root = Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/src/routes"));
+    let files = route_code(root);
+
+    // The scan reads the real tree: known callers show their calls
+    for (file, call) in [
+        ("channels/message_send.rs", "plain_write_allowed("),
+        (
+            "channels/interaction_create.rs",
+            "ensure_interactions_allowed_in(",
+        ),
+        ("interactions/respond.rs", "ensure_interactions_allowed_in("),
+        ("channels/watch.rs", "require_plain_media_allowed("),
+    ] {
+        let code = files
+            .get(file)
+            .unwrap_or_else(|| panic!("{}: not scanned", file));
+        assert!(
+            call_sites(code, call)
+                .iter()
+                .any(|site| matches!(site, CallSite::Call(_))),
+            "{}: no {}..) call seen",
+            file,
+            call
+        );
+    }
+
+    let found = session_problems(&files, SESSIONLESS);
+    assert!(found.is_empty(), "Session scan:\n{}", found.join("\n"));
+}
+
+/// The interaction helper hands the route's session on: the outer form to
+/// the inner one, the inner one to the guard.
+///
+/// Control: either `session` argument in `util/interactions.rs` replaced
+/// with `None` → the assertion for that call fails.
+#[test]
+fn the_interaction_helper_passes_the_session_on() {
+    let source = std::fs::read_to_string(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/src/util/interactions.rs"
+    ))
+    .expect("read util/interactions.rs");
+    let code = without_test_modules(&without_whitespace(&without_comments(&source)));
+
+    for call in ["plain_write_allowed(", "interactions_allowed_in("] {
+        let sites = call_sites(&code, call);
+        assert!(
+            !sites.is_empty(),
+            "util/interactions.rs: no {}..) call",
+            call
+        );
+        for site in sites {
+            assert!(
+                matches!(&site, CallSite::Call(arguments)
+                    if arguments.len() == 6 && arguments[5] == "session"),
+                "util/interactions.rs: {}..) must pass `session` as argument 6, got {:?}",
+                call,
+                site
+            );
+        }
+    }
+}
+
+#[test]
+fn session_scan_catches_a_missing_session_and_stale_rows() {
+    let code = |source: &str| without_test_modules(&without_whitespace(&without_comments(source)));
+
+    let passes = code(concat!(
+        "async fn route(db: &Database, session: Option<Session>) -> Result<()> {\n",
+        "    // e2ee_only::plain_write_allowed(db, cfg, user, channel, None, None).await?;\n",
+        "    e2ee_only::plain_write_allowed(db, cfg, &user, &channel, None, session.as_ref())\n",
+        "        .await?;\n",
+        "    crate::util::interactions::ensure_interactions_allowed_in(\n",
+        "        db,\n",
+        "        &user,\n",
+        "        &channel,\n",
+        "        &permission_channel,\n",
+        "        session.as_ref(),\n",
+        "    )\n",
+        "    .await?;\n",
+        "    e2ee_only::plain_write_allowed_unauthored(cfg, &channel)\n",
+        "}\n",
+        "#[cfg(test)]\n",
+        "mod tests {\n",
+        "    fn f() { e2ee_only::plain_write_allowed(db, cfg, user, channel, None, None); }\n",
+        "}\n",
+    ));
+    assert_eq!(
+        call_sites(&passes, "plain_write_allowed("),
+        [CallSite::Call(
+            ["db", "cfg", "&user", "&channel", "None", "session.as_ref()"]
+                .map(String::from)
+                .to_vec()
+        )]
+    );
+    assert_eq!(
+        call_sites(&passes, "ensure_interactions_allowed_in(").len(),
+        1
+    );
+
+    let bot = code(concat!(
+        "async fn respond(db: &Database) -> Result<()> {\n",
+        "    crate::util::interactions::ensure_interactions_allowed_in(\n",
+        "        db,\n",
+        "        &user,\n",
+        "        &channel,\n",
+        "        &permission_channel,\n",
+        "        None,\n",
+        "    )\n",
+        "    .await\n",
+        "}\n",
+    ));
+    let none = code(
+        "fn route() { e2ee_only::plain_write_allowed(db, cfg, user, channel, None, None).await }\n",
+    );
+    let typed_none = code(concat!(
+        "fn route() {\n",
+        "    e2ee_only::plain_write_allowed(db, cfg, user, channel, None, Option::<&Session>::None)\n",
+        "        .await\n",
+        "}\n",
+    ));
+    let five =
+        code("fn route() { e2ee_only::plain_write_allowed(db, cfg, user, channel, None).await }\n");
+    let unnamed = code(
+        "fn route() { e2ee_only::plain_write_allowed(db, cfg, user, channel, None, Default::default()).await }\n",
+    );
+    let unreadable = code(
+        "fn route() { return plain_write_allowed(db, cfg, user, channel, None, session.as_ref()); }\n",
+    );
+
+    for literal in [
+        "None",
+        "Option::None",
+        "None::<&Session>",
+        "Option::<&Session>::None",
+    ] {
+        assert!(is_literal_none(literal), "{}", literal);
+    }
+    for session in ["session.as_ref()", "session", "Some(&session)"] {
+        assert!(!is_literal_none(session), "{}", session);
+    }
+
+    let files: BTreeMap<String, String> = vec![
+        ("channels/passes.rs", passes),
+        ("channels/bot.rs", bot),
+        ("channels/none.rs", none),
+        ("channels/typed_none.rs", typed_none),
+        ("channels/five.rs", five),
+        ("channels/unnamed.rs", unnamed),
+        ("channels/unreadable.rs", unreadable),
+    ]
+    .into_iter()
+    .map(|(file, code)| (file.to_string(), code))
+    .collect();
+
+    let found = session_problems(
+        &files,
+        &[
+            (
+                "channels/bot.rs",
+                "ensure_interactions_allowed_in(",
+                "a bot holds no session",
+            ),
+            ("channels/passes.rs", "plain_write_allowed(", "now passes"),
+            ("channels/gone.rs", "plain_write_allowed(", "file removed"),
+        ],
+    );
+    let expected = [
+        "channels/none.rs: plain_write_allowed(..) passes None as the session",
+        "channels/typed_none.rs: plain_write_allowed(..) passes None as the session",
+        "channels/five.rs: plain_write_allowed(..) has 5 arguments",
+        "channels/unnamed.rs: plain_write_allowed(..) passes `Default::default()`",
+        "channels/unreadable.rs: plain_write_allowed(..) follows `return`",
+        "channels/passes.rs: SESSIONLESS row, but plain_write_allowed(..) no longer passes None",
+        "channels/gone.rs: SESSIONLESS row for a route file that does not exist",
+    ];
+    assert_eq!(found.len(), expected.len(), "{:#?}", found);
+    for start in expected {
+        assert!(
+            found.iter().any(|problem| problem.starts_with(start)),
+            "`{}` not reported: {:#?}",
+            start,
+            found
+        );
+    }
+
+    let bot_only: BTreeMap<String, String> = files
+        .iter()
+        .filter(|(file, _)| file.as_str() == "channels/bot.rs")
+        .map(|(file, code)| (file.clone(), code.clone()))
+        .collect();
+
+    // Without its row, the bot route's `None` is reported
+    let found = session_problems(&bot_only, &[]);
+    assert_eq!(found.len(), 1, "{:#?}", found);
+    assert!(found[0].starts_with(
+        "channels/bot.rs: ensure_interactions_allowed_in(..) passes None as the session"
+    ));
+
+    let found = session_problems(
+        &bot_only,
+        &[
+            ("channels/bot.rs", "ensure_interactions_allowed_in(", ""),
+            (
+                "channels/bot.rs",
+                "ensure_interactions_allowed_in(",
+                "twice",
+            ),
+            ("channels/bot.rs", "insert_poll(", "not a session call"),
+        ],
+    );
+    assert_eq!(found.len(), 3, "{:#?}", found);
+    assert!(found
+        .iter()
+        .any(|problem| problem.ends_with("listed in SESSIONLESS twice")));
+    assert!(found
+        .iter()
+        .any(|problem| problem.ends_with("SESSIONLESS row without a reason")));
+    assert!(found
+        .iter()
+        .any(|problem| problem.ends_with("which is not in SESSION_CALLS")));
+
+    // Control: every call passes a session or has a row, no stale rows
+    let mut clean = bot_only;
+    clean.insert(
+        "channels/passes.rs".to_string(),
+        files["channels/passes.rs"].clone(),
+    );
+    let found = session_problems(
+        &clean,
+        &[(
+            "channels/bot.rs",
+            "ensure_interactions_allowed_in(",
+            "a bot holds no session",
+        )],
+    );
+    assert!(found.is_empty(), "{:#?}", found);
 }

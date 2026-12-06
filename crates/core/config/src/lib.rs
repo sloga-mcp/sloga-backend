@@ -2472,6 +2472,16 @@ pub struct E2EEFeatures {
     /// every mark stays stored but refuses nothing
     #[serde(default = "E2EEFeatures::default_only_enforced")]
     pub only_enforced: bool,
+
+    /// Whether direct messages carry the encrypted mark: new apps set it with
+    /// `mark_dm`, and while it is on, plain writes into a marked direct
+    /// message need a session bound to one of the author's devices. OFF
+    /// unless set true: a config without the key, or without the table,
+    /// keeps it off. Off: `mark_dm` is ignored, stored marks refuse nothing,
+    /// the mark routes answer FeatureDisabled, E2EE pushes use presence as
+    /// before. Restart delta AND crond
+    #[serde(default = "E2EEFeatures::default_dm_mark")]
+    pub dm_mark: bool,
 }
 
 impl Default for E2EEFeatures {
@@ -2480,6 +2490,7 @@ impl Default for E2EEFeatures {
             claim_lock: Self::default_claim_lock(),
             only_available: Self::default_only_available(),
             only_enforced: Self::default_only_enforced(),
+            dm_mark: Self::default_dm_mark(),
         }
     }
 }
@@ -2495,6 +2506,10 @@ impl E2EEFeatures {
 
     fn default_only_enforced() -> bool {
         true
+    }
+
+    fn default_dm_mark() -> bool {
+        false
     }
 }
 
@@ -4262,6 +4277,124 @@ mod e2ee_only_switch_tests {
             Some(("REVOLT__FEATURES__E2EE__ONLY_ENFORCED", "false")),
         );
         assert!(!settings.features.e2ee.only_enforced);
+    }
+}
+
+#[cfg(test)]
+mod e2ee_dm_mark_switch_tests {
+    use config::{Config, Environment, File, FileFormat};
+
+    use super::{E2EEFeatures, Settings};
+
+    const EMBEDDED: &str = include_str!("../Revolt.toml");
+    const TABLE: &str = "[features.e2ee]\n";
+
+    fn build(toml: &str, env: Option<(&str, &str)>) -> Settings {
+        let mut builder = Config::builder().add_source(File::from_str(toml, FileFormat::Toml));
+        if let Some((key, value)) = env {
+            builder = builder.add_source(
+                Environment::with_prefix("REVOLT")
+                    .separator("__")
+                    .source(Some([(key.to_string(), value.to_string())].into())),
+            );
+        }
+        builder
+            .build()
+            .expect("the config builds")
+            .try_deserialize()
+            .expect("the config deserializes")
+    }
+
+    /// The embedded Revolt.toml with its `[features.e2ee]` table cut out
+    /// (up to the next table header)
+    fn embedded_without_the_table() -> String {
+        let start = EMBEDDED.find(TABLE).expect("the embedded table");
+        let end = EMBEDDED[start + TABLE.len()..]
+            .find("\n[")
+            .map_or(EMBEDDED.len(), |at| start + TABLE.len() + at + 1);
+        let cut = format!("{}{}", &EMBEDDED[..start], &EMBEDDED[end..]);
+        assert!(!cut.contains("dm_mark"), "the cut left the key behind");
+        cut
+    }
+
+    /// The embedded Revolt.toml without the line that sets `key`
+    fn embedded_without_the_key(key: &str) -> String {
+        let kept = EMBEDDED
+            .lines()
+            .filter(|line| !line.trim_start().starts_with(key))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            kept.len() + 1,
+            EMBEDDED.lines().count(),
+            "the embedded config sets {key} once"
+        );
+        kept.join("\n")
+    }
+
+    /// The other E2EE switches keep their own defaults
+    fn assert_other_defaults(features: &E2EEFeatures) {
+        assert!(features.claim_lock, "the lock keeps its default");
+        assert!(!features.only_available, "only_available keeps its default");
+        assert!(features.only_enforced, "only_enforced keeps its default");
+    }
+
+    #[test]
+    fn the_code_default_is_off() {
+        let features = E2EEFeatures::default();
+        assert!(!features.dm_mark);
+        assert_other_defaults(&features);
+    }
+
+    #[test]
+    fn the_embedded_config_is_off() {
+        let settings = build(EMBEDDED, None);
+        assert!(!settings.features.e2ee.dm_mark);
+        assert_other_defaults(&settings.features.e2ee);
+    }
+
+    /// A prod override file (or any config) without the table, or with an
+    /// empty one, keeps the mark off
+    #[test]
+    fn a_config_without_the_table_is_off() {
+        let without_table = embedded_without_the_table();
+        let settings = build(&without_table, None);
+        assert!(!settings.features.e2ee.dm_mark);
+        assert_other_defaults(&settings.features.e2ee);
+
+        let empty_table = format!("{without_table}\n{TABLE}");
+        let settings = build(&empty_table, None);
+        assert!(!settings.features.e2ee.dm_mark);
+        assert_other_defaults(&settings.features.e2ee);
+    }
+
+    #[test]
+    fn a_config_without_the_key_is_off() {
+        let settings = build(&embedded_without_the_key("dm_mark"), None);
+        assert!(!settings.features.e2ee.dm_mark);
+        assert_other_defaults(&settings.features.e2ee);
+    }
+
+    #[test]
+    fn an_explicit_true_is_read() {
+        let toml = format!("{}\n{TABLE}dm_mark = true\n", embedded_without_the_table());
+        let settings = build(&toml, None);
+        assert!(settings.features.e2ee.dm_mark);
+        assert_other_defaults(&settings.features.e2ee);
+    }
+
+    /// The documented switch (double underscores)
+    #[test]
+    fn the_environment_override_is_read() {
+        let settings = build(EMBEDDED, Some(("REVOLT__FEATURES__E2EE__DM_MARK", "true")));
+        assert!(settings.features.e2ee.dm_mark);
+        assert_other_defaults(&settings.features.e2ee);
+        assert!(settings.features.e2ee_enabled, "E2EE itself is untouched");
+
+        let settings = build(
+            &embedded_without_the_table(),
+            Some(("REVOLT__FEATURES__E2EE__DM_MARK", "true")),
+        );
+        assert!(settings.features.e2ee.dm_mark);
     }
 }
 

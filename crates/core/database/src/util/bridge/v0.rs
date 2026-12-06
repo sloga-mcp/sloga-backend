@@ -2009,6 +2009,7 @@ impl From<User> for crate::User {
             bot: value.bot.map(Into::into),
             e2ee_enabled: value.e2ee_enabled,
             e2ee_only: value.e2ee_only,
+            has_devices: false,
             suspended_until: None,
             last_acknowledged_policy_change: Timestamp::UNIX_EPOCH,
             referral_count: None,
