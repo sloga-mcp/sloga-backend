@@ -56,7 +56,7 @@ mod test {
             let dm = new_dm(&harness, &sender, &reader, Some(M3)).await;
 
             assert_eq!(put_delivered(&harness, &reader_session.token, &dm, M3).await, Status::NoContent);
-            assert_eq!(ack(&harness, &reader_session.token, &dm, M2).await, Status::NoContent);
+            assert_eq!(put_opened(&harness, &reader_session.token, &dm, M2).await, Status::NoContent);
 
             let (status, body) = get_status(&harness, session(&sender_session.token), &dm).await;
             assert_eq!(status, Status::Ok);

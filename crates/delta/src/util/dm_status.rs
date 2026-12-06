@@ -3,7 +3,8 @@
 //! Each person's pointers live on their own `channel_unreads` row:
 //! `delivered_to` (the newest message id their apps received, moved by
 //! `PUT /channels/{id}/delivered/{message}`) and `opened_to` (moved only by
-//! the ack route, after the ack). The other person reads them as the marks
+//! `PUT /channels/{id}/opened/{message}`, which also lifts `delivered_to`;
+//! an ack never moves either). The other person reads them as the marks
 //! on their own messages, through `GET /channels/{id}/status` and the
 //! `ChannelStatus` event.
 //!
@@ -221,30 +222,6 @@ pub async fn advance(
     Ok(true)
 }
 
-/// The ack route's hook (rule D6): after `channel.ack`, an ack in a 1:1 DM
-/// also moves the reader's `opened_to`. Never fails the ack: a refused id,
-/// status off or a database error only skips the pointer.
-///
-/// Only the ack route calls this. The implicit acks of a message send and
-/// of a forum post go through `Channel::ack` and never move `opened_to`.
-pub async fn on_ack(db: &Database, enabled: bool, user: &User, channel: &Channel, message: &str) {
-    if !enabled || user.bot.is_some() {
-        return;
-    }
-    let Some(partner_id) = dm_partner(channel, &user.id) else {
-        return;
-    };
-
-    if let Err(error) = advance(db, enabled, user, channel.id(), partner_id, None, Some(message)).await
-    {
-        log::warn!(
-            "Message status: skipped opened_to for {} in {}: {error:?}",
-            user.id,
-            channel.id()
-        );
-    }
-}
-
 /// The answer of `GET /channels/{id}/status`: the combined answer, and the
 /// other person's pointers only while it is on
 pub async fn status(
@@ -436,8 +413,8 @@ pub async fn fan_out_toggle(
     told
 }
 
-/// Shared by the message status route tests (`dm_delivered`, `dm_status`,
-/// `channel_ack`, `edit_user`)
+/// Shared by the message status route tests (`dm_delivered`, `dm_opened`,
+/// `dm_status`, `channel_ack`, `edit_user`)
 #[cfg(test)]
 pub mod testing {
     use revolt_database::{
@@ -528,6 +505,16 @@ pub mod testing {
         harness
             .client
             .put(format!("/channels/{channel}/delivered/{message}"))
+            .header(Header::new("x-session-token", token.to_string()))
+            .dispatch()
+            .await
+            .status()
+    }
+
+    pub async fn put_opened(harness: &TestHarness, token: &str, channel: &str, message: &str) -> Status {
+        harness
+            .client
+            .put(format!("/channels/{channel}/opened/{message}"))
             .header(Header::new("x-session-token", token.to_string()))
             .dispatch()
             .await

@@ -14,6 +14,7 @@ mod channel_fetch;
 mod channel_protect;
 mod command_list;
 mod dm_delivered;
+mod dm_opened;
 mod dm_status;
 mod follow_create;
 mod follow_delete;
@@ -82,6 +83,7 @@ pub fn routes() -> (Vec<Route>, OpenApi) {
     openapi_get_routes_spec![
         channel_ack::ack,
         dm_delivered::delivered,
+        dm_opened::opened,
         dm_status::status,
         channel_fetch::fetch,
         members_fetch::fetch_members,
@@ -349,6 +351,12 @@ mod protected_openapi_completeness {
             Method::Put,
             "/{target}/delivered/{message}",
             "delivered",
+            "Messaging",
+        ),
+        (
+            Method::Put,
+            "/{target}/opened/{message}",
+            "opened",
             "Messaging",
         ),
         (Method::Get, "/{target}/status", "status", "Messaging"),

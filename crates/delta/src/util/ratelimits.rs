@@ -213,17 +213,20 @@ impl<'a> RatelimitResolver<Request<'a>> for DeltaRatelimits {
                         return ("follow", Some(id));
                     }
 
-                    // Message status (PUT …/delivered/<message>, GET
-                    // …/status): the delivered report is sent by every app
-                    // after each burst of incoming DM messages and on
-                    // reconnect, and the status read each time a DM opens.
-                    // One counter per channel for both, so a chatty DM
+                    // Message status (PUT …/delivered/<message>, PUT
+                    // …/opened/<message>, GET …/status): the delivered report
+                    // is sent by every app after each burst of incoming DM
+                    // messages and on reconnect, the opened report when the
+                    // DM is read, and the status read each time a DM opens.
+                    // One counter per channel for all three, so a chatty DM
                     // neither spends nor is starved by the plain channels
                     // bucket that its acks use. Outside the POST-only block
-                    // below, which neither method reaches.
+                    // below, which no method here reaches.
                     if matches!(
                         (extra, request.method()),
-                        (Some("delivered"), Method::Put) | (Some("status"), Method::Get)
+                        (Some("delivered"), Method::Put)
+                            | (Some("opened"), Method::Put)
+                            | (Some("status"), Method::Get)
                     ) {
                         return ("dm_status", Some(id));
                     }
@@ -1111,7 +1114,8 @@ mod tests {
     /// The message status routes share one `dm_status` counter per channel
     /// (limit 20), and the ack next to them stays on `channels`.
     ///
-    /// Control: the `dm_status` arm removed.
+    /// Controls: the `dm_status` arm removed; its `opened` alternative
+    /// removed.
     #[test]
     fn message_status_routes_have_their_own_bucket() {
         use revolt_ratelimits::ratelimiter::RatelimitResolver;
@@ -1119,12 +1123,18 @@ mod tests {
         let client = channels_client();
         for prefix in ["", "/0.8"] {
             let delivered = format!("{prefix}/channels/01CHN/delivered/01MSG");
+            let opened = format!("{prefix}/channels/01CHN/opened/01MSG");
             let status = format!("{prefix}/channels/01CHN/status");
             let ack = format!("{prefix}/channels/01CHN/ack/01MSG");
             assert_eq!(
                 DeltaRatelimits.resolve_bucket(&*client.put(delivered.as_str())),
                 ("dm_status", Some("01CHN")),
                 "{delivered}"
+            );
+            assert_eq!(
+                DeltaRatelimits.resolve_bucket(&*client.put(opened.as_str())),
+                ("dm_status", Some("01CHN")),
+                "{opened}"
             );
             assert_eq!(
                 DeltaRatelimits.resolve_bucket(&*client.get(status.as_str())),
@@ -1141,6 +1151,11 @@ mod tests {
                 DeltaRatelimits.resolve_bucket(&*client.delete(delivered.as_str())),
                 ("channels", Some("01CHN")),
                 "DELETE {delivered}"
+            );
+            assert_eq!(
+                DeltaRatelimits.resolve_bucket(&*client.delete(opened.as_str())),
+                ("channels", Some("01CHN")),
+                "DELETE {opened}"
             );
         }
         assert_eq!(DeltaRatelimits.resolve_bucket_limit("dm_status"), 20);

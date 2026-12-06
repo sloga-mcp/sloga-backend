@@ -7,8 +7,6 @@ use revolt_result::{create_error, Result};
 use rocket::State;
 use rocket_empty::EmptyResponse;
 
-use crate::util::dm_status;
-
 /// # Acknowledge Message
 ///
 /// Lets the server and all other clients know that we've seen this message id in this channel.
@@ -33,17 +31,10 @@ pub async fn ack(
         .await
         .throw_if_lacking_channel_permission(ChannelPermission::ViewChannel)?;
 
+    // Unread state only. Message status pointers (delivered_to, opened_to)
+    // never move here: "Mark as read" and background acks tell the other
+    // person nothing. Opened moves only through PUT /channels/:c/opened/:m.
     channel.ack(&user.id, message.id, amqp).await?;
-
-    // Message status (rule D6): in a 1:1 DM an ack also moves the reader's
-    // opened_to forward, after the ack and from this route only (the
-    // implicit acks of a send or a forum post never do). Never fails the
-    // ack: a refused id or status off between the two skips the pointer.
-    // CLIENT-CLAIMED: opened_to is the reader's own report, bounded but not
-    // verifiable; it gates nothing and is only relayed to the other person.
-    if matches!(channel, Channel::DirectMessage { .. }) {
-        dm_status::on_ack(db, dm_status::feature_on().await, &user, &channel, message.id).await;
-    }
 
     if !matches!(channel, Channel::SavedMessages { .. }) {
         Referral::record_activity(db, &user, ReferralActivity::Ack).await;
@@ -112,79 +103,21 @@ mod test {
         use crate::util::dm_status::testing::*;
         use crate::util::test::TestHarness;
 
-        /// An ack in a DM moves the reader's opened_to (and delivered_to
-        /// with it) and tells the other person only.
+        /// An ack in a DM, with status on between the two, moves neither
+        /// pointer and tells nobody (W3-M1): opened_to moves only through
+        /// `PUT /opened`. The ack itself still goes through as before.
         ///
-        /// Controls: the hook removed from the route; the event sent to the
-        /// reader.
+        /// Control: the ack route calling `advance(.., None, Some(message))`
+        /// again (the removed `on_ack` hook).
         #[test]
-        fn ack_in_a_dm_moves_opened_to_and_tells_the_partner_only() {
+        fn an_ack_never_moves_opened_to_or_delivered_to() {
             crate::util::test::rt().block_on(async {
                 let mut harness = TestHarness::new().await;
-                let (_, _, sender) = harness.new_user().await;
-                let (_, session, reader) = harness.new_user().await;
-                let (_, _, third) = harness.new_user().await;
-                let dm = new_dm(&harness, &sender, &reader, Some(M2)).await;
-
-                assert_eq!(ack(&harness, &session.token, &dm, M2).await, Status::NoContent);
-                assert_eq!(pointers(&harness, &reader, &dm).await, (some(M2), some(M2)));
-
-                let event = harness
-                    .wait_for_event(&format!("{}!", sender.id), |e| {
-                        is_status_of(e, &dm, &reader.id)
-                    })
-                    .await;
-                match event {
-                    EventV1::ChannelStatus {
-                        enabled,
-                        delivered_to,
-                        opened_to,
-                        ..
-                    } => assert_eq!((enabled, delivered_to, opened_to), (true, some(M2), some(M2))),
-                    other => panic!("{:?}", other),
-                }
-
-                flush(&mut harness, &reader.id).await;
-                harness.assert_no_buffered_event(&format!("{}!", reader.id), |e| {
-                    is_any_status_of(e, &dm)
-                });
-                harness.assert_no_buffered_event(&format!("{}!", third.id), |e| {
-                    is_any_status_of(e, &dm)
-                });
-            })
-        }
-
-        /// Mark unread (an ack with an older id) never moves opened_to back.
-        ///
-        /// Control: `$max` swapped for `$set` / the Reference guard dropped.
-        #[test]
-        fn mark_unread_never_moves_opened_to_back() {
-            crate::util::test::rt().block_on(async {
-                let harness = TestHarness::new().await;
                 let (_, _, sender) = harness.new_user().await;
                 let (_, session, reader) = harness.new_user().await;
                 let dm = new_dm(&harness, &sender, &reader, Some(M3)).await;
 
-                assert_eq!(ack(&harness, &session.token, &dm, M3).await, Status::NoContent);
-                assert_eq!(ack(&harness, &session.token, &dm, M1).await, Status::NoContent);
-                assert_eq!(pointers(&harness, &reader, &dm).await, (some(M3), some(M3)));
-            })
-        }
-
-        /// Rule D6 on the ack: an id past the newest message, or not a
-        /// message id, skips the pointer and the ack still succeeds.
-        ///
-        /// Control: `pointer_allowed` always true.
-        #[test]
-        fn ack_past_the_newest_message_skips_the_pointer_only() {
-            crate::util::test::rt().block_on(async {
-                let mut harness = TestHarness::new().await;
-                let (_, _, sender) = harness.new_user().await;
-                let (_, session, reader) = harness.new_user().await;
-                let dm = new_dm(&harness, &sender, &reader, Some(M1)).await;
-
-                let future = ulid::Ulid::new().to_string();
-                for id in [M2, future.as_str(), "garbage"] {
+                for id in [M2, M3] {
                     assert_eq!(ack(&harness, &session.token, &dm, id).await, Status::NoContent, "{id}");
                     // The ack itself went through
                     harness
@@ -197,46 +130,43 @@ mod test {
                 assert_eq!(pointers(&harness, &reader, &dm).await, (None, None));
 
                 flush(&mut harness, &sender.id).await;
-                harness.assert_no_buffered_event(&format!("{}!", sender.id), |e| {
-                    is_any_status_of(e, &dm)
-                });
+                flush(&mut harness, &reader.id).await;
+                for user in [&sender.id, &reader.id] {
+                    harness.assert_no_buffered_event(&format!("{user}!"), |e| {
+                        is_any_status_of(e, &dm)
+                    });
+                }
             })
         }
 
-        /// No pointer while status is off between the two (audit A-m1), and
-        /// none while the feature is off; the ack itself still succeeds.
+        /// Pointers set by `PUT /opened` survive later acks: mark unread (an
+        /// ack with an older id) never moves opened_to back, and a newer
+        /// ack never moves it forward.
         ///
-        /// Controls: the `partner_if_on` gate dropped; the flag check in
-        /// `on_ack` dropped.
+        /// Control: the ack route moving opened_to again (red on the M3
+        /// ack). The ack's own row write is crond's and does not run here;
+        /// `dm_status_pointers_survive_an_ack_upsert` (revolt-database)
+        /// covers it on both drivers.
         #[test]
-        fn ack_writes_no_pointer_while_status_is_off() {
+        fn mark_unread_never_moves_opened_to_back() {
             crate::util::test::rt().block_on(async {
-                let mut harness = TestHarness::new().await;
-                let (_, _, mut sender) = harness.new_user().await;
+                let harness = TestHarness::new().await;
+                let (_, _, sender) = harness.new_user().await;
                 let (_, session, reader) = harness.new_user().await;
                 let dm = new_dm(&harness, &sender, &reader, Some(M3)).await;
 
-                set_status(&harness.db, &mut sender, false).await;
+                assert_eq!(put_opened(&harness, &session.token, &dm, M2).await, Status::NoContent);
+                assert_eq!(ack(&harness, &session.token, &dm, M1).await, Status::NoContent);
+                assert_eq!(pointers(&harness, &reader, &dm).await, (some(M2), some(M2)));
                 assert_eq!(ack(&harness, &session.token, &dm, M3).await, Status::NoContent);
-                assert_eq!(pointers(&harness, &reader, &dm).await, (None, None));
-
-                // The kill switch off: the hook writes nothing
-                set_status(&harness.db, &mut sender, true).await;
-                let channel = harness.db.fetch_channel(&dm).await.expect("dm");
-                crate::util::dm_status::on_ack(&harness.db, false, &reader, &channel, M3).await;
-                assert_eq!(pointers(&harness, &reader, &dm).await, (None, None));
-
-                flush(&mut harness, &sender.id).await;
-                harness.assert_no_buffered_event(&format!("{}!", sender.id), |e| {
-                    is_any_status_of(e, &dm)
-                });
+                assert_eq!(pointers(&harness, &reader, &dm).await, (some(M2), some(M2)));
             })
         }
 
         /// A group ack moves no pointer: status is for 1:1 DMs only.
         ///
-        /// Control: the DM check in the route dropped and `dm_partner`
-        /// accepting a group.
+        /// Control: as `an_ack_never_moves_opened_to_or_delivered_to`, with
+        /// `dm_partner` accepting a group.
         #[test]
         fn group_ack_writes_no_pointer() {
             crate::util::test::rt().block_on(async {
@@ -251,7 +181,7 @@ mod test {
         }
 
         /// The implicit ack of a message send never moves opened_to: only
-        /// the ack route does.
+        /// `PUT /opened` does.
         ///
         /// Control: `advance_dm_status(.., Some(message))` called from
         /// `Channel::ack`.
