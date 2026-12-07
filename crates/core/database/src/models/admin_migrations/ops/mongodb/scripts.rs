@@ -26,7 +26,7 @@ struct MigrationInfo {
     revision: i32,
 }
 
-pub const LATEST_REVISION: i32 = 88; // MUST BE +1 to last migration
+pub const LATEST_REVISION: i32 = 87; // MUST BE +1 to last migration
 
 pub async fn migrate_database(db: &MongoDb) {
     let migrations = db.col::<Document>("migrations");
@@ -3350,23 +3350,19 @@ pub async fn run_migrations(db: &MongoDb, revision: i32) -> i32 {
         }
     }
 
-    // Guest accounts = 87/88, reserved with the merge steward. 86 is not
-    // in this tree: it belongs to a branch that lands first (Slim M5
-    // `<= 86` / 87), as its own top-level guard between the e2ee_dm_marks
-    // block (85) and this one. This block stays the last of the chain and
-    // must not be deployed ahead of it: a database it has taken to 88 would
-    // never run a block numbered below that.
+    // Guest accounts = 86/87. Reserved as 87/88 behind Slim M5; the merge
+    // steward renumbered it down at land (2026-12-07) because M5 had not
+    // been built. The next migration takes `<= 87` / 88.
     //
-    // If the landing order changes the steward renumbers, and that is the
-    // steward's alone; it touches only this guard, LATEST_REVISION, the
-    // latest-revision pin, and the `revision_87_*` test names and literals
-    // (the 87 count and the 86 allowance in the guard-count pin of
-    // `afk_backfill_tests`, the stored revisions and the `migration_rev87_*`
+    // A renumber is the steward's alone; it touches only this guard,
+    // LATEST_REVISION, the latest-revision pin, and the `revision_86_*` test
+    // names and literals (the 86 count in the guard-count pin of
+    // `afk_backfill_tests`, the stored revisions and the `migration_rev86_*`
     // database names in `tests`, and the revision named in the doc comment
     // of `create_guest_indexes` and in init.rs). `guest_migration_tests`
     // finds this block by its content and needs no edit.
-    if revision <= 87 {
-        info!("Running migration [revision 87 / 04-12-2026]: Create the sparse guest_expires_at and guest_server indexes on users (guest accounts)");
+    if revision <= 86 {
+        info!("Running migration [revision 86 / 04-12-2026]: Create the sparse guest_expires_at and guest_server indexes on users (guest accounts)");
 
         // Indexes only: no document changes, and no collection is created
         // (`users` always exists). Same contract as revision 83: the indexes
@@ -3882,7 +3878,7 @@ pub async fn create_protected_egress_indexes(
     Ok(())
 }
 
-/// Revision 87: the guest account indexes on `users`, shared by the migration and `init.rs` (same
+/// Revision 86: the guest account indexes on `users`, shared by the migration and `init.rs` (same
 /// shape as create_protected_egress_indexes). Re-running is a no-op.
 ///
 /// Both are sparse: only a guest account carries the `guest` field, so every other user stays out
@@ -4469,8 +4465,8 @@ mod afk_backfill_tests {
     #[test]
     fn latest_revision_is_pinned() {
         assert_eq!(
-            LATEST_REVISION, 88,
-            "the AFK backfill is revision 72, the ViewAuditLog backfill 73, the payments collections 74, protected channels 75, the Prot collections 76, E2EE removal tombstones 77, protected channels S2 78, the Prot tanks (S5b) 79, protected channels S4 80, the Prot store (S6) 81, passkeys 82, protected channels S3 83, message_expiries 84, e2ee_dm_marks 85, guest accounts 87 (86 is reserved for a branch that lands first)"
+            LATEST_REVISION, 87,
+            "the AFK backfill is revision 72, the ViewAuditLog backfill 73, the payments collections 74, protected channels 75, the Prot collections 76, E2EE removal tombstones 77, protected channels S2 78, the Prot tanks (S5b) 79, protected channels S4 80, the Prot store (S6) 81, passkeys 82, protected channels S3 83, message_expiries 84, e2ee_dm_marks 85, guest accounts 86"
         );
     }
 
@@ -4524,12 +4520,11 @@ mod afk_backfill_tests {
     /// The AFK backfill was the last migration when it landed; so were
     /// revision 81 (the Prot store, S6), the passkeys block (82),
     /// protected channels S3 (83), message_expiries (84) and
-    /// e2ee_dm_marks (85), and guest accounts (87) now is. The 72 to 85
-    /// guards and the 87 guard are pinned to exactly one block each, and
-    /// the last guard to `LATEST_REVISION - 1`. 86 is reserved for a
-    /// branch that lands before guest accounts and is not in this tree yet.
+    /// e2ee_dm_marks (85), and guest accounts (86) now is. The 72 to 86
+    /// guards are pinned to exactly one block each, and the last guard to
+    /// `LATEST_REVISION - 1`.
     #[test]
-    fn backfill_is_guarded_by_revision_72_and_revision_87_is_the_last_migration() {
+    fn backfill_is_guarded_by_revision_72_and_revision_86_is_the_last_migration() {
         let guards: Vec<i32> = shipping()
             .match_indices("if revision <= ")
             .map(|(at, needle)| {
@@ -4600,20 +4595,10 @@ mod afk_backfill_tests {
             1,
             "exactly one `if revision <= 83` block"
         );
-        // Reserved for a queued branch (Slim M5 86): a guard that has not
-        // landed is absent, one that has landed appears once. Remove this
-        // allowance when it lands, by moving its number to an exactly-one
-        // pin like the ones around it.
-        for reserved in 86..=86 {
-            assert!(
-                guards.iter().filter(|guard| **guard == reserved).count() <= 1,
-                "at most one `if revision <= {reserved}` block"
-            );
-        }
         assert_eq!(
-            guards.iter().filter(|guard| **guard == 87).count(),
+            guards.iter().filter(|guard| **guard == 86).count(),
             1,
-            "exactly one `if revision <= 87` block"
+            "exactly one `if revision <= 86` block"
         );
         assert_eq!(
             guards.iter().filter(|guard| **guard == 84).count(),
@@ -8550,16 +8535,15 @@ mod tests {
         guard.disarm();
     }
 
-    /// Revision 87 on a database stored at 87 creates both guest indexes and
+    /// Revision 86 on a database stored at 86 creates both guest indexes and
     /// returns LATEST_REVISION. A second run (the stored revision unadvanced
     /// after a crash) is a no-op over them and over the user documents. A
-    /// database stored anywhere from 83 to 87 runs the block (84 to 86 are
-    /// reserved for blocks that are not in this tree), and a database at
-    /// LATEST_REVISION does not: a dropped index stays gone.
+    /// database stored anywhere from 83 to 86 runs the block, and a database
+    /// at LATEST_REVISION does not: a dropped index stays gone.
     #[tokio::test]
-    async fn revision_87_creates_the_guest_indexes_and_is_rerunnable() {
+    async fn revision_86_creates_the_guest_indexes_and_is_rerunnable() {
         // Named by hand for the same 63-character reason as above.
-        let db = crate::DatabaseInfo::Test("migration_rev87_guests".to_string())
+        let db = crate::DatabaseInfo::Test("migration_rev86_guests".to_string())
             .connect()
             .await
             .expect("Database connection failed.");
@@ -8576,7 +8560,7 @@ mod tests {
             };
 
             assert_eq!(
-                super::run_migrations(&mongo, 87).await,
+                super::run_migrations(&mongo, 86).await,
                 super::LATEST_REVISION
             );
             assert_has_the_guest_indexes(&mongo).await;
@@ -8595,7 +8579,7 @@ mod tests {
 
             // Re-running over a populated collection changes nothing.
             assert_eq!(
-                super::run_migrations(&mongo, 87).await,
+                super::run_migrations(&mongo, 86).await,
                 super::LATEST_REVISION,
                 "a re-run"
             );
@@ -8611,7 +8595,7 @@ mod tests {
             );
 
             // Every stored revision below LATEST_REVISION runs the block.
-            for stored in 83..=87 {
+            for stored in 83..=86 {
                 mongo
                     .db()
                     .run_command(doc! { "dropIndexes": "users", "index": "guest_server" })
@@ -8644,14 +8628,14 @@ mod tests {
         guard.disarm();
     }
 
-    /// A same-named index that is not sparse makes revision 87 panic from
+    /// A same-named index that is not sparse makes revision 86 panic from
     /// its index step, so the revision is never advanced over an index that
     /// would hold every user.
     #[tokio::test]
-    async fn revision_87_refuses_a_conflicting_guest_index() {
+    async fn revision_86_refuses_a_conflicting_guest_index() {
         use futures::FutureExt;
 
-        let db = crate::DatabaseInfo::Test("migration_rev87_guest_conflict".to_string())
+        let db = crate::DatabaseInfo::Test("migration_rev86_guest_conflict".to_string())
             .connect()
             .await
             .expect("Database connection failed.");
@@ -8679,11 +8663,11 @@ mod tests {
                 .await
                 .expect("create the conflicting index");
 
-            let migration = std::panic::AssertUnwindSafe(super::run_migrations(&mongo, 87))
+            let migration = std::panic::AssertUnwindSafe(super::run_migrations(&mongo, 86))
                 .catch_unwind()
                 .await;
             let Err(payload) = migration else {
-                panic!("revision 87 must refuse a conflicting guest index");
+                panic!("revision 86 must refuse a conflicting guest index");
             };
             let message = payload
                 .downcast_ref::<String>()
@@ -8703,7 +8687,7 @@ mod tests {
                 .await
                 .expect("drop the conflicting index");
             assert_eq!(
-                super::run_migrations(&mongo, 87).await,
+                super::run_migrations(&mongo, 86).await,
                 super::LATEST_REVISION
             );
             assert_has_the_guest_indexes(&mongo).await;
@@ -9747,18 +9731,11 @@ mod message_expiries_migration_tests {
     #[test]
     fn no_revision_guard_is_missing_below_the_last() {
         let text = shipping(SOURCE);
-        // 86 is reserved for a branch that lands before guest accounts
-        // (87): absent until then, never repeated.
         let missing: Vec<i32> = (72..LATEST_REVISION)
             .filter(|revision| {
-                let count = text
-                    .matches(&format!("if revision <= {revision} {OPEN}"))
-                    .count();
-                if *revision == 86 {
-                    count > 1
-                } else {
-                    count != 1
-                }
+                text.matches(&format!("if revision <= {revision} {OPEN}"))
+                    .count()
+                    != 1
             })
             .collect();
         assert!(
@@ -9994,7 +9971,7 @@ mod e2ee_dm_marks_migration_tests {
     }
 
     /// The e2ee_dm_marks block, guarded by 85. It was the last block until
-    /// guest accounts (87) followed it, so it is found by its own number.
+    /// guest accounts (86) followed it, so it is found by its own number.
     fn last_block() -> &'static str {
         let needle = format!("if revision <= 85 {OPEN}");
         let text = shipping(SOURCE);

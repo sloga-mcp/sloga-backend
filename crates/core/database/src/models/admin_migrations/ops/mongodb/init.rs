@@ -1676,7 +1676,7 @@ pub async fn create_database(db: &MongoDb) {
         .await
         .expect("Failed to create protected channel egress indexes.");
 
-    // Guest accounts. The same helper revision 87 runs: two sparse indexes
+    // Guest accounts. The same helper revision 86 runs: two sparse indexes
     // on `users`, beside the ones created above.
     create_guest_indexes(&db)
         .await
