@@ -213,6 +213,24 @@ impl<'a> RatelimitResolver<Request<'a>> for DeltaRatelimits {
                         return ("follow", Some(id));
                     }
 
+                    // Message status (PUT …/delivered/<message>, PUT
+                    // …/opened/<message>, GET …/status): the delivered report
+                    // is sent by every app after each burst of incoming DM
+                    // messages and on reconnect, the opened report when the
+                    // DM is read, and the status read each time a DM opens.
+                    // One counter per channel for all three, so a chatty DM
+                    // neither spends nor is starved by the plain channels
+                    // bucket that its acks use. Outside the POST-only block
+                    // below, which no method here reaches.
+                    if matches!(
+                        (extra, request.method()),
+                        (Some("delivered"), Method::Put)
+                            | (Some("opened"), Method::Put)
+                            | (Some("status"), Method::Get)
+                    ) {
+                        return ("dm_status", Some(id));
+                    }
+
                     if request.method() == Method::Post {
                         // Component clicks wake a bot per call — bounded
                         // separately from plain messaging. (Segment index
@@ -380,6 +398,18 @@ impl<'a> RatelimitResolver<Request<'a>> for DeltaRatelimits {
                 // refused. The listing is a cheap eligibility-gated read, so
                 // headroom costs nothing.
                 ("e2ee", Some("devices"), Method::Get) => ("e2ee_devices", None),
+                // Encrypted controls (POST /e2ee/messages/control: message
+                // status receipts, delete for everyone) are sent by the app
+                // on its own, one per conversation per burst, so they get a
+                // counter of their own: a reconnect that acknowledges many
+                // conversations must not spend the budget of typed messages,
+                // and typing must not starve the receipts. The bucket is
+                // chosen from the path before the body is read, which is why
+                // controls have a route of their own. This arm must sit ABOVE
+                // the e2ee_messages arm, which would otherwise swallow it.
+                ("e2ee", Some("messages"), Method::Post) if extra == Some("control") => {
+                    ("e2ee_controls", None)
+                }
                 ("e2ee", Some("messages"), Method::Post) => ("e2ee_messages", None),
                 // The MFA-gated key-backup RESTORE fetch (`GET /e2ee/backup`)
                 // gets a tight dedicated bucket — it is rare. The metadata
@@ -532,6 +562,21 @@ impl<'a> RatelimitResolver<Request<'a>> for DeltaRatelimits {
             "import" => 30,
             "e2ee_fetch_keys" => 10,
             "e2ee_messages" => 30,
+            // Encrypted controls, per caller. Receipts are merged per
+            // conversation (delivered 1.5 s after the last incoming message,
+            // opened when the chat is read), so a steady conversation sends
+            // well under one a second. The burst is a reconnect: the queued
+            // backlog drains and each conversation with new messages sends
+            // one delivered receipt, then an opened one as the user reads.
+            // 60 covers that for 60 conversations in one window, twice the
+            // typed-message budget. A control refused here is not re-posted:
+            // the app rebuilds and sends a fresh one later (the next receipt,
+            // or its reconnect resend), never the same bytes again, which the
+            // peer could not decrypt. So a larger burst only delays receipts.
+            // Each control is at most MAX_CONTROL_CIPHERTEXT_LENGTH per
+            // envelope, a quarter of a message, so the bytes a sender can
+            // queue per window stay below the typed-message bucket's.
+            "e2ee_controls" => 60,
             "e2ee_backup_get" => 3,
             "e2ee" => 10,
             // Device listings: see the resolver. The admitter's roster
@@ -620,6 +665,12 @@ impl<'a> RatelimitResolver<Request<'a>> for DeltaRatelimits {
             // Storage meter: once per opened meter or picked file, and after
             // a refusal. 10 is ample for a person.
             "protected_storage" => 10,
+            // Message status, per channel: the app sends one delivered report
+            // per burst (1.5 s trailing) and reads the status when the DM
+            // opens, so 20 per window is several times a fast conversation.
+            // Each accepted report can publish one event to the other person,
+            // so this also caps that fan-out.
+            "dm_status" => 20,
             // Offer + respond are deliberate, user-paced actions.
             "remote_control_offer" => 2,
             // "Ask for a turn": user-paced, and request spam at a streamer
@@ -1058,6 +1109,91 @@ mod tests {
             channels.headers().get_one("X-RateLimit-Remaining"),
             Some("14")
         );
+    }
+
+    /// The message status routes share one `dm_status` counter per channel
+    /// (limit 20), and the ack next to them stays on `channels`.
+    ///
+    /// Controls: the `dm_status` arm removed; its `opened` alternative
+    /// removed.
+    #[test]
+    fn message_status_routes_have_their_own_bucket() {
+        use revolt_ratelimits::ratelimiter::RatelimitResolver;
+
+        let client = channels_client();
+        for prefix in ["", "/0.8"] {
+            let delivered = format!("{prefix}/channels/01CHN/delivered/01MSG");
+            let opened = format!("{prefix}/channels/01CHN/opened/01MSG");
+            let status = format!("{prefix}/channels/01CHN/status");
+            let ack = format!("{prefix}/channels/01CHN/ack/01MSG");
+            assert_eq!(
+                DeltaRatelimits.resolve_bucket(&*client.put(delivered.as_str())),
+                ("dm_status", Some("01CHN")),
+                "{delivered}"
+            );
+            assert_eq!(
+                DeltaRatelimits.resolve_bucket(&*client.put(opened.as_str())),
+                ("dm_status", Some("01CHN")),
+                "{opened}"
+            );
+            assert_eq!(
+                DeltaRatelimits.resolve_bucket(&*client.get(status.as_str())),
+                ("dm_status", Some("01CHN")),
+                "{status}"
+            );
+            assert_eq!(
+                DeltaRatelimits.resolve_bucket(&*client.put(ack.as_str())),
+                ("channels", Some("01CHN")),
+                "{ack}"
+            );
+            // Other methods on the same paths are not status traffic
+            assert_eq!(
+                DeltaRatelimits.resolve_bucket(&*client.delete(delivered.as_str())),
+                ("channels", Some("01CHN")),
+                "DELETE {delivered}"
+            );
+            assert_eq!(
+                DeltaRatelimits.resolve_bucket(&*client.delete(opened.as_str())),
+                ("channels", Some("01CHN")),
+                "DELETE {opened}"
+            );
+        }
+        assert_eq!(DeltaRatelimits.resolve_bucket_limit("dm_status"), 20);
+    }
+
+    /// Slice 3 (audit A-M1): encrypted controls spend `e2ee_controls`, typed
+    /// encrypted messages keep `e2ee_messages`, and neither spends the
+    /// other's counter, with and without the version prefix.
+    ///
+    /// Control: put the `e2ee_controls` arm below the `e2ee_messages` arm
+    /// (it never matches), or drop it.
+    #[test]
+    fn encrypted_controls_have_their_own_bucket() {
+        use revolt_ratelimits::ratelimiter::RatelimitResolver;
+
+        let client = client();
+        for prefix in ["", "/0.8"] {
+            let control = format!("{prefix}/e2ee/messages/control");
+            let messages = format!("{prefix}/e2ee/messages");
+            assert_eq!(
+                DeltaRatelimits.resolve_bucket(&*client.post(control.as_str())),
+                ("e2ee_controls", None),
+                "{control}"
+            );
+            assert_eq!(
+                DeltaRatelimits.resolve_bucket(&*client.post(messages.as_str())),
+                ("e2ee_messages", None),
+                "{messages}"
+            );
+            // Only the POST is a control send
+            assert_eq!(
+                DeltaRatelimits.resolve_bucket(&*client.get(control.as_str())),
+                ("e2ee", None),
+                "GET {control}"
+            );
+        }
+        assert_eq!(DeltaRatelimits.resolve_bucket_limit("e2ee_controls"), 60);
+        assert_eq!(DeltaRatelimits.resolve_bucket_limit("e2ee_messages"), 30);
     }
 
     #[test]

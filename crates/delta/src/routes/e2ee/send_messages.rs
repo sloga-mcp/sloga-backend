@@ -15,7 +15,10 @@ use revolt_result::{create_error, ErrorType, Result};
 use rocket::{serde::json::Json, State};
 use ulid::Ulid;
 
-use super::{MAX_CIPHERTEXT_LENGTH, MAX_ENVELOPES_PER_REQUEST, MAX_QUEUE_DEPTH};
+use super::{
+    MAX_CIPHERTEXT_LENGTH, MAX_CONTROL_CIPHERTEXT_LENGTH, MAX_ENVELOPES_PER_REQUEST,
+    MAX_QUEUE_DEPTH,
+};
 
 /// # Send E2EE Messages
 ///
@@ -53,8 +56,9 @@ use super::{MAX_CIPHERTEXT_LENGTH, MAX_ENVELOPES_PER_REQUEST, MAX_QUEUE_DEPTH};
 /// The generic push: for a send that carries an accepted `mark_dm` (direct
 /// message text) while `dm_mark` and `claim_lock` are both on, a recipient
 /// is pushed unless one of its devices holds a live claim. Every other send
-/// (no `mark_dm`, control messages, groups, either switch off) pushes a
-/// recipient unless it is online, as before.
+/// on this route (no `mark_dm`, groups, either switch off) pushes a
+/// recipient unless it is online, as before. A control send
+/// (`POST /e2ee/messages/control`) never pushes.
 #[openapi(tag = "E2EE")]
 #[post("/messages", data = "<data>")]
 pub async fn send_messages(
@@ -63,6 +67,47 @@ pub async fn send_messages(
     user: User,
     session: Session,
     data: Json<v0::DataSendE2EEMessages>,
+) -> Result<Json<v0::ResponseSendE2EEMessages>> {
+    relay(db, amqp, user, session, data, false).await
+}
+
+/// # Send E2EE Control Messages
+///
+/// Submit encrypted control envelopes (message status receipts, delete for
+/// everyone) for relay. The body, the checks and the delivery are those of
+/// `POST /e2ee/messages`, with these differences only: no push notification
+/// is sent to offline recipients, no referral activity is counted, the
+/// request has its own rate limit, and each ciphertext is capped far below
+/// the general limit. Every envelope is delivered with `control: true`.
+/// `mark_dm` is not read here (a control is not direct-message text): it
+/// neither marks the direct message nor is checked, whatever it names.
+///
+/// Control-ness comes from this path alone; nothing in the body sets it. It
+/// is a server-side hint, never authenticated: the recipient decides what an
+/// envelope is from its ciphertext. The anti-spam checks apply as to any
+/// send: a paused sender reaches only friends and shared-group co-members,
+/// and every other recipient is counted by the fan-out signal.
+#[openapi(tag = "E2EE")]
+#[post("/messages/control", data = "<data>")]
+pub async fn send_control_messages(
+    db: &State<Database>,
+    amqp: &State<AMQP>,
+    user: User,
+    session: Session,
+    data: Json<v0::DataSendE2EEMessages>,
+) -> Result<Json<v0::ResponseSendE2EEMessages>> {
+    relay(db, amqp, user, session, data, true).await
+}
+
+/// Both routes. `control` is set by the route that was called, never from
+/// the request body.
+async fn relay(
+    db: &State<Database>,
+    amqp: &State<AMQP>,
+    user: User,
+    session: Session,
+    data: Json<v0::DataSendE2EEMessages>,
+    control: bool,
 ) -> Result<Json<v0::ResponseSendE2EEMessages>> {
     super::require_e2ee_enabled().await?;
 
@@ -87,6 +132,17 @@ pub async fn send_messages(
     if data.envelopes.iter().any(|envelope| {
         envelope.ciphertext.is_empty() || envelope.ciphertext.len() > MAX_CIPHERTEXT_LENGTH
     }) {
+        return Err(create_error!(PayloadTooLarge));
+    }
+
+    // A control is small (see the cap). Refused whole, before anything is
+    // read or queued, like any other oversize envelope
+    if control
+        && data
+            .envelopes
+            .iter()
+            .any(|envelope| envelope.ciphertext.len() > MAX_CONTROL_CIPHERTEXT_LENGTH)
+    {
         return Err(create_error!(PayloadTooLarge));
     }
 
@@ -153,11 +209,12 @@ pub async fn send_messages(
     // The node's E2EE switches, read once for the mark and the push below
     let e2ee_config = revolt_config::config().await.features.e2ee;
 
-    // The direct message this send marks. Off, `mark_dm` is not read. A
-    // channel it may not name refuses the whole send, before anything is
-    // queued
+    // The direct message this send marks. Off, `mark_dm` is not read, and a
+    // control send never reads it either (it is not direct-message text, so
+    // it neither marks nor changes the push rule). A channel it may not name
+    // refuses the whole send, before anything is queued
     let marked_dm = match data.mark_dm.as_deref() {
-        Some(channel_id) if e2ee_config.dm_mark => {
+        Some(channel_id) if e2ee_config.dm_mark && !control => {
             Some(dm_to_mark(db, &user.id, channel_id, &recipient_user_ids).await?)
         }
         _ => None,
@@ -248,6 +305,8 @@ pub async fn send_messages(
             removed: vec![],
             rejoin_intents: vec![],
             removed_reasons: vec![],
+            // From the route, never from the payload
+            control,
         };
 
         receipts.push(v0::E2EEDeliveryReceipt {
@@ -303,7 +362,9 @@ pub async fn send_messages(
     // or delays the send. It gets the sender and the delivered recipient ids
     // only (the sender's own devices are not in the set), never an envelope,
     // its ciphertext or its size. Off unless `e2ee_fanout_enabled` (and
-    // `dm_dupe_enabled`): then nothing is cloned or spawned.
+    // `dm_dupe_enabled`): then nothing is cloned or spawned. A control send
+    // is observed too: its strangers count, and one answering a stranger
+    // who wrote first is never taken as a reply.
     if reached_other_user {
         let antispam_config = revolt_config::config().await.features.antispam;
         if antispam_config.e2ee_fanout_active() {
@@ -315,6 +376,7 @@ pub async fn send_messages(
                     &antispam_config,
                     &user,
                     &delivered_recipient_ids,
+                    control,
                 )
                 .await;
             });
@@ -331,8 +393,10 @@ pub async fn send_messages(
 
         // Push notification with no preview — "New message" only, to a
         // recipient the rule finds away (see `PushRule`); own devices are
-        // not notified about own sends.
-        if recipient_user_id != user.id
+        // not notified about own sends. A control (a receipt, a delete)
+        // never buzzes anyone, whatever the rule says.
+        if !control
+            && recipient_user_id != user.id
             && notified.insert(recipient_user_id.clone())
             && push_wanted(db, push_rule, &recipient_user_id).await
         {
@@ -349,7 +413,8 @@ pub async fn send_messages(
         }
     }
 
-    if reached_other_user {
+    // A control is not a message the sender wrote
+    if reached_other_user && !control {
         Referral::record_activity(db, &user, ReferralActivity::Message).await;
     }
 
@@ -415,9 +480,9 @@ async fn dm_to_mark(
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum PushRule {
     /// Pushed unless the account is online (presence). The rule for every
-    /// send without an accepted `mark_dm` (control messages, groups, own
-    /// devices), and for every send while `[features.e2ee] dm_mark` or the
-    /// claim lock is off
+    /// send without an accepted `mark_dm` (groups, own devices), and for
+    /// every send while `[features.e2ee] dm_mark` or the claim lock is off.
+    /// Control sends never push, so no rule applies to them
     Presence,
     /// Pushed unless one of the account's devices holds a live claim: an
     /// account online only where it cannot decrypt (the web) is pushed.
@@ -625,6 +690,17 @@ mod mark_dm_tests {
         mark_dm: Option<&str>,
         envelopes: Vec<v0::DataE2EEEnvelope>,
     ) -> (Status, Value) {
+        send_at(harness, "/e2ee/messages", sender, mark_dm, envelopes).await
+    }
+
+    /// As [`send`], to `path`
+    async fn send_at(
+        harness: &TestHarness,
+        path: &str,
+        sender: &EncryptedUser,
+        mark_dm: Option<&str>,
+        envelopes: Vec<v0::DataE2EEEnvelope>,
+    ) -> (Status, Value) {
         let body = v0::DataSendE2EEMessages {
             mark_dm: mark_dm.map(str::to_string),
             device_id: sender.device.device_id.clone(),
@@ -635,7 +711,7 @@ mod mark_dm_tests {
             sender.session.clone(),
             harness
                 .client
-                .post("/e2ee/messages")
+                .post(path.to_string())
                 .header(ContentType::JSON)
                 .body(serde_json::to_string(&body).expect("the body")),
         )
@@ -702,6 +778,7 @@ mod mark_dm_tests {
                 removed: vec![],
                 rejoin_intents: vec![],
                 removed_reasons: vec![],
+                control: false,
             })
             .collect();
         harness
@@ -937,6 +1014,69 @@ mod mark_dm_tests {
         }
     }
 
+    #[test]
+    fn a_control_send_never_reads_mark_dm() {
+        with_dm_mark(true, a_control_send_never_reads_mark_dm_case())
+    }
+
+    /// With `dm_mark` on, a control send (`POST /e2ee/messages/control`)
+    /// does not read `mark_dm`: naming its direct message marks nothing,
+    /// and naming a channel it could not name (missing, a group) is not
+    /// refused. Every envelope is queued as a control. The same body on
+    /// `POST /e2ee/messages` then marks the direct message, so the switch
+    /// is on and the check is live.
+    ///
+    /// Control: letting the control route read `mark_dm` marks the direct
+    /// message and refuses the other two.
+    async fn a_control_send_never_reads_mark_dm_case() {
+        let harness = TestHarness::new().await;
+        let alice = harness.new_encrypted_user(false).await;
+        let bob = harness.new_encrypted_user(false).await;
+        befriend(&harness, &alice.user, &bob.user).await;
+        let a_b = new_dm(&harness, &alice.user, &bob.user).await;
+        let group = new_group(&harness, &alice.user, &bob.user).await;
+
+        for (mark_dm, case) in [
+            (a_b.clone(), "its DM"),
+            (ulid::Ulid::new().to_string(), "missing"),
+            (group.clone(), "a group"),
+        ] {
+            let answer = send_at(
+                &harness,
+                "/e2ee/messages/control",
+                &alice,
+                Some(mark_dm.as_str()),
+                vec![envelope(&bob.user.id, &bob.device.device_id)],
+            )
+            .await;
+            assert_eq!(answer.0, Status::Ok, "{}: {}", case, answer.1);
+            assert_eq!(statuses(&answer.1), ["Queued"], "{}", case);
+        }
+
+        assert_eq!(
+            stored_mark(&harness, &a_b).await,
+            None,
+            "a control marks nothing"
+        );
+        let rows = harness
+            .db
+            .fetch_e2ee_envelopes(&bob.user.id, &bob.device.device_id, 10)
+            .await
+            .expect("the queue");
+        assert_eq!(rows.len(), 3);
+        assert!(rows.iter().all(|row| row.control), "queued as controls");
+
+        let answer = send(
+            &harness,
+            &alice,
+            Some(a_b.as_str()),
+            vec![envelope(&bob.user.id, &bob.device.device_id)],
+        )
+        .await;
+        assert_eq!(answer.0, Status::Ok, "{}", answer.1);
+        assert!(stored_mark(&harness, &a_b).await.is_some(), "text marks it");
+    }
+
     fn live() -> ClaimRead {
         Ok(Some("session:connection".to_string()))
     }
@@ -1051,7 +1191,8 @@ mod mark_dm_tests {
     /// Controls: putting `!revolt_presence::is_online(..)` back in the
     /// route's push condition fails the first two assertions; picking the
     /// rule from the switches alone (`true` or no second argument) fails
-    /// the last.
+    /// the last; dropping `!control` from the push condition fails the
+    /// control assertion.
     #[test]
     fn the_route_pushes_through_the_rule() {
         let code = without_test_modules(&without_whitespace(&without_comments(include_str!(
@@ -1065,6 +1206,14 @@ mod mark_dm_tests {
         );
         assert!(
             code.contains("&&push_wanted(db,push_rule,&recipient_user_id).await"),
+            "{code}"
+        );
+        // The rule decides only for a send that is not a control: a control
+        // (`POST /e2ee/messages/control`) never pushes
+        assert!(
+            code.contains(
+                "if!control&&recipient_user_id!=user.id&&notified.insert(recipient_user_id.clone())&&push_wanted(db,push_rule,&recipient_user_id).await"
+            ),
             "{code}"
         );
         assert!(

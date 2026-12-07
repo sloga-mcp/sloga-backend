@@ -3062,6 +3062,19 @@ pub struct Features {
     #[serde(default)]
     pub afk_auto_move: bool,
 
+    /// Kill switch for message status (Sent / Delivered / Opened marks) in
+    /// 1:1 direct messages (Slice 3). Ships OFF: `#[serde(default)]` and the
+    /// embedded `Revolt.toml` both say false. Advertised on `GET /` as
+    /// `features.message_status`. Off, `PUT /channels/{id}/delivered/{id}`
+    /// and `GET /channels/{id}/status` refuse (`FeatureDisabled`, 400), the
+    /// ack route writes no status pointer and no `ChannelStatus` event is
+    /// sent. Turn it on with `REVOLT__FEATURES__MESSAGE_STATUS=true` (double
+    /// underscores) or under `[features]` in `Revolt.overrides.toml`, then
+    /// RESTART delta: config sources are frozen into the process at first
+    /// access.
+    #[serde(default)]
+    pub message_status: bool,
+
     /// Kill switch for encrypted calls on iOS (ios-call-e2ee phase 2, D14),
     /// advertised on `GET /` as `features.ios_call_e2ee`. ON by default, and
     /// the default holds twice: the embedded `Revolt.toml` sets it, and the
@@ -8160,5 +8173,78 @@ mod guests_config_tests {
             Err(error) => error.to_string(),
         };
         assert!(error.contains("guest"), "refused as {error}");
+    }
+}
+
+// The message status kill switch, built from in-process sources only so no
+// local override file or environment variable can skew the result.
+#[cfg(test)]
+mod message_status_config_tests {
+    use config::{Config, ConfigBuilder, Environment, File, FileFormat};
+
+    use super::Settings;
+
+    fn embedded() -> File<config::FileSourceString, FileFormat> {
+        File::from_str(include_str!("../Revolt.toml"), FileFormat::Toml)
+    }
+
+    fn settings(builder: ConfigBuilder<config::builder::DefaultState>) -> Settings {
+        builder
+            .build()
+            .expect("the config builds")
+            .try_deserialize()
+            .expect("the config deserializes")
+    }
+
+    fn with_env(name: &str, value: &str) -> Settings {
+        settings(
+            Config::builder().add_source(embedded()).add_source(
+                Environment::with_prefix("REVOLT")
+                    .separator("__")
+                    .source(Some([(name.to_string(), value.to_string())].into())),
+            ),
+        )
+    }
+
+    /// Ships off, in the embedded file and when the key is missing
+    #[test]
+    fn message_status_ships_off() {
+        assert!(
+            !settings(Config::builder().add_source(embedded()))
+                .features
+                .message_status
+        );
+
+        let stripped = include_str!("../Revolt.toml")
+            .lines()
+            .filter(|line| !line.trim_start().starts_with("message_status"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let config = Config::builder()
+            .add_source(File::from_str(&stripped, FileFormat::Toml))
+            .build()
+            .expect("the stripped config builds");
+        assert!(config.get_bool("features.message_status").is_err());
+        let settings: Settings = config.try_deserialize().expect("deserializes");
+        assert!(!settings.features.message_status);
+    }
+
+    #[test]
+    fn message_status_turns_on_from_overrides_and_environment() {
+        let settings = settings(Config::builder().add_source(embedded()).add_source(
+            File::from_str("[features]\nmessage_status = true\n", FileFormat::Toml),
+        ));
+        assert!(settings.features.message_status);
+        assert!(
+            with_env("REVOLT__FEATURES__MESSAGE_STATUS", "true")
+                .features
+                .message_status
+        );
+        assert!(
+            !with_env("REVOLT_FEATURES__MESSAGE_STATUS", "true")
+                .features
+                .message_status,
+            "the single-underscore form is ignored"
+        );
     }
 }

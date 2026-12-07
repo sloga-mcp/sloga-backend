@@ -13,6 +13,9 @@ mod channel_edit;
 mod channel_fetch;
 mod channel_protect;
 mod command_list;
+mod dm_delivered;
+mod dm_opened;
+mod dm_status;
 mod follow_create;
 mod follow_delete;
 mod followers_fetch;
@@ -79,6 +82,9 @@ mod webhook_fetch_all;
 pub fn routes() -> (Vec<Route>, OpenApi) {
     openapi_get_routes_spec![
         channel_ack::ack,
+        dm_delivered::delivered,
+        dm_opened::opened,
+        dm_status::status,
         channel_fetch::fetch,
         members_fetch::fetch_members,
         channel_delete::delete,
@@ -337,5 +343,27 @@ mod protected_openapi_completeness {
     #[test]
     fn every_mls_text_route_is_in_the_openapi_spec() {
         assert_complete("/mls", crate::routes::mls::routes(), MLS);
+    }
+
+    /// The message status routes (Slice 3)
+    const MESSAGE_STATUS: &[(Method, &str, &str, &str)] = &[
+        (
+            Method::Put,
+            "/{target}/delivered/{message}",
+            "delivered",
+            "Messaging",
+        ),
+        (
+            Method::Put,
+            "/{target}/opened/{message}",
+            "opened",
+            "Messaging",
+        ),
+        (Method::Get, "/{target}/status", "status", "Messaging"),
+    ];
+
+    #[test]
+    fn every_message_status_route_is_in_the_openapi_spec() {
+        assert_complete("/channels", super::routes(), MESSAGE_STATUS);
     }
 }

@@ -131,6 +131,10 @@ auto_derived_partial!(
         /// session user's own object
         #[cfg_attr(feature = "serde", serde(skip_serializing_if = "Option::is_none"))]
         pub profile_visibility: Option<ProfileVisibility>,
+        /// Privacy settings; only ever present on the session user's own
+        /// object (absent there means every setting at its default)
+        #[cfg_attr(feature = "serde", serde(skip_serializing_if = "Option::is_none"))]
+        pub privacy: Option<UserPrivacy>,
 
         /// Current session user's relationship with this user
         pub relationship: RelationshipStatus,
@@ -225,6 +229,23 @@ auto_derived!(
         Everyone,
         /// Friends only
         Friends,
+    }
+
+    /// The session user's privacy settings; only ever present on their own
+    /// user object
+    pub struct UserPrivacy {
+        /// Whether message status (delivered / opened marks in 1:1 direct
+        /// messages) is on. Mutual: marks show only while both people have
+        /// it on. A user without stored settings has it on.
+        pub message_status: bool,
+    }
+
+    /// Privacy settings to change; each field left out keeps its stored value
+    #[derive(Default)]
+    pub struct DataUserPrivacy {
+        /// Whether message status is on
+        #[cfg_attr(feature = "serde", serde(skip_serializing_if = "Option::is_none"))]
+        pub message_status: Option<bool>,
     }
 
     /// Relationship entry indicating current status with other user
@@ -534,6 +555,11 @@ auto_derived!(
         /// Who may fetch the user's profile page
         #[cfg_attr(feature = "serde", serde(skip_serializing_if = "Option::is_none"))]
         pub profile_visibility: Option<ProfileVisibility>,
+
+        /// Privacy settings, merged with the stored ones; only for the
+        /// session user's own account
+        #[cfg_attr(feature = "serde", serde(skip_serializing_if = "Option::is_none"))]
+        pub privacy: Option<DataUserPrivacy>,
 
         /// Fields to remove from user object
         #[cfg_attr(feature = "serde", serde(default))]

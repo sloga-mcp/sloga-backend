@@ -261,4 +261,65 @@ mod tests {
             Message::Text("ready".to_string())
         );
     }
+
+    fn envelope_event(control: bool) -> revolt_database::events::client::EventV1 {
+        revolt_database::events::client::EventV1::E2EEMessage(revolt_models::v0::E2EEMessage {
+            id: "01JA0000000000000000000ENV".to_string(),
+            recipient_user_id: "01JA00000000000000000USERB".to_string(),
+            recipient_device_id: "b".repeat(32),
+            sender_user_id: "01JA00000000000000000USERA".to_string(),
+            sender_device_id: "a".repeat(32),
+            protocol_version: 1,
+            sequence: 3,
+            ciphertext: "Y29udHJvbA".to_string(),
+            content_type: Default::default(),
+            group_id: None,
+            epoch: None,
+            committer: None,
+            added: vec![],
+            removed: vec![],
+            rejoin_intents: vec![],
+            removed_reasons: vec![],
+            control,
+        })
+    }
+
+    /// Slice 3: the live envelope event is read from Redis and written to the
+    /// socket again here. A control envelope keeps `control: true` through
+    /// both client formats (JSON, and msgpack with named fields), and an
+    /// ordinary one carries no `control` key at all, so older clients see no
+    /// change.
+    ///
+    /// Control: drop `control` from `v0::E2EEMessage` or its
+    /// `skip_serializing_if`.
+    #[test]
+    fn envelope_event_round_trips_the_control_flag() {
+        use revolt_database::events::client::EventV1;
+
+        for format in [ProtocolFormat::Json, ProtocolFormat::Msgpack] {
+            let config =
+                ProtocolConfiguration::from(1, format, None, ReadyPayloadFields::default());
+            for control in [true, false] {
+                let encoded = config.encode(&envelope_event(control));
+                match config.decode::<EventV1>(&encoded).expect("decodes") {
+                    EventV1::E2EEMessage(envelope) => {
+                        assert_eq!(envelope.control, control, "{config:?}")
+                    }
+                    other => panic!("decoded to another event: {other:?}"),
+                }
+
+                let value: serde_json::Value = match &encoded {
+                    Message::Text(text) => serde_json::from_str(text).unwrap(),
+                    Message::Binary(bytes) => rmp_serde::from_slice(bytes).unwrap(),
+                    other => panic!("unexpected frame: {other:?}"),
+                };
+                assert_eq!(value["type"], "E2EEMessage");
+                assert_eq!(
+                    value.get("control"),
+                    control.then_some(&serde_json::Value::Bool(true)),
+                    "{value}"
+                );
+            }
+        }
+    }
 }

@@ -759,6 +759,7 @@ async fn envelope_byte_budget_is_summed_per_device() {
             removed: vec![],
             rejoin_intents: vec![],
             removed_reasons: vec![],
+            control: false,
         };
 
         db.insert_e2ee_envelopes(&[make_envelope(1000), make_envelope(500)])

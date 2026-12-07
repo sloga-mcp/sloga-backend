@@ -3,13 +3,15 @@ use revolt_database::FieldsUser;
 use revolt_database::{
     now_ms,
     util::{name_filter::contains_blocked_slur, reference::Reference},
-    Database, File, PartialUser, User, UserActivity,
+    Database, File, PartialUser, User, UserActivity, UserPrivacy,
 };
 use revolt_models::v0::{self, UserPerks, USER_BADGES_DYNAMIC_MASK};
 use revolt_result::{create_error, Result};
 use rocket::serde::json::Json;
 use rocket::State;
 use validator::Validate;
+
+use crate::util::dm_status;
 
 /// # Edit User
 ///
@@ -81,6 +83,12 @@ pub async fn edit(
     // If we want to edit a different user than self, ensure we have
     // permissions and subsequently replace the user in question
     if target.id != "@me" && target.id != user.id {
+        // Privacy settings are the account holder's own: neither staff nor
+        // a bot's owner sets them for someone else
+        if data.privacy.is_some() {
+            return Err(create_error!(InvalidOperation));
+        }
+
         let target_user = target.as_user(db).await?;
         let is_bot_owner = target_user
             .bot
@@ -164,6 +172,7 @@ pub async fn edit(
         && data.flags.is_none()
         && data.e2ee_enabled.is_none()
         && data.profile_visibility.is_none()
+        && data.privacy.is_none()
         && data.remove.is_empty()
     {
         return Ok(Json(user.into_self(false).await));
@@ -209,8 +218,24 @@ pub async fn edit(
         // signature-verified key bundles, never from this flag
         e2ee_enabled: data.e2ee_enabled,
         profile_visibility: data.profile_visibility.map(Into::into),
+        // Merged with the stored settings: a field left out keeps its value
+        privacy: data.privacy.map(|privacy| UserPrivacy {
+            message_status: privacy
+                .message_status
+                .unwrap_or_else(|| user.message_status_on()),
+        }),
         ..Default::default()
     };
+
+    // Kept to tell the DM partners for whom the change flips message status
+    let status_before = partial
+        .privacy
+        .is_some()
+        .then(|| user.clone())
+        .filter(|before| {
+            Some(before.message_status_on())
+                != partial.privacy.as_ref().map(|privacy| privacy.message_status)
+        });
 
     // 2. Apply new avatar
     if let Some(avatar) = data.avatar {
@@ -272,6 +297,12 @@ pub async fn edit(
         data.remove.into_iter().map(Into::into).collect(),
     )
     .await?;
+
+    // Message status turned on or off: tell both people of each DM where
+    // that flips the combined answer, off the request path (audit A-m2)
+    if let Some(before) = status_before {
+        dm_status::spawn_toggle_fanout(db.inner().clone(), before, user.clone());
+    }
 
     Ok(Json(user.into_self(false).await))
 }
@@ -1001,5 +1032,280 @@ mod tests {
         let stored = harness.db.fetch_user(&user.id).await.expect("`User`");
         assert_eq!(stored.display_name, Some("No Badge".to_string()));
         assert_eq!(stored.cipher, None);
+    }
+
+    mod message_status {
+        use revolt_database::{events::client::EventV1, Member, PartialUser, UserPrivacy};
+        use rocket::http::Status;
+
+        use crate::util::dm_status::{self, testing::*};
+        use crate::util::test::TestHarness;
+
+        /// The setting round-trips on the own object, a privacy-only body
+        /// is a change (the nothing-changed check lists it), and a field left
+        /// out keeps the stored value.
+        ///
+        /// Controls: `privacy` dropped from the nothing-changed check; the
+        /// merge replaced by the request's value with a default.
+        #[test]
+        fn privacy_round_trips_on_the_own_object() {
+            crate::util::test::rt().block_on(async {
+                let harness = TestHarness::new().await;
+                let (_, session, user) = harness.new_user().await;
+
+                // Nothing stored: on, and not on the object
+                assert!(user.message_status_on());
+
+                let (status, body) = patch_privacy(
+                    &harness,
+                    &session.token,
+                    json!({ "privacy": { "message_status": false } }),
+                )
+                .await;
+                assert_eq!(status, Status::Ok);
+                assert_eq!(body["privacy"], json!({ "message_status": false }));
+                let stored = harness.db.fetch_user(&user.id).await.expect("user");
+                assert_eq!(
+                    stored.privacy,
+                    Some(UserPrivacy {
+                        message_status: false
+                    })
+                );
+
+                // An empty privacy object keeps the stored value
+                let (status, body) =
+                    patch_privacy(&harness, &session.token, json!({ "privacy": {} })).await;
+                assert_eq!(status, Status::Ok);
+                assert_eq!(body["privacy"], json!({ "message_status": false }));
+                assert!(!harness
+                    .db
+                    .fetch_user(&user.id)
+                    .await
+                    .expect("user")
+                    .message_status_on());
+            })
+        }
+
+        /// The setting is the account holder's own: an edit of another
+        /// user that carries it is refused and stores nothing.
+        ///
+        /// Control: the refusal removed.
+        #[test]
+        fn privacy_of_another_user_is_refused() {
+            crate::util::test::rt().block_on(async {
+                let harness = TestHarness::new().await;
+                let (_, session, mut staff) = harness.new_user().await;
+                let (_, _, other) = harness.new_user().await;
+                staff
+                    .update(
+                        &harness.db,
+                        PartialUser {
+                            privileged: Some(true),
+                            ..Default::default()
+                        },
+                        vec![],
+                    )
+                    .await
+                    .expect("privileged");
+
+                let response = harness
+                    .client
+                    .patch(format!("/users/{}", other.id))
+                    .header(dm_status::testing::session(&session.token))
+                    .header(rocket::http::ContentType::JSON)
+                    .body(json!({ "privacy": { "message_status": false } }).to_string())
+                    .dispatch()
+                    .await;
+                assert_eq!(response.status(), Status::BadRequest);
+                drop(response);
+
+                let stored = harness.db.fetch_user(&other.id).await.expect("user");
+                assert_eq!(stored.privacy, None);
+            })
+        }
+
+        /// Audit A-M7: the setting never rides the public `UserUpdate` that
+        /// friends' sockets receive (the user's own topic and the server
+        /// topics); it goes to the user's own sessions only. A privacy-only
+        /// change sends no public event at all.
+        ///
+        /// Controls: `data.privacy = None` removed with the bridge passing
+        /// the value through; the privacy-only skip removed.
+        #[test]
+        fn privacy_never_rides_the_public_user_update() {
+            crate::util::test::rt().block_on(async {
+                let mut harness = TestHarness::new().await;
+                let (_, session, user) = harness.new_user().await;
+                let (server, _) = harness.new_server(&user).await;
+                // The harness makes the server without the owner's membership
+                // (the create route adds it), so join them for the server topic
+                Member::create(&harness.db, &server, &user, None)
+                    .await
+                    .expect("owner member");
+
+                // Privacy alone: a private event, no public one
+                let (status, _) = patch_privacy(
+                    &harness,
+                    &session.token,
+                    json!({ "privacy": { "message_status": false } }),
+                )
+                .await;
+                assert_eq!(status, Status::Ok);
+                harness
+                    .wait_for_event(&format!("{}!", user.id), |e| {
+                        matches!(e, EventV1::UserUpdate { id, data, .. }
+                            if id == &user.id && data.privacy.as_ref().is_some_and(|p| !p.message_status))
+                    })
+                    .await;
+                flush(&mut harness, &user.id).await;
+                let public_update = |e: &EventV1| matches!(e, EventV1::UserUpdate { id, .. } if id == &user.id);
+                harness.assert_no_buffered_event(&user.id, public_update);
+                harness.assert_no_buffered_event(&format!("{}u", server.id), public_update);
+
+                // Privacy with a public field: the public event carries the
+                // field and not the setting; the setting goes privately
+                let (status, _) = patch_privacy(
+                    &harness,
+                    &session.token,
+                    json!({ "display_name": "Status Keeper", "privacy": { "message_status": true } }),
+                )
+                .await;
+                assert_eq!(status, Status::Ok);
+                let named = |e: &EventV1| {
+                    matches!(e, EventV1::UserUpdate { id, data, .. }
+                        if id == &user.id && data.display_name.as_deref() == Some("Status Keeper"))
+                };
+                for topic in [user.id.clone(), format!("{}u", server.id)] {
+                    match harness.wait_for_event(&topic, named).await {
+                        EventV1::UserUpdate { data, .. } => {
+                            assert_eq!(data.privacy, None, "privacy on the public event on {topic}")
+                        }
+                        other => panic!("{:?}", other),
+                    }
+                }
+                harness
+                    .wait_for_event(&format!("{}!", user.id), |e| {
+                        matches!(e, EventV1::UserUpdate { id, data, .. }
+                            if id == &user.id && data.privacy.as_ref().is_some_and(|p| p.message_status))
+                    })
+                    .await;
+
+                // And another member's view of them never has it
+                let (_, other_session, other) = harness.new_user().await;
+                Member::create(&harness.db, &server, &other, None)
+                    .await
+                    .expect("member");
+                let response = harness
+                    .client
+                    .get(format!("/users/{}", user.id))
+                    .header(dm_status::testing::session(&other_session.token))
+                    .dispatch()
+                    .await;
+                assert_eq!(response.status(), Status::Ok);
+                let body: serde_json::Value =
+                    serde_json::from_str(&response.into_string().await.unwrap()).unwrap();
+                assert_eq!(body["_id"], json!(user.id));
+                assert!(body.get("privacy").is_none(), "{}", body);
+            })
+        }
+
+        /// Turning status off tells both people of each DM where the
+        /// combined answer flips (each naming the other), and nobody where
+        /// it stays off; turning it back on tells them again.
+        ///
+        /// Controls: the flip check (`was == now`) dropped; the event to the
+        /// toggler dropped.
+        #[test]
+        fn a_toggle_tells_both_people_where_the_answer_flipped() {
+            crate::util::test::rt().block_on(async {
+                let mut harness = TestHarness::new().await;
+                let (_, session, user) = harness.new_user().await;
+                let (_, _, friend) = harness.new_user().await;
+                let (_, _, mut quiet) = harness.new_user().await;
+                set_status(&harness.db, &mut quiet, false).await;
+                let dm_friend = new_dm(&harness, &user, &friend, None).await;
+                let dm_quiet = new_dm(&harness, &user, &quiet, None).await;
+
+                for on in [false, true] {
+                    let (status, _) = patch_privacy(
+                        &harness,
+                        &session.token,
+                        json!({ "privacy": { "message_status": on } }),
+                    )
+                    .await;
+                    assert_eq!(status, Status::Ok);
+
+                    for (topic, named) in [
+                        (format!("{}!", friend.id), &user.id),
+                        (format!("{}!", user.id), &friend.id),
+                    ] {
+                        let event = harness
+                            .wait_for_event(&topic, |e| {
+                                matches!(e, EventV1::ChannelStatus { channel, user: u, enabled, .. }
+                                    if channel == &dm_friend && u == named && *enabled == on)
+                            })
+                            .await;
+                        match event {
+                            EventV1::ChannelStatus {
+                                delivered_to,
+                                opened_to,
+                                ..
+                            } => assert_eq!((delivered_to, opened_to), (None, None)),
+                            other => panic!("{:?}", other),
+                        }
+                    }
+                }
+
+                // Let the second fan-out finish, then nobody heard of the
+                // DM with the person who has status off
+                let quiet_dm = dm_quiet.clone();
+                tokio::time::timeout(std::time::Duration::from_secs(10), async {
+                    while !dm_status::fanout_done(&user.id) {
+                        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                    }
+                })
+                .await
+                .expect("the fan-out finishes");
+                flush(&mut harness, &user.id).await;
+                harness.assert_no_buffered_event(&format!("{}!", quiet.id), |e| {
+                    is_any_status_of(e, &quiet_dm)
+                });
+                harness.assert_no_buffered_event(&format!("{}!", user.id), |e| {
+                    is_any_status_of(e, &quiet_dm)
+                });
+            })
+        }
+
+        /// A superseded fan-out and a switched-off feature tell nobody.
+        ///
+        /// Controls: the `live()` check dropped; the flag check dropped.
+        #[test]
+        fn a_superseded_or_switched_off_fan_out_tells_nobody() {
+            crate::util::test::rt().block_on(async {
+                let harness = TestHarness::new().await;
+                let (_, _, before) = harness.new_user().await;
+                let (_, _, friend) = harness.new_user().await;
+                new_dm(&harness, &before, &friend, None).await;
+                let mut after = before.clone();
+                after.privacy = Some(UserPrivacy {
+                    message_status: false,
+                });
+
+                let flips =
+                    dm_status::fan_out_toggle(&harness.db, true, &before, &after, || true).await;
+                assert_eq!(flips, 1, "the flip is real");
+
+                let generation = dm_status::begin_fanout(&after.id);
+                dm_status::begin_fanout(&after.id);
+                let superseded = dm_status::fan_out_toggle(&harness.db, true, &before, &after, || {
+                    dm_status::fanout_current(&after.id, generation)
+                })
+                .await;
+                assert_eq!(superseded, 0);
+
+                let off = dm_status::fan_out_toggle(&harness.db, false, &before, &after, || true).await;
+                assert_eq!(off, 0);
+            })
+        }
     }
 }

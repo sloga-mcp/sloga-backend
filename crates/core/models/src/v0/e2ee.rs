@@ -367,6 +367,13 @@ auto_derived!(
         /// removed device (absent = empty)
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         pub removed_reasons: Vec<MlsRemovedReasonInfo>,
+        /// The sender posted this envelope to `POST /e2ee/messages/control`
+        /// (a receipt or a delete), so the server sent no push for it.
+        /// Unauthenticated routing metadata, like the sender fields: the
+        /// ciphertext alone says what the envelope is. Absent (false) on
+        /// every other envelope
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        pub control: bool,
     }
 );
 
@@ -399,6 +406,7 @@ mod tests {
             removed: vec![],
             rejoin_intents: vec![],
             removed_reasons: vec![],
+            control: false,
         }
     }
 
@@ -521,6 +529,29 @@ mod tests {
             1_760_000_000_000i64
         );
         assert_eq!(serde_json::from_value::<E2EEMessage>(value).unwrap(), text);
+    }
+
+    /// Slice 3: `control` rides only when set, under exactly that key, and an
+    /// envelope from before it existed reads as false.
+    ///
+    /// Control: drop `skip_serializing_if` (every envelope gains
+    /// `"control":false`) or `default` (an old envelope fails to parse).
+    #[test]
+    fn control_flag_rides_only_when_set() {
+        let old: E2EEMessage = serde_json::from_str(CALL_COMMIT_AT_996641F1).unwrap();
+        assert!(!old.control);
+        assert!(serde_json::to_value(&old).unwrap().get("control").is_none());
+
+        let control = E2EEMessage {
+            control: true,
+            ..call_commit()
+        };
+        let value = serde_json::to_value(&control).unwrap();
+        assert_eq!(value["control"], serde_json::json!(true));
+        assert_eq!(
+            serde_json::from_value::<E2EEMessage>(value).unwrap(),
+            control
+        );
     }
 
     /// An own-device listing entry exactly as the S1 route serialized it

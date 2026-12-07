@@ -1097,6 +1097,23 @@ pub enum EventV1 {
         call_id: String,
         user_id: String,
     },
+
+    /// Message status in a 1:1 direct message. `user` is whose pointers
+    /// these are, always the OTHER person from the receiver's side.
+    /// Published ONLY on the receiver's private topic. Sent to the other
+    /// person when one of `user`'s pointers moved forward while status is on
+    /// between them (both pointers, as stored); and to both people, with
+    /// no pointers, when a settings change turned status on or off between
+    /// them.
+    ChannelStatus {
+        channel: String,
+        user: String,
+        enabled: bool,
+        #[serde(skip_serializing_if = "Option::is_none", default)]
+        delivered_to: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none", default)]
+        opened_to: Option<String>,
+    },
 }
 
 /// Redis topic that reaches exactly one session's bonfire connection
@@ -1661,8 +1678,10 @@ mod call_tests {
     /// where it was added.
     ///
     /// Appending a newer event after this one is fine: move this pin to it.
+    /// (Moved from VoiceCallDeclined to ChannelStatus when that was appended;
+    /// VoiceCallDeclined must stay directly before it.)
     #[test]
-    fn voice_call_declined_is_the_last_event_variant() {
+    fn channel_status_is_the_last_event_variant() {
         let variants = event_variants_in_source_order();
 
         // The scan has to be reading the real enum, or "last" proves nothing.
@@ -1683,10 +1702,79 @@ mod call_tests {
         );
 
         assert_eq!(
+            variants
+                .iter()
+                .filter(|name| **name == "ChannelStatus")
+                .count(),
+            1,
+            "{variants:?}"
+        );
+
+        assert_eq!(
             variants.last(),
-            Some(&"VoiceCallDeclined"),
-            "an EventV1 variant is declared after VoiceCallDeclined, or it was moved up: \
+            Some(&"ChannelStatus"),
+            "an EventV1 variant is declared after ChannelStatus, or it was moved up: \
              {variants:?}"
         );
+        assert_eq!(
+            variants.get(variants.len() - 2),
+            Some(&"VoiceCallDeclined"),
+            "VoiceCallDeclined moved from its place before ChannelStatus: {variants:?}"
+        );
+    }
+
+    /// The `ChannelStatus` wire shape pinned in the Slice 3 sheet: pointers
+    /// left out when absent, and the toggle form (no pointers) reads back
+    #[test]
+    fn channel_status_wire_shape() {
+        let event = EventV1::ChannelStatus {
+            channel: "c".to_string(),
+            user: "u".to_string(),
+            enabled: true,
+            delivered_to: Some("d".to_string()),
+            opened_to: Some("o".to_string()),
+        };
+        assert_eq!(
+            serde_json::to_value(&event).expect("serializes"),
+            serde_json::json!({
+                "type": "ChannelStatus",
+                "channel": "c",
+                "user": "u",
+                "enabled": true,
+                "delivered_to": "d",
+                "opened_to": "o"
+            })
+        );
+
+        let toggle = EventV1::ChannelStatus {
+            channel: "c".to_string(),
+            user: "u".to_string(),
+            enabled: false,
+            delivered_to: None,
+            opened_to: None,
+        };
+        assert_eq!(
+            serde_json::to_value(&toggle).expect("serializes"),
+            serde_json::json!({
+                "type": "ChannelStatus",
+                "channel": "c",
+                "user": "u",
+                "enabled": false
+            })
+        );
+
+        match serde_json::from_str::<EventV1>(
+            r#"{"type":"ChannelStatus","channel":"c","user":"u","enabled":false}"#,
+        )
+        .expect("deserializes")
+        {
+            EventV1::ChannelStatus {
+                enabled,
+                delivered_to,
+                opened_to,
+                ..
+            } => assert_eq!((enabled, delivered_to, opened_to), (false, None, None)),
+            other => panic!("deserialized to another event: {other:?}"),
+        }
     }
 }

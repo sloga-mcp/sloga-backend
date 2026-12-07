@@ -365,6 +365,8 @@ mod tests {
             },
             last_id: last_id.map(str::to_string),
             mentions: mentions.map(|ids| ids.iter().map(|id| id.to_string()).collect()),
+            delivered_to: None,
+            opened_to: None,
         }
     }
 

@@ -45,6 +45,25 @@ pub const MAX_ENVELOPES_PER_REQUEST: usize = 128;
 /// Maximum encoded ciphertext length per envelope
 pub const MAX_CIPHERTEXT_LENGTH: usize = 65536;
 
+/// Maximum encoded ciphertext length per envelope on `POST
+/// /e2ee/messages/control`. Defence in depth only: what keeps a control from
+/// carrying a hidden message is the receiving core, which shows any text it
+/// decrypts whatever route it came by, and the anti-spam checks, which apply
+/// to controls as to any send.
+///
+/// Sized at about twice the largest control the client builds, a delete for
+/// everyone naming `MAX_DELETE_IDS` = 100 message ids (e2ee-core). Its inner
+/// JSON is at most about 3,070 bytes (100 quoted 26-character ids and their
+/// commas, 2,899; a 64-character conversation id; a 20-digit sequence; the
+/// keys). AES-CBC pads that to 3,088 at most; an Olm pre-key message around
+/// it, with a full 32-byte MAC, is at most about 3,280 bytes; base64 makes
+/// that 4,370 characters, the outer JSON (version, type, 43-character
+/// session id) 4,445 bytes, and the second base64 about 5,930 characters. A
+/// receipt is padded to one 256-byte plaintext block and comes to about 920
+/// characters. Twice 5,930, rounded up to a power of two: 16 KiB, a quarter
+/// of the general limit.
+pub const MAX_CONTROL_CIPHERTEXT_LENGTH: usize = 16384;
+
 /// Maximum queued envelopes per recipient device: a dead device's queue
 /// fills up and TTLs out without blocking live devices (per-device cap)
 pub const MAX_QUEUE_DEPTH: u64 = 512;
@@ -175,6 +194,7 @@ pub fn routes() -> (Vec<Route>, OpenApi) {
         fetch_keys::fetch_keys,
         fetch_devices::fetch_devices,
         send_messages::send_messages,
+        send_messages::send_control_messages,
         put_backup::put_backup,
         get_backup::get_backup,
         get_backup_status::get_backup_status,

@@ -3667,6 +3667,7 @@ mod tests {
                 removed: vec![],
                 rejoin_intents: vec![],
                 removed_reasons: vec![],
+                control: false,
             }])
             .await
             .unwrap();

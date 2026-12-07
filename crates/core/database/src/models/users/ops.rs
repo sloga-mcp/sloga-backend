@@ -230,6 +230,62 @@ mod tests {
         }
     }
 
+    /// The privacy settings round-trip through insert, update and fetch on
+    /// both drivers, a document without them reads as status on, and an
+    /// update that does not name them leaves them alone.
+    ///
+    /// Control: `privacy` left out of the stored document (skip on
+    /// serialize).
+    #[tokio::test]
+    async fn privacy_round_trips() {
+        use crate::{PartialUser, UserPrivacy};
+
+        database_test!(|db| async move {
+            let id = Ulid::new().to_string();
+            db.insert_user(&user(&id, None)).await.unwrap();
+            let fetched = db.fetch_user(&id).await.unwrap();
+            assert_eq!(fetched.privacy, None);
+            assert!(fetched.message_status_on(), "no stored setting reads on");
+
+            let off = UserPrivacy {
+                message_status: false,
+            };
+            db.update_user(
+                &id,
+                &PartialUser {
+                    privacy: Some(off.clone()),
+                    ..Default::default()
+                },
+                vec![],
+            )
+            .await
+            .unwrap();
+            let fetched = db.fetch_user(&id).await.unwrap();
+            assert_eq!(fetched.privacy, Some(off.clone()));
+            assert!(!fetched.message_status_on());
+
+            db.update_user(
+                &id,
+                &PartialUser {
+                    display_name: Some("Kept".to_string()),
+                    ..Default::default()
+                },
+                vec![],
+            )
+            .await
+            .unwrap();
+            assert_eq!(db.fetch_user(&id).await.unwrap().privacy, Some(off));
+
+            let on_id = Ulid::new().to_string();
+            let mut stored_on = user(&on_id, None);
+            stored_on.privacy = Some(UserPrivacy {
+                message_status: true,
+            });
+            db.insert_user(&stored_on).await.unwrap();
+            assert!(db.fetch_user(&on_id).await.unwrap().message_status_on());
+        });
+    }
+
     /// Regression guard for the sparse-field trap: `badges` is skip-serialized
     /// when `None`, so an unbadged user has NO `badges` field on Mongo and a
     /// naive `{"badges": {"$ne": 0}}` returns them. The reference driver

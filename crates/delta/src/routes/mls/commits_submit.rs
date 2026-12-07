@@ -1075,6 +1075,7 @@ fn envelope(
         removed: vec![],
         rejoin_intents: vec![],
         removed_reasons: vec![],
+        control: false,
     }
 }
 

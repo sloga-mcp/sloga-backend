@@ -57,6 +57,10 @@ auto_derived_partial!(
         /// who can already see the user
         #[serde(skip_serializing_if = "Option::is_none")]
         pub profile_visibility: Option<ProfileVisibility>,
+        /// Privacy settings; absent means every setting at its default. Only
+        /// ever sent to the user's own sessions
+        #[serde(skip_serializing_if = "Option::is_none", default)]
+        pub privacy: Option<UserPrivacy>,
 
         /// Enum of user flags
         #[serde(skip_serializing_if = "Option::is_none")]
@@ -248,6 +252,14 @@ auto_derived!(
         Friends,
     }
 
+    /// A user's privacy settings
+    pub struct UserPrivacy {
+        /// Whether message status (delivered / opened marks in 1:1 direct
+        /// messages) is on; a stored document without the key reads on
+        #[serde(default = "message_status_default")]
+        pub message_status: bool,
+    }
+
     /// Relationship entry indicating current status with other user
     pub struct Relationship {
         #[serde(rename = "_id")]
@@ -393,6 +405,11 @@ fn show_badges_default() -> bool {
     true
 }
 
+/// Message status is on unless the user turned it off
+fn message_status_default() -> bool {
+    true
+}
+
 #[allow(clippy::derivable_impls)]
 impl Default for User {
     fn default() -> Self {
@@ -408,6 +425,7 @@ impl Default for User {
             status: Default::default(),
             profile: Default::default(),
             profile_visibility: Default::default(),
+            privacy: Default::default(),
             flags: Default::default(),
             privileged: Default::default(),
             bot: Default::default(),
@@ -530,6 +548,15 @@ impl User {
             self.relationship_with(user_b),
             RelationshipStatus::Friend | RelationshipStatus::User
         )
+    }
+
+    /// Whether this user has message status on (no stored setting = on).
+    /// Their own setting only; whether marks show in a DM is the combined
+    /// answer of both people
+    pub fn message_status_on(&self) -> bool {
+        self.privacy
+            .as_ref()
+            .map_or(true, |privacy| privacy.message_status)
     }
 
     /// Whether new DMs from this user are paused by the anti-spam guard
@@ -1052,6 +1079,7 @@ impl User {
         let (perk_inputs, style_inputs) = Self::perk_event_inputs(&partial, &remove);
 
         let now = crate::now_ms();
+        let privacy = partial.privacy.clone();
         let mut clear: Vec<v0::FieldsUser> = remove.into_iter().map(|v| v.into()).collect();
         let mut data: v0::PartialUser = partial.into();
 
@@ -1074,23 +1102,53 @@ impl User {
         }
 
         // Perks are private to the owner, so they never ride the event that
-        // fans out to everyone who can see this user
+        // fans out to everyone who can see this user. Privacy settings are
+        // private the same way (the conversion above already leaves them
+        // out; cleared again here so no later change to it can leak them)
         data.perks = None;
+        data.privacy = None;
 
-        EventV1::UserUpdate {
-            id: self.id.clone(),
-            data,
-            clear,
-            event_id: Some(Ulid::new().to_string()),
+        // A change to the privacy settings alone has nothing for anyone
+        // else, so it sends no public event at all (an empty one would still
+        // tell every friend the moment the setting was flipped)
+        let privacy_only =
+            privacy.is_some() && clear.is_empty() && data == v0::PartialUser::default();
+
+        if !privacy_only {
+            EventV1::UserUpdate {
+                id: self.id.clone(),
+                data,
+                clear,
+                event_id: Some(Ulid::new().to_string()),
+            }
+            .p_user(self.id.clone(), db)
+            .await;
         }
-        .p_user(self.id.clone(), db)
-        .await;
 
         if perk_inputs {
             self.publish_private_perks(self.perks(now)).await;
         }
 
+        if let Some(privacy) = privacy {
+            self.publish_private_privacy(privacy).await;
+        }
+
         Ok(())
+    }
+
+    /// Emit the privacy settings to the owner's sessions only
+    async fn publish_private_privacy(&self, privacy: UserPrivacy) {
+        EventV1::UserUpdate {
+            id: self.id.clone(),
+            data: v0::PartialUser {
+                privacy: Some(privacy.into()),
+                ..Default::default()
+            },
+            clear: vec![],
+            event_id: Some(Ulid::new().to_string()),
+        }
+        .private(self.id.clone())
+        .await;
     }
 
     /// Emit the computed badges, name style and perks without writing
