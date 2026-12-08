@@ -131,6 +131,15 @@ auto_derived!(
         /// route's entry at `Requested` (the design's `count: None`).
         /// Served only to readers with ViewChannel on `channel` (#221).
         ChannelHistoryWipe,
+        /// A guest account was removed from the server and what it wrote
+        /// there deleted. `actor` = the moderator for a kick, a ban or guest
+        /// access being turned off, absent when the guest left or its time
+        /// ran out; `target` = the guest; `count` = messages deleted;
+        /// `changes` = `[{key: "cause", new: String(..)}, {key:
+        /// "display_name", new: String(..)}, {key: "username", new:
+        /// String(..)}]`. The names are stored because the account is
+        /// deleted, so `target` no longer resolves to a user.
+        GuestRemove,
         /// An action this build does not know. A rolled-back binary reading
         /// entries written by a newer one decodes them to this instead of
         /// failing the whole fetch.
@@ -328,6 +337,62 @@ mod tests {
             assert_eq!(
                 serde_json::from_value::<v0::AuditLogAction>(serde_json::json!(unknown)).unwrap(),
                 v0::AuditLogAction::Unknown
+            );
+        }
+    }
+
+    /// `GuestRemove` round-trips as `guest_remove` on the stored and the v0
+    /// enum and in a stored document, converts both ways, and a near miss
+    /// still decodes to `Unknown`
+    #[test]
+    fn guest_remove_round_trips() {
+        let (action, v0_action, wire) = (
+            AuditLogAction::GuestRemove,
+            v0::AuditLogAction::GuestRemove,
+            "guest_remove",
+        );
+
+        assert_eq!(serde_json::to_value(action).unwrap(), wire);
+        assert_eq!(
+            serde_json::from_value::<AuditLogAction>(serde_json::json!(wire)).unwrap(),
+            action
+        );
+        assert_eq!(serde_json::to_value(v0_action).unwrap(), wire);
+        assert_eq!(
+            serde_json::from_value::<v0::AuditLogAction>(serde_json::json!(wire)).unwrap(),
+            v0_action
+        );
+        assert_eq!(v0::AuditLogAction::from(action), v0_action);
+        assert_eq!(AuditLogAction::from(v0_action), action);
+
+        let document = bson::to_document(&AuditLogEntry {
+            id: "01J00000000000000000000001".to_string(),
+            server: "01SERVER000000000000000001".to_string(),
+            actor: None,
+            action,
+            target: Some("01GUEST0000000000000000001".to_string()),
+            channel: None,
+            changes: vec![AuditLogChange::new(
+                "cause",
+                None,
+                Some(AuditValue::String("kicked".to_string())),
+            )],
+            count: Some(2),
+            reason: None,
+        })
+        .unwrap();
+        assert_eq!(document.get_str("action").unwrap(), wire);
+        assert_eq!(
+            bson::from_document::<AuditLogEntry>(document)
+                .unwrap()
+                .action,
+            action
+        );
+
+        for unknown in ["guest_removed", "GuestRemove", "guest_delete"] {
+            assert_eq!(
+                serde_json::from_value::<AuditLogAction>(serde_json::json!(unknown)).unwrap(),
+                AuditLogAction::Unknown
             );
         }
     }

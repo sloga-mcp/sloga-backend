@@ -86,6 +86,7 @@ mod tests {
                 .checked_add(Duration::milliseconds(4_102_444_800_000))
                 .unwrap(),
             server: "01JA0000000000000000000GSV".to_string(),
+            upgrading: None,
         }
     }
 

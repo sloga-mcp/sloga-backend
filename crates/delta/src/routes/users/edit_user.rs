@@ -115,6 +115,9 @@ pub async fn edit(
     // never carries one.
     data.remove.retain(|field| field != &v0::FieldsUser::Cipher);
 
+    // The guest marker is server-set; only the upgrade clears it
+    data.remove.retain(|field| field != &v0::FieldsUser::Guest);
+
     // Each part of a name style needs its own perk. The request decides the
     // parts the user holds the perk for; a locked part keeps its stored value
     // so it comes back if the perk returns. A style left with no parts is

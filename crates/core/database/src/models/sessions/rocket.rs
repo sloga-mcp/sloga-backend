@@ -1,5 +1,5 @@
 use crate::{credential_error_status, credential_lookup_error, Database, Session};
-use revolt_result::Error;
+use revolt_result::{note_guard_refusal, Error};
 use rocket::{
     http::Status,
     request::{FromRequest, Outcome},
@@ -96,12 +96,22 @@ fn refuse_guest(outcome: Outcome<RawSession, Error>) -> Outcome<Session, Error> 
 /// A session that is not a guest's
 ///
 /// Resolves through `RawSession`, so it costs no lookup of its own.
+///
+/// Rocket answers a failed guard with a page of its own, so the refusal is
+/// noted on the request first: the 403 catcher then tells the client it was
+/// refused as a guest. Nothing but a guest refusal is kept by the note.
 #[rocket::async_trait]
 impl<'r> FromRequest<'r> for Session {
     type Error = Error;
 
     async fn from_request(request: &'r Request<'_>) -> Outcome<Self, Self::Error> {
-        refuse_guest(request.guard::<RawSession>().await)
+        let outcome = refuse_guest(request.guard::<RawSession>().await);
+
+        if let Outcome::Error((_, error)) = &outcome {
+            note_guard_refusal(request, error);
+        }
+
+        outcome
     }
 }
 

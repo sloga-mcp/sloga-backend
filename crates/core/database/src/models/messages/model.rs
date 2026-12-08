@@ -19,6 +19,7 @@ use crate::{
     util::{
         bulk_permissions::BulkDatabasePermissionQuery,
         e2ee_only,
+        guest_chat,
         idempotency::IdempotencyKey,
         permissions::DatabasePermissionQuery,
     },
@@ -942,6 +943,29 @@ impl Message {
             limits.message_length,
         )?;
 
+        // Guest chat rules, here for every caller; the send route runs the
+        // same checks first. Whether the author is a guest is read off the
+        // author itself, so a bot, a webhook and the system are never
+        // checked. Before the nonce is consumed or anything is claimed.
+        let guest_author =
+            matches!(&author, MessageAuthor::User(author) if author.guest.is_some());
+        if guest_author {
+            // A guest writes in a server text channel and nowhere else, and
+            // schedules nothing
+            if !matches!(channel, Channel::TextChannel { .. }) || resolved_attachments.is_some() {
+                return Err(create_error!(GuestNotAllowed));
+            }
+
+            guest_chat::validate_guest_send(&data)?;
+
+            // `limits` is whatever the caller passed; a guest's length is
+            // held to the guest limit here whatever that was
+            guest_chat::validate_guest_length(
+                data.content.as_deref(),
+                config.features.limits.guest.message_length,
+            )?;
+        }
+
         // Protected-channel shape (design 2.6), before the nonce is consumed
         // or any attachment claimed. Early refusal only: `channel` may be a
         // stale snapshot, so the authoritative check is the driver's
@@ -1134,8 +1158,11 @@ impl Message {
 
                 // Threads delegate permissions to their parent text channel.
                 let permission_channel = channel.permission_target(db).await?;
-                let mut query =
-                    DatabasePermissionQuery::new(db, &owned_user).channel(&permission_channel);
+                let mut query = DatabasePermissionQuery::new(db, &owned_user)
+                    .channel(&permission_channel)
+                    // the parent stands in for a thread here, and guests
+                    // are kept out of threads
+                    .asked_about(&channel);
                 let perms = calculate_channel_permissions(&mut query).await;
 
                 if (mentions_everyone || mentions_online)
@@ -1177,6 +1204,18 @@ impl Message {
                 match db.fetch_message(&id).await {
                     // Referenced message exists
                     Ok(message) => {
+                        // A guest replies only inside the channel it is
+                        // writing in. A message of another channel is
+                        // answered exactly as a missing one, so nothing is
+                        // learned about it.
+                        if guest_author && message.channel != channel.id() {
+                            if fail_if_not_exists.unwrap_or(true) {
+                                return Err(create_error!(NotFound));
+                            }
+
+                            continue;
+                        }
+
                         if mention && allow_mentions {
                             user_mentions.insert(message.author.to_owned());
                         }
@@ -2106,6 +2145,11 @@ impl Message {
     ) -> Result<()> {
         self.validate_encrypted_update(&partial)?;
 
+        // Guest chat rules, for every caller that brings new text
+        if let Some(content) = &partial.content {
+            self.validate_guest_content_update(db, content).await?;
+        }
+
         self.apply_options(partial.clone());
 
         for field in &remove {
@@ -2134,6 +2178,35 @@ impl Message {
         .await;
 
         Ok(())
+    }
+
+    /// The guest chat rules for an update that brings new text, here for
+    /// every caller of [`Message::update`]; the edit route runs them first
+    ///
+    /// The author's user is not in hand, and reading it on every edit would
+    /// tax everyone. So the text is judged first: a text that breaks no
+    /// guest rule is fine whoever wrote it, and only one that does costs
+    /// the read that tells whether its author is a guest. A webhook or
+    /// system row has no user behind it and is never checked; neither is a
+    /// row whose author no longer exists.
+    async fn validate_guest_content_update(&self, db: &Database, content: &str) -> Result<()> {
+        if self.webhook.is_some() || self.system.is_some() {
+            return Ok(());
+        }
+
+        let max_bytes = config().await.features.limits.guest.message_length;
+        let Err(refusal) = guest_chat::validate_guest_text(content, 0)
+            .and_then(|_| guest_chat::validate_guest_length(Some(content), max_bytes))
+        else {
+            return Ok(());
+        };
+
+        match db.fetch_user(&self.author).await {
+            Ok(author) if author.is_guest() => Err(refusal),
+            Ok(_) => Ok(()),
+            Err(error) if matches!(error.error_type, ErrorType::NotFound) => Ok(()),
+            Err(error) => Err(error),
+        }
     }
 
     /// The channel that serves this message, when its read view does
@@ -2391,6 +2464,15 @@ impl Message {
             return Err(create_error!(InvalidOperation));
         }
 
+        // A guest reacts with unicode emoji or an emoji of its own server.
+        // Refused as any unusable emoji is, so the answer says nothing
+        // about another server's emoji.
+        if let Some(guest) = &user.guest {
+            if !Emoji::guest_can_use(db, emoji, &guest.server).await? {
+                return Err(create_error!(InvalidOperation));
+            }
+        }
+
         // Send reaction event
         EventV1::MessageReact {
             id: self.id.to_string(),
@@ -2585,6 +2667,56 @@ impl Message {
         }
 
         Ok(())
+    }
+
+    /// Delete everything `author` wrote in `channels` at or after `since`,
+    /// `chunk` messages at a time; returns how many messages it named for
+    /// deletion
+    ///
+    /// Each chunk goes through [`Message::bulk_delete`] one channel at a
+    /// time, so every chunk sends its own `BulkMessageDelete` per channel
+    /// and takes its polls, soft-reserve sheets and protected files with it.
+    /// `bulk_delete` does not mark ordinary attachments deleted, so neither
+    /// does this: it is for an author who cannot upload (a guest).
+    ///
+    /// Safe to run again after a failure: it finds what is left. A read that
+    /// names no message this call has not already tried to delete ends it
+    /// with an error instead of looping over rows that will not go.
+    pub async fn bulk_delete_by_author_chunked(
+        db: &Database,
+        channels: &[String],
+        author: &str,
+        since: SystemTime,
+        chunk: usize,
+    ) -> Result<usize> {
+        let chunk = chunk.max(1);
+        let mut named: HashSet<String> = HashSet::new();
+
+        loop {
+            let rows = db
+                .fetch_message_ids_by_author_since(channels, author, since, chunk)
+                .await?;
+            if rows.is_empty() {
+                return Ok(named.len());
+            }
+
+            let mut fresh = 0;
+            let mut by_channel: IndexMap<String, Vec<String>> = IndexMap::new();
+            for (channel, id) in rows {
+                if named.insert(id.clone()) {
+                    fresh += 1;
+                }
+                by_channel.entry(channel).or_default().push(id);
+            }
+
+            if fresh == 0 {
+                return Err(create_error!(InternalError));
+            }
+
+            for (channel, ids) in by_channel {
+                Message::bulk_delete(db, &channel, ids).await?;
+            }
+        }
     }
 
     /// Remove a reaction from a message
@@ -6937,5 +7069,735 @@ mod ephemeral_tests {
             partial.into_model(AttachmentExpiry::none()).ephemeral,
             Some(v0::MessageEphemeral { expires_at })
         );
+    }
+}
+
+/// Guest chat rules inside the model: the create path, the edit path, the
+/// reaction rule and the chunked delete. Runs on whichever driver `TEST_DB`
+/// names. The sends, edits and deletes publish, so Redis must be up.
+#[cfg(test)]
+#[allow(clippy::disallowed_methods)]
+mod guest_chat_tests {
+    use serde_json::json;
+
+    use super::*;
+    use crate::{BotInformation, EmojiParent, GuestInfo};
+
+    const SERVER: &str = "01GUESTCHATSERVER000000000";
+    const MENTIONS: &str = "guest_too_many_mentions";
+    const LINK: &str = "guest_links_not_allowed";
+
+    fn field(name: &str) -> String {
+        format!("guest_field_not_allowed:{name}")
+    }
+
+    /// A mention of a user id the parser accepts
+    fn mention(letter: &str) -> String {
+        format!("<@01{}>", letter.repeat(24))
+    }
+
+    /// 2100-01-01
+    fn far_future() -> Timestamp {
+        Timestamp::UNIX_EPOCH
+            .checked_add(iso8601_timestamp::Duration::milliseconds(4_102_444_800_000))
+            .unwrap()
+    }
+
+    fn person(name: &str) -> User {
+        User {
+            id: Ulid::new().to_string(),
+            username: name.to_string(),
+            discriminator: "0001".to_string(),
+            ..Default::default()
+        }
+    }
+
+    fn member() -> User {
+        person("member")
+    }
+
+    fn guest() -> User {
+        User {
+            guest: Some(GuestInfo {
+                expires_at: far_future(),
+                server: SERVER.to_string(),
+                upgrading: None,
+            }),
+            ..person("guest")
+        }
+    }
+
+    fn bot() -> User {
+        User {
+            bot: Some(BotInformation {
+                owner: Ulid::new().to_string(),
+            }),
+            ..person("bot")
+        }
+    }
+
+    /// A stored text channel of the guest's server
+    async fn text_channel(db: &Database) -> Channel {
+        let channel: Channel = serde_json::from_value(json!({
+            "channel_type": "TextChannel",
+            "_id": Ulid::new().to_string(),
+            "server": SERVER,
+            "name": "general",
+        }))
+        .expect("a text channel");
+        db.insert_channel(&channel).await.expect("channel");
+        channel
+    }
+
+    /// A stored-shape message with the text "before"
+    fn row(channel: &str, author: &str) -> Message {
+        Message {
+            id: Ulid::new().to_string(),
+            channel: channel.to_string(),
+            author: author.to_string(),
+            content: Some("before".to_string()),
+            ..Default::default()
+        }
+    }
+
+    /// Send `body` through `create_from_api_with_id` under a fresh id, which
+    /// is returned. The limits passed are an ordinary account's whoever the
+    /// author is: the guest rules must not lean on what the caller passes.
+    async fn send_as(
+        db: &Database,
+        channel: &Channel,
+        author: MessageAuthor<'_>,
+        user: Option<v0::User>,
+        body: serde_json::Value,
+    ) -> (String, Result<Message>) {
+        let id = Ulid::new().to_string();
+        let data: DataMessageSend = serde_json::from_value(body).expect("a send body");
+        let limits = config().await.features.limits.default.clone();
+        let result = Message::create_from_api_with_id(
+            db,
+            None,
+            channel.clone(),
+            data,
+            author,
+            user,
+            None,
+            limits,
+            IdempotencyKey::unchecked_from_string(Ulid::new().to_string()),
+            false,
+            true,
+            Some(id.clone()),
+            None,
+            false,
+        )
+        .await;
+
+        (id, result)
+    }
+
+    async fn send_user(
+        db: &Database,
+        channel: &Channel,
+        author: &User,
+        body: serde_json::Value,
+    ) -> (String, Result<Message>) {
+        let model = author.clone().into_self(true).await;
+        send_as(
+            db,
+            channel,
+            MessageAuthor::User(&model),
+            Some(model.clone()),
+            body,
+        )
+        .await
+    }
+
+    async fn is_stored(db: &Database, id: &str) -> bool {
+        db.fetch_message(id).await.is_ok()
+    }
+
+    /// How a send or a read was refused
+    fn error_type(result: &Result<Message>) -> Option<&ErrorType> {
+        result.as_ref().err().map(|error| &error.error_type)
+    }
+
+    /// The `FailedValidation` string of a refused send
+    fn validation(result: &Result<Message>) -> Option<String> {
+        match result {
+            Err(error) => match &error.error_type {
+                ErrorType::FailedValidation { error } => Some(error.clone()),
+                _ => None,
+            },
+            Ok(_) => None,
+        }
+    }
+
+    /// Fails if: a guest gets one of these past the model, or the same body
+    /// stops working for a member, a bot, a webhook or the system.
+    #[tokio::test]
+    async fn the_guest_rules_bind_a_guest_send_and_no_other_author() {
+        database_test!(|db| async move {
+            let channel = text_channel(&db).await;
+            let (ann, bob) = (mention("A"), mention("B"));
+            let cases: Vec<(&str, serde_json::Value, String)> = vec![
+                (
+                    "two mentions",
+                    json!({ "content": format!("{ann} {bob}") }),
+                    MENTIONS.to_string(),
+                ),
+                (
+                    "a link",
+                    json!({ "content": "see https://example.com" }),
+                    LINK.to_string(),
+                ),
+                (
+                    "a bare domain with a path",
+                    json!({ "content": "example.com/x" }),
+                    LINK.to_string(),
+                ),
+                (
+                    "a markdown link",
+                    json!({ "content": "[click](example)" }),
+                    LINK.to_string(),
+                ),
+                (
+                    "a sticker",
+                    json!({ "content": "hi", "sticker_ids": [Ulid::new().to_string()] }),
+                    field("sticker_ids"),
+                ),
+                (
+                    "interactions",
+                    json!({ "content": "hi", "interactions": { "reactions": ["\u{1F44D}"] } }),
+                    field("interactions"),
+                ),
+                (
+                    "a masquerade",
+                    json!({ "content": "hi", "masquerade": { "name": "someone" } }),
+                    field("masquerade"),
+                ),
+                (
+                    "an embed",
+                    json!({ "content": "hi", "embeds": [{ "title": "t" }] }),
+                    field("embeds"),
+                ),
+                (
+                    "the silent flag",
+                    json!({ "content": "hi", "flags": 1 }),
+                    field("flags"),
+                ),
+            ];
+
+            let (guest, member, bot) = (guest(), member(), bot());
+            let webhook = v0::Webhook {
+                id: Ulid::new().to_string(),
+                name: "hook".to_string(),
+                avatar: None,
+                creator_id: member.id.clone(),
+                channel_id: channel.id().to_string(),
+                permissions: 0,
+                token: None,
+            };
+
+            for (case, body, refusal) in &cases {
+                let (id, result) = send_user(&db, &channel, &guest, body.clone()).await;
+                assert_eq!(
+                    validation(&result),
+                    Some(refusal.clone()),
+                    "{case}: a guest got {result:?}"
+                );
+                assert!(
+                    !is_stored(&db, &id).await,
+                    "{case}: the guest's message was stored"
+                );
+
+                for (who, author) in [("member", &member), ("bot", &bot)] {
+                    let (id, result) = send_user(&db, &channel, author, body.clone()).await;
+                    assert!(result.is_ok(), "{case}: a {who} got {result:?}");
+                    assert!(
+                        is_stored(&db, &id).await,
+                        "{case}: the {who}'s message was not stored"
+                    );
+                }
+
+                let (_, result) = send_as(
+                    &db,
+                    &channel,
+                    MessageAuthor::Webhook(&webhook),
+                    None,
+                    body.clone(),
+                )
+                .await;
+                assert!(result.is_ok(), "{case}: a webhook got {result:?}");
+
+                let system = MessageAuthor::System {
+                    username: "system",
+                    avatar: None,
+                };
+                let (_, result) = send_as(&db, &channel, system, None, body.clone()).await;
+                assert!(result.is_ok(), "{case}: the system got {result:?}");
+            }
+        });
+    }
+
+    /// The rest of what holds a guest's send: the fields no ordinary plain
+    /// message carries, the guest length whatever limits the caller passed,
+    /// and a server text channel as the only place.
+    #[tokio::test]
+    async fn a_guest_send_is_held_to_its_fields_length_and_place() {
+        database_test!(|db| async move {
+            let channel = text_channel(&db).await;
+            let guest = guest();
+            let settings = config().await;
+            let guest_max = settings.features.limits.guest.message_length;
+            assert!(
+                settings.features.limits.default.message_length > guest_max,
+                "this test passes the default limits and needs them to be the larger"
+            );
+
+            // What a guest may send
+            for body in [
+                json!({ "content": "hello" }),
+                json!({ "content": format!("hi {}", mention("A")) }),
+                json!({ "content": "x".repeat(guest_max) }),
+                json!({ "content": "hello", "attachments": [], "embeds": [], "flags": 0 }),
+            ] {
+                let (id, result) = send_user(&db, &channel, &guest, body.clone()).await;
+                assert!(result.is_ok(), "{body}: {result:?}");
+                assert!(is_stored(&db, &id).await, "{body}: not stored");
+            }
+
+            for (case, body, refusal) in [
+                (
+                    "a timer",
+                    json!({ "content": "hi", "ephemeral": { "ttl_s": 60 } }),
+                    field("ephemeral"),
+                ),
+                (
+                    "an attachment",
+                    json!({ "content": "hi", "attachments": [Ulid::new().to_string()] }),
+                    field("attachments"),
+                ),
+                (
+                    "protected files",
+                    json!({ "content": "hi", "blob_ids": [Ulid::new().to_string()] }),
+                    field("blob_ids"),
+                ),
+            ] {
+                let (id, result) = send_user(&db, &channel, &guest, body).await;
+                assert_eq!(validation(&result), Some(refusal), "{case}: {result:?}");
+                assert!(!is_stored(&db, &id).await, "{case}: stored");
+            }
+
+            // One byte over the guest limit, under the limits that were passed
+            let long = json!({ "content": "x".repeat(guest_max + 1) });
+            let (id, result) = send_user(&db, &channel, &guest, long.clone()).await;
+            assert!(
+                matches!(error_type(&result), Some(ErrorType::PayloadTooLarge)),
+                "a guest's long message: {result:?}"
+            );
+            assert!(!is_stored(&db, &id).await, "the long message was stored");
+            let (_, result) = send_user(&db, &channel, &member(), long).await;
+            assert!(result.is_ok(), "a member's long message: {result:?}");
+
+            // Anywhere but a server text channel
+            let thread = Channel::Thread {
+                id: Ulid::new().to_string(),
+                server: SERVER.to_string(),
+                parent_channel: channel.id().to_string(),
+                name: "thread".to_string(),
+                creator: Ulid::new().to_string(),
+                origin_message_id: None,
+                last_message_id: None,
+                archived: false,
+                archived_timestamp: None,
+                auto_archive_minutes: Channel::default_auto_archive_minutes(),
+                locked: false,
+                applied_tags: vec![],
+            };
+            let dm = Channel::DirectMessage {
+                id: Ulid::new().to_string(),
+                active: true,
+                recipients: vec![guest.id.clone(), Ulid::new().to_string()],
+                last_message_id: None,
+            };
+            for (case, place) in [("a thread", &thread), ("a direct message", &dm)] {
+                let (id, result) =
+                    send_user(&db, place, &guest, json!({ "content": "hello" })).await;
+                assert!(
+                    matches!(error_type(&result), Some(ErrorType::GuestNotAllowed)),
+                    "{case}: {result:?}"
+                );
+                assert!(!is_stored(&db, &id).await, "{case}: stored");
+            }
+        });
+    }
+
+    /// Fails if: a guest's reply reaches a message of another channel, the
+    /// refusal tells that message apart from a missing one, or an ordinary
+    /// member's reply across channels changes.
+    #[tokio::test]
+    async fn a_guest_replies_only_inside_the_channel_it_writes_in() {
+        database_test!(|db| async move {
+            let channel = text_channel(&db).await;
+            let elsewhere = text_channel(&db).await;
+            let someone = Ulid::new().to_string();
+            let here = row(channel.id(), &someone);
+            let there = row(elsewhere.id(), &someone);
+            let missing = Ulid::new().to_string();
+            for message in [&here, &there] {
+                db.insert_message(message).await.expect("insert");
+            }
+            let (guest, member) = (guest(), member());
+
+            let reply = |id: &str, strict: bool| {
+                json!({
+                    "content": "hi",
+                    "replies": [{ "id": id, "mention": false, "fail_if_not_exists": strict }],
+                })
+            };
+
+            // Inside the channel
+            let (_, result) = send_user(&db, &channel, &guest, reply(&here.id, true)).await;
+            let sent = result.expect("a reply inside the channel");
+            assert_eq!(sent.replies, Some(vec![here.id.clone()]));
+
+            // Another channel's message and a missing one get the same answer
+            for (case, target) in [("another channel", &there.id), ("missing", &missing)] {
+                let (id, result) = send_user(&db, &channel, &guest, reply(target, true)).await;
+                assert!(
+                    matches!(error_type(&result), Some(ErrorType::NotFound)),
+                    "{case}: {result:?}"
+                );
+                assert!(!is_stored(&db, &id).await, "{case}: stored");
+
+                let (_, result) = send_user(&db, &channel, &guest, reply(target, false)).await;
+                let sent = result.unwrap_or_else(|error| panic!("{case}, lenient: {error:?}"));
+                assert_eq!(sent.replies, None, "{case}: the reply was kept");
+            }
+
+            // A reply ping counts toward the one mention
+            let (_, result) = send_user(
+                &db,
+                &channel,
+                &guest,
+                json!({
+                    "content": format!("hi {}", mention("A")),
+                    "replies": [{ "id": here.id, "mention": true }],
+                }),
+            )
+            .await;
+            assert_eq!(validation(&result), Some(MENTIONS.to_string()), "{result:?}");
+
+            // An ordinary member is not held to any of it
+            let (_, result) = send_user(&db, &channel, &member, reply(&there.id, true)).await;
+            let sent = result.expect("a member's reply across channels");
+            assert_eq!(sent.replies, Some(vec![there.id.clone()]));
+        });
+    }
+
+    /// Fails if: a guest's edit gets a link, a second mention or too much
+    /// text past `Message::update`, or the same edit stops working for a
+    /// member, a bot, a webhook row, a system row or a row whose author is
+    /// gone.
+    #[tokio::test]
+    async fn the_guest_rules_bind_a_guest_edit_and_no_other_author() {
+        database_test!(|db| async move {
+            let channel = Ulid::new().to_string();
+            let (guest, member, bot) = (guest(), member(), bot());
+            for user in [&guest, &member, &bot] {
+                db.insert_user(user).await.expect("user");
+            }
+            let guest_max = config().await.features.limits.guest.message_length;
+            let (ann, bob) = (mention("A"), mention("B"));
+
+            let edit = |text: &str| PartialMessage {
+                content: Some(text.to_string()),
+                ..Default::default()
+            };
+
+            // (case, new text, the refusal string; None is `PayloadTooLarge`)
+            let cases: Vec<(&str, String, Option<&str>)> = vec![
+                ("a link", "see https://example.com".to_string(), Some(LINK)),
+                ("two mentions", format!("{ann} {bob}"), Some(MENTIONS)),
+                ("too long", "x".repeat(guest_max + 1), None),
+            ];
+
+            for (case, text, reason) in &cases {
+                // A guest's message keeps the text it had
+                let mut message = row(&channel, &guest.id);
+                db.insert_message(&message).await.expect("insert");
+                let error = message
+                    .update(&db, edit(text), vec![])
+                    .await
+                    .expect_err(case);
+                match reason {
+                    Some(reason) => {
+                        let got = match &error.error_type {
+                            ErrorType::FailedValidation { error } => Some(error.as_str()),
+                            _ => None,
+                        };
+                        assert_eq!(got, Some(*reason), "{case}: {error:?}");
+                    }
+                    None => assert!(
+                        matches!(error.error_type, ErrorType::PayloadTooLarge),
+                        "{case}: {error:?}"
+                    ),
+                }
+                assert_eq!(message.content.as_deref(), Some("before"), "{case}");
+                let stored = db.fetch_message(&message.id).await.expect("row");
+                assert_eq!(stored.content.as_deref(), Some("before"), "{case}");
+
+                // Everyone else's takes it. The webhook and system rows carry
+                // the guest's id as author: it is the row's own marker that
+                // exempts them.
+                let webhook_row = Message {
+                    webhook: Some(MessageWebhook {
+                        name: "hook".to_string(),
+                        avatar: None,
+                    }),
+                    ..row(&channel, &guest.id)
+                };
+                let system_row = Message {
+                    system: Some(SystemMessage::ThreadCreated {
+                        id: Ulid::new().to_string(),
+                        by: guest.id.clone(),
+                        name: "thread".to_string(),
+                    }),
+                    ..row(&channel, &guest.id)
+                };
+                let gone_row = row(&channel, &Ulid::new().to_string());
+                for (who, mut message) in [
+                    ("a member", row(&channel, &member.id)),
+                    ("a bot", row(&channel, &bot.id)),
+                    ("a webhook row", webhook_row),
+                    ("a system row", system_row),
+                    ("a row whose author is gone", gone_row),
+                ] {
+                    db.insert_message(&message).await.expect("insert");
+                    let result = message.update(&db, edit(text), vec![]).await;
+                    assert!(result.is_ok(), "{case}: {who} got {result:?}");
+                    let stored = db.fetch_message(&message.id).await.expect("row");
+                    assert_eq!(
+                        stored.content.as_deref(),
+                        Some(text.as_str()),
+                        "{case}: {who}"
+                    );
+                }
+            }
+
+            // A guest's ordinary edit, and an update that brings no text
+            let mut message = row(&channel, &guest.id);
+            db.insert_message(&message).await.expect("insert");
+            message
+                .update(&db, edit("after"), vec![])
+                .await
+                .expect("a plain guest edit");
+            message
+                .update(
+                    &db,
+                    PartialMessage {
+                        pinned: Some(true),
+                        ..Default::default()
+                    },
+                    vec![],
+                )
+                .await
+                .expect("an update without text");
+            let stored = db.fetch_message(&message.id).await.expect("row");
+            assert_eq!(stored.content.as_deref(), Some("after"));
+            assert_eq!(stored.pinned, Some(true));
+        });
+    }
+
+    /// Fails if: a guest reacts with another server's emoji or a detached
+    /// one, loses unicode emoji or its own server's, or a member is held to
+    /// the guest rule.
+    #[tokio::test]
+    async fn a_guest_reacts_with_unicode_or_an_emoji_of_its_own_server() {
+        database_test!(|db| async move {
+            let custom = |parent: EmojiParent| Emoji {
+                id: Ulid::new().to_string(),
+                parent,
+                creator_id: Ulid::new().to_string(),
+                name: "emoji".to_string(),
+                animated: false,
+                nsfw: false,
+            };
+            let own = custom(EmojiParent::Server {
+                id: SERVER.to_string(),
+            });
+            let foreign = custom(EmojiParent::Server {
+                id: Ulid::new().to_string(),
+            });
+            let detached = custom(EmojiParent::Detached);
+            for emoji in [&own, &foreign, &detached] {
+                db.insert_emoji(emoji).await.expect("emoji");
+            }
+
+            let message = row(&Ulid::new().to_string(), &Ulid::new().to_string());
+            db.insert_message(&message).await.expect("insert");
+            let (guest, member) = (guest(), member());
+
+            for (case, emoji) in [
+                ("unicode", "\u{1F44D}"),
+                ("its own server's", own.id.as_str()),
+            ] {
+                message
+                    .add_reaction(&db, &guest, emoji)
+                    .await
+                    .unwrap_or_else(|error| panic!("{case}: a guest got {error:?}"));
+            }
+
+            for (case, emoji) in [
+                ("another server's", foreign.id.as_str()),
+                ("a detached", detached.id.as_str()),
+            ] {
+                let error = message
+                    .add_reaction(&db, &guest, emoji)
+                    .await
+                    .expect_err(case);
+                assert!(
+                    matches!(error.error_type, ErrorType::InvalidOperation),
+                    "{case}: {error:?}"
+                );
+
+                // The ordinary rule is unchanged
+                message
+                    .add_reaction(&db, &member, emoji)
+                    .await
+                    .unwrap_or_else(|error| panic!("{case}: a member got {error:?}"));
+            }
+
+            let stored = db.fetch_message(&message.id).await.expect("row");
+            let by_guest: Vec<&String> = stored
+                .reactions
+                .iter()
+                .filter(|(_, users)| users.contains(&guest.id))
+                .map(|(emoji, _)| emoji)
+                .collect();
+            assert_eq!(by_guest.len(), 2, "the guest's reactions: {by_guest:?}");
+            assert!(!by_guest.contains(&&foreign.id) && !by_guest.contains(&&detached.id));
+        });
+    }
+
+    /// 150 messages over two channels go in chunks of 100: every chunk sends
+    /// its own `BulkMessageDelete` per channel, the count is 150, nothing
+    /// else is touched, and a second run finds nothing.
+    #[tokio::test]
+    async fn chunked_delete_takes_an_authors_messages_a_chunk_at_a_time() {
+        database_test!(|db| async move {
+            use futures::StreamExt;
+            use std::time::Duration;
+
+            let author = Ulid::new().to_string();
+            let other = Ulid::new().to_string();
+            // Fresh ids per run, so nothing else publishes to these topics
+            let chan_a = Ulid::new().to_string();
+            let chan_b = Ulid::new().to_string();
+            let unlisted = Ulid::new().to_string();
+            let since = SystemTime::UNIX_EPOCH + Duration::from_millis(1_000);
+
+            let mk = |ms: u64, rand: u128, chan: &str, by: &str| Message {
+                id: Ulid::from_parts(ms, rand).to_string(),
+                channel: chan.to_string(),
+                author: by.to_string(),
+                content: Some("purge me".to_string()),
+                ..Default::default()
+            };
+
+            // The author's 150, alternating between the two channels
+            let doomed: Vec<Message> = (0..150_u64)
+                .map(|n| {
+                    let chan = if n % 2 == 0 { &chan_a } else { &chan_b };
+                    mk(2_000 + n, u128::from(n), chan, &author)
+                })
+                .collect();
+            // Someone else's, the author's in a channel that is not listed,
+            // and the author's from before `since`
+            let kept = [
+                mk(2_000, 1_000, &chan_a, &other),
+                mk(2_001, 1_001, &chan_b, &other),
+                mk(2_002, 1_002, &unlisted, &author),
+                mk(500, 1_003, &chan_a, &author),
+            ];
+            for message in doomed.iter().chain(kept.iter()) {
+                db.insert_message(message).await.expect("insert");
+            }
+
+            let mut pubsub = redis_kiss::open_pubsub_connection()
+                .await
+                .expect("pubsub connection");
+            pubsub.subscribe(&chan_a).await.expect("subscribe");
+            pubsub.subscribe(&chan_b).await.expect("subscribe");
+            let mut stream = pubsub.on_message();
+
+            let listed = [chan_a.clone(), chan_b.clone()];
+            let deleted = Message::bulk_delete_by_author_chunked(&db, &listed, &author, since, 100)
+                .await
+                .expect("chunked delete");
+            assert_eq!(deleted, 150);
+
+            // Every deletion is announced; wait for all 150 ids
+            let mut events: Vec<(String, Vec<String>)> = Vec::new();
+            let mut announced = 0;
+            while announced < 150 {
+                let msg = match tokio::time::timeout(Duration::from_secs(5), stream.next()).await {
+                    Ok(Some(msg)) => msg,
+                    _ => panic!(
+                        "only {announced} of 150 deletions were announced (is Redis at REDIS_URI up?)"
+                    ),
+                };
+                match redis_kiss::decode_payload::<EventV1>(&msg).expect("an event") {
+                    EventV1::BulkMessageDelete { channel, ids } => {
+                        announced += ids.len();
+                        events.push((channel, ids));
+                    }
+                    other => panic!("unexpected event on a channel topic: {other:?}"),
+                }
+            }
+
+            // 100 then 50, each split over the two channels
+            assert_eq!(events.len(), 4, "one event per chunk and channel: {events:?}");
+            assert!(
+                events.iter().all(|(_, ids)| ids.len() <= 100),
+                "an event names more than a chunk"
+            );
+            for chan in [&chan_a, &chan_b] {
+                let mut got: Vec<String> = events
+                    .iter()
+                    .filter(|(channel, _)| channel == chan)
+                    .flat_map(|(_, ids)| ids.iter().cloned())
+                    .collect();
+                got.sort();
+                let mut expected: Vec<String> = doomed
+                    .iter()
+                    .filter(|message| &message.channel == chan)
+                    .map(|message| message.id.clone())
+                    .collect();
+                expected.sort();
+                assert_eq!(got, expected, "the ids announced for {chan}");
+            }
+
+            for message in &doomed {
+                let fetched = db.fetch_message(&message.id).await;
+                assert!(
+                    matches!(error_type(&fetched), Some(ErrorType::NotFound)),
+                    "{} survived: {fetched:?}",
+                    message.id
+                );
+            }
+            for message in &kept {
+                assert!(
+                    db.fetch_message(&message.id).await.is_ok(),
+                    "{} was deleted",
+                    message.id
+                );
+            }
+
+            // Nothing is left for a second run, and a chunk of 0 reads as 1
+            let again = Message::bulk_delete_by_author_chunked(&db, &listed, &author, since, 0)
+                .await
+                .expect("second run");
+            assert_eq!(again, 0);
+        });
     }
 }

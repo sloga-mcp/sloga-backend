@@ -548,6 +548,17 @@ impl Member {
         .p(self.id.server.to_string())
         .await;
 
+        // A guest stops being accepted the moment its membership is gone,
+        // whichever path removed it, and the purge task deletes the account.
+        // For any other account this by-id update matches nothing. A failure
+        // is logged, never handed back: the member is already removed.
+        if let Err(error) = db
+            .expire_guest_in_server(&self.id.user, &self.id.server, Timestamp::now_utc())
+            .await
+        {
+            error!("a removed guest could not be marked expired: {error}");
+        }
+
         if !silent {
             if let Some(id) = server
                 .system_messages
@@ -1887,6 +1898,7 @@ mod tests {
             guest: Some(GuestInfo {
                 expires_at: Timestamp::now_utc() + Duration::days(7),
                 server: server_id.to_string(),
+                upgrading: None,
             }),
             ..Default::default()
         }
@@ -2289,6 +2301,138 @@ mod tests {
         assert!(
             at_in(&remove, "EventV1::ServerMemberLeave") < quiet,
             "the leave event goes out for a guest as for anyone: {remove}"
+        );
+    }
+
+    /// A leave, a kick and a ban each mark a guest expired at once (the row
+    /// stays a guest of its server: the purge task deletes it), quiet or
+    /// not. Removing an ordinary member writes nothing to its user row, and
+    /// a guest of another server is not touched. Control: each guest is
+    /// live right before its removal. Mutation: the expire statement
+    /// dropped from `remove_with_outcome`.
+    #[tokio::test]
+    async fn removing_a_guest_expires_it_and_no_other_account() {
+        database_test!(|db| async move {
+            let owner = User::create(&db, "01MGX Owner".to_string(), None, None)
+                .await
+                .unwrap();
+            let (mut server, _) = server_with_notices(&db, &owner, "01MGX S").await;
+            server.allow_guests = true;
+            let (elsewhere, _) = server_with_notices(&db, &owner, "01MGX T").await;
+
+            let regular = User::create(&db, "01MGX Member".to_string(), None, None)
+                .await
+                .unwrap();
+            let regular_member =
+                Member::create_with_guest_settings(&db, &server, &regular, None, None, true)
+                    .await
+                    .unwrap()
+                    .0;
+            let bystander = User::create(
+                &db,
+                "01MGX Bystander".to_string(),
+                None,
+                guest_of(&elsewhere.id),
+            )
+            .await
+            .unwrap();
+            let regular_before = db.fetch_user(&regular.id).await.unwrap();
+            let bystander_before = db.fetch_user(&bystander.id).await.unwrap();
+            assert!(!regular_before.is_guest());
+            assert!(bystander_before.is_guest() && !bystander_before.guest_expired());
+
+            for (name, intention, silent) in [
+                ("01MGX Leaver", RemovalIntention::Leave, false),
+                ("01MGX Kicked", RemovalIntention::Kick, false),
+                ("01MGX Banned", RemovalIntention::Ban, true),
+            ] {
+                let guest = User::create(&db, name.to_string(), None, guest_of(&server.id))
+                    .await
+                    .unwrap();
+                let member =
+                    Member::create_with_guest_settings(&db, &server, &guest, None, None, true)
+                        .await
+                        .unwrap()
+                        .0;
+                let before = db.fetch_user(&guest.id).await.unwrap();
+                assert!(
+                    before.is_guest() && !before.guest_expired(),
+                    "{name}: a guest that just joined is live"
+                );
+
+                member
+                    .remove(&db, &server, intention, silent)
+                    .await
+                    .unwrap();
+
+                let after = db.fetch_user(&guest.id).await.unwrap();
+                let was = before.guest.as_ref().expect("a guest");
+                let is = after
+                    .guest
+                    .as_ref()
+                    .unwrap_or_else(|| panic!("{name}: the row is still a guest"));
+                assert!(
+                    is.expires_at <= Timestamp::now_utc() && is.expires_at < was.expires_at,
+                    "{name}: a removed guest is expired now: {is:?}, was {was:?}"
+                );
+                assert_eq!(is.server, server.id, "{name}: its server is kept");
+                assert!(after.guest_expired(), "{name}");
+            }
+
+            regular_member
+                .remove(&db, &server, RemovalIntention::Kick, false)
+                .await
+                .unwrap();
+            assert!(db.fetch_member(&server.id, &regular.id).await.is_err());
+            assert_eq!(
+                db.fetch_user(&regular.id).await.unwrap(),
+                regular_before,
+                "removing an ordinary member writes nothing to its user row"
+            );
+            assert_eq!(
+                db.fetch_user(&bystander.id).await.unwrap(),
+                bystander_before,
+                "a guest of another server is not touched"
+            );
+        });
+    }
+
+    /// On the text of `remove_with_outcome`: the guest is marked expired by
+    /// one statement, right after the leave event and before anything a
+    /// quiet removal skips, under no condition, and its error is logged and
+    /// never returned (the last part is also held by
+    /// `remove_releases_first_and_returns_the_kept_second_release_last`,
+    /// which allows no early return there). Mutations: the statement moved
+    /// inside `if !silent`; a `?` on it.
+    #[test]
+    fn remove_expires_a_guest_right_after_the_leave_event() {
+        const LEAVE: &str = "EventV1::ServerMemberLeave";
+        const EXPIRE: &str = ".p(self.id.server.to_string()).await;\
+             if let Err(error)=db.expire_guest_in_server(&self.id.user,&self.id.server,\
+             Timestamp::now_utc()).await{error!(";
+        const QUIET: &str = "if!silent{";
+
+        let remove = remove_body();
+        assert_eq!(
+            remove.matches("expire_guest_in_server(").count(),
+            1,
+            "one expire statement: {remove}"
+        );
+
+        let expire = at_in(&remove, EXPIRE);
+        let leave = at_in(&remove, LEAVE);
+        let quiet = at_in(&remove, QUIET);
+        assert_eq!(remove.matches(QUIET).count(), 1, "{remove}");
+        assert!(
+            leave < expire && expire < quiet,
+            "the leave event, the expire statement, then the notice: {remove}"
+        );
+
+        // Nothing but the log line sits between the call and the notice
+        let rest = &remove[expire + EXPIRE.len()..quiet];
+        assert!(
+            rest.ends_with(");}") && rest.matches(';').count() == 1,
+            "the expire statement only logs its error: {rest}"
         );
     }
 }

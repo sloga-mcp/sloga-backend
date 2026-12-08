@@ -9,6 +9,7 @@ pub mod e2ee_only;
 pub mod email;
 pub mod event_visibility;
 mod funcs;
+pub mod guest_chat;
 pub mod idempotency;
 pub mod import_challenge;
 pub mod ip;

@@ -63,6 +63,10 @@ auto_derived!(
             user_avatar: Option<File>,
             /// Number of members in this server
             member_count: i64,
+            /// Whether this server takes temporary guests through this
+            /// invite right now
+            #[serde(default, skip_serializing_if = "crate::if_false")]
+            guests_allowed: bool,
         },
         /// Group channel invite
         Group {
@@ -101,3 +105,73 @@ auto_derived!(
         },
     }
 );
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn server_invite_json() -> serde_json::Value {
+        json!({
+            "type": "Server",
+            "code": "abcdefgh",
+            "server_id": "01SERVER",
+            "server_name": "Server",
+            "channel_id": "01CHANNEL",
+            "channel_name": "general",
+            "user_name": "owner",
+            "member_count": 3
+        })
+    }
+
+    /// A body without the key reads as false, and false is not sent: the
+    /// reply for a server that takes no guests is what it was before
+    #[test]
+    fn guests_allowed_is_skipped_when_false() {
+        let invite: InviteResponse =
+            serde_json::from_value(server_invite_json()).expect("`InviteResponse`");
+        let InviteResponse::Server { guests_allowed, .. } = &invite else {
+            panic!("a server invite");
+        };
+        assert!(!*guests_allowed);
+
+        let value = serde_json::to_value(&invite).expect("`Value`");
+        assert!(value.get("guests_allowed").is_none());
+        assert_eq!(value, server_invite_json());
+    }
+
+    #[test]
+    fn guests_allowed_is_sent_when_true() {
+        let mut input = server_invite_json();
+        input["guests_allowed"] = json!(true);
+
+        let invite: InviteResponse =
+            serde_json::from_value(input.clone()).expect("`InviteResponse`");
+        assert!(matches!(
+            &invite,
+            InviteResponse::Server {
+                guests_allowed: true,
+                ..
+            }
+        ));
+
+        let value = serde_json::to_value(&invite).expect("`Value`");
+        assert_eq!(value["guests_allowed"], true);
+        assert_eq!(value, input);
+    }
+
+    /// Guests join servers only: a group invite never carries the key
+    #[test]
+    fn a_group_invite_has_no_guests_allowed() {
+        let value = serde_json::to_value(InviteResponse::Group {
+            code: "abcdefgh".to_string(),
+            channel_id: "01CHANNEL".to_string(),
+            channel_name: "group".to_string(),
+            channel_description: None,
+            user_name: "owner".to_string(),
+            user_avatar: None,
+        })
+        .expect("`Value`");
+        assert!(value.get("guests_allowed").is_none());
+    }
+}

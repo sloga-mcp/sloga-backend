@@ -222,6 +222,10 @@ impl IntoResponse for Error {
             ErrorType::GuestsDisabled => StatusCode::FORBIDDEN,
             ErrorType::GuestNotAllowed => StatusCode::FORBIDDEN,
             ErrorType::GuestCallEncrypted => StatusCode::FORBIDDEN,
+            // A wrong code is a bad request, never a 401: the guest's
+            // session is still good
+            ErrorType::InvalidCode => StatusCode::BAD_REQUEST,
+            ErrorType::GuestLimitReached => StatusCode::TOO_MANY_REQUESTS,
         };
 
         // The body no longer carries the location, so log it for server
@@ -702,5 +706,44 @@ mod tests {
         let body = ready(axum::body::to_bytes(response.into_body(), usize::MAX)).expect("body");
         let body: serde_json::Value = serde_json::from_slice(&body).expect("JSON body");
         assert_eq!(body, serde_json::json!({ "type": "GuestNotAllowed" }));
+    }
+
+    /// A wrong upgrade code is a 400 and a reached guest cap is a 429.
+    /// Neither is a 401 (a 401 signs the client out); `rocket.rs` pins the
+    /// same table
+    #[test]
+    fn guest_lifecycle_error_statuses() {
+        let cases: [(Error, u16); 2] = [
+            (create_error!(InvalidCode), 400),
+            (create_error!(GuestLimitReached), 429),
+        ];
+
+        for (error, code) in cases {
+            let name = format!("{:?}", error.error_type);
+            assert_eq!(error.into_response().status().as_u16(), code, "{name}");
+        }
+    }
+
+    /// Both bodies are the type alone; `rocket.rs` pins the same answer
+    #[test]
+    fn guest_lifecycle_errors_have_type_only_bodies() {
+        for (error, name) in [
+            (create_error!(InvalidCode), "InvalidCode"),
+            (create_error!(GuestLimitReached), "GuestLimitReached"),
+        ] {
+            let response = error.into_response();
+            assert_eq!(
+                response
+                    .headers()
+                    .get(header::CONTENT_TYPE)
+                    .map(|value| value.as_bytes()),
+                Some(&b"application/json"[..]),
+                "{name}"
+            );
+
+            let body = ready(axum::body::to_bytes(response.into_body(), usize::MAX)).expect("body");
+            let body: serde_json::Value = serde_json::from_slice(&body).expect("JSON body");
+            assert_eq!(body, serde_json::json!({ "type": name }));
+        }
     }
 }

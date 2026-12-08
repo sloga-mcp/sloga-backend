@@ -685,6 +685,12 @@ impl Channel {
         origin_message: Option<&Message>,
         data: v0::DataCreateThread,
     ) -> Result<Channel> {
+        // A guest starts no thread. The routes that reach this never admit
+        // one; this is the second layer.
+        if creator.is_guest() {
+            return Err(create_error!(GuestNotAllowed));
+        }
+
         // Threads may only exist under server text channels; this is also the
         // E2EE fail-closed gate (encrypted DMs / groups can never host one).
         let (parent_id, server_id) = match parent {
@@ -818,6 +824,12 @@ impl Channel {
         applied_tags: Vec<String>,
         auto_archive_minutes: Option<u32>,
     ) -> Result<Channel> {
+        // A guest starts no forum post. The route that reaches this never
+        // admits one; this is the second layer.
+        if creator.is_guest() {
+            return Err(create_error!(GuestNotAllowed));
+        }
+
         // Posts may only exist under forum channels; this is also the E2EE
         // fail-closed gate (encrypted DMs / groups can never host one).
         let (parent_id, server_id, forum_default_auto_archive_minutes) = match forum {
@@ -1932,6 +1944,11 @@ impl Channel {
         // having announced it.
         if let Channel::TextChannel { server, .. } = self {
             Server::clear_afk_channel_if_pointing_at(db, server, &id).await?;
+
+            // The same for the channel the server sends its guests to for
+            // voice: that pointer lives on the server document too, and is
+            // cleared here for the reasons given above.
+            Server::clear_guest_voice_channel_if_pointing_at(db, server, &id).await?;
         }
 
         // Cascade: the channel's protected data (entitlement, seats, seat
@@ -3990,6 +4007,7 @@ mod guest_thread_tests {
             guest: Some(GuestInfo {
                 expires_at,
                 server: "S".to_string(),
+                upgrading: None,
             }),
             ..Default::default()
         }
@@ -4183,5 +4201,207 @@ mod guest_thread_tests {
             !body.contains("Channel::Thread"),
             "permission_target picks out threads itself"
         );
+    }
+}
+
+/// The second layer for guests in the channel model: a guest starts no
+/// thread and no forum post, and deleting the channel a server sends its
+/// guests to for voice clears that pointer. Runs on whichever driver
+/// `TEST_DB` names.
+#[cfg(test)]
+mod guest_second_layer_tests {
+    use iso8601_timestamp::Timestamp;
+    use revolt_models::v0::{self, DataCreateServer, DataCreateServerChannel};
+    use revolt_result::ErrorType;
+    use ulid::Ulid;
+
+    use crate::{Channel, Database, GuestInfo, PartialServer, Server, User};
+
+    async fn new_server(db: &Database, owner_name: &str) -> (Server, User) {
+        let owner = User::create(db, owner_name.to_string(), None, None)
+            .await
+            .expect("`User`");
+
+        let server = Server::create(
+            db,
+            DataCreateServer {
+                name: "Server".to_string(),
+                description: None,
+                nsfw: None,
+            },
+            &owner,
+            false,
+        )
+        .await
+        .expect("`Server`")
+        .0;
+
+        (server, owner)
+    }
+
+    async fn new_channel(
+        db: &Database,
+        server: &mut Server,
+        name: &str,
+        channel_type: v0::LegacyServerChannelType,
+    ) -> Channel {
+        Channel::create_server_channel(
+            db,
+            server,
+            DataCreateServerChannel {
+                channel_type,
+                name: name.to_string(),
+                ..Default::default()
+            },
+            true,
+        )
+        .await
+        .expect("`Channel`")
+    }
+
+    /// A guest of `server`, good until 2100
+    fn guest_of(server: &Server) -> User {
+        User {
+            id: Ulid::new().to_string(),
+            username: "guest".to_string(),
+            discriminator: "0001".to_string(),
+            guest: Some(GuestInfo {
+                expires_at: Timestamp::UNIX_EPOCH
+                    .checked_add(iso8601_timestamp::Duration::milliseconds(4_102_444_800_000))
+                    .unwrap(),
+                server: server.id.clone(),
+                upgrading: None,
+            }),
+            ..Default::default()
+        }
+    }
+
+    fn thread_data() -> v0::DataCreateThread {
+        v0::DataCreateThread {
+            name: "thread".to_string(),
+            auto_archive_minutes: None,
+        }
+    }
+
+    async fn thread_count(db: &Database, parent: &Channel) -> usize {
+        db.fetch_threads_by_parent(parent.id())
+            .await
+            .expect("threads")
+            .len()
+    }
+
+    /// Fails if: `Channel::create_thread` makes a thread for a guest, or
+    /// stops making one for a member.
+    #[tokio::test]
+    async fn a_guest_starts_no_thread() {
+        database_test!(|db| async move {
+            let (mut server, owner) = new_server(&db, "ThreadLayerOwner").await;
+            let parent = new_channel(
+                &db,
+                &mut server,
+                "general",
+                v0::LegacyServerChannelType::Text,
+            )
+            .await;
+            let guest = guest_of(&server);
+
+            let error = Channel::create_thread(&db, &parent, &guest, None, thread_data())
+                .await
+                .expect_err("a guest must not start a thread");
+            assert!(
+                matches!(error.error_type, ErrorType::GuestNotAllowed),
+                "{error:?}"
+            );
+            assert_eq!(thread_count(&db, &parent).await, 0, "a thread was stored");
+
+            // The control: the same call works for a member
+            Channel::create_thread(&db, &parent, &owner, None, thread_data())
+                .await
+                .expect("a member's thread");
+            assert_eq!(thread_count(&db, &parent).await, 1);
+        });
+    }
+
+    /// Fails if: `Channel::create_forum_post` makes a post for a guest, or
+    /// stops making one for a member.
+    #[tokio::test]
+    async fn a_guest_starts_no_forum_post() {
+        database_test!(|db| async move {
+            let (mut server, owner) = new_server(&db, "ForumLayerOwner").await;
+            let forum = new_channel(
+                &db,
+                &mut server,
+                "forum",
+                v0::LegacyServerChannelType::Forum,
+            )
+            .await;
+            assert!(
+                matches!(forum, Channel::Forum { .. }),
+                "the test needs a forum: {forum:?}"
+            );
+            let guest = guest_of(&server);
+
+            let error =
+                Channel::create_forum_post(&db, &forum, &guest, "post".to_string(), vec![], None)
+                    .await
+                    .expect_err("a guest must not start a forum post");
+            assert!(
+                matches!(error.error_type, ErrorType::GuestNotAllowed),
+                "{error:?}"
+            );
+            assert_eq!(thread_count(&db, &forum).await, 0, "a post was stored");
+
+            // The control: the same call works for a member
+            Channel::create_forum_post(&db, &forum, &owner, "post".to_string(), vec![], None)
+                .await
+                .expect("a member's post");
+            assert_eq!(thread_count(&db, &forum).await, 1);
+        });
+    }
+
+    /// Fails if: `Channel::delete` leaves the server pointing its guests at
+    /// a voice channel that is gone, or clears the pointer when some other
+    /// channel is deleted. The clear sits above the driver split, like the
+    /// AFK one beside it, so this must hold on both drivers.
+    #[tokio::test]
+    async fn deleting_the_guest_voice_channel_clears_the_pointer() {
+        database_test!(|db| async move {
+            let (mut server, _) = new_server(&db, "VoicePointerOwner").await;
+            let voice = new_channel(
+                &db,
+                &mut server,
+                "Lobby",
+                v0::LegacyServerChannelType::Voice,
+            )
+            .await;
+            let bystander = new_channel(
+                &db,
+                &mut server,
+                "general",
+                v0::LegacyServerChannelType::Text,
+            )
+            .await;
+
+            server
+                .update(
+                    &db,
+                    PartialServer {
+                        guest_voice_channel: Some(voice.id().to_string()),
+                        ..Default::default()
+                    },
+                    vec![],
+                )
+                .await
+                .expect("guest voice channel");
+
+            // Another channel going leaves the pointer alone
+            bystander.delete(&db).await.expect("delete");
+            let fetched = db.fetch_server(&server.id).await.expect("`Server`");
+            assert_eq!(fetched.guest_voice_channel.as_deref(), Some(voice.id()));
+
+            voice.delete(&db).await.expect("delete");
+            let fetched = db.fetch_server(&server.id).await.expect("`Server`");
+            assert_eq!(fetched.guest_voice_channel, None);
+        });
     }
 }

@@ -1,11 +1,15 @@
 use std::collections::{HashMap, HashSet};
 
+use iso8601_timestamp::Timestamp;
+use revolt_config::config;
 use revolt_models::v0::{self, DataCreateServerChannel};
 use revolt_permissions::{OverrideField, DEFAULT_PERMISSION_SERVER};
 use revolt_result::{ErrorType, Result};
 use ulid::Ulid;
 
-use crate::{events::client::EventV1, Channel, Database, File, User};
+use crate::{
+    events::client::EventV1, util::noemail_guard::is_welcome_server, Channel, Database, File, User,
+};
 
 auto_derived_partial!(
     /// Server
@@ -99,6 +103,13 @@ auto_derived_partial!(
         /// channel. Absent = no auto-move.
         #[serde(skip_serializing_if = "Option::is_none")]
         pub afk_timeout: Option<u32>,
+
+        /// Id of the voice channel a guest of this server is taken to when
+        /// it arrives, if one is picked. May go stale like `afk_channel_id`
+        /// (the channel can be deleted, lose its voice information or become
+        /// the AFK channel), so every reader must resolve-then-check.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        pub guest_voice_channel: Option<String>,
     },
     "PartialServer"
 );
@@ -168,6 +179,7 @@ auto_derived!(
         VoiceRegion,
         AfkChannel,
         AfkTimeout,
+        GuestVoiceChannel,
     }
 
     /// Optional fields on server object
@@ -186,6 +198,11 @@ impl Server {
         owner: &User,
         create_default_channels: bool,
     ) -> Result<(Server, Vec<Channel>)> {
+        // A guest account never owns a server
+        if owner.is_guest() {
+            return Err(create_error!(GuestNotAllowed));
+        }
+
         let mut server = Server {
             id: ulid::Ulid::new().to_string(),
             owner: owner.id.to_string(),
@@ -210,6 +227,7 @@ impl Server {
             voice_region: None,
             afk_channel_id: None,
             afk_timeout: None,
+            guest_voice_channel: None,
         };
 
         let channels: Vec<Channel> = if create_default_channels {
@@ -286,6 +304,14 @@ impl Server {
         // forever and the owners can never re-spend them.
         db.deallocate_all_server_boosts_for_server(&self.id).await?;
 
+        // Guest cascade: this path never runs Member::remove, so the guests
+        // made for this server stop being accepted here, and the purge task
+        // deletes them. It is one update on the indexed `guest.server` and
+        // nothing else, so a server that never had a guest pays for one
+        // lookup that matches nothing. Before the broadcast, so a failure
+        // aborts the deletion without announcing it.
+        db.expire_guests_of_server(&self.id, Timestamp::now_utc()).await?;
+
         // Protected-channel cascade (design 7.5, decision 12 (W2)): this path
         // never runs Channel::delete, so each channel's entitlement, seats,
         // seat list, Text groups and commits go here. Every id, protected
@@ -331,6 +357,7 @@ impl Server {
             FieldsServer::VoiceRegion => self.voice_region = None,
             FieldsServer::AfkChannel => self.afk_channel_id = None,
             FieldsServer::AfkTimeout => self.afk_timeout = None,
+            FieldsServer::GuestVoiceChannel => self.guest_voice_channel = None,
         }
     }
 
@@ -498,6 +525,118 @@ impl Server {
                 db,
                 PartialServer::default(),
                 vec![FieldsServer::AfkChannel, FieldsServer::AfkTimeout],
+            )
+            .await
+    }
+
+    /// Validate a proposed guest voice channel for this server: the voice
+    /// channel a guest of the server is taken to when it arrives.
+    ///
+    /// Shared by every writer of `guest_voice_channel`. Refused, checked in
+    /// this order:
+    /// - the server is the Welcome server, whatever the channel ->
+    ///   `GuestNotAllowed` (a guest is never in the Welcome server)
+    /// - the id does not resolve -> `UnknownChannel`
+    /// - the channel is not in this server, including a channel with no
+    ///   server at all (DM, group, saved messages) -> `UnknownChannel`
+    /// - the channel is not a voice channel, or calling is turned off in it
+    ///   (`Channel::voice`) -> `InvalidProperty`
+    /// - the channel is this server's AFK channel -> `InvalidProperty`
+    ///   (everyone in it is muted)
+    ///
+    /// Takes the server, not an id, because it reads `afk_channel_id`: hand
+    /// it the server as the edit will leave it.
+    ///
+    /// This validates at write time only. The pointer can go stale afterwards
+    /// (the channel can be deleted, lose its voice information or become the
+    /// AFK channel), so every reader must resolve-then-check rather than
+    /// trust it. The channel's encryption mode and its own guest setting are
+    /// not looked at: neither exists yet.
+    pub async fn validate_guest_voice_channel(
+        db: &Database,
+        server: &Server,
+        channel_id: &str,
+    ) -> Result<()> {
+        let config = config().await;
+
+        Self::validate_guest_voice_channel_with_welcome(
+            db,
+            server,
+            channel_id,
+            config.features.welcome_server.as_deref(),
+        )
+        .await
+    }
+
+    /// [`Server::validate_guest_voice_channel`], given the Welcome server's
+    /// id. Private, and called only by it (and by this file's tests, which
+    /// cannot change the settings of a running process).
+    async fn validate_guest_voice_channel_with_welcome(
+        db: &Database,
+        server: &Server,
+        channel_id: &str,
+        welcome: Option<&str>,
+    ) -> Result<()> {
+        if is_welcome_server(&server.id, welcome) {
+            return Err(create_error!(GuestNotAllowed));
+        }
+
+        let channel = db
+            .fetch_channel(channel_id)
+            .await
+            .map_err(|_| create_error!(UnknownChannel))?;
+
+        if channel.server().is_none_or(|id| id != server.id.as_str()) {
+            return Err(create_error!(UnknownChannel));
+        }
+
+        if channel.voice().is_none() {
+            return Err(create_error!(InvalidProperty));
+        }
+
+        if server.afk_channel_id.as_deref() == Some(channel_id) {
+            return Err(create_error!(InvalidProperty));
+        }
+
+        Ok(())
+    }
+
+    /// Clear this server's guest voice channel, but only if it currently
+    /// points at `channel_id`.
+    ///
+    /// The twin of [`Server::clear_afk_channel_if_pointing_at`], for the same
+    /// reason: the pointer lives on the server, so deleting the channel or
+    /// taking its voice information away would leave it naming a channel no
+    /// guest can be sent to. A path that calls that helper must call this one
+    /// too.
+    ///
+    /// The clear goes through `FieldsServer::GuestVoiceChannel` in `remove`
+    /// (a `None` in the partial is a silent no-op), which also carries it to
+    /// clients in the `ServerUpdate` `clear` list. Nobody's voice grants
+    /// depend on the pointer, so there is nothing to re-sync.
+    ///
+    /// A server that no longer resolves is a no-op, not an error. Every other
+    /// database error is returned.
+    pub async fn clear_guest_voice_channel_if_pointing_at(
+        db: &Database,
+        server_id: &str,
+        channel_id: &str,
+    ) -> Result<()> {
+        let mut server = match db.fetch_server(server_id).await {
+            Ok(server) => server,
+            Err(error) if matches!(error.error_type, ErrorType::NotFound) => return Ok(()),
+            Err(error) => return Err(error),
+        };
+
+        if server.guest_voice_channel.as_deref() != Some(channel_id) {
+            return Ok(());
+        }
+
+        server
+            .update(
+                db,
+                PartialServer::default(),
+                vec![FieldsServer::GuestVoiceChannel],
             )
             .await
     }
@@ -712,8 +851,8 @@ mod tests {
 
     use crate::{
         fixture, util::permissions::DatabasePermissionQuery, Channel, Database, FieldsChannel,
-        File, FileUsedFor, FileUsedForType, Message, Metadata, PartialChannel, PartialServer,
-        Server, User,
+        FieldsServer, File, FileUsedFor, FileUsedForType, GuestInfo, Message, Metadata,
+        PartialChannel, PartialServer, PartialUser, Server, User,
     };
 
     #[tokio::test]
@@ -1482,6 +1621,439 @@ mod tests {
                 .await
                 .expect("W2A-ii: the post channel must survive its starter's purge");
             assert!(matches!(post, Channel::Thread { .. }), "{post:?}");
+        });
+    }
+
+    // ---- Guests: the guest voice channel, delete and create ----------------
+
+    /// What makes a new user a guest of `server_id`
+    fn guest_of(server_id: &str) -> PartialUser {
+        PartialUser {
+            guest: Some(GuestInfo {
+                expires_at: iso8601_timestamp::Timestamp::now_utc()
+                    + iso8601_timestamp::Duration::days(7),
+                server: server_id.to_string(),
+                upgrading: None,
+            }),
+            ..Default::default()
+        }
+    }
+
+    /// Store `channel_id` as the server's guest voice channel
+    async fn send_guests_to(db: &Database, server: &mut Server, channel_id: &str) {
+        server
+            .update(
+                db,
+                PartialServer {
+                    guest_voice_channel: Some(channel_id.to_string()),
+                    ..Default::default()
+                },
+                vec![],
+            )
+            .await
+            .expect("guest voice channel");
+    }
+
+    /// The error a refused guest voice channel answered, with `welcome` as
+    /// the Welcome server's id
+    async fn guest_voice_refusal(
+        db: &Database,
+        server: &Server,
+        channel_id: &str,
+        welcome: Option<&str>,
+    ) -> ErrorType {
+        Server::validate_guest_voice_channel_with_welcome(db, server, channel_id, welcome)
+            .await
+            .expect_err("the channel must be refused")
+            .error_type
+    }
+
+    /// `Server::validate_guest_voice_channel` takes a voice channel of the
+    /// server and nothing else: not an unknown id, a DM, another server's
+    /// voice channel, a text channel, a voice channel with calling turned
+    /// off, or the server's AFK channel. On the Welcome server everything is
+    /// refused, the channel that is fine anywhere else included. The Welcome
+    /// server's id is handed in, as a test cannot change the settings of the
+    /// process. Controls: the accepting cases, so a blanket refusal cannot
+    /// pass; another server being the Welcome server changes nothing.
+    #[tokio::test]
+    async fn validate_guest_voice_channel_takes_only_a_voice_channel_of_this_server() {
+        database_test!(|db| async move {
+            let mut server = new_server(&db, "GvcValidateOwner").await;
+            let mut other_server = new_server(&db, "GvcValidateOther").await;
+
+            let voice = new_channel(
+                &db,
+                &mut server,
+                "Voice",
+                v0::LegacyServerChannelType::Voice,
+                None,
+            )
+            .await;
+            let afk = new_channel(
+                &db,
+                &mut server,
+                "AFK",
+                v0::LegacyServerChannelType::Voice,
+                None,
+            )
+            .await;
+            let text = new_channel(
+                &db,
+                &mut server,
+                "Text",
+                v0::LegacyServerChannelType::Text,
+                None,
+            )
+            .await;
+            let disabled = new_channel(
+                &db,
+                &mut server,
+                "Disabled",
+                v0::LegacyServerChannelType::Voice,
+                Some(v0::VoiceInformation {
+                    max_users: None,
+                    disabled: true,
+                }),
+            )
+            .await;
+            let elsewhere = new_channel(
+                &db,
+                &mut other_server,
+                "Voice",
+                v0::LegacyServerChannelType::Voice,
+                None,
+            )
+            .await;
+
+            let a = User::create(&db, "GvcDmOne".to_string(), None, None)
+                .await
+                .expect("`User`");
+            let b = User::create(&db, "GvcDmTwo".to_string(), None, None)
+                .await
+                .expect("`User`");
+            let dm = Channel::create_dm(&db, &a, &b).await.expect("`Channel`");
+
+            designate(&db, &mut server, afk.id()).await;
+            assert_eq!(server.afk_channel_id.as_deref(), Some(afk.id()));
+
+            // The one that works, with no Welcome server and with another
+            // server being it
+            for welcome in [None, Some(""), Some(other_server.id.as_str())] {
+                Server::validate_guest_voice_channel_with_welcome(
+                    &db,
+                    &server,
+                    voice.id(),
+                    welcome,
+                )
+                .await
+                .expect("a voice channel of this server");
+            }
+            // And through the public fn, which reads the Welcome server from
+            // the settings: a server made a moment ago is not it
+            Server::validate_guest_voice_channel(&db, &server, voice.id())
+                .await
+                .expect("a voice channel of this server");
+
+            let error =
+                guest_voice_refusal(&db, &server, "01ARZ3NDEKTSV4RRFFQ69G5FAV", None).await;
+            assert!(matches!(error, ErrorType::UnknownChannel), "{error:?}");
+
+            let error = guest_voice_refusal(&db, &server, dm.id(), None).await;
+            assert!(matches!(error, ErrorType::UnknownChannel), "{error:?}");
+
+            let error = guest_voice_refusal(&db, &server, elsewhere.id(), None).await;
+            assert!(matches!(error, ErrorType::UnknownChannel), "{error:?}");
+
+            let error = guest_voice_refusal(&db, &server, text.id(), None).await;
+            assert!(matches!(error, ErrorType::InvalidProperty), "{error:?}");
+
+            assert!(disabled.voice().is_none());
+            let error = guest_voice_refusal(&db, &server, disabled.id(), None).await;
+            assert!(matches!(error, ErrorType::InvalidProperty), "{error:?}");
+
+            let error = guest_voice_refusal(&db, &server, afk.id(), None).await;
+            assert!(matches!(error, ErrorType::InvalidProperty), "{error:?}");
+
+            // The AFK channel is refused for being the AFK channel: with the
+            // designation gone it is a voice channel like the other
+            let mut undesignated = server.clone();
+            undesignated.afk_channel_id = None;
+            Server::validate_guest_voice_channel_with_welcome(&db, &undesignated, afk.id(), None)
+                .await
+                .expect("a voice channel that is not the AFK channel");
+
+            // The Welcome server: nothing is taken, whatever the channel
+            let welcome = Some(server.id.as_str());
+            for channel_id in [
+                voice.id(),
+                afk.id(),
+                text.id(),
+                elsewhere.id(),
+                "01ARZ3NDEKTSV4RRFFQ69G5FAV",
+            ] {
+                let error = guest_voice_refusal(&db, &server, channel_id, welcome).await;
+                assert!(
+                    matches!(error, ErrorType::GuestNotAllowed),
+                    "{channel_id}: {error:?}"
+                );
+            }
+        });
+    }
+
+    /// `Server::clear_guest_voice_channel_if_pointing_at` clears the pointer
+    /// only when it names the channel asked about, leaves the AFK pair alone
+    /// and does nothing for a server that is gone. Control: the first call,
+    /// with another channel's id, which an unconditional clear would fail.
+    #[tokio::test]
+    async fn the_guest_voice_channel_is_cleared_only_when_it_points_at_the_channel() {
+        database_test!(|db| async move {
+            let mut server = new_server(&db, "GvcClearOwner").await;
+            let voice = new_channel(
+                &db,
+                &mut server,
+                "Voice",
+                v0::LegacyServerChannelType::Voice,
+                None,
+            )
+            .await;
+            let afk = new_channel(
+                &db,
+                &mut server,
+                "AFK",
+                v0::LegacyServerChannelType::Voice,
+                None,
+            )
+            .await;
+
+            designate(&db, &mut server, afk.id()).await;
+            send_guests_to(&db, &mut server, voice.id()).await;
+            let fetched = db.fetch_server(&server.id).await.expect("`Server`");
+            assert_eq!(fetched.guest_voice_channel.as_deref(), Some(voice.id()));
+
+            // Another channel of the server: nothing changes
+            Server::clear_guest_voice_channel_if_pointing_at(&db, &server.id, afk.id())
+                .await
+                .expect("clear");
+            let fetched = db.fetch_server(&server.id).await.expect("`Server`");
+            assert_eq!(fetched.guest_voice_channel.as_deref(), Some(voice.id()));
+
+            // The AFK helper does not touch it either
+            Server::clear_afk_channel_if_pointing_at(&db, &server.id, voice.id())
+                .await
+                .expect("clear");
+            let fetched = db.fetch_server(&server.id).await.expect("`Server`");
+            assert_eq!(fetched.guest_voice_channel.as_deref(), Some(voice.id()));
+            assert_eq!(fetched.afk_channel_id.as_deref(), Some(afk.id()));
+
+            // The channel it points at: cleared, and the AFK pair stays
+            Server::clear_guest_voice_channel_if_pointing_at(&db, &server.id, voice.id())
+                .await
+                .expect("clear");
+            let fetched = db.fetch_server(&server.id).await.expect("`Server`");
+            assert_eq!(fetched.guest_voice_channel, None);
+            assert_eq!(fetched.afk_channel_id.as_deref(), Some(afk.id()));
+            assert_eq!(fetched.afk_timeout, Some(300));
+
+            // A server that does not resolve is not an error
+            Server::clear_guest_voice_channel_if_pointing_at(
+                &db,
+                "01ARZ3NDEKTSV4RRFFQ69G5FAV",
+                voice.id(),
+            )
+            .await
+            .expect("a missing server is a no-op");
+        });
+    }
+
+    /// The pointer is stored by a partial and unset by
+    /// `FieldsServer::GuestVoiceChannel` in the driver itself (this runs on
+    /// both), and the unset takes nothing else with it. Control: the stored
+    /// value read back before the unset.
+    #[tokio::test]
+    async fn the_guest_voice_channel_is_stored_and_unset_by_the_driver() {
+        database_test!(|db| async move {
+            let mut server = new_server(&db, "GvcUnsetOwner").await;
+            let voice = new_channel(
+                &db,
+                &mut server,
+                "Voice",
+                v0::LegacyServerChannelType::Voice,
+                None,
+            )
+            .await;
+            let afk = new_channel(
+                &db,
+                &mut server,
+                "AFK",
+                v0::LegacyServerChannelType::Voice,
+                None,
+            )
+            .await;
+            designate(&db, &mut server, afk.id()).await;
+
+            let fetched = db.fetch_server(&server.id).await.expect("`Server`");
+            assert_eq!(fetched.guest_voice_channel, None, "a new server has none");
+
+            db.update_server(
+                &server.id,
+                &PartialServer {
+                    guest_voice_channel: Some(voice.id().to_string()),
+                    ..Default::default()
+                },
+                vec![],
+            )
+            .await
+            .expect("set");
+            let fetched = db.fetch_server(&server.id).await.expect("`Server`");
+            assert_eq!(fetched.guest_voice_channel.as_deref(), Some(voice.id()));
+
+            db.update_server(
+                &server.id,
+                &PartialServer::default(),
+                vec![FieldsServer::GuestVoiceChannel],
+            )
+            .await
+            .expect("unset");
+            let fetched = db.fetch_server(&server.id).await.expect("`Server`");
+            assert_eq!(fetched.guest_voice_channel, None);
+            assert_eq!(fetched.afk_channel_id.as_deref(), Some(afk.id()));
+            assert_eq!(fetched.afk_timeout, Some(300));
+            assert_eq!(fetched.name, server.name);
+        });
+    }
+
+    /// Deleting a server marks its guests expired, and only its guests: a
+    /// guest of another server and an ordinary account keep their rows as
+    /// they were. Control: both guests are live before the delete.
+    #[tokio::test]
+    async fn deleting_a_server_expires_its_guests_and_no_one_else() {
+        database_test!(|db| async move {
+            let doomed = new_server(&db, "GvcDeleteOwner").await;
+            let kept = new_server(&db, "GvcDeleteOther").await;
+
+            let guest = User::create(
+                &db,
+                "GvcVisitorOne".to_string(),
+                None,
+                guest_of(&doomed.id),
+            )
+            .await
+            .expect("`User`");
+            let bystander =
+                User::create(&db, "GvcVisitorTwo".to_string(), None, guest_of(&kept.id))
+                    .await
+                    .expect("`User`");
+
+            let guest_before = db.fetch_user(&guest.id).await.expect("`User`");
+            let bystander_before = db.fetch_user(&bystander.id).await.expect("`User`");
+            let ordinary_before = db.fetch_user(&kept.owner).await.expect("`User`");
+            assert!(guest_before.is_guest() && !guest_before.guest_expired());
+            assert!(bystander_before.is_guest() && !bystander_before.guest_expired());
+            assert!(!ordinary_before.is_guest());
+
+            let doomed_id = doomed.id.clone();
+            doomed.delete(&db).await.expect("delete");
+            assert!(db.fetch_server(&doomed_id).await.is_err());
+
+            let guest_after = db.fetch_user(&guest.id).await.expect("`User`");
+            let expires_at = guest_after
+                .guest
+                .as_ref()
+                .expect("the row is still a guest: the purge task deletes it")
+                .expires_at;
+            assert!(
+                expires_at <= iso8601_timestamp::Timestamp::now_utc(),
+                "the guest of a deleted server is expired: {expires_at:?}"
+            );
+            assert!(guest_after.guest_expired());
+
+            assert_eq!(
+                db.fetch_user(&bystander.id).await.expect("`User`"),
+                bystander_before,
+                "a guest of another server is not touched"
+            );
+            assert_eq!(
+                db.fetch_user(&kept.owner).await.expect("`User`"),
+                ordinary_before,
+                "an ordinary account is not touched"
+            );
+        });
+    }
+
+    /// The guest write in `Server::delete` is there once, returns its error,
+    /// and runs before the broadcast and the row delete (what a database
+    /// test cannot observe: the event). Control: the statement removed.
+    #[test]
+    fn delete_expires_the_guests_before_the_broadcast() {
+        const SOURCE: &str = include_str!("model.rs");
+
+        let at = SOURCE
+            .find("pub async fn delete(self, db: &Database) -> Result<()> {")
+            .expect("Server::delete");
+        let end = at
+            + SOURCE[at..]
+                .find("\n    }\n")
+                .expect("the end of Server::delete");
+        let body = &SOURCE[at..end];
+
+        let position = |needle: &str| {
+            assert_eq!(body.matches(needle).count(), 1, "`{needle}`: {body}");
+            body.find(needle).expect("counted above")
+        };
+        let guests = position("db.expire_guests_of_server(&self.id, Timestamp::now_utc()).await?;");
+        let event = position("EventV1::ServerDelete {");
+        let row = position("db.delete_server(&self.id).await");
+
+        assert_eq!(body.matches("expire_guests_of_server(").count(), 1, "{body}");
+        assert!(guests < event, "{body}");
+        assert!(event < row, "{body}");
+    }
+
+    /// A guest account never owns a server: `Server::create` refuses it with
+    /// `GuestNotAllowed`, with and without the default channel, and nothing
+    /// is stored. Control: every other test here creates a server for an
+    /// ordinary account through the same fn.
+    #[tokio::test]
+    async fn create_refuses_a_guest_owner() {
+        database_test!(|db| async move {
+            let home = new_server(&db, "GvcCreateOwner").await;
+            let guest = User::create(
+                &db,
+                "GvcVisitorThree".to_string(),
+                None,
+                guest_of(&home.id),
+            )
+            .await
+            .expect("`User`");
+            assert!(guest.is_guest());
+
+            for create_default_channels in [false, true] {
+                let error = Server::create(
+                    &db,
+                    DataCreateServer {
+                        name: "Server".to_string(),
+                        description: None,
+                        nsfw: None,
+                    },
+                    &guest,
+                    create_default_channels,
+                )
+                .await
+                .expect_err("a guest never owns a server");
+                assert!(
+                    matches!(error.error_type, ErrorType::GuestNotAllowed),
+                    "{error:?}"
+                );
+            }
+
+            assert!(
+                db.fetch_owned_servers(&guest.id)
+                    .await
+                    .expect("owned servers")
+                    .is_empty(),
+                "a refused create stores no server"
+            );
         });
     }
 }

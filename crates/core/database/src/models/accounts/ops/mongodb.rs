@@ -566,4 +566,91 @@ impl AbstractAccounts for MongoDb {
             .map(|result| result.deleted_count == 1)
             .map_err(|_| create_database_error!("delete_one", COL))
     }
+
+    /// Atomically turn a guest's account into a full one
+    async fn upgrade_guest_account(
+        &self,
+        id: &str,
+        email: &str,
+        email_normalised: &str,
+        password_hash: &str,
+    ) -> Result<bool> {
+        let verified = to_bson(&EmailVerification::Verified)
+            .map_err(|_| create_database_error!("to_bson", COL))?;
+
+        // As in `set_account_email_if_absent`: looked up first so the common
+        // refusal is not a failed write, and so a database without the
+        // indexes still refuses. It is the unique indexes, in the write
+        // below, that settle two requests racing for one address.
+        let holder = self
+            .col::<Document>(COL)
+            .find_one(doc! {
+                "_id": { "$ne": id },
+                "$or": [
+                    { "email": email },
+                    { "email_normalised": email_normalised }
+                ]
+            })
+            .with_options(
+                FindOneOptions::builder()
+                    .collation(email_collation())
+                    .build(),
+            )
+            .await
+            .map_err(|_| create_database_error!("find_one", COL))?;
+
+        if holder.is_some() {
+            return Ok(false);
+        }
+
+        // Every condition is in the filter: an account that gained an email
+        // or a password, was disabled or was handed to deletion since it
+        // was read matches nothing. `null` matches an account with no
+        // `deletion` key and one that stores an explicit null, and no
+        // deletion in any state.
+        let result = self
+            .col::<Document>(COL)
+            .update_one(
+                doc! {
+                    "_id": id,
+                    "email_absent": true,
+                    "password_absent": true,
+                    "disabled": { "$ne": true },
+                    "deletion": null
+                },
+                doc! {
+                    "$set": {
+                        "email": email,
+                        "email_normalised": email_normalised,
+                        "email_absent": false,
+                        "password": password_hash,
+                        "password_absent": false,
+                        "verification": verified
+                    }
+                },
+            )
+            .await;
+
+        match result {
+            Ok(result) => Ok(result.matched_count == 1),
+            // Another account took the address between the lookup and here
+            Err(error) if is_duplicate_key(&error) => Ok(false),
+            Err(_) => Err(create_database_error!("update_one", COL)),
+        }
+    }
+
+    /// Remove a guest's account row
+    async fn delete_guest_account(&self, id: &str) -> Result<bool> {
+        // Both flags are in the filter, so this can never remove an account
+        // that has a password or an email
+        self.col::<Document>(COL)
+            .delete_one(doc! {
+                "_id": id,
+                "password_absent": true,
+                "email_absent": true
+            })
+            .await
+            .map(|result| result.deleted_count == 1)
+            .map_err(|_| create_database_error!("delete_one", COL))
+    }
 }

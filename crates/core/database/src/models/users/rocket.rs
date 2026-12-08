@@ -1,4 +1,4 @@
-use revolt_result::{Error, ErrorType};
+use revolt_result::{note_guard_refusal, Error, ErrorType};
 use rocket::http::Status;
 use rocket::request::{self, FromRequest, Outcome, Request};
 
@@ -104,6 +104,10 @@ async fn resolve_user(request: &Request<'_>) -> Result<User, Error> {
 /// Any route that takes `User` is therefore closed to guests. A route that
 /// is meant to let a guest in has to ask for `GuestOrUser` instead.
 ///
+/// Rocket answers a failed guard with a page of its own, so a refusal is
+/// noted on the request first: the 403 catcher then tells the client it was
+/// refused as a guest. Nothing but a guest refusal is kept by the note.
+///
 /// The result is cached for the request, so the user is looked up once
 /// however many guards ask for it.
 #[rocket::async_trait]
@@ -117,13 +121,17 @@ impl<'r> FromRequest<'r> for User {
 
         match &user.0 {
             Ok(user) => Outcome::Success(user.clone()),
-            Err(e) => Outcome::Error((guard_error_status(e), e.clone())),
+            Err(e) => {
+                note_guard_refusal(request, e);
+                Outcome::Error((guard_error_status(e), e.clone()))
+            }
         }
     }
 }
 
-// The guard itself needs a running Rocket instance and this crate has no
-// harness for one, so these cover the two rules it is built from.
+// These cover the two rules the guard is built from. The guard itself, and
+// what a refused guest is sent, is run on a small Rocket in the tests of
+// `guest_guard.rs`.
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -134,6 +142,7 @@ mod tests {
             guest: Some(crate::GuestInfo {
                 expires_at,
                 server: "01GUARDGUESTSERVER00000000".to_string(),
+                upgrading: None,
             }),
             ..Default::default()
         }

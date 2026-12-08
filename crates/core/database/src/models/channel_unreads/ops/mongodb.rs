@@ -522,4 +522,15 @@ impl AbstractChannelUnreads for MongoDb {
             .map(|_| ())
             .map_err(|_| create_database_error!("update_many", COL))
     }
+
+    /// Remove every unread row of one user; see the trait.
+    async fn delete_unreads_for_user(&self, user_id: &str) -> Result<()> {
+        self.col::<Document>(COL)
+            .delete_many(doc! {
+                "_id.user": user_id
+            })
+            .await
+            .map(|_| ())
+            .map_err(|_| create_database_error!("delete_many", COL))
+    }
 }

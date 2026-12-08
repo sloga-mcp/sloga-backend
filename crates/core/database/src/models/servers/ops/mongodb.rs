@@ -265,6 +265,7 @@ impl IntoDocumentPath for FieldsServer {
             FieldsServer::VoiceRegion => "voice_region",
             FieldsServer::AfkChannel => "afk_channel_id",
             FieldsServer::AfkTimeout => "afk_timeout",
+            FieldsServer::GuestVoiceChannel => "guest_voice_channel",
         })
     }
 }

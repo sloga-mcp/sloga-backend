@@ -1,7 +1,7 @@
 use crate::{AbstractSessions, MongoDb, Session};
 use bson::{to_bson, to_document};
 use iso8601_timestamp::Timestamp;
-use mongodb::options::UpdateOptions;
+use mongodb::options::{FindOptions, UpdateOptions};
 use revolt_result::Result;
 
 const COL: &str = "sessions";
@@ -37,6 +37,10 @@ impl AbstractSessions for MongoDb {
                 },
                 "subscription": {
                     "$exists": true
+                },
+                // Also matches a session with no `guest` key
+                "guest": {
+                    "$ne": true
                 }
             }
         )
@@ -161,5 +165,47 @@ impl AbstractSessions for MongoDb {
             .await
             .map(|_| ())
             .map_err(|_| create_database_error!("update_one", COL))
+    }
+
+    /// Remove the guest mark from every session of a user
+    async fn clear_session_guest_marks(&self, user_id: &str) -> Result<u64> {
+        // `$unset`: `save_session` writes a `$set` that leaves a `false`
+        // mark out, so it can never take the key off a stored session
+        self.col::<Session>(COL)
+            .update_many(
+                doc! {
+                    "user_id": user_id,
+                    "guest": true
+                },
+                doc! {
+                    "$unset": {
+                        "guest": ""
+                    }
+                },
+            )
+            .await
+            .map(|result| result.modified_count)
+            .map_err(|_| create_database_error!("update_many", COL))
+    }
+
+    /// Find sessions that carry the guest mark, in id order
+    async fn fetch_guest_marked_sessions(&self, limit: usize) -> Result<Vec<Session>> {
+        // Mongo treats `limit(0)` as "no limit"; zero rows were asked for
+        if limit == 0 {
+            return Ok(vec![]);
+        }
+
+        self.find_with_options::<_, Session>(
+            COL,
+            doc! {
+                "guest": true
+            },
+            FindOptions::builder()
+                .sort(doc! { "_id": 1_i32 })
+                .limit(i64::try_from(limit).unwrap_or(i64::MAX))
+                .build(),
+        )
+        .await
+        .map_err(|_| create_database_error!("find", COL))
     }
 }

@@ -160,6 +160,35 @@ pub trait AbstractAccounts: Sync + Send {
     /// removes a row that has no usable password (`password_absent`), which
     /// every passkey sign-up row has. `Ok(true)` if a row was removed.
     async fn rollback_signup_account(&self, id: &str) -> Result<bool>;
+
+    /// Atomically turn a guest's account into a full one: its first email
+    /// and its first password in one conditional write
+    ///
+    /// Sets `email`, `email_normalised` and `password`, clears
+    /// `email_absent` and `password_absent`, and stores the account
+    /// `Verified`: the caller has checked the code mailed to the address.
+    /// Applies only while the account still has neither an email nor a
+    /// password, is not disabled, has no deletion of any kind, and no other
+    /// account holds the address in either field (compared without regard
+    /// to case, as the unique indexes do). `Ok(true)` if it applied.
+    /// Otherwise `Ok(false)` and nothing changed; a taken address is
+    /// `Ok(false)` like every other refusal, never an error, and so is a
+    /// missing account. The caller normalises the address, refuses one
+    /// under `.invalid`, and hashes the password.
+    async fn upgrade_guest_account(
+        &self,
+        id: &str,
+        email: &str,
+        email_normalised: &str,
+        password_hash: &str,
+    ) -> Result<bool>;
+
+    /// Remove a guest's account row
+    ///
+    /// Removes only a row that has no password AND no email, so an account
+    /// that was upgraded can never be removed here. One row, and nothing
+    /// that hangs off it. `Ok(true)` if a row was removed.
+    async fn delete_guest_account(&self, id: &str) -> Result<bool>;
 }
 
 #[cfg(test)]
@@ -1797,6 +1826,356 @@ mod tests {
                 with_password
             );
             assert_eq!(db.fetch_account(&other.id).await.unwrap(), other);
+        });
+    }
+
+    /// Fails if: the guest upgrade does not store the address, the password
+    /// and both cleared flags in one write, leaves the account unverified,
+    /// touches anything else, or applies a second time.
+    #[tokio::test]
+    async fn guest_upgrade_applies_once() {
+        database_test!(|db| async move {
+            db.migrate_database().await.expect("schema");
+
+            let acct = no_email_account("01ACCOUNTGUESTUPGRADEONCE0");
+            db.save_account(&acct).await.unwrap();
+
+            assert!(db
+                .upgrade_guest_account(
+                    &acct.id,
+                    "Gu.est@example.test",
+                    "guest@example.test",
+                    "hash-new",
+                )
+                .await
+                .unwrap());
+
+            let stored = db.fetch_account(&acct.id).await.unwrap();
+            assert_eq!(
+                stored,
+                Account {
+                    email: "Gu.est@example.test".to_string(),
+                    email_normalised: "guest@example.test".to_string(),
+                    email_absent: false,
+                    password: "hash-new".to_string(),
+                    password_absent: false,
+                    ..acct.clone()
+                },
+                "only the address, the password and the two flags change"
+            );
+            assert_eq!(stored.real_email(), Some("Gu.est@example.test"));
+            assert!(stored.has_confirmed_email());
+            assert!(stored.can_sign_in_without_passkey());
+            assert_eq!(
+                db.fetch_account_by_normalised_email("guest@example.test")
+                    .await
+                    .unwrap()
+                    .map(|found| found.id),
+                Some(acct.id.clone())
+            );
+
+            // The account has an email and a password now, so the write is
+            // spent
+            assert!(!db
+                .upgrade_guest_account(
+                    &acct.id,
+                    "second@example.test",
+                    "second@example.test",
+                    "hash-second",
+                )
+                .await
+                .unwrap());
+            assert_eq!(db.fetch_account(&acct.id).await.unwrap(), stored);
+
+            // The write itself is what leaves the address verified
+            let unverified = Account {
+                verification: EmailVerification::Pending {
+                    token: "guest-upgrade-pending".to_string(),
+                    expiry: far_future(),
+                },
+                ..no_email_account("01ACCOUNTGUESTUPGRADEPEND0")
+            };
+            db.save_account(&unverified).await.unwrap();
+            assert!(db
+                .upgrade_guest_account(
+                    &unverified.id,
+                    "pending@example.test",
+                    "pending@example.test",
+                    "hash-new",
+                )
+                .await
+                .unwrap());
+            assert_eq!(
+                db.fetch_account(&unverified.id).await.unwrap().verification,
+                EmailVerification::Verified
+            );
+        });
+    }
+
+    /// Fails if: the guest upgrade applies to an account that already has
+    /// an email or a password, to a disabled one, to one with a deletion in
+    /// any state, or reports success for an account that is not there; or
+    /// a refusal changes anything.
+    #[tokio::test]
+    async fn guest_upgrade_is_refused_unless_the_account_has_neither_email_nor_password() {
+        database_test!(|db| async move {
+            db.migrate_database().await.expect("schema");
+
+            let with_email = Account {
+                password_absent: true,
+                ..account("01ACCOUNTGUESTUPHASEMAIL00")
+            };
+            let with_password = Account {
+                password_absent: false,
+                ..no_email_account("01ACCOUNTGUESTUPHASPASS000")
+            };
+            let disabled = Account {
+                disabled: true,
+                ..no_email_account("01ACCOUNTGUESTUPDISABLED00")
+            };
+
+            let mut refused = Vec::new();
+            for acct in [with_email, with_password, disabled] {
+                db.save_account(&acct).await.unwrap();
+                refused.push(db.fetch_account(&acct.id).await.unwrap());
+            }
+
+            for (row, deletion) in [
+                pending("guest-upgrade-deletion"),
+                DeletionInfo::Scheduled {
+                    after: far_future(),
+                },
+                DeletionInfo::Deleted,
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let acct = no_email_account(&format!("01ACCOUNTGUESTUPDELETION0{row}"));
+                db.save_account(&acct).await.unwrap();
+                db.set_account_deletion(&acct.id, Some(deletion.clone()))
+                    .await
+                    .unwrap();
+
+                let stored = db.fetch_account(&acct.id).await.unwrap();
+                assert_eq!(stored.deletion, Some(deletion), "the control: it is stored");
+                refused.push(stored);
+            }
+
+            for acct in &refused {
+                let applied = db
+                    .upgrade_guest_account(
+                        &acct.id,
+                        "new@example.test",
+                        "new@example.test",
+                        "hash-new",
+                    )
+                    .await
+                    .unwrap();
+                assert!(!applied, "{}", acct.id);
+                assert_eq!(
+                    &db.fetch_account(&acct.id).await.unwrap(),
+                    acct,
+                    "{}: a refusal changes nothing",
+                    acct.id
+                );
+            }
+
+            assert!(!db
+                .upgrade_guest_account(
+                    "01ACCOUNTMISSING0000000000",
+                    "new@example.test",
+                    "new@example.test",
+                    "hash-new",
+                )
+                .await
+                .unwrap());
+            assert!(db
+                .fetch_account_by_normalised_email("new@example.test")
+                .await
+                .unwrap()
+                .is_none());
+
+            // The control: the same address goes to an account with neither
+            let bare = no_email_account("01ACCOUNTGUESTUPBARE000000");
+            db.save_account(&bare).await.unwrap();
+            assert!(db
+                .upgrade_guest_account(
+                    &bare.id,
+                    "new@example.test",
+                    "new@example.test",
+                    "hash-new",
+                )
+                .await
+                .unwrap());
+        });
+    }
+
+    /// Fails if: the guest upgrade writes an address another account holds,
+    /// in either field or in another letter case; answers that with an
+    /// error instead of `Ok(false)`; or a refusal changes anything.
+    #[tokio::test]
+    async fn guest_upgrade_is_refused_when_another_account_holds_the_address() {
+        database_test!(|db| async move {
+            // On MongoDB the unique indexes are what settle a race
+            db.migrate_database().await.expect("schema");
+
+            let holder = Account {
+                email: "Ta.ken@example.test".to_string(),
+                email_normalised: "taken@example.test".to_string(),
+                ..account("01ACCOUNTGUESTUPHOLDER0000")
+            };
+            db.save_account(&holder).await.unwrap();
+
+            let acct = no_email_account("01ACCOUNTGUESTUPDUP0000000");
+            db.save_account(&acct).await.unwrap();
+
+            for (email, email_normalised) in [
+                // The same address in both fields
+                ("Ta.ken@example.test", "taken@example.test"),
+                // The same normalised address behind another spelling
+                ("taken+alias@example.test", "taken@example.test"),
+                ("T.aken@example.test", "TAKEN@EXAMPLE.TEST"),
+                // The same typed address, in the same and in another case
+                ("Ta.ken@example.test", "other@example.test"),
+                ("ta.KEN@example.test", "other@example.test"),
+            ] {
+                let applied = db
+                    .upgrade_guest_account(&acct.id, email, email_normalised, "hash-new")
+                    .await
+                    .expect("a taken address is a refusal, never an error");
+                assert!(!applied, "{email} / {email_normalised}");
+                assert_eq!(
+                    db.fetch_account(&acct.id).await.unwrap(),
+                    acct,
+                    "{email} / {email_normalised}: a refusal changes nothing"
+                );
+            }
+            assert_eq!(db.fetch_account(&holder.id).await.unwrap(), holder);
+
+            // The control: an address nobody holds is written
+            assert!(db
+                .upgrade_guest_account(
+                    &acct.id,
+                    "free@example.test",
+                    "free@example.test",
+                    "hash-new",
+                )
+                .await
+                .unwrap());
+            assert!(!db.fetch_account(&acct.id).await.unwrap().email_absent);
+        });
+    }
+
+    /// Fails if: two guest upgrades racing for one address both apply, or
+    /// the loser gets an error instead of `Ok(false)`, or the loser's
+    /// account is changed.
+    #[tokio::test]
+    async fn guest_upgrades_racing_for_one_address_give_it_to_one() {
+        database_test!(|db| async move {
+            db.migrate_database().await.expect("schema");
+
+            let first = no_email_account("01ACCOUNTGUESTUPRACE000001");
+            let second = no_email_account("01ACCOUNTGUESTUPRACE000002");
+            db.save_account(&first).await.unwrap();
+            db.save_account(&second).await.unwrap();
+
+            let (a, b) = tokio::join!(
+                db.upgrade_guest_account(
+                    &first.id,
+                    "Ra.ce@example.test",
+                    "race@example.test",
+                    "hash-first",
+                ),
+                db.upgrade_guest_account(
+                    &second.id,
+                    "ra.CE@example.test",
+                    "race@example.test",
+                    "hash-second",
+                ),
+            );
+            let a = a.expect("losing the race is a refusal, never an error");
+            let b = b.expect("losing the race is a refusal, never an error");
+            assert!(a != b, "exactly one upgrade applies: {a} / {b}");
+
+            let (winner, loser) = if a {
+                (&first, &second)
+            } else {
+                (&second, &first)
+            };
+            assert!(!db.fetch_account(&winner.id).await.unwrap().email_absent);
+            assert_eq!(&db.fetch_account(&loser.id).await.unwrap(), loser);
+            assert_eq!(
+                db.fetch_account_by_normalised_email("race@example.test")
+                    .await
+                    .unwrap()
+                    .map(|found| found.id),
+                Some(winner.id.clone())
+            );
+        });
+    }
+
+    /// Fails if: the guest account delete leaves the row, removes another
+    /// account, or removes an account that has a password or an email.
+    #[tokio::test]
+    async fn guest_account_delete_removes_only_an_account_with_no_email_and_no_password() {
+        database_test!(|db| async move {
+            let guest = no_email_account("01ACCOUNTGUESTDELETE000000");
+            let other = no_email_account("01ACCOUNTGUESTDELETEOTHER0");
+            let with_both = account("01ACCOUNTGUESTDELETEBOTH00");
+            let with_password = Account {
+                password_absent: false,
+                ..no_email_account("01ACCOUNTGUESTDELETEPASS00")
+            };
+            let with_email = Account {
+                password_absent: true,
+                ..account("01ACCOUNTGUESTDELETEEMAIL0")
+            };
+            for acct in [&guest, &other, &with_both, &with_password, &with_email] {
+                db.save_account(acct).await.unwrap();
+            }
+
+            assert!(db.delete_guest_account(&guest.id).await.unwrap());
+            let gone = db
+                .fetch_account(&guest.id)
+                .await
+                .expect_err("the row must be gone");
+            assert!(
+                matches!(gone.error_type, ErrorType::UnknownUser),
+                "expected UnknownUser, got {:?}",
+                gone.error_type
+            );
+
+            // Again, and for an id that never existed: nothing to remove
+            assert!(!db.delete_guest_account(&guest.id).await.unwrap());
+            assert!(!db
+                .delete_guest_account("01ACCOUNTMISSING0000000000")
+                .await
+                .unwrap());
+
+            // An account with a password, an email or both is never a
+            // guest's to remove
+            for acct in [&with_both, &with_password, &with_email] {
+                assert!(
+                    !db.delete_guest_account(&acct.id).await.unwrap(),
+                    "{}",
+                    acct.id
+                );
+                assert_eq!(&db.fetch_account(&acct.id).await.unwrap(), acct);
+            }
+            assert_eq!(db.fetch_account(&other.id).await.unwrap(), other);
+
+            // An upgraded guest's account is out of reach as well
+            assert!(db
+                .upgrade_guest_account(
+                    &other.id,
+                    "kept@example.test",
+                    "kept@example.test",
+                    "hash-new",
+                )
+                .await
+                .unwrap());
+            assert!(!db.delete_guest_account(&other.id).await.unwrap());
+            assert!(db.fetch_account(&other.id).await.is_ok());
         });
     }
 }

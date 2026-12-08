@@ -1,5 +1,8 @@
-use ::mongodb::options::{Collation, CollationStrength, FindOneOptions, FindOptions};
-use bson::{to_bson, to_raw_document_buf, Bson};
+use ::mongodb::options::{
+    Collation, CollationStrength, FindOneAndUpdateOptions, FindOneOptions, FindOptions,
+    ReturnDocument,
+};
+use bson::{to_bson, to_raw_document_buf, Bson, Document};
 use futures::StreamExt;
 use iso8601_timestamp::Timestamp;
 use revolt_result::Result;
@@ -665,7 +668,8 @@ impl AbstractUsers for MongoDb {
             .map_err(|_| create_database_error!("update_one", COL))
     }
 
-    /// Fetch unguarded, unflagged human users created since `cutoff_id`
+    /// Fetch unguarded, unflagged human users created since `cutoff_id`,
+    /// guests left out
     async fn fetch_users_created_since(&self, cutoff_id: &str) -> Result<Vec<User>> {
         query!(
             self,
@@ -683,10 +687,544 @@ impl AbstractUsers for MongoDb {
                     { "flags": null },
                     { "flags": 0_i32 }
                 ],
-                "dm_guard": null
+                "dm_guard": null,
+                "guest": null
             }
         )
     }
+
+    /// Count the guests of a server whose time has not run out
+    ///
+    /// The `guest_server` index serves the server match; the expiry is
+    /// checked on the guests it finds.
+    async fn count_guests_in_server(&self, server_id: &str) -> Result<u64> {
+        let mut filter = guest_live_filter(&Timestamp::now_utc())?;
+        filter.insert("guest.server", server_id);
+
+        self.col::<Document>(COL)
+            .count_documents(filter)
+            .await
+            .map_err(|_| create_database_error!("count_documents", COL))
+    }
+
+    /// Stop accepting a guest of `server_id` from `now` on
+    ///
+    /// `$min` never raises the expiry. A number sorts below a string, so it
+    /// also replaces an expiry stored as an ISO string.
+    async fn expire_guest_in_server(
+        &self,
+        user_id: &str,
+        server_id: &str,
+        now: Timestamp,
+    ) -> Result<bool> {
+        self.col::<User>(COL)
+            .update_one(
+                doc! {
+                    "_id": user_id,
+                    "guest.server": server_id
+                },
+                doc! {
+                    "$min": {
+                        "guest.expires_at": timestamp_ms(&now)
+                    }
+                },
+            )
+            .await
+            .map(|result| result.matched_count == 1)
+            .map_err(|_| create_database_error!("update_one", COL))
+    }
+
+    /// The same for every guest of a server: one update through the
+    /// `guest_server` index
+    async fn expire_guests_of_server(&self, server_id: &str, now: Timestamp) -> Result<u64> {
+        self.col::<User>(COL)
+            .update_many(
+                doc! {
+                    "guest.server": server_id
+                },
+                doc! {
+                    "$min": {
+                        "guest.expires_at": timestamp_ms(&now)
+                    }
+                },
+            )
+            .await
+            .map(|result| result.matched_count)
+            .map_err(|_| create_database_error!("update_many", COL))
+    }
+
+    /// Fetch the ids of up to `limit` guests of a server (`guest_server`
+    /// index)
+    async fn fetch_guest_ids_of_server(
+        &self,
+        server_id: &str,
+        limit: usize,
+    ) -> Result<Vec<String>> {
+        // A limit of 0 means "no limit" to MongoDB
+        if limit == 0 {
+            return Ok(vec![]);
+        }
+
+        Ok(self
+            .col::<DocumentId>(COL)
+            .find(doc! {
+                "guest.server": server_id
+            })
+            .with_options(
+                FindOptions::builder()
+                    .projection(doc! { "_id": 1 })
+                    .sort(doc! { "_id": 1_i32 })
+                    .limit(limit_i64(limit))
+                    .build(),
+            )
+            .await
+            .map_err(|_| create_database_error!("find", COL))?
+            .filter_map(|s| async { s.ok() })
+            .map(|user| user.id)
+            .collect()
+            .await)
+    }
+
+    /// Claim one guest for removal, whatever its expiry
+    async fn claim_guest_purge(
+        &self,
+        user_id: &str,
+        now: Timestamp,
+        cause: &str,
+        actor: Option<&str>,
+    ) -> Result<Option<User>> {
+        claim_guest_purge_where(self, user_id, &now, any_guest_filter(), cause, actor).await
+    }
+
+    /// Read up to `limit` candidates through the `guest_expires_at` index,
+    /// then claim each with filtered `findOneAndUpdate`s that repeat the
+    /// whole claimable predicate. Only the call whose update matched gets the
+    /// guest back, so two concurrent claimers never both return it; a loser
+    /// simply returns fewer.
+    async fn claim_expired_guests(
+        &self,
+        now: Timestamp,
+        limit: usize,
+        ignore_expiry: bool,
+    ) -> Result<Vec<User>> {
+        if limit == 0 {
+            return Ok(vec![]);
+        }
+
+        // Both shapes name `guest.expires_at`, which is what lets the sparse
+        // index serve them; `guest: { $exists: true }` would not
+        let scope = if ignore_expiry {
+            any_guest_filter()
+        } else {
+            guest_expired_filter(&now)?
+        };
+        let unclaimed_or_stale = guest_purge_open_filter(&now)?;
+        let candidate_scope = scope.clone();
+
+        let candidates: Vec<String> = self
+            .col::<DocumentId>(COL)
+            .find(doc! {
+                "guest.upgrading": null,
+                "$and": [candidate_scope, unclaimed_or_stale]
+            })
+            .with_options(
+                FindOptions::builder()
+                    .projection(doc! { "_id": 1 })
+                    .sort(doc! { "guest.expires_at": 1_i32, "_id": 1_i32 })
+                    .limit(limit_i64(limit))
+                    .build(),
+            )
+            .await
+            .map_err(|_| create_database_error!("find", COL))?
+            .filter_map(|s| async { s.ok() })
+            .map(|user| user.id)
+            .collect()
+            .await;
+
+        let mut claimed = Vec::with_capacity(candidates.len());
+        for id in candidates {
+            let won = claim_guest_purge_where(
+                self,
+                &id,
+                &now,
+                scope.clone(),
+                super::GUEST_PURGE_CAUSE_EXPIRED,
+                None,
+            )
+            .await?;
+
+            if let Some(user) = won {
+                claimed.push(user);
+            }
+        }
+
+        Ok(claimed)
+    }
+
+    /// Add to the count of messages a purge has deleted, under its claim
+    async fn add_guest_purge_progress(
+        &self,
+        user_id: &str,
+        claimed_at: Timestamp,
+        deleted: u32,
+    ) -> Result<bool> {
+        self.col::<User>(COL)
+            .update_one(
+                guest_purge_fenced_filter(user_id, &claimed_at)?,
+                doc! {
+                    "$inc": {
+                        "guest_purge.deleted": i64::from(deleted)
+                    }
+                },
+            )
+            .await
+            .map(|result| result.matched_count == 1)
+            .map_err(|_| create_database_error!("update_one", COL))
+    }
+
+    /// One filtered delete: only a guest row under this exact claim goes
+    async fn delete_guest_user(&self, user_id: &str, claimed_at: Timestamp) -> Result<bool> {
+        self.col::<User>(COL)
+            .delete_one(guest_purge_fenced_filter(user_id, &claimed_at)?)
+            .await
+            .map(|result| result.deleted_count == 1)
+            .map_err(|_| create_database_error!("delete_one", COL))
+    }
+
+    /// Remember that a guest reacted to a message
+    ///
+    /// One filtered update: the row matches when the message is listed
+    /// already or the list still has room, and `$addToSet` never adds a
+    /// message twice.
+    async fn record_guest_reaction(
+        &self,
+        user_id: &str,
+        message_id: &str,
+        cap: usize,
+    ) -> Result<bool> {
+        let cap = limit_i64(cap);
+
+        self.col::<User>(COL)
+            .update_one(
+                doc! {
+                    "_id": user_id,
+                    "guest.expires_at": { "$exists": true },
+                    "guest_purge": null,
+                    "$or": [
+                        { "guest_reacted": message_id },
+                        {
+                            "$expr": {
+                                "$lt": [
+                                    { "$size": { "$ifNull": ["$guest_reacted", []] } },
+                                    cap
+                                ]
+                            }
+                        }
+                    ]
+                },
+                doc! {
+                    "$addToSet": {
+                        "guest_reacted": message_id
+                    }
+                },
+            )
+            .await
+            .map(|result| result.matched_count == 1)
+            .map_err(|_| create_database_error!("update_one", COL))
+    }
+
+    /// Mark a guest as being upgraded
+    ///
+    /// The purge claims need `guest.upgrading` unset and this needs
+    /// `guest_purge` unset, each in one filtered write on the same row, so
+    /// only one of them can apply.
+    async fn claim_guest_upgrade(&self, user_id: &str, now: Timestamp) -> Result<bool> {
+        let now_iso = timestamp_iso(&now)?;
+
+        self.col::<User>(COL)
+            .update_one(
+                doc! {
+                    "_id": user_id,
+                    "guest.upgrading": null,
+                    "guest_purge": null,
+                    "$or": [
+                        { "guest.expires_at": { "$gt": timestamp_ms(&now) } },
+                        { "guest.expires_at": { "$gt": now_iso } }
+                    ]
+                },
+                doc! {
+                    "$set": {
+                        "guest.upgrading": timestamp_ms(&now)
+                    }
+                },
+            )
+            .await
+            .map(|result| result.matched_count == 1)
+            .map_err(|_| create_database_error!("update_one", COL))
+    }
+
+    /// Take the upgrade mark off again
+    async fn rollback_guest_upgrade(&self, user_id: &str) -> Result<bool> {
+        self.col::<User>(COL)
+            .update_one(
+                doc! {
+                    "_id": user_id,
+                    "guest.upgrading": { "$ne": null }
+                },
+                doc! {
+                    "$unset": {
+                        "guest.upgrading": ""
+                    }
+                },
+            )
+            .await
+            .map(|result| result.matched_count == 1)
+            .map_err(|_| create_database_error!("update_one", COL))
+    }
+
+    /// Turn a marked guest into an ordinary user
+    async fn finish_guest_upgrade(&self, user_id: &str, at: Timestamp) -> Result<bool> {
+        self.col::<User>(COL)
+            .update_one(
+                doc! {
+                    "_id": user_id,
+                    "guest.upgrading": { "$ne": null }
+                },
+                doc! {
+                    "$unset": {
+                        "guest": "",
+                        "guest_purge": "",
+                        "guest_reacted": ""
+                    },
+                    "$set": {
+                        "upgraded_at": timestamp_ms(&at)
+                    }
+                },
+            )
+            .await
+            .map(|result| result.matched_count == 1)
+            .map_err(|_| create_database_error!("update_one", COL))
+    }
+
+    /// Fetch up to `limit` guests carrying the upgrade mark
+    ///
+    /// `guest.expires_at: { $exists: true }` is true of every guest and of
+    /// nobody else, and it is the one part of this filter an index covers:
+    /// the sparse `guest_expires_at` index, which holds exactly the guests.
+    /// The sort follows the same index. The mark itself is checked on the
+    /// guests found.
+    async fn fetch_guests_mid_upgrade(&self, limit: usize) -> Result<Vec<User>> {
+        if limit == 0 {
+            return Ok(vec![]);
+        }
+
+        self.find_with_options::<_, User>(
+            COL,
+            doc! {
+                "guest.expires_at": { "$exists": true },
+                "guest.upgrading": { "$ne": null }
+            },
+            FindOptions::builder()
+                .sort(doc! { "guest.expires_at": 1_i32, "_id": 1_i32 })
+                .limit(limit_i64(limit))
+                .build(),
+        )
+        .await
+        .map_err(|_| create_database_error!("find", COL))
+    }
+
+    /// Fetch up to `limit` unexpired guests after `after_id`
+    ///
+    /// Both expiry ranges are on `guest.expires_at`, so the sparse
+    /// `guest_expires_at` index bounds the read to the guests.
+    async fn fetch_live_guests(&self, after_id: Option<&str>, limit: usize) -> Result<Vec<User>> {
+        if limit == 0 {
+            return Ok(vec![]);
+        }
+
+        let mut filter = guest_live_filter(&Timestamp::now_utc())?;
+        if let Some(after_id) = after_id {
+            filter.insert("_id", doc! { "$gt": after_id });
+        }
+
+        self.find_with_options::<_, User>(
+            COL,
+            filter,
+            FindOptions::builder()
+                .sort(doc! { "_id": 1_i32 })
+                .limit(limit_i64(limit))
+                .build(),
+        )
+        .await
+        .map_err(|_| create_database_error!("find", COL))
+    }
+}
+
+/// A timestamp as `to_bson` and `update_user` store it: an ISO string
+fn timestamp_iso(at: &Timestamp) -> Result<Bson> {
+    to_bson(at).map_err(|_| create_database_error!("to_bson", COL))
+}
+
+/// A row limit as the driver takes it
+fn limit_i64(limit: usize) -> i64 {
+    i64::try_from(limit).unwrap_or(i64::MAX)
+}
+
+/// Any guest row. Named by `guest.expires_at`, which every guest has: it is
+/// the indexed field, and unlike `guest: { $exists: true }` it cannot match a
+/// row whose `guest` is an explicit null.
+fn any_guest_filter() -> Document {
+    doc! {
+        "guest.expires_at": { "$exists": true }
+    }
+}
+
+/// A guest whose time is up at `now`.
+///
+/// `guest.expires_at` is Int64 milliseconds when written by a typed insert
+/// or the ops here, but an ISO string when written through `update_user`,
+/// and a comparison never matches across BSON types, so both are compared.
+/// The ISO strings are fixed-width, so they sort by time.
+fn guest_expired_filter(now: &Timestamp) -> Result<Document> {
+    let now_iso = timestamp_iso(now)?;
+    Ok(doc! {
+        "$or": [
+            { "guest.expires_at": { "$lte": timestamp_ms(now) } },
+            { "guest.expires_at": { "$lte": now_iso } }
+        ]
+    })
+}
+
+/// A guest whose time is not up at `now`, in either stored encoding
+fn guest_live_filter(now: &Timestamp) -> Result<Document> {
+    let now_iso = timestamp_iso(now)?;
+    Ok(doc! {
+        "$or": [
+            { "guest.expires_at": { "$gt": timestamp_ms(now) } },
+            { "guest.expires_at": { "$gt": now_iso } }
+        ]
+    })
+}
+
+/// A purge claim that is stale at `now`, in either stored encoding
+fn guest_purge_stale_filter(now: &Timestamp) -> Result<Document> {
+    let cutoff = super::guest_purge_cutoff(*now);
+    let cutoff_iso = timestamp_iso(&cutoff)?;
+    Ok(doc! {
+        "$or": [
+            { "guest_purge.claimed_at": { "$lte": timestamp_ms(&cutoff) } },
+            { "guest_purge.claimed_at": { "$lte": cutoff_iso } }
+        ]
+    })
+}
+
+/// No purge claim, or a stale one: what the candidate read of
+/// `claim_expired_guests` looks for
+fn guest_purge_open_filter(now: &Timestamp) -> Result<Document> {
+    let cutoff = super::guest_purge_cutoff(*now);
+    let cutoff_iso = timestamp_iso(&cutoff)?;
+    Ok(doc! {
+        "$or": [
+            { "guest_purge": null },
+            { "guest_purge.claimed_at": { "$lte": timestamp_ms(&cutoff) } },
+            { "guest_purge.claimed_at": { "$lte": cutoff_iso } }
+        ]
+    })
+}
+
+/// The filter of one purge claim: this row, in `scope` (any guest, or an
+/// expired one), not being upgraded, and in the claim state `claim` names
+fn guest_purge_claim_filter(user_id: &str, scope: Document, claim: Document) -> Document {
+    doc! {
+        "_id": user_id,
+        "guest.upgrading": null,
+        "$and": [scope, claim]
+    }
+}
+
+/// A guest row still under the purge claim stamped `claimed_at`
+fn guest_purge_fenced_filter(user_id: &str, claimed_at: &Timestamp) -> Result<Document> {
+    let claimed_iso = timestamp_iso(&super::guest_stamp(*claimed_at))?;
+    Ok(doc! {
+        "_id": user_id,
+        "guest.expires_at": { "$exists": true },
+        "guest.upgrading": null,
+        "guest_purge.claimed_at": { "$in": [timestamp_ms(claimed_at), claimed_iso] }
+    })
+}
+
+/// One purge claim on one row, as two filtered writes that each repeat the
+/// whole predicate: first for an unclaimed row, then for one whose claim is
+/// stale. A new claim writes its cause and actor; a stale one keeps what it
+/// has and only gets the new stamp. Both lower the expiry to `now`.
+async fn claim_guest_purge_where(
+    db: &MongoDb,
+    user_id: &str,
+    now: &Timestamp,
+    scope: Document,
+    cause: &str,
+    actor: Option<&str>,
+) -> Result<Option<User>> {
+    // Whole milliseconds, the fence the fenced ops compare against
+    let stamp = timestamp_ms(now);
+
+    let mut purge = doc! {
+        "claimed_at": stamp.clone(),
+        "cause": cause,
+        "deleted": 0_i64
+    };
+    if let Some(actor) = actor {
+        purge.insert("actor", actor);
+    }
+
+    let unclaimed = doc! {
+        "guest_purge": null
+    };
+    let fresh = db
+        .col::<User>(COL)
+        .find_one_and_update(
+            guest_purge_claim_filter(user_id, scope.clone(), unclaimed),
+            doc! {
+                "$set": {
+                    "guest_purge": purge
+                },
+                "$min": {
+                    "guest.expires_at": stamp.clone()
+                }
+            },
+        )
+        .with_options(
+            FindOneAndUpdateOptions::builder()
+                .return_document(ReturnDocument::After)
+                .build(),
+        )
+        .await
+        .map_err(|_| create_database_error!("find_one_and_update", COL))?;
+
+    if fresh.is_some() {
+        return Ok(fresh);
+    }
+
+    let stale = guest_purge_stale_filter(now)?;
+    db.col::<User>(COL)
+        .find_one_and_update(
+            guest_purge_claim_filter(user_id, scope, stale),
+            doc! {
+                "$set": {
+                    "guest_purge.claimed_at": stamp.clone()
+                },
+                "$min": {
+                    "guest.expires_at": stamp
+                }
+            },
+        )
+        .with_options(
+            FindOneAndUpdateOptions::builder()
+                .return_document(ReturnDocument::After)
+                .build(),
+        )
+        .await
+        .map_err(|_| create_database_error!("find_one_and_update", COL))
 }
 
 /// A timestamp as a typed write stores it: Int64 unix milliseconds

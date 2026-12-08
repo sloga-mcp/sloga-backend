@@ -14,7 +14,7 @@ use crate::{
         },
         password::hash_password,
     },
-    Database, MFATicket, Session, MFA_TICKET_MAX_ATTEMPTS,
+    Database, MFATicket, Session, User, MFA_TICKET_MAX_ATTEMPTS,
 };
 use revolt_models::v0;
 
@@ -450,6 +450,16 @@ impl Account {
         })
     }
 
+    /// Build the account of a new guest. Nothing is stored and no event is
+    /// sent.
+    ///
+    /// The account a passkey sign-up with no email gets: a stand-in
+    /// address, `email_absent`, and no usable password. A guest has nothing
+    /// to sign in with; its one session comes from `create_guest_session`.
+    pub fn new_guest() -> Result<Account> {
+        Account::new_passkey_signup(None)
+    }
+
     /// Give an account that has no email its first address
     ///
     /// Call only after the person typed the code mailed to `email`. One
@@ -738,6 +748,98 @@ impl Account {
         }
         .global()
         .await;
+
+        Ok(session)
+    }
+
+    /// Create the session of a guest
+    ///
+    /// The one way a guest gets a session, called only when the guest is
+    /// created. The session carries the guest mark, so the ordinary guards
+    /// refuse it and only the routes that accept guests take its token.
+    ///
+    /// `GuestsDisabled` while guest access is off. `GuestNotAllowed` unless
+    /// this is the account of `user`, the account has no email and no
+    /// password, is not disabled and has no deletion, and the user, both
+    /// the copy given and the stored row, is a guest whose time has not run
+    /// out and who is not being turned into a full account. So it can never
+    /// mark a session of an ordinary account, and is no way around signing
+    /// in. A refusal writes nothing.
+    ///
+    /// Unlike `create_session` it cancels no deletion and sends no
+    /// `CreateSession` event: that event carries the session, token
+    /// included, on the global topic, and a guest is not a sign-in.
+    pub async fn create_guest_session(
+        &self,
+        db: &Database,
+        user: &User,
+        name: String,
+    ) -> Result<Session> {
+        let config = config().await;
+
+        self.create_guest_session_with(
+            db,
+            user,
+            name,
+            config.features.guests.enabled,
+            Some(config.environment),
+        )
+        .await
+    }
+
+    /// `create_guest_session`, with the switch and the origin passed in
+    async fn create_guest_session_with(
+        &self,
+        db: &Database,
+        user: &User,
+        name: String,
+        guests_enabled: bool,
+        origin: Option<String>,
+    ) -> Result<Session> {
+        if !guests_enabled {
+            return Err(create_error!(GuestsDisabled));
+        }
+
+        // A guest's account has nothing to sign in with and is not on its
+        // way out
+        if !self.email_absent || !self.password_absent || self.disabled || self.deletion.is_some() {
+            return Err(create_error!(GuestNotAllowed));
+        }
+
+        if user.id != self.id || !is_live_guest(user) {
+            return Err(create_error!(GuestNotAllowed));
+        }
+
+        // The stored row decides, not the copy the caller holds. No user is
+        // a refusal too: a guest's user is stored before its session.
+        let stored = match db.fetch_user(&self.id).await {
+            Ok(stored) => stored,
+            Err(error) if matches!(error.error_type, revolt_result::ErrorType::NotFound) => {
+                return Err(create_error!(GuestNotAllowed));
+            }
+            Err(error) => return Err(error),
+        };
+
+        if !is_live_guest(&stored) {
+            return Err(create_error!(GuestNotAllowed));
+        }
+
+        let session = Session {
+            id: ulid::Ulid::new().to_string(),
+            token: nanoid!(64),
+
+            user_id: self.id.clone(),
+            name,
+
+            last_seen: Timestamp::now_utc(),
+
+            origin,
+            subscription: None,
+            guest: true,
+        };
+
+        // Save to database
+        db.save_session(&session).await?;
 
         Ok(session)
     }
@@ -1370,6 +1472,12 @@ impl Account {
     }
 }
 
+/// Whether `user` is a guest who may be given its session: its time has not
+/// run out, and it is not being turned into a full account
+fn is_live_guest(user: &User) -> bool {
+    user.is_guest() && !user.guest_expired() && !user.guest_upgrading()
+}
+
 #[cfg(test)]
 mod tests {
     use iso8601_timestamp::{Duration, Timestamp};
@@ -1671,6 +1779,7 @@ mod tests {
                     Some(GuestInfo {
                         expires_at,
                         server: "01SERVERSIGNINGUEST0000000".to_string(),
+                        upgrading: None,
                     }),
                 ))
                 .await
@@ -1737,6 +1846,252 @@ mod tests {
                 "signing in must still cancel a pending deletion"
             );
             assert_eq!(session_ids(&db, &ordinary.id).await, vec![session.id]);
+        });
+    }
+
+    fn guest_info(expires_at: Timestamp) -> GuestInfo {
+        GuestInfo {
+            expires_at,
+            server: "01SERVERGUESTSESSION000000".to_string(),
+            upgrading: None,
+        }
+    }
+
+    /// A guest's account as it is stored: no email, no usable password
+    fn guest_account(id: &str) -> Account {
+        let placeholder = crate::util::email::generate_placeholder_email();
+        Account {
+            email: placeholder.clone(),
+            email_normalised: placeholder,
+            password_absent: true,
+            email_absent: true,
+            ..account(id)
+        }
+    }
+
+    /// Store a guest's account and its user
+    async fn seed_guest(db: &crate::Database, id: &str, expires_at: Timestamp) -> (Account, User) {
+        let acct = guest_account(id);
+        db.save_account(&acct).await.unwrap();
+
+        let user = user_of(id, Some(guest_info(expires_at)));
+        db.insert_user(&user).await.unwrap();
+
+        (acct, user)
+    }
+
+    /// Why a guest session was refused, after checking that the refusal
+    /// left no session behind
+    async fn guest_session_refusal(
+        db: &crate::Database,
+        acct: &Account,
+        user: &User,
+        guests_enabled: bool,
+        why: &str,
+    ) -> ErrorType {
+        let error = acct
+            .create_guest_session_with(db, user, "Guest".to_string(), guests_enabled, None)
+            .await
+            .expect_err(why);
+        assert!(
+            session_ids(db, &acct.id).await.is_empty(),
+            "{why}: a refusal must leave no session"
+        );
+        error.error_type
+    }
+
+    /// Fails if: the account built for a guest has an email, a usable
+    /// password or any other way to sign in.
+    #[test]
+    fn new_guest_builds_an_account_with_nothing_to_sign_in_with() {
+        let acct = Account::new_guest().expect("an account");
+
+        assert!(acct.email_absent);
+        assert!(acct.password_absent);
+        assert_eq!(acct.real_email(), None);
+        assert!(!acct.has_confirmed_email());
+        assert!(!acct.can_sign_in_without_passkey());
+        assert_eq!(acct.verification, EmailVerification::Verified);
+        assert!(!acct.disabled);
+        assert_eq!(acct.deletion, None);
+        assert_ne!(
+            Account::new_guest().expect("an account").id,
+            acct.id,
+            "each guest gets its own id"
+        );
+    }
+
+    /// Fails if: a guest's session is made without the mark, is stored
+    /// without it, or `create_session` gives the same guest an ordinary
+    /// session afterwards.
+    #[tokio::test]
+    async fn create_guest_session_mints_a_marked_session_for_a_guest() {
+        database_test!(|db| async move {
+            let id = "01ACCOUNTGUESTMINT00000000";
+            let (acct, user) = seed_guest(&db, id, far_future()).await;
+
+            let session = acct
+                .create_guest_session_with(
+                    &db,
+                    &user,
+                    "Guest".to_string(),
+                    true,
+                    Some("test".to_string()),
+                )
+                .await
+                .unwrap();
+            assert!(session.guest);
+            assert_eq!(session.user_id, id);
+            assert_eq!(session.name, "Guest");
+            assert_eq!(session.token.len(), 64);
+            assert_eq!(session.origin.as_deref(), Some("test"));
+            assert!(session.subscription.is_none());
+
+            let stored = db.fetch_session(&session.id).await.unwrap();
+            assert!(stored.guest, "the stored session carries the mark");
+            assert_eq!(stored.token, session.token);
+            assert_eq!(session_ids(&db, id).await, vec![session.id.clone()]);
+
+            // The ordinary way in stays shut, and takes nothing away
+            let error = acct
+                .create_session(&db, "web".to_string())
+                .await
+                .expect_err("a guest must not be given an ordinary session");
+            assert!(
+                matches!(error.error_type, ErrorType::GuestNotAllowed),
+                "expected GuestNotAllowed, got {:?}",
+                error.error_type
+            );
+            assert_eq!(session_ids(&db, id).await, vec![session.id]);
+        });
+    }
+
+    /// Fails if: a guest session can be made while guest access is off; for
+    /// an ordinary account; for an account with no email whose user is not
+    /// a guest, even when the caller passes a copy that says it is; for a
+    /// guest that expired, is being upgraded, belongs to another account or
+    /// has no stored user; or for an account that has a password, an email,
+    /// is disabled or has a deletion.
+    #[tokio::test]
+    async fn create_guest_session_refuses_everything_but_a_live_guest() {
+        database_test!(|db| async move {
+            let (acct, user) = seed_guest(&db, "01ACCOUNTGUESTMINTOFF00000", far_future()).await;
+            let refusal = guest_session_refusal(&db, &acct, &user, false, "guest access off").await;
+            assert!(
+                matches!(refusal, ErrorType::GuestsDisabled),
+                "guest access off: got {refusal:?}"
+            );
+
+            // The control: the same guest gets its session with the switch on
+            let session = acct
+                .create_guest_session_with(&db, &user, "Guest".to_string(), true, None)
+                .await
+                .unwrap();
+            assert!(session.guest);
+
+            let mut refused: Vec<(&str, Account, User)> = Vec::new();
+
+            let id = "01ACCOUNTGUESTMINTPLAIN000";
+            let acct = account(id);
+            db.save_account(&acct).await.unwrap();
+            let user = user_of(id, None);
+            db.insert_user(&user).await.unwrap();
+            refused.push(("an ordinary account", acct, user));
+
+            // A passkey account with no email looks like a guest's account;
+            // its user is what tells them apart
+            let id = "01ACCOUNTGUESTMINTNOEMAIL0";
+            let acct = guest_account(id);
+            db.save_account(&acct).await.unwrap();
+            let user = user_of(id, None);
+            db.insert_user(&user).await.unwrap();
+            refused.push(("a user that is not a guest", acct.clone(), user));
+            refused.push((
+                "a guest mark on the copy passed in only",
+                acct,
+                user_of(id, Some(guest_info(far_future()))),
+            ));
+
+            let (acct, user) = seed_guest(&db, "01ACCOUNTGUESTMINTDEAD0000", long_ago()).await;
+            refused.push(("an expired guest", acct, user));
+
+            let id = "01ACCOUNTGUESTMINTUPGRADE0";
+            let acct = guest_account(id);
+            db.save_account(&acct).await.unwrap();
+            let user = user_of(
+                id,
+                Some(GuestInfo {
+                    upgrading: Some(long_ago()),
+                    ..guest_info(far_future())
+                }),
+            );
+            db.insert_user(&user).await.unwrap();
+            refused.push(("a guest being upgraded", acct, user));
+
+            let (acct, _) = seed_guest(&db, "01ACCOUNTGUESTMINTMINE0000", far_future()).await;
+            let (_, other) = seed_guest(&db, "01ACCOUNTGUESTMINTOTHER000", far_future()).await;
+            refused.push(("another guest's user", acct, other));
+
+            let id = "01ACCOUNTGUESTMINTNOUSER00";
+            let acct = guest_account(id);
+            db.save_account(&acct).await.unwrap();
+            refused.push((
+                "a guest with no stored user",
+                acct,
+                user_of(id, Some(guest_info(far_future()))),
+            ));
+
+            let (acct, user) = seed_guest(&db, "01ACCOUNTGUESTMINTPASSWORD", far_future()).await;
+            refused.push((
+                "an account with a password",
+                Account {
+                    password_absent: false,
+                    ..acct
+                },
+                user,
+            ));
+
+            let (acct, user) = seed_guest(&db, "01ACCOUNTGUESTMINTEMAIL000", far_future()).await;
+            refused.push((
+                "an account with an email",
+                Account {
+                    email_absent: false,
+                    ..acct
+                },
+                user,
+            ));
+
+            let (acct, user) = seed_guest(&db, "01ACCOUNTGUESTMINTDISABLED", far_future()).await;
+            refused.push((
+                "a disabled account",
+                Account {
+                    disabled: true,
+                    ..acct
+                },
+                user,
+            ));
+
+            let (acct, user) = seed_guest(&db, "01ACCOUNTGUESTMINTDELETION", far_future()).await;
+            refused.push((
+                "an account with a deletion",
+                Account {
+                    deletion: waiting(far_future()),
+                    ..acct
+                },
+                user,
+            ));
+
+            for (why, acct, user) in &refused {
+                let refusal = guest_session_refusal(&db, acct, user, true, why).await;
+                assert!(
+                    matches!(refusal, ErrorType::GuestNotAllowed),
+                    "{why}: got {refusal:?}"
+                );
+                assert!(
+                    session_ids(&db, &user.id).await.is_empty(),
+                    "{why}: a refusal must leave the user no session"
+                );
+            }
         });
     }
 

@@ -23,6 +23,11 @@ pub struct DatabasePermissionQuery<'a> {
     cached_user_permission: Option<PermissionValue>,
     cached_mutual_connection: Option<bool>,
     cached_permission: Option<u64>,
+
+    /// Whether the question is about a thread. A thread is answered through
+    /// its parent channel, so once the parent has been selected this is the
+    /// only record that the channel is one guests are kept out of.
+    asked_about_thread: bool,
 }
 
 #[async_trait]
@@ -367,11 +372,20 @@ impl PermissionQuery for DatabasePermissionQuery<'_> {
     /// channel, and any channel kind added later. Also closed when no
     /// channel is selected or its server cannot be loaded.
     ///
+    /// A channel of a server that does not take guests (`allow_guests` off)
+    /// is closed too, whatever kind it is.
+    ///
     /// This sees the channel the query was built with. A caller that swaps
     /// a thread for its parent first (`Channel::permission_target`) is asking
-    /// about the parent, so it has to refuse a guest in the thread itself.
+    /// about the parent, unless it says which channel it meant with
+    /// [`DatabasePermissionQuery::asked_about`]; a thread that was selected
+    /// or named that way stays closed after the parent is selected.
     #[allow(deprecated)]
     async fn is_channel_closed_to_guests(&mut self) -> bool {
+        if self.asked_about_thread {
+            return true;
+        }
+
         let server_id = match self.channel.as_deref() {
             Some(Channel::TextChannel {
                 server,
@@ -382,14 +396,26 @@ impl PermissionQuery for DatabasePermissionQuery<'_> {
             _ => return true,
         };
 
-        // The server's own mature flag closes every channel in it. Load the
-        // server here if nothing has yet, so the answer does not depend on
-        // what was called before.
+        // The server's own mature flag closes every channel in it, and so
+        // does a server that does not take guests. Load the server here if
+        // nothing has yet, so the answer does not depend on what was called
+        // before.
         self.set_server_from_channel().await;
 
         match &self.server {
-            Some(server) if server.id == server_id => server.nsfw,
+            Some(server) if server.id == server_id => server.nsfw || !server.allow_guests,
             _ => true,
+        }
+    }
+
+    /// Is the selected server one a guest gets nothing in?
+    ///
+    /// Closed when its owner has not turned "Allow guests" on, and when no
+    /// server is selected. Reads only the server already held by the query.
+    async fn is_server_closed_to_guests(&mut self) -> bool {
+        match &self.server {
+            Some(server) => !server.allow_guests,
+            None => true,
         }
     }
 
@@ -467,6 +493,8 @@ impl<'a> DatabasePermissionQuery<'a> {
             cached_mutual_connection: None,
             cached_user_permission: None,
             cached_permission: None,
+
+            asked_about_thread: false,
         }
     }
 
@@ -504,9 +532,32 @@ impl<'a> DatabasePermissionQuery<'a> {
     }
 
     /// Use channel
+    ///
+    /// Selecting a thread is remembered: guests are kept out of threads, and
+    /// selecting the thread's parent afterwards does not undo that.
     pub fn channel(self, channel: &'a Channel) -> DatabasePermissionQuery<'a> {
+        let is_thread = matches!(channel, Channel::Thread { .. });
+
         DatabasePermissionQuery {
             channel: Some(Cow::Borrowed(channel)),
+            asked_about_thread: self.asked_about_thread || is_thread,
+            ..self
+        }
+    }
+
+    /// Record the channel the question is really about, for a caller that
+    /// swapped a thread for its parent itself (`Channel::permission_target`)
+    /// and passed the parent to [`Self::channel`]. Guests are kept out of
+    /// threads and forum posts, and the parent alone does not say that one
+    /// was meant. Passing anything other than a thread changes nothing.
+    ///
+    /// The bulk query has the same method
+    /// (`BulkDatabasePermissionQuery::asked_about`); the two must agree.
+    pub fn asked_about(self, channel: &Channel) -> DatabasePermissionQuery<'a> {
+        let is_thread = matches!(channel, Channel::Thread { .. });
+
+        DatabasePermissionQuery {
+            asked_about_thread: self.asked_about_thread || is_thread,
             ..self
         }
     }
@@ -571,17 +622,18 @@ mod tests {
     use super::DatabasePermissionQuery;
     use crate::{
         util::test_fixtures::{load_fixture, FetchFixture},
-        Channel, Database, Relationship, RelationshipStatus, User,
+        Channel, Database, PartialServer, Relationship, RelationshipStatus, User,
     };
 
     /// 0 owner, 1 member, 2 guest (stored with the guest marker), 3 a user in
-    /// no server. 10 server A, 20 server B (marked mature). Users 0, 1 and 2
-    /// are members of both; the fixture loader writes the member rows
-    /// directly, so the guest's second membership is not refused here.
+    /// no server. 10 server A, 20 server B (marked mature), both taking
+    /// guests; 40 server C, which does not. Users 0, 1 and 2 are members of
+    /// A and B, users 0 and 2 of C; the fixture loader writes the member rows
+    /// directly, so the guest's other memberships are not refused here.
     /// A: 11 text, 12 mature text, 13 protected text, 14 forum, 15 thread
-    /// under 11, 16 post under 14. B: 21 text. 17 text whose server does not
-    /// exist. 30 group owned by 0 with 1 and 2 in it, 31 group owned by the
-    /// guest, 32 saved messages of the guest.
+    /// under 11, 16 post under 14. B: 21 text. C: 41 text. 17 text whose
+    /// server does not exist. 30 group owned by 0 with 1 and 2 in it, 31
+    /// group owned by the guest, 32 saved messages of the guest.
     const FIXTURE: &str = r#"[
       { "_object_type": "User", "_id": "__ID:0__", "username": "Owner",
         "last_acknowledged_policy_change": "2025-06-07T04:04:48+0000", "discriminator": "0001" },
@@ -594,9 +646,12 @@ mod tests {
         "last_acknowledged_policy_change": "2025-06-07T04:04:48+0000", "discriminator": "0001" },
       { "_object_type": "Server", "_id": "__ID:10__", "owner": "__ID:0__", "name": "A",
         "channels": ["__ID:11__", "__ID:12__", "__ID:13__", "__ID:14__"],
-        "default_permissions": 4000322560 },
+        "default_permissions": 4000322560, "allow_guests": true },
       { "_object_type": "Server", "_id": "__ID:20__", "owner": "__ID:0__", "name": "B",
-        "channels": ["__ID:21__"], "nsfw": true, "default_permissions": 4000322560 },
+        "channels": ["__ID:21__"], "nsfw": true, "default_permissions": 4000322560,
+        "allow_guests": true },
+      { "_object_type": "Server", "_id": "__ID:40__", "owner": "__ID:0__", "name": "C",
+        "channels": ["__ID:41__"], "default_permissions": 4000322560 },
       { "_object_type": "Channel", "_id": "__ID:11__", "channel_type": "TextChannel",
         "server": "__ID:10__", "name": "text" },
       { "_object_type": "Channel", "_id": "__ID:12__", "channel_type": "TextChannel",
@@ -615,6 +670,8 @@ mod tests {
         "server": "__ID:99__", "name": "no server" },
       { "_object_type": "Channel", "_id": "__ID:21__", "channel_type": "TextChannel",
         "server": "__ID:20__", "name": "text in a mature server" },
+      { "_object_type": "Channel", "_id": "__ID:41__", "channel_type": "TextChannel",
+        "server": "__ID:40__", "name": "text in a server without guests" },
       { "_object_type": "Channel", "_id": "__ID:30__", "channel_type": "Group",
         "name": "group", "owner": "__ID:0__",
         "recipients": ["__ID:0__", "__ID:1__", "__ID:2__"] },
@@ -634,6 +691,10 @@ mod tests {
       { "_object_type": "ServerMember", "_id": { "user": "__ID:1__", "server": "__ID:20__" },
         "joined_at": 1698318340195 },
       { "_object_type": "ServerMember", "_id": { "user": "__ID:2__", "server": "__ID:20__" },
+        "joined_at": 1698318340195 },
+      { "_object_type": "ServerMember", "_id": { "user": "__ID:0__", "server": "__ID:40__" },
+        "joined_at": 1698318340195 },
+      { "_object_type": "ServerMember", "_id": { "user": "__ID:2__", "server": "__ID:40__" },
         "joined_at": 1698318340195 }
     ]"#;
 
@@ -765,8 +826,9 @@ mod tests {
     }
 
     /// Fails if: a guest holds anything at all in a thread, a forum post, a
-    /// forum channel, a mature channel, a protected channel or a channel of
-    /// a mature server, or an ordinary member loses the channel.
+    /// forum channel, a mature channel, a protected channel, a channel of a
+    /// mature server or a channel of a server that does not take guests, or
+    /// an ordinary member loses the channel.
     #[tokio::test]
     async fn guest_gets_nothing_in_a_closed_channel() {
         database_test!(|db| async move {
@@ -789,6 +851,10 @@ mod tests {
                 ("forum post", post),
                 ("forum post through its permission target", post_target),
                 ("channel of a mature server", ids.channel(&db, 21).await),
+                (
+                    "channel of a server that does not take guests",
+                    ids.channel(&db, 41).await,
+                ),
             ];
 
             for (name, channel) in &closed {
@@ -805,6 +871,141 @@ mod tests {
                     "guest holds something in the {name}"
                 );
             }
+        });
+    }
+
+    /// Fails if: a guest holds anything in a server whose owner has not
+    /// turned "Allow guests" on (in a channel of it or on the server itself;
+    /// as a member, marked as its owner or marked as staff), an ordinary
+    /// member loses anything there, or the answer does not follow the
+    /// server's setting once it is turned on.
+    #[tokio::test]
+    async fn guest_gets_nothing_in_a_server_that_does_not_take_guests() {
+        database_test!(|db| async move {
+            let ids = load_fixture(&db, FIXTURE).await;
+            let guest = ids.user(&db, 2).await;
+            let ordinary = without_guest(&guest);
+            let owner = ids.user(&db, 0).await;
+            let server = ids.server(&db, 40).await;
+            assert!(!server.allow_guests, "fixture: server C does not take guests");
+            let text = ids.channel(&db, 41).await;
+
+            let guest_owner = User {
+                guest: guest.guest.clone(),
+                ..owner.clone()
+            };
+            let guest_staff = User {
+                privileged: true,
+                ..guest.clone()
+            };
+
+            let as_member = channel_value(&db, &ordinary, &text).await;
+            assert!(
+                can(as_member, ChannelPermission::SendMessage),
+                "the control: an ordinary member writes in the channel"
+            );
+            let mut query = DatabasePermissionQuery::new(&db, &ordinary).server(&server);
+            let server_as_member = calculate_server_permissions(&mut query).await.into_raw();
+            assert!(can(server_as_member, ChannelPermission::UploadFiles));
+
+            for (name, user) in [
+                ("guest", &guest),
+                ("guest marked owner", &guest_owner),
+                ("guest marked staff", &guest_staff),
+            ] {
+                assert_eq!(
+                    channel_value(&db, user, &text).await,
+                    0,
+                    "{name} holds something in the channel"
+                );
+
+                let mut query = DatabasePermissionQuery::new(&db, user).server(&server);
+                assert!(query.is_server_closed_to_guests().await, "{name}");
+                assert_eq!(
+                    calculate_server_permissions(&mut query).await.into_raw(),
+                    0,
+                    "{name} holds something on the server"
+                );
+            }
+
+            // No server selected reads as closed.
+            let mut query = DatabasePermissionQuery::new(&db, &guest);
+            assert!(query.is_server_closed_to_guests().await);
+            assert_eq!(calculate_server_permissions(&mut query).await.into_raw(), 0);
+
+            // The owner turns guests on: the same guest is now an ordinary
+            // guest there, so it was the setting that kept it out.
+            db.update_server(
+                &server.id,
+                &PartialServer {
+                    allow_guests: Some(true),
+                    ..Default::default()
+                },
+                vec![],
+            )
+            .await
+            .unwrap();
+            let server = ids.server(&db, 40).await;
+            assert!(server.allow_guests);
+
+            assert_eq!(channel_value(&db, &guest, &text).await, as_member & *GUEST_MASK);
+            let mut query = DatabasePermissionQuery::new(&db, &guest).server(&server);
+            assert!(!query.is_server_closed_to_guests().await);
+            assert_eq!(
+                calculate_server_permissions(&mut query).await.into_raw(),
+                server_as_member & *GUEST_MASK
+            );
+        });
+    }
+
+    /// Fails if: a guest holds anything in a thread when the query was built
+    /// on the thread's parent and told which channel was meant, or anyone
+    /// else is then answered differently from the parent.
+    #[tokio::test]
+    async fn guest_gets_nothing_in_a_thread_asked_through_its_parent() {
+        database_test!(|db| async move {
+            let ids = load_fixture(&db, FIXTURE).await;
+            let guest = ids.user(&db, 2).await;
+            let ordinary = without_guest(&guest);
+            let thread = ids.channel(&db, 15).await;
+            let parent = thread.permission_target(&db).await.unwrap().into_owned();
+            assert!(
+                matches!(parent, Channel::TextChannel { .. }),
+                "a thread resolves to its text channel"
+            );
+
+            // The control: the parent alone answers for the parent, which
+            // is open to the guest.
+            assert!(can(
+                channel_value(&db, &guest, &parent).await,
+                ChannelPermission::SendMessage
+            ));
+
+            let mut query = DatabasePermissionQuery::new(&db, &guest)
+                .channel(&parent)
+                .asked_about(&thread);
+            assert_eq!(
+                calculate_channel_permissions(&mut query).await.into_raw(),
+                0,
+                "guest holds something in a thread asked through its parent"
+            );
+
+            // Selecting the thread first and its parent after is the same.
+            let mut query = DatabasePermissionQuery::new(&db, &guest)
+                .channel(&thread)
+                .channel(&parent);
+            assert_eq!(calculate_channel_permissions(&mut query).await.into_raw(), 0);
+
+            // Everyone else is answered by the parent, as before.
+            let through_parent = channel_value(&db, &ordinary, &parent).await;
+            assert!(can(through_parent, ChannelPermission::UploadFiles));
+            let mut query = DatabasePermissionQuery::new(&db, &ordinary)
+                .channel(&parent)
+                .asked_about(&thread);
+            assert_eq!(
+                calculate_channel_permissions(&mut query).await.into_raw(),
+                through_parent
+            );
         });
     }
 
@@ -921,8 +1122,9 @@ mod tests {
     }
 
     /// Fails if: a channel kind a guest must not enter reads as open, the
-    /// answer depends on the server having been loaded first, or a missing
-    /// channel or server reads as open.
+    /// answer depends on the server having been loaded first, a missing
+    /// channel or server reads as open, or a thread reads as open because
+    /// its parent was selected in its place.
     #[tokio::test]
     async fn closed_to_guests_covers_every_channel_kind() {
         database_test!(|db| async move {
@@ -944,6 +1146,32 @@ mod tests {
                 .server(&other_server);
             assert!(!query.is_channel_closed_to_guests().await);
 
+            // A thread asked through its parent. The parent alone is the
+            // open channel above; saying which channel was meant closes it,
+            // and so does having selected the thread first.
+            let thread = ids.channel(&db, 15).await;
+            let mut query = DatabasePermissionQuery::new(&db, &member)
+                .channel(&text)
+                .asked_about(&thread);
+            assert!(
+                query.is_channel_closed_to_guests().await,
+                "a thread asked through its parent reads as open to guests"
+            );
+
+            let mut query = DatabasePermissionQuery::new(&db, &member)
+                .channel(&thread)
+                .channel(&text);
+            assert!(
+                query.is_channel_closed_to_guests().await,
+                "selecting the parent after the thread reads as open to guests"
+            );
+
+            // Naming a channel that is not a thread changes nothing.
+            let mut query = DatabasePermissionQuery::new(&db, &member)
+                .channel(&text)
+                .asked_about(&text);
+            assert!(!query.is_channel_closed_to_guests().await);
+
             let mut query = DatabasePermissionQuery::new(&db, &member);
             assert!(
                 query.is_channel_closed_to_guests().await,
@@ -958,6 +1186,7 @@ mod tests {
                 ("forum post", 16),
                 ("channel whose server is gone", 17),
                 ("channel of a mature server", 21),
+                ("channel of a server that does not take guests", 41),
                 ("group", 30),
                 ("saved messages", 32),
             ] {

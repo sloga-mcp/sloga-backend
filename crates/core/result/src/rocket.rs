@@ -1,9 +1,10 @@
 use std::io::Cursor;
 
 use rocket::{
+    catcher::{BoxFuture, Handler},
     http::{ContentType, Status},
     response::{self, Responder},
-    Request, Response,
+    Catcher, Request, Response,
 };
 
 use crate::{Error, ErrorType};
@@ -227,6 +228,10 @@ impl<'r> Responder<'r, 'static> for Error {
             ErrorType::GuestsDisabled => Status::Forbidden,
             ErrorType::GuestNotAllowed => Status::Forbidden,
             ErrorType::GuestCallEncrypted => Status::Forbidden,
+            // A wrong code is a bad request, never a 401: the guest's
+            // session is still good
+            ErrorType::InvalidCode => Status::BadRequest,
+            ErrorType::GuestLimitReached => Status::TooManyRequests,
         };
 
         // The body no longer carries the location, so log it for server
@@ -245,6 +250,56 @@ impl<'r> Responder<'r, 'static> for Error {
             .status(status)
             .ok()
     }
+}
+
+/// A guest refusal made by a request guard, kept on the request so the 403
+/// catcher can answer with it
+///
+/// Private on purpose. Reading it seeds the request's cache (with nothing,
+/// when no guard got there first), so only the catcher, which runs last,
+/// may read it.
+struct GuardRefusal(Option<Error>);
+
+/// Called by a request guard right before it refuses.
+///
+/// Rocket answers a failed guard with its own error page, so the client
+/// never sees the guard's error. A guest refusal (`GuestsDisabled` or
+/// `GuestNotAllowed`) is kept here, and `guard_refusal_catcher` answers with
+/// it. Any other error is not kept. The first refusal kept for a request
+/// stays, whatever is noted after it.
+pub fn note_guard_refusal(request: &Request<'_>, error: &Error) {
+    if matches!(
+        error.error_type,
+        ErrorType::GuestsDisabled | ErrorType::GuestNotAllowed
+    ) {
+        let _ = request.local_cache(|| GuardRefusal(Some(error.clone())));
+    }
+}
+
+fn guard_refusal_handler<'r>(status: Status, request: &'r Request<'_>) -> BoxFuture<'r> {
+    Box::pin(async move {
+        let noted = request.local_cache(|| GuardRefusal(None)).0.clone();
+        match noted {
+            Some(error) => error.respond_to(request),
+            None => {
+                // What Rocket answers when no catcher is registered
+                let fallback = Catcher::default();
+                fallback.handler.handle(status, request).await
+            }
+        }
+    })
+}
+
+/// The 403 catcher: a guest refusal a guard noted is answered with the usual
+/// JSON error body (`{"type": ...}`); any other 403 Rocket raises gets
+/// Rocket's own body, as if no catcher were registered. A route that answers
+/// 403 itself never comes through a catcher, so its body is untouched.
+///
+/// Registered once, at the root: `.register("/", vec![guard_refusal_catcher()])`.
+pub fn guard_refusal_catcher() -> Catcher {
+    let mut catcher = Catcher::new(403, guard_refusal_handler);
+    catcher.name = Some("guard_refusal".into());
+    catcher
 }
 
 #[cfg(test)]
@@ -717,5 +772,258 @@ mod tests {
         let body = response.body_mut().to_string().await.expect("body");
         let body: serde_json::Value = serde_json::from_str(&body).expect("JSON body");
         assert_eq!(body, serde_json::json!({ "type": "GuestNotAllowed" }));
+    }
+
+    /// A wrong upgrade code is a 400 and a reached guest cap is a 429.
+    /// Neither is a 401 (a 401 signs the client out); `axum.rs` pins the
+    /// same table
+    #[test]
+    fn guest_lifecycle_error_statuses() {
+        let client = Client::untracked(rocket::build()).unwrap();
+        let request = client.get("/");
+
+        let cases: [(Error, u16); 2] = [
+            (create_error!(InvalidCode), 400),
+            (create_error!(GuestLimitReached), 429),
+        ];
+
+        for (error, code) in cases {
+            let name = format!("{:?}", error.error_type);
+            let response = error.respond_to(request.inner()).unwrap();
+            assert_eq!(response.status().code, code, "{name}");
+        }
+    }
+
+    /// Both bodies are the type alone; `axum.rs` pins the same answer
+    #[rocket::async_test]
+    async fn guest_lifecycle_errors_have_type_only_bodies() {
+        let client = AsyncClient::untracked(rocket::build())
+            .await
+            .expect("local rocket client");
+
+        for (error, name) in [
+            (create_error!(InvalidCode), "InvalidCode"),
+            (create_error!(GuestLimitReached), "GuestLimitReached"),
+        ] {
+            let request = client.get("/");
+            let mut response = error.respond_to(request.inner()).expect("error responder");
+            assert_eq!(response.content_type(), Some(ContentType::JSON), "{name}");
+
+            let body = response.body_mut().to_string().await.expect("body");
+            let body: serde_json::Value = serde_json::from_str(&body).expect("JSON body");
+            assert_eq!(body, serde_json::json!({ "type": name }));
+        }
+    }
+}
+
+// The 403 catcher, on a small Rocket of its own: guards that refuse with and
+// without noting, with the catcher registered and without it.
+#[cfg(test)]
+mod guard_refusal_tests {
+    use rocket::{
+        http::{Accept, ContentType, Status},
+        local::blocking::Client,
+        request::{FromRequest, Outcome},
+        Request,
+    };
+
+    use super::{guard_refusal_catcher, note_guard_refusal};
+    use crate::{create_error, Error};
+
+    /// A guard that notes each of `$noted` in turn, then refuses with
+    /// `$status` and `$error`
+    macro_rules! refusing_guard {
+        ($name:ident, $status:expr, [$($noted:ident),*], $error:ident) => {
+            // Never built: the guard always refuses
+            #[allow(dead_code)]
+            struct $name;
+
+            #[rocket::async_trait]
+            impl<'r> FromRequest<'r> for $name {
+                type Error = Error;
+
+                async fn from_request(request: &'r Request<'_>) -> Outcome<Self, Self::Error> {
+                    let _ = request;
+                    $( note_guard_refusal(request, &create_error!($noted)); )*
+                    Outcome::Error(($status, create_error!($error)))
+                }
+            }
+        };
+    }
+
+    refusing_guard!(NotesGuest, Status::Forbidden, [GuestNotAllowed], GuestNotAllowed);
+    refusing_guard!(NotesDisabled, Status::Forbidden, [GuestsDisabled], GuestsDisabled);
+    refusing_guard!(NotesNothing, Status::Forbidden, [], NotPrivileged);
+    refusing_guard!(NotesAnother, Status::Forbidden, [InvalidSession], InvalidSession);
+    refusing_guard!(
+        NotesTwice,
+        Status::Forbidden,
+        [GuestsDisabled, GuestNotAllowed],
+        GuestNotAllowed
+    );
+    refusing_guard!(
+        NotesThenUnauthorized,
+        Status::Unauthorized,
+        [GuestNotAllowed],
+        InvalidSession
+    );
+
+    #[rocket::get("/guest")]
+    fn guest(_guard: NotesGuest) -> &'static str {
+        "in"
+    }
+
+    #[rocket::get("/disabled")]
+    fn disabled(_guard: NotesDisabled) -> &'static str {
+        "in"
+    }
+
+    #[rocket::get("/unnoted")]
+    fn unnoted(_guard: NotesNothing) -> &'static str {
+        "in"
+    }
+
+    #[rocket::get("/another")]
+    fn another(_guard: NotesAnother) -> &'static str {
+        "in"
+    }
+
+    #[rocket::get("/twice")]
+    fn twice(_guard: NotesTwice) -> &'static str {
+        "in"
+    }
+
+    #[rocket::get("/unauthorized")]
+    fn unauthorized(_guard: NotesThenUnauthorized) -> &'static str {
+        "in"
+    }
+
+    /// The guard notes a guest refusal, the route runs anyway (the guard is
+    /// optional) and answers 403 itself
+    #[rocket::get("/own")]
+    fn own(_guard: Option<NotesGuest>) -> Result<(), Error> {
+        Err(create_error!(MissingPermission {
+            permission: "ViewChannel".to_string(),
+        }))
+    }
+
+    fn mounted() -> rocket::Rocket<rocket::Build> {
+        rocket::build().mount(
+            "/",
+            rocket::routes![guest, disabled, unnoted, another, twice, unauthorized, own],
+        )
+    }
+
+    fn with_catcher() -> Client {
+        Client::untracked(mounted().register("/", vec![guard_refusal_catcher()]))
+            .expect("a rocket with the catcher")
+    }
+
+    fn without_catcher() -> Client {
+        Client::untracked(mounted()).expect("a rocket without the catcher")
+    }
+
+    /// Status, content type and body of a GET, asking for JSON or for nothing
+    fn get(
+        client: &Client,
+        path: &'static str,
+        json: bool,
+    ) -> (Status, Option<ContentType>, String) {
+        let mut request = client.get(path);
+        if json {
+            request = request.header(Accept::JSON);
+        }
+
+        let response = request.dispatch();
+        (
+            response.status(),
+            response.content_type(),
+            response.into_string().unwrap_or_default(),
+        )
+    }
+
+    fn json(body: &str) -> serde_json::Value {
+        serde_json::from_str(body).expect("JSON body")
+    }
+
+    /// Fails if: the catcher is not registered, the guard's note is lost, or
+    /// the answer depends on the `Accept` header
+    #[test]
+    fn a_noted_guest_refusal_is_answered_with_its_type() {
+        let client = with_catcher();
+
+        for (path, name) in [("/guest", "GuestNotAllowed"), ("/disabled", "GuestsDisabled")] {
+            for asks_json in [false, true] {
+                let (status, content_type, body) = get(&client, path, asks_json);
+                assert_eq!(status, Status::Forbidden, "{path}");
+                assert_eq!(content_type, Some(ContentType::JSON), "{path}");
+                assert_eq!(json(&body), serde_json::json!({ "type": name }), "{path}");
+            }
+        }
+
+        // The control: without the catcher the same refusal is Rocket's own
+        // body, which names no type
+        let (status, _, body) = get(&without_catcher(), "/guest", true);
+        assert_eq!(status, Status::Forbidden);
+        assert!(json(&body).get("type").is_none(), "{body}");
+    }
+
+    /// Fails if: a 403 that no guard noted, or one noted with an error that
+    /// is not a guest refusal, differs by a byte from what Rocket answers
+    /// with no catcher registered
+    #[test]
+    fn an_unnoted_403_keeps_rockets_own_answer() {
+        let with = with_catcher();
+        let without = without_catcher();
+
+        for path in ["/unnoted", "/another"] {
+            for asks_json in [false, true] {
+                let answer = get(&with, path, asks_json);
+                assert_eq!(answer.0, Status::Forbidden, "{path}");
+                assert!(!answer.2.is_empty(), "{path}");
+                assert!(!answer.2.contains("\"type\""), "{path}: {}", answer.2);
+                assert_eq!(answer, get(&without, path, asks_json), "{path}");
+            }
+        }
+    }
+
+    /// Fails if: a route's own 403 is replaced by the noted guest refusal
+    #[test]
+    fn a_route_answering_403_itself_keeps_its_body() {
+        for client in [with_catcher(), without_catcher()] {
+            let (status, content_type, body) = get(&client, "/own", true);
+            assert_eq!(status, Status::Forbidden);
+            assert_eq!(content_type, Some(ContentType::JSON));
+            assert_eq!(
+                json(&body),
+                serde_json::json!({ "type": "MissingPermission", "permission": "ViewChannel" })
+            );
+        }
+    }
+
+    #[test]
+    fn the_first_noted_refusal_stays() {
+        let (status, _, body) = get(&with_catcher(), "/twice", true);
+        assert_eq!(status, Status::Forbidden);
+        assert_eq!(json(&body), serde_json::json!({ "type": "GuestsDisabled" }));
+    }
+
+    /// Fails if: a noted refusal changes the answer of a status other than
+    /// 403 (an expired guest's 401 has to read as a dead session)
+    #[test]
+    fn a_noted_refusal_leaves_other_statuses_alone() {
+        let with = with_catcher();
+        let without = without_catcher();
+
+        for asks_json in [false, true] {
+            let answer = get(&with, "/unauthorized", asks_json);
+            assert_eq!(answer.0, Status::Unauthorized);
+            assert_eq!(answer, get(&without, "/unauthorized", asks_json));
+
+            // A path with no route is still Rocket's 404
+            let answer = get(&with, "/nowhere", asks_json);
+            assert_eq!(answer.0, Status::NotFound);
+            assert_eq!(answer, get(&without, "/nowhere", asks_json));
+        }
     }
 }

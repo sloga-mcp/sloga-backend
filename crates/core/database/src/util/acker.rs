@@ -154,12 +154,20 @@ pub(crate) async fn server_ack_targets(
 /// threads are uncapped, and acking each one would write a permanent unread
 /// row per post. Of those candidates, only the ones still unread are acked
 /// (see [`thread_is_unread`]).
+///
+/// A guest gets none. Guests are kept out of threads and forum posts
+/// whatever the parent allows, and no permission query is built here that
+/// could say so, so the rule is applied to the user directly.
 async fn thread_ack_targets(
     user: &User,
     server: &Server,
     db: &Database,
     visible_parents: &HashSet<String>,
 ) -> Result<Vec<(String, String)>> {
+    if user.is_guest() {
+        return Ok(vec![]);
+    }
+
     if visible_parents.is_empty() {
         return Ok(vec![]);
     }
@@ -250,7 +258,9 @@ fn thread_is_unread(row: Option<&ChannelUnread>, last_message_id: &str) -> bool 
 mod tests {
     use std::collections::HashSet;
 
-    use crate::{fixture, Channel, ChannelCompositeKey, ChannelUnread, Database};
+    use iso8601_timestamp::{Duration, Timestamp};
+
+    use crate::{fixture, Channel, ChannelCompositeKey, ChannelUnread, Database, GuestInfo, User};
 
     use super::{server_ack_targets, thread_is_unread};
 
@@ -628,6 +638,90 @@ mod tests {
                 "NP: P1 listed twice must be a target exactly once; targets: {targets:?}"
             );
             assert_exact(&targets, &[(P1, MSG_P1)], &[(T1, MSG_T1)], "NP");
+        });
+    }
+
+    /// Fails if: a guest's server-wide mark-as-read acks a thread (one it
+    /// joined, or one it has an unread row for), the guest loses the
+    /// top-level channel it can see, a guest is acked anything in a server
+    /// that does not take guests, or the same account without the guest
+    /// marker stops getting its threads.
+    #[tokio::test]
+    async fn server_ack_targets_gives_a_guest_no_threads() {
+        database_test!(|db| async move {
+            fixture!(db, "server_with_roles",
+                user user 2
+                server server 4);
+
+            #[allow(clippy::disallowed_methods)]
+            {
+                for channel in [
+                    text_channel(P1, &server.id, Some(MSG_P1)),
+                    // Joined, unread.
+                    thread(T1, &server.id, P1, Some(MSG_T1), false, false),
+                    // Not joined, with a row behind the newest message.
+                    thread(T3, &server.id, P1, Some(MSG_T3), false, false),
+                ] {
+                    db.insert_channel(&channel).await.unwrap();
+                }
+                db.join_thread_if_absent(T1, &user.id).await.unwrap();
+                db.acknowledge_message(T3, &user.id, MSG_OLD).await.unwrap();
+            }
+
+            let mut server = server;
+            server.channels = vec![P1.to_string()];
+            server.allow_guests = true;
+
+            // The same account, so the same member row, joined thread and
+            // unread row, with the guest marker on.
+            let guest = User {
+                guest: Some(GuestInfo {
+                    expires_at: Timestamp::now_utc() + Duration::days(1),
+                    server: server.id.clone(),
+                    upgrading: None,
+                }),
+                ..user.clone()
+            };
+            assert!(guest.is_guest() && !user.is_guest());
+
+            // The control: without the marker both threads are acked.
+            let targets = server_ack_targets(&user, &server, &db)
+                .await
+                .expect("server_ack_targets must succeed for the member");
+            assert_exact(
+                &targets,
+                &[(P1, MSG_P1)],
+                &[(T1, MSG_T1), (T3, MSG_T3)],
+                "the member",
+            );
+
+            let targets = server_ack_targets(&guest, &server, &db)
+                .await
+                .expect("server_ack_targets must succeed for the guest");
+            assert_absent(&targets, T1, "a guest is acked a thread it joined");
+            assert_absent(&targets, T3, "a guest is acked a thread it has a row for");
+            assert_exact(&targets, &[(P1, MSG_P1)], &[], "the guest");
+
+            // A server that does not take guests: nothing at all for the
+            // guest, and the member is not affected.
+            server.allow_guests = false;
+            let targets = server_ack_targets(&guest, &server, &db)
+                .await
+                .expect("server_ack_targets must succeed for the guest");
+            assert!(
+                targets.is_empty(),
+                "a guest is acked in a server without guests: {targets:?}"
+            );
+
+            let targets = server_ack_targets(&user, &server, &db)
+                .await
+                .expect("server_ack_targets must succeed for the member");
+            assert_exact(
+                &targets,
+                &[(P1, MSG_P1)],
+                &[(T1, MSG_T1), (T3, MSG_T3)],
+                "the member, guests off",
+            );
         });
     }
 

@@ -120,6 +120,11 @@ auto_derived_partial!(
         /// channel; absent = no auto-move
         #[cfg_attr(feature = "serde", serde(skip_serializing_if = "Option::is_none"))]
         pub afk_timeout: Option<u32>,
+
+        /// Id of the voice channel a guest is taken to on arrival; absent =
+        /// none chosen
+        #[cfg_attr(feature = "serde", serde(skip_serializing_if = "Option::is_none"))]
+        pub guest_voice_channel: Option<String>,
     },
     "PartialServer"
 );
@@ -166,6 +171,7 @@ auto_derived!(
         VoiceRegion,
         AfkChannel,
         AfkTimeout,
+        GuestVoiceChannel,
     }
 
     /// Optional fields on server object
@@ -316,6 +322,10 @@ auto_derived!(
         /// channel. Remove `AfkTimeout` to disable the auto-move.
         pub afk_timeout: Option<u32>,
 
+        /// Id of the voice channel to take guests to on arrival.
+        /// Remove `GuestVoiceChannel` to clear it.
+        pub guest_voice_channel: Option<String>,
+
         /// User id of the new owner
         pub owner: Option<String>,
 
@@ -370,3 +380,73 @@ auto_derived!(
         pub ranks: Vec<String>,
     }
 );
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn server_json() -> serde_json::Value {
+        json!({
+            "_id": "01GUESTSERVER",
+            "owner": "01OWNER",
+            "name": "Server",
+            "channels": [],
+            "default_permissions": 0
+        })
+    }
+
+    #[test]
+    fn server_without_a_guest_voice_channel_has_no_key() {
+        let server: Server = serde_json::from_value(server_json()).expect("`Server`");
+        assert_eq!(server.guest_voice_channel, None);
+
+        let value = serde_json::to_value(&server).expect("`Value`");
+        assert!(value.get("guest_voice_channel").is_none());
+
+        let partial = serde_json::to_value(PartialServer::default()).expect("`Value`");
+        assert!(partial.get("guest_voice_channel").is_none());
+    }
+
+    #[test]
+    fn guest_voice_channel_round_trips() {
+        let mut input = server_json();
+        input["guest_voice_channel"] = json!("01VOICE");
+
+        let server: Server = serde_json::from_value(input).expect("`Server`");
+        assert_eq!(server.guest_voice_channel.as_deref(), Some("01VOICE"));
+
+        let value = serde_json::to_value(&server).expect("`Value`");
+        assert_eq!(value["guest_voice_channel"], "01VOICE");
+
+        let partial = PartialServer {
+            guest_voice_channel: Some("01VOICE".to_string()),
+            ..Default::default()
+        };
+        assert_eq!(
+            serde_json::to_value(&partial).expect("`Value`"),
+            json!({ "guest_voice_channel": "01VOICE" })
+        );
+    }
+
+    /// Set by the field, cleared by name in `remove`
+    #[test]
+    fn edit_payload_sets_and_clears_the_guest_voice_channel() {
+        let set: DataEditServer =
+            serde_json::from_value(json!({ "guest_voice_channel": "01VOICE" }))
+                .expect("`DataEditServer`");
+        assert_eq!(set.guest_voice_channel.as_deref(), Some("01VOICE"));
+        assert!(set.remove.is_empty());
+
+        let clear: DataEditServer =
+            serde_json::from_value(json!({ "remove": ["GuestVoiceChannel"] }))
+                .expect("`DataEditServer`");
+        assert_eq!(clear.guest_voice_channel, None);
+        assert_eq!(clear.remove, vec![FieldsServer::GuestVoiceChannel]);
+
+        assert_eq!(
+            serde_json::to_value(FieldsServer::GuestVoiceChannel).expect("`Value`"),
+            json!("GuestVoiceChannel")
+        );
+    }
+}

@@ -1004,6 +1004,14 @@ per_ip_hour = 3            # guests one network address may create per hour
 site_hour = 200            # guests created site-wide per hour
 site_day = 1000            # guests created site-wide per day
 per_server_alive = 50      # guests alive in one server at a time
+# Rollback switch, read by crond only (REVOLT__FEATURES__GUESTS__PURGE_ALL).
+# While true the guest purge removes EVERY guest account, expired or not,
+# whatever enabled says. It is for emptying an instance of guests before
+# rolling back to a build without guest access: set enabled = false and
+# restart everything, set purge_all = true and restart crond, wait until no
+# guest account and no guest session is left, roll back, then set it back to
+# false. Never leave it true.
+purge_all = false
 
 [features.limits.guest]
 # Limits imposed on guest accounts (see [features.guests] above), a third

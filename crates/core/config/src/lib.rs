@@ -2964,6 +2964,12 @@ pub struct FeaturesGuests {
     pub site_day: u32,
     /// Guests alive in one server at a time
     pub per_server_alive: u32,
+    /// Rollback switch, read by crond's guest purge: while true every guest
+    /// account is removed, expired or not. It stays false except to empty
+    /// an instance of guests before rolling back to a build without guest
+    /// access, and goes back to false afterwards. It does not depend on
+    /// `enabled`
+    pub purge_all: bool,
 }
 
 impl Default for FeaturesGuests {
@@ -2976,6 +2982,7 @@ impl Default for FeaturesGuests {
             site_hour: 200,
             site_day: 1000,
             per_server_alive: 50,
+            purge_all: false,
         }
     }
 }
@@ -7952,6 +7959,7 @@ mod guests_config_tests {
         assert_eq!(guests.site_hour, 200);
         assert_eq!(guests.site_day, 1000);
         assert_eq!(guests.per_server_alive, 50);
+        assert!(!guests.purge_all);
     }
 
     fn assert_defaults(guests: &FeaturesGuests) {
@@ -8031,6 +8039,7 @@ mod guests_config_tests {
                     "site_hour = 20\n",
                     "site_day = 100\n",
                     "per_server_alive = 5\n",
+                    "purge_all = true\n",
                 ),
             ],
             &[],
@@ -8044,6 +8053,7 @@ mod guests_config_tests {
         assert_eq!(guests.site_hour, 20);
         assert_eq!(guests.site_day, 100);
         assert_eq!(guests.per_server_alive, 5);
+        assert!(guests.purge_all);
     }
 
     /// The documented environment form (double underscores), on the embedded
@@ -8060,6 +8070,7 @@ mod guests_config_tests {
                 ("REVOLT__FEATURES__GUESTS__SITE_HOUR", "20"),
                 ("REVOLT__FEATURES__GUESTS__SITE_DAY", "100"),
                 ("REVOLT__FEATURES__GUESTS__PER_SERVER_ALIVE", "5"),
+                ("REVOLT__FEATURES__GUESTS__PURGE_ALL", "true"),
             ],
         )
         .features
@@ -8071,6 +8082,7 @@ mod guests_config_tests {
         assert_eq!(guests.site_hour, 20);
         assert_eq!(guests.site_day, 100);
         assert_eq!(guests.per_server_alive, 5);
+        assert!(guests.purge_all);
 
         // One variable on a config without the table
         let without_table = embedded_without_the_table();
@@ -8082,6 +8094,62 @@ mod guests_config_tests {
         .guests;
         assert!(guests.enabled);
         assert_defaults_except_enabled(&guests);
+    }
+
+    /// The purge switch ships off, in the code default and in the embedded
+    /// table alike, and neither switch moves the other: the purge can run
+    /// with guest access off (the rollback order), and turning guest access
+    /// on never starts one
+    #[test]
+    fn purge_all_is_off_unless_set_and_does_not_follow_enabled() {
+        assert!(!FeaturesGuests::default().purge_all);
+        assert!(!build(&[EMBEDDED], &[]).features.guests.purge_all);
+        assert!(
+            EMBEDDED.contains("\npurge_all = false"),
+            "the embedded table names the key, set to false"
+        );
+
+        // Set on its own: guest access stays off, the other defaults stay
+        let guests = build(&[EMBEDDED, "[features.guests]\npurge_all = true\n"], &[])
+            .features
+            .guests;
+        assert!(guests.purge_all);
+        assert!(!guests.enabled);
+        assert!(guests.require_captcha);
+        assert_eq!(guests.lifetime_days, 7);
+
+        // The same on a config without the table (code defaults underneath)
+        let without_table = embedded_without_the_table();
+        let guests = build(
+            &[
+                without_table.as_str(),
+                "[features.guests]\npurge_all = true\n",
+            ],
+            &[],
+        )
+        .features
+        .guests;
+        assert!(guests.purge_all);
+        assert!(!guests.enabled);
+        assert!(guests.require_captcha);
+        assert_eq!(guests.per_server_alive, 50);
+
+        // And by the environment alone
+        let guests = build(
+            &[without_table.as_str()],
+            &[("REVOLT__FEATURES__GUESTS__PURGE_ALL", "true")],
+        )
+        .features
+        .guests;
+        assert!(guests.purge_all);
+        assert!(!guests.enabled);
+
+        // Guest access on leaves the purge off
+        let guests = build(&[EMBEDDED, "[features.guests]\nenabled = true\n"], &[])
+            .features
+            .guests;
+        assert!(guests.enabled);
+        assert!(!guests.purge_all);
     }
 
     /// The single-underscore form is dropped without a warning, so it

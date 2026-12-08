@@ -16,6 +16,9 @@ extern crate utoipa;
 #[cfg(feature = "rocket")]
 pub mod rocket;
 
+#[cfg(feature = "rocket")]
+pub use crate::rocket::{guard_refusal_catcher, note_guard_refusal};
+
 #[cfg(feature = "axum")]
 pub mod axum;
 
@@ -547,6 +550,15 @@ pub enum ErrorType {
     GuestNotAllowed,
     /// A guest tried to join a call that requires end-to-end encryption
     GuestCallEncrypted,
+    /// The mailed code that turns a guest into a full account was wrong,
+    /// expired, already used or out of tries, or the address was taken in
+    /// the meantime. One answer for all of them: the client asks for a new
+    /// code
+    InvalidCode,
+    /// A guest cap was reached: guests created from one network or
+    /// site-wide, guests alive in one server, or upgrade mails for one
+    /// guest or network. Which cap is not said
+    GuestLimitReached,
 }
 
 #[macro_export]
@@ -1039,6 +1051,25 @@ mod tests {
             (create_error!(GuestsDisabled), "GuestsDisabled"),
             (create_error!(GuestNotAllowed), "GuestNotAllowed"),
             (create_error!(GuestCallEncrypted), "GuestCallEncrypted"),
+        ];
+
+        for (error, name) in cases {
+            let value = serde_json::to_value(&error).unwrap();
+            assert_eq!(value, serde_json::json!({ "type": name }));
+
+            let decoded = serde_json::from_value::<crate::Error>(value).unwrap();
+            assert_eq!(format!("{:?}", decoded.error_type), name);
+        }
+    }
+
+    /// The types the client keys its guest sign-up and upgrade notices on;
+    /// neither carries a field
+    #[cfg(feature = "serde")]
+    #[test]
+    fn guest_lifecycle_errors_serialize_by_name() {
+        let cases = [
+            (create_error!(InvalidCode), "InvalidCode"),
+            (create_error!(GuestLimitReached), "GuestLimitReached"),
         ];
 
         for (error, name) in cases {

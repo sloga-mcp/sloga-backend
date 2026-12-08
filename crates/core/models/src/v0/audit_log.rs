@@ -132,6 +132,12 @@ auto_derived!(
         /// once the wipe is done, empty when it is requested. Only returned
         /// to readers who can view `channel`
         ChannelHistoryWipe,
+        /// A guest account was removed from the server, with what it had
+        /// posted. `target` = the guest's user id; `actor` = the moderator,
+        /// absent when nobody removed it (it left or expired); `changes` =
+        /// the cause and the names the guest went by; `count` = how many of
+        /// its messages were deleted
+        GuestRemove,
         /// An action this build does not know
         #[cfg_attr(feature = "serde", serde(other))]
         Unknown,
@@ -158,3 +164,32 @@ auto_derived!(
         pub users: Vec<User>,
     }
 );
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn guest_remove_goes_by_its_snake_case_name() {
+        assert_eq!(
+            serde_json::to_value(AuditLogAction::GuestRemove).expect("`Value`"),
+            json!("guest_remove")
+        );
+        assert_eq!(
+            serde_json::from_value::<AuditLogAction>(json!("guest_remove"))
+                .expect("`AuditLogAction`"),
+            AuditLogAction::GuestRemove
+        );
+
+        // Anything else is still an action this build does not know
+        for unknown in ["GuestRemove", "guest_removed", "guest"] {
+            assert_eq!(
+                serde_json::from_value::<AuditLogAction>(json!(unknown))
+                    .expect("`AuditLogAction`"),
+                AuditLogAction::Unknown,
+                "{unknown}"
+            );
+        }
+    }
+}

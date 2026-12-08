@@ -16,8 +16,10 @@
 //!   strangers instead of `dm_dupe_threshold` (see
 //!   [`observe_dm_message`](crate::util::antispam::observe_dm_message)), and
 //!   it cannot attach a note to a friend request to someone it shares no
-//!   server or group with. The age is read from the user id (a ULID), so an
-//!   old account costs no read; an id that is not a ULID counts as new.
+//!   server or group with. The age is counted from `User::counted_from_ms`:
+//!   the upgrade for a former guest, else the time in the user id (a ULID).
+//!   Either way an old account costs no read; a user with neither counts as
+//!   new.
 //! - The welcome server (`[features] welcome_server`): an account without a
 //!   confirmed email cannot join it ([`welcome_join_allowed`], refused with
 //!   `EmailRequired { action: "join_server" }`) and is joined to it once it
@@ -33,13 +35,15 @@
 //! `GuestNotAllowed` (not `EmailRequired`: adding an email is not what a
 //! guest is missing) and [`join_welcome_after_email`] does nothing for it.
 //! `Member::create` refuses the same join for every caller; the checks here
-//! are a second layer in front of it. Once a guest has upgraded to a full
-//! account the guest marker is gone and it is treated as any other account,
-//! welcome server included.
+//! are a second layer in front of it. A guest that is being upgraded still
+//! carries the guest marker until the upgrade has finished, so all of this
+//! holds for it too. Once a guest has upgraded to a full account the guest
+//! marker is gone and it is treated as any other account, welcome server
+//! included; its age then counts from the upgrade, so it starts out as a
+//! new account however old its id is.
 
 use revolt_config::config;
 use revolt_result::{ErrorType, Result};
-use ulid::Ulid;
 
 use crate::{Database, Member, User};
 
@@ -48,17 +52,21 @@ const DAY_MS: i64 = 86_400_000;
 /// The `action` of the `EmailRequired` refusal from [`welcome_join_allowed`]
 const ACTION_JOIN_SERVER: &str = "join_server";
 
-/// Whether `user_id` was created less than `days` days before `now_ms`, read
-/// from the time in the id. `days == 0` is always false (the rule is off). An
-/// id that is not a ULID counts as new.
-pub fn within_guard_days(user_id: &str, days: u32, now_ms: i64) -> bool {
+/// Whether `user` started to count as an account less than `days` days
+/// before `now_ms`. The start is [`User::counted_from_ms`]: the upgrade for a
+/// former guest, else the time in its id, so an account upgraded from an old
+/// guest id is new. `days == 0` is always false (the rule is off). A user
+/// with neither (an id that is not a ULID) counts as new.
+///
+/// Takes the user, not its id: the id alone cannot tell a former guest's age.
+pub fn within_guard_days(user: &User, days: u32, now_ms: i64) -> bool {
     if days == 0 {
         return false;
     }
 
-    match Ulid::from_string(user_id) {
-        Ok(id) => (id.timestamp_ms() as i64) > now_ms.saturating_sub(i64::from(days) * DAY_MS),
-        Err(_) => true,
+    match user.counted_from_ms() {
+        Some(from_ms) => from_ms > now_ms.saturating_sub(i64::from(days) * DAY_MS),
+        None => true,
     }
 }
 
@@ -98,7 +106,7 @@ pub async fn is_guarded_new_account(db: &Database, user: &User, now_ms: i64) -> 
     }
 
     let days = config().await.features.passkeys.noemail_guard_days();
-    if !within_guard_days(&user.id, days, now_ms) {
+    if !within_guard_days(user, days, now_ms) {
         return Ok(false);
     }
 
@@ -163,6 +171,10 @@ async fn welcome_join_check(
 /// join. A guest that has upgraded to a full account no longer carries the
 /// guest marker, so the call made at the end of the upgrade joins it like
 /// any other account.
+///
+/// A guest that is still being upgraded carries the marker and is left out
+/// like any other guest. The upgrade therefore has to pass the user it read
+/// again after the marker was removed, never the one it started with.
 pub async fn join_welcome_after_email(db: &Database, user: &User) {
     let welcome = config().await.features.welcome_server;
     join_welcome(db, user, welcome).await
@@ -219,6 +231,7 @@ async fn join_welcome(db: &Database, user: &User, welcome: Option<String>) {
 #[cfg(test)]
 mod tests {
     use iso8601_timestamp::{Duration, Timestamp};
+    use ulid::Ulid;
 
     use super::*;
     use crate::{Account, BotInformation, EmailVerification, GuestInfo, Server};
@@ -242,6 +255,21 @@ mod tests {
             id,
             ..Default::default()
         }
+    }
+
+    /// A user whose id is `id`, with nothing else that tells its age
+    fn with_id(id: &str) -> User {
+        User {
+            id: id.to_string(),
+            ..human()
+        }
+    }
+
+    /// The moment `ms` milliseconds after the unix epoch
+    fn at_ms(ms: i64) -> Timestamp {
+        Timestamp::UNIX_EPOCH
+            .checked_add(Duration::milliseconds(ms))
+            .unwrap()
     }
 
     /// An account for `user_id` with a verified email address
@@ -273,9 +301,21 @@ mod tests {
                     .checked_add(Duration::days(7))
                     .unwrap(),
                 server: server_id.to_string(),
+                upgrading: None,
             }),
             ..human()
         }
+    }
+
+    /// A live guest of `server_id` that is being turned into a full account:
+    /// the upgrade has claimed it and the guest marker is still there
+    fn guest_mid_upgrade(server_id: &str) -> User {
+        let mut user = guest_of(server_id);
+        if let Some(guest) = user.guest.as_mut() {
+            guest.upgrading = Some(Timestamp::now_utc());
+        }
+        assert!(user.is_guest() && user.guest_upgrading());
+        user
     }
 
     /// A stored server with id `id`, no channels and no members
@@ -298,27 +338,115 @@ mod tests {
     #[test]
     fn within_guard_days_reads_the_age_from_the_id() {
         let now = now_ms();
+        let aged = |age_ms: i64| with_id(&id_aged(now, age_ms));
 
-        assert!(within_guard_days(&id_aged(now, 0), 7, now), "brand new");
-        assert!(within_guard_days(&id_aged(now, DAY_MS), 7, now), "a day old");
+        assert!(within_guard_days(&aged(0), 7, now), "brand new");
+        assert!(within_guard_days(&aged(DAY_MS), 7, now), "a day old");
         assert!(
-            within_guard_days(&id_aged(now, 7 * DAY_MS - 1), 7, now),
+            within_guard_days(&aged(7 * DAY_MS - 1), 7, now),
             "just under seven days"
         );
         assert!(
-            !within_guard_days(&id_aged(now, 7 * DAY_MS), 7, now),
+            !within_guard_days(&aged(7 * DAY_MS), 7, now),
             "exactly seven days is past the guard"
         );
-        assert!(!within_guard_days(&id_aged(now, 8 * DAY_MS), 7, now), "eight days");
-        assert!(!within_guard_days(&id_aged(now, 400 * DAY_MS), 365, now));
+        assert!(!within_guard_days(&aged(8 * DAY_MS), 7, now), "eight days");
+        assert!(!within_guard_days(&aged(400 * DAY_MS), 365, now));
 
         // 0 days: off, even for a brand-new or unreadable id
-        assert!(!within_guard_days(&id_aged(now, 0), 0, now));
-        assert!(!within_guard_days("not-a-ulid", 0, now));
+        assert!(!within_guard_days(&aged(0), 0, now));
+        assert!(!within_guard_days(&with_id("not-a-ulid"), 0, now));
 
         // Not a ULID: new
-        assert!(within_guard_days("not-a-ulid", 7, now));
-        assert!(within_guard_days("", 7, now));
+        assert!(within_guard_days(&with_id("not-a-ulid"), 7, now));
+        assert!(within_guard_days(&with_id(""), 7, now));
+    }
+
+    /// Fails if: an account upgraded from a guest is aged by its id instead
+    /// of by its upgrade (an old guest id would then skip the guard), an
+    /// upgrade long ago still counts as new, the boundary moves, or
+    /// `days == 0` no longer switches the rule off for it.
+    #[test]
+    fn within_guard_days_counts_a_former_guest_from_its_upgrade() {
+        let now = now_ms();
+        let old_id = id_aged(now, 400 * DAY_MS);
+        let upgraded = |age_ms: i64| User {
+            upgraded_at: Some(at_ms(now - age_ms)),
+            ..with_id(&old_id)
+        };
+
+        assert!(
+            !within_guard_days(&with_id(&old_id), 7, now),
+            "the control: the same id without an upgrade is old"
+        );
+
+        assert!(within_guard_days(&upgraded(0), 7, now), "upgraded just now");
+        assert!(within_guard_days(&upgraded(DAY_MS), 7, now), "upgraded a day ago");
+        assert!(
+            within_guard_days(&upgraded(7 * DAY_MS - 1), 7, now),
+            "upgraded just under seven days ago"
+        );
+        assert!(
+            !within_guard_days(&upgraded(7 * DAY_MS), 7, now),
+            "exactly seven days is past the guard"
+        );
+        assert!(
+            !within_guard_days(&upgraded(30 * DAY_MS), 7, now),
+            "upgraded long ago"
+        );
+
+        // 0 days: off
+        assert!(!within_guard_days(&upgraded(0), 0, now));
+
+        // The upgrade answers even when the id cannot be read
+        let unreadable = User {
+            upgraded_at: Some(at_ms(now - 30 * DAY_MS)),
+            ..with_id("not-a-ulid")
+        };
+        assert!(!within_guard_days(&unreadable, 7, now));
+    }
+
+    /// The same through `is_guarded_new_account`, which is what the callers
+    /// use. No user here has an account row, so none has a confirmed email
+    /// and only the age decides.
+    ///
+    /// Fails if: `is_guarded_new_account` reads the id of a former guest
+    /// instead of its upgrade, or keeps guarding one upgraded longer ago
+    /// than the guard days.
+    #[tokio::test]
+    async fn is_guarded_new_account_counts_a_former_guest_from_its_upgrade() {
+        database_test!(|db| async move {
+            let days = config().await.features.passkeys.noemail_guard_days();
+            assert!(days > 0, "the no-email guard is on by default");
+            let guard_ms = i64::from(days) * DAY_MS;
+
+            let now = now_ms();
+            let old_id = id_aged(now, guard_ms + 30 * DAY_MS);
+
+            let by_id = with_id(&old_id);
+            assert!(
+                !is_guarded_new_account(&db, &by_id, now).await.unwrap(),
+                "the control: the same id without an upgrade is past the guard"
+            );
+
+            let upgraded = User {
+                upgraded_at: Some(at_ms(now)),
+                ..with_id(&old_id)
+            };
+            assert!(
+                is_guarded_new_account(&db, &upgraded, now).await.unwrap(),
+                "a guest upgraded just now is a new account"
+            );
+
+            let long_ago = User {
+                upgraded_at: Some(at_ms(now - guard_ms - DAY_MS)),
+                ..with_id(&old_id)
+            };
+            assert!(
+                !is_guarded_new_account(&db, &long_ago, now).await.unwrap(),
+                "a guest upgraded longer ago than the guard days is not"
+            );
+        });
     }
 
     /// Fails if: an unset or empty welcome server matches anything (an empty
@@ -445,6 +573,17 @@ mod tests {
                 "a privileged guest"
             );
 
+            // Mid-upgrade, with the new address already on the account row:
+            // still a guest
+            let parked = guest_mid_upgrade("01OWN");
+            db.save_account(&verified_account(&parked.id))
+                .await
+                .unwrap();
+            assert!(
+                lacks_confirmed_email(&db, &parked).await.unwrap(),
+                "a guest mid-upgrade with a verified address"
+            );
+
             // The control: the same verified account, without the marker
             let upgraded = User {
                 guest: None,
@@ -462,8 +601,9 @@ mod tests {
     /// `welcome_join_allowed` itself is covered by the route tests only.
     ///
     /// Fails if: a guest is let into the welcome server (with no account,
-    /// with a verified address, marked privileged, or with the welcome
-    /// server as its own server), is refused it with anything but
+    /// with a verified address, marked privileged, with the welcome server
+    /// as its own server, or mid-upgrade with the new address already on its
+    /// account), is refused it with anything but
     /// `GuestNotAllowed`, or is refused another server or an unset welcome
     /// server here; or an account that is not a guest stops getting
     /// `EmailRequired` / `join_server` without a confirmed email, or stops
@@ -490,11 +630,19 @@ mod tests {
             // The welcome server recorded as the guest's own server
             let of_welcome = guest_of(WELCOME);
 
+            // Mid-upgrade: the new address is on the account row and the
+            // guest marker has not been removed yet
+            let parked = guest_mid_upgrade(OWN);
+            db.save_account(&verified_account(&parked.id))
+                .await
+                .unwrap();
+
             for (case, guest) in [
                 ("no account", &bare),
                 ("verified address", &with_email),
                 ("privileged", &staff),
                 ("guest of the welcome server", &of_welcome),
+                ("mid-upgrade with a verified address", &parked),
             ] {
                 let refusal = welcome_join_check(&db, guest, WELCOME, Some(WELCOME))
                     .await
@@ -544,6 +692,17 @@ mod tests {
             welcome_join_check(&db, &verified, WELCOME, Some(WELCOME))
                 .await
                 .expect("a confirmed email passes");
+
+            // The same account once its upgrade has finished: the marker is
+            // gone, the address is confirmed, and it passes
+            let finished = User {
+                guest: None,
+                upgraded_at: Some(Timestamp::now_utc()),
+                ..parked
+            };
+            welcome_join_check(&db, &finished, WELCOME, Some(WELCOME))
+                .await
+                .expect("a former guest with a confirmed email passes");
         });
     }
 
@@ -554,9 +713,10 @@ mod tests {
     /// `Member::create` has no reason of its own to refuse: only the early
     /// return in `join_welcome` keeps the guest out.
     ///
-    /// Fails if: a guest becomes a member of the welcome server, an account
-    /// that is not a guest no longer does, or a former guest (the marker
-    /// gone) is still left out.
+    /// Fails if: a guest becomes a member of the welcome server (a plain
+    /// guest, or one mid-upgrade whose account already has the confirmed
+    /// address), an account that is not a guest no longer does, or a former
+    /// guest (the marker gone) is still left out.
     #[tokio::test]
     async fn join_welcome_leaves_a_guest_out() {
         database_test!(|db| async move {
@@ -582,6 +742,33 @@ mod tests {
             assert!(
                 db.fetch_member(&server.id, &member.id).await.is_ok(),
                 "the control account was not joined"
+            );
+
+            // Mid-upgrade: the confirmed address is on the account and the
+            // marker is still there. Passing this user is the mistake the
+            // upgrade must not make, and it joins nothing.
+            let parked = guest_mid_upgrade(&welcome_id);
+            db.insert_user(&parked).await.unwrap();
+            db.save_account(&verified_account(&parked.id))
+                .await
+                .unwrap();
+
+            join_welcome(&db, &parked, Some(welcome_id.clone())).await;
+            assert!(
+                db.fetch_member(&server.id, &parked.id).await.is_err(),
+                "a guest mid-upgrade was joined to the welcome server"
+            );
+
+            // The same account once the upgrade has finished
+            let finished = User {
+                guest: None,
+                upgraded_at: Some(Timestamp::now_utc()),
+                ..parked
+            };
+            join_welcome(&db, &finished, Some(welcome_id.clone())).await;
+            assert!(
+                db.fetch_member(&server.id, &finished.id).await.is_ok(),
+                "a guest whose upgrade has finished was not joined"
             );
 
             // After the upgrade the marker is gone and the join runs

@@ -78,6 +78,13 @@ pub trait PermissionQuery {
     /// `set_server_from_channel`, and only when our perspective user is a guest)
     async fn is_channel_closed_to_guests(&mut self) -> bool;
 
+    /// Is the current server closed to guests? True when its owner has not
+    /// turned "Allow guests" on, and when no server is selected. A guest
+    /// holds nothing in such a server or in any channel of it.
+    /// (this will only ever be called when our perspective user is a guest;
+    /// for a channel, after `set_server_from_channel`)
+    async fn is_server_closed_to_guests(&mut self) -> bool;
+
     /// Do we own this group or saved messages channel if it is one of those?
     async fn do_we_own_the_channel(&mut self) -> bool;
 

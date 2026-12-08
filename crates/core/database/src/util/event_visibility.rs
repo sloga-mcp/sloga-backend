@@ -2,6 +2,11 @@
 //!
 //! An event pinned to a channel is visible to members who can view that
 //! channel; a thread's permissions delegate to its parent channel.
+//!
+//! A guest is kept out of threads and forum posts whatever the parent
+//! allows, so an event pinned to one is hidden from a guest. The parent
+//! alone cannot say that a thread was meant; the rule is applied to the
+//! original channel, before it is swapped for its parent.
 
 use std::collections::HashMap;
 
@@ -90,6 +95,10 @@ impl<'a> EventViewer<'a> {
     /// so a pre-loaded member always belongs to the pre-loaded server.
     async fn resolve_channel(&mut self, channel_id: &str) -> Option<(String, bool)> {
         let channel = self.db.fetch_channel(channel_id).await.ok()?;
+
+        // A guest in a thread: hidden, like a channel that cannot be resolved
+        channel.refuse_guest_in_thread(self.user).ok()?;
+
         let target = resolve_event_channel_target(self.db, &channel).await?;
         let server_id = target.server()?.to_string();
 
@@ -106,10 +115,13 @@ impl<'a> EventViewer<'a> {
             (Some(Some(server)), Some(member))
                 if server.id == server_id && member.id.server == server_id =>
             {
+                // The second layer of the guest rule above: the query is
+                // told which channel was meant
                 let mut query = DatabasePermissionQuery::new(self.db, self.user)
                     .server(server)
                     .member(member)
-                    .channel(&target);
+                    .channel(&target)
+                    .asked_about(&channel);
 
                 calculate_channel_permissions(&mut query)
                     .await
@@ -153,6 +165,10 @@ pub async fn try_resolve_event_channel_target(
 /// Whether `user` may view `target` as a MEMBER of `server_id`. `target` must already be
 /// resolved with `resolve_event_channel_target`; a Thread, a channel outside `server_id`,
 /// or a non-member yields false.
+///
+/// This sees only the resolved target, so it cannot tell that a thread was asked about.
+/// A caller that can be reached by a guest must call `Channel::refuse_guest_in_thread` on
+/// the original channel first, as `require_event_channel_view` does.
 pub async fn user_can_view_channel(
     db: &Database,
     user: &User,
@@ -190,7 +206,8 @@ pub async fn user_can_view_channel(
 /// that server, may view it (a thread is judged by its parent).
 ///
 /// Err(InvalidOperation) when the channel is not in `server_id`; Err(NotFound) when
-/// it cannot be resolved or is not visible.
+/// it cannot be resolved or is not visible. A thread or forum post is never visible
+/// to a guest.
 pub async fn require_event_channel_view(
     db: &Database,
     user: &User,
@@ -200,6 +217,11 @@ pub async fn require_event_channel_view(
     if channel.server() != Some(server_id) {
         return Err(create_error!(InvalidOperation));
     }
+
+    // On the channel that was asked about, before its parent takes its place
+    channel
+        .refuse_guest_in_thread(user)
+        .map_err(|_| create_error!(NotFound))?;
 
     let target = resolve_event_channel_target(db, channel)
         .await
@@ -228,7 +250,8 @@ mod tests {
     };
 
     /// 0 owner, 1 member, 2 outsider, 3 privileged non-member, 4 privileged
-    /// member of A, 5 plain member of A and B; 10 server A, 20 server B.
+    /// member of A, 5 plain member of A and B, 6 guest of A (A takes guests);
+    /// 10 server A, 20 server B.
     /// A: 11 private text (role 40 is allowed ViewChannel on it), 12 public
     /// text, 13 thread under 11, 14 thread under 12, 15 private forum, 16 post
     /// under 15, 17 thread with a missing parent, 18 public forum, 19 post
@@ -248,11 +271,14 @@ mod tests {
         "last_acknowledged_policy_change": "2025-06-07T04:04:48+0000", "discriminator": "0001" },
       { "_object_type": "User", "_id": "__ID:5__", "username": "Bystander",
         "last_acknowledged_policy_change": "2025-06-07T04:04:48+0000", "discriminator": "0001" },
+      { "_object_type": "User", "_id": "__ID:6__", "username": "Guest",
+        "last_acknowledged_policy_change": "2025-06-07T04:04:48+0000", "discriminator": "0001",
+        "guest": { "expires_at": "2100-01-01T00:00:00+0000", "server": "__ID:10__" } },
       { "_object_type": "Server", "_id": "__ID:10__", "owner": "__ID:0__", "name": "A",
         "channels": ["__ID:11__", "__ID:12__", "__ID:15__", "__ID:18__", "__ID:23__"],
         "roles": { "__ID:40__": { "_id": "__ID:40__", "name": "Insider",
           "permissions": { "a": 0, "d": 0 }, "rank": 1 } },
-        "default_permissions": 4000322560 },
+        "default_permissions": 4000322560, "allow_guests": true },
       { "_object_type": "Server", "_id": "__ID:20__", "owner": "__ID:0__", "name": "B",
         "channels": ["__ID:21__"], "default_permissions": 4000322560 },
       { "_object_type": "Channel", "_id": "__ID:11__", "channel_type": "TextChannel",
@@ -302,6 +328,8 @@ mod tests {
       { "_object_type": "ServerMember", "_id": { "user": "__ID:5__", "server": "__ID:10__" },
         "joined_at": 1698318340195 },
       { "_object_type": "ServerMember", "_id": { "user": "__ID:5__", "server": "__ID:20__" },
+        "joined_at": 1698318340195 },
+      { "_object_type": "ServerMember", "_id": { "user": "__ID:6__", "server": "__ID:10__" },
         "joined_at": 1698318340195 }
     ]"#;
 
@@ -758,6 +786,90 @@ mod tests {
             assert!(require_event_channel_view(&db, &staff_member, &a, &thread)
                 .await
                 .is_ok());
+        });
+    }
+
+    /// A guest is kept out of threads and forum posts whatever the parent
+    /// allows.
+    ///
+    /// Fails if: a guest sees an event pinned to a thread or forum post whose
+    /// parent it can see (through the viewer, cold or warm, or through the
+    /// route check), the guest loses the event of a channel it can see or a
+    /// server-wide one, the route check answers a guest's thread with
+    /// anything but NotFound, or the same account without the guest marker
+    /// stops seeing the thread's event.
+    #[tokio::test]
+    async fn guest_sees_no_event_in_a_thread() {
+        database_test!(|db| async move {
+            let ids = load_fixture(&db, FIXTURE).await;
+            let a = id(&ids, A);
+            let guest = ids.user(&db, 6).await;
+            assert!(guest.is_guest(), "fixture: user 6 is a guest");
+            // The same account, so the same member row, without the marker.
+            let ordinary = User {
+                guest: None,
+                ..guest.clone()
+            };
+
+            // The controls: what a guest does see.
+            assert!(sees(&db, &ids, 6, A, None).await, "server-wide event");
+            assert!(sees(&db, &ids, 6, A, Some(12)).await, "public channel");
+            // Hidden from members, so from the guest too.
+            assert!(!sees(&db, &ids, 6, A, Some(11)).await);
+
+            // A thread under the public channel, a post under the public forum.
+            assert!(!sees(&db, &ids, 6, A, Some(14)).await, "open thread");
+            assert!(!sees(&db, &ids, 6, A, Some(19)).await, "open post");
+
+            let public = ids.channel(&db, 12).await;
+            let thread = ids.channel(&db, 14).await;
+            let post = ids.channel(&db, 19).await;
+
+            // One viewer asked twice, so the cached verdict is read as well.
+            let rows = vec![ids.member(&db, A, 6).await];
+            let mut viewer = EventViewer::with_memberships(&db, &guest, rows.clone());
+            for _ in 0..2 {
+                assert!(viewer.can_view(&event(&a, Some(public.id()))).await);
+                assert!(!viewer.can_view(&event(&a, Some(thread.id()))).await);
+                assert!(!viewer.can_view(&event(&a, Some(post.id()))).await);
+            }
+
+            let mut viewer = EventViewer::with_memberships(&db, &ordinary, rows);
+            assert!(
+                viewer.can_view(&event(&a, Some(thread.id()))).await,
+                "the control: the same account without the marker sees the thread's event"
+            );
+
+            // The route check.
+            assert!(require_event_channel_view(&db, &guest, &a, &public)
+                .await
+                .is_ok());
+            for channel in [&thread, &post] {
+                assert!(
+                    matches!(
+                        require_event_channel_view(&db, &guest, &a, channel)
+                            .await
+                            .unwrap_err()
+                            .error_type,
+                        ErrorType::NotFound
+                    ),
+                    "a guest's thread must read as not found: {}",
+                    channel.id()
+                );
+            }
+            assert!(require_event_channel_view(&db, &ordinary, &a, &thread)
+                .await
+                .is_ok());
+
+            // A channel of another server still answers as before.
+            let other = ids.channel(&db, 21).await;
+            assert!(matches!(
+                require_event_channel_view(&db, &guest, &a, &other)
+                    .await
+                    .unwrap_err()
+                    .error_type,
+                ErrorType::InvalidOperation
+            ));
         });
     }
 

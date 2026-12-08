@@ -111,6 +111,10 @@ async fn validate_user_permissions() {
         async fn is_channel_closed_to_guests(&mut self) -> bool {
             false
         }
+
+        async fn is_server_closed_to_guests(&mut self) -> bool {
+            false
+        }
     }
 }
 
@@ -218,6 +222,10 @@ async fn validate_mutual_connection_allows_dm() {
         }
 
         async fn is_channel_closed_to_guests(&mut self) -> bool {
+            false
+        }
+
+        async fn is_server_closed_to_guests(&mut self) -> bool {
             false
         }
     }
@@ -330,6 +338,10 @@ async fn validate_group_permissions() {
         }
 
         async fn is_channel_closed_to_guests(&mut self) -> bool {
+            false
+        }
+
+        async fn is_server_closed_to_guests(&mut self) -> bool {
             false
         }
     }
@@ -456,6 +468,10 @@ async fn validate_server_permissions() {
         async fn is_channel_closed_to_guests(&mut self) -> bool {
             false
         }
+
+        async fn is_server_closed_to_guests(&mut self) -> bool {
+            false
+        }
     }
 }
 
@@ -562,6 +578,10 @@ async fn validate_dm_allows_video_calls() {
         }
 
         async fn is_channel_closed_to_guests(&mut self) -> bool {
+            false
+        }
+
+        async fn is_server_closed_to_guests(&mut self) -> bool {
             false
         }
     }
@@ -678,6 +698,10 @@ async fn validate_default_group_grants_video_permission() {
         async fn is_channel_closed_to_guests(&mut self) -> bool {
             false
         }
+
+        async fn is_server_closed_to_guests(&mut self) -> bool {
+            false
+        }
     }
 }
 
@@ -784,6 +808,10 @@ async fn validate_timed_out_member() {
         async fn is_channel_closed_to_guests(&mut self) -> bool {
             false
         }
+
+        async fn is_server_closed_to_guests(&mut self) -> bool {
+            false
+        }
     }
 }
 
@@ -825,6 +853,7 @@ mod guests {
         we_are_guest: bool,
         target_is_guest: bool,
         closed_to_guests: bool,
+        server_closed_to_guests: bool,
 
         privileged: bool,
         same_user: bool,
@@ -950,6 +979,10 @@ mod guests {
         async fn is_channel_closed_to_guests(&mut self) -> bool {
             self.closed_to_guests
         }
+
+        async fn is_server_closed_to_guests(&mut self) -> bool {
+            self.server_closed_to_guests
+        }
     }
 
     /// An ordinary account with no standing anywhere: not a guest, not
@@ -960,6 +993,7 @@ mod guests {
             we_are_guest: false,
             target_is_guest: false,
             closed_to_guests: false,
+            server_closed_to_guests: false,
 
             privileged: false,
             same_user: false,
@@ -1224,6 +1258,42 @@ mod guests {
             privileged: true,
             ..guest_granted_everything()
         };
+        assert_eq!(channel(privileged).await, 0);
+    }
+
+    #[tokio::test]
+    async fn guest_gets_nothing_in_a_server_closed_to_guests() {
+        // The control: the same guest holds the mask while the server is open.
+        assert_eq!(server(guest_granted_everything()).await, seven_bits());
+
+        let scenario = Scenario {
+            server_closed_to_guests: true,
+            ..guest_granted_everything()
+        };
+
+        assert_eq!(server(scenario.clone()).await, 0);
+        // The channel itself is not closed: the server alone decides.
+        assert!(!scenario.closed_to_guests);
+        assert_eq!(channel(scenario).await, 0);
+    }
+
+    #[tokio::test]
+    async fn closed_server_binds_a_guest_marked_owner_or_privileged() {
+        // Cannot happen (a guest is never an owner or staff), must still bind.
+        let owner = Scenario {
+            server_closed_to_guests: true,
+            server_owner: true,
+            ..guest_granted_everything()
+        };
+        assert_eq!(server(owner.clone()).await, 0);
+        assert_eq!(channel(owner).await, 0);
+
+        let privileged = Scenario {
+            server_closed_to_guests: true,
+            privileged: true,
+            ..guest_granted_everything()
+        };
+        assert_eq!(server(privileged.clone()).await, 0);
         assert_eq!(channel(privileged).await, 0);
     }
 
@@ -1495,6 +1565,31 @@ mod guests {
         };
 
         assert_eq!(channel(scenario).await, *DEFAULT_PERMISSION_SERVER);
+    }
+
+    #[tokio::test]
+    async fn regression_member_of_a_server_closed_to_guests_is_unchanged() {
+        let scenario = Scenario {
+            server_closed_to_guests: true,
+            ..member()
+        };
+
+        assert_eq!(server(scenario.clone()).await, *DEFAULT_PERMISSION_SERVER);
+        assert_eq!(channel(scenario.clone()).await, *DEFAULT_PERMISSION_SERVER);
+
+        let owner = Scenario {
+            server_owner: true,
+            ..scenario.clone()
+        };
+        assert_eq!(server(owner.clone()).await, ALL_SAFE);
+        assert_eq!(channel(owner).await, ALL_SAFE);
+
+        let privileged = Scenario {
+            privileged: true,
+            ..scenario
+        };
+        assert_eq!(server(privileged.clone()).await, ALL_SAFE);
+        assert_eq!(channel(privileged).await, ALL_SAFE);
     }
 
     #[tokio::test]

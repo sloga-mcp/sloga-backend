@@ -307,6 +307,7 @@ async fn marked_session(
                 guest: Some(GuestInfo {
                     expires_at,
                     server: ulid::Ulid::new().to_string(),
+                    upgrading: None,
                 }),
                 ..Default::default()
             },

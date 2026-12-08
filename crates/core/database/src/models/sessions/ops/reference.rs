@@ -28,7 +28,11 @@ impl AbstractSessions for ReferenceDb {
         let sessions = self.sessions.lock().await;
         Ok(sessions
             .values()
-            .filter(|session| session.subscription.is_some() && user_ids.contains(&session.user_id))
+            .filter(|session| {
+                session.subscription.is_some()
+                    && !session.guest
+                    && user_ids.contains(&session.user_id)
+            })
             .cloned()
             .collect())
     }
@@ -118,5 +122,36 @@ impl AbstractSessions for ReferenceDb {
         };
 
         Ok(())
+    }
+
+    /// Remove the guest mark from every session of a user
+    async fn clear_session_guest_marks(&self, user_id: &str) -> Result<u64> {
+        let mut sessions = self.sessions.lock().await;
+
+        let mut cleared = 0_u64;
+        for session in sessions
+            .values_mut()
+            .filter(|session| session.user_id == user_id && session.guest)
+        {
+            session.guest = false;
+            cleared += 1;
+        }
+
+        Ok(cleared)
+    }
+
+    /// Find sessions that carry the guest mark, in id order
+    async fn fetch_guest_marked_sessions(&self, limit: usize) -> Result<Vec<Session>> {
+        let sessions = self.sessions.lock().await;
+
+        let mut marked: Vec<Session> = sessions
+            .values()
+            .filter(|session| session.guest)
+            .cloned()
+            .collect();
+        marked.sort_by(|a, b| a.id.cmp(&b.id));
+        marked.truncate(limit);
+
+        Ok(marked)
     }
 }

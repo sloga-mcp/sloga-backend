@@ -11,7 +11,10 @@ use ulid::Ulid;
 
 use crate::models::protected_blobs::ops::reference::claim_locked;
 
-use super::{blob_claim_device, AbstractMessages, ThreadStats, UnreadSummary, UNREAD_SCAN_WINDOW};
+use super::{
+    blob_claim_device, first_id_at, AbstractMessages, ThreadStats, UnreadSummary,
+    UNREAD_SCAN_WINDOW,
+};
 
 #[async_trait]
 impl AbstractMessages for ReferenceDb {
@@ -532,6 +535,32 @@ impl AbstractMessages for ReferenceDb {
         }
 
         Ok(deleted_messages)
+    }
+
+    /// Ids of an author's messages in some channels, oldest first
+    ///
+    /// The same rows as MongoDB's `{ author, channel: { $in }, _id: { $gte } }`.
+    async fn fetch_message_ids_by_author_since(
+        &self,
+        channels: &[String],
+        author: &str,
+        since: SystemTime,
+        limit: usize,
+    ) -> Result<Vec<(String, String)>> {
+        let first_id = first_id_at(since);
+        let messages = self.messages.lock().await;
+        let mut rows: Vec<(String, String)> = messages
+            .values()
+            .filter(|message| message.author == author)
+            .filter(|message| channels.contains(&message.channel))
+            .filter(|message| message.id.as_str() >= first_id.as_str())
+            .map(|message| (message.channel.clone(), message.id.clone()))
+            .collect();
+
+        rows.sort_by(|a, b| a.1.cmp(&b.1));
+        rows.truncate(limit.max(1));
+
+        Ok(rows)
     }
 
     async fn delete_messages_by_user(&self, user_id: &str) -> Result<()> {

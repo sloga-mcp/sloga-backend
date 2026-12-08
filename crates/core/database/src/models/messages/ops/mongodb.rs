@@ -16,7 +16,10 @@ use crate::{
     MessageQuery, MessageTimePeriod, MongoDb, PartialMessage, ProtectedReadView,
 };
 
-use super::{blob_claim_device, AbstractMessages, ThreadStats, UnreadSummary, UNREAD_SCAN_WINDOW};
+use super::{
+    blob_claim_device, first_id_at, AbstractMessages, ThreadStats, UnreadSummary,
+    UNREAD_SCAN_WINDOW,
+};
 
 static COL: &str = "messages";
 static COL_CHANNELS: &str = "channels";
@@ -112,6 +115,27 @@ async fn count_author_messages(
     match hint {
         Some(hint) => count.hint(hint).await,
         None => count.await,
+    }
+}
+
+/// Open the `fetch_message_ids_by_author_since` read with an optional index
+/// hint, handing back the driver's own error for the same reason
+/// `count_author_messages` does. Oldest first; only `_id` and `channel`
+/// come back.
+async fn find_author_message_ids(
+    col: &mongodb::Collection<Document>,
+    filter: Document,
+    limit: i64,
+    hint: Option<Hint>,
+) -> mongodb::error::Result<mongodb::Cursor<Document>> {
+    let find = col
+        .find(filter)
+        .projection(doc! { "_id": 1_i32, "channel": 1_i32 })
+        .sort(doc! { "_id": 1_i32 })
+        .limit(limit);
+    match hint {
+        Some(hint) => find.hint(hint).await,
+        None => find.await,
     }
 }
 
@@ -857,6 +881,55 @@ impl AbstractMessages for MongoDb {
         Ok(deleted_messages)
     }
 
+    /// Ids of an author's messages in some channels, oldest first
+    ///
+    /// Hinted onto the `author` index, as `count_author_messages_since` is:
+    /// the read then walks the author's own messages and nothing else. A
+    /// database without that index refuses the hint, and only that refusal
+    /// falls back to an unhinted read; any other error fails the call. The
+    /// cursor is read by hand, so a row that does not read back fails the
+    /// call instead of being skipped.
+    async fn fetch_message_ids_by_author_since(
+        &self,
+        channels: &[String],
+        author: &str,
+        since: SystemTime,
+        limit: usize,
+    ) -> Result<Vec<(String, String)>> {
+        let col = self.col::<Document>(COL);
+        let first_id = first_id_at(since);
+        let filter = doc! {
+            "author": author,
+            "channel": { "$in": channels },
+            "_id": { "$gte": &first_id }
+        };
+        let limit = i64::try_from(limit.max(1)).unwrap_or(i64::MAX);
+
+        let hint = Some(Hint::Name(AUTHOR_INDEX.to_string()));
+        let found = match find_author_message_ids(&col, filter.clone(), limit, hint).await {
+            Err(err) if is_missing_hint_index(&err) => {
+                warn!("messages index `{AUTHOR_INDEX}` is missing; reading without the hint");
+                find_author_message_ids(&col, filter, limit, None).await
+            }
+            other => other,
+        };
+        let mut cursor = found.map_err(|err| {
+            revolt_config::capture_internal_error!(err);
+            create_database_error!("find", COL)
+        })?;
+
+        let mut rows = Vec::new();
+        while let Some(row) = cursor.next().await {
+            let row = row.map_err(|_| create_database_error!("find", COL))?;
+            let (Ok(id), Ok(channel)) = (row.get_str("_id"), row.get_str("channel")) else {
+                return Err(create_database_error!("find", COL));
+            };
+            rows.push((channel.to_string(), id.to_string()));
+        }
+
+        Ok(rows)
+    }
+
     async fn delete_messages_by_user(&self, user_id: &str) -> Result<()> {
         // The messages that carry protected files, read before they go
         let with_blobs = self
@@ -1361,6 +1434,81 @@ mod tests {
                 .await
                 .expect_err("an unknown top-level operator must fail");
             assert!(!is_missing_hint_index(&err), "{err:?}");
+        });
+    }
+
+    /// The same pin for `fetch_message_ids_by_author_since`: on an
+    /// un-migrated database its hint is refused and the op falls back; with
+    /// the migrated index in place the hinted read opens and the op answers
+    /// the same. Mongo-only; a no-op under REFERENCE.
+    #[tokio::test]
+    async fn author_id_read_hint_names_the_migrated_author_index() {
+        database_test!(|db| async move {
+            let crate::Database::MongoDb(mongo) = &db else {
+                return;
+            };
+            use super::{find_author_message_ids, is_missing_hint_index, AUTHOR_INDEX};
+            use mongodb::options::Hint;
+            use std::time::{Duration, SystemTime};
+
+            let (c1, c2) = (ulid(1, 1), ulid(1, 2));
+            let (first, second) = (ulid(2_000, 1), ulid(3_000, 1));
+            db.insert_message(&message(&second, &c1)).await.unwrap();
+            db.insert_message(&message(&first, &c2)).await.unwrap();
+            db.insert_message(&message(&ulid(500, 1), &c1))
+                .await
+                .unwrap();
+
+            let since = SystemTime::UNIX_EPOCH + Duration::from_millis(1_000);
+            let channels = vec![c1.clone(), c2.clone()];
+            let expected = vec![(c2.clone(), first.clone()), (c1.clone(), second.clone())];
+
+            let col = mongo.col::<bson::Document>("messages");
+            let filter = || {
+                doc! {
+                    "author": AUTHOR,
+                    "channel": { "$in": channels.as_slice() },
+                    "_id": { "$gte": ulid(1_000, 0) },
+                }
+            };
+            let hint = || Some(Hint::Name(AUTHOR_INDEX.to_string()));
+
+            // `database_test!` hands over an un-migrated database: the server
+            // refuses the hint, and the classifier recognizes the refusal...
+            let err = match find_author_message_ids(&col, filter(), 10, hint()).await {
+                Err(err) => err,
+                Ok(_) => panic!("a hint naming a missing index must fail"),
+            };
+            assert!(is_missing_hint_index(&err), "{err:?}");
+            // ...which the op falls back from.
+            assert_eq!(
+                db.fetch_message_ids_by_author_since(&channels, AUTHOR, since, 10)
+                    .await
+                    .unwrap(),
+                expected
+            );
+
+            // Exactly the index `init.rs` creates. The strict hint now resolves.
+            mongo
+                .db()
+                .run_command(doc! {
+                    "createIndexes": "messages",
+                    "indexes": [ { "key": { "author": 1_i32 }, "name": "author" } ]
+                })
+                .await
+                .expect("failed to create the messages author index");
+            assert!(
+                find_author_message_ids(&col, filter(), 10, hint())
+                    .await
+                    .is_ok(),
+                "the hint must resolve once the index exists"
+            );
+            assert_eq!(
+                db.fetch_message_ids_by_author_since(&channels, AUTHOR, since, 10)
+                    .await
+                    .unwrap(),
+                expected
+            );
         });
     }
 

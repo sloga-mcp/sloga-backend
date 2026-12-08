@@ -1,7 +1,9 @@
 use iso8601_timestamp::Timestamp;
 use revolt_result::Result;
 
-use crate::{Channel, DmGuard, FieldsUser, PartialUser, RelationshipStatus, Supporter, User};
+use crate::{
+    Channel, DmGuard, FieldsUser, GuestPurge, PartialUser, RelationshipStatus, Supporter, User,
+};
 use crate::{ReferenceDb, Relationship};
 
 /// Empty supporter record written when a user gains one for the first time
@@ -464,7 +466,8 @@ impl AbstractUsers for ReferenceDb {
         }
     }
 
-    /// Fetch unguarded, unflagged human users created since `cutoff_id`
+    /// Fetch unguarded, unflagged human users created since `cutoff_id`,
+    /// guests left out
     async fn fetch_users_created_since(&self, cutoff_id: &str) -> Result<Vec<User>> {
         let users = self.users.lock().await;
         Ok(users
@@ -475,17 +478,346 @@ impl AbstractUsers for ReferenceDb {
                     && !u.privileged
                     && u.flags.unwrap_or(0) == 0
                     && u.dm_guard.is_none()
+                    && u.guest.is_none()
             })
             .cloned()
             .collect())
     }
+
+    /// Count the guests of a server whose time has not run out
+    async fn count_guests_in_server(&self, server_id: &str) -> Result<u64> {
+        let now = Timestamp::now_utc();
+        let users = self.users.lock().await;
+        Ok(users
+            .values()
+            .filter(|user| {
+                user.guest
+                    .as_ref()
+                    .is_some_and(|guest| guest.server == server_id && guest.expires_at > now)
+            })
+            .count() as u64)
+    }
+
+    /// Stop accepting a guest of `server_id` from `now` on
+    async fn expire_guest_in_server(
+        &self,
+        user_id: &str,
+        server_id: &str,
+        now: Timestamp,
+    ) -> Result<bool> {
+        let mut users = self.users.lock().await;
+        match users.get_mut(user_id) {
+            Some(user) if is_guest_of(user, server_id) => {
+                lower_guest_expiry(user, super::guest_stamp(now));
+                Ok(true)
+            }
+            _ => Ok(false),
+        }
+    }
+
+    /// The same for every guest of a server
+    async fn expire_guests_of_server(&self, server_id: &str, now: Timestamp) -> Result<u64> {
+        let now = super::guest_stamp(now);
+        let mut users = self.users.lock().await;
+        let mut guests = 0;
+        for user in users.values_mut() {
+            if is_guest_of(user, server_id) {
+                lower_guest_expiry(user, now);
+                guests += 1;
+            }
+        }
+
+        Ok(guests)
+    }
+
+    /// Fetch the ids of up to `limit` guests of a server, lowest id first
+    async fn fetch_guest_ids_of_server(
+        &self,
+        server_id: &str,
+        limit: usize,
+    ) -> Result<Vec<String>> {
+        let users = self.users.lock().await;
+        let mut ids: Vec<String> = users
+            .values()
+            .filter(|user| is_guest_of(user, server_id))
+            .map(|user| user.id.clone())
+            .collect();
+        ids.sort();
+        ids.truncate(limit);
+        Ok(ids)
+    }
+
+    /// Claim one guest for removal: checked and claimed under the one lock
+    async fn claim_guest_purge(
+        &self,
+        user_id: &str,
+        now: Timestamp,
+        cause: &str,
+        actor: Option<&str>,
+    ) -> Result<Option<User>> {
+        let mut users = self.users.lock().await;
+        match users.get_mut(user_id) {
+            Some(user) if guest_purge_claimable(user, now) => {
+                claim_guest_purge_on(user, now, cause, actor);
+                Ok(Some(user.clone()))
+            }
+            _ => Ok(None),
+        }
+    }
+
+    /// Selected and claimed under the one lock, oldest expiry first
+    async fn claim_expired_guests(
+        &self,
+        now: Timestamp,
+        limit: usize,
+        ignore_expiry: bool,
+    ) -> Result<Vec<User>> {
+        let mut users = self.users.lock().await;
+
+        let mut due: Vec<(Timestamp, String)> = users
+            .values()
+            .filter(|user| guest_purge_claimable(user, now))
+            .filter_map(|user| {
+                user.guest
+                    .as_ref()
+                    .filter(|guest| ignore_expiry || guest.expires_at <= now)
+                    .map(|guest| (guest.expires_at, user.id.clone()))
+            })
+            .collect();
+        due.sort();
+        due.truncate(limit);
+
+        let mut claimed = Vec::with_capacity(due.len());
+        for (_, id) in due {
+            if let Some(user) = users.get_mut(&id) {
+                claim_guest_purge_on(user, now, super::GUEST_PURGE_CAUSE_EXPIRED, None);
+                claimed.push(user.clone());
+            }
+        }
+
+        Ok(claimed)
+    }
+
+    /// Add to the count of messages a purge has deleted, under its claim
+    async fn add_guest_purge_progress(
+        &self,
+        user_id: &str,
+        claimed_at: Timestamp,
+        deleted: u32,
+    ) -> Result<bool> {
+        let mut users = self.users.lock().await;
+        let purge = users
+            .get_mut(user_id)
+            .filter(|user| under_guest_purge_claim(user, claimed_at))
+            .and_then(|user| user.guest_purge.as_mut());
+
+        if let Some(purge) = purge {
+            purge.deleted = purge.deleted.saturating_add(deleted);
+            Ok(true)
+        } else {
+            Ok(false)
+        }
+    }
+
+    /// Checked and removed under the one lock
+    async fn delete_guest_user(&self, user_id: &str, claimed_at: Timestamp) -> Result<bool> {
+        let mut users = self.users.lock().await;
+        if users
+            .get(user_id)
+            .is_some_and(|user| under_guest_purge_claim(user, claimed_at))
+        {
+            users.remove(user_id);
+            Ok(true)
+        } else {
+            Ok(false)
+        }
+    }
+
+    /// Remember that a guest reacted to a message
+    async fn record_guest_reaction(
+        &self,
+        user_id: &str,
+        message_id: &str,
+        cap: usize,
+    ) -> Result<bool> {
+        let mut users = self.users.lock().await;
+        let Some(user) = users.get_mut(user_id) else {
+            return Ok(false);
+        };
+
+        if user.guest.is_none() || user.guest_purge.is_some() {
+            return Ok(false);
+        }
+
+        if user.guest_reacted.iter().any(|id| id == message_id) {
+            return Ok(true);
+        }
+
+        if user.guest_reacted.len() >= cap {
+            return Ok(false);
+        }
+
+        user.guest_reacted.push(message_id.to_string());
+        Ok(true)
+    }
+
+    /// Mark a guest as being upgraded: checked and set under the one lock
+    async fn claim_guest_upgrade(&self, user_id: &str, now: Timestamp) -> Result<bool> {
+        let mut users = self.users.lock().await;
+        let Some(user) = users.get_mut(user_id) else {
+            return Ok(false);
+        };
+
+        if user.guest_purge.is_some() {
+            return Ok(false);
+        }
+
+        match &mut user.guest {
+            Some(guest) if guest.upgrading.is_none() && guest.expires_at > now => {
+                guest.upgrading = Some(super::guest_stamp(now));
+                Ok(true)
+            }
+            _ => Ok(false),
+        }
+    }
+
+    /// Take the upgrade mark off again
+    async fn rollback_guest_upgrade(&self, user_id: &str) -> Result<bool> {
+        let mut users = self.users.lock().await;
+        match users.get_mut(user_id).and_then(|user| user.guest.as_mut()) {
+            Some(guest) if guest.upgrading.is_some() => {
+                guest.upgrading = None;
+                Ok(true)
+            }
+            _ => Ok(false),
+        }
+    }
+
+    /// Turn a marked guest into an ordinary user
+    async fn finish_guest_upgrade(&self, user_id: &str, at: Timestamp) -> Result<bool> {
+        let mut users = self.users.lock().await;
+        match users.get_mut(user_id) {
+            Some(user) if is_guest_mid_upgrade(user) => {
+                user.guest = None;
+                user.guest_purge = None;
+                user.guest_reacted.clear();
+                user.upgraded_at = Some(super::guest_stamp(at));
+                Ok(true)
+            }
+            _ => Ok(false),
+        }
+    }
+
+    /// Fetch up to `limit` guests carrying the upgrade mark, oldest expiry
+    /// first
+    async fn fetch_guests_mid_upgrade(&self, limit: usize) -> Result<Vec<User>> {
+        let users = self.users.lock().await;
+        let mut marked: Vec<(Timestamp, User)> = users
+            .values()
+            .filter(|user| is_guest_mid_upgrade(user))
+            .filter_map(|user| {
+                user.guest
+                    .as_ref()
+                    .map(|guest| (guest.expires_at, user.clone()))
+            })
+            .collect();
+        marked.sort_by(|a, b| (a.0, &a.1.id).cmp(&(b.0, &b.1.id)));
+        marked.truncate(limit);
+        Ok(marked.into_iter().map(|(_, user)| user).collect())
+    }
+
+    /// Fetch up to `limit` unexpired guests after `after_id`, lowest id first
+    async fn fetch_live_guests(&self, after_id: Option<&str>, limit: usize) -> Result<Vec<User>> {
+        let now = Timestamp::now_utc();
+        let users = self.users.lock().await;
+        let mut live: Vec<User> = users
+            .values()
+            .filter(|user| {
+                user.guest
+                    .as_ref()
+                    .is_some_and(|guest| guest.expires_at > now)
+                    && after_id.is_none_or(|after_id| user.id.as_str() > after_id)
+            })
+            .cloned()
+            .collect();
+        live.sort_by(|a, b| a.id.cmp(&b.id));
+        live.truncate(limit);
+        Ok(live)
+    }
+}
+
+/// Whether the user is a guest of this server
+fn is_guest_of(user: &User, server_id: &str) -> bool {
+    user.guest
+        .as_ref()
+        .is_some_and(|guest| guest.server == server_id)
+}
+
+/// Whether the user is a guest carrying the upgrade mark
+fn is_guest_mid_upgrade(user: &User) -> bool {
+    user.guest
+        .as_ref()
+        .is_some_and(|guest| guest.upgrading.is_some())
+}
+
+/// `$min` on the expiry: lower it to `now`, never raise it
+fn lower_guest_expiry(user: &mut User, now: Timestamp) {
+    if let Some(guest) = &mut user.guest {
+        if guest.expires_at > now {
+            guest.expires_at = now;
+        }
+    }
+}
+
+/// Whether a purge may claim this row at `now`: a guest that is not being
+/// upgraded, and that is unclaimed or under a claim older than the lease.
+/// The MongoDB claim filters express the same predicate.
+fn guest_purge_claimable(user: &User, now: Timestamp) -> bool {
+    user.guest
+        .as_ref()
+        .is_some_and(|guest| guest.upgrading.is_none())
+        && user
+            .guest_purge
+            .as_ref()
+            .is_none_or(|purge| purge.claimed_at <= super::guest_purge_cutoff(now))
+}
+
+/// Take the purge claim. A new claim records its cause and actor; a stale
+/// one keeps its record and only gets the new stamp. Either way the guest's
+/// time is up at `now`.
+fn claim_guest_purge_on(user: &mut User, now: Timestamp, cause: &str, actor: Option<&str>) {
+    let stamp = super::guest_stamp(now);
+
+    if let Some(purge) = &mut user.guest_purge {
+        purge.claimed_at = stamp;
+    } else {
+        user.guest_purge = Some(GuestPurge {
+            claimed_at: stamp,
+            cause: cause.to_string(),
+            actor: actor.map(str::to_string),
+            deleted: 0,
+        });
+    }
+
+    lower_guest_expiry(user, stamp);
+}
+
+/// Whether this row is a guest still under the purge claim stamped
+/// `claimed_at` (compared in whole milliseconds, as MongoDB stores it)
+fn under_guest_purge_claim(user: &User, claimed_at: Timestamp) -> bool {
+    user.guest
+        .as_ref()
+        .is_some_and(|guest| guest.upgrading.is_none())
+        && user.guest_purge.as_ref().is_some_and(|purge| {
+            super::guest_stamp(purge.claimed_at) == super::guest_stamp(claimed_at)
+        })
 }
 
 #[cfg(test)]
 mod tests {
     use iso8601_timestamp::{Duration, Timestamp};
 
-    use crate::{BotInformation, DmGuard, PartialUser, User};
+    use crate::{BotInformation, DmGuard, GuestInfo, PartialUser, User};
 
     fn ids(users: &[User]) -> Vec<&str> {
         users.iter().map(|user| user.id.as_str()).collect()
@@ -672,8 +1004,8 @@ mod tests {
         });
     }
 
-    /// Both drivers: only unguarded, unflagged, non-bot, non-privileged users
-    /// created at or after the cutoff are returned
+    /// Both drivers: only unguarded, unflagged, non-bot, non-guest,
+    /// non-privileged users created at or after the cutoff are returned
     #[tokio::test]
     async fn fetch_users_created_since_filters_candidates() {
         database_test!(|db| async move {
@@ -748,6 +1080,42 @@ mod tests {
                 .await
                 .unwrap());
 
+            // A guest is never a candidate, being upgraded or not
+            let guest_info = GuestInfo {
+                expires_at: hours_from_now(1),
+                server: "01TEST00000000000000SERVER".to_string(),
+                upgrading: None,
+            };
+            let guest = User::create(
+                &db,
+                "Guest".to_string(),
+                None,
+                PartialUser {
+                    guest: Some(guest_info.clone()),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+            let upgrading_guest = User::create(
+                &db,
+                "Upgrading".to_string(),
+                None,
+                PartialUser {
+                    guest: Some(GuestInfo {
+                        upgrading: Some(Timestamp::now_utc()),
+                        ..guest_info
+                    }),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+            assert!(
+                guest.is_guest() && upgrading_guest.is_guest(),
+                "the control: both are guests"
+            );
+
             let found = db.fetch_users_created_since(&cutoff).await.unwrap();
             let mut found = ids(&found);
             found.sort();
@@ -760,7 +1128,15 @@ mod tests {
             expected.sort();
             assert_eq!(found, expected);
 
-            for excluded in [&old, &bot, &privileged, &flagged, &guarded] {
+            for excluded in [
+                &old,
+                &bot,
+                &privileged,
+                &flagged,
+                &guarded,
+                &guest,
+                &upgrading_guest,
+            ] {
                 assert!(!found.contains(&excluded.id.as_str()));
             }
         });

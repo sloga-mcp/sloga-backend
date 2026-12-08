@@ -167,6 +167,10 @@ auto_derived!(
         /// Internal field, ignore this.
         Internal,
         Cipher,
+        /// Only ever sent by the server, in the update that tells clients a
+        /// guest account became a full account. Naming it in a request
+        /// removes nothing
+        Guest,
     }
 
     /// Platform of a linked streaming channel
@@ -786,6 +790,24 @@ mod tests {
         .expect("`DataEditUser`");
         assert_eq!(plain, with_guest);
 
-        assert!(serde_json::from_value::<Vec<FieldsUser>>(json!(["Guest"])).is_err());
+        // `remove: ["Guest"]` parses, because the server sends that name in
+        // its own events. Nothing in this crate can make it harmless: the
+        // conversion to the stored field list maps it to no field
+        let removing: DataEditUser =
+            serde_json::from_value(json!({ "remove": ["Guest"] })).expect("`DataEditUser`");
+        assert_eq!(removing.remove, vec![FieldsUser::Guest]);
+    }
+
+    /// The name clients see in `UserUpdate.clear` when a guest is upgraded
+    #[test]
+    fn guest_field_goes_by_its_name() {
+        assert_eq!(
+            serde_json::to_value(FieldsUser::Guest).expect("`Value`"),
+            json!("Guest")
+        );
+        assert_eq!(
+            serde_json::from_value::<FieldsUser>(json!("Guest")).expect("`FieldsUser`"),
+            FieldsUser::Guest
+        );
     }
 }

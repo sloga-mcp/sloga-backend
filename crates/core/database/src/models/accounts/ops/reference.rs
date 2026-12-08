@@ -370,6 +370,63 @@ impl AbstractAccounts for ReferenceDb {
             Ok(false)
         }
     }
+
+    /// Atomically turn a guest's account into a full one
+    async fn upgrade_guest_account(
+        &self,
+        id: &str,
+        email: &str,
+        email_normalised: &str,
+        password_hash: &str,
+    ) -> Result<bool> {
+        // The same conditions as the MongoDB filter and its two unique
+        // indexes, checked and applied under one lock
+        let mut accounts = self.accounts.lock().await;
+
+        let taken = accounts.values().any(|other| {
+            other.id != id
+                && (same_address(&other.email, email)
+                    || same_address(&other.email_normalised, email_normalised))
+        });
+        if taken {
+            return Ok(false);
+        }
+
+        match accounts.get_mut(id) {
+            Some(account)
+                if account.email_absent
+                    && account.password_absent
+                    && !account.disabled
+                    && account.deletion.is_none() =>
+            {
+                account.email = email.to_string();
+                account.email_normalised = email_normalised.to_string();
+                account.email_absent = false;
+                account.password = password_hash.to_string();
+                account.password_absent = false;
+                account.verification = EmailVerification::Verified;
+                Ok(true)
+            }
+            _ => Ok(false),
+        }
+    }
+
+    /// Remove a guest's account row
+    async fn delete_guest_account(&self, id: &str) -> Result<bool> {
+        let mut accounts = self.accounts.lock().await;
+
+        // As the MongoDB filter: never an account that has a password or an
+        // email
+        if accounts
+            .get(id)
+            .is_some_and(|account| account.password_absent && account.email_absent)
+        {
+            accounts.remove(id);
+            Ok(true)
+        } else {
+            Ok(false)
+        }
+    }
 }
 
 /// Whether two addresses are the same to the unique email indexes, which

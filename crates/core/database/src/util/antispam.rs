@@ -784,13 +784,16 @@ pub fn e2ee_fanout_keys(user_id: &str, now_ms: i64) -> Vec<String> {
     keys
 }
 
-/// Whether `author` was created less than [`NEW_ACCOUNT_DAYS`] before
-/// `now_ms`, read from the time in its id. An id that is not a ULID counts as
-/// new (the lower threshold).
+/// Whether `author` started to count as an account less than
+/// [`NEW_ACCOUNT_DAYS`] before `now_ms`. The start is
+/// `User::counted_from_ms`: the upgrade for a former guest, else the time in
+/// its id, so an account upgraded from an old guest id is new. An account
+/// with neither (an id that is not a ULID) counts as new (the lower
+/// threshold).
 fn is_new_account(author: &User, now_ms: i64) -> bool {
-    match Ulid::from_string(&author.id) {
-        Ok(id) => (id.timestamp_ms() as i64) > now_ms - NEW_ACCOUNT_DAYS * DAY_MS,
-        Err(_) => true,
+    match author.counted_from_ms() {
+        Some(from_ms) => from_ms > now_ms - NEW_ACCOUNT_DAYS * DAY_MS,
+        None => true,
     }
 }
 
@@ -1397,6 +1400,7 @@ mod tests {
             guest: Some(GuestInfo {
                 expires_at,
                 server: Ulid::new().to_string(),
+                upgrading: None,
             }),
             ..user(friends)
         }
@@ -2607,6 +2611,49 @@ mod tests {
             assert_eq!(out_count(&older.id).await, 5);
             assert_not_flagged(&db, &older, "an older account needs ten").await;
         })
+    }
+
+    /// A user whose id was made `id_days` ago and, when `upgraded_days` is
+    /// given, that was upgraded from a guest that many days ago
+    fn user_counted_from(id_days: i64, upgraded_days: Option<i64>) -> User {
+        let now = now_ms();
+        let mut author = user(&[]);
+        author.id =
+            Ulid::from_parts((now - id_days * DAY_MS) as u64, Ulid::new().random()).to_string();
+        author.upgraded_at = upgraded_days.map(|days| {
+            Timestamp::UNIX_EPOCH
+                .checked_add(Duration::milliseconds(now - days * DAY_MS))
+                .expect("a moment in the past")
+        });
+        author
+    }
+
+    /// Fails if: an account upgraded from a guest is aged by its id instead
+    /// of by its upgrade (an old guest id would then get the older-account
+    /// threshold at once), one upgraded more than fourteen days ago is still
+    /// new, or an account that was never a guest is aged differently.
+    #[test]
+    fn is_new_account_counts_a_former_guest_from_its_upgrade() {
+        let now = now_ms();
+
+        // The controls: never a guest, aged by the id
+        assert!(is_new_account(&user_counted_from(13, None), now));
+        assert!(!is_new_account(&user_counted_from(30, None), now));
+
+        // An old id, upgraded today or thirteen days ago: new
+        assert!(is_new_account(&user_counted_from(30, Some(0)), now));
+        assert!(is_new_account(&user_counted_from(30, Some(13)), now));
+
+        // Upgraded fifteen days ago: no longer new
+        assert!(!is_new_account(&user_counted_from(30, Some(15)), now));
+        assert!(!is_new_account(&user_counted_from(400, Some(200)), now));
+
+        // The upgrade answers even when the id cannot be read
+        let mut unreadable = user_counted_from(30, Some(15));
+        unreadable.id = "not-a-ulid".to_string();
+        assert!(!is_new_account(&unreadable, now));
+        unreadable.upgraded_at = None;
+        assert!(is_new_account(&unreadable, now), "no id and no upgrade: new");
     }
 
     /// Fails if: an account with no email is held to the older-account

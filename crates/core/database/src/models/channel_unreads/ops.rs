@@ -103,6 +103,11 @@ pub trait AbstractChannelUnreads: Sync + Send {
         channel_id: &str,
         message_ids: &[String],
     ) -> Result<()>;
+
+    /// Remove every unread row of one user, in every channel (a guest that
+    /// is being removed). Other users' rows are left alone, and a user with
+    /// no rows is `Ok`.
+    async fn delete_unreads_for_user(&self, user_id: &str) -> Result<()>;
 }
 
 #[cfg(test)]
@@ -813,6 +818,52 @@ mod tests {
             db.remove_mentions_of_messages(&other, &[])
                 .await
                 .expect("remove nothing");
+        });
+    }
+
+    /// Fails if: removing a user's unread rows leaves one behind (a row an
+    /// ack made, or one a mention made), or removes another user's row in
+    /// the same channels.
+    ///
+    /// Control: the user filter dropped (each driver).
+    #[tokio::test]
+    #[allow(clippy::disallowed_methods)]
+    async fn deleting_a_users_unreads_removes_only_that_users_rows() {
+        database_test!(|db| async move {
+            let (first, second) = (new_id(), new_id());
+            let (guest, other) = (new_id(), new_id());
+            db.insert_channel(&thread(&first)).await.unwrap();
+            db.insert_channel(&thread(&second)).await.unwrap();
+
+            for user in [&guest, &other] {
+                db.acknowledge_message(&first, user, &new_id())
+                    .await
+                    .unwrap();
+                db.add_mention_to_unread(&second, user, &[new_id()])
+                    .await
+                    .unwrap();
+                assert_eq!(
+                    db.fetch_unreads(user).await.unwrap().len(),
+                    2,
+                    "the control: both rows are stored"
+                );
+            }
+
+            db.delete_unreads_for_user(&guest).await.expect("delete");
+
+            assert!(db.fetch_unreads(&guest).await.unwrap().is_empty());
+            assert!(db.fetch_unread(&guest, &first).await.unwrap().is_none());
+            assert!(db.fetch_unread(&guest, &second).await.unwrap().is_none());
+            assert_eq!(
+                db.fetch_unreads(&other).await.unwrap().len(),
+                2,
+                "another user's rows stay"
+            );
+
+            // Again, and for a user that never had a row: nothing to do
+            db.delete_unreads_for_user(&guest).await.expect("again");
+            db.delete_unreads_for_user(&new_id()).await.expect("no rows");
+            assert_eq!(db.fetch_unreads(&other).await.unwrap().len(), 2);
         });
     }
 }

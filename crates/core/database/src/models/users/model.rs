@@ -1,4 +1,4 @@
-use std::{collections::HashSet, str::FromStr, time::Duration};
+use std::{collections::HashSet, time::Duration};
 
 use crate::{
     credential_lookup_error,
@@ -78,6 +78,26 @@ auto_derived_partial!(
         /// set or clear it.
         #[serde(skip_serializing_if = "Option::is_none", default)]
         pub guest: Option<GuestInfo>,
+        /// Set while this guest is being removed. The row is the removal's
+        /// work queue, so it is the last thing deleted.
+        ///
+        /// Server-side only: not in the v0 user, and no request body or
+        /// `FieldsUser` entry maps onto it.
+        #[serde(skip_serializing_if = "Option::is_none", default)]
+        pub guest_purge: Option<GuestPurge>,
+        /// When a former guest became a full account. The new-account rules
+        /// count from here instead of from the id (`counted_from_ms`).
+        ///
+        /// Server-side only, as `guest_purge`.
+        #[serde(skip_serializing_if = "Option::is_none", default)]
+        pub upgraded_at: Option<Timestamp>,
+        /// Ids of the messages a guest has reacted to (at most
+        /// `GUEST_REACTED_CAP`), so the reactions can be taken back when the
+        /// guest is removed.
+        ///
+        /// Server-side only, as `guest_purge`.
+        #[serde(skip_serializing_if = "Vec::is_empty", default)]
+        pub guest_reacted: Vec<String>,
 
         /// Whether this user has opted in to E2EE DMs
         ///
@@ -366,6 +386,25 @@ auto_derived!(
         pub expires_at: Timestamp,
         /// Id of the only server the guest may be a member of
         pub server: String,
+        /// Set while the guest is being turned into a full account (still a
+        /// guest everywhere). Server-side only: not in the v0 guest details.
+        #[serde(skip_serializing_if = "Option::is_none", default)]
+        pub upgrading: Option<Timestamp>,
+    }
+
+    /// The removal of a guest that is under way
+    pub struct GuestPurge {
+        /// When the removal was claimed. A claim older than
+        /// `GUEST_PURGE_LEASE` may be taken over.
+        pub claimed_at: Timestamp,
+        /// Why the guest is being removed
+        pub cause: String,
+        /// The moderator who removed the guest, if one did
+        #[serde(skip_serializing_if = "Option::is_none", default)]
+        pub actor: Option<String>,
+        /// Messages deleted so far; kept when the claim is taken over
+        #[serde(default)]
+        pub deleted: u32,
     }
 
     /// Enumeration providing a hint to the type of user we are handling
@@ -378,6 +417,13 @@ auto_derived!(
         User,
     }
 );
+
+/// How long a claim on a guest's removal holds before another worker may
+/// take it over
+pub const GUEST_PURGE_LEASE: Duration = Duration::from_secs(10 * 60);
+
+/// The most messages a guest's reaction list (`User::guest_reacted`) holds
+pub const GUEST_REACTED_CAP: usize = 200;
 
 pub static DISCRIMINATOR_SEARCH_SPACE: Lazy<HashSet<String>> = Lazy::new(|| {
     let mut set = (2..9999)
@@ -430,6 +476,9 @@ impl Default for User {
             privileged: Default::default(),
             bot: Default::default(),
             guest: Default::default(),
+            guest_purge: Default::default(),
+            upgraded_at: Default::default(),
+            guest_reacted: Default::default(),
             e2ee_enabled: Default::default(),
             e2ee_only: Default::default(),
             has_devices: Default::default(),
@@ -492,6 +541,33 @@ impl User {
         matches!(&self.guest, Some(guest) if guest.expires_at <= Timestamp::now_utc())
     }
 
+    /// Whether this guest is being turned into a full account
+    ///
+    /// Such an account is still a guest in every check (`is_guest`,
+    /// `guest_expired`) until the guest details are gone.
+    pub fn guest_upgrading(&self) -> bool {
+        matches!(&self.guest, Some(guest) if guest.upgrading.is_some())
+    }
+
+    /// When this account started to count as an account, in unix
+    /// milliseconds: the upgrade for a former guest, else the time in its
+    /// id. `None` when it has neither (the id is not a ULID).
+    ///
+    /// Every "how old is this account" rule reads this instead of the id,
+    /// so a guest that becomes a full account starts out as a new one.
+    pub fn counted_from_ms(&self) -> Option<i64> {
+        if let Some(at) = self.upgraded_at {
+            return Some(
+                at.duration_since(Timestamp::UNIX_EPOCH)
+                    .whole_milliseconds() as i64,
+            );
+        }
+
+        Ulid::from_string(&self.id)
+            .ok()
+            .map(|id| id.timestamp_ms() as i64)
+    }
+
     /// Get limits for this user
     pub async fn limits(&self) -> FeaturesLimits {
         let config = config().await;
@@ -515,13 +591,13 @@ impl User {
             }
         }
 
-        if ulid::Ulid::from_str(&self.id)
-            .expect("`ulid`")
-            .datetime()
-            .elapsed()
-            .expect("time went backwards")
-            <= Duration::from_secs(3600u64 * config.features.limits.global.new_user_hours as u64)
-        {
+        // Account age counts from the upgrade for a former guest, so an
+        // old guest id does not skip the new-account limits.
+        let counted_from = self.counted_from_ms().expect("`ulid`");
+        let new_user_ms =
+            3_600_000i64.saturating_mul(config.features.limits.global.new_user_hours as i64);
+
+        if crate::now_ms().saturating_sub(counted_from) <= new_user_ms {
             config.features.limits.new_user
         } else {
             config.features.limits.default
@@ -715,6 +791,92 @@ impl User {
                 result => result,
             },
         }
+    }
+
+    /// Find a user and session ID from a given token and hint, for the
+    /// events server only
+    ///
+    /// As `from_token`, except that a guest passes while guest access is
+    /// switched on, both its session and its user row carry the guest mark,
+    /// and it has not expired (`guest_token_verdict`). A refused guest gets
+    /// `GuestsDisabled` while the switch is off, `GuestNotAllowed` for a
+    /// half-marked pair, and `InvalidSession` once it has expired. Ordinary
+    /// users and bots get exactly what `from_token` gives them, and a bot
+    /// whose user is a guest is refused as it is there.
+    ///
+    /// Every other caller keeps using `from_token`, which refuses every
+    /// guest.
+    pub async fn from_token_for_events(
+        db: &Database,
+        token: &str,
+        hint: UserHint,
+    ) -> Result<(User, String)> {
+        User::from_token_for_events_with(db, token, hint, None).await
+    }
+
+    /// `from_token_for_events` with the guest switch handed in. `None`
+    /// reads it from the config, and only for a token that carries a guest
+    /// mark.
+    async fn from_token_for_events_with(
+        db: &Database,
+        token: &str,
+        hint: UserHint,
+        guests_enabled: Option<bool>,
+    ) -> Result<(User, String)> {
+        match hint {
+            UserHint::Bot => User::from_token(db, token, UserHint::Bot).await,
+            UserHint::User => User::session_user_for_events(db, token, guests_enabled).await?,
+            UserHint::Any => {
+                match User::session_user_for_events(db, token, guests_enabled).await {
+                    // The session and its user were found: the guest rule
+                    // has the last word. An expired guest's `InvalidSession`
+                    // is never retried as a bot token.
+                    Ok(verdict) => verdict,
+                    // The bot fallback is only for a token that is not a
+                    // session
+                    Err(error) if is_invalid_session(&error) => {
+                        User::from_token(db, token, UserHint::Bot).await
+                    }
+                    Err(error) => Err(error),
+                }
+            }
+        }
+    }
+
+    /// Look a session token up for the events server. The outer error is a
+    /// failed lookup; the inner one is the guest rule refusing a session
+    /// and user that were both found.
+    async fn session_user_for_events(
+        db: &Database,
+        token: &str,
+        guests_enabled: Option<bool>,
+    ) -> Result<Result<(User, String)>> {
+        let session = db
+            .fetch_session_by_token(token)
+            .await
+            .map_err(credential_lookup_error)?;
+        let user = db
+            .fetch_user(&session.user_id)
+            .await
+            .map_err(credential_lookup_error)?;
+
+        // The switch is only read for a token that carries a guest mark, so
+        // an ordinary user takes the same path whatever it is set to.
+        let marked = session.guest || user.is_guest();
+        let guests_enabled = marked
+            && match guests_enabled {
+                Some(enabled) => enabled,
+                None => config().await.features.guests.enabled,
+            };
+
+        let verdict = guest_token_verdict(
+            session.guest,
+            user.is_guest(),
+            user.guest_expired(),
+            guests_enabled,
+        );
+
+        Ok(verdict.map(|_| (user, session.id)))
     }
 
     /// Helper function to fetch many users as a mutually connected user
@@ -1553,7 +1715,12 @@ impl User {
         }
 
         if let Some(cutoff) = early_adopter_cutoff {
-            if Ulid::from_string(&self.id).is_ok_and(|id| id.timestamp_ms() < cutoff) {
+            // A former guest counts from its upgrade, not from its guest id
+            if self
+                .counted_from_ms()
+                .and_then(|ms| u64::try_from(ms).ok())
+                .is_some_and(|ms| ms < cutoff)
+            {
                 badges |= UserBadges::EarlyAdopter as u32;
             }
         }
@@ -1737,6 +1904,43 @@ impl User {
 
         Ok(())
     }
+}
+
+/// Decide whether a session token may pass, from the guest marks
+///
+/// The same table as the `GuestOrUser` request guard, without the HTTP
+/// status. `session_guest` is the mark on the session and `user_guest` the
+/// mark on the user row. In order:
+/// 1. neither mark: an ordinary user, nothing here applies;
+/// 2. guest access switched off: `GuestsDisabled`, even for a well-formed
+///    guest;
+/// 3. only one of the two marks: `GuestNotAllowed`, because a guest is only
+///    ever created with both;
+/// 4. the guest has run out of time: `InvalidSession`, so the client signs
+///    out.
+pub fn guest_token_verdict(
+    session_guest: bool,
+    user_guest: bool,
+    guest_expired: bool,
+    guests_enabled: bool,
+) -> Result<()> {
+    if !session_guest && !user_guest {
+        return Ok(());
+    }
+
+    if !guests_enabled {
+        return Err(create_error!(GuestsDisabled));
+    }
+
+    if !(session_guest && user_guest) {
+        return Err(create_error!(GuestNotAllowed));
+    }
+
+    if guest_expired {
+        return Err(create_error!(InvalidSession));
+    }
+
+    Ok(())
 }
 
 /// Where the suspension notice goes: the account's own address, or `None`
@@ -2498,6 +2702,32 @@ mod tests {
         crate::GuestInfo {
             expires_at,
             server: GUEST_SERVER.to_string(),
+            upgrading: None,
+        }
+    }
+
+    /// A fixed time in whole milliseconds, so it reads back unchanged from
+    /// either database
+    fn guest_whole_ms(ms: i64) -> iso8601_timestamp::Timestamp {
+        iso8601_timestamp::Timestamp::UNIX_EPOCH
+            .checked_add(iso8601_timestamp::Duration::milliseconds(ms))
+            .unwrap()
+    }
+
+    /// The details of a guest that is part-way to a full account
+    fn guest_mid_upgrade(expires_at: iso8601_timestamp::Timestamp) -> crate::GuestInfo {
+        crate::GuestInfo {
+            upgrading: Some(guest_whole_ms(NOW)),
+            ..guest_info(expires_at)
+        }
+    }
+
+    fn guest_purge() -> crate::GuestPurge {
+        crate::GuestPurge {
+            claimed_at: guest_whole_ms(NOW + 1),
+            cause: "kicked".to_string(),
+            actor: Some("01JA0000000000000000000MOD".to_string()),
+            deleted: 7,
         }
     }
 
@@ -2597,11 +2827,15 @@ mod tests {
     }
 
     /// Fails if: removing a field, or an update that does not name the
-    /// guest details, clears them.
+    /// guest details, clears them, the mark of an upgrade under way, or any
+    /// of the server-side guest state.
     #[test]
     fn no_field_removal_clears_the_guest_marker() {
         let mut user = User {
-            guest: Some(guest_info(guest_far_future())),
+            guest: Some(guest_mid_upgrade(guest_far_future())),
+            guest_purge: Some(guest_purge()),
+            upgraded_at: Some(guest_whole_ms(NOW)),
+            guest_reacted: vec!["01JA0000000000000000000MS1".to_string()],
             ..Default::default()
         };
 
@@ -2631,7 +2865,14 @@ mod tests {
         }
         user.apply_options(PartialUser::default());
 
-        assert_eq!(user.guest, Some(guest_info(guest_far_future())));
+        assert_eq!(user.guest, Some(guest_mid_upgrade(guest_far_future())));
+        assert!(user.guest_upgrading());
+        assert_eq!(user.guest_purge, Some(guest_purge()));
+        assert_eq!(user.upgraded_at, Some(guest_whole_ms(NOW)));
+        assert_eq!(
+            user.guest_reacted,
+            vec!["01JA0000000000000000000MS1".to_string()]
+        );
     }
 
     #[tokio::test]
@@ -2762,6 +3003,782 @@ mod tests {
                 Some(guest_info(guest_far_future())),
                 "the stored user lost the marker"
             );
+        });
+    }
+
+    /// Fails if: a guest part-way to a full account stops counting as a
+    /// guest, its time stops running, or an account that finished the
+    /// upgrade still reads as a guest.
+    #[test]
+    fn a_guest_mid_upgrade_is_still_a_guest() {
+        let ordinary = User::default();
+        assert!(!ordinary.guest_upgrading());
+
+        let plain = User {
+            guest: Some(guest_info(guest_far_future())),
+            ..Default::default()
+        };
+        assert!(plain.is_guest());
+        assert!(
+            !plain.guest_upgrading(),
+            "the control: a plain guest is not mid-upgrade"
+        );
+
+        let upgrading = User {
+            guest: Some(guest_mid_upgrade(guest_far_future())),
+            ..Default::default()
+        };
+        assert!(upgrading.guest_upgrading());
+        assert!(upgrading.is_guest(), "a guest mid-upgrade is still a guest");
+        assert!(!upgrading.guest_expired());
+
+        let lapsed = User {
+            guest: Some(guest_mid_upgrade(iso8601_timestamp::Timestamp::UNIX_EPOCH)),
+            ..Default::default()
+        };
+        assert!(lapsed.is_guest());
+        assert!(lapsed.guest_upgrading());
+        assert!(
+            lapsed.guest_expired(),
+            "an upgrade under way does not stop the clock"
+        );
+
+        let upgraded = User {
+            upgraded_at: Some(guest_whole_ms(NOW)),
+            ..Default::default()
+        };
+        assert!(!upgraded.is_guest(), "an upgraded account is not a guest");
+        assert!(!upgraded.guest_upgrading());
+        assert!(!upgraded.guest_expired());
+    }
+
+    /// The server-side guest state (`guest.upgrading`, `guest_purge`,
+    /// `upgraded_at`, `guest_reacted`) round-trips through the stored user,
+    /// is left out of the stored document while unset, and never reaches
+    /// the v0 user (own view or anyone else's) or a v0 update.
+    #[tokio::test]
+    async fn guest_state_is_stored_but_never_in_the_v0_user() {
+        const SERVER_ONLY: [&str; 3] = ["guest_purge", "upgraded_at", "guest_reacted"];
+
+        let ordinary = User {
+            id: "01JA0000000000000000000GS2".to_string(),
+            username: "Ordinary".to_string(),
+            discriminator: "1007".to_string(),
+            ..Default::default()
+        };
+        let stored = serde_json::to_value(&ordinary).unwrap();
+        for key in SERVER_ONLY {
+            assert_eq!(
+                stored.get(key),
+                None,
+                "an ordinary user wrote `{key}`: {stored}"
+            );
+        }
+        let back: User = serde_json::from_value(stored).unwrap();
+        assert_eq!(back.guest_purge, None);
+        assert_eq!(back.upgraded_at, None);
+        assert!(back.guest_reacted.is_empty());
+
+        // A plain guest writes no `upgrading` key, and reads back without one
+        let plain = User {
+            guest: Some(guest_info(guest_far_future())),
+            ..ordinary.clone()
+        };
+        let stored = serde_json::to_value(&plain).unwrap();
+        assert_eq!(
+            stored["guest"]["server"], GUEST_SERVER,
+            "the control: the guest details are written: {stored}"
+        );
+        assert_eq!(stored["guest"].get("upgrading"), None, "{stored}");
+        let back: User = serde_json::from_value(stored).unwrap();
+        assert_eq!(back.guest, plain.guest);
+        assert!(!back.guest_upgrading());
+
+        // Everything set: all of it is stored and read back
+        let reacted = vec![
+            "01JA0000000000000000000MS1".to_string(),
+            "01JA0000000000000000000MS2".to_string(),
+        ];
+        let full = User {
+            guest: Some(guest_mid_upgrade(guest_far_future())),
+            guest_purge: Some(guest_purge()),
+            upgraded_at: Some(guest_whole_ms(NOW + 2)),
+            guest_reacted: reacted.clone(),
+            ..ordinary.clone()
+        };
+        let stored = serde_json::to_value(&full).unwrap();
+        assert!(stored["guest"].get("upgrading").is_some(), "{stored}");
+        for key in SERVER_ONLY {
+            assert!(stored.get(key).is_some(), "`{key}` was not written: {stored}");
+        }
+        assert_eq!(stored["guest_purge"]["cause"], "kicked");
+        assert_eq!(stored["guest_purge"]["actor"], "01JA0000000000000000000MOD");
+        assert_eq!(stored["guest_purge"]["deleted"], 7);
+        assert_eq!(stored["guest_reacted"], serde_json::json!(reacted));
+        let back: User = serde_json::from_value(stored).unwrap();
+        assert_eq!(back, full);
+        assert!(back.guest_upgrading());
+
+        // A claim stored with neither a moderator nor a count
+        let purge: crate::GuestPurge = serde_json::from_value(serde_json::json!({
+            "claimed_at": "2027-01-15T08:00:00.000Z",
+            "cause": "expired",
+        }))
+        .unwrap();
+        assert_eq!(purge.actor, None);
+        assert_eq!(purge.deleted, 0);
+        let written = serde_json::to_value(&purge).unwrap();
+        assert_eq!(written.get("actor"), None, "{written}");
+
+        // An update that names none of it writes none of it
+        let untouched = serde_json::to_value(PartialUser::default()).unwrap();
+        for key in SERVER_ONLY {
+            assert_eq!(untouched.get(key), None, "an empty update wrote `{key}`");
+        }
+
+        // Each v0 view keeps the public guest marker and leaves the rest out
+        let views = [
+            (
+                serde_json::to_value(full.clone().into_self(true).await).unwrap(),
+                "own view",
+            ),
+            (
+                serde_json::to_value(full.clone().into_known(None::<&User>, false).await).unwrap(),
+                "another view",
+            ),
+            (
+                serde_json::to_value(full.clone().into_known_static(false).await).unwrap(),
+                "static view",
+            ),
+        ];
+        for (view, case) in &views {
+            assert_eq!(
+                view["guest"]["server"], GUEST_SERVER,
+                "{case}: the control: the guest marker is public: {view}"
+            );
+            assert_eq!(view["guest"].get("upgrading"), None, "{case}: {view}");
+            for key in SERVER_ONLY {
+                assert_eq!(view.get(key), None, "{case}: `{key}`: {view}");
+            }
+        }
+
+        let partial: v0::PartialUser = PartialUser {
+            guest: Some(guest_mid_upgrade(guest_far_future())),
+            guest_purge: Some(guest_purge()),
+            upgraded_at: Some(guest_whole_ms(NOW + 2)),
+            guest_reacted: Some(reacted),
+            ..Default::default()
+        }
+        .into();
+        let partial = serde_json::to_value(partial).unwrap();
+        assert_eq!(
+            partial["guest"]["server"], GUEST_SERVER,
+            "v0 partial: the control: the guest marker goes out: {partial}"
+        );
+        assert_eq!(partial["guest"].get("upgrading"), None, "v0 partial: {partial}");
+        for key in SERVER_ONLY {
+            assert_eq!(partial.get(key), None, "v0 partial: `{key}`: {partial}");
+        }
+    }
+
+    /// The server-side guest state reads back from either database as it
+    /// was inserted
+    #[tokio::test]
+    async fn guest_state_survives_the_database() {
+        database_test!(|db| async move {
+            let user = User {
+                id: "01JA0000000000000000000GS3".to_string(),
+                username: "Stored".to_string(),
+                discriminator: "1008".to_string(),
+                guest: Some(guest_mid_upgrade(guest_far_future())),
+                guest_purge: Some(guest_purge()),
+                upgraded_at: Some(guest_whole_ms(NOW + 2)),
+                guest_reacted: vec!["01JA0000000000000000000MS1".to_string()],
+                ..Default::default()
+            };
+            db.insert_user(&user).await.unwrap();
+
+            let stored = db.fetch_user(&user.id).await.unwrap();
+            assert_eq!(stored.guest, user.guest);
+            assert!(stored.guest_upgrading());
+            assert_eq!(stored.guest_purge, user.guest_purge);
+            assert_eq!(stored.upgraded_at, user.upgraded_at);
+            assert_eq!(stored.guest_reacted, user.guest_reacted);
+
+            // An ordinary user reads back with none of it
+            let ordinary = User::create(&db, "Session".to_string(), None, None)
+                .await
+                .unwrap();
+            let stored = db.fetch_user(&ordinary.id).await.unwrap();
+            assert_eq!(stored.guest, None);
+            assert_eq!(stored.guest_purge, None);
+            assert_eq!(stored.upgraded_at, None);
+            assert!(stored.guest_reacted.is_empty());
+        });
+    }
+
+    /// 01ARZ3NDEKTSV4RRFFQ69G5FAV was minted at 1469922850259 ms (2016)
+    const OLD_ID: &str = "01ARZ3NDEKTSV4RRFFQ69G5FAV";
+
+    /// Fails if: the age of a former guest is read from its id, or the age
+    /// of any other account stops being read from its id.
+    #[test]
+    fn account_age_counts_from_the_upgrade_when_there_is_one() {
+        let by_id = User {
+            id: OLD_ID.to_string(),
+            ..Default::default()
+        };
+        assert_eq!(by_id.counted_from_ms(), Some(1_469_922_850_259));
+
+        let upgraded = User {
+            upgraded_at: Some(guest_whole_ms(NOW)),
+            ..by_id
+        };
+        assert_eq!(upgraded.counted_from_ms(), Some(NOW));
+
+        // `I`, `L`, `O` and `U` are not Crockford base32
+        let malformed = User {
+            id: "01USER0000000000000000BIT1".to_string(),
+            ..Default::default()
+        };
+        assert_eq!(malformed.counted_from_ms(), None);
+
+        let malformed_upgraded = User {
+            upgraded_at: Some(guest_whole_ms(NOW)),
+            ..malformed
+        };
+        assert_eq!(malformed_upgraded.counted_from_ms(), Some(NOW));
+    }
+
+    /// Fails if: a guest id from before the cutoff earns the badge for an
+    /// account that only became one after it.
+    #[test]
+    fn badges_early_adopter_counts_from_the_upgrade() {
+        let by_id = User {
+            id: OLD_ID.to_string(),
+            ..Default::default()
+        };
+        assert_eq!(
+            by_id.compute_badges(Some(1_500_000_000_000), NOW),
+            UserBadges::EarlyAdopter as u32,
+            "the control: the id alone is before the cutoff"
+        );
+
+        let upgraded = User {
+            upgraded_at: Some(guest_whole_ms(1_600_000_000_000)),
+            ..by_id
+        };
+        assert_eq!(upgraded.compute_badges(Some(1_500_000_000_000), NOW), 0);
+        assert_eq!(
+            upgraded.compute_badges(Some(1_700_000_000_000), NOW),
+            UserBadges::EarlyAdopter as u32
+        );
+    }
+
+    fn limits_assert_same(
+        actual: &revolt_config::FeaturesLimits,
+        expected: &revolt_config::FeaturesLimits,
+        case: &str,
+    ) {
+        assert_eq!(actual.servers, expected.servers, "{case}");
+        assert_eq!(actual.bots, expected.bots, "{case}");
+        assert_eq!(
+            actual.outgoing_friend_requests, expected.outgoing_friend_requests,
+            "{case}"
+        );
+        assert_eq!(actual.message_length, expected.message_length, "{case}");
+        assert_eq!(
+            actual.message_attachments, expected.message_attachments,
+            "{case}"
+        );
+        assert_eq!(actual.video, expected.video, "{case}");
+        assert_eq!(
+            actual.file_upload_size_limit, expected.file_upload_size_limit,
+            "{case}"
+        );
+    }
+
+    /// Fails if: a guest part-way to a full account gets any limits but the
+    /// guest ones. As in `limits_for_a_guest_are_the_guest_limits`, the id
+    /// is not a ULID and the referral count would earn the upload perk; the
+    /// upgrade stamp would count as a new account.
+    #[tokio::test]
+    async fn limits_for_a_guest_mid_upgrade_are_the_guest_limits() {
+        let guest = User {
+            guest: Some(guest_mid_upgrade(guest_far_future())),
+            upgraded_at: Some(iso8601_timestamp::Timestamp::now_utc()),
+            referral_count: Some(i32::MAX),
+            ..Default::default()
+        };
+
+        let configured = revolt_config::config().await.features.limits.guest;
+        limits_assert_same(&guest.limits().await, &configured, "mid-upgrade");
+    }
+
+    /// Fails if: an account that was a guest until a moment ago skips the
+    /// new-account limits because its guest id is old, an account upgraded
+    /// long ago is held to them forever, or an account that never was a
+    /// guest stops being judged by its id.
+    #[tokio::test]
+    async fn limits_count_account_age_from_the_upgrade() {
+        let limits = revolt_config::config().await.features.limits;
+        assert!(
+            limits.new_user.servers != limits.default.servers
+                || limits.new_user.bots != limits.default.bots,
+            "the control: the two blocks differ, so the asserts below can tell them apart"
+        );
+        let window = iso8601_timestamp::Duration::hours(limits.global.new_user_hours as i64);
+        let now = iso8601_timestamp::Timestamp::now_utc();
+
+        let old = User {
+            id: OLD_ID.to_string(),
+            ..Default::default()
+        };
+        limits_assert_same(
+            &old.limits().await,
+            &limits.default,
+            "the control: an old id with no upgrade is past the new-account limits",
+        );
+
+        let fresh = User {
+            id: ulid::Ulid::new().to_string(),
+            ..Default::default()
+        };
+        limits_assert_same(&fresh.limits().await, &limits.new_user, "a new id");
+
+        let just_upgraded = User {
+            upgraded_at: Some(now),
+            ..old.clone()
+        };
+        limits_assert_same(
+            &just_upgraded.limits().await,
+            &limits.new_user,
+            "an old id upgraded just now",
+        );
+
+        let long_upgraded = User {
+            upgraded_at: now.checked_sub(window + iso8601_timestamp::Duration::hours(1)),
+            ..old.clone()
+        };
+        assert!(long_upgraded.upgraded_at.is_some());
+        limits_assert_same(
+            &long_upgraded.limits().await,
+            &limits.default,
+            "an old id upgraded longer ago than the new-account window",
+        );
+    }
+
+    /// What a token lookup answered: "Ok", or the name of its error
+    fn events_outcome(result: &revolt_result::Result<(User, String)>) -> String {
+        match result {
+            Ok(_) => "Ok".to_string(),
+            Err(error) => format!("{:?}", error.error_type),
+        }
+    }
+
+    /// A stored user named "Visitor" behind a stored session, each with the
+    /// guest mark it is given
+    async fn events_pair(
+        db: &crate::Database,
+        tag: &str,
+        guest: Option<crate::GuestInfo>,
+        session_guest: bool,
+    ) -> (User, crate::Session) {
+        let user = User::create(
+            db,
+            "Visitor".to_string(),
+            None,
+            PartialUser {
+                guest,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        let session = crate::Session {
+            guest: session_guest,
+            ..from_token_session(
+                &format!("01SESSIONEVENTS{tag}"),
+                &user.id,
+                &format!("token-events-{tag}"),
+            )
+        };
+        db.save_session(&session).await.unwrap();
+
+        (user, session)
+    }
+
+    /// All 16 inputs. Fails if: any of the four checks moves, is dropped,
+    /// or answers with another error.
+    #[test]
+    fn guest_token_verdict_truth_table() {
+        // (session mark, user mark, expired, guests switched on) -> answer
+        const TABLE: [(bool, bool, bool, bool, &str); 16] = [
+            // Neither mark: an ordinary user, whatever else is said
+            (false, false, false, false, "Ok"),
+            (false, false, false, true, "Ok"),
+            (false, false, true, false, "Ok"),
+            (false, false, true, true, "Ok"),
+            // A mark while guests are off: refused before anything else
+            (true, false, false, false, "GuestsDisabled"),
+            (true, false, true, false, "GuestsDisabled"),
+            (false, true, false, false, "GuestsDisabled"),
+            (false, true, true, false, "GuestsDisabled"),
+            (true, true, false, false, "GuestsDisabled"),
+            (true, true, true, false, "GuestsDisabled"),
+            // One mark of the two: refused before the expiry is looked at
+            (true, false, false, true, "GuestNotAllowed"),
+            (true, false, true, true, "GuestNotAllowed"),
+            (false, true, false, true, "GuestNotAllowed"),
+            (false, true, true, true, "GuestNotAllowed"),
+            // Both marks, guests on: live passes, expired is a dead session
+            (true, true, false, true, "Ok"),
+            (true, true, true, true, "InvalidSession"),
+        ];
+
+        let mut seen = std::collections::HashSet::new();
+        for (session_guest, user_guest, guest_expired, guests_enabled, expected) in TABLE {
+            assert!(
+                seen.insert((session_guest, user_guest, guest_expired, guests_enabled)),
+                "the table lists an input twice"
+            );
+            let answer = match super::guest_token_verdict(
+                session_guest,
+                user_guest,
+                guest_expired,
+                guests_enabled,
+            ) {
+                Ok(()) => "Ok".to_string(),
+                Err(error) => format!("{:?}", error.error_type),
+            };
+            assert_eq!(
+                answer, expected,
+                "session {session_guest}, user {user_guest}, expired {guest_expired}, \
+                 on {guests_enabled}"
+            );
+        }
+        assert_eq!(seen.len(), 16);
+    }
+
+    /// Fails if: the events entry treats an ordinary user, a bot, an
+    /// unknown token or an orphaned session differently from `from_token`,
+    /// or the guest switch changes anything for a token with no guest mark.
+    #[tokio::test]
+    async fn events_token_treats_ordinary_users_and_bots_as_from_token() {
+        use crate::{Bot, PartialBot, UserHint};
+
+        database_test!(|db| async move {
+            let (user, session) = events_pair(&db, "ORDINARY", None, false).await;
+            assert!(!user.is_guest(), "the control: the user is not a guest");
+            let owner = User::create(&db, "Owner".to_string(), None, None)
+                .await
+                .unwrap();
+            let (bot, _) = Bot::create(&db, "Bot".to_string(), &owner, None::<PartialBot>)
+                .await
+                .unwrap();
+            // The session's user doc never existed
+            let orphan = from_token_session(
+                "01SESSIONEVENTSORPHAN",
+                "01USEREVENTSMISSING0000000",
+                "token-events-orphan",
+            );
+            db.save_session(&orphan).await.unwrap();
+
+            for guests_enabled in [None, Some(true), Some(false)] {
+                for hint in [UserHint::User, UserHint::Any] {
+                    let case = format!("{hint:?} {guests_enabled:?}");
+                    let (found, session_id) = User::from_token_for_events_with(
+                        &db,
+                        &session.token,
+                        hint,
+                        guests_enabled,
+                    )
+                    .await
+                    .unwrap_or_else(|error| panic!("{case}: {:?}", error.error_type));
+                    assert_eq!(found.id, user.id, "{case}");
+                    assert_eq!(session_id, session.id, "{case}");
+                }
+
+                for hint in [UserHint::Bot, UserHint::Any] {
+                    let case = format!("{hint:?} {guests_enabled:?}");
+                    let (found, session_id) =
+                        User::from_token_for_events_with(&db, &bot.token, hint, guests_enabled)
+                            .await
+                            .unwrap_or_else(|error| panic!("{case}: {:?}", error.error_type));
+                    assert_eq!(found.id, bot.id, "{case}");
+                    assert!(session_id.is_empty(), "{case}");
+                }
+
+                for (token, hints) in [
+                    (
+                        "token-that-does-not-exist",
+                        vec![UserHint::Any, UserHint::User, UserHint::Bot],
+                    ),
+                    (orphan.token.as_str(), vec![UserHint::Any, UserHint::User]),
+                    // A session token is not a bot token, nor the reverse
+                    (session.token.as_str(), vec![UserHint::Bot]),
+                    (bot.token.as_str(), vec![UserHint::User]),
+                ] {
+                    for hint in hints {
+                        let case = format!("{token} {hint:?} {guests_enabled:?}");
+                        assert_eq!(
+                            events_outcome(
+                                &User::from_token_for_events_with(
+                                    &db,
+                                    token,
+                                    hint,
+                                    guests_enabled
+                                )
+                                .await
+                            ),
+                            "InvalidSession",
+                            "{case}"
+                        );
+                    }
+                }
+            }
+
+            // The entry the events server calls
+            let (found, session_id) =
+                User::from_token_for_events(&db, &session.token, UserHint::Any)
+                    .await
+                    .unwrap();
+            assert_eq!(found.id, user.id);
+            assert_eq!(session_id, session.id);
+        });
+    }
+
+    /// Fails if: a live guest with both marks is refused while guests are
+    /// on (plain or part-way to a full account), gets through while they
+    /// are off, or `from_token` starts letting it in.
+    #[tokio::test]
+    async fn events_token_accepts_a_live_guest_only_while_guests_are_on() {
+        use crate::UserHint;
+
+        database_test!(|db| async move {
+            for (tag, guest) in [
+                ("PLAIN", guest_info(guest_far_future())),
+                ("UPGRADING", guest_mid_upgrade(guest_far_future())),
+            ] {
+                let (user, session) = events_pair(&db, tag, Some(guest), true).await;
+                assert!(
+                    user.is_guest() && session.guest,
+                    "{tag}: the control: both marks are set"
+                );
+                assert!(!user.guest_expired(), "{tag}: the control: not expired");
+
+                for hint in [UserHint::User, UserHint::Any] {
+                    let case = format!("{tag} {hint:?}");
+
+                    let (found, session_id) = User::from_token_for_events_with(
+                        &db,
+                        &session.token,
+                        hint.clone(),
+                        Some(true),
+                    )
+                    .await
+                    .unwrap_or_else(|error| {
+                        panic!("{case}: a live guest was refused: {:?}", error.error_type)
+                    });
+                    assert_eq!(found.id, user.id, "{case}");
+                    assert!(found.is_guest(), "{case}");
+                    assert_eq!(session_id, session.id, "{case}");
+
+                    assert_eq!(
+                        events_outcome(
+                            &User::from_token_for_events_with(
+                                &db,
+                                &session.token,
+                                hint.clone(),
+                                Some(false)
+                            )
+                            .await
+                        ),
+                        "GuestsDisabled",
+                        "{case}"
+                    );
+
+                    // The entry the events server calls reads the switch
+                    // from the config (off unless this machine turned it on)
+                    let expected = if revolt_config::config().await.features.guests.enabled {
+                        "Ok"
+                    } else {
+                        "GuestsDisabled"
+                    };
+                    assert_eq!(
+                        events_outcome(
+                            &User::from_token_for_events(&db, &session.token, hint.clone()).await
+                        ),
+                        expected,
+                        "{case}"
+                    );
+
+                    // The other entry stays closed to the same token
+                    from_token_assert_guest_refused(
+                        User::from_token(&db, &session.token, hint).await,
+                        &case,
+                    );
+                }
+            }
+        });
+    }
+
+    /// Fails if: a pair with only one of the two marks gets through, or is
+    /// answered with anything but `GuestNotAllowed` while guests are on.
+    #[tokio::test]
+    async fn events_token_refuses_a_half_marked_pair() {
+        use crate::UserHint;
+
+        database_test!(|db| async move {
+            let (ordinary, marked_session) = events_pair(&db, "SESSIONONLY", None, true).await;
+            assert!(!ordinary.is_guest() && marked_session.guest);
+            let (guest, plain_session) =
+                events_pair(&db, "USERONLY", Some(guest_info(guest_far_future())), false).await;
+            assert!(guest.is_guest() && !plain_session.guest);
+
+            for (pair, token) in [
+                ("session mark only", marked_session.token.as_str()),
+                ("user mark only", plain_session.token.as_str()),
+            ] {
+                for hint in [UserHint::User, UserHint::Any] {
+                    let case = format!("{pair} {hint:?}");
+                    assert_eq!(
+                        events_outcome(
+                            &User::from_token_for_events_with(
+                                &db,
+                                token,
+                                hint.clone(),
+                                Some(true)
+                            )
+                            .await
+                        ),
+                        "GuestNotAllowed",
+                        "{case}"
+                    );
+                    assert_eq!(
+                        events_outcome(
+                            &User::from_token_for_events_with(&db, token, hint, Some(false)).await
+                        ),
+                        "GuestsDisabled",
+                        "{case}"
+                    );
+                }
+            }
+        });
+    }
+
+    /// Fails if: an expired guest gets through, is answered with anything
+    /// but `InvalidSession` while guests are on, or has its token retried
+    /// as a bot token. The session here shares its token with a live bot,
+    /// so a retry would answer with the bot.
+    #[tokio::test]
+    async fn events_token_expired_guest_is_not_retried_as_a_bot() {
+        use crate::{Bot, PartialBot, UserHint};
+
+        database_test!(|db| async move {
+            let owner = User::create(&db, "Owner".to_string(), None, None)
+                .await
+                .unwrap();
+            let (bot, _) = Bot::create(&db, "Bot".to_string(), &owner, None::<PartialBot>)
+                .await
+                .unwrap();
+            User::from_token(&db, &bot.token, UserHint::Bot)
+                .await
+                .expect("the control: the token is a live bot token");
+
+            let user = User::create(
+                &db,
+                "Visitor".to_string(),
+                None,
+                PartialUser {
+                    guest: Some(guest_info(iso8601_timestamp::Timestamp::UNIX_EPOCH)),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+            assert!(user.guest_expired(), "the control: the guest has expired");
+            let session = crate::Session {
+                guest: true,
+                ..from_token_session("01SESSIONEVENTSEXPIRED", &user.id, &bot.token)
+            };
+            db.save_session(&session).await.unwrap();
+
+            for hint in [UserHint::User, UserHint::Any] {
+                let case = format!("{hint:?}");
+                assert_eq!(
+                    events_outcome(
+                        &User::from_token_for_events_with(
+                            &db,
+                            &session.token,
+                            hint.clone(),
+                            Some(true)
+                        )
+                        .await
+                    ),
+                    "InvalidSession",
+                    "{case}"
+                );
+                // Switched off comes first, as in the request guard
+                assert_eq!(
+                    events_outcome(
+                        &User::from_token_for_events_with(&db, &session.token, hint, Some(false))
+                            .await
+                    ),
+                    "GuestsDisabled",
+                    "{case}"
+                );
+            }
+        });
+    }
+
+    /// Fails if: the events entry lets a bot through whose user row is a
+    /// guest, whatever the guest switch says.
+    #[tokio::test]
+    async fn events_token_refuses_a_bot_whose_user_is_a_guest() {
+        use crate::{Bot, PartialBot, UserHint};
+
+        database_test!(|db| async move {
+            let owner = User::create(&db, "Owner".to_string(), None, None)
+                .await
+                .unwrap();
+            let (bot, _) = Bot::create(&db, "Bot".to_string(), &owner, None::<PartialBot>)
+                .await
+                .unwrap();
+            User::from_token_for_events(&db, &bot.token, UserHint::Bot)
+                .await
+                .expect("the control: the bot token works before the mark");
+
+            // Nothing writes this today; the row is forced into the state
+            db.update_user(
+                &bot.id,
+                &PartialUser {
+                    guest: Some(guest_info(guest_far_future())),
+                    ..Default::default()
+                },
+                vec![],
+            )
+            .await
+            .unwrap();
+
+            for guests_enabled in [None, Some(true), Some(false)] {
+                for hint in [UserHint::Bot, UserHint::Any] {
+                    let case = format!("{hint:?} {guests_enabled:?}");
+                    assert_eq!(
+                        events_outcome(
+                            &User::from_token_for_events_with(
+                                &db,
+                                &bot.token,
+                                hint,
+                                guests_enabled
+                            )
+                            .await
+                        ),
+                        "GuestNotAllowed",
+                        "{case}"
+                    );
+                }
+            }
         });
     }
 

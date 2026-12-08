@@ -1237,6 +1237,7 @@ impl From<crate::AuditLogAction> for AuditLogAction {
             crate::AuditLogAction::ProtectedSeatRelease => AuditLogAction::ProtectedSeatRelease,
             crate::AuditLogAction::ChannelProtect => AuditLogAction::ChannelProtect,
             crate::AuditLogAction::ChannelHistoryWipe => AuditLogAction::ChannelHistoryWipe,
+            crate::AuditLogAction::GuestRemove => AuditLogAction::GuestRemove,
             crate::AuditLogAction::Unknown => AuditLogAction::Unknown,
         }
     }
@@ -1274,6 +1275,7 @@ impl From<AuditLogAction> for crate::AuditLogAction {
             AuditLogAction::ProtectedSeatRelease => crate::AuditLogAction::ProtectedSeatRelease,
             AuditLogAction::ChannelProtect => crate::AuditLogAction::ChannelProtect,
             AuditLogAction::ChannelHistoryWipe => crate::AuditLogAction::ChannelHistoryWipe,
+            AuditLogAction::GuestRemove => crate::AuditLogAction::GuestRemove,
             AuditLogAction::Unknown => crate::AuditLogAction::Unknown,
         }
     }
@@ -1434,6 +1436,7 @@ impl From<crate::Server> for Server {
             voice_region: value.voice_region,
             afk_channel_id: value.afk_channel_id,
             afk_timeout: value.afk_timeout,
+            guest_voice_channel: value.guest_voice_channel,
         }
     }
 }
@@ -1469,6 +1472,7 @@ impl From<Server> for crate::Server {
             voice_region: value.voice_region,
             afk_channel_id: value.afk_channel_id,
             afk_timeout: value.afk_timeout,
+            guest_voice_channel: value.guest_voice_channel,
         }
     }
 }
@@ -1502,6 +1506,7 @@ impl From<crate::PartialServer> for PartialServer {
             voice_region: value.voice_region,
             afk_channel_id: value.afk_channel_id,
             afk_timeout: value.afk_timeout,
+            guest_voice_channel: value.guest_voice_channel,
         }
     }
 }
@@ -1535,6 +1540,7 @@ impl From<PartialServer> for crate::PartialServer {
             voice_region: value.voice_region,
             afk_channel_id: value.afk_channel_id,
             afk_timeout: value.afk_timeout,
+            guest_voice_channel: value.guest_voice_channel,
         }
     }
 }
@@ -1550,6 +1556,7 @@ impl From<crate::FieldsServer> for FieldsServer {
             crate::FieldsServer::VoiceRegion => FieldsServer::VoiceRegion,
             crate::FieldsServer::AfkChannel => FieldsServer::AfkChannel,
             crate::FieldsServer::AfkTimeout => FieldsServer::AfkTimeout,
+            crate::FieldsServer::GuestVoiceChannel => FieldsServer::GuestVoiceChannel,
         }
     }
 }
@@ -1565,6 +1572,7 @@ impl From<FieldsServer> for crate::FieldsServer {
             FieldsServer::VoiceRegion => crate::FieldsServer::VoiceRegion,
             FieldsServer::AfkChannel => crate::FieldsServer::AfkChannel,
             FieldsServer::AfkTimeout => crate::FieldsServer::AfkTimeout,
+            FieldsServer::GuestVoiceChannel => crate::FieldsServer::GuestVoiceChannel,
         }
     }
 }
@@ -2032,6 +2040,11 @@ impl From<User> for crate::User {
             welcomed_at: None,
             supporter: None,
             dm_guard: None,
+            // Kept on the server and never sent, so there is nothing to
+            // bring back
+            guest_purge: None,
+            upgraded_at: None,
+            guest_reacted: Vec::new(),
             name_style: value.name_style,
             cipher: value.cipher,
             custom_badge: value.custom_badge.map(|badge| crate::CustomBadge {
@@ -2102,6 +2115,10 @@ impl From<FieldsUser> for crate::FieldsUser {
             FieldsUser::Cipher => crate::FieldsUser::Cipher,
 
             FieldsUser::Internal => crate::FieldsUser::None,
+            // Only the server clears the guest marker, when a guest becomes a
+            // full account. The stored enum has no entry for it on purpose,
+            // so asking for it from outside removes nothing.
+            FieldsUser::Guest => crate::FieldsUser::None,
         }
     }
 }
@@ -2410,6 +2427,9 @@ impl From<BotInformation> for crate::BotInformation {
     }
 }
 
+// Every API form of a user gets its guest details from here. `upgrading`
+// stays on the server: a guest part-way through becoming a full account is
+// still shown as a guest, and nothing else.
 impl From<crate::GuestInfo> for GuestInfo {
     fn from(value: crate::GuestInfo) -> Self {
         GuestInfo {
@@ -2426,6 +2446,7 @@ impl From<GuestInfo> for crate::GuestInfo {
         crate::GuestInfo {
             expires_at: value.expires_at,
             server: value.server,
+            upgrading: None,
         }
     }
 }
@@ -4584,6 +4605,7 @@ mod guest_bridge_tests {
         crate::GuestInfo {
             expires_at: Timestamp::UNIX_EPOCH,
             server: GUEST_SERVER.to_string(),
+            upgrading: None,
         }
     }
 
@@ -4763,6 +4785,193 @@ mod guest_bridge_tests {
             let back: crate::PartialServer = partial.into();
             assert_eq!(back.allow_guests, setting);
         }
+    }
+
+    /// The names of the guest fields that are kept on the server
+    const SERVER_SIDE_NAMES: [&str; 4] =
+        ["upgrading", "guest_purge", "upgraded_at", "guest_reacted"];
+
+    /// A guest part-way through becoming a full account. It also carries
+    /// every other server-side guest field, which no real row does at once,
+    /// so one user covers them all.
+    fn guest_mid_upgrade() -> crate::User {
+        crate::User {
+            guest: Some(crate::GuestInfo {
+                upgrading: Some(Timestamp::UNIX_EPOCH),
+                ..guest_info()
+            }),
+            guest_purge: Some(crate::GuestPurge {
+                claimed_at: Timestamp::UNIX_EPOCH,
+                cause: "expired".to_string(),
+                actor: Some("01JA00000000000000000USERB".to_string()),
+                deleted: 3,
+            }),
+            upgraded_at: Some(Timestamp::UNIX_EPOCH),
+            guest_reacted: vec!["01JA000000000000000MESSAGE".to_string()],
+            ..guest()
+        }
+    }
+
+    fn assert_nothing_server_side(json: &str, view: &str) {
+        for name in SERVER_SIDE_NAMES {
+            assert!(
+                !json.contains(name),
+                "{view}: `{name}` reached the API form: {json}"
+            );
+        }
+    }
+
+    /// Fails if: a guest part-way through an upgrade stops being shown as a
+    /// guest in any view, or any view starts sending a server-side field.
+    #[tokio::test]
+    async fn a_guest_mid_upgrade_is_still_a_guest_and_sends_nothing_else() {
+        let db = Database::Reference(Default::default());
+        let stranger = stranger();
+
+        // The control: the stored form does write every one of the names
+        let stored = serde_json::to_string(&guest_mid_upgrade()).unwrap();
+        for name in SERVER_SIDE_NAMES {
+            assert!(stored.contains(name), "`{name}` is not stored: {stored}");
+        }
+
+        for perspective in [None, Some(&stranger)] {
+            let seen = guest_mid_upgrade().into(&db, perspective).await;
+            assert_eq!(seen.guest, expected());
+            assert_nothing_server_side(&serde_json::to_string(&seen).unwrap(), "into");
+
+            let known = guest_mid_upgrade().into_known(perspective, false).await;
+            assert_eq!(known.guest, expected());
+            assert_nothing_server_side(&serde_json::to_string(&known).unwrap(), "into_known");
+        }
+
+        let known = guest_mid_upgrade().into_known_static(false).await;
+        assert_eq!(known.guest, expected());
+        assert_nothing_server_side(
+            &serde_json::to_string(&known).unwrap(),
+            "into_known_static",
+        );
+
+        // The guest's own view gets no more than anyone else's
+        let own = guest_mid_upgrade().into_self(true).await;
+        assert_eq!(own.guest, expected());
+        assert_nothing_server_side(&serde_json::to_string(&own).unwrap(), "into_self");
+
+        let partial: v0::PartialUser = crate::PartialUser {
+            guest: guest_mid_upgrade().guest,
+            ..Default::default()
+        }
+        .into();
+        assert_eq!(partial.guest, expected());
+        assert_nothing_server_side(&serde_json::to_string(&partial).unwrap(), "partial");
+    }
+
+    /// Fails if: a user rebuilt from its API form is no longer a guest, or
+    /// comes back with server-side guest state it was never sent with.
+    #[tokio::test]
+    async fn the_trip_back_leaves_the_server_side_fields_empty() {
+        let seen = guest_mid_upgrade().into_known_static(false).await;
+        let back: crate::User = seen.into();
+
+        assert!(back.is_guest());
+        assert_eq!(back.guest, Some(guest_info()));
+        assert_eq!(back.guest_purge, None);
+        assert_eq!(back.upgraded_at, None);
+        assert!(back.guest_reacted.is_empty());
+    }
+
+    /// Fails if: `remove: ["Guest"]` from outside reaches a stored field.
+    #[test]
+    fn removing_the_guest_field_maps_to_no_stored_field() {
+        let asked: Vec<v0::FieldsUser> =
+            serde_json::from_value(serde_json::json!(["Guest"])).unwrap();
+        assert_eq!(asked, vec![v0::FieldsUser::Guest]);
+
+        let mut user = guest();
+        for field in asked {
+            let field: crate::FieldsUser = field.into();
+            assert_eq!(field, crate::FieldsUser::None);
+            user.remove_field(&field);
+        }
+        assert_eq!(user.guest, Some(guest_info()));
+    }
+
+    const GUEST_VOICE: &str = "01JA000000000000000000VOICE";
+
+    #[test]
+    fn a_server_keeps_its_guest_voice_channel() {
+        let mut stored = server(true);
+        stored.guest_voice_channel = Some(GUEST_VOICE.to_string());
+
+        let seen: v0::Server = stored.into();
+        assert_eq!(seen.guest_voice_channel.as_deref(), Some(GUEST_VOICE));
+        let json = serde_json::to_value(&seen).unwrap();
+        assert_eq!(
+            json.get("guest_voice_channel"),
+            Some(&serde_json::Value::String(GUEST_VOICE.to_string()))
+        );
+
+        let back: crate::Server = seen.into();
+        assert_eq!(back.guest_voice_channel.as_deref(), Some(GUEST_VOICE));
+
+        let unset: v0::Server = server(true).into();
+        assert_eq!(unset.guest_voice_channel, None);
+        let json = serde_json::to_value(&unset).unwrap();
+        assert_eq!(json.get("guest_voice_channel"), None);
+    }
+
+    #[test]
+    fn a_partial_server_keeps_its_guest_voice_channel() {
+        for setting in [Some(GUEST_VOICE.to_string()), None] {
+            let partial: v0::PartialServer = crate::PartialServer {
+                guest_voice_channel: setting.clone(),
+                ..Default::default()
+            }
+            .into();
+            assert_eq!(partial.guest_voice_channel, setting);
+
+            let json = serde_json::to_value(&partial).unwrap();
+            assert_eq!(
+                json.get("guest_voice_channel"),
+                setting.clone().map(serde_json::Value::String).as_ref()
+            );
+
+            let back: crate::PartialServer = partial.into();
+            assert_eq!(back.guest_voice_channel, setting);
+        }
+    }
+
+    /// Fails if: clearing the guest voice channel by name, or the audit
+    /// entry for a removed guest, is lost or renamed between the two forms.
+    #[test]
+    fn the_guest_field_name_and_audit_action_convert_both_ways() {
+        let asked: Vec<v0::FieldsServer> =
+            serde_json::from_value(serde_json::json!(["GuestVoiceChannel"])).unwrap();
+        assert_eq!(asked, vec![v0::FieldsServer::GuestVoiceChannel]);
+        assert_eq!(
+            crate::FieldsServer::from(v0::FieldsServer::GuestVoiceChannel),
+            crate::FieldsServer::GuestVoiceChannel
+        );
+        assert_eq!(
+            v0::FieldsServer::from(crate::FieldsServer::GuestVoiceChannel),
+            v0::FieldsServer::GuestVoiceChannel
+        );
+
+        assert_eq!(
+            v0::AuditLogAction::from(crate::AuditLogAction::GuestRemove),
+            v0::AuditLogAction::GuestRemove
+        );
+        assert_eq!(
+            crate::AuditLogAction::from(v0::AuditLogAction::GuestRemove),
+            crate::AuditLogAction::GuestRemove
+        );
+        assert_eq!(
+            serde_json::to_value(v0::AuditLogAction::GuestRemove).unwrap(),
+            serde_json::json!("guest_remove")
+        );
+        assert_eq!(
+            serde_json::to_value(crate::AuditLogAction::GuestRemove).unwrap(),
+            serde_json::json!("guest_remove")
+        );
     }
 }
 

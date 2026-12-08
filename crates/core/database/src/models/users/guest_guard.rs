@@ -6,7 +6,7 @@
 use std::ops::Deref;
 
 use revolt_okapi::openapi3::{SecurityScheme, SecuritySchemeData};
-use revolt_result::{Error, ErrorType};
+use revolt_result::{note_guard_refusal, Error, ErrorType};
 use revolt_rocket_okapi::{
     gen::OpenApiGenerator,
     request::{OpenApiFromRequest, RequestHeaderInput},
@@ -35,6 +35,11 @@ use crate::{credential_error_status, credential_lookup_error, Database, RawSessi
 ///
 /// Passing this guard says who is calling and nothing more. A route that
 /// takes it still has to check what a guest may do there.
+///
+/// Rocket answers a failed guard with a page of its own, so a refusal is
+/// noted on the request first: the 403 catcher then tells the client which
+/// guest refusal it was. Nothing else is kept by the note, so a guest whose
+/// time has run out still gets a plain 401.
 #[derive(Debug, Clone)]
 pub struct GuestOrUser(pub User);
 
@@ -170,7 +175,10 @@ impl<'r> FromRequest<'r> for GuestOrUser {
 
         match &outcome.0 {
             Ok(user) => Outcome::Success(GuestOrUser(user.clone())),
-            Err((status, error)) => Outcome::Error((*status, error.clone())),
+            Err((status, error)) => {
+                note_guard_refusal(request, error);
+                Outcome::Error((*status, error.clone()))
+            }
         }
     }
 }
@@ -350,5 +358,223 @@ mod tests {
                  enabled={guests_enabled}: got {result:?}"
             );
         }
+    }
+
+    /// The events server decides with `guest_token_verdict`, which has no
+    /// HTTP status. Fails if: the two ever disagree on who gets through, or
+    /// on the reason given to one who does not.
+    #[test]
+    fn the_events_verdict_agrees_on_every_combination() {
+        for (session_guest, user_guest, guest_expired, guests_enabled, expected) in TRUTH_TABLE {
+            let here = guest_verdict(session_guest, user_guest, guest_expired, guests_enabled);
+            let there = match crate::guest_token_verdict(
+                session_guest,
+                user_guest,
+                guest_expired,
+                guests_enabled,
+            ) {
+                Ok(()) => Allowed,
+                Err(error) => match error.error_type {
+                    ErrorType::GuestsDisabled => GuestsDisabled,
+                    ErrorType::GuestNotAllowed => GuestNotAllowed,
+                    ErrorType::InvalidSession => Expired,
+                    _ => panic!("unexpected refusal from the events verdict: {error:?}"),
+                },
+            };
+
+            assert_eq!(
+                there, expected,
+                "the events verdict: session={session_guest} user={user_guest} \
+                 expired={guest_expired} enabled={guests_enabled}"
+            );
+            assert_eq!(
+                observed(&here),
+                there,
+                "session={session_guest} user={user_guest} expired={guest_expired} \
+                 enabled={guests_enabled}"
+            );
+        }
+    }
+
+    // What a refused guest is sent. The verdicts are covered above and in the
+    // other guards' files; below, the three guards run on a small Rocket of
+    // their own, with the 403 catcher the API server registers, and the
+    // answer is read as a client would read it.
+    use rocket::{
+        http::{Accept, Header},
+        local::asynchronous::Client,
+    };
+
+    use crate::Session;
+
+    #[rocket::get("/session")]
+    fn takes_session(_session: Session) -> &'static str {
+        "in"
+    }
+
+    #[rocket::get("/user")]
+    fn takes_user(_user: User) -> &'static str {
+        "in"
+    }
+
+    #[rocket::get("/guest-or-user")]
+    fn takes_guest_or_user(_user: GuestOrUser) -> &'static str {
+        "in"
+    }
+
+    /// 2100-01-01
+    fn far_future() -> iso8601_timestamp::Timestamp {
+        iso8601_timestamp::Timestamp::UNIX_EPOCH
+            .checked_add(iso8601_timestamp::Duration::milliseconds(4_102_444_800_000))
+            .unwrap()
+    }
+
+    fn stored_user(id: &str, guest_until: Option<iso8601_timestamp::Timestamp>) -> User {
+        User {
+            id: id.to_string(),
+            username: id.to_string(),
+            discriminator: "0001".to_string(),
+            guest: guest_until.map(|expires_at| crate::GuestInfo {
+                expires_at,
+                server: "01GUARDHTTPSERVER000000000".to_string(),
+                upgrading: None,
+            }),
+            ..Default::default()
+        }
+    }
+
+    fn stored_session(id: &str, user_id: &str, guest: bool) -> Session {
+        Session {
+            id: id.to_string(),
+            user_id: user_id.to_string(),
+            token: format!("token-{id}"),
+            name: "test".to_string(),
+            last_seen: iso8601_timestamp::Timestamp::now_utc(),
+            origin: None,
+            subscription: None,
+            guest,
+        }
+    }
+
+    async fn client(db: &Database, with_catcher: bool) -> Client {
+        let mut app = rocket::build().manage(db.clone()).mount(
+            "/",
+            rocket::routes![takes_session, takes_user, takes_guest_or_user],
+        );
+        if with_catcher {
+            app = app.register("/", vec![revolt_result::guard_refusal_catcher()]);
+        }
+
+        Client::untracked(app).await.expect("a local rocket")
+    }
+
+    /// Status and JSON body of a GET that carries `token` as its session
+    /// token (`Null` when the body is not JSON)
+    async fn get(client: &Client, path: &'static str, token: &str) -> (Status, serde_json::Value) {
+        let response = client
+            .get(path)
+            .header(Header::new("x-session-token", token.to_string()))
+            .header(Accept::JSON)
+            .dispatch()
+            .await;
+
+        let status = response.status();
+        let body = response.into_string().await.unwrap_or_default();
+        (
+            status,
+            serde_json::from_str(&body).unwrap_or(serde_json::Value::Null),
+        )
+    }
+
+    /// Fails if: a guard refuses a guest without noting it, so the client
+    /// gets Rocket's own 403 page and cannot tell why; a refusal changes
+    /// status; or the note reaches a request that is not a guest refusal.
+    #[rocket::async_test]
+    async fn a_refused_guest_is_told_why() {
+        database_test!(|db| async move {
+            let guest = stored_user("01GUARDHTTPGUEST0000000000", Some(far_future()));
+            let lapsed = stored_user(
+                "01GUARDHTTPLAPSED000000000",
+                Some(iso8601_timestamp::Timestamp::UNIX_EPOCH),
+            );
+            let ordinary = stored_user("01GUARDHTTPORDINARY0000000", None);
+            for user in [&guest, &lapsed, &ordinary] {
+                db.insert_user(user).await.unwrap();
+            }
+
+            // Both marks, the mark on the session only, the mark on the user
+            // only, both marks on a guest out of time, and no mark at all
+            let real = stored_session("01GUARDHTTPSESSIONREAL0000", &guest.id, true);
+            let session_only = stored_session("01GUARDHTTPSESSIONONLY0000", &ordinary.id, true);
+            let user_only = stored_session("01GUARDHTTPSESSIONUSERONLY", &guest.id, false);
+            let expired = stored_session("01GUARDHTTPSESSIONLAPSED00", &lapsed.id, true);
+            let plain = stored_session("01GUARDHTTPSESSIONPLAIN000", &ordinary.id, false);
+            for session in [&real, &session_only, &user_only, &expired, &plain] {
+                db.save_session(session).await.unwrap();
+            }
+
+            // The guard that lets guests in answers by the switch, which is
+            // off unless this run's configuration turned it on
+            let guests_enabled = revolt_config::config().await.features.guests.enabled;
+            let half_marked = if guests_enabled {
+                "GuestNotAllowed"
+            } else {
+                "GuestsDisabled"
+            };
+
+            let mut refused = vec![
+                ("/session", &real, "GuestNotAllowed"),
+                ("/session", &session_only, "GuestNotAllowed"),
+                ("/user", &real, "GuestNotAllowed"),
+                ("/user", &session_only, "GuestNotAllowed"),
+                ("/user", &user_only, "GuestNotAllowed"),
+                ("/user", &expired, "GuestNotAllowed"),
+                ("/guest-or-user", &session_only, half_marked),
+                ("/guest-or-user", &user_only, half_marked),
+            ];
+            if !guests_enabled {
+                refused.push(("/guest-or-user", &real, "GuestsDisabled"));
+                refused.push(("/guest-or-user", &expired, "GuestsDisabled"));
+            }
+
+            let with_catcher = client(&db, true).await;
+            let without_catcher = client(&db, false).await;
+
+            for (path, session, kind) in refused {
+                let case = format!("{path} with session {}", session.id);
+
+                let (status, body) = get(&with_catcher, path, &session.token).await;
+                assert_eq!(status, Status::Forbidden, "{case}");
+                assert_eq!(body, serde_json::json!({ "type": kind }), "{case}");
+
+                // The control: without the catcher the same refusal is
+                // Rocket's own page, which does not say why
+                let (status, body) = get(&without_catcher, path, &session.token).await;
+                assert_eq!(status, Status::Forbidden, "{case}");
+                assert_eq!(body.get("type"), None, "{case}: {body}");
+            }
+
+            // Nothing else changes: an ordinary session gets in, and an
+            // unknown token is a 401 that names no guest refusal
+            for path in ["/session", "/user", "/guest-or-user"] {
+                let (status, _) = get(&with_catcher, path, &plain.token).await;
+                assert_eq!(status, Status::Ok, "{path}: an ordinary session");
+
+                let (status, body) = get(&with_catcher, path, "token-nobody-holds").await;
+                assert_eq!(status, Status::Unauthorized, "{path}: an unknown token");
+                assert_eq!(body.get("type"), None, "{path}: {body}");
+            }
+
+            // With guests switched on, a live guest gets in and one out of
+            // time is signed out with a plain 401
+            if guests_enabled {
+                let (status, _) = get(&with_catcher, "/guest-or-user", &real.token).await;
+                assert_eq!(status, Status::Ok, "a live guest");
+
+                let (status, body) = get(&with_catcher, "/guest-or-user", &expired.token).await;
+                assert_eq!(status, Status::Unauthorized, "an expired guest");
+                assert_eq!(body.get("type"), None, "an expired guest: {body}");
+            }
+        });
     }
 }

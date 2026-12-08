@@ -22,6 +22,18 @@ fn blob_claim_device(message: &Message) -> Result<&str> {
         .ok_or_else(|| create_error!(ProtectedBlobInvalid))
 }
 
+/// The first message id of the millisecond `since` falls in, so comparing an
+/// id against it asks "written at or after `since`". A time before the epoch
+/// reads as the epoch.
+fn first_id_at(since: SystemTime) -> String {
+    let ms = since
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_millis())
+        .unwrap_or(0);
+
+    ulid::Ulid::from_parts(u64::try_from(ms).unwrap_or(u64::MAX), 0).to_string()
+}
+
 /// How far past the read pointer an unread summary looks before it gives up.
 /// The reader's own messages are skipped, so without this bound a channel
 /// full of them would be walked to its end on every connect. Ten caps' worth
@@ -194,6 +206,24 @@ pub trait AbstractMessages: Sync + Send {
         author: &str,
         since: SystemTime
     ) -> Result<HashMap<String, Vec<String>>>;
+
+    /// Up to `limit` `(channel, message id)` pairs of the messages `author`
+    /// wrote in `channels` at or after `since`, oldest first
+    ///
+    /// The lower bound is the first id of `since`'s millisecond, so a message
+    /// written in that same millisecond is included. `limit` is clamped to
+    /// at least 1. Nothing is deleted.
+    ///
+    /// On MongoDB the read is hinted onto the `author` index, which bounds it
+    /// by the author's own messages. A row that does not read back fails the
+    /// call: an empty answer must only ever mean nothing is left.
+    async fn fetch_message_ids_by_author_since(
+        &self,
+        channels: &[String],
+        author: &str,
+        since: SystemTime,
+        limit: usize,
+    ) -> Result<Vec<(String, String)>>;
 
     /// Delete every message of a user
     ///
@@ -638,6 +668,105 @@ mod tests {
                 0,
                 "the scan stops after UNREAD_SCAN_WINDOW messages"
             );
+        });
+    }
+
+    /// The read behind the guest removal: only the author's messages, only
+    /// in the listed channels, only from `since` on, oldest first, at most
+    /// `limit` of them, and nothing deleted.
+    #[tokio::test]
+    async fn fetch_message_ids_by_author_since_scopes_orders_and_limits() {
+        database_test!(|db| async move {
+            use std::time::{Duration, SystemTime};
+
+            let author = "01IDSAUTHOR000000000000000";
+            let other = "01OTHERAUTHOR0000000000000";
+            let chan_a = "01CHANIDS00000000000000001";
+            let chan_b = "01CHANIDS00000000000000002";
+            let chan_c = "01CHANIDS00000000000000003";
+            let since = SystemTime::UNIX_EPOCH + Duration::from_millis(1_000);
+
+            let mk = |ms: u64, rand: u128, chan: &str, by: &str| Message {
+                id: ulid::Ulid::from_parts(ms, rand).to_string(),
+                channel: chan.to_string(),
+                author: by.to_string(),
+                content: Some("hello".to_string()),
+                ..Default::default()
+            };
+
+            // In the millisecond of `since`, at both ends of it: the bound
+            // is the start of that millisecond.
+            let at_since_first = mk(1_000, 0, chan_a, author);
+            let at_since_last = mk(1_000, u128::MAX >> 48, chan_b, author);
+            let hit_a = mk(2_000, 1, chan_a, author);
+            let hit_b = mk(2_500, 2, chan_b, author);
+            let hit_a_late = mk(3_000, 3, chan_a, author);
+            // Before `since`, by someone else, and in a channel not passed in.
+            let early = mk(999, 4, chan_a, author);
+            let other_author = mk(2_000, 5, chan_a, other);
+            let unlisted = mk(2_000, 6, chan_c, author);
+
+            let hits = [&at_since_first, &at_since_last, &hit_a, &hit_b, &hit_a_late];
+            let controls = [&early, &other_author, &unlisted];
+            // Stored newest first, so the order of the answer is the op's.
+            for message in hits.iter().rev().chain(controls.iter()) {
+                db.insert_message(message).await.unwrap();
+            }
+
+            let listed = [chan_a.to_string(), chan_b.to_string()];
+            let expected: Vec<(String, String)> = hits
+                .iter()
+                .map(|message| (message.channel.clone(), message.id.clone()))
+                .collect();
+
+            let all = db
+                .fetch_message_ids_by_author_since(&listed, author, since, 100)
+                .await
+                .unwrap();
+            assert_eq!(all, expected, "the author's rows in the listed channels, oldest first");
+
+            let two = db
+                .fetch_message_ids_by_author_since(&listed, author, since, 2)
+                .await
+                .unwrap();
+            assert_eq!(two, expected[..2].to_vec(), "the two oldest");
+
+            let clamped = db
+                .fetch_message_ids_by_author_since(&listed, author, since, 0)
+                .await
+                .unwrap();
+            assert_eq!(clamped, expected[..1].to_vec(), "a limit of 0 reads one row");
+
+            let later = SystemTime::UNIX_EPOCH + Duration::from_millis(2_600);
+            let late = db
+                .fetch_message_ids_by_author_since(&listed, author, later, 100)
+                .await
+                .unwrap();
+            assert_eq!(late, expected[4..].to_vec(), "a later bound drops the earlier rows");
+
+            let by_other = db
+                .fetch_message_ids_by_author_since(&listed, other, since, 100)
+                .await
+                .unwrap();
+            assert_eq!(
+                by_other,
+                vec![(chan_a.to_string(), other_author.id.clone())],
+                "another author's rows are their own"
+            );
+
+            let nowhere = db
+                .fetch_message_ids_by_author_since(&[], author, since, 100)
+                .await
+                .unwrap();
+            assert!(nowhere.is_empty(), "no channels, no rows: {nowhere:?}");
+
+            for message in hits.iter().chain(controls.iter()) {
+                assert!(
+                    db.fetch_message(&message.id).await.is_ok(),
+                    "the read deleted {}",
+                    message.id
+                );
+            }
         });
     }
 

@@ -244,4 +244,12 @@ impl AbstractChannelUnreads for ReferenceDb {
         }
         Ok(())
     }
+
+    /// Remove every unread row of one user; see the trait. Takes the
+    /// `channel_unreads` lock alone.
+    async fn delete_unreads_for_user(&self, user_id: &str) -> Result<()> {
+        let mut unreads = self.channel_unreads.lock().await;
+        unreads.retain(|key, _| key.user != user_id);
+        Ok(())
+    }
 }
