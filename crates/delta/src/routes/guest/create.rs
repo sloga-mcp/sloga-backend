@@ -1138,6 +1138,10 @@ mod tests {
         assert_eq!(status, Status::Ok, "the control: {}", answer);
         assert_eq!(answer["server_id"], server.id.as_str(), "{}", answer);
 
+        // Made before the rows are counted: the count of accounts is not
+        // per server
+        let (_, _, other_owner) = harness.new_user().await;
+
         let before = rows(&harness, &server.id).await;
 
         let answer = post(&harness, body(&server.id)).await;
@@ -1162,7 +1166,6 @@ mod tests {
         assert_refused(&answer, Status::Forbidden, "GuestNotAllowed", "a group");
 
         // A server that has not turned guests on
-        let (_, _, other_owner) = harness.new_user().await;
         let (closed, channels) = harness.new_server(&other_owner).await;
         let closed_code = invite_to(&harness, &other_owner, &channels[0]).await;
         let closed_before = rows(&harness, &closed.id).await;

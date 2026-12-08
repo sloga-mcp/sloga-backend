@@ -4889,8 +4889,8 @@ mod guest_tests {
 
     /// Fails if: the 12-hour mention rule of a public server reads the
     /// account's id again instead of `counted_from_ms`, so a guest that
-    /// became an account a moment ago mentions people at once; or an old
-    /// account loses its mentions.
+    /// became an account a moment ago pings the people it replies to at
+    /// once; or an old account loses its mentions.
     #[test]
     fn mentions_in_a_public_server_wait_twelve_hours_from_the_upgrade() {
         rt().block_on(async {
@@ -4920,13 +4920,31 @@ mod guest_tests {
                     .expect("member");
             }
 
-            let body = json!({ "content": format!("<@{}> hello", owner.id) });
+            // The rule gates the mention a reply carries. The one replied
+            // to is a member with a row of its own.
+            let (_, target_session, target) = harness.new_user().await;
+            Member::create(&harness.db, &server, &target, None)
+                .await
+                .expect("member");
+            let (status, first) = send(
+                &harness,
+                &target_session.token,
+                &channel,
+                json!({ "content": "first" }),
+            )
+            .await;
+            assert_eq!(status, Status::Ok, "{first}");
+
+            let body = json!({
+                "content": "hello",
+                "replies": [{ "id": first["_id"], "mention": true }],
+            });
 
             let (status, answer) = send(&harness, &old_token, &channel, body.clone()).await;
             assert_eq!(status, Status::Ok, "{answer}");
             assert_eq!(
                 answer["mentions"],
-                json!([owner.id]),
+                json!([target.id]),
                 "an old account mentions: {answer}"
             );
 

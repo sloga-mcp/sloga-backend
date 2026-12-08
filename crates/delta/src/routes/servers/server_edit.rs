@@ -2250,9 +2250,23 @@ mod test {
         session: &Session,
         body: serde_json::Value,
     ) -> (Status, serde_json::Value) {
-        let (status, body) =
-            edit_with_headers(harness, server_id, session, body, None, None).await;
-        (status, serde_json::from_str(&body).unwrap_or_default())
+        let (mut status, mut text) =
+            edit_with_headers(harness, server_id, session, body.clone(), None, None).await;
+        // Five edits of one server are allowed in ten seconds; a test that
+        // makes more waits for its turn
+        let mut waits = 0;
+        while status == Status::TooManyRequests {
+            waits += 1;
+            assert!(waits <= 5, "still rate limited after five waits");
+            let wait = serde_json::from_str::<serde_json::Value>(&text)
+                .ok()
+                .and_then(|answer| answer["retry_after"].as_u64())
+                .unwrap_or(1000);
+            rocket::tokio::time::sleep(std::time::Duration::from_millis(wait + 50)).await;
+            (status, text) =
+                edit_with_headers(harness, server_id, session, body.clone(), None, None).await;
+        }
+        (status, serde_json::from_str(&text).unwrap_or_default())
     }
 
     async fn stored_allow_guests(harness: &TestHarness, server_id: &str) -> bool {

@@ -1158,9 +1158,10 @@ mod tests {
                 .unwrap();
             assert!(claimed.is_some(), "the control: the removal claimed it");
 
+            // The session of a guest that is being removed is no longer
+            // accepted, so the guard answers before the route does
             let (status, body) = finish(&harness, &session, &code, PASSWORD).await;
-            assert_eq!(status, Status::Forbidden, "{}", body);
-            assert_eq!(kind(&body), "GuestNotAllowed");
+            assert_eq!(status, Status::Unauthorized, "{}", body);
 
             assert_plain_guest(&harness, &guest, &session, "being removed").await;
             let user = harness.db.fetch_user(&guest.id).await.unwrap();
