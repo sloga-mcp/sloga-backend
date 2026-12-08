@@ -786,14 +786,23 @@ impl AbstractUsers for MongoDb {
     }
 
     /// Claim one guest for removal, whatever its expiry
+    ///
+    /// With `server_id` the server match is part of both claim filters, so
+    /// a guest of another server is never written to.
     async fn claim_guest_purge(
         &self,
         user_id: &str,
+        server_id: Option<&str>,
         now: Timestamp,
         cause: &str,
         actor: Option<&str>,
     ) -> Result<Option<User>> {
-        claim_guest_purge_where(self, user_id, &now, any_guest_filter(), cause, actor).await
+        let mut scope = any_guest_filter();
+        if let Some(server_id) = server_id {
+            scope.insert("guest.server", server_id);
+        }
+
+        claim_guest_purge_where(self, user_id, &now, scope, cause, actor).await
     }
 
     /// Read up to `limit` candidates through the `guest_expires_at` index,
@@ -1006,6 +1015,35 @@ impl AbstractUsers for MongoDb {
             .map_err(|_| create_database_error!("update_one", COL))
     }
 
+    /// Finish an upgrade from under a held purge claim
+    ///
+    /// One filtered update on the fence the purge's progress and delete use,
+    /// so it and the delete can never both apply.
+    async fn finish_guest_upgrade_claimed(
+        &self,
+        user_id: &str,
+        claimed_at: Timestamp,
+        at: Timestamp,
+    ) -> Result<bool> {
+        self.col::<User>(COL)
+            .update_one(
+                guest_purge_fenced_filter(user_id, &claimed_at)?,
+                doc! {
+                    "$unset": {
+                        "guest": "",
+                        "guest_purge": "",
+                        "guest_reacted": ""
+                    },
+                    "$set": {
+                        "upgraded_at": timestamp_ms(&at)
+                    }
+                },
+            )
+            .await
+            .map(|result| result.matched_count == 1)
+            .map_err(|_| create_database_error!("update_one", COL))
+    }
+
     /// Fetch up to `limit` guests carrying the upgrade mark
     ///
     /// `guest.expires_at: { $exists: true }` is true of every guest and of
@@ -1132,8 +1170,9 @@ fn guest_purge_open_filter(now: &Timestamp) -> Result<Document> {
     })
 }
 
-/// The filter of one purge claim: this row, in `scope` (any guest, or an
-/// expired one), not being upgraded, and in the claim state `claim` names
+/// The filter of one purge claim: this row, in `scope` (any guest, a guest
+/// of one server, or an expired one), not being upgraded, and in the claim
+/// state `claim` names
 fn guest_purge_claim_filter(user_id: &str, scope: Document, claim: Document) -> Document {
     doc! {
         "_id": user_id,

@@ -675,6 +675,13 @@ pub async fn edit(
             Server::clear_afk_channel_if_pointing_at(db, server, id).await?;
         }
 
+        // The server's guest voice channel is the same kind of pointer: a
+        // channel with no voice is nowhere to take a guest. Cleared in this
+        // place for the reasons given above.
+        if let Channel::TextChannel { server, id, .. } = &channel {
+            Server::clear_guest_voice_channel_if_pointing_at(db, server, id).await?;
+        }
+
         delete_voice_channel(db, voice_client, &UserVoiceChannel::from_channel(&channel)).await?;
     }
 
@@ -4073,5 +4080,134 @@ mod tests {
             body
         );
         assert_eq!(body.matches("reconciled").count(), 2, "{}", body);
+    }
+
+    // ---- The guest voice channel pointer on de-voice ------------------------
+
+    /// The guest voice channel is cleared where the AFK designation is: in
+    /// the de-voice block, in exactly one place, before the teardown, as a
+    /// statement of its own. Mutations: the clear deleted; the clear moved
+    /// below the teardown or out of the block.
+    #[test]
+    fn devoicing_clears_the_guest_voice_channel_before_the_teardown() {
+        const DEVOICE: &str = "if channel.voice().is_none() \u{7b}";
+        const CLEAR: &str = "if let Channel::TextChannel \u{7b} server, id, .. \u{7d} = &channel \
+             \u{7b} \
+             Server::clear_guest_voice_channel_if_pointing_at(db, server, id).await?; \u{7d}";
+        const TEARDOWN: &str = "delete_voice_channel(db, voice_client, \
+             &UserVoiceChannel::from_channel(&channel)).await?;";
+
+        let body = route_body();
+        assert_eq!(
+            body.matches("clear_guest_voice_channel_if_pointing_at(").count(),
+            1,
+            "the route clears the guest voice channel in exactly one place: {body}"
+        );
+
+        let block = braced(
+            &body,
+            body.find(DEVOICE).expect("the de-voice block") + DEVOICE.len() - 1,
+        );
+        let clear = block.find(CLEAR).unwrap_or_else(|| {
+            panic!(
+                "the de-voice block lost the guest voice channel clear: {}",
+                block
+            )
+        });
+        let teardown = block
+            .find(TEARDOWN)
+            .unwrap_or_else(|| panic!("the de-voice block lost the teardown: {}", block));
+        assert!(
+            clear < teardown,
+            "the clear must precede `delete_voice_channel(`: {}",
+            block
+        );
+    }
+
+    /// A new voice channel made from the stored server, so the server's
+    /// channel list is never written from a stale copy
+    async fn new_listed_voice_channel(
+        harness: &TestHarness,
+        server_id: &str,
+        name: &str,
+    ) -> revolt_database::Channel {
+        let server = harness.db.fetch_server(server_id).await.expect("server");
+        new_voice_channel(harness, &server, json!({ "name": name })).await
+    }
+
+    async fn point_guests_at(harness: &TestHarness, server_id: &str, channel_id: &str) {
+        harness
+            .db
+            .update_server(
+                server_id,
+                &revolt_database::PartialServer {
+                    guest_voice_channel: Some(channel_id.to_string()),
+                    ..Default::default()
+                },
+                vec![],
+            )
+            .await
+            .expect("the guest voice channel is set");
+    }
+
+    async fn guest_voice_channel(harness: &TestHarness, server_id: &str) -> Option<String> {
+        harness
+            .db
+            .fetch_server(server_id)
+            .await
+            .expect("server")
+            .guest_voice_channel
+    }
+
+    #[test]
+    fn devoicing_the_guest_voice_channel_clears_the_pointer() {
+        crate::util::test::rt()
+            .block_on(devoicing_the_guest_voice_channel_clears_the_pointer_case())
+    }
+
+    /// Removing a channel's voice, or turning calling off in it, clears the
+    /// server's guest voice channel when it is that channel, and only then:
+    /// an edit that leaves the voice alone, and the de-voice of another
+    /// channel, both leave the pointer where it is. Both de-voice shapes.
+    /// Mutation: the clear deleted from the route.
+    async fn devoicing_the_guest_voice_channel_clears_the_pointer_case() {
+        let harness = TestHarness::new().await;
+        let (_, session, owner) = harness.new_user().await;
+        let (server, _) = harness.new_server(&owner).await;
+
+        for body in [
+            json!({ "remove": ["Voice"] }),
+            json!({ "voice": { "disabled": true } }),
+        ] {
+            let lobby = new_listed_voice_channel(&harness, &server.id, "Lobby").await;
+            let other = new_listed_voice_channel(&harness, &server.id, "Other").await;
+            point_guests_at(&harness, &server.id, lobby.id()).await;
+
+            let response = patch(&harness, &session, lobby.id(), json!({ "name": "Hall" })).await;
+            assert_eq!(response.status(), Status::Ok, "{body}");
+            assert_eq!(
+                guest_voice_channel(&harness, &server.id).await.as_deref(),
+                Some(lobby.id()),
+                "an edit that keeps the voice keeps the pointer ({body})"
+            );
+
+            let response = patch(&harness, &session, other.id(), body.clone()).await;
+            assert_eq!(response.status(), Status::Ok, "{body}");
+            assert_eq!(
+                guest_voice_channel(&harness, &server.id).await.as_deref(),
+                Some(lobby.id()),
+                "de-voicing another channel keeps the pointer ({body})"
+            );
+
+            let response = patch(&harness, &session, lobby.id(), body.clone()).await;
+            assert_eq!(response.status(), Status::Ok, "{body}");
+            let stored = harness.db.fetch_channel(lobby.id()).await.expect("channel");
+            assert!(stored.voice().is_none(), "{}", body);
+            assert_eq!(
+                guest_voice_channel(&harness, &server.id).await,
+                None,
+                "de-voicing the guest voice channel clears the pointer ({body})"
+            );
+        }
     }
 }

@@ -181,7 +181,7 @@ pub async fn join_welcome_after_email(db: &Database, user: &User) {
 }
 
 /// [`join_welcome_after_email`] with the configured welcome server passed in
-async fn join_welcome(db: &Database, user: &User, welcome: Option<String>) {
+pub(crate) async fn join_welcome(db: &Database, user: &User, welcome: Option<String>) {
     // Before anything is read or written
     if user.is_guest() {
         return;

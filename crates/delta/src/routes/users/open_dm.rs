@@ -22,6 +22,12 @@ pub async fn open_dm(
 ) -> Result<Json<v0::Channel>> {
     let target = target.as_user(db).await?;
 
+    // A guest never has a DM, as either side. Said before the permissions
+    // are worked out: they give a privileged caller everything.
+    if user.is_guest() || target.is_guest() {
+        return Err(create_error!(GuestNotAllowed));
+    }
+
     let mut query = DatabasePermissionQuery::new(db, &user).user(&target);
     calculate_user_permissions(&mut query)
         .await
@@ -240,5 +246,140 @@ mod tests {
         let (status, body) = open(&harness, &session, &stranger.id).await;
         assert_eq!(status, Status::Ok, "{body}");
         assert_eq!(body["channel_type"], "DirectMessage", "{body}");
+    }
+
+    // ---- a guest never has a DM, as either side ----------------------------
+
+    /// `user` with the guest mark on its row, as stored. The refusals read
+    /// nothing but that mark, so no guest has to be created and guest access
+    /// can stay switched off, as it ships.
+    async fn marked_as_guest(harness: &TestHarness, mut user: User) -> User {
+        user.update(
+            &harness.db,
+            revolt_database::PartialUser {
+                guest: Some(revolt_database::GuestInfo {
+                    expires_at: iso8601_timestamp::Timestamp::now_utc()
+                        .checked_add(iso8601_timestamp::Duration::hours(1))
+                        .expect("an hour from now"),
+                    server: ulid::Ulid::new().to_string(),
+                    upgrading: None,
+                }),
+                ..Default::default()
+            },
+            vec![],
+        )
+        .await
+        .expect("the guest mark on the user");
+
+        let stored = harness.db.fetch_user(&user.id).await.expect("`User`");
+        assert!(stored.is_guest(), "the guest mark must be stored");
+        stored
+    }
+
+    /// Whether `result` is the `GuestNotAllowed` refusal
+    fn is_guest_refusal<T>(result: revolt_result::Result<T>) -> bool {
+        matches!(
+            result,
+            Err(error) if matches!(error.error_type, revolt_result::ErrorType::GuestNotAllowed)
+        )
+    }
+
+    #[test]
+    fn a_dm_with_a_guest_is_refused_for_staff_too() {
+        crate::util::test::rt().block_on(a_dm_with_a_guest_is_refused_for_staff_too_case())
+    }
+
+    /// Fails if: a member of a server the guest is in, or a privileged
+    /// account (which the permissions refuse nothing), opens a DM with a
+    /// guest, or is refused with anything but 403 `GuestNotAllowed`, or the
+    /// DM is created. Control: the same caller opens a DM with an ordinary
+    /// member of that server.
+    async fn a_dm_with_a_guest_is_refused_for_staff_too_case() {
+        let harness = TestHarness::new().await;
+        let (_, session, user) = harness.new_user().await;
+        let (_, staff_session, mut staff) = harness.new_user().await;
+        let (_, _, to_mark) = harness.new_user().await;
+        let (_, _, ordinary) = harness.new_user().await;
+        share_server(&harness, &user, &to_mark).await;
+        share_server(&harness, &user, &ordinary).await;
+        staff
+            .update(
+                &harness.db,
+                revolt_database::PartialUser {
+                    privileged: Some(true),
+                    ..Default::default()
+                },
+                vec![],
+            )
+            .await
+            .expect("privileged staff");
+        let guest = marked_as_guest(&harness, to_mark).await;
+
+        for (who, caller_session, caller) in
+            [("a co-member", &session, &user), ("staff", &staff_session, &staff)]
+        {
+            let (status, body) = open(&harness, caller_session, &guest.id).await;
+            assert_eq!(status, Status::Forbidden, "{who}: {body}");
+            assert_eq!(body["type"], "GuestNotAllowed", "{who}: {body}");
+            assert!(
+                harness
+                    .db
+                    .find_direct_message_channel(&caller.id, &guest.id)
+                    .await
+                    .is_err(),
+                "{}: a refused open must not create the DM",
+                who
+            );
+        }
+
+        let (status, body) = open(&harness, &session, &ordinary.id).await;
+        assert_eq!(status, Status::Ok, "{body}");
+        assert_eq!(body["channel_type"], "DirectMessage", "{body}");
+    }
+
+    #[test]
+    fn a_guest_cannot_open_a_dm() {
+        crate::util::test::rt().block_on(a_guest_cannot_open_a_dm_case())
+    }
+
+    /// Fails if: an account that carries the guest mark opens a DM with a
+    /// member of a server it shares. Over HTTP the guard refuses it (403);
+    /// the route itself, called as Rocket calls it for a caller no guard
+    /// stopped, answers `GuestNotAllowed`. No DM is created either way.
+    async fn a_guest_cannot_open_a_dm_case() {
+        use revolt_database::util::reference::Reference;
+
+        let harness = TestHarness::new().await;
+        let (_, guest_session, to_mark) = harness.new_user().await;
+        let (_, _, target) = harness.new_user().await;
+        share_server(&harness, &to_mark, &target).await;
+        let guest = marked_as_guest(&harness, to_mark).await;
+
+        let response = TestHarness::with_session(
+            guest_session.clone(),
+            harness.client.get(format!("/users/{}/dm", target.id)),
+        )
+        .await;
+        assert_eq!(response.status(), Status::Forbidden);
+
+        let refused = super::open_dm(
+            rocket::State::from(&harness.db),
+            guest.clone(),
+            Reference::from_unchecked(&target.id),
+        )
+        .await;
+        assert!(
+            is_guest_refusal(refused),
+            "the route itself must refuse a guest caller"
+        );
+
+        assert!(
+            harness
+                .db
+                .find_direct_message_channel(&guest.id, &target.id)
+                .await
+                .is_err(),
+            "a refused open must not create the DM"
+        );
     }
 }

@@ -24,6 +24,11 @@ pub async fn add_member(
         return Err(create_error!(IsBot));
     }
 
+    // A guest is never in a group, so it never adds anyone to one
+    if user.is_guest() {
+        return Err(create_error!(GuestNotAllowed));
+    }
+
     let mut channel = group_id.as_channel(db).await?;
     let mut query = DatabasePermissionQuery::new(db, &user).channel(&channel);
     calculate_channel_permissions(&mut query)
@@ -34,6 +39,12 @@ pub async fn add_member(
         Channel::Group { .. } => {
             // TODO: use permissions here? interesting if users could block new group invites
             let member = member_id.as_user(db).await?;
+
+            // A guest is never put in a group, whoever its friends are
+            if member.is_guest() {
+                return Err(create_error!(GuestNotAllowed));
+            }
+
             if !user.is_friends_with(&member.id) {
                 return Err(create_error!(NotFriends));
             }
@@ -393,5 +404,117 @@ mod test {
             .await;
 
         assert_eq!(response.status(), Status::Conflict);
+    }
+
+    // ---- a guest is never in a group ---------------------------------------
+
+    /// `user` with the guest mark on its row, as stored. The refusals read
+    /// nothing but that mark, so no guest has to be created and guest access
+    /// can stay switched off, as it ships.
+    async fn marked_as_guest(harness: &TestHarness, mut user: User) -> User {
+        user.update(
+            &harness.db,
+            revolt_database::PartialUser {
+                guest: Some(revolt_database::GuestInfo {
+                    expires_at: iso8601_timestamp::Timestamp::now_utc()
+                        .checked_add(iso8601_timestamp::Duration::hours(1))
+                        .expect("an hour from now"),
+                    server: ulid::Ulid::new().to_string(),
+                    upgrading: None,
+                }),
+                ..Default::default()
+            },
+            vec![],
+        )
+        .await
+        .expect("the guest mark on the user");
+
+        let stored = harness.db.fetch_user(&user.id).await.expect("`User`");
+        assert!(stored.is_guest(), "the guest mark must be stored");
+        stored
+    }
+
+    /// Whether `result` is the `GuestNotAllowed` refusal
+    fn is_guest_refusal<T>(result: revolt_result::Result<T>) -> bool {
+        matches!(
+            result,
+            Err(error) if matches!(error.error_type, revolt_result::ErrorType::GuestNotAllowed)
+        )
+    }
+
+    #[test]
+    fn a_guest_is_never_added_to_a_group_and_never_adds_anyone() {
+        crate::util::test::rt()
+            .block_on(a_guest_is_never_added_to_a_group_and_never_adds_anyone_case())
+    }
+
+    /// The friendships stand from before the account was marked (none can
+    /// be made after it).
+    ///
+    /// Fails if: a friend adds the guest to a group (anything but 403
+    /// `GuestNotAllowed`), or `Channel::add_user_to_group`, called directly,
+    /// takes the guest; or an account that carries the guest mark adds its
+    /// friend to a group it owns, over HTTP (the guard, 403) or through the
+    /// route itself, called as Rocket calls it for a caller no guard
+    /// stopped; or anyone ends up in either group. Control: the same owner
+    /// adds an ordinary friend.
+    async fn a_guest_is_never_added_to_a_group_and_never_adds_anyone_case() {
+        use revolt_database::util::reference::Reference;
+
+        let harness = TestHarness::new().await;
+        let (_, session, mut user) = harness.new_user().await;
+        let (_, _, mut friend) = harness.new_user().await;
+        let (_, guest_session, mut to_mark) = harness.new_user().await;
+        befriend(&harness, &mut user, &mut to_mark).await;
+        befriend(&harness, &mut user, &mut friend).await;
+        befriend(&harness, &mut to_mark, &mut friend).await;
+        let guest = marked_as_guest(&harness, to_mark).await;
+        assert!(
+            guest.is_friends_with(&friend.id),
+            "precondition: the guest and `friend` are friends"
+        );
+
+        let group = stored_group(&harness, &user, 1, false).await;
+        let guest_group = stored_group(&harness, &guest, 1, false).await;
+
+        // A guest as the one added: the route, then the model.
+        let response = add(&harness, &session, &group, &guest).await;
+        assert_eq!(response.status(), Status::Forbidden);
+        let body: serde_json::Value = response.into_json().await.expect("error body");
+        assert_eq!(body["type"], "GuestNotAllowed", "{body}");
+
+        let mut stored = harness.db.fetch_channel(group.id()).await.expect("group");
+        let refused = stored
+            .add_user_to_group(&harness.db, &harness.amqp, &guest, &user.id)
+            .await;
+        assert!(
+            is_guest_refusal(refused),
+            "`Channel::add_user_to_group` must refuse a guest"
+        );
+        assert!(!is_member(&harness, &group, &guest).await);
+
+        // A guest as the one adding: the guard, then the route itself.
+        let response = add(&harness, &guest_session, &guest_group, &friend).await;
+        assert_eq!(response.status(), Status::Forbidden);
+        drop(response);
+        let refused = super::add_member(
+            rocket::State::from(&harness.db),
+            rocket::State::from(&harness.amqp),
+            guest.clone(),
+            Reference::from_unchecked(guest_group.id()),
+            Reference::from_unchecked(&friend.id),
+        )
+        .await;
+        assert!(
+            is_guest_refusal(refused),
+            "the route itself must refuse a guest caller"
+        );
+        assert!(!is_member(&harness, &guest_group, &friend).await);
+
+        // Control: an ordinary friend is added.
+        let response = add(&harness, &session, &group, &friend).await;
+        assert_eq!(response.status(), Status::NoContent);
+        drop(response);
+        assert!(is_member(&harness, &group, &friend).await);
     }
 }

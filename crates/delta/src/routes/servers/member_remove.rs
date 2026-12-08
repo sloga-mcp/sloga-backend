@@ -1,6 +1,9 @@
 use revolt_database::{
     util::{
-        audit_reason::AuditLogReason, permissions::DatabasePermissionQuery, reference::Reference,
+        audit_reason::AuditLogReason,
+        guest_teardown::{finish_guest_removal, GuestRemovalCause, GuestScope},
+        permissions::DatabasePermissionQuery,
+        reference::Reference,
     },
     voice::{remove_user_from_server_voice, VoiceClient},
     AuditLogAction, AuditLogDraft, AuditLogEntry, Database, RemovalIntention, User,
@@ -89,6 +92,22 @@ pub async fn kick(
     // the target is no longer a member, so the retry cannot re-run the
     // eviction. The recovery is a ban, which evicts non-members too.
     remove_user_from_server_voice(db, voice_client, &server, member_id.id).await?;
+
+    // A kicked guest has nowhere else to be: its account, its sessions and
+    // what it wrote here go with it, recorded in the kicker's name. Only a
+    // guest of this server, which the scope holds it to. For any other
+    // account this does nothing. It never fails the kick: the removal above
+    // already ended the guest's time, and what is left undone here is
+    // finished by the purge task.
+    finish_guest_removal(
+        db,
+        voice_client,
+        member_id.id,
+        GuestScope::Server(&server.id),
+        GuestRemovalCause::Kicked,
+        Some(user.id.as_str()),
+    )
+    .await;
 
     // A failed second seat release fails the kick (500), now that it is
     // recorded and the target evicted. The seat it left shows to the owner
@@ -1139,5 +1158,220 @@ mod test {
             1,
             "one reason check: {body}"
         );
+    }
+
+    // ---- a kicked guest is removed for good --------------------------------
+
+    /// A message stored as it is, with no send path and no events. Returns
+    /// its id.
+    #[allow(clippy::disallowed_methods)] // a test fixture, stored directly
+    async fn stored_message(harness: &TestHarness, channel: &str, author: &str) -> String {
+        let id = ulid::Ulid::new().to_string();
+        harness
+            .db
+            .insert_message(&revolt_database::Message {
+                id: id.clone(),
+                channel: channel.to_string(),
+                author: author.to_string(),
+                content: Some("guest check".to_string()),
+                ..Default::default()
+            })
+            .await
+            .expect("message");
+        id
+    }
+
+    /// Every `guest_remove` entry of `server_id`
+    async fn guest_removals(harness: &TestHarness, server_id: &str) -> Vec<AuditLogEntry> {
+        audit_entries(harness, server_id)
+            .await
+            .into_iter()
+            .filter(|entry| entry.action == AuditLogAction::GuestRemove)
+            .collect()
+    }
+
+    // Nextest only: the guest switch is set once per process. Compile-only
+    // without RabbitMQ and Redis: see the section note above.
+    #[test]
+    fn kicking_a_guest_removes_its_account_and_what_it_wrote() {
+        crate::util::test::rt().block_on(async {
+            crate::util::test::guests_on().await;
+            kicking_a_guest_removes_its_account_and_what_it_wrote_case().await
+        })
+    }
+
+    /// A kicked guest is gone for good: no member row, user row, account or
+    /// session, and none of its messages. The kick is recorded as any kick
+    /// is, and one `guest_remove` entry names the kicker, the guest, the
+    /// cause and how many messages went. Control: an ordinary member kicked
+    /// right after keeps its account, its session and its messages, and
+    /// gets no `guest_remove` entry. Mutation: the guest removal dropped
+    /// from the route (the guest's rows then stay until the purge task).
+    async fn kicking_a_guest_removes_its_account_and_what_it_wrote_case() {
+        use revolt_database::{AuditLogChange, AuditValue};
+
+        let harness = TestHarness::new().await;
+        let (_a, session_a, owner) = harness.new_user().await;
+        let (account_b, session_b, member) = harness.new_user().await;
+        let (server, _channels) = harness.new_server(&owner).await;
+        let channel = harness.new_channel(&server).await;
+        Member::create(&harness.db, &server, &member, None)
+            .await
+            .expect("member");
+        let (guest, guest_session) = crate::util::test::new_guest(&harness.db, &server).await;
+
+        let guest_messages = [
+            stored_message(&harness, channel.id(), &guest.id).await,
+            stored_message(&harness, channel.id(), &guest.id).await,
+        ];
+        let member_message = stored_message(&harness, channel.id(), &member.id).await;
+
+        let response = kick(&harness, &session_a.token, &server.id, &guest.id).await;
+        assert_eq!(response.status(), Status::NoContent, "the kick succeeds");
+
+        for (what, gone) in [
+            (
+                "member row",
+                harness
+                    .db
+                    .fetch_member(&server.id, &guest.id)
+                    .await
+                    .is_err(),
+            ),
+            ("user row", harness.db.fetch_user(&guest.id).await.is_err()),
+            (
+                "account",
+                harness.db.fetch_account(&guest.id).await.is_err(),
+            ),
+            (
+                "session",
+                harness
+                    .db
+                    .fetch_session(&guest_session.id)
+                    .await
+                    .is_err(),
+            ),
+        ] {
+            assert!(gone, "the kicked guest's {} must be gone", what);
+        }
+        assert!(
+            harness
+                .db
+                .fetch_sessions(&guest.id)
+                .await
+                .expect("the sessions read")
+                .is_empty(),
+            "the kicked guest must have no session left"
+        );
+        for id in &guest_messages {
+            let read = harness.db.fetch_message(id).await;
+            assert!(
+                matches!(&read, Err(error) if matches!(error.error_type, ErrorType::NotFound)),
+                "the kicked guest's message must be deleted, found {:?}",
+                read
+            );
+        }
+        harness
+            .db
+            .fetch_message(&member_message)
+            .await
+            .expect("another member's message survives the guest's kick");
+
+        let kicks = kick_entries(&harness, &server.id).await;
+        assert_eq!(kicks.len(), 1, "the kick is recorded as a kick: {kicks:?}");
+        assert_eq!(kicks[0].target.as_deref(), Some(guest.id.as_str()));
+        let removals = guest_removals(&harness, &server.id).await;
+        assert_eq!(removals.len(), 1, "one guest_remove entry: {removals:?}");
+        let removal = &removals[0];
+        assert_eq!(removal.actor.as_deref(), Some(owner.id.as_str()));
+        assert_eq!(removal.target.as_deref(), Some(guest.id.as_str()));
+        assert_eq!(removal.count, Some(2), "{removal:?}");
+        assert_eq!(
+            removal.changes.first(),
+            Some(&AuditLogChange::new(
+                "cause",
+                None,
+                Some(AuditValue::String("kicked".to_string()))
+            )),
+            "{removal:?}"
+        );
+
+        // Control: an ordinary member, kicked by the same owner.
+        let response = kick(&harness, &session_a.token, &server.id, &member.id).await;
+        assert_eq!(response.status(), Status::NoContent, "the kick succeeds");
+        assert!(harness
+            .db
+            .fetch_member(&server.id, &member.id)
+            .await
+            .is_err());
+        harness
+            .db
+            .fetch_user(&member.id)
+            .await
+            .expect("an ordinary account survives its kick");
+        harness
+            .db
+            .fetch_account(&account_b.id)
+            .await
+            .expect("an ordinary account survives its kick");
+        harness
+            .db
+            .fetch_session(&session_b.id)
+            .await
+            .expect("an ordinary session survives the kick");
+        harness
+            .db
+            .fetch_message(&member_message)
+            .await
+            .expect("a kick deletes no message of an ordinary member");
+        assert_eq!(kick_entries(&harness, &server.id).await.len(), 2);
+        let removals = guest_removals(&harness, &server.id).await;
+        assert_eq!(
+            removals.len(),
+            1,
+            "an ordinary kick writes no guest_remove entry: {removals:?}"
+        );
+    }
+
+    /// The guest removal is a statement of the kick itself, run once, for
+    /// the kicked id, held to the kick's own server, as a kick, in the
+    /// kicker's name: after the eviction and before the kept seat-release
+    /// error is answered, so that error cannot skip it. Nothing of it can
+    /// fail the kick. Controls: the call moved below
+    /// `removal.into_result()?;` (this and
+    /// `the_kick_removes_the_membership_then_evicts` go red); a `?` put on
+    /// it; the cause changed; the scope dropped, or changed to
+    /// `GuestScope::Own` or to any other id.
+    #[test]
+    fn the_kick_removes_a_guest_after_the_eviction() {
+        const EVICT: &str =
+            "remove_user_from_server_voice(db, voice_client, &server, member_id.id).await?;";
+        const GUEST: &str = "finish_guest_removal( db, voice_client, member_id.id, \
+             GuestScope::Server(&server.id), GuestRemovalCause::Kicked, \
+             Some(user.id.as_str()), ) .await;";
+        const RELEASED: &str = "removal.into_result()?; Ok(EmptyResponse)";
+
+        let body = route_body();
+        assert_eq!(
+            body.matches("finish_guest_removal(").count(),
+            1,
+            "one guest removal: {body}"
+        );
+        assert_eq!(
+            body.matches("GuestScope::").count(),
+            1,
+            "one scope, the kick's own server: {body}"
+        );
+        let mut last = 0;
+        for needle in [EVICT, GUEST, RELEASED] {
+            assert_eq!(
+                body.matches(needle).count(),
+                1,
+                "the kick must carry `{needle}` exactly once: {body}"
+            );
+            let at = body.find(needle).expect("counted above");
+            assert!(last < at, "`{}` is out of order: {}", needle, body);
+            last = at;
+        }
     }
 }

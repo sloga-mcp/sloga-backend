@@ -1,7 +1,7 @@
 use revolt_database::{
     events::client::EventV1,
     util::{email::is_invalid_tld_address, permissions::DatabasePermissionQuery},
-    Channel, Database, Message, Report, SealedRequester, Snapshot, SnapshotContent,
+    Channel, Database, GuestOrUser, Message, Report, SealedRequester, Snapshot, SnapshotContent,
     TakedownSource, TakedownTarget, UnresolvableKind, User,
 };
 use revolt_models::v0::{
@@ -140,6 +140,11 @@ async fn check_message_visibility(
                 && (row.is_some() || channel.contains_user(&snapshot.author))
         }
         _ => {
+            // A guest holds nothing in a thread, whatever its parent allows
+            channel
+                .refuse_guest_in_thread(user)
+                .map_err(|_| create_error!(NotFound))?;
+
             // Threads are judged by their parent channel
             let permission_channel = channel
                 .permission_target(db)
@@ -160,6 +165,56 @@ async fn check_message_visibility(
     }
 }
 
+/// Check that a guest may report the stored message `message`: it sits in
+/// a channel of the guest's own server that the guest can view. Every
+/// refusal is `NotFound`, as in `check_message_visibility`.
+///
+/// Nothing the guest sent about the message is consulted; the stored row
+/// names its channel.
+async fn check_guest_message_visibility(
+    db: &Database,
+    user: &User,
+    guest_server: &str,
+    message: &Message,
+) -> Result<()> {
+    let channel = db
+        .fetch_channel(&message.channel)
+        .await
+        .map_err(|_| create_error!(NotFound))?;
+
+    if channel.server() != Some(guest_server) {
+        return Err(create_error!(NotFound));
+    }
+
+    channel
+        .refuse_guest_in_thread(user)
+        .map_err(|_| create_error!(NotFound))?;
+
+    let mut query = DatabasePermissionQuery::new(db, user).channel(&channel);
+    if calculate_channel_permissions(&mut query)
+        .await
+        .has_channel_permission(ChannelPermission::ViewChannel)
+    {
+        Ok(())
+    } else {
+        Err(create_error!(NotFound))
+    }
+}
+
+/// `content` without the message a user report cites as context
+fn without_message_context(content: ReportedContent) -> ReportedContent {
+    match content {
+        ReportedContent::User {
+            id, report_reason, ..
+        } => ReportedContent::User {
+            id,
+            report_reason,
+            message_id: None,
+        },
+        other => other,
+    }
+}
+
 /// What a linked Take It Down request points at
 struct ReportedObject {
     target: TakedownTarget,
@@ -172,13 +227,18 @@ struct ReportedObject {
 /// # Report Content
 ///
 /// Report a piece of content to the moderation team.
+///
+/// A guest may report content of its own server only, a few times an hour.
+/// Its report carries the server's own copy of the content and nothing the
+/// guest wrote about it besides the description.
 #[openapi(tag = "User Safety")]
 #[post("/report", data = "<data>")]
 pub async fn report_content(
     db: &State<Database>,
-    user: User,
+    user: GuestOrUser,
     data: QuietJson<DataReportContent>,
 ) -> Result<EmptyResponse> {
+    let GuestOrUser(user) = user;
     let data = data.into_inner()?;
     if let Err(error) = data.validate() {
         // Validator messages quote the submitted values: with Take It Down
@@ -208,6 +268,31 @@ pub async fn report_content(
         return Err(create_error!(IsBot));
     }
 
+    // A guest reports for its own server only. Every refusal that says
+    // something about what it asked for is `NotFound`.
+    let guest_server = user.guest.as_ref().map(|guest| guest.server.clone());
+    let (content, message_snapshot) = match &guest_server {
+        Some(own_server) => {
+            // A guest has no address a Take It Down request could reach
+            if takedown.is_some() {
+                return Err(create_error!(NotFound));
+            }
+
+            // A few reports an hour: the staff queue is the scarce thing
+            crate::util::guest_chat::guest_report_rate_check(&user.id).await?;
+
+            // Only while its server still takes guests
+            if !db.fetch_server(own_server).await?.allow_guests {
+                return Err(create_error!(NotFound));
+            }
+
+            // The snapshot and the cited message are the guest's own words
+            // about the content: neither is kept, nor looked at
+            (without_message_context(content), None)
+        }
+        None => (content, message_snapshot),
+    };
+
     // Take It Down fields only go with the intimate-image reason, and only
     // while the feature is on; refused before anything is stored
     let config = revolt_config::config().await;
@@ -226,8 +311,42 @@ pub async fn report_content(
 
     // Find the content and create a snapshot of it
     // Also retrieve any references to Files
-    let (snapshots, files, object) = match &content {
-        ReportedContent::Message { id, .. } => {
+    let (snapshots, files, object) = match (&content, guest_server.as_deref()) {
+        // A guest's report of a message carries the server's copy and
+        // nothing else, so the message has to be one the server holds
+        (ReportedContent::Message { id, .. }, Some(own_server)) => {
+            let message = db.fetch_message(id).await?;
+
+            // Users cannot report themselves
+            if message.author == user.id {
+                return Err(create_error!(CannotReportYourself));
+            }
+
+            check_guest_message_visibility(db, &user, own_server, &message).await?;
+
+            let object = ReportedObject {
+                target: TakedownTarget::Message {
+                    channel: message.channel.clone(),
+                    message: message.id.clone(),
+                },
+                location: format!("{app}/channel/{}/{}", message.channel, message.id),
+                target_ids: vec![message.id.clone()],
+            };
+
+            // Only the stored row says whether the message is timed
+            if message.ephemeral.is_some() {
+                timed_message = Some(message.id.clone());
+            }
+
+            // A row the server gives no copy of (a plaintext row in a
+            // protected channel) leaves a guest nothing to file
+            let (snapshot, files) = SnapshotContent::generate_from_message(db, message)
+                .await?
+                .ok_or_else(|| create_error!(NotFound))?;
+
+            (vec![snapshot], files, object)
+        }
+        (ReportedContent::Message { id, .. }, None) => {
             // The reporter-supplied snapshot is the authoritative copy: it
             // must be present and must describe the message being reported.
             let client_snapshot = message_snapshot.as_ref().ok_or_else(|| {
@@ -322,7 +441,12 @@ pub async fn report_content(
 
             (snapshots, files, object)
         }
-        ReportedContent::Server { id, .. } => {
+        (ReportedContent::Server { id, .. }, own_server) => {
+            // A guest reports its own server only
+            if own_server.is_some_and(|own_server| own_server != id.as_str()) {
+                return Err(create_error!(NotFound));
+            }
+
             let server = db.fetch_server(id).await?;
 
             // Users cannot report their own server
@@ -341,7 +465,12 @@ pub async fn report_content(
             let (snapshot, files) = SnapshotContent::generate_from_server(server)?;
             (vec![snapshot], files, object)
         }
-        ReportedContent::User { id, message_id, .. } => {
+        (ReportedContent::User { id, message_id, .. }, own_server) => {
+            // A guest reports a member of its own server only
+            if let Some(own_server) = own_server {
+                db.fetch_member(own_server, id).await?;
+            }
+
             let reported_user = db.fetch_user(id).await?;
 
             // Users cannot report themselves
@@ -2108,5 +2237,402 @@ mod remark_test {
             "marked again after the insert"
         );
         assert!(again < hold && again < takedown, "and before the hold");
+    }
+}
+
+#[cfg(test)]
+mod guest_test {
+    //! What a guest may report: content of its own server, a few times an
+    //! hour, with the server's copy as the only evidence
+
+    use crate::util::test::{guests_on, new_guest, TestHarness};
+    use revolt_database::{PartialServer, Report, Session, Snapshot, SnapshotContent};
+    use revolt_models::v0::ReportedContent;
+    use rocket::http::{ContentType, Header, Status};
+    use serde_json::{json, Value};
+    use ulid::Ulid;
+
+    /// What only the reporter's own snapshot says
+    const FORGED: &str = "FORGED-BY-THE-REPORTER";
+
+    async fn report(harness: &TestHarness, session: &Session, body: Value) -> (Status, String) {
+        let response = harness
+            .client
+            .post("/safety/report")
+            .header(ContentType::JSON)
+            .header(Header::new("x-session-token", session.token.to_string()))
+            .body(body.to_string())
+            .dispatch()
+            .await;
+        let status = response.status();
+        (status, response.into_string().await.unwrap_or_default())
+    }
+
+    /// A new session of the same user with the same guest mark as `like`,
+    /// under its own id and token: the route allows three requests per
+    /// session in ten seconds, and a new session has spent none
+    async fn fresh_session(harness: &TestHarness, like: &Session) -> Session {
+        let session = Session {
+            id: Ulid::new().to_string(),
+            token: format!(
+                "{}{}{}",
+                TestHarness::rand_string(),
+                TestHarness::rand_string(),
+                TestHarness::rand_string()
+            ),
+            ..like.clone()
+        };
+        harness.db.save_session(&session).await.expect("`Session`");
+        session
+    }
+
+    async fn reports_by(harness: &TestHarness, user_id: &str) -> Vec<Report> {
+        harness
+            .db
+            .fetch_reports(None)
+            .await
+            .expect("reports")
+            .into_iter()
+            .filter(|report| report.author_id == user_id)
+            .collect()
+    }
+
+    async fn snapshots_of(harness: &TestHarness, report: &Report) -> Vec<Snapshot> {
+        harness
+            .db
+            .fetch_snapshots_by_report(&report.id)
+            .await
+            .expect("snapshots")
+    }
+
+    fn server_report(server: &str) -> Value {
+        json!({
+            "content": {
+                "type": "Server",
+                "id": server,
+                "report_reason": "SpamAbuse"
+            }
+        })
+    }
+
+    fn user_report(user: &str) -> Value {
+        json!({
+            "content": {
+                "type": "User",
+                "id": user,
+                "report_reason": "SpamAbuse"
+            }
+        })
+    }
+
+    /// A message report whose snapshot says what the message never did
+    fn message_report(message: &str, channel: &str, author: &str) -> Value {
+        json!({
+            "content": {
+                "type": "Message",
+                "id": message,
+                "report_reason": "Harassment"
+            },
+            "additional_context": "the reporter's description",
+            "message_snapshot": {
+                "message": {
+                    "id": message,
+                    "channel": channel,
+                    "author": author,
+                    "content": FORGED
+                },
+                "context": [
+                    {
+                        "id": "01AAAAAAAAAAAAAAAAAAAAAAAA",
+                        "channel": channel,
+                        "author": author,
+                        "content": FORGED
+                    }
+                ]
+            }
+        })
+    }
+
+    #[test]
+    fn a_guest_reports_content_of_its_own_server_only() {
+        crate::util::test::rt().block_on(a_guest_reports_content_of_its_own_server_only_case())
+    }
+
+    /// A guest reports a message, the server and a member of its own
+    /// server. Anything outside it answers `NotFound`. The report of a
+    /// message holds the server's copy and none of the guest's snapshot;
+    /// the report of a user holds no cited message; Take It Down fields are
+    /// refused.
+    async fn a_guest_reports_content_of_its_own_server_only_case() {
+        guests_on().await;
+        let harness = TestHarness::new().await;
+        let (_, _, owner) = harness.new_user().await;
+        let (server, channels) = harness.new_server(&owner).await;
+        let (channel, _, message) = harness.new_message(&owner, &server, channels).await;
+
+        let (_, _, stranger) = harness.new_user().await;
+        let (elsewhere, elsewhere_channels) = harness.new_server(&stranger).await;
+        let (elsewhere_channel, _, elsewhere_message) = harness
+            .new_message(&stranger, &elsewhere, elsewhere_channels)
+            .await;
+
+        let (guest, session) = new_guest(&harness.db, &server).await;
+
+        // A message of its own server, with a snapshot that lies about it
+        let (status, text) = report(
+            &harness,
+            &session,
+            message_report(&message.id, channel.id(), &owner.id),
+        )
+        .await;
+        assert_eq!(status, Status::NoContent, "{text}");
+
+        // A message of another server, named truthfully
+        let (status, text) = report(
+            &harness,
+            &session,
+            message_report(&elsewhere_message.id, elsewhere_channel.id(), &stranger.id),
+        )
+        .await;
+        assert_eq!(status, Status::NotFound, "{text}");
+
+        // Another server
+        let (status, text) = report(&harness, &session, server_report(&elsewhere.id)).await;
+        assert_eq!(status, Status::NotFound, "{text}");
+
+        // Its own server
+        let session = fresh_session(&harness, &session).await;
+        let (status, text) = report(&harness, &session, server_report(&server.id)).await;
+        assert_eq!(status, Status::NoContent, "{text}");
+
+        let filed = reports_by(&harness, &guest.id).await;
+        assert_eq!(filed.len(), 2, "the message and the server: {filed:?}");
+        let of_message = filed
+            .iter()
+            .find(|report| matches!(&report.content, ReportedContent::Message { .. }))
+            .expect("the message report");
+        assert_eq!(of_message.additional_context, "the reporter's description");
+        let snapshots = snapshots_of(&harness, of_message).await;
+        assert_eq!(snapshots.len(), 1, "the server's copy alone: {snapshots:?}");
+        assert!(matches!(
+            &snapshots[0].content,
+            SnapshotContent::Message { message: copy, .. }
+                if copy.id == message.id && copy.content.as_deref() == Some("Test message")
+        ));
+        assert!(!format!("{snapshots:?}").contains(FORGED));
+
+        // A second guest of the same server, with its own hourly count
+        let (second, session) = new_guest(&harness.db, &server).await;
+
+        // A user who is no member of its server
+        let (status, text) = report(&harness, &session, user_report(&stranger.id)).await;
+        assert_eq!(status, Status::NotFound, "{text}");
+
+        // A member, citing a message of another server as context
+        let mut citing = user_report(&owner.id);
+        citing["content"]["message_id"] = json!(elsewhere_message.id);
+        let (status, text) = report(&harness, &session, citing).await;
+        assert_eq!(status, Status::NoContent, "{text}");
+
+        // Take It Down fields, well formed. An ordinary account is told the
+        // feature is off (400); a guest is refused before that is read.
+        let mut takedown = user_report(&owner.id);
+        takedown["content"]["report_reason"] = json!("NonConsensualIntimateImage");
+        takedown["takedown"] = json!({
+            "role": "Depicted",
+            "signature": "A Signature",
+            "signature_ack": true,
+            "statement_ack": true
+        });
+        let (status, text) = report(&harness, &session, takedown).await;
+        assert_eq!(status, Status::NotFound, "{text}");
+
+        // A message of its own server with no snapshot at all
+        let session = fresh_session(&harness, &session).await;
+        let (status, text) = report(
+            &harness,
+            &session,
+            json!({
+                "content": {
+                    "type": "Message",
+                    "id": message.id,
+                    "report_reason": "SpamAbuse"
+                }
+            }),
+        )
+        .await;
+        assert_eq!(status, Status::NoContent, "{text}");
+
+        let filed = reports_by(&harness, &second.id).await;
+        assert_eq!(filed.len(), 2, "the member and the message: {filed:?}");
+        let of_user = filed
+            .iter()
+            .find(|report| matches!(&report.content, ReportedContent::User { .. }))
+            .expect("the user report");
+        assert!(
+            matches!(
+                &of_user.content,
+                ReportedContent::User { id, message_id: None, .. } if id == &owner.id
+            ),
+            "the cited message is not stored: {of_user:?}"
+        );
+        let snapshots = snapshots_of(&harness, of_user).await;
+        assert_eq!(snapshots.len(), 1, "the reported user alone: {snapshots:?}");
+        assert!(matches!(
+            &snapshots[0].content,
+            SnapshotContent::User(reported) if reported.id == owner.id
+        ));
+    }
+
+    #[test]
+    fn a_guest_files_five_reports_an_hour() {
+        crate::util::test::rt().block_on(a_guest_files_five_reports_an_hour_case())
+    }
+
+    /// Five reports by one guest are filed and the sixth is refused, on a
+    /// session whose own request budget is not spent. An ordinary member
+    /// files six.
+    ///
+    /// Control: the guest rate check dropped -> the sixth is filed.
+    async fn a_guest_files_five_reports_an_hour_case() {
+        guests_on().await;
+        let harness = TestHarness::new().await;
+        let (_, _, owner) = harness.new_user().await;
+        let (server, _) = harness.new_server(&owner).await;
+        let (_, member_session, member) = harness.new_user().await;
+        harness.join_server(&server, &member).await;
+        let (guest, session) = new_guest(&harness.db, &server).await;
+
+        // Three per session: the route's own budget
+        let second_session = fresh_session(&harness, &session).await;
+        for (count, session) in [&session, &session, &session, &second_session, &second_session]
+            .into_iter()
+            .enumerate()
+        {
+            let (status, text) = report(&harness, session, server_report(&server.id)).await;
+            assert_eq!(status, Status::NoContent, "report {}: {text}", count + 1);
+        }
+
+        let (status, text) = report(&harness, &second_session, server_report(&server.id)).await;
+        assert_eq!(status, Status::TooManyRequests, "{text}");
+        assert!(text.contains("InSlowmode"), "the guest's own limit: {text}");
+        assert_eq!(reports_by(&harness, &guest.id).await.len(), 5);
+
+        let second_session = fresh_session(&harness, &member_session).await;
+        for session in [
+            &member_session,
+            &member_session,
+            &member_session,
+            &second_session,
+            &second_session,
+            &second_session,
+        ] {
+            let (status, text) = report(&harness, session, server_report(&server.id)).await;
+            assert_eq!(status, Status::NoContent, "{text}");
+        }
+        assert_eq!(reports_by(&harness, &member.id).await.len(), 6);
+    }
+
+    #[test]
+    fn an_ordinary_reporter_keeps_its_snapshot_and_its_cited_message() {
+        crate::util::test::rt()
+            .block_on(an_ordinary_reporter_keeps_its_snapshot_and_its_cited_message_case())
+    }
+
+    /// With guest access on, an ordinary member's report is stored as
+    /// before: its own snapshot beside the server's copy, and the message a
+    /// user report cites.
+    async fn an_ordinary_reporter_keeps_its_snapshot_and_its_cited_message_case() {
+        guests_on().await;
+        let harness = TestHarness::new().await;
+        let (_, _, owner) = harness.new_user().await;
+        let (server, channels) = harness.new_server(&owner).await;
+        let (channel, _, message) = harness.new_message(&owner, &server, channels).await;
+        let (_, session, member) = harness.new_user().await;
+        harness.join_server(&server, &member).await;
+
+        let (status, text) = report(
+            &harness,
+            &session,
+            message_report(&message.id, channel.id(), &owner.id),
+        )
+        .await;
+        assert_eq!(status, Status::NoContent, "{text}");
+
+        let mut citing = user_report(&owner.id);
+        citing["content"]["message_id"] = json!(message.id);
+        let (status, text) = report(&harness, &session, citing).await;
+        assert_eq!(status, Status::NoContent, "{text}");
+
+        let filed = reports_by(&harness, &member.id).await;
+        assert_eq!(filed.len(), 2, "{filed:?}");
+
+        let of_message = filed
+            .iter()
+            .find(|report| matches!(&report.content, ReportedContent::Message { .. }))
+            .expect("the message report");
+        let snapshots = snapshots_of(&harness, of_message).await;
+        assert_eq!(snapshots.len(), 2, "the reporter's and the server's");
+        assert!(snapshots.iter().any(|snapshot| matches!(
+            &snapshot.content,
+            SnapshotContent::ReporterMessage { message: copy, context }
+                if copy.content == FORGED && context.len() == 1
+        )));
+
+        let of_user = filed
+            .iter()
+            .find(|report| matches!(&report.content, ReportedContent::User { .. }))
+            .expect("the user report");
+        assert!(
+            matches!(
+                &of_user.content,
+                ReportedContent::User { message_id: Some(cited), .. } if cited == &message.id
+            ),
+            "{of_user:?}"
+        );
+        let snapshots = snapshots_of(&harness, of_user).await;
+        assert_eq!(snapshots.len(), 2, "the user and the cited message");
+    }
+
+    #[test]
+    fn a_guest_of_a_server_that_stopped_taking_guests_reports_nothing() {
+        crate::util::test::rt()
+            .block_on(a_guest_of_a_server_that_stopped_taking_guests_reports_nothing_case())
+    }
+
+    /// Between a server turning guests off and its guests being removed, a
+    /// guest of it files nothing.
+    async fn a_guest_of_a_server_that_stopped_taking_guests_reports_nothing_case() {
+        guests_on().await;
+        let harness = TestHarness::new().await;
+        let (_, _, owner) = harness.new_user().await;
+        let (server, _) = harness.new_server(&owner).await;
+        let (guest, session) = new_guest(&harness.db, &server).await;
+
+        harness
+            .db
+            .update_server(
+                &server.id,
+                &PartialServer {
+                    allow_guests: Some(false),
+                    ..Default::default()
+                },
+                vec![],
+            )
+            .await
+            .expect("guests turned off");
+        assert!(
+            !harness
+                .db
+                .fetch_server(&server.id)
+                .await
+                .expect("server")
+                .allow_guests,
+            "the fixture: the stored server no longer takes guests"
+        );
+
+        let (status, text) = report(&harness, &session, server_report(&server.id)).await;
+        assert_eq!(status, Status::NotFound, "{text}");
+        assert!(reports_by(&harness, &guest.id).await.is_empty());
     }
 }

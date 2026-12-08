@@ -7,7 +7,7 @@ use revolt_database::{
 };
 use revolt_models::v0::{self, MessageFlags};
 use revolt_permissions::{calculate_channel_permissions, ChannelPermission};
-use revolt_result::{create_error, Result};
+use revolt_result::{create_error, ErrorType, Result};
 use rocket::{serde::json::Json, State};
 use ulid::Ulid;
 
@@ -78,6 +78,21 @@ pub async fn message_crosspost(
     // System messages don't publish.
     if origin.system.is_some() {
         return Err(create_error!(InvalidOperation));
+    }
+
+    // A guest's message never publishes: the copies are written by a
+    // webhook, so they would stay behind when the guest and everything it
+    // wrote are removed. The caller is never a guest on this route, so only
+    // someone else's message is looked at. An author whose row is gone was
+    // no live guest: a guest's messages are deleted before its row is. Any
+    // other failed read refuses.
+    if origin.webhook.is_none() && origin.author != user.id {
+        match db.fetch_user(&origin.author).await {
+            Ok(author) if author.is_guest() => return Err(create_error!(InvalidOperation)),
+            Ok(_) => {}
+            Err(error) if matches!(error.error_type, ErrorType::NotFound) => {}
+            Err(error) => return Err(error),
+        }
     }
 
     // Already published, or itself a delivered crosspost copy — reject
@@ -811,5 +826,81 @@ mod test {
                 .map(|c| c.message_id.as_str()),
             Some(plain.id.as_str())
         );
+    }
+}
+
+#[cfg(test)]
+mod guest_tests {
+    //! Publishing a guest's message.
+    //!
+    //! Needs Redis, RabbitMQ and a database, like every route test, and
+    //! turns guest access on with `guests_on`, which works once per process:
+    //! run under nextest (one process per test).
+
+    use revolt_database::PartialChannel;
+    use rocket::http::{Method, Status};
+
+    use crate::util::guest_chat::test_support::{call, guest_room, stored_message};
+    use crate::util::test::{guests_on, rt, TestHarness};
+
+    /// Fails if: a moderator can publish a message a guest wrote (the
+    /// copies would stay behind when the guest and its messages are
+    /// removed), or the refusal marks the message as published; or a
+    /// member's message no longer publishes.
+    #[test]
+    fn a_guests_message_is_never_published() {
+        rt().block_on(async {
+            guests_on().await;
+            let harness = TestHarness::new().await;
+            let room = guest_room(&harness).await;
+            let channel_id = room.channel.id().to_string();
+
+            let mut channel = room.channel.clone();
+            channel
+                .update(
+                    &harness.db,
+                    PartialChannel {
+                        announcement: Some(true),
+                        ..Default::default()
+                    },
+                    vec![],
+                )
+                .await
+                .expect("announce");
+
+            let by_guest = stored_message(&harness, &channel_id, &room.guest.id, "news").await;
+            let by_member = stored_message(&harness, &channel_id, &room.member.id, "news").await;
+            let publish = |message: &str| {
+                format!("/channels/{channel_id}/messages/{message}/crosspost")
+            };
+
+            // The owner may publish anyone's message, but not a guest's
+            let (status, body) = call(
+                &harness,
+                Method::Post,
+                publish(&by_guest),
+                &room.owner_token,
+                None,
+            )
+            .await;
+            assert_eq!(status, Status::BadRequest, "{body}");
+            assert_eq!(body["type"], "InvalidOperation", "{body}");
+            let stored = harness.db.fetch_message(&by_guest).await.expect("message");
+            assert!(
+                stored.flags.unwrap_or(0) == 0,
+                "the guest's message was marked: {:?}",
+                stored.flags
+            );
+
+            let (status, body) = call(
+                &harness,
+                Method::Post,
+                publish(&by_member),
+                &room.owner_token,
+                None,
+            )
+            .await;
+            assert_eq!(status, Status::Ok, "a member's message: {body}");
+        })
     }
 }

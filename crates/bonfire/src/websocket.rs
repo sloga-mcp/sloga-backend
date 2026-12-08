@@ -27,7 +27,7 @@ use revolt_database::{
     events::{client::EventV1, server::ClientMessage},
     iso8601_timestamp::Timestamp,
     voice::remote_control::remote_control_active_snapshot,
-    Database, User, UserHint,
+    Database, Member, User, UserHint,
 };
 use revolt_presence::{create_session, delete_session};
 
@@ -37,7 +37,7 @@ use tokio::{
     task::spawn,
 };
 use tokio_util::compat::{TokioAsyncReadCompatExt, Compat};
-use revolt_result::{create_error, ErrorType};
+use revolt_result::{create_error, Error, ErrorType};
 use sentry::Level;
 
 use crate::config::{ProtocolConfiguration, WebsocketHandshakeCallback};
@@ -473,6 +473,152 @@ fn typing_event(
     })
 }
 
+/// The typing event for `channel`, with the guest rule on top of
+/// `typing_event`: a guest only shows as typing where it holds
+/// `SendMessage`. Everyone else is decided by `typing_event` alone.
+async fn typing_event_checked(
+    db: &Database,
+    state: &State,
+    subscribed: &HashSet<String>,
+    channel: &str,
+    begin: bool,
+) -> Option<EventV1> {
+    let event = typing_event(state, subscribed, channel, begin)?;
+
+    if state.cache.is_guest() && !state.cache.guest_can_send_in_channel(db, channel).await {
+        return None;
+    }
+
+    Some(event)
+}
+
+/// The `Error` frame a refused token is answered with before the socket
+/// closes, or `None` to close without one.
+///
+/// Clients stop reconnecting for good on any `Error` frame, so only a
+/// refusal that is the server's answer gets one: a dead session (which is
+/// also what a guest whose time is up gets), guest access being switched
+/// off, and a token whose guest marks do not agree. Without the frame a
+/// refused guest would reconnect forever. Anything else may be a database
+/// or internal failure and closes bare, so the client backs off and retries.
+fn auth_refusal_frame(err: &Error) -> Option<EventV1> {
+    if matches!(
+        err.error_type,
+        ErrorType::InvalidSession | ErrorType::GuestsDisabled | ErrorType::GuestNotAllowed
+    ) {
+        Some(EventV1::Error { data: err.clone() })
+    } else {
+        None
+    }
+}
+
+/// Whether a guest connection may send `frame`. There is no `_` arm on
+/// purpose: a new client frame does not compile until it is decided here.
+///
+/// - the end-to-end encryption frames: no. A guest has no devices and no
+///   encrypted conversations; the frames are dropped without an answer.
+/// - typing: yes here; the listener then publishes it only where the guest
+///   holds `SendMessage` (`typing_event_checked`).
+/// - `Subscribe`: yes, it follows the member events of the guest's server.
+/// - `Ping`: yes.
+/// - `Authenticate`: nothing acts on it after the handshake, for anyone.
+fn guest_may_send(frame: &ClientMessage) -> bool {
+    match frame {
+        ClientMessage::Authenticate { .. } => false,
+        ClientMessage::BeginTyping { .. } | ClientMessage::EndTyping { .. } => true,
+        ClientMessage::Subscribe { .. } => true,
+        ClientMessage::Ping { .. } => true,
+        ClientMessage::E2EERequestChallenge { .. }
+        | ClientMessage::E2EEProveDevice { .. }
+        | ClientMessage::E2EEAck { .. } => false,
+    }
+}
+
+/// The longest a guest connection goes without reading its user again
+const GUEST_RECHECK: Duration = Duration::from_secs(300);
+
+/// When a guest check that could not read the database is tried again
+const GUEST_CHECK_RETRY: Duration = Duration::from_secs(30);
+
+/// How far past the expiry the check at the expiry runs, so that it finds
+/// the time already up
+const GUEST_CHECK_SLACK: Duration = Duration::from_millis(250);
+
+/// What the worker keeps about a guest connection
+#[derive(Clone, Debug)]
+struct GuestWatch {
+    /// The guest's expiry as last read. It is only ever lowered.
+    expires_at: Timestamp,
+    /// The one server the guest belongs to
+    server: String,
+    /// The longest the connection goes without reading its user again
+    recheck: Duration,
+}
+
+/// What a look at a guest connection's user decides
+#[derive(Debug, PartialEq, Eq)]
+enum GuestCheck {
+    /// Still a guest with time left, which runs out at the given time
+    Keep(Timestamp),
+    /// The stay is over: send `Logout`, then close
+    Logout,
+    /// Close with no frame, so the client connects again and is answered
+    /// at the door
+    Close,
+    /// The database did not answer and the guest has time left: look again
+    /// soon
+    Retry,
+}
+
+/// Decide what happens to a guest connection from a fresh read of its user
+/// and of its member row, the expiry it last knew and the time now.
+///
+/// - The user is gone, its time is up, or it is no longer in its server:
+///   `Logout`.
+/// - The user is no longer a guest (it became a full account): `Close`. A
+///   `Logout` would sign the new account out on the client; closed bare, the
+///   client connects again as that account.
+/// - The user could not be read: nobody is signed out over a database
+///   failure. While the known expiry is ahead, `Retry`. Once it has passed
+///   (an expiry is never raised) the connection is closed bare and the next
+///   connect decides.
+/// - A member row that could not be read decides nothing.
+fn guest_check(
+    user: &revolt_result::Result<User>,
+    member: &revolt_result::Result<Member>,
+    known_expiry: Timestamp,
+    now: Timestamp,
+) -> GuestCheck {
+    let user = match user {
+        Ok(user) => user,
+        Err(err) if matches!(err.error_type, ErrorType::NotFound) => return GuestCheck::Logout,
+        Err(_) if known_expiry <= now => return GuestCheck::Close,
+        Err(_) => return GuestCheck::Retry,
+    };
+
+    let Some(guest) = &user.guest else {
+        return GuestCheck::Close;
+    };
+
+    if guest.expires_at <= now {
+        return GuestCheck::Logout;
+    }
+
+    match member {
+        Err(err) if matches!(err.error_type, ErrorType::NotFound) => GuestCheck::Logout,
+        _ => GuestCheck::Keep(guest.expires_at),
+    }
+}
+
+/// How long until a guest connection is looked at again: just past its
+/// expiry, and never longer than `recheck`
+fn guest_check_delay(expires_at: Timestamp, now: Timestamp, recheck: Duration) -> Duration {
+    let left = expires_at.duration_since(now).whole_milliseconds().max(0);
+    let left = Duration::from_millis(u64::try_from(left).unwrap_or(u64::MAX));
+
+    left.saturating_add(GUEST_CHECK_SLACK).min(recheck)
+}
+
 /// Start a new WebSocket client worker given access to the database,
 /// the relevant TCP stream and the remote address of the client.
 pub async fn client(db: &'static Database, stream: TcpStream, addr: SocketAddr) {
@@ -522,21 +668,20 @@ pub async fn client(db: &'static Database, stream: TcpStream, addr: SocketAddr) 
 
     let (user, session_id) = match tokio::time::timeout_at(
         db_deadline,
-        User::from_token(db, token, UserHint::Any),
+        User::from_token_for_events(db, token, UserHint::Any),
     )
     .await
     {
         Ok(Ok(user)) => user,
-        Ok(Err(err)) if revolt_database::is_invalid_session(&err) => {
-            send_bounded(
-                &mut write,
-                config.encode(&EventV1::Error { data: err }),
-                SEND_TIMEOUT,
-            )
-            .await;
-            return;
-        }
         Ok(Err(err)) => {
+            // A refusal that is the server's answer is sent as an `Error`
+            // frame before the close: a dead session, guest access being
+            // off, a token whose guest marks do not agree.
+            if let Some(frame) = auth_refusal_frame(&err) {
+                send_bounded(&mut write, config.encode(&frame), SEND_TIMEOUT).await;
+                return;
+            }
+
             // Any other failure (database or internal) closes with no frame.
             // Shipped clients treat every Error frame as permanent and stop
             // reconnecting, while a plain close makes them back off and
@@ -572,6 +717,14 @@ pub async fn client(db: &'static Database, stream: TcpStream, addr: SocketAddr) 
         bootstrap_timed_out(addr, started, "the session update");
         return;
     }
+
+    // A guest connection is looked at again while it lives: see
+    // `guest_check`. Nobody else is.
+    let guest_watch = user.guest.as_ref().map(|guest| GuestWatch {
+        expires_at: guest.expires_at,
+        server: guest.server.clone(),
+        recheck: GUEST_RECHECK,
+    });
 
     // Create local state.
     let mut state = State::from(user, session_id);
@@ -735,6 +888,7 @@ pub async fn client(db: &'static Database, stream: TcpStream, addr: SocketAddr) 
             read,
             &write,
             KEEP_ALIVE,
+            guest_watch,
             kill_signal_1_s,
         );
 
@@ -879,7 +1033,7 @@ async fn listener(
                 if let Ok(ListenerSignal::Typing { channel, begin }) = signal {
                     let event = {
                         let subscribed = state.subscribed.read().await;
-                        typing_event(state, &subscribed, &channel, begin)
+                        typing_event_checked(db, state, &subscribed, &channel, begin).await
                     };
 
                     if let Some(event) = event {
@@ -989,6 +1143,7 @@ async fn worker_with_kill_signal(
     read: WsReader,
     write: &Mutex<WsWriter>,
     keep_alive: KeepAlive,
+    guest: Option<GuestWatch>,
     kill_signal_s: async_channel::Sender<()>,
 ) {
     worker(
@@ -1004,6 +1159,7 @@ async fn worker_with_kill_signal(
         read,
         write,
         keep_alive,
+        guest,
     )
     .await;
     kill_signal_s.send(()).await.ok();
@@ -1023,6 +1179,7 @@ async fn worker(
     mut read: WsReader,
     write: &Mutex<WsWriter>,
     keep_alive: KeepAlive,
+    mut guest: Option<GuestWatch>,
 ) {
     let revolt_config = revolt_config::config().await;
 
@@ -1055,13 +1212,28 @@ async fn worker(
     );
     ping.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
 
+    // When a guest connection is next looked at: at its expiry, and at
+    // least every `recheck`. `None` for everyone else, who has no such timer.
+    let mut guest_check_at = guest.as_ref().map(|watch| {
+        tokio::time::Instant::now()
+            + guest_check_delay(watch.expires_at, Timestamp::now_utc(), watch.recheck)
+    });
+
     loop {
         let t1 = read.try_next().fuse();
         let t2 = kill_signal_r.recv().fuse();
         let t3 = ping.tick().fuse();
         let t4 = tokio::time::sleep_until(liveness.deadline().into()).fuse();
+        let guest_check_due = guest_check_at;
+        let t5 = async move {
+            match guest_check_due {
+                Some(at) => tokio::time::sleep_until(at).await,
+                None => std::future::pending::<()>().await,
+            }
+        }
+        .fuse();
 
-        pin_mut!(t1, t2, t3, t4);
+        pin_mut!(t1, t2, t3, t4, t5);
 
         // Biased, in this order: a frame that is already waiting must win
         // over the idle timer, or a client whose frames queued up while
@@ -1069,6 +1241,49 @@ async fn worker(
         select_biased! {
             _ = t2 => {
                 return;
+            },
+            // Ahead of the reads, so a stream of frames cannot put it off
+            _ = t5 => {
+                let Some(watch) = guest.as_mut() else {
+                    continue;
+                };
+
+                let user = db.fetch_user(&user_id).await;
+                let member = db.fetch_member(&watch.server, &user_id).await;
+                let now = Timestamp::now_utc();
+
+                match guest_check(&user, &member, watch.expires_at, now) {
+                    GuestCheck::Keep(expires_at) => {
+                        watch.expires_at = expires_at;
+                        guest_check_at = Some(
+                            tokio::time::Instant::now()
+                                + guest_check_delay(expires_at, now, watch.recheck),
+                        );
+                    }
+                    GuestCheck::Retry => {
+                        guest_check_at = Some(
+                            tokio::time::Instant::now() + GUEST_CHECK_RETRY.min(watch.recheck),
+                        );
+                    }
+                    GuestCheck::Logout => {
+                        info!("Guest {addr:?} is no longer accepted, logging it out");
+
+                        let sent = send_bounded(
+                            &mut *write.lock().await,
+                            config.encode(&EventV1::Logout),
+                            keep_alive.send_timeout,
+                        )
+                        .await;
+                        if matches!(sent, Sent::TimedOut) {
+                            slow_reader(addr);
+                        }
+                        return;
+                    }
+                    GuestCheck::Close => {
+                        info!("Guest {addr:?} is closed without a frame, to connect again");
+                        return;
+                    }
+                }
             },
             result = t1 => {
                 let msg = match result {
@@ -1099,6 +1314,12 @@ async fn worker(
                 let Ok(payload) = config.decode(&msg) else {
                     continue;
                 };
+
+                // A guest's frames are held to `guest_may_send`; the rest are
+                // dropped without an answer
+                if guest.is_some() && !guest_may_send(&payload) {
+                    continue;
+                }
 
                 match payload {
                     ClientMessage::BeginTyping { channel } => {
@@ -1718,6 +1939,27 @@ mod tests {
         let db: &'static Database = Box::leak(Box::new(
             DatabaseInfo::Reference.connect().await.expect("database"),
         ));
+
+        run_worker_as(
+            db, "user", None, server, addr, limit, keep_alive, subscribed, stall,
+        )
+        .await
+    }
+
+    /// As `run_worker_with`, on `db` and as `user_id`; a guest connection
+    /// when `guest` is set
+    #[allow(clippy::too_many_arguments)]
+    async fn run_worker_as(
+        db: &'static Database,
+        user_id: &str,
+        guest: Option<GuestWatch>,
+        server: WebSocketStream<Compat<TcpStream>>,
+        addr: SocketAddr,
+        limit: Duration,
+        keep_alive: KeepAlive,
+        subscribed: HashSet<String>,
+        stall: Duration,
+    ) -> (Option<Duration>, async_channel::Receiver<ListenerSignal>) {
         let config = ProtocolConfiguration::from(
             1,
             ProtocolFormat::Json,
@@ -1745,7 +1987,7 @@ mod tests {
                 addr,
                 Arc::new(RwLock::new(subscribed)),
                 Arc::new(Mutex::new(ActiveServers::new(5, Duration::from_secs(900)))),
-                "user".to_string(),
+                user_id.to_string(),
                 "session".to_string(),
                 &config,
                 topic_signal_s,
@@ -1753,6 +1995,7 @@ mod tests {
                 read,
                 &write,
                 keep_alive,
+                guest,
             ),
         );
         let (ran, ()) = tokio::join!(run, release);
@@ -2031,6 +2274,495 @@ mod tests {
                 let event = typing_event(&state, &subscribed, id, begin);
                 assert!(event.is_none(), "{id} begin={begin}: got {event:?}");
             }
+        }
+    }
+
+    // ====================================================================
+    // Guest connections: which frames they may send, where they may show
+    // as typing, the answer a refused token gets, and when a live guest
+    // connection ends
+    // ====================================================================
+
+    /// Text channel of the server where nobody may send
+    const READ_ONLY_ID: &str = "01CHANNEL0000000000000READ";
+
+    /// A day from now
+    fn tomorrow() -> Timestamp {
+        Timestamp::now_utc()
+            .checked_add(revolt_database::iso8601_timestamp::Duration::days(1))
+            .expect("a time")
+    }
+
+    /// A fixed time, `ms` after the epoch
+    fn at(ms: i64) -> Timestamp {
+        Timestamp::UNIX_EPOCH
+            .checked_add(revolt_database::iso8601_timestamp::Duration::milliseconds(ms))
+            .expect("a time")
+    }
+
+    /// The user row of `SELF_ID`: a guest of the server until `expires_at`,
+    /// or an ordinary account for `None`
+    fn user_row(expires_at: Option<Timestamp>) -> User {
+        User {
+            id: SELF_ID.to_string(),
+            username: "self".to_string(),
+            guest: expires_at.map(|expires_at| revolt_database::GuestInfo {
+                expires_at,
+                server: SERVER_ID.to_string(),
+                upgrading: None,
+            }),
+            ..Default::default()
+        }
+    }
+
+    /// The member row of `SELF_ID` in the server, timed out until `timeout`
+    fn member_row(timeout: Option<Timestamp>) -> Member {
+        Member {
+            id: revolt_database::MemberCompositeKey {
+                server: SERVER_ID.to_string(),
+                user: SELF_ID.to_string(),
+            },
+            timeout,
+            ..Default::default()
+        }
+    }
+
+    /// The channels of `typing_fixture` plus a read-only text channel, all
+    /// subscribed (the thread too), in a server that takes guests and lets
+    /// everyone view and send. The connection is a guest's, or an ordinary
+    /// member's for the controls.
+    fn seated_typing_fixture(guest: bool, timed_out: bool) -> (State, HashSet<String>) {
+        let mut state = State::from(user_row(guest.then(tomorrow)), "session".to_string());
+        let (plain, mut subscribed) = typing_fixture();
+        state.cache.channels = plain.cache.channels.clone();
+
+        let mut read_only = state.cache.channels[TEXT_ID].clone();
+        if let Channel::TextChannel {
+            id,
+            default_permissions,
+            ..
+        } = &mut read_only
+        {
+            *id = READ_ONLY_ID.to_string();
+            *default_permissions = Some(revolt_permissions::OverrideField {
+                a: 0,
+                d: revolt_permissions::ChannelPermission::SendMessage as i64,
+            });
+        }
+        state
+            .cache
+            .channels
+            .insert(READ_ONLY_ID.to_string(), read_only);
+
+        state.cache.servers.insert(
+            SERVER_ID.to_string(),
+            revolt_database::Server {
+                id: SERVER_ID.to_string(),
+                owner: FRIEND_ID.to_string(),
+                name: "server".to_string(),
+                description: None,
+                channels: vec![TEXT_ID.to_string(), READ_ONLY_ID.to_string()],
+                categories: None,
+                system_messages: None,
+                roles: HashMap::new(),
+                default_permissions: revolt_permissions::ChannelPermission::ViewChannel as i64
+                    | revolt_permissions::ChannelPermission::SendMessage as i64,
+                icon: None,
+                banner: None,
+                flags: None,
+                nsfw: false,
+                analytics: false,
+                discoverable: false,
+                discovery_requested: false,
+                allow_guests: true,
+                voice_region: None,
+                boost_count: None,
+                boost_tier: None,
+                afk_channel_id: None,
+                afk_timeout: None,
+                guest_voice_channel: None,
+            },
+        );
+        state.cache.members.insert(
+            SERVER_ID.to_string(),
+            member_row(timed_out.then(tomorrow)),
+        );
+
+        subscribed.insert(READ_ONLY_ID.to_string());
+        subscribed.insert(THREAD_ID.to_string());
+
+        (state, subscribed)
+    }
+
+    /// Every client frame, with what a guest may do with it. A frame added
+    /// to `ClientMessage` stops `guest_may_send` compiling; add its row
+    /// here with the decision.
+    #[test]
+    fn guest_may_send_table() {
+        let table = [
+            (r#"{"type":"Authenticate","token":"t"}"#, false),
+            (r#"{"type":"BeginTyping","channel":"c"}"#, true),
+            (r#"{"type":"EndTyping","channel":"c"}"#, true),
+            (r#"{"type":"Subscribe","server_id":"s"}"#, true),
+            (r#"{"type":"Ping","data":0}"#, true),
+            (r#"{"type":"E2EERequestChallenge","device_id":"d"}"#, false),
+            (r#"{"type":"E2EEProveDevice","device_id":"d","signature":"s"}"#, false),
+            (r#"{"type":"E2EEAck","ids":[]}"#, false),
+        ];
+
+        for (frame, allowed) in table {
+            let decoded: ClientMessage = serde_json::from_str(frame).expect(frame);
+            assert_eq!(guest_may_send(&decoded), allowed, "{frame}");
+        }
+    }
+
+    /// A guest shows as typing only where it holds `SendMessage`: not in a
+    /// read-only channel, not in a thread, not while timed out and not once
+    /// its server stops taking guests. An ordinary member in the same seat
+    /// is decided by `typing_event` alone, as before.
+    #[tokio::test]
+    async fn guest_typing_only_where_it_can_send() {
+        let db = DatabaseInfo::Reference.connect().await.expect("database");
+
+        let (guest, subscribed) = seated_typing_fixture(true, false);
+        for begin in [true, false] {
+            let event = typing_event_checked(&db, &guest, &subscribed, TEXT_ID, begin).await;
+            assert!(event.is_some(), "open channel, begin={begin}");
+
+            for id in [READ_ONLY_ID, THREAD_ID, FRIEND_ID, SERVER_ID] {
+                let event = typing_event_checked(&db, &guest, &subscribed, id, begin).await;
+                assert!(event.is_none(), "{id} begin={begin}: got {event:?}");
+            }
+        }
+
+        let (timed_out, subscribed) = seated_typing_fixture(true, true);
+        let event = typing_event_checked(&db, &timed_out, &subscribed, TEXT_ID, true).await;
+        assert!(event.is_none(), "timed out guest: got {event:?}");
+
+        let (mut closed, subscribed) = seated_typing_fixture(true, false);
+        closed
+            .cache
+            .servers
+            .get_mut(SERVER_ID)
+            .expect("server")
+            .allow_guests = false;
+        let event = typing_event_checked(&db, &closed, &subscribed, TEXT_ID, true).await;
+        assert!(event.is_none(), "server closed to guests: got {event:?}");
+
+        // Control: without the guest marker the same seats are not checked
+        for timed_out in [false, true] {
+            let (member, subscribed) = seated_typing_fixture(false, timed_out);
+            for id in [TEXT_ID, READ_ONLY_ID, THREAD_ID] {
+                let event = typing_event_checked(&db, &member, &subscribed, id, true).await;
+                assert!(event.is_some(), "member, {id}, timed_out={timed_out}");
+            }
+            for id in [FRIEND_ID, SERVER_ID] {
+                let event = typing_event_checked(&db, &member, &subscribed, id, true).await;
+                assert!(event.is_none(), "member, {id}: got {event:?}");
+            }
+        }
+    }
+
+    /// The three refusals that are the server's answer get an `Error` frame
+    /// naming them; anything else closes without one.
+    #[test]
+    fn auth_refusal_frame_table() {
+        for (err, name) in [
+            (create_error!(InvalidSession), "InvalidSession"),
+            (create_error!(GuestsDisabled), "GuestsDisabled"),
+            (create_error!(GuestNotAllowed), "GuestNotAllowed"),
+        ] {
+            let frame = auth_refusal_frame(&err).unwrap_or_else(|| panic!("{name}: no frame"));
+            let frame = serde_json::to_value(&frame).expect("json");
+            assert_eq!(frame["type"], "Error", "{name}: {frame}");
+            assert_eq!(frame["data"]["type"], name, "{frame}");
+        }
+
+        for err in [create_error!(InternalError), create_error!(NotFound)] {
+            let frame = auth_refusal_frame(&err);
+            assert!(frame.is_none(), "{:?}: got {frame:?}", err.error_type);
+        }
+    }
+
+    #[test]
+    fn guest_check_table() {
+        let now = at(1_000_000);
+        let later = at(2_000_000);
+        let sooner = at(1_500_000);
+        let earlier = at(999_999);
+
+        let member: revolt_result::Result<Member> = Ok(member_row(None));
+        let no_member: revolt_result::Result<Member> = Err(create_error!(NotFound));
+        let member_unread: revolt_result::Result<Member> = Err(create_error!(InternalError));
+        let guest = |expires_at| -> revolt_result::Result<User> { Ok(user_row(Some(expires_at))) };
+        let upgraded: revolt_result::Result<User> = Ok(user_row(None));
+        let gone: revolt_result::Result<User> = Err(create_error!(NotFound));
+        let unread: revolt_result::Result<User> = Err(create_error!(InternalError));
+
+        // Still fine; an expiry lowered since the last look is picked up
+        assert_eq!(
+            guest_check(&guest(later), &member, later, now),
+            GuestCheck::Keep(later)
+        );
+        assert_eq!(
+            guest_check(&guest(sooner), &member, later, now),
+            GuestCheck::Keep(sooner)
+        );
+        assert_eq!(
+            guest_check(&guest(later), &member_unread, later, now),
+            GuestCheck::Keep(later),
+            "a member row that could not be read decides nothing"
+        );
+
+        // The stay is over: time up (at the expiry itself too), user gone,
+        // no longer in the server
+        for expired in [now, earlier] {
+            assert_eq!(
+                guest_check(&guest(expired), &member, later, now),
+                GuestCheck::Logout
+            );
+        }
+        assert_eq!(guest_check(&gone, &member, later, now), GuestCheck::Logout);
+        assert_eq!(
+            guest_check(&guest(later), &no_member, later, now),
+            GuestCheck::Logout
+        );
+
+        // A full account now: never a `Logout`, with or without a member row
+        assert_eq!(guest_check(&upgraded, &member, later, now), GuestCheck::Close);
+        assert_eq!(
+            guest_check(&upgraded, &no_member, later, now),
+            GuestCheck::Close
+        );
+        assert_eq!(
+            guest_check(&upgraded, &member, earlier, now),
+            GuestCheck::Close
+        );
+
+        // The database did not answer: nobody is signed out; the
+        // connection is only kept while its known expiry is ahead
+        assert_eq!(guest_check(&unread, &member, later, now), GuestCheck::Retry);
+        assert_eq!(guest_check(&unread, &no_member, later, now), GuestCheck::Retry);
+        for known in [now, earlier] {
+            assert_eq!(guest_check(&unread, &member, known, now), GuestCheck::Close);
+        }
+    }
+
+    #[test]
+    fn guest_check_delay_is_the_expiry_capped_by_the_recheck() {
+        let now = at(1_000_000);
+        let recheck = Duration::from_secs(300);
+
+        // Far away: the recheck interval
+        assert_eq!(guest_check_delay(at(900_000_000), now, recheck), recheck);
+        assert_eq!(
+            guest_check_delay(tomorrow(), Timestamp::now_utc(), GUEST_RECHECK),
+            GUEST_RECHECK
+        );
+
+        // Close: just past the expiry
+        assert_eq!(
+            guest_check_delay(at(1_010_000), now, recheck),
+            Duration::from_secs(10) + GUEST_CHECK_SLACK
+        );
+
+        // Already past: at once, bar the slack
+        assert_eq!(guest_check_delay(now, now, recheck), GUEST_CHECK_SLACK);
+        assert_eq!(guest_check_delay(at(0), now, recheck), GUEST_CHECK_SLACK);
+
+        // Never longer than the recheck, however short that is
+        let short = Duration::from_millis(100);
+        assert_eq!(guest_check_delay(at(900_000_000), now, short), short);
+        assert_eq!(guest_check_delay(at(0), now, short), short);
+    }
+
+    /// No pings and no idle drop, so only the guest check can end the worker
+    const QUIET_KEEP_ALIVE: KeepAlive = KeepAlive {
+        ping_interval: Duration::from_secs(3600),
+        idle_timeout: Duration::from_secs(3600),
+        send_timeout: Duration::from_secs(1),
+    };
+
+    async fn leaked_db() -> &'static Database {
+        Box::leak(Box::new(
+            DatabaseInfo::Reference.connect().await.expect("database"),
+        ))
+    }
+
+    /// A guest connection that believes it expires at `expires_at` and
+    /// looks again every 100 ms
+    fn watch(expires_at: Timestamp) -> GuestWatch {
+        GuestWatch {
+            expires_at,
+            server: SERVER_ID.to_string(),
+            recheck: Duration::from_millis(100),
+        }
+    }
+
+    /// Run the worker for `SELF_ID` as a guest connection that still
+    /// believes it has a day left; how long it ran (`None` if it was still
+    /// running after `limit`) and the text frames the client got
+    async fn run_guest_worker(
+        db: &'static Database,
+        limit: Duration,
+    ) -> (Option<Duration>, Vec<String>) {
+        let (server, mut client, addr) = tcp_pair().await;
+        let (ran, _signals) = run_worker_as(
+            db,
+            SELF_ID,
+            Some(watch(tomorrow())),
+            server,
+            addr,
+            limit,
+            QUIET_KEEP_ALIVE,
+            HashSet::new(),
+            Duration::ZERO,
+        )
+        .await;
+
+        (ran, text_frames(&mut client).await)
+    }
+
+    /// The text frames `client` gets until the socket closes or goes quiet
+    async fn text_frames(client: &mut WebSocketStream<Compat<TcpStream>>) -> Vec<String> {
+        let mut frames = vec![];
+        while let Ok(Some(Ok(message))) =
+            tokio::time::timeout(Duration::from_millis(500), client.next()).await
+        {
+            if let Message::Text(text) = message {
+                frames.push(text);
+            }
+        }
+        frames
+    }
+
+    fn is_logout(frame: &String) -> bool {
+        frame.contains(r#""type":"Logout""#)
+    }
+
+    /// The expiry was lowered in the database after the connection was set
+    /// up (the guest was removed, or its server stopped taking guests): the
+    /// next look finds it, sends `Logout` and ends the worker, long before
+    /// the expiry the connection knew.
+    #[tokio::test]
+    #[allow(clippy::disallowed_methods)]
+    async fn guest_worker_logs_out_once_the_stored_expiry_is_lowered() {
+        let db = leaked_db().await;
+        db.insert_user(&user_row(Some(at(0))))
+            .await
+            .expect("insert user");
+        db.insert_or_merge_member(&member_row(None))
+            .await
+            .expect("insert member");
+
+        let (ran, frames) = run_guest_worker(db, Duration::from_secs(5)).await;
+        let ran = ran.expect("the worker kept a guest whose time is up");
+        assert!(ran < Duration::from_secs(3), "took {ran:?}");
+        assert!(frames.iter().any(is_logout), "no Logout: {frames:?}");
+    }
+
+    /// The user row is gone, or the guest is no longer in its server: the
+    /// same ending.
+    #[tokio::test]
+    #[allow(clippy::disallowed_methods)]
+    async fn guest_worker_logs_out_when_the_user_or_the_membership_is_gone() {
+        // No user row at all
+        let db = leaked_db().await;
+        let (ran, frames) = run_guest_worker(db, Duration::from_secs(5)).await;
+        assert!(ran.is_some(), "the worker kept a guest with no user row");
+        assert!(frames.iter().any(is_logout), "no Logout: {frames:?}");
+
+        // A live guest row, but no member row
+        let db = leaked_db().await;
+        db.insert_user(&user_row(Some(tomorrow())))
+            .await
+            .expect("insert user");
+        let (ran, frames) = run_guest_worker(db, Duration::from_secs(5)).await;
+        assert!(ran.is_some(), "the worker kept a guest with no member row");
+        assert!(frames.iter().any(is_logout), "no Logout: {frames:?}");
+    }
+
+    /// The guest became a full account: the worker ends, and nothing is
+    /// sent. A `Logout` here would sign the new account out on the client.
+    #[tokio::test]
+    #[allow(clippy::disallowed_methods)]
+    async fn upgraded_guest_worker_closes_without_a_frame() {
+        let db = leaked_db().await;
+        db.insert_user(&user_row(None)).await.expect("insert user");
+        db.insert_or_merge_member(&member_row(None))
+            .await
+            .expect("insert member");
+
+        let (ran, frames) = run_guest_worker(db, Duration::from_secs(5)).await;
+        let ran = ran.expect("the worker kept a connection that is no longer a guest's");
+        assert!(ran < Duration::from_secs(3), "took {ran:?}");
+        assert!(frames.is_empty(), "a frame was sent: {frames:?}");
+    }
+
+    /// Control for the three tests above: a guest with time left, still in
+    /// its server, is looked at several times and kept.
+    #[tokio::test]
+    #[allow(clippy::disallowed_methods)]
+    async fn live_guest_worker_is_kept() {
+        let db = leaked_db().await;
+        db.insert_user(&user_row(Some(tomorrow())))
+            .await
+            .expect("insert user");
+        db.insert_or_merge_member(&member_row(None))
+            .await
+            .expect("insert member");
+
+        let (ran, frames) = run_guest_worker(db, Duration::from_millis(800)).await;
+        assert!(ran.is_none(), "a live guest was dropped after {ran:?}");
+        assert!(frames.is_empty(), "a frame was sent: {frames:?}");
+    }
+
+    /// The worker answers a guest's `Ping` and drops its end-to-end
+    /// encryption frame without an answer. Control: the same frames from a
+    /// connection that is not a guest's get the challenge (this needs
+    /// `features.e2ee_enabled`, which the shipped configuration turns on).
+    #[tokio::test]
+    async fn guest_worker_ignores_e2ee_frames() {
+        for guest in [true, false] {
+            let db = leaked_db().await;
+            let (server, mut client, addr) = tcp_pair().await;
+
+            for frame in [
+                r#"{"type":"E2EERequestChallenge","device_id":"device"}"#,
+                r#"{"type":"Ping","data":0}"#,
+            ] {
+                client
+                    .send(Message::Text(frame.to_string()))
+                    .await
+                    .expect("client send");
+            }
+
+            // Never looked at again within this test
+            let watch = guest.then(|| GuestWatch {
+                recheck: Duration::from_secs(3600),
+                ..watch(tomorrow())
+            });
+            let (ran, _signals) = run_worker_as(
+                db,
+                SELF_ID,
+                watch,
+                server,
+                addr,
+                Duration::from_millis(500),
+                QUIET_KEEP_ALIVE,
+                HashSet::new(),
+                Duration::ZERO,
+            )
+            .await;
+            assert!(ran.is_none(), "guest={guest}: the worker left after {ran:?}");
+
+            let frames = text_frames(&mut client).await;
+            let ponged = frames.iter().any(|f| f.contains(r#""type":"Pong""#));
+            let challenged = frames
+                .iter()
+                .any(|f| f.contains(r#""type":"E2EEChallenge""#));
+            assert!(ponged, "guest={guest}: Ping went unanswered: {frames:?}");
+            assert_eq!(challenged, !guest, "guest={guest}: {frames:?}");
         }
     }
 

@@ -1,6 +1,7 @@
 use revolt_database::{
     util::{permissions::DatabasePermissionQuery, reference::Reference},
-    Database, Message, MessageFilter, MessageQuery, MessageTimePeriod, ProtectedReadView, User,
+    Database, GuestOrUser, Message, MessageFilter, MessageQuery, MessageTimePeriod,
+    ProtectedReadView,
 };
 use revolt_models::v0::{self, MessageSort};
 use revolt_permissions::{calculate_channel_permissions, ChannelPermission};
@@ -15,10 +16,11 @@ use validator::Validate;
 #[get("/<target>/messages?<options..>")]
 pub async fn query(
     db: &State<Database>,
-    user: User,
+    user: GuestOrUser,
     target: Reference<'_>,
     options: v0::OptionsQueryMessages,
 ) -> Result<Json<v0::BulkMessageResponse>> {
+    let GuestOrUser(user) = user;
     options.validate().map_err(|error| {
         create_error!(FailedValidation {
             error: error.to_string()
@@ -30,6 +32,8 @@ pub async fn query(
     }
 
     let channel = target.as_channel(db).await?;
+    // Guests are kept out of threads; asked before the parent is resolved
+    channel.refuse_guest_in_thread(&user)?;
 
     // Threads inherit their parent channel's permission overrides.
     let permission_channel = channel.permission_target(db).await?.into_owned();
@@ -290,5 +294,162 @@ mod test {
             HistoryChannel::ids(&[c2, c1]),
             "wipe pending"
         );
+    }
+
+    /// Status and JSON body (`Null` when there is none) of
+    /// `GET /channels/{channel_id}/messages?{query}` as `token`
+    async fn history_answer(
+        harness: &TestHarness,
+        token: &str,
+        channel_id: &str,
+        query: &str,
+    ) -> (Status, Value) {
+        let response = harness
+            .client
+            .get(format!("/channels/{channel_id}/messages?{query}"))
+            .header(Header::new("x-session-token", token.to_string()))
+            .dispatch()
+            .await;
+        let status = response.status();
+        let body = response.into_json::<Value>().await.unwrap_or(Value::Null);
+        (status, body)
+    }
+
+    #[test]
+    fn a_guest_reads_the_history_of_an_open_channel_only() {
+        crate::util::test::rt().block_on(a_guest_reads_the_history_of_an_open_channel_only_case())
+    }
+
+    /// A guest reads the history of an open text channel of its server,
+    /// with and without the users. A thread under that channel is refused
+    /// as a thread; a channel of another server, a mature channel and a
+    /// protected channel for want of permission, and so is the open channel
+    /// once the server stops taking guests. An ordinary member reads the
+    /// same thread as before.
+    async fn a_guest_reads_the_history_of_an_open_channel_only_case() {
+        use crate::util::test::{guests_on, new_guest};
+        use revolt_database::{PartialChannel, PartialServer};
+
+        guests_on().await;
+        let harness = TestHarness::new().await;
+        let (_, owner_session, owner) = harness.new_user().await;
+        let (server, open) = harness.new_protectable_channel(&owner).await;
+        let (_, session) = new_guest(&harness.db, &server).await;
+
+        let thread = Channel::Thread {
+            id: Ulid::new().to_string(),
+            server: server.id.clone(),
+            parent_channel: open.id().to_string(),
+            name: "Thread".to_string(),
+            creator: owner.id.clone(),
+            origin_message_id: None,
+            last_message_id: None,
+            archived: false,
+            archived_timestamp: None,
+            auto_archive_minutes: 0,
+            locked: false,
+            applied_tags: vec![],
+        };
+        harness.db.insert_channel(&thread).await.expect("thread");
+
+        let mut mature = harness.new_channel(&server).await;
+        mature
+            .update(
+                &harness.db,
+                PartialChannel {
+                    nsfw: Some(true),
+                    ..Default::default()
+                },
+                vec![],
+            )
+            .await
+            .expect("mark the channel mature");
+        let protected = harness.new_channel(&server).await;
+
+        // Another server that takes guests too: the refusal there is about
+        // membership and nothing else
+        let (_, _, stranger) = harness.new_user().await;
+        let (other, foreign) = harness.new_protectable_channel(&stranger).await;
+        harness
+            .db
+            .update_server(
+                &other.id,
+                &PartialServer {
+                    allow_guests: Some(true),
+                    ..Default::default()
+                },
+                vec![],
+            )
+            .await
+            .expect("allow_guests");
+
+        let mut ids = Vec::new();
+        for channel in [&open, &thread, &foreign, &mature, &protected] {
+            let message = Message {
+                id: Ulid::new().to_string(),
+                channel: channel.id().to_string(),
+                author: owner.id.clone(),
+                content: Some("History".to_string()),
+                ..Default::default()
+            };
+            harness.db.insert_message(&message).await.expect("message");
+            ids.push(message.id);
+        }
+        protect_under_stored_rows(&harness.db, protected.id()).await;
+
+        let answer = history_answer(&harness, &session.token, open.id(), "limit=50").await;
+        assert_eq!(answer.0, Status::Ok, "{}", answer.1);
+        assert_eq!(ids_of(&answer.1), vec![ids[0].clone()]);
+
+        let answer = history_answer(
+            &harness,
+            &session.token,
+            open.id(),
+            "limit=50&include_users=true",
+        )
+        .await;
+        assert_eq!(answer.0, Status::Ok, "{}", answer.1);
+        assert_eq!(ids_of(&answer.1["messages"]), vec![ids[0].clone()]);
+        assert_eq!(answer.1["users"][0]["_id"], owner.id.as_str());
+
+        for (case, closed, kind) in [
+            ("a thread", &thread, "GuestNotAllowed"),
+            ("another server", &foreign, "MissingPermission"),
+            ("a mature channel", &mature, "MissingPermission"),
+            ("a protected channel", &protected, "MissingPermission"),
+        ] {
+            let answer = history_answer(&harness, &session.token, closed.id(), "limit=50").await;
+            assert_eq!(answer.0, Status::Forbidden, "{case}: {}", answer.1);
+            assert_eq!(answer.1["type"], kind, "{case}: {}", answer.1);
+        }
+
+        let answer = history_answer(&harness, &owner_session.token, thread.id(), "limit=50").await;
+        assert_eq!(answer.0, Status::Ok, "{}", answer.1);
+        assert_eq!(ids_of(&answer.1), vec![ids[1].clone()]);
+
+        harness
+            .db
+            .update_server(
+                &server.id,
+                &PartialServer {
+                    allow_guests: Some(false),
+                    ..Default::default()
+                },
+                vec![],
+            )
+            .await
+            .expect("allow_guests");
+        assert!(
+            !harness
+                .db
+                .fetch_server(&server.id)
+                .await
+                .expect("the server")
+                .allow_guests,
+            "the fixture: the server stopped taking guests"
+        );
+        let answer = history_answer(&harness, &session.token, open.id(), "limit=50").await;
+        assert_eq!(answer.0, Status::Forbidden, "{}", answer.1);
+        assert_eq!(answer.1["type"], "MissingPermission", "{}", answer.1);
     }
 }

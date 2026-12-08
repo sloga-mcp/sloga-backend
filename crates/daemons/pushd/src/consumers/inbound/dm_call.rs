@@ -1,6 +1,6 @@
 use std::{collections::HashMap, sync::Arc};
 
-use crate::utils::{session_wants_call, Consumer};
+use crate::utils::{session_takes_push, session_wants_call, Consumer};
 use anyhow::Result;
 use async_trait::async_trait;
 use lapin::{message::Delivery, Channel, Connection};
@@ -113,7 +113,12 @@ impl Consumer for DmCallConsumer {
 
         for user_id in call_recipients {
             if let Ok(sessions) = self.db.fetch_sessions(&user_id).await {
+                // A guest session is never sent a push
                 for session in sessions {
+                    if !session_takes_push(&session) {
+                        continue;
+                    }
+
                     if let Some(sub) = session.subscription {
                         // A session that asked not to be rung is skipped for a ring only. A
                         // stop signal still goes to it: a ring may have reached the device

@@ -1,6 +1,6 @@
 use std::{collections::HashMap, sync::Arc};
 
-use crate::utils::Consumer;
+use crate::utils::{session_takes_push, Consumer};
 use anyhow::Result;
 use async_trait::async_trait;
 use lapin::{message::Delivery, Channel, Connection};
@@ -41,7 +41,12 @@ impl Consumer for FRAcceptedConsumer {
 
         if let Ok(sessions) = self.db.fetch_sessions(&payload.user).await {
             let config = revolt_config::config().await;
+            // A guest session is never sent a push
             for session in sessions {
+                if !session_takes_push(&session) {
+                    continue;
+                }
+
                 if let Some(sub) = session.subscription {
                     let mut sendable = PayloadToService {
                         notification: PayloadKind::FRAccepted(payload.clone()),

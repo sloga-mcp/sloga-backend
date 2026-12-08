@@ -1,6 +1,6 @@
 use revolt_database::{
     util::{acker, permissions::DatabasePermissionQuery, reference::Reference},
-    Database, User, AMQP,
+    Database, GuestOrUser, AMQP,
 };
 use revolt_permissions::PermissionQuery;
 use revolt_result::{create_error, Result};
@@ -15,9 +15,10 @@ use rocket_empty::EmptyResponse;
 pub async fn ack(
     db: &State<Database>,
     amqp: &State<AMQP>,
-    user: User,
+    user: GuestOrUser,
     target: Reference<'_>,
 ) -> Result<EmptyResponse> {
+    let GuestOrUser(user) = user;
     if user.bot.is_some() {
         return Err(create_error!(IsBot));
     }
@@ -28,6 +29,11 @@ pub async fn ack(
         return Err(create_error!(NotFound));
     }
 
+    // A guest is answered only while the server takes guests
+    if user.is_guest() && query.is_server_closed_to_guests().await {
+        return Err(create_error!(NotFound));
+    }
+
     acker::ack_server(&user, &server, db, amqp).await?;
     Ok(EmptyResponse)
 }
@@ -35,7 +41,9 @@ pub async fn ack(
 #[cfg(test)]
 mod test {
     use crate::util::test::TestHarness;
-    use revolt_database::{events::client::EventV1, Channel, Member, PartialChannel, Server};
+    use revolt_database::{
+        events::client::EventV1, Channel, Member, PartialChannel, PartialServer, Server,
+    };
     use revolt_models::v0;
     use revolt_permissions::{ChannelPermission, OverrideField};
     use rocket::http::{Header, Status};
@@ -274,5 +282,131 @@ mod test {
         // is seen, and none of it names the hidden thread.
         flush_with_marker(&mut harness, &member.id, visible.id()).await;
         harness.assert_no_buffered_event(&topic, |event| is_ack_for(event, hidden_thread.id()));
+    }
+
+    #[test]
+    fn a_guest_marks_its_server_read_without_its_threads() {
+        crate::util::test::rt()
+            .block_on(a_guest_marks_its_server_read_without_its_threads_case())
+    }
+
+    /// A guest marks its server read. The open channel is acked at its
+    /// newest message; a thread under it that the guest was joined to is
+    /// not, and no ack for it reaches the guest. Another server answers as
+    /// one that does not exist, and so does its own once it stops taking
+    /// guests, while the owner is answered as before.
+    async fn a_guest_marks_its_server_read_without_its_threads_case() {
+        use crate::util::test::{guests_on, new_guest};
+
+        guests_on().await;
+        let mut harness = TestHarness::new().await;
+        let (_, owner_session, owner) = harness.new_user().await;
+        let (mut server, _) = harness.new_server(&owner).await;
+        let open = server_channel(
+            &harness,
+            &mut server,
+            v0::LegacyServerChannelType::Text,
+            "guest-open",
+        )
+        .await;
+        let (guest, session) = new_guest(&harness.db, &server).await;
+
+        // The owner opens the thread; the guest is joined to it directly,
+        // since no route lets a guest into one
+        let thread = Channel::create_thread(
+            &harness.db,
+            &open,
+            &owner,
+            None,
+            v0::DataCreateThread {
+                name: "guest-thread".to_string(),
+                auto_archive_minutes: None,
+            },
+        )
+        .await
+        .expect("thread");
+        harness
+            .db
+            .join_thread_if_absent(thread.id(), &guest.id)
+            .await
+            .expect("join the thread");
+
+        let open_message = ulid::Ulid::new().to_string();
+        let thread_message = ulid::Ulid::new().to_string();
+        for (channel, message) in [(&open, &open_message), (&thread, &thread_message)] {
+            assert!(
+                harness
+                    .db
+                    .set_last_message_id_if_newer(channel.id(), message, false)
+                    .await
+                    .expect("last_message_id"),
+                "the newest message of {} must be set",
+                channel.id()
+            );
+        }
+
+        let topic = format!("{}!", guest.id);
+        let response = harness
+            .client
+            .put(format!("/servers/{}/ack", server.id))
+            .header(Header::new("x-session-token", session.token.to_string()))
+            .dispatch()
+            .await;
+        assert_eq!(response.status(), Status::NoContent);
+        drop(response);
+
+        // Times out (and fails) after 30s if the route skipped the channel.
+        harness
+            .wait_for_event(&topic, |event| match event {
+                EventV1::ChannelAck { id, message_id, .. } => {
+                    id == open.id() && message_id == &open_message
+                }
+                _ => false,
+            })
+            .await;
+
+        // Everything the route published is in the buffer once the marker
+        // is seen, and none of it names the thread.
+        flush_with_marker(&mut harness, &guest.id, open.id()).await;
+        harness.assert_no_buffered_event(&topic, |event| is_ack_for(event, thread.id()));
+
+        let (_, _, stranger) = harness.new_user().await;
+        let (other, _) = harness.new_server(&stranger).await;
+        let response = harness
+            .client
+            .put(format!("/servers/{}/ack", other.id))
+            .header(Header::new("x-session-token", session.token.to_string()))
+            .dispatch()
+            .await;
+        assert_eq!(response.status(), Status::NotFound);
+        drop(response);
+
+        // Its own server stops taking guests: the guest is answered as if
+        // it did not exist, the owner as before.
+        harness
+            .db
+            .update_server(
+                &server.id,
+                &PartialServer {
+                    allow_guests: Some(false),
+                    ..Default::default()
+                },
+                vec![],
+            )
+            .await
+            .expect("allow_guests");
+        harness.join_server(&server, &owner).await;
+        for (token, status) in [
+            (&session.token, Status::NotFound),
+            (&owner_session.token, Status::NoContent),
+        ] {
+            let response = harness
+                .client
+                .put(format!("/servers/{}/ack", server.id))
+                .header(Header::new("x-session-token", token.to_string()))
+                .dispatch()
+                .await;
+            assert_eq!(response.status(), status);
+        }
     }
 }

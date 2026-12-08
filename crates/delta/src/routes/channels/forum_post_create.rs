@@ -93,12 +93,12 @@ pub async fn create_forum_post(
     // servers, mirroring message_send.
     let allow_mentions = if let Some(server) = query.server_ref() {
         if server.discoverable {
-            (ulid::Ulid::from_string(&user.id)
-                .unwrap()
-                .datetime()
-                .elapsed()
-                .expect("Time went backwards"))
-                >= Duration::from_hours(12)
+            // Age counts from the upgrade for a former guest. An account
+            // with no readable age is treated as new.
+            user.counted_from_ms().is_some_and(|from| {
+                revolt_database::now_ms().saturating_sub(from)
+                    >= Duration::from_hours(12).as_millis() as i64
+            })
         } else {
             true
         }

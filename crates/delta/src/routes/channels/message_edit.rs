@@ -3,7 +3,7 @@ use revolt_config::config;
 use revolt_database::{
     tasks,
     util::{antispam, e2ee_only, permissions::DatabasePermissionQuery, reference::Reference},
-    Channel, Database, Message, PartialMessage, User,
+    Channel, Database, GuestOrUser, Message, PartialMessage,
 };
 use revolt_models::v0::{self, Embed};
 use revolt_permissions::{calculate_channel_permissions, ChannelPermission};
@@ -18,18 +18,27 @@ use validator::Validate;
 #[patch("/<target>/messages/<msg>", data = "<edit>")]
 pub async fn edit(
     db: &State<Database>,
-    user: User,
+    user: GuestOrUser,
     session: Option<revolt_database::Session>,
     target: Reference<'_>,
     msg: Reference<'_>,
     edit: Json<v0::DataEditMessage>,
 ) -> Result<Json<v0::Message>> {
+    let GuestOrUser(user) = user;
     let edit = edit.into_inner();
     edit.validate().map_err(|error| {
         create_error!(FailedValidation {
             error: error.to_string()
         })
     })?;
+
+    // A guest's edit is held to the rules of a guest's send: no embeds, and
+    // the mention and link rules on the new text. Asked before anything is
+    // read, so the answer says nothing about the message. The length check
+    // below already uses the guest's limits.
+    if user.is_guest() {
+        revolt_database::util::guest_chat::validate_guest_edit(&edit)?;
+    }
 
     Message::validate_sum(
         &edit.content,
@@ -39,6 +48,9 @@ pub async fn edit(
 
     // Ensure we have permissions to send a message
     let channel = target.as_channel(db).await?;
+    // A guest is kept out of threads. Asked on the channel the request
+    // named, before its parent stands in for it below.
+    channel.refuse_guest_in_thread(&user)?;
     // Threads inherit their parent channel's permission overrides.
     let permission_channel = channel.permission_target(db).await?.into_owned();
     let mut query = DatabasePermissionQuery::new(db, &user).channel(&permission_channel);
@@ -112,6 +124,33 @@ pub async fn edit(
 
     if let Some(peer) = &dm_peer {
         antispam::dm_send_allowed(db, &antispam_config, &user, channel.id(), peer).await?;
+    }
+
+    // A guest waits between two edits, and new text goes through the
+    // repeat detector before it is stored, as a send's does. Both come
+    // after the author check, so only the guest's own message gets here.
+    if user.is_guest() {
+        crate::util::guest_chat::guest_edit_slowmode_check(&user.id).await?;
+
+        if let Some(content) = &edit.content {
+            let Some(server_id) = permission_channel.server() else {
+                return Err(create_error!(GuestNotAllowed));
+            };
+
+            // An edit that leaves the text what it was, as the detector
+            // reads text (a fix of case, spacing or punctuation), shows
+            // nothing new and is not another copy
+            if !crate::util::guest_chat::same_counted_text(message.content.as_deref(), content) {
+                crate::util::guest_chat::observe_guest_message(
+                    db,
+                    &user,
+                    server_id,
+                    channel.id(),
+                    content,
+                )
+                .await?;
+            }
+        }
     }
 
     message.edited = Some(Timestamp::now_utc());
@@ -1149,5 +1188,330 @@ mod passkey_first_dm_mark_tests {
         assert_accepted(&answer, "the author's unbound session");
         assert_eq!(content(&harness, &id).await.as_deref(), Some("edited"));
         assert!(is_marked(&harness, &dm).await);
+    }
+}
+
+#[cfg(test)]
+mod guest_tests {
+    //! A guest on the edit route.
+    //!
+    //! These need Redis, RabbitMQ and a database, like every route test.
+    //! Each one turns guest access on with `guests_on`, which works once per
+    //! process: run them under nextest (one process per test).
+    //!
+    //! Each test says, under "Fails if", the change to the route that turns
+    //! it red.
+
+    use rocket::http::{Method, Status};
+    use serde_json::{json, Value};
+
+    use crate::util::guest_chat::test_support::{
+        call, content_of, forget_slowmode, guest_room, refusal, stored_message, thread_under,
+        timed_out,
+    };
+    use crate::util::guest_chat::{GUEST_MUTE_SECS, GUEST_REPEAT_SAME_GUEST, GUEST_SLOWMODE_SECS};
+    use crate::util::test::{guests_on, rt, TestHarness};
+
+    /// A text long enough for the repeat detector to count
+    const PASTED: &str = "come and look at this great new thing right now";
+
+    async fn edit(
+        harness: &TestHarness,
+        token: &str,
+        channel_id: &str,
+        message_id: &str,
+        body: Value,
+    ) -> (Status, Value) {
+        call(
+            harness,
+            Method::Patch,
+            format!("/channels/{channel_id}/messages/{message_id}"),
+            token,
+            Some(body),
+        )
+        .await
+    }
+
+    /// Fails if: the route stays closed to a guest; a guest's edit brings a
+    /// link, a second mention, an embed or too much text; a refused edit
+    /// takes the guest's edit slot or changes the message; a second edit
+    /// inside the window gets through; or an ordinary member loses links.
+    #[test]
+    fn a_guest_edits_its_own_message_under_the_send_rules() {
+        rt().block_on(async {
+            guests_on().await;
+            let harness = TestHarness::new().await;
+            let room = guest_room(&harness).await;
+            let channel = room.channel.id();
+            let message = stored_message(&harness, channel, &room.guest.id, "first").await;
+            let guest_max = revolt_config::config()
+                .await
+                .features
+                .limits
+                .guest
+                .message_length;
+
+            let link = json!({ "content": "look at https://example.com/page" });
+            let refused: Vec<(&str, Value, Status, &str, &str)> = vec![
+                (
+                    "a link",
+                    link.clone(),
+                    Status::BadRequest,
+                    "FailedValidation",
+                    "guest_links_not_allowed",
+                ),
+                (
+                    "two mentions",
+                    json!({
+                        "content": format!("<@{}> <@{}> hello", room.member.id, room.owner.id)
+                    }),
+                    Status::BadRequest,
+                    "FailedValidation",
+                    "guest_too_many_mentions",
+                ),
+                (
+                    "an embed",
+                    json!({ "content": "hello", "embeds": [{ "title": "a title" }] }),
+                    Status::BadRequest,
+                    "FailedValidation",
+                    "guest_field_not_allowed:embeds",
+                ),
+                (
+                    "too long",
+                    json!({ "content": "x".repeat(guest_max + 1) }),
+                    Status::UnprocessableEntity,
+                    "PayloadTooLarge",
+                    "",
+                ),
+            ];
+
+            for (case, body, status, kind, error) in refused {
+                let (answered, answer) =
+                    edit(&harness, &room.guest_token, channel, &message, body).await;
+                assert_eq!(answered, status, "{case}: {answer}");
+                assert_eq!(
+                    refusal(&answer),
+                    (kind.to_string(), error.to_string()),
+                    "{case}: {answer}"
+                );
+                assert_eq!(
+                    content_of(&harness, &message).await.as_deref(),
+                    Some("first"),
+                    "{case}: the message changed"
+                );
+            }
+
+            // None of those took the edit slot
+            let (status, body) = edit(
+                &harness,
+                &room.guest_token,
+                channel,
+                &message,
+                json!({ "content": "fixed" }),
+            )
+            .await;
+            assert_eq!(status, Status::Ok, "{body}");
+            assert_eq!(content_of(&harness, &message).await.as_deref(), Some("fixed"));
+
+            // A second edit at once has to wait
+            let (status, body) = edit(
+                &harness,
+                &room.guest_token,
+                channel,
+                &message,
+                json!({ "content": "fixed again" }),
+            )
+            .await;
+            assert_eq!(status, Status::TooManyRequests, "{body}");
+            assert_eq!(body["type"], "InSlowmode", "{body}");
+            let wait = body["retry_after"].as_u64().expect("retry_after");
+            assert!((1..=GUEST_SLOWMODE_SECS).contains(&wait), "{body}");
+            assert_eq!(content_of(&harness, &message).await.as_deref(), Some("fixed"));
+
+            // An ordinary member edits a link in, twice in a row
+            let theirs = stored_message(&harness, channel, &room.member.id, "first").await;
+            for _ in 0..2 {
+                let (status, body) =
+                    edit(&harness, &room.member_token, channel, &theirs, link.clone()).await;
+                assert_eq!(status, Status::Ok, "a member's link: {body}");
+            }
+        })
+    }
+
+    /// Fails if: a guest can change a message it did not write.
+    #[test]
+    fn a_guest_cannot_edit_someone_elses_message() {
+        rt().block_on(async {
+            guests_on().await;
+            let harness = TestHarness::new().await;
+            let room = guest_room(&harness).await;
+            let channel = room.channel.id();
+            let theirs = stored_message(&harness, channel, &room.member.id, "theirs").await;
+
+            let (status, body) = edit(
+                &harness,
+                &room.guest_token,
+                channel,
+                &theirs,
+                json!({ "content": "mine now" }),
+            )
+            .await;
+            assert_eq!(status, Status::Forbidden, "{body}");
+            assert_eq!(body["type"], "CannotEditMessage", "{body}");
+            assert_eq!(
+                content_of(&harness, &theirs).await.as_deref(),
+                Some("theirs")
+            );
+        })
+    }
+
+    /// Fails if: the edit route does not ask the repeat detector before it
+    /// stores new text, so a guest can post short messages and edit each
+    /// one into the same text.
+    #[test]
+    fn a_guest_edit_into_a_repeated_text_is_refused() {
+        rt().block_on(async {
+            guests_on().await;
+            let harness = TestHarness::new().await;
+            let room = guest_room(&harness).await;
+            let channel = room.channel.id();
+
+            let mut messages = Vec::new();
+            for _ in 0..GUEST_REPEAT_SAME_GUEST {
+                messages.push(stored_message(&harness, channel, &room.guest.id, "hi").await);
+            }
+            let (last, earlier) = messages.split_last().expect("messages");
+
+            for message in earlier {
+                forget_slowmode(&room.guest.id).await;
+                let (status, body) = edit(
+                    &harness,
+                    &room.guest_token,
+                    channel,
+                    message,
+                    json!({ "content": PASTED }),
+                )
+                .await;
+                assert_eq!(status, Status::Ok, "{body}");
+            }
+
+            forget_slowmode(&room.guest.id).await;
+            let (status, body) = edit(
+                &harness,
+                &room.guest_token,
+                channel,
+                last,
+                json!({ "content": PASTED }),
+            )
+            .await;
+            assert_eq!(status, Status::TooManyRequests, "{body}");
+            assert_eq!(body["type"], "InSlowmode", "{body}");
+            assert_eq!(body["retry_after"].as_u64(), Some(GUEST_MUTE_SECS), "{body}");
+            assert_eq!(content_of(&harness, last).await.as_deref(), Some("hi"));
+            assert!(timed_out(&harness, &room.server, &room.guest).await);
+        })
+    }
+
+    /// Fails if: an edit that keeps the text (a fix of case or punctuation)
+    /// is counted as another copy, so that a message and two such fixes
+    /// mute its guest; or an edit that brings the text to another message
+    /// stops being counted.
+    #[test]
+    fn an_edit_that_keeps_the_text_is_not_another_copy() {
+        rt().block_on(async {
+            guests_on().await;
+            let harness = TestHarness::new().await;
+            let room = guest_room(&harness).await;
+            let channel = room.channel.id();
+            let message = stored_message(&harness, channel, &room.guest.id, PASTED).await;
+
+            // More fixes than one guest gets copies
+            let fixes = [
+                format!("{}!!", PASTED.to_uppercase()),
+                format!("{}.", PASTED),
+                PASTED.to_uppercase(),
+                PASTED.to_string(),
+            ];
+            assert!(fixes.len() > GUEST_REPEAT_SAME_GUEST);
+            for fix in &fixes {
+                forget_slowmode(&room.guest.id).await;
+                let (status, body) = edit(
+                    &harness,
+                    &room.guest_token,
+                    channel,
+                    &message,
+                    json!({ "content": fix }),
+                )
+                .await;
+                assert_eq!(status, Status::Ok, "{}: {}", fix, body);
+                assert_eq!(
+                    content_of(&harness, &message).await.as_deref(),
+                    Some(fix.as_str())
+                );
+            }
+            assert!(!timed_out(&harness, &room.server, &room.guest).await);
+
+            // The control: the same text brought to other messages is still
+            // counted, and none of the fixes above was. The third is refused.
+            let mut others = Vec::new();
+            for _ in 0..GUEST_REPEAT_SAME_GUEST {
+                others.push(stored_message(&harness, channel, &room.guest.id, "hi").await);
+            }
+            let (last, earlier) = others.split_last().expect("messages");
+
+            for other in earlier {
+                forget_slowmode(&room.guest.id).await;
+                let (status, body) = edit(
+                    &harness,
+                    &room.guest_token,
+                    channel,
+                    other,
+                    json!({ "content": PASTED }),
+                )
+                .await;
+                assert_eq!(status, Status::Ok, "{}", body);
+            }
+
+            forget_slowmode(&room.guest.id).await;
+            let (status, body) = edit(
+                &harness,
+                &room.guest_token,
+                channel,
+                last,
+                json!({ "content": PASTED }),
+            )
+            .await;
+            assert_eq!(status, Status::TooManyRequests, "{}", body);
+            assert_eq!(body["type"], "InSlowmode", "{}", body);
+            assert_eq!(body["retry_after"].as_u64(), Some(GUEST_MUTE_SECS), "{}", body);
+            assert!(timed_out(&harness, &room.server, &room.guest).await);
+        })
+    }
+
+    /// Fails if: a guest's edit reaches a message in a thread (the parent's
+    /// permissions would answer for it).
+    #[test]
+    fn a_guest_edits_nothing_in_a_thread() {
+        rt().block_on(async {
+            guests_on().await;
+            let harness = TestHarness::new().await;
+            let room = guest_room(&harness).await;
+            let thread = thread_under(&harness, &room.channel, &room.member).await;
+            // A row a guest could never have written, to show the route
+            // refuses before it looks at the author
+            let message = stored_message(&harness, thread.id(), &room.guest.id, "first").await;
+
+            let (status, body) = edit(
+                &harness,
+                &room.guest_token,
+                thread.id(),
+                &message,
+                json!({ "content": "fixed" }),
+            )
+            .await;
+            assert_eq!(status, Status::Forbidden, "{body}");
+            assert_eq!(body["type"], "GuestNotAllowed", "{body}");
+            assert_eq!(content_of(&harness, &message).await.as_deref(), Some("first"));
+        })
     }
 }

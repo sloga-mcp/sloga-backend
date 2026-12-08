@@ -6,7 +6,7 @@ use revolt_database::events::client::EventV1;
 use revolt_database::util::permissions::DatabasePermissionQuery;
 use revolt_database::{
     util::antispam, util::e2ee_only, util::idempotency::IdempotencyKey, util::reference::Reference,
-    Database, User,
+    Database, GuestOrUser, User,
 };
 use revolt_database::{validate_protected_send, MlsGroupKind, Session};
 use revolt_database::{Channel, Interactions, Message, Referral, ReferralActivity, AMQP};
@@ -64,13 +64,14 @@ impl OpenApiFromRequest<'_> for IdempotencyHeader {
 pub async fn message_send(
     db: &State<Database>,
     amqp: &State<AMQP>,
-    user: User,
+    user: GuestOrUser,
     session: Option<Session>,
     target: Reference<'_>,
     data: Json<v0::DataMessageSend>,
     idempotency: IdempotencyKey,
     idempotency_header: IdempotencyHeader,
 ) -> Result<Json<v0::Message>> {
+    let GuestOrUser(user) = user;
     let data = data.into_inner();
     data.validate().map_err(|error| {
         create_error!(FailedValidation {
@@ -78,8 +79,23 @@ pub async fn message_send(
         })
     })?;
 
+    // A guest sends plain text and little else. Asked before anything is
+    // read or spent, so a refused draft costs the guest nothing and the
+    // answer says nothing about the channel. `create_from_api` asks again.
+    if user.is_guest() {
+        revolt_database::util::guest_chat::validate_guest_send(&data)?;
+        revolt_database::util::guest_chat::validate_guest_length(
+            data.content.as_deref(),
+            user.limits().await.message_length,
+        )?;
+    }
+
     // Ensure we have permissions to send a message
     let channel = target.as_channel(db).await?;
+
+    // A guest is kept out of threads. Asked on the channel the request
+    // named, before its parent stands in for it below.
+    channel.refuse_guest_in_thread(&user)?;
 
     // Forum channels have no message stream of their own — content lives in
     // posts (threads). Fail closed on direct sends.
@@ -184,6 +200,12 @@ pub async fn message_send(
         permissions.throw_if_lacking_channel_permission(ChannelPermission::UploadFiles)?;
     }
 
+    // A guest also waits between any two of its messages, whatever the
+    // channel. Asked first, so a guest told to wait takes no channel slot.
+    if user.is_guest() {
+        crate::util::guest_chat::guest_slowmode_check(&user.id).await?;
+    }
+
     crate::util::slowmode::enforce_slowmode(&user, &channel, &permissions).await?;
 
     // Ensure interactions information is correct
@@ -195,12 +217,12 @@ pub async fn message_send(
     // Disallow mentions for new users (TRUST-0: <12 hours age) in public servers
     let allow_mentions = if let Some(server) = query.server_ref() {
         if server.discoverable {
-            (ulid::Ulid::from_string(&user.id)
-                .unwrap()
-                .datetime()
-                .elapsed()
-                .expect("Time went backwards"))
-                >= Duration::from_hours(12)
+            // Age counts from the upgrade for a former guest. An account
+            // with no readable age is treated as new.
+            user.counted_from_ms().is_some_and(|from| {
+                revolt_database::now_ms().saturating_sub(from)
+                    >= Duration::from_hours(12).as_millis() as i64
+            })
         } else {
             true
         }
@@ -258,6 +280,23 @@ pub async fn message_send(
     } else {
         None
     };
+
+    // The repeat detector for a guest's text, asked before the message is
+    // stored. A hit refuses the send, mutes the guest and tells staff.
+    if user.is_guest() {
+        let Some(server_id) = permission_channel.server() else {
+            return Err(create_error!(GuestNotAllowed));
+        };
+
+        crate::util::guest_chat::observe_guest_message(
+            db,
+            &user,
+            server_id,
+            channel.id(),
+            data.content.as_deref().unwrap_or_default(),
+        )
+        .await?;
+    }
 
     // A direct message, kept for the encrypted mark once the message is stored
     let sent_dm = matches!(channel, Channel::DirectMessage { .. }).then(|| channel.clone());
@@ -4450,5 +4489,453 @@ pub mod passkey_first_dm_mark_tests {
             is_marked(&harness, &dm).await,
             "the switched-off route ended the mark"
         );
+    }
+}
+
+#[cfg(test)]
+mod guest_tests {
+    //! A guest on the send route, and the account-age rule for mentions.
+    //!
+    //! These need Redis, RabbitMQ and a database, like every route test.
+    //! Each one turns guest access on with `guests_on`, which works once per
+    //! process: run them under nextest (one process per test).
+    //!
+    //! Each test says, under "Fails if", the change to the route that turns
+    //! it red.
+
+    use revolt_database::{iso8601_timestamp::Timestamp, Member, PartialServer, User};
+    use rocket::http::{Method, Status};
+    use serde_json::{json, Value};
+    use ulid::Ulid;
+
+    use crate::util::guest_chat::test_support::{
+        call, channel_messages, forget_slowmode, guest_room, mature_channel, protect_raw, refusal,
+        send_slot_is_held, stored_message, system_reports_about, thread_under, timed_out,
+    };
+    use crate::util::guest_chat::{GUEST_MUTE_SECS, GUEST_REPEAT_SAME_GUEST, GUEST_SLOWMODE_SECS};
+    use crate::util::test::{guests_on, rt, TestHarness};
+
+    /// A text long enough for the repeat detector to count
+    const PASTED: &str = "come and look at this great new thing right now";
+
+    async fn send(
+        harness: &TestHarness,
+        token: &str,
+        channel_id: &str,
+        body: Value,
+    ) -> (Status, Value) {
+        call(
+            harness,
+            Method::Post,
+            format!("/channels/{channel_id}/messages"),
+            token,
+            Some(body),
+        )
+        .await
+    }
+
+    /// Fails if: the route stays closed to a guest, or a guest's plain text
+    /// is not stored under the guest's own id.
+    #[test]
+    fn a_guest_sends_plain_text() {
+        rt().block_on(async {
+            guests_on().await;
+            let harness = TestHarness::new().await;
+            let room = guest_room(&harness).await;
+            let channel = room.channel.id();
+
+            let (status, body) = send(
+                &harness,
+                &room.guest_token,
+                channel,
+                json!({ "content": "hello there" }),
+            )
+            .await;
+            assert_eq!(status, Status::Ok, "{body}");
+            assert_eq!(body["author"], room.guest.id.as_str());
+            assert_eq!(body["content"], "hello there");
+
+            let stored = channel_messages(&harness, channel).await;
+            assert_eq!(stored.len(), 1, "{stored:?}");
+            assert_eq!(stored[0].author, room.guest.id);
+
+            // One mention is within the rules
+            forget_slowmode(&room.guest.id).await;
+            let (status, body) = send(
+                &harness,
+                &room.guest_token,
+                channel,
+                json!({ "content": format!("<@{}> hello", room.member.id) }),
+            )
+            .await;
+            assert_eq!(status, Status::Ok, "{body}");
+        })
+    }
+
+    /// Fails if: any of these gets past the route for a guest, is refused
+    /// with another answer, takes the guest's slow mode slot or stores a
+    /// message; or an ordinary member loses mentions, links or stickers.
+    #[test]
+    fn a_guest_send_is_held_to_the_chat_rules() {
+        rt().block_on(async {
+            guests_on().await;
+            let harness = TestHarness::new().await;
+            let room = guest_room(&harness).await;
+            let channel = room.channel.id();
+            let replied_to = stored_message(&harness, channel, &room.member.id, "earlier").await;
+            let guest_max = revolt_config::config()
+                .await
+                .features
+                .limits
+                .guest
+                .message_length;
+
+            let two_mentions = json!({
+                "content": format!("<@{}> <@{}> hello", room.member.id, room.owner.id)
+            });
+            let link = json!({ "content": "look at https://example.com/page" });
+            let sticker = json!({ "content": "hello", "sticker_ids": [Ulid::new().to_string()] });
+            let field = |name: &str| format!("guest_field_not_allowed:{name}");
+
+            let refused: Vec<(&str, Value, Status, &str, String)> = vec![
+                (
+                    "two mentions",
+                    two_mentions.clone(),
+                    Status::BadRequest,
+                    "FailedValidation",
+                    "guest_too_many_mentions".to_string(),
+                ),
+                (
+                    "a mention and a reply ping",
+                    json!({
+                        "content": format!("<@{}> hello", room.owner.id),
+                        "replies": [{ "id": replied_to, "mention": true }]
+                    }),
+                    Status::BadRequest,
+                    "FailedValidation",
+                    "guest_too_many_mentions".to_string(),
+                ),
+                (
+                    "a sticker",
+                    sticker.clone(),
+                    Status::BadRequest,
+                    "FailedValidation",
+                    field("sticker_ids"),
+                ),
+                (
+                    "a link",
+                    link.clone(),
+                    Status::BadRequest,
+                    "FailedValidation",
+                    "guest_links_not_allowed".to_string(),
+                ),
+                (
+                    "too long",
+                    json!({ "content": "x".repeat(guest_max + 1) }),
+                    Status::UnprocessableEntity,
+                    "PayloadTooLarge",
+                    String::new(),
+                ),
+                (
+                    "an attachment",
+                    json!({ "content": "hello", "attachments": ["file"] }),
+                    Status::BadRequest,
+                    "FailedValidation",
+                    field("attachments"),
+                ),
+                (
+                    "an embed",
+                    json!({ "content": "hello", "embeds": [{ "title": "a title" }] }),
+                    Status::BadRequest,
+                    "FailedValidation",
+                    field("embeds"),
+                ),
+                (
+                    "a masquerade",
+                    json!({ "content": "hello", "masquerade": { "name": "Someone" } }),
+                    Status::BadRequest,
+                    "FailedValidation",
+                    field("masquerade"),
+                ),
+                (
+                    "interactions",
+                    json!({
+                        "content": "hello",
+                        "interactions": { "reactions": ["\u{1F44D}"], "restrict_reactions": true }
+                    }),
+                    Status::BadRequest,
+                    "FailedValidation",
+                    field("interactions"),
+                ),
+            ];
+
+            for (case, body, status, kind, error) in refused {
+                let (answered, answer) = send(&harness, &room.guest_token, channel, body).await;
+                assert_eq!(answered, status, "{case}: {answer}");
+                assert_eq!(
+                    refusal(&answer),
+                    (kind.to_string(), error),
+                    "{case}: {answer}"
+                );
+                assert!(
+                    !send_slot_is_held(&room.guest.id).await,
+                    "{case}: a refused draft took the slow mode slot"
+                );
+            }
+
+            // Only the member's earlier message is there
+            assert_eq!(channel_messages(&harness, channel).await.len(), 1);
+
+            // The same bodies from an ordinary member
+            for (case, body) in [
+                ("two mentions", two_mentions),
+                ("a link", link),
+                ("a sticker", sticker),
+            ] {
+                let (answered, answer) = send(&harness, &room.member_token, channel, body).await;
+                assert_eq!(answered, Status::Ok, "a member's {case}: {answer}");
+            }
+        })
+    }
+
+    /// Fails if: a guest's second message inside the window gets through,
+    /// the refusal is not `InSlowmode` with the seconds left, the wait never
+    /// ends, or an ordinary member is slowed.
+    #[test]
+    fn a_guest_waits_between_two_messages() {
+        rt().block_on(async {
+            guests_on().await;
+            let harness = TestHarness::new().await;
+            let room = guest_room(&harness).await;
+            let channel = room.channel.id();
+
+            let (status, body) = send(
+                &harness,
+                &room.guest_token,
+                channel,
+                json!({ "content": "first" }),
+            )
+            .await;
+            assert_eq!(status, Status::Ok, "{body}");
+
+            let (status, body) = send(
+                &harness,
+                &room.guest_token,
+                channel,
+                json!({ "content": "second" }),
+            )
+            .await;
+            assert_eq!(status, Status::TooManyRequests, "{body}");
+            assert_eq!(body["type"], "InSlowmode", "{body}");
+            let wait = body["retry_after"].as_u64().expect("retry_after");
+            assert!((1..=GUEST_SLOWMODE_SECS).contains(&wait), "{body}");
+
+            for content in ["one", "two", "three"] {
+                let (status, body) = send(
+                    &harness,
+                    &room.member_token,
+                    channel,
+                    json!({ "content": content }),
+                )
+                .await;
+                assert_eq!(status, Status::Ok, "a member is not slowed: {body}");
+            }
+
+            forget_slowmode(&room.guest.id).await;
+            let (status, body) = send(
+                &harness,
+                &room.guest_token,
+                channel,
+                json!({ "content": "second" }),
+            )
+            .await;
+            assert_eq!(status, Status::Ok, "after the wait: {body}");
+        })
+    }
+
+    /// Fails if: the route does not ask the repeat detector before it
+    /// stores, so the third copy is stored, or the guest is not muted, or
+    /// staff are not told exactly once.
+    #[test]
+    fn the_third_copy_of_a_text_is_refused_and_never_stored() {
+        rt().block_on(async {
+            guests_on().await;
+            let harness = TestHarness::new().await;
+            let room = guest_room(&harness).await;
+            let channel = room.channel.id();
+
+            for nth in 1..GUEST_REPEAT_SAME_GUEST {
+                forget_slowmode(&room.guest.id).await;
+                let (status, body) = send(
+                    &harness,
+                    &room.guest_token,
+                    channel,
+                    json!({ "content": PASTED }),
+                )
+                .await;
+                assert_eq!(status, Status::Ok, "copy {nth}: {body}");
+            }
+
+            forget_slowmode(&room.guest.id).await;
+            let (status, body) = send(
+                &harness,
+                &room.guest_token,
+                channel,
+                json!({ "content": PASTED }),
+            )
+            .await;
+            assert_eq!(status, Status::TooManyRequests, "{body}");
+            assert_eq!(body["type"], "InSlowmode", "{body}");
+            assert_eq!(body["retry_after"].as_u64(), Some(GUEST_MUTE_SECS), "{body}");
+
+            assert_eq!(
+                channel_messages(&harness, channel).await.len(),
+                GUEST_REPEAT_SAME_GUEST - 1,
+                "the refused copy was stored"
+            );
+            assert!(timed_out(&harness, &room.server, &room.guest).await);
+            let reports = system_reports_about(&harness, &room.guest.id).await;
+            assert_eq!(reports.len(), 1, "{reports:?}");
+            assert!(
+                reports[0].additional_context.contains(PASTED),
+                "{}",
+                reports[0].additional_context
+            );
+
+            // Muted: the next message of any kind fails the permission check
+            forget_slowmode(&room.guest.id).await;
+            let (status, body) = send(
+                &harness,
+                &room.guest_token,
+                channel,
+                json!({ "content": "something else entirely" }),
+            )
+            .await;
+            assert_eq!(status, Status::Forbidden, "{body}");
+            assert_eq!(body["type"], "MissingPermission", "{body}");
+            assert_eq!(
+                system_reports_about(&harness, &room.guest.id).await.len(),
+                1
+            );
+        })
+    }
+
+    /// Fails if: a guest gets a message into a thread (the parent's
+    /// permissions would answer for it), a mature channel or a protected
+    /// channel.
+    #[test]
+    fn a_guest_sends_nowhere_but_an_open_text_channel() {
+        rt().block_on(async {
+            guests_on().await;
+            let harness = TestHarness::new().await;
+            let room = guest_room(&harness).await;
+
+            let thread = thread_under(&harness, &room.channel, &room.member).await;
+            let mature = mature_channel(&harness, &room.server).await;
+            let protected = harness.new_channel(&room.server).await;
+            protect_raw(&harness.db, protected.id()).await;
+
+            for (place, channel_id, kind) in [
+                ("a thread", thread.id(), "GuestNotAllowed"),
+                ("a mature channel", mature.id(), "MissingPermission"),
+                ("a protected channel", protected.id(), "MissingPermission"),
+            ] {
+                let (status, body) = send(
+                    &harness,
+                    &room.guest_token,
+                    channel_id,
+                    json!({ "content": "hello" }),
+                )
+                .await;
+                assert_eq!(status, Status::Forbidden, "{place}: {body}");
+                assert_eq!(body["type"], kind, "{place}: {body}");
+                assert!(
+                    channel_messages(&harness, channel_id)
+                        .await
+                        .iter()
+                        .all(|message| message.author != room.guest.id),
+                    "{place}: a guest's message was stored"
+                );
+            }
+
+            // The control: the same guest in the open channel
+            let (status, body) = send(
+                &harness,
+                &room.guest_token,
+                room.channel.id(),
+                json!({ "content": "hello" }),
+            )
+            .await;
+            assert_eq!(status, Status::Ok, "{body}");
+        })
+    }
+
+    /// An account whose id is two days old, with a session
+    #[allow(clippy::disallowed_methods)] // a test fixture, stored directly
+    async fn old_account(harness: &TestHarness, upgraded_now: bool) -> (User, String) {
+        let two_days_ago = Ulid::new().timestamp_ms() - 2 * 24 * 60 * 60 * 1000;
+        let id = Ulid::from_parts(two_days_ago, Ulid::new().random()).to_string();
+        let user = User {
+            id: id.clone(),
+            username: TestHarness::rand_string(),
+            discriminator: "0001".to_string(),
+            upgraded_at: upgraded_now.then(Timestamp::now_utc),
+            ..Default::default()
+        };
+        harness.db.insert_user(&user).await.expect("user");
+        let (_, session) = harness.account_from_user(id).await;
+        (user, session.token)
+    }
+
+    /// Fails if: the 12-hour mention rule of a public server reads the
+    /// account's id again instead of `counted_from_ms`, so a guest that
+    /// became an account a moment ago mentions people at once; or an old
+    /// account loses its mentions.
+    #[test]
+    fn mentions_in_a_public_server_wait_twelve_hours_from_the_upgrade() {
+        rt().block_on(async {
+            let harness = TestHarness::new().await;
+            let (_, _, owner) = harness.new_user().await;
+            let (server, channels) = harness.new_server(&owner).await;
+            harness
+                .db
+                .update_server(
+                    &server.id,
+                    &PartialServer {
+                        discoverable: Some(true),
+                        ..Default::default()
+                    },
+                    vec![],
+                )
+                .await
+                .expect("discoverable");
+            let server = harness.db.fetch_server(&server.id).await.expect("server");
+            let channel = channels.first().expect("a channel").id().to_string();
+
+            let (old, old_token) = old_account(&harness, false).await;
+            let (upgraded, upgraded_token) = old_account(&harness, true).await;
+            for user in [&old, &upgraded] {
+                Member::create(&harness.db, &server, user, None)
+                    .await
+                    .expect("member");
+            }
+
+            let body = json!({ "content": format!("<@{}> hello", owner.id) });
+
+            let (status, answer) = send(&harness, &old_token, &channel, body.clone()).await;
+            assert_eq!(status, Status::Ok, "{answer}");
+            assert_eq!(
+                answer["mentions"],
+                json!([owner.id]),
+                "an old account mentions: {answer}"
+            );
+
+            let (status, answer) = send(&harness, &upgraded_token, &channel, body).await;
+            assert_eq!(status, Status::Ok, "{answer}");
+            assert!(
+                answer["mentions"].as_array().is_none_or(|ids| ids.is_empty()),
+                "an account upgraded a moment ago mentions nobody yet: {answer}"
+            );
+        })
     }
 }

@@ -35,6 +35,7 @@ mod account;
 mod session;
 mod mfa;
 mod passkey;
+mod guest;
 mod oauth;
 mod import;
 #[cfg(test)]
@@ -74,6 +75,7 @@ pub fn mount(config: Settings, mut rocket: Rocket<Build>) -> Rocket<Build> {
             "/auth/oauth" => oauth::routes(),
             "/auth/mfa" => mfa::routes(),
             "/auth/passkey" => passkey::routes(),
+            "/auth/guest" => guest::routes(),
             "/onboard" => onboard::routes(),
             "/policy" => policy::routes(),
             "/push" => push::routes(),
@@ -112,6 +114,7 @@ pub fn mount(config: Settings, mut rocket: Rocket<Build>) -> Rocket<Build> {
             "/auth/oauth" => oauth::routes(),
             "/auth/mfa" => mfa::routes(),
             "/auth/passkey" => passkey::routes(),
+            "/auth/guest" => guest::routes(),
             "/onboard" => onboard::routes(),
             "/policy" => policy::routes(),
             "/push" => push::routes(),
@@ -1087,5 +1090,87 @@ mod passkey_mount_tests {
     /// or answers that refusal with another error.
     async fn signup_recovery_and_add_email_are_refused_with_only_passkeys_off_case() {
         assert_step2_routes_refuse(false, true, "passkeys").await
+    }
+}
+
+#[cfg(test)]
+mod guest_mount_tests {
+    //! `/auth/guest` is mounted in both mount lists, with every route under
+    //! it. What the routes answer is tested where they live
+    //! (`guest/create.rs`, `guest/upgrade.rs`).
+    use crate::util::test::rt;
+
+    /// Every route under `/auth/guest`: method and path as Rocket holds them
+    const GUEST_AUTH_ROUTES: &[(&str, &str)] = &[
+        ("POST", "/auth/guest"),
+        ("POST", "/auth/guest/upgrade/start"),
+        ("POST", "/auth/guest/upgrade/finish"),
+    ];
+
+    /// A route path without doubled or trailing slashes
+    fn tidy(path: &str) -> String {
+        path.split('/')
+            .filter(|part| !part.is_empty())
+            .map(|part| format!("/{part}"))
+            .collect()
+    }
+
+    /// The routes `mount` registers for one state of the webhooks switch,
+    /// which is what picks between the two mount lists
+    fn mounted(webhooks_enabled: bool) -> Vec<(String, String)> {
+        let mut config = rt().block_on(revolt_config::config());
+        config.features.webhooks_enabled = webhooks_enabled;
+
+        super::mount(config, rocket::build())
+            .routes()
+            .map(|route| (route.method.as_str().to_string(), tidy(&route.uri.to_string())))
+            .collect()
+    }
+
+    /// Fails if: `"/auth/guest" => guest::routes()` is dropped from either
+    /// mount list, a route leaves `guest::routes()`, or one is added there
+    /// that this table does not list.
+    #[test]
+    fn both_mount_lists_carry_every_guest_route() {
+        let with_webhooks = mounted(true);
+        let without_webhooks = mounted(false);
+
+        // The control: the two calls really took different lists, and the
+        // comparison below matches paths the way Rocket writes them
+        assert!(with_webhooks.iter().any(|(_, path)| path.starts_with("/webhooks")));
+        assert!(!without_webhooks.iter().any(|(_, path)| path.starts_with("/webhooks")));
+
+        for (label, routes) in [
+            ("with webhooks", &with_webhooks),
+            ("without webhooks", &without_webhooks),
+        ] {
+            let has = |method: &str, path: &str| {
+                routes
+                    .iter()
+                    .any(|(m, p)| m.as_str() == method && p.as_str() == path)
+            };
+
+            assert!(has("PUT", "/auth/mfa/ticket"), "{}: the control route", label);
+            for (method, path) in GUEST_AUTH_ROUTES {
+                assert!(
+                    has(method, path),
+                    "{}: {} {} is not mounted",
+                    label,
+                    method,
+                    path
+                );
+            }
+
+            let under_guest = routes
+                .iter()
+                .filter(|(_, path)| path == "/auth/guest" || path.starts_with("/auth/guest/"))
+                .count();
+            assert_eq!(
+                under_guest,
+                GUEST_AUTH_ROUTES.len(),
+                "{}: a guest route this table does not list",
+                label
+            );
+        }
     }
 }

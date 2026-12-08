@@ -34,6 +34,7 @@ pub mod prune_protected_blobs;
 #[cfg(test)]
 mod prune_protected_blobs_e2e;
 pub mod prune_upload_sessions;
+pub mod purge_guests;
 pub mod qualify_referrals;
 pub mod scheduled_messages;
 pub mod stoat_import;

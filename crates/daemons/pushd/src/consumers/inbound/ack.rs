@@ -1,6 +1,6 @@
 use std::sync::Arc;
 
-use crate::utils::Consumer;
+use crate::utils::{session_takes_push, Consumer};
 use anyhow::Result;
 use async_trait::async_trait;
 use lapin::{message::Delivery, Channel, Connection};
@@ -58,10 +58,15 @@ impl Consumer for AckConsumer {
         if let Ok(sessions) = self.db.fetch_sessions(&payload.user_id).await {
             let config = revolt_config::config().await;
             // Step 2: find any apple sessions, since we don't need to calculate this for anything else.
-            // If there's no apple sessions, we can return early
+            // If there's no apple sessions, we can return early. A guest session is never
+            // sent a push, so it is not one of them.
             let mut apple_sessions = sessions
                 .into_iter()
                 .filter(|session| {
+                    if !session_takes_push(session) {
+                        return false;
+                    }
+
                     if let Some(sub) = &session.subscription {
                         sub.endpoint == "apn"
                     } else {

@@ -10,6 +10,8 @@ pub mod email;
 pub mod event_visibility;
 mod funcs;
 pub mod guest_chat;
+pub mod guest_teardown;
+pub mod guest_upgrade;
 pub mod idempotency;
 pub mod import_challenge;
 pub mod ip;

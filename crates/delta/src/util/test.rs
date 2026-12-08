@@ -22,6 +22,7 @@ use revolt_database::{
 };
 use revolt_database::{util::idempotency::IdempotencyKey, Role};
 use revolt_database::{Account, EmailVerification, Session};
+use revolt_database::{GuestInfo, PartialServer};
 use revolt_database::{HistoryWipe, PartialChannel, ProtectedHistory, ProtectedReadView};
 use revolt_models::v0;
 use revolt_payments::store::{MockAppleStore, MockPlayStore};
@@ -818,6 +819,230 @@ impl TestHarness {
 
         revolt_database::test_teardown::drop_test_database_blocking(uri, &mongo.1);
     }
+}
+
+// ---------------------------------------------------------------------------
+// Guest fixtures
+//
+// A guest built from the pieces the guest creation route uses
+// (`Account::new_guest`, `User::create`, `Account::create_guest_session`,
+// `Member::create`), so every guest rule those pieces enforce applies to
+// the fixture too. Nothing here goes through a route, a captcha or a
+// creation counter.
+// ---------------------------------------------------------------------------
+
+/// What `guests_on` sets every guest cap to: far above anything a test
+/// reaches, so the caps never decide a test that is not about them
+pub const GUEST_TEST_ROOMY_CAP: u32 = 1_000_000_000;
+
+/// Turn `[features.guests]` on for this test process (nextest runs one test
+/// per process).
+///
+/// Call it FIRST, before `TestHarness::new()` and before anything else
+/// reads the config: `overwrite_config` can be called once per process, and
+/// `config()` keeps what it read for 30 seconds. It is the test's one
+/// config overwrite, so a test that needs other settings as well (captcha
+/// keys, the Welcome server, a low cap) calls `guests_on_with` instead of
+/// both this and `overwrite_config`.
+///
+/// Keys set, all under `features.guests`:
+///  * `enabled = true`: the switch;
+///  * `require_captcha = false`: the test config has no captcha key, and
+///    "captcha required with no key" keeps the creation route shut;
+///  * `per_ip_hour`, `site_hour`, `site_day`, `per_server_alive` =
+///    `GUEST_TEST_ROOMY_CAP`: every test process shares one Redis, so the
+///    shipped caps (3 per address an hour) would be used up by other tests.
+///
+/// Left as shipped: `lifetime_days` (7), `purge_all` (false), the captcha
+/// keys, `features.welcome_server` (unset) and `features.limits.guest`.
+pub async fn guests_on() {
+    guests_on_with(|_| {}).await
+}
+
+/// `guests_on`, then `extra` on the same settings, in the one overwrite the
+/// process gets. `extra` runs last, so it can lower a cap again, turn
+/// `require_captcha` back on with a key, or name the Welcome server.
+pub async fn guests_on_with(extra: impl FnOnce(&mut revolt_config::Settings)) {
+    revolt_config::overwrite_config(|settings| {
+        let guests = &mut settings.features.guests;
+        guests.enabled = true;
+        guests.require_captcha = false;
+        guests.per_ip_hour = GUEST_TEST_ROOMY_CAP;
+        guests.site_hour = GUEST_TEST_ROOMY_CAP;
+        guests.site_day = GUEST_TEST_ROOMY_CAP;
+        guests.per_server_alive = GUEST_TEST_ROOMY_CAP;
+
+        extra(settings);
+    })
+    .await;
+
+    // Off here means the config was read before the overwrite (the 30 s
+    // cache), or `extra` turned the switch back off
+    assert!(
+        revolt_config::config().await.features.guests.enabled,
+        "`guests_on` did not take: call it before `TestHarness::new()` and before anything \
+         else reads the config"
+    );
+}
+
+/// `at` cut to whole milliseconds, which is what both drivers hand back for
+/// a guest's expiry
+fn guest_whole_ms(at: Timestamp) -> Timestamp {
+    let millis = at
+        .duration_since(Timestamp::UNIX_EPOCH)
+        .whole_milliseconds() as i64;
+    Timestamp::UNIX_EPOCH
+        .checked_add(iso8601_timestamp::Duration::milliseconds(millis))
+        .expect("a timestamp")
+}
+
+/// When a guest made now stops being accepted: `lifetime_days` from now (at
+/// least one day, so the guest is live)
+async fn guest_default_expiry() -> Timestamp {
+    let days = revolt_config::config()
+        .await
+        .features
+        .guests
+        .lifetime_days
+        .max(1);
+    Timestamp::now_utc()
+        .checked_add(iso8601_timestamp::Duration::days(days as i64))
+        .expect("a timestamp")
+}
+
+/// A live guest of `server`: bare guest account, user with the guest marker
+/// (expires in the configured lifetime), a guest-marked session, and a
+/// member row. Turns `allow_guests` on for the server if it is off. Returns
+/// the stored user and the session (its `token` authenticates).
+///
+/// Needs `guests_on()` (or `guests_on_with`) called first, and a server
+/// that is not the Welcome server; panics otherwise, before anything is
+/// written.
+///
+/// The server:
+///  * `allow_guests` is turned on in the stored row only, with no
+///    `ServerUpdate` event. The caller's `server` copy is not changed: a
+///    test that hands it to code reading `allow_guests` re-reads it first
+///    (`db.fetch_server`).
+///  * The mature flag (`nsfw`) is left alone. A guest gets no permissions
+///    at all in a mature server, so a test that needs the guest to see or
+///    send anything uses a server that is not mature (`new_server` makes
+///    one), and a channel that is not mature either.
+///
+/// The guest is named `guest_` and six letters, display name "Guest", as
+/// the creation route names one. Joining announces `ServerMemberJoin` and
+/// posts no "joined" message.
+pub async fn new_guest(db: &Database, server: &Server) -> (User, Session) {
+    let expires_at = guest_default_expiry().await;
+    new_guest_expiring(db, server, expires_at).await
+}
+
+/// Same, with a chosen expiry (for expired-guest tests).
+///
+/// The expiry is stored cut to whole milliseconds. One that has already
+/// passed is written the way a guest runs out in production: the guest is
+/// made live, given its session and its member row, and then its expiry is
+/// lowered (`expire_guest_in_server`). So an expired guest still has its
+/// marked session and its membership, and only its time has run out.
+pub async fn new_guest_expiring(
+    db: &Database,
+    server: &Server,
+    expires_at: Timestamp,
+) -> (User, Session) {
+    match try_new_guest_expiring(db, server, expires_at).await {
+        Ok(guest) => guest,
+        Err(error) => panic!(
+            "the guest fixture could not make a guest of server {}: {:?}. Call `guests_on()` \
+             before `TestHarness::new()`, and use a server that is not the Welcome server",
+            server.id, error
+        ),
+    }
+}
+
+/// `new_guest_expiring`, returning the refusal instead of panicking:
+/// `GuestsDisabled` while guest access is off, `GuestNotAllowed` for the
+/// Welcome server. Both are checked before anything is written, so a
+/// refused call leaves no account, user, session or member behind, and
+/// leaves the server as it was.
+pub async fn try_new_guest_expiring(
+    db: &Database,
+    server: &Server,
+    expires_at: Timestamp,
+) -> revolt_result::Result<(User, Session)> {
+    let config = revolt_config::config().await;
+    if !config.features.guests.enabled {
+        return Err(revolt_result::create_error!(GuestsDisabled));
+    }
+
+    if revolt_database::util::noemail_guard::is_welcome_server(
+        &server.id,
+        config.features.welcome_server.as_deref(),
+    ) {
+        return Err(revolt_result::create_error!(GuestNotAllowed));
+    }
+
+    // The stored row decides, and `Member::create` reads `allow_guests`
+    // from the copy it is handed
+    let mut server = db.fetch_server(&server.id).await?;
+    if !server.allow_guests {
+        db.update_server(
+            &server.id,
+            &PartialServer {
+                allow_guests: Some(true),
+                ..Default::default()
+            },
+            vec![],
+        )
+        .await?;
+        server = db.fetch_server(&server.id).await?;
+    }
+
+    // A session is only given to a guest with time left, so a guest that
+    // is to be expired starts out live
+    let expires_at = guest_whole_ms(expires_at);
+    let already_passed = expires_at <= Timestamp::now_utc();
+    let live_until = if already_passed {
+        guest_whole_ms(guest_default_expiry().await)
+    } else {
+        expires_at
+    };
+
+    let account = Account::new_guest()?;
+    db.save_account(&account).await?;
+
+    // The marker goes in with the row, through `db.insert_user`
+    let user = User::create(
+        db,
+        format!("guest_{}", &TestHarness::rand_string()[..6]),
+        Some(account.id.clone()),
+        Some(PartialUser {
+            display_name: Some("Guest".to_string()),
+            guest: Some(GuestInfo {
+                expires_at: live_until,
+                server: server.id.clone(),
+                upgrading: None,
+            }),
+            ..Default::default()
+        }),
+    )
+    .await?;
+
+    let session = account
+        .create_guest_session(db, &user, "Guest".to_string())
+        .await?;
+
+    Member::create(db, &server, &user, None).await?;
+
+    if already_passed
+        && !db
+            .expire_guest_in_server(&user.id, &server.id, expires_at)
+            .await?
+    {
+        return Err(revolt_result::create_error!(InternalError));
+    }
+
+    let user = db.fetch_user(&user.id).await?;
+    Ok((user, session))
 }
 
 // ---------------------------------------------------------------------------
@@ -2383,5 +2608,291 @@ mod protected_fixture_tests {
         fetched
             .validate_protected_shape(true)
             .expect("the stored shape");
+    }
+}
+
+/// The guest fixtures build what the guest route tests start from. Run
+/// under nextest (one process per test): three of these set the config.
+mod guest_fixture_tests {
+    use revolt_database::UserHint;
+    use revolt_result::ErrorType;
+
+    use super::*;
+
+    /// 2023-11-14, long past, with a millisecond part
+    fn long_past() -> Timestamp {
+        Timestamp::UNIX_EPOCH
+            .checked_add(iso8601_timestamp::Duration::milliseconds(
+                1_700_000_000_123,
+            ))
+            .expect("a timestamp")
+    }
+
+    /// Why the fixture refused, and that it did
+    #[track_caller]
+    fn refusal(result: revolt_result::Result<(User, Session)>, case: &str) -> ErrorType {
+        match result {
+            Ok((user, _)) => panic!("{}: expected a refusal, got guest {}", case, user.id),
+            Err(error) => error.error_type,
+        }
+    }
+
+    #[test]
+    fn new_guest_builds_a_live_guest_member_with_a_marked_session() {
+        rt().block_on(new_guest_builds_a_live_guest_member_with_a_marked_session_case())
+    }
+
+    /// Fails if: the fixture's guest is missing any of its four rows, the
+    /// session or the user lacks the guest mark, the guest is not held to
+    /// the server it was made for, or the token is not a guest token (the
+    /// events lookup takes it, the ordinary lookup refuses it)
+    async fn new_guest_builds_a_live_guest_member_with_a_marked_session_case() {
+        guests_on().await;
+        let harness = TestHarness::new().await;
+        let db = &harness.db;
+        let (_, _, owner) = harness.new_user().await;
+        let (server, _) = harness.new_server(&owner).await;
+        assert!(
+            !server.allow_guests,
+            "the control: a new server does not take guests"
+        );
+
+        let before = Timestamp::now_utc();
+        let (guest, session) = new_guest(db, &server).await;
+
+        // The session
+        assert!(session.guest, "the session carries the guest mark");
+        assert_eq!(session.user_id, guest.id);
+        let stored = db
+            .fetch_session_by_token(&session.token)
+            .await
+            .expect("the stored session");
+        assert_eq!(stored.id, session.id);
+        assert!(stored.guest, "the stored session carries the guest mark");
+
+        // The user, as stored
+        let details = guest.guest.as_ref().expect("the guest details");
+        assert_eq!(details.server, server.id);
+        assert!(details.upgrading.is_none());
+        assert!(guest.is_guest());
+        assert!(!guest.guest_expired());
+        let days = revolt_config::config().await.features.guests.lifetime_days as i64;
+        let earliest = before
+            .checked_add(iso8601_timestamp::Duration::seconds(days * 86_400 - 5))
+            .expect("a timestamp");
+        let latest = Timestamp::now_utc()
+            .checked_add(iso8601_timestamp::Duration::seconds(days * 86_400 + 5))
+            .expect("a timestamp");
+        assert!(
+            details.expires_at > earliest && details.expires_at < latest,
+            "expires in the configured lifetime: {:?}",
+            details.expires_at
+        );
+        let reread = db.fetch_user(&guest.id).await.expect("the stored user");
+        assert_eq!(reread.guest, guest.guest, "the stored user is what came back");
+
+        // The account: nothing to sign in with
+        let account = db.fetch_account(&guest.id).await.expect("the account");
+        assert!(account.email_absent && account.password_absent);
+
+        // The member row, and the server now takes guests
+        db.fetch_member(&server.id, &guest.id)
+            .await
+            .expect("the guest is a member of its server");
+        assert!(
+            db.fetch_server(&server.id)
+                .await
+                .expect("`Server`")
+                .allow_guests,
+            "the fixture turned `allow_guests` on"
+        );
+
+        // The token is a guest's: the events lookup takes it, the ordinary
+        // one refuses it
+        let (seen, session_id) = User::from_token_for_events(db, &session.token, UserHint::User)
+            .await
+            .expect("a live guest's token passes the events lookup");
+        assert_eq!((seen.id, session_id), (guest.id.clone(), session.id.clone()));
+        match User::from_token(db, &session.token, UserHint::User).await {
+            Err(error) if matches!(error.error_type, ErrorType::GuestNotAllowed) => {}
+            Err(error) => panic!("expected GuestNotAllowed, got {:?}", error),
+            Ok((user, _)) => panic!("the ordinary lookup took a guest token ({})", user.id),
+        }
+
+        // A second guest, from the caller's stale copy of the server
+        assert!(!server.allow_guests, "the caller's copy is not changed");
+        let (second, second_session) = new_guest(db, &server).await;
+        assert_ne!(second.id, guest.id);
+        assert_ne!(second_session.token, session.token);
+        db.fetch_member(&server.id, &second.id)
+            .await
+            .expect("the second guest is a member too");
+    }
+
+    #[test]
+    fn new_guest_expiring_stores_the_chosen_expiry() {
+        rt().block_on(new_guest_expiring_stores_the_chosen_expiry_case())
+    }
+
+    /// Fails if: a chosen expiry is not the one stored (cut to whole
+    /// milliseconds), a past expiry does not give an expired guest, or an
+    /// expired guest comes back without its marked session or its member
+    /// row
+    async fn new_guest_expiring_stores_the_chosen_expiry_case() {
+        guests_on().await;
+        let harness = TestHarness::new().await;
+        let db = &harness.db;
+        let (_, _, owner) = harness.new_user().await;
+        let (server, _) = harness.new_server(&owner).await;
+
+        // Already passed
+        let (expired, session) = new_guest_expiring(db, &server, long_past()).await;
+        assert!(expired.is_guest(), "an expired guest is still a guest");
+        assert!(expired.guest_expired());
+        assert_eq!(
+            expired.guest.as_ref().expect("the guest details").expires_at,
+            long_past()
+        );
+        assert!(session.guest);
+        assert!(
+            db.fetch_session_by_token(&session.token)
+                .await
+                .expect("the stored session")
+                .guest
+        );
+        db.fetch_member(&server.id, &expired.id)
+            .await
+            .expect("an expired guest keeps its member row until it is purged");
+        match User::from_token_for_events(db, &session.token, UserHint::User).await {
+            Err(error) if matches!(error.error_type, ErrorType::InvalidSession) => {}
+            Err(error) => panic!("expected InvalidSession, got {:?}", error),
+            Ok((user, _)) => panic!("an expired guest's token passed ({})", user.id),
+        }
+
+        // The control: an expiry an hour off, with a part below a
+        // millisecond, is stored cut and the guest is live
+        let in_an_hour = Timestamp::now_utc()
+            .checked_add(iso8601_timestamp::Duration::hours(1))
+            .expect("a timestamp");
+        let (live, live_session) = new_guest_expiring(db, &server, in_an_hour).await;
+        assert!(!live.guest_expired());
+        assert_eq!(
+            live.guest.as_ref().expect("the guest details").expires_at,
+            guest_whole_ms(in_an_hour)
+        );
+        User::from_token_for_events(db, &live_session.token, UserHint::User)
+            .await
+            .expect("the control: a live guest's token passes");
+    }
+
+    /// Fails if: with `guests_on` not called the fixture builds a guest, or
+    /// part of one, or changes the server, instead of failing and saying
+    /// what to call.
+    ///
+    /// Not inside `block_on`: the panic of `new_guest` is caught around a
+    /// `block_on` of its own.
+    #[test]
+    fn new_guest_fails_loudly_while_guests_are_off() {
+        let (harness, server) = rt().block_on(async {
+            let harness = TestHarness::new().await;
+            assert!(
+                !revolt_config::config().await.features.guests.enabled,
+                "the control: guest access is off as shipped"
+            );
+            let (_, _, owner) = harness.new_user().await;
+            let (server, _) = harness.new_server(&owner).await;
+
+            let refused = refusal(
+                try_new_guest_expiring(&harness.db, &server, long_past()).await,
+                "guest access off",
+            );
+            assert!(
+                matches!(refused, ErrorType::GuestsDisabled),
+                "expected GuestsDisabled, got {:?}",
+                refused
+            );
+            (harness, server)
+        });
+
+        let failed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            rt().block_on(new_guest(&harness.db, &server))
+        }))
+        .err()
+        .expect("`new_guest` must panic while guest access is off");
+        let message = panic_message(&*failed);
+        assert!(
+            message.contains("GuestsDisabled") && message.contains("guests_on()"),
+            "{}",
+            message
+        );
+
+        // Nothing was written on the way to either refusal
+        rt().block_on(async move {
+            assert!(
+                !harness
+                    .db
+                    .fetch_server(&server.id)
+                    .await
+                    .expect("`Server`")
+                    .allow_guests,
+                "a refused fixture leaves the server as it was"
+            );
+            drop(harness);
+        });
+    }
+
+    #[test]
+    fn new_guest_refuses_the_welcome_server() {
+        rt().block_on(new_guest_refuses_the_welcome_server_case())
+    }
+
+    /// Fails if: the fixture makes a guest of the Welcome server, even one
+    /// whose row says it takes guests. The control: in the same process a
+    /// guest of another server is made, and is not in Welcome.
+    async fn new_guest_refuses_the_welcome_server_case() {
+        let welcome_id = Ulid::new().to_string();
+        let configured = welcome_id.clone();
+        guests_on_with(move |settings| {
+            settings.features.welcome_server = Some(configured);
+        })
+        .await;
+        let harness = TestHarness::new().await;
+        let db = &harness.db;
+        let (_, _, owner) = harness.new_user().await;
+        let (server, _) = harness.new_server(&owner).await;
+
+        // `Server::create` picks its own id, so the row is copied under the
+        // configured one
+        let welcome = Server {
+            id: welcome_id.clone(),
+            channels: vec![],
+            allow_guests: true,
+            ..server.clone()
+        };
+        db.insert_server(&welcome)
+            .await
+            .expect("the Welcome server");
+
+        let far = Timestamp::now_utc()
+            .checked_add(iso8601_timestamp::Duration::days(1))
+            .expect("a timestamp");
+        let refused = refusal(
+            try_new_guest_expiring(db, &welcome, far).await,
+            "the Welcome server",
+        );
+        assert!(
+            matches!(refused, ErrorType::GuestNotAllowed),
+            "expected GuestNotAllowed, got {:?}",
+            refused
+        );
+
+        let (guest, _) = new_guest(db, &server).await;
+        db.fetch_member(&server.id, &guest.id)
+            .await
+            .expect("the control: a guest of another server");
+        assert!(
+            db.fetch_member(&welcome_id, &guest.id).await.is_err(),
+            "a guest is never in the Welcome server"
+        );
     }
 }

@@ -2,10 +2,11 @@ use revolt_database::{
     util::{
         audit_reason::AuditLogReason, permissions::DatabasePermissionQuery, reference::Reference,
     },
-    AuditLogAction, AuditLogChange, AuditLogDraft, AuditLogEntry, AuditValue, Database, User,
+    AuditLogAction, AuditLogChange, AuditLogDraft, AuditLogEntry, AuditValue, Database,
+    GuestOrUser,
 };
 use revolt_permissions::{calculate_channel_permissions, ChannelPermission};
-use revolt_result::Result;
+use revolt_result::{create_error, Result};
 use rocket::State;
 use rocket_empty::EmptyResponse;
 
@@ -16,15 +17,45 @@ use rocket_empty::EmptyResponse;
 #[delete("/<target>/messages/<msg>", rank = 2)]
 pub async fn delete(
     db: &State<Database>,
-    user: User,
+    user: GuestOrUser,
     target: Reference<'_>,
     msg: Reference<'_>,
     reason: AuditLogReason,
 ) -> Result<EmptyResponse> {
+    let GuestOrUser(user) = user;
+
     // Reject an over-long reason before anything is deleted.
     let reason = reason.validated()?;
 
+    // A guest deletes its own messages only, in a channel it can still
+    // view. Decided before the message is looked up, and with one answer:
+    // a thread, a channel the guest cannot view, a message that is not
+    // there and (below) someone else's message all read as `NotFound`, so
+    // a guest cannot use this route to learn which ids exist.
+    if user.is_guest() {
+        let channel = target.as_channel(db).await?;
+        // A guest is kept out of threads. Asked on the channel the request
+        // named, and answered as an id that is not there.
+        if channel.refuse_guest_in_thread(&user).is_err() {
+            return Err(create_error!(NotFound));
+        }
+
+        let mut query = DatabasePermissionQuery::new(db, &user).channel(&channel);
+        if !calculate_channel_permissions(&mut query)
+            .await
+            .has_channel_permission(ChannelPermission::ViewChannel)
+        {
+            return Err(create_error!(NotFound));
+        }
+    }
+
     let message = msg.as_message_in_channel(db, target.id).await?;
+
+    // Whatever the guest's permissions say: the moderator path below is
+    // never taken for a guest
+    if user.is_guest() && message.author != user.id {
+        return Err(create_error!(NotFound));
+    }
 
     // The server a moderator's delete is audited in. `None` for your own
     // message, and for DMs, groups and saved messages, which never log.
@@ -488,5 +519,144 @@ mod test {
         assert!(validated < fetched, "validate before any work");
         assert!(fetched < deleted);
         assert!(deleted < recorded, "the entry follows a successful delete");
+    }
+}
+
+#[cfg(test)]
+mod guest_tests {
+    //! A guest on the delete route.
+    //!
+    //! These need Redis, RabbitMQ and a database, like every route test.
+    //! Each one turns guest access on with `guests_on`, which works once per
+    //! process: run them under nextest (one process per test).
+    //!
+    //! Each test says, under "Fails if", the change to the route that turns
+    //! it red.
+
+    use rocket::http::{Method, Status};
+    use serde_json::Value;
+    use ulid::Ulid;
+
+    use crate::util::guest_chat::test_support::{
+        call, guest_room, mature_channel, stored_message, thread_under,
+    };
+    use crate::util::test::{guests_on, rt, TestHarness};
+
+    async fn delete(
+        harness: &TestHarness,
+        token: &str,
+        channel_id: &str,
+        message_id: &str,
+    ) -> (Status, Value) {
+        call(
+            harness,
+            Method::Delete,
+            format!("/channels/{channel_id}/messages/{message_id}"),
+            token,
+            None,
+        )
+        .await
+    }
+
+    async fn exists(harness: &TestHarness, message_id: &str) -> bool {
+        harness.db.fetch_message(message_id).await.is_ok()
+    }
+
+    /// Fails if: the route stays closed to a guest, or a guest cannot take
+    /// back its own message.
+    #[test]
+    fn a_guest_deletes_its_own_message() {
+        rt().block_on(async {
+            guests_on().await;
+            let harness = TestHarness::new().await;
+            let room = guest_room(&harness).await;
+            let channel = room.channel.id();
+            let message = stored_message(&harness, channel, &room.guest.id, "mine").await;
+
+            let (status, body) = delete(&harness, &room.guest_token, channel, &message).await;
+            assert_eq!(status, Status::NoContent, "{body}");
+            assert!(!exists(&harness, &message).await, "deleted");
+        })
+    }
+
+    /// Fails if: a guest deletes a message it did not write, or the answer
+    /// for someone else's message differs from the answer for a message
+    /// that is not there (a guest could then tell which ids exist); the
+    /// same for a message in a channel the guest cannot view and for a
+    /// channel that is not there.
+    #[test]
+    fn someone_elses_message_answers_a_guest_as_a_missing_one_does() {
+        rt().block_on(async {
+            guests_on().await;
+            let harness = TestHarness::new().await;
+            let room = guest_room(&harness).await;
+            let channel = room.channel.id();
+            let theirs = stored_message(&harness, channel, &room.member.id, "theirs").await;
+            let mature = mature_channel(&harness, &room.server).await;
+            let hidden = stored_message(&harness, mature.id(), &room.member.id, "hidden").await;
+            let nothing = Ulid::new().to_string();
+
+            let missing = delete(&harness, &room.guest_token, channel, &nothing).await;
+            assert_eq!(missing.0, Status::NotFound, "{}", missing.1);
+            assert_eq!(missing.1["type"], "NotFound", "{}", missing.1);
+
+            let not_yours = delete(&harness, &room.guest_token, channel, &theirs).await;
+            assert_eq!(not_yours, missing, "someone else's message");
+            assert!(exists(&harness, &theirs).await, "not deleted");
+
+            for (case, channel_id, message_id) in [
+                ("a real message in a channel it cannot view", mature.id(), &hidden),
+                ("no message in a channel it cannot view", mature.id(), &nothing),
+                ("a real message, no such channel", nothing.as_str(), &theirs),
+            ] {
+                let answer = delete(&harness, &room.guest_token, channel_id, message_id).await;
+                assert_eq!(answer, missing, "{case}");
+            }
+            assert!(exists(&harness, &hidden).await, "not deleted");
+
+            // An ordinary member is still told the message is not theirs
+            let other = stored_message(&harness, channel, &room.owner.id, "the owner's").await;
+            let (status, body) = delete(&harness, &room.member_token, channel, &other).await;
+            assert_eq!(status, Status::Forbidden, "{body}");
+            assert_eq!(body["type"], "MissingPermission", "{body}");
+        })
+    }
+
+    /// Fails if: a guest's delete reaches a message in a thread (the
+    /// parent's permissions would answer for it), or a thread answers a
+    /// guest differently from an id that is not there (a guest could then
+    /// tell which ids are threads).
+    #[test]
+    fn a_guest_deletes_nothing_in_a_thread() {
+        rt().block_on(async {
+            guests_on().await;
+            let harness = TestHarness::new().await;
+            let room = guest_room(&harness).await;
+            let thread = thread_under(&harness, &room.channel, &room.member).await;
+            // A row a guest could never have written, to show the route
+            // refuses before it looks at the author
+            let message = stored_message(&harness, thread.id(), &room.guest.id, "mine").await;
+            let nothing = Ulid::new().to_string();
+
+            // What an id that is not there answers
+            let missing = delete(&harness, &room.guest_token, &nothing, &message).await;
+            assert_eq!(missing.0, Status::NotFound, "{}", missing.1);
+            assert_eq!(missing.1["type"], "NotFound", "{}", missing.1);
+
+            for (case, message_id) in [
+                ("its own message in a thread", &message),
+                ("no message in a thread", &nothing),
+            ] {
+                let answer = delete(&harness, &room.guest_token, thread.id(), message_id).await;
+                assert_eq!(answer, missing, "{}", case);
+            }
+            assert!(exists(&harness, &message).await, "not deleted");
+
+            // The control: the member who started the thread deletes there
+            let theirs = stored_message(&harness, thread.id(), &room.member.id, "theirs").await;
+            let (status, body) = delete(&harness, &room.member_token, thread.id(), &theirs).await;
+            assert_eq!(status, Status::NoContent, "{}", body);
+            assert!(!exists(&harness, &theirs).await, "deleted");
+        })
     }
 }

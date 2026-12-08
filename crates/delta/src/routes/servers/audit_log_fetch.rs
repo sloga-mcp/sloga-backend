@@ -24,6 +24,10 @@ const AUDIT_LOG_REFILL_BATCHES: usize = 10;
 /// target a channel, a role or `"default"`, and `Unknown` (an entry written by
 /// a newer build) is never assumed to be a user. There is deliberately no
 /// wildcard arm: a new action must decide here what its target is.
+///
+/// `GuestRemove` targets the removed guest. Its account is deleted with it,
+/// so the id resolves to nobody and adds no user to the page; the entry
+/// carries the names the guest went by instead.
 fn targets_a_user(action: AuditLogAction) -> bool {
     match action {
         AuditLogAction::MemberKick
@@ -38,7 +42,8 @@ fn targets_a_user(action: AuditLogAction) -> bool {
         | AuditLogAction::MemberDisconnect
         | AuditLogAction::MessageDelete
         | AuditLogAction::ServerOwnerTransfer
-        | AuditLogAction::ProtectedSeatRelease => true,
+        | AuditLogAction::ProtectedSeatRelease
+        | AuditLogAction::GuestRemove => true,
         AuditLogAction::MessageBulkDelete
         | AuditLogAction::ProtectedSeatsUpdate
         | AuditLogAction::ChannelProtect
@@ -91,6 +96,7 @@ fn needs_channel_view(action: AuditLogAction) -> bool {
         | AuditLogAction::RoleRanksUpdate
         | AuditLogAction::ServerUpdate
         | AuditLogAction::ServerOwnerTransfer
+        | AuditLogAction::GuestRemove
         | AuditLogAction::Unknown => false,
     }
 }
@@ -1129,5 +1135,83 @@ mod test {
             sorted(&[&owner.id, &victim.id, &seated.id]),
             "{page}"
         );
+    }
+
+    // ---- guest removals -----------------------------------------------------
+
+    /// A `guest_remove` entry stores the removed guest's id in `target` and
+    /// names no channel, so every ViewAuditLog reader is served it. Control:
+    /// the action moved to the other arm of either match.
+    #[test]
+    fn guest_remove_targets_a_user_and_needs_no_channel_view() {
+        assert!(super::targets_a_user(AuditLogAction::GuestRemove));
+        assert!(!super::needs_channel_view(AuditLogAction::GuestRemove));
+    }
+
+    #[test]
+    fn a_guest_remove_entry_is_served_with_its_names_and_count() {
+        crate::util::test::rt()
+            .block_on(a_guest_remove_entry_is_served_with_its_names_and_count_case())
+    }
+
+    /// The entry reaches the client as `guest_remove`, with the moderator,
+    /// the guest's id, the message count and the three changes, can be
+    /// filtered on, and its target (an account that no longer exists) adds
+    /// nobody to `users`, while the moderator is there.
+    async fn a_guest_remove_entry_is_served_with_its_names_and_count_case() {
+        let harness = TestHarness::new().await;
+        let (_, owner_session, owner) = harness.new_user().await;
+        let (server, _) = harness.new_server(&owner).await;
+        let gone = ulid::Ulid::new().to_string();
+
+        let text = |value: &str| Some(AuditValue::String(value.to_string()));
+        let mut removal = entry(
+            2,
+            &server,
+            Some(&owner.id),
+            AuditLogAction::GuestRemove,
+            Some(&gone),
+        );
+        removal.count = Some(3);
+        removal.changes = vec![
+            AuditLogChange::new("cause", None, text("kicked")),
+            AuditLogChange::new("display_name", None, text("Guest")),
+            AuditLogChange::new("username", None, text("guest_bcdfgh")),
+        ];
+        seed(
+            &harness,
+            &[
+                entry(
+                    1,
+                    &server,
+                    Some(&owner.id),
+                    AuditLogAction::MemberKick,
+                    Some(&gone),
+                ),
+                removal,
+            ],
+        )
+        .await;
+
+        let (status, page) = fetch(&harness, &owner_session, &server, "").await;
+        assert_eq!(status, Status::Ok, "{page}");
+        assert_eq!(entry_ids(&page), vec![id(2), id(1)], "{page}");
+        let served = &page["entries"][0];
+        assert_eq!(served["action"], "guest_remove", "{page}");
+        assert_eq!(served["actor"], owner.id.as_str(), "{page}");
+        assert_eq!(served["target"], gone.as_str(), "{page}");
+        assert_eq!(served["count"], 3, "{page}");
+        let keys: Vec<&str> = served["changes"]
+            .as_array()
+            .expect("the changes")
+            .iter()
+            .map(|change| change["key"].as_str().expect("a key"))
+            .collect();
+        assert_eq!(keys, vec!["cause", "display_name", "username"], "{page}");
+        assert_eq!(user_ids(&page), vec![owner.id.clone()], "{page}");
+
+        let (status, page) = fetch(&harness, &owner_session, &server, "?action=guest_remove").await;
+        assert_eq!(status, Status::Ok, "{page}");
+        assert_eq!(entry_ids(&page), vec![id(2)], "{page}");
     }
 }

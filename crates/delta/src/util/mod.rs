@@ -2,6 +2,8 @@ pub mod boosts;
 pub mod dice;
 pub mod dm_status;
 pub mod email_code;
+pub mod guest;
+pub mod guest_chat;
 pub mod interactions;
 pub mod passkey;
 pub mod passkey_signup;

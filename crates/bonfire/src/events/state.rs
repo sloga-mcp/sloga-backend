@@ -124,6 +124,10 @@ pub enum SubscriptionStateChange {
 pub struct Cache {
     pub user_id: String,
     pub is_bot: bool,
+    /// Whether this connection belongs to a guest. Set once, from the user
+    /// the connection authenticated as, and never written again: it does
+    /// not follow later changes to the cached users.
+    guest: bool,
 
     pub users: HashMap<String, User>,
     pub channels: HashMap<String, Channel>,
@@ -138,6 +142,7 @@ impl Default for Cache {
         Cache {
             user_id: Default::default(),
             is_bot: false,
+            guest: false,
 
             users: Default::default(),
             channels: Default::default(),
@@ -146,6 +151,27 @@ impl Default for Cache {
 
             seen_events: LruCache::new(NonZeroUsize::new(20).unwrap()),
         }
+    }
+}
+
+impl Cache {
+    /// Whether this connection belongs to a guest
+    pub fn is_guest(&self) -> bool {
+        self.guest
+    }
+
+    /// The cached row a guest connection is judged by: the connection's own
+    /// user, and only while that row is a guest's. `None` for every other
+    /// connection, and for a guest connection that has no such row, which
+    /// is then shown nothing.
+    pub fn guest_self(&self) -> Option<&User> {
+        if !self.guest {
+            return None;
+        }
+
+        self.users
+            .get(&self.user_id)
+            .filter(|user| user.id == self.user_id && user.is_guest())
     }
 }
 
@@ -185,13 +211,15 @@ impl State {
         // Privileged (platform moderator) sessions also listen on the global
         // topic, where moderation events such as ReportCreate are broadcast.
         // This is what delivers new-report notifications to moderators' live
-        // clients; non-privileged users never subscribe here.
-        if user.privileged {
+        // clients; non-privileged users never subscribe here. Neither does
+        // a guest, whatever else is set on the account.
+        if user.privileged && !user.is_guest() {
             subscribed.insert("global".to_string());
         }
 
         let mut cache: Cache = Cache {
             user_id: user.id.clone(),
+            guest: user.is_guest(),
             ..Default::default()
         };
 
@@ -566,6 +594,7 @@ mod tests {
             boost_tier: None,
             afk_channel_id: None,
             afk_timeout: None,
+            guest_voice_channel: None,
         }
     }
 
@@ -875,5 +904,77 @@ mod tests {
             SubscriptionStateChange::Reset
         ));
         assert!(!is_subscribed(&state, &format!("{s}u")).await);
+    }
+
+    /// `user(id)` as a guest with a day left
+    fn guest(id: &str) -> User {
+        User {
+            guest: Some(revolt_database::GuestInfo {
+                expires_at: revolt_database::iso8601_timestamp::Timestamp::now_utc()
+                    .checked_add(revolt_database::iso8601_timestamp::Duration::days(1))
+                    .expect("a time"),
+                server: server_id(1),
+                upgrading: None,
+            }),
+            ..user(id)
+        }
+    }
+
+    /// The guest flag comes from the user the connection authenticated as.
+    #[tokio::test]
+    async fn guest_flag_is_set_from_the_authenticated_user() {
+        let state = State::from(guest(USER_ID), "01SESSIONA".to_string());
+        assert!(state.cache.is_guest());
+        assert!(state
+            .cache
+            .guest_self()
+            .is_some_and(|user| user.id == USER_ID));
+
+        // Control: an ordinary account
+        let state = State::from(user(USER_ID), "01SESSIONA".to_string());
+        assert!(!state.cache.is_guest());
+        assert!(state.cache.guest_self().is_none());
+    }
+
+    /// The flag is fixed for the life of the connection and does not follow
+    /// the cached users: a guest connection stays one, and has no row to be
+    /// judged by once its cached row is missing or is not a guest's. An
+    /// ordinary connection never becomes a guest's.
+    #[tokio::test]
+    async fn guest_flag_does_not_follow_the_cached_users() {
+        let mut state = State::from(guest(USER_ID), "01SESSIONA".to_string());
+
+        state.cache.users.insert(USER_ID.to_string(), user(USER_ID));
+        assert!(state.cache.is_guest());
+        assert!(state.cache.guest_self().is_none());
+
+        state.cache.users.remove(USER_ID);
+        assert!(state.cache.is_guest());
+        assert!(state.cache.guest_self().is_none());
+
+        let mut state = State::from(user(USER_ID), "01SESSIONA".to_string());
+        state.cache.users.insert(USER_ID.to_string(), guest(USER_ID));
+        assert!(!state.cache.is_guest());
+        assert!(state.cache.guest_self().is_none());
+    }
+
+    /// A guest connection never listens on the global topic, even if the
+    /// account is marked privileged.
+    #[tokio::test]
+    async fn guest_never_subscribes_the_global_topic() {
+        let privileged_guest = User {
+            privileged: true,
+            ..guest(USER_ID)
+        };
+        let state = State::from(privileged_guest, "01SESSIONA".to_string());
+        assert!(!state.subscribed.read().await.contains("global"));
+
+        // Control: a privileged account that is not a guest does
+        let staff = User {
+            privileged: true,
+            ..user(USER_ID)
+        };
+        let state = State::from(staff, "01SESSIONA".to_string());
+        assert!(state.subscribed.read().await.contains("global"));
     }
 }

@@ -1,6 +1,6 @@
 use revolt_database::{
     util::{permissions::DatabasePermissionQuery, reference::Reference},
-    Channel, Database, ProtectedReadView, User,
+    Channel, Database, GuestOrUser, ProtectedReadView,
 };
 use revolt_models::v0;
 use revolt_permissions::{calculate_channel_permissions, ChannelPermission};
@@ -14,11 +14,14 @@ use rocket::{serde::json::Json, State};
 #[get("/<target>/messages/<msg>")]
 pub async fn fetch(
     db: &State<Database>,
-    user: User,
+    user: GuestOrUser,
     target: Reference<'_>,
     msg: Reference<'_>,
 ) -> Result<Json<v0::Message>> {
+    let GuestOrUser(user) = user;
     let channel = target.as_channel(db).await?;
+    // Guests are kept out of threads; asked before the parent is resolved
+    channel.refuse_guest_in_thread(&user)?;
     // Threads inherit their parent channel's permission overrides.
     let permission_channel = channel.permission_target(db).await?.into_owned();
     let mut query = DatabasePermissionQuery::new(db, &user).channel(&permission_channel);
@@ -411,5 +414,104 @@ mod test {
         }
         let answer = get(&harness, &session, channel_id, &fixture.ciphertext[0].id).await;
         assert_eq!(answer.0, Status::Ok, "{:?}", answer);
+    }
+
+    #[test]
+    fn a_guest_fetches_a_message_of_an_open_channel_only() {
+        crate::util::test::rt().block_on(a_guest_fetches_a_message_of_an_open_channel_only_case())
+    }
+
+    /// A guest fetches a message of an open text channel of its server. A
+    /// message in a thread under that channel is refused as a thread; one
+    /// in a channel of another server, in a mature channel and in a
+    /// protected channel for want of permission. An ordinary member fetches
+    /// the thread's message as before.
+    async fn a_guest_fetches_a_message_of_an_open_channel_only_case() {
+        use crate::util::test::{guests_on, new_guest};
+        use revolt_database::PartialServer;
+
+        guests_on().await;
+        let harness = TestHarness::new().await;
+        let (_, owner_session, owner) = harness.new_user().await;
+        let (server, open) = harness.new_protectable_channel(&owner).await;
+        let (_, session) = new_guest(&harness.db, &server).await;
+
+        let thread = Channel::Thread {
+            id: Ulid::new().to_string(),
+            server: server.id.clone(),
+            parent_channel: open.id().to_string(),
+            name: "Thread".to_string(),
+            creator: owner.id.clone(),
+            origin_message_id: None,
+            last_message_id: None,
+            archived: false,
+            archived_timestamp: None,
+            auto_archive_minutes: 0,
+            locked: false,
+            applied_tags: vec![],
+        };
+        harness.db.insert_channel(&thread).await.expect("thread");
+
+        let mut mature = harness.new_channel(&server).await;
+        mature
+            .update(
+                &harness.db,
+                PartialChannel {
+                    nsfw: Some(true),
+                    ..Default::default()
+                },
+                vec![],
+            )
+            .await
+            .expect("mark the channel mature");
+        let protected = harness.new_channel(&server).await;
+
+        // Another server that takes guests too: the refusal there is about
+        // membership and nothing else
+        let (_, _, stranger) = harness.new_user().await;
+        let (other, foreign) = harness.new_protectable_channel(&stranger).await;
+        harness
+            .db
+            .update_server(
+                &other.id,
+                &PartialServer {
+                    allow_guests: Some(true),
+                    ..Default::default()
+                },
+                vec![],
+            )
+            .await
+            .expect("allow_guests");
+
+        let in_open = insert_plaintext(&harness.db, &open, &owner.id).await;
+        let in_thread = insert_plaintext(&harness.db, &thread, &owner.id).await;
+        let in_foreign = insert_plaintext(&harness.db, &foreign, &owner.id).await;
+        let in_mature = insert_plaintext(&harness.db, &mature, &owner.id).await;
+        let in_protected = insert_plaintext(&harness.db, &protected, &owner.id).await;
+        protect_under_stored_rows(&harness.db, protected.id()).await;
+
+        let answer = get(&harness, &session, open.id(), &in_open.id).await;
+        assert_eq!(answer.0, Status::Ok, "{:?}", answer);
+        assert_eq!(body(&answer)["_id"], in_open.id.as_str());
+
+        for (case, closed, message, kind) in [
+            ("a thread", &thread, &in_thread, "GuestNotAllowed"),
+            ("another server", &foreign, &in_foreign, "MissingPermission"),
+            ("a mature channel", &mature, &in_mature, "MissingPermission"),
+            (
+                "a protected channel",
+                &protected,
+                &in_protected,
+                "MissingPermission",
+            ),
+        ] {
+            let answer = get(&harness, &session, closed.id(), &message.id).await;
+            assert_eq!(answer.0, Status::Forbidden, "{}: {:?}", case, answer);
+            assert_eq!(body(&answer)["type"], kind, "{}: {}", case, answer.1);
+        }
+
+        let answer = get(&harness, &owner_session, thread.id(), &in_thread.id).await;
+        assert_eq!(answer.0, Status::Ok, "{:?}", answer);
+        assert_eq!(body(&answer)["_id"], in_thread.id.as_str());
     }
 }

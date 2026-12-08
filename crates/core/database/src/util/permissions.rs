@@ -7,6 +7,8 @@ use revolt_permissions::{
 
 use crate::{Channel, Database, Member, Server, User};
 
+use super::noemail_guard::is_welcome_server;
+
 /// Permissions calculator
 #[derive(Clone)]
 pub struct DatabasePermissionQuery<'a> {
@@ -410,11 +412,17 @@ impl PermissionQuery for DatabasePermissionQuery<'_> {
 
     /// Is the selected server one a guest gets nothing in?
     ///
-    /// Closed when its owner has not turned "Allow guests" on, and when no
-    /// server is selected. Reads only the server already held by the query.
+    /// Closed when its owner has not turned "Allow guests" on, when it is
+    /// marked mature, when it is the Welcome server, and when no server is
+    /// selected. Reads only the server already held by the query, and the
+    /// config for the Welcome server's id.
     async fn is_server_closed_to_guests(&mut self) -> bool {
+        let config = revolt_config::config().await;
+
         match &self.server {
-            Some(server) => !server.allow_guests,
+            Some(server) => {
+                server_closed_to_guests(server, config.features.welcome_server.as_deref())
+            }
             None => true,
         }
     }
@@ -611,6 +619,13 @@ pub fn perms<'a>(database: &'a Database, perspective: &'a User) -> DatabasePermi
     DatabasePermissionQuery::new(database, perspective)
 }
 
+/// Whether `server` is one a guest gets nothing in: its owner has not turned
+/// "Allow guests" on, it is marked mature, or it is the Welcome server
+/// (`welcome` is the configured id, if there is one)
+fn server_closed_to_guests(server: &Server, welcome: Option<&str>) -> bool {
+    !server.allow_guests || server.nsfw || is_welcome_server(&server.id, welcome)
+}
+
 #[cfg(test)]
 #[allow(deprecated)]
 mod tests {
@@ -619,7 +634,7 @@ mod tests {
         ChannelPermission, PermissionQuery, UserPermission, GUEST_MASK,
     };
 
-    use super::DatabasePermissionQuery;
+    use super::{server_closed_to_guests, DatabasePermissionQuery};
     use crate::{
         util::test_fixtures::{load_fixture, FetchFixture},
         Channel, Database, PartialServer, Relationship, RelationshipStatus, User,
@@ -955,6 +970,67 @@ mod tests {
                 calculate_server_permissions(&mut query).await.into_raw(),
                 server_as_member & *GUEST_MASK
             );
+        });
+    }
+
+    /// Fails if: a mature server, or the Welcome server, reads as open to
+    /// guests although it takes them, a guest holds anything on a mature
+    /// server, an ordinary member loses anything there, or a server that is
+    /// neither reads as closed.
+    #[tokio::test]
+    async fn a_mature_server_and_the_welcome_server_are_closed_to_guests() {
+        database_test!(|db| async move {
+            let ids = load_fixture(&db, FIXTURE).await;
+            let guest = ids.user(&db, 2).await;
+            let ordinary = without_guest(&guest);
+            let open = ids.server(&db, 10).await;
+            let mature = ids.server(&db, 20).await;
+            assert!(
+                open.allow_guests && !open.nsfw,
+                "fixture: server A takes guests and is not mature"
+            );
+            assert!(
+                mature.allow_guests && mature.nsfw,
+                "fixture: server B takes guests and is mature"
+            );
+
+            let mut query = DatabasePermissionQuery::new(&db, &guest).server(&open);
+            assert!(
+                !query.is_server_closed_to_guests().await,
+                "the control: a server that takes guests is open to them"
+            );
+
+            let mut query = DatabasePermissionQuery::new(&db, &guest).server(&mature);
+            assert!(
+                query.is_server_closed_to_guests().await,
+                "a mature server reads as open to guests"
+            );
+            assert_eq!(
+                calculate_server_permissions(&mut query).await.into_raw(),
+                0,
+                "a guest holds something on a mature server"
+            );
+
+            let mut query = DatabasePermissionQuery::new(&db, &ordinary).server(&mature);
+            assert!(
+                can(
+                    calculate_server_permissions(&mut query).await.into_raw(),
+                    ChannelPermission::UploadFiles
+                ),
+                "the control: an ordinary member keeps the mature server"
+            );
+
+            // The Welcome server is closed whatever its own settings say.
+            // The rule is asked directly: the test config names none.
+            assert!(!server_closed_to_guests(&open, None));
+            assert!(!server_closed_to_guests(&open, Some("")));
+            assert!(!server_closed_to_guests(&open, Some(mature.id.as_str())));
+            assert!(
+                server_closed_to_guests(&open, Some(open.id.as_str())),
+                "the Welcome server reads as open to guests"
+            );
+            assert!(server_closed_to_guests(&mature, None));
+            assert!(server_closed_to_guests(&mature, Some(open.id.as_str())));
         });
     }
 

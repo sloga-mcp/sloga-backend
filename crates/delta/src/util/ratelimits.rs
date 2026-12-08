@@ -358,6 +358,17 @@ impl<'a> RatelimitResolver<Request<'a>> for DeltaRatelimits {
                 // ABOVE the ("auth", _, _) arm, which would otherwise swallow
                 // it.
                 ("auth", Some("passkey"), _) => ("passkey", None),
+                // Guest creation and the guest upgrade (/auth/guest,
+                // /auth/guest/upgrade/*) get one counter of their own, well
+                // below the login and MFA budget in "auth": a visitor
+                // creates one guest, and a guest upgrades once. Creation
+                // carries no session and is keyed by address; the upgrade is
+                // keyed by the guest's session. This is not what bounds
+                // guest creation (a caller with many sessions has many
+                // counters): the caps in Redis do that (`util/guest.rs`).
+                // Every method. This arm must sit ABOVE the ("auth", _, _)
+                // arm, which would otherwise swallow it.
+                ("auth", Some("guest"), _) => ("guest", None),
                 ("auth", _, _) => {
                     if request.method() == Method::Delete {
                         ("auth_delete", None)
@@ -553,6 +564,10 @@ impl<'a> RatelimitResolver<Request<'a>> for DeltaRatelimits {
             // is ample for a person. Named here so it never falls to the
             // default below.
             "passkey" => 15,
+            // Guests: one creation, or a code request and a code or two. 5
+            // leaves room for a retry after a refused name or a mistyped
+            // code. Named here so it never falls to the default below.
+            "guest" => 5,
             "default_avatar" => 255,
             "swagger" => 100,
             "safety" => 15,
@@ -2528,5 +2543,136 @@ mod tests {
             "add-an-email spent the auth counter"
         );
         assert_ne!(bucket(&add_start), bucket(&send));
+    }
+
+    #[rocket::post("/guest")]
+    fn guest_create() {}
+
+    #[rocket::post("/guest/upgrade/start")]
+    fn guest_upgrade_start() {}
+
+    #[rocket::post("/guest/upgrade/finish")]
+    fn guest_upgrade_finish() {}
+
+    /// The guest routes next to password login and passkey sign-in, on the
+    /// same database-free Rocket as `client()`
+    fn guest_client() -> Client {
+        let rocket = rocket::build()
+            .manage(RatelimitStorage::new(DeltaRatelimits))
+            .attach(RatelimitFairing)
+            .mount("/", revolt_ratelimits::rocket::routes())
+            .mount(
+                "/auth",
+                rocket::routes![
+                    guest_create,
+                    guest_upgrade_start,
+                    guest_upgrade_finish,
+                    session_login,
+                    passkey_login_start
+                ],
+            );
+        Client::untracked(rocket).expect("rocket builds without a database")
+    }
+
+    /// Fails if: the guest arm is dropped or moved below the auth arm (the
+    /// rows read "auth"), the limit is left to the default (20) or raised to
+    /// the auth one, a guest route gets a counter of its own (the burst
+    /// below would not run out), or the arm matches a prefix instead of the
+    /// whole segment.
+    #[test]
+    fn guest_routes_have_their_own_bucket() {
+        use revolt_ratelimits::ratelimiter::RatelimitResolver;
+
+        let client = guest_client();
+
+        // The resolver, including the versioned prefix
+        for (method, path, expected) in [
+            ("POST", "/auth/guest", "guest"),
+            ("POST", "/auth/guest/upgrade/start", "guest"),
+            ("POST", "/auth/guest/upgrade/finish", "guest"),
+            ("POST", "/0.8/auth/guest", "guest"),
+            ("POST", "/0.8/auth/guest/upgrade/start", "guest"),
+            ("POST", "/0.8/auth/guest/upgrade/finish", "guest"),
+            // Not the generous sign-out counter, whatever the method
+            ("DELETE", "/auth/guest", "guest"),
+            ("DELETE", "/auth/guest/upgrade/start", "guest"),
+            // The rest of /auth is as it was
+            ("POST", "/auth/session/login", "auth"),
+            ("POST", "/auth/account/create", "auth"),
+            ("PUT", "/auth/mfa/ticket", "auth"),
+            ("POST", "/auth/passkey/login/start", "passkey"),
+            ("DELETE", "/auth/session/01ABC", "auth_delete"),
+            // A whole segment is matched, not a prefix
+            ("POST", "/auth/guests", "auth"),
+            ("POST", "/auth/guestbook/upgrade/start", "auth"),
+        ] {
+            let request = match method {
+                "POST" => client.post(path),
+                "PUT" => client.put(path),
+                "DELETE" => client.delete(path),
+                _ => client.get(path),
+            };
+            assert_eq!(
+                DeltaRatelimits.resolve_bucket(&*request),
+                (expected, None),
+                "{method} {path}"
+            );
+        }
+        assert_eq!(DeltaRatelimits.resolve_bucket_limit("guest"), 5);
+        assert!(
+            DeltaRatelimits.resolve_bucket_limit("guest")
+                < DeltaRatelimits.resolve_bucket_limit("auth"),
+            "tighter than the auth bucket"
+        );
+
+        // Through the fairing, with no session: creation and both upgrade
+        // steps spend one counter, keyed by the caller's address, and
+        // password login and passkey sign-in keep their own
+        let create = client.post("/auth/guest").dispatch();
+        assert_eq!(create.status(), Status::Ok);
+        assert_eq!(limit(&create), 5);
+        let start = client.post("/auth/guest/upgrade/start").dispatch();
+        assert_eq!(start.status(), Status::Ok);
+        assert_eq!(bucket(&start), bucket(&create));
+        let finish = client.post("/auth/guest/upgrade/finish").dispatch();
+        assert_eq!(finish.status(), Status::Ok);
+        assert_eq!(bucket(&finish), bucket(&create));
+        assert_eq!(
+            finish.headers().get_one("X-RateLimit-Remaining"),
+            Some("2"),
+            "the upgrade steps spent the creation's counter"
+        );
+        let login = client.post("/auth/session/login").dispatch();
+        assert_eq!(login.status(), Status::Ok);
+        assert_ne!(bucket(&login), bucket(&create));
+        let passkey = client.post("/auth/passkey/login/start").dispatch();
+        assert_eq!(passkey.status(), Status::Ok);
+        assert_ne!(bucket(&passkey), bucket(&create));
+
+        // Three spent; two more fit the window, then every guest route is
+        // refused before it runs
+        for _ in 0..2 {
+            assert_eq!(
+                client.post("/auth/guest").dispatch().status(),
+                Status::Ok
+            );
+        }
+        for refused in [
+            client.post("/auth/guest"),
+            client.post("/auth/guest/upgrade/start"),
+            client.post("/auth/guest/upgrade/finish"),
+        ] {
+            assert_eq!(refused.dispatch().status(), Status::TooManyRequests);
+        }
+
+        // Password login and passkey sign-in are untouched
+        assert_eq!(
+            client.post("/auth/session/login").dispatch().status(),
+            Status::Ok
+        );
+        assert_eq!(
+            client.post("/auth/passkey/login/start").dispatch().status(),
+            Status::Ok
+        );
     }
 }

@@ -2,7 +2,7 @@ use std::collections::HashSet;
 
 use revolt_database::util::permissions::DatabasePermissionQuery;
 use revolt_database::util::reference::Reference;
-use revolt_database::{Channel, Database, Poll, ProtectedReadView, User};
+use revolt_database::{Channel, Database, GuestOrUser, Poll, ProtectedReadView, User};
 use revolt_models::v0;
 use revolt_permissions::{calculate_channel_permissions, ChannelPermission};
 use revolt_result::{create_error, ErrorType, Result};
@@ -70,11 +70,14 @@ async fn retain_servable_polls(
 #[get("/<target>/polls/<poll_id>")]
 pub async fn poll_fetch(
     db: &State<Database>,
-    user: User,
+    user: GuestOrUser,
     target: Reference<'_>,
     poll_id: String,
 ) -> Result<Json<v0::Poll>> {
+    let GuestOrUser(user) = user;
     let channel = target.as_channel(db).await?;
+    // Guests are kept out of threads; asked before the parent is resolved
+    channel.refuse_guest_in_thread(&user)?;
 
     let permission_channel = channel.permission_target(db).await?.into_owned();
     let mut query = DatabasePermissionQuery::new(db, &user).channel(&permission_channel);
@@ -801,5 +804,197 @@ mod protected_test {
             assert_eq!(answers[1], answers[0], "{case}: protected vs ordinary");
             assert_refused(&answers[2], Status::NotFound, "NotFound", &case);
         }
+    }
+}
+
+/// Guest access: a guest reads a single poll and nothing else here
+#[cfg(test)]
+mod guest_test {
+    use revolt_database::{Channel, PartialChannel, PartialServer, Server, Session, User};
+    use revolt_models::v0;
+    use rocket::http::{Method, Status};
+    use serde_json::{json, Value};
+    use ulid::Ulid;
+
+    use super::protected_fixture::{assert_refused, request};
+    use crate::util::test::{guests_on, new_guest, TestHarness};
+
+    /// A server with one open text channel, its owner (a member, with a
+    /// session) and the session of a live guest of it. `guests_on` must have
+    /// run first.
+    async fn world(harness: &TestHarness) -> (User, Session, Server, Channel, Session) {
+        let (_, owner_session, owner) = harness.new_user().await;
+        let (server, channel) = harness.new_protectable_channel(&owner).await;
+        let (guest, session) = new_guest(&harness.db, &server).await;
+        assert!(guest.is_guest(), "the fixture: a guest");
+
+        // The fixture turned `allow_guests` on in the stored row only
+        let server = harness.db.fetch_server(&server.id).await.expect("the server");
+        assert!(server.allow_guests, "the fixture: the server takes guests");
+        (owner, owner_session, server, channel, session)
+    }
+
+    /// An open text channel of another server that takes guests too, so a
+    /// refusal there is about membership and nothing else
+    async fn elsewhere(harness: &TestHarness) -> Channel {
+        let (_, _, owner) = harness.new_user().await;
+        let (server, channel) = harness.new_protectable_channel(&owner).await;
+        harness
+            .db
+            .update_server(
+                &server.id,
+                &PartialServer {
+                    allow_guests: Some(true),
+                    ..Default::default()
+                },
+                vec![],
+            )
+            .await
+            .expect("allow_guests");
+        channel
+    }
+
+    /// A thread under `parent`, stored directly
+    async fn thread_under(harness: &TestHarness, parent: &Channel, creator: &User) -> Channel {
+        let thread = Channel::Thread {
+            id: Ulid::new().to_string(),
+            server: parent.server().expect("a server channel").to_string(),
+            parent_channel: parent.id().to_string(),
+            name: "Thread".to_string(),
+            creator: creator.id.clone(),
+            origin_message_id: None,
+            last_message_id: None,
+            archived: false,
+            archived_timestamp: None,
+            auto_archive_minutes: 0,
+            locked: false,
+            applied_tags: vec![],
+        };
+        harness.db.insert_channel(&thread).await.expect("thread");
+        thread
+    }
+
+    /// A mature text channel of `server`
+    async fn mature_channel(harness: &TestHarness, server: &Server) -> Channel {
+        let mut channel = harness.new_channel(server).await;
+        channel
+            .update(
+                &harness.db,
+                PartialChannel {
+                    nsfw: Some(true),
+                    ..Default::default()
+                },
+                vec![],
+            )
+            .await
+            .expect("mark the channel mature");
+        channel
+    }
+
+    /// The single fetch of `poll_id` in `channel` as `session`
+    async fn fetch(
+        harness: &TestHarness,
+        session: &Session,
+        channel: &Channel,
+        poll_id: &str,
+    ) -> (Status, Value) {
+        request(
+            harness,
+            session,
+            Method::Get,
+            format!("/channels/{}/polls/{}", channel.id(), poll_id),
+            None,
+        )
+        .await
+    }
+
+    #[test]
+    fn a_guest_reads_a_single_poll_and_nothing_else() {
+        crate::util::test::rt().block_on(Box::pin(
+            a_guest_reads_a_single_poll_and_nothing_else_case(),
+        ))
+    }
+
+    /// A guest reads a poll of an open text channel of its server, without
+    /// the counts (it has not voted). The bulk fetch in this file and the
+    /// vote stay shut to it: both are refused before the route runs. Asking
+    /// through a thread is refused as a thread, and through a channel of
+    /// another server or a mature channel for want of permission. The
+    /// owner uses the single and the bulk fetch as before.
+    async fn a_guest_reads_a_single_poll_and_nothing_else_case() {
+        guests_on().await;
+        let harness = TestHarness::new().await;
+        let (owner, owner_session, server, channel, session) = world(&harness).await;
+        let thread = thread_under(&harness, &channel, &owner).await;
+        let foreign = elsewhere(&harness).await;
+        let mature = mature_channel(&harness, &server).await;
+
+        let created = request(
+            &harness,
+            &owner_session,
+            Method::Post,
+            format!("/channels/{}/polls", channel.id()),
+            Some(json!({
+                "question": "Best crab?",
+                "answers": [{ "text": "Ferris" }, { "text": "Sebastian" }]
+            })),
+        )
+        .await;
+        assert_eq!(created.0, Status::Ok, "{}", created.1);
+        let message: v0::Message = serde_json::from_value(created.1).expect("`Message`");
+        let poll_id = message.poll.expect("poll").id;
+
+        let answer = fetch(&harness, &session, &channel, &poll_id).await;
+        assert_eq!(answer.0, Status::Ok, "{}", answer.1);
+        let poll: v0::Poll = serde_json::from_value(answer.1).expect("`Poll`");
+        assert_eq!(poll.id, poll_id);
+        assert!(poll.counts.is_none(), "a guest has not voted");
+        assert_eq!(poll.my_votes, None);
+
+        let bulk_path = format!("/channels/{}/polls/fetch", channel.id());
+        let bulk_body = json!({ "ids": [poll_id] });
+        for (case, method, path, body) in [
+            (
+                "the bulk fetch",
+                Method::Post,
+                bulk_path.clone(),
+                bulk_body.clone(),
+            ),
+            (
+                "a vote",
+                Method::Put,
+                format!("/channels/{}/polls/{}/vote", channel.id(), poll_id),
+                json!({ "answer_ids": [0] }),
+            ),
+        ] {
+            let answer = request(&harness, &session, method, path, Some(body)).await;
+            assert_eq!(answer.0, Status::Forbidden, "{case}: {}", answer.1);
+            assert_ne!(
+                answer.1["type"], "MissingPermission",
+                "{case}: refused by the guard, not by the route"
+            );
+        }
+
+        for (case, closed, kind) in [
+            ("a thread", &thread, "GuestNotAllowed"),
+            ("another server", &foreign, "MissingPermission"),
+            ("a mature channel", &mature, "MissingPermission"),
+        ] {
+            let answer = fetch(&harness, &session, closed, &poll_id).await;
+            assert_refused(&answer, Status::Forbidden, kind, case);
+        }
+
+        let answer = fetch(&harness, &owner_session, &channel, &poll_id).await;
+        assert_eq!(answer.0, Status::Ok, "{}", answer.1);
+        let answer = request(
+            &harness,
+            &owner_session,
+            Method::Post,
+            bulk_path,
+            Some(bulk_body),
+        )
+        .await;
+        assert_eq!(answer.0, Status::Ok, "{}", answer.1);
+        assert_eq!(answer.1.as_array().map(Vec::len), Some(1), "{}", answer.1);
     }
 }

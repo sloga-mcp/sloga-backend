@@ -968,7 +968,9 @@ impl Channel {
     ///
     /// The group is marked encrypted-only when the creator or anyone added
     /// with them is encrypted-only (see [`Channel::new_group_e2ee_only`]).
-    /// Every refusal comes before the icon is claimed.
+    /// A guest is in no group, as its creator or as a member: that is
+    /// refused with `GuestNotAllowed` where the group's users are read (the
+    /// same function). Every refusal comes before the icon is claimed.
     pub async fn create_group_from_session(
         db: &Database,
         mut data: v0::DataCreateGroup,
@@ -1042,6 +1044,9 @@ impl Channel {
     ///   published devices,
     /// - `member` above `E2EE_GROUP_MAX` members, with a bot among them, or
     ///   with anyone who has no published device.
+    ///
+    /// A guest among them is refused first, with `GuestNotAllowed`, whatever
+    /// the marks say: this is the one place a new group's users are read.
     pub async fn new_group_e2ee_only(
         db: &Database,
         cfg: &E2EEFeatures,
@@ -1050,6 +1055,12 @@ impl Channel {
         recipients: &[String],
     ) -> Result<bool> {
         let users = db.fetch_users(recipients).await?;
+
+        // A guest is never in a group, as its creator or as a member
+        if users.iter().any(User::is_guest) {
+            return Err(create_error!(GuestNotAllowed));
+        }
+
         if !users.iter().any(|user| user.e2ee_only) {
             return Ok(false);
         }
@@ -1128,7 +1139,15 @@ impl Channel {
     }
 
     /// Create a DM (or return the existing one / saved messages)
+    ///
+    /// Refused with `GuestNotAllowed` when either user is a guest.
     pub async fn create_dm(db: &Database, user_a: &User, user_b: &User) -> Result<Channel> {
+        // A guest has no direct messages and no saved messages, whoever
+        // asks and on either side
+        if user_a.is_guest() || user_b.is_guest() {
+            return Err(create_error!(GuestNotAllowed));
+        }
+
         // Try to find existing channel
         if let Ok(channel) = db.find_direct_message_channel(&user_a.id, &user_b.id).await {
             Ok(channel)
@@ -1172,6 +1191,11 @@ impl Channel {
         user: &User,
         by_id: &str,
     ) -> Result<()> {
+        // A guest is never in a group, whoever adds it and by which route
+        if user.is_guest() {
+            return Err(create_error!(GuestNotAllowed));
+        }
+
         let config = config().await;
         if let Channel::Group { recipients, .. } = &*self {
             if recipients.contains(&String::from(&user.id)) {
@@ -4356,6 +4380,103 @@ mod guest_second_layer_tests {
                 .await
                 .expect("a member's post");
             assert_eq!(thread_count(&db, &forum).await, 1);
+        });
+    }
+
+    /// `guest_of`, stored, under a username of its own
+    async fn stored_guest_of(db: &Database, server: &Server) -> User {
+        let mut guest = guest_of(server);
+        guest.username = format!("guest_{}", guest.id[14..].to_lowercase());
+        db.insert_user(&guest).await.expect("the guest");
+        guest
+    }
+
+    fn group_data(members: &[&User]) -> v0::DataCreateGroup {
+        v0::DataCreateGroup {
+            name: "group".to_string(),
+            users: members.iter().map(|member| member.id.clone()).collect(),
+            ..Default::default()
+        }
+    }
+
+    /// Fails if: `Channel::create_group` (and `create_group_from_session`,
+    /// which it calls) makes a group with a guest in it, as its creator or
+    /// as a member, or stops making one for ordinary accounts.
+    #[tokio::test]
+    async fn a_guest_is_in_no_new_group() {
+        database_test!(|db| async move {
+            let (server, owner) = new_server(&db, "GroupLayerOwner").await;
+            let friend = User::create(&db, "GroupLayerFriend".to_string(), None, None)
+                .await
+                .expect("`User`");
+            let guest = stored_guest_of(&db, &server).await;
+
+            for (case, creator, members) in [
+                ("a guest creates the group", &guest, vec![&owner]),
+                ("a guest is added to the group", &owner, vec![&friend, &guest]),
+            ] {
+                let error = Channel::create_group(&db, group_data(&members), creator.id.clone())
+                    .await
+                    .expect_err(case);
+                assert!(
+                    matches!(error.error_type, ErrorType::GuestNotAllowed),
+                    "{case}: {error:?}"
+                );
+            }
+            for user in [&owner, &friend, &guest] {
+                let channels = db.find_direct_messages(&user.id).await.expect("channels");
+                assert!(
+                    channels.is_empty(),
+                    "a refused group was stored: {channels:?}"
+                );
+            }
+
+            // The control: the same call works without the guest
+            let group = Channel::create_group(&db, group_data(&[&friend]), owner.id.clone())
+                .await
+                .expect("an ordinary group");
+            assert!(matches!(group, Channel::Group { .. }), "{group:?}");
+        });
+    }
+
+    /// Fails if: `Channel::create_dm` opens a direct message with a guest on
+    /// either side, or a guest's saved messages, or stops opening one
+    /// between ordinary accounts.
+    #[tokio::test]
+    async fn a_guest_gets_no_direct_message() {
+        database_test!(|db| async move {
+            let (server, owner) = new_server(&db, "DmLayerOwner").await;
+            let friend = User::create(&db, "DmLayerFriend".to_string(), None, None)
+                .await
+                .expect("`User`");
+            let guest = stored_guest_of(&db, &server).await;
+
+            for (case, user_a, user_b) in [
+                ("a guest opens it", &guest, &owner),
+                ("a guest is the other side", &owner, &guest),
+                ("a guest's saved messages", &guest, &guest),
+            ] {
+                let error = Channel::create_dm(&db, user_a, user_b)
+                    .await
+                    .expect_err(case);
+                assert!(
+                    matches!(error.error_type, ErrorType::GuestNotAllowed),
+                    "{case}: {error:?}"
+                );
+            }
+            for user in [&owner, &guest] {
+                let channels = db.find_direct_messages(&user.id).await.expect("channels");
+                assert!(
+                    channels.is_empty(),
+                    "a refused channel was stored: {channels:?}"
+                );
+            }
+
+            // The control: the same call works between ordinary accounts
+            let dm = Channel::create_dm(&db, &owner, &friend)
+                .await
+                .expect("an ordinary direct message");
+            assert!(matches!(dm, Channel::DirectMessage { .. }), "{dm:?}");
         });
     }
 

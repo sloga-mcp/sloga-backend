@@ -21,17 +21,23 @@
 //! parent's permissions inside a thread. A route that fetches the parent by
 //! hand is not seen by this rule (see `thread_rule` for its limits).
 //!
-//! Under the guards sit three layers that hand over a session without
+//! Under the guards sit four layers that hand over a session without
 //! refusing a guest, each safe only because of the few files that use it:
 //! the `RawSession` lookup guard, the `fetch_session_by_token` call beneath
-//! it, and the writing of a session row. `RAW_SESSION_HOME`,
-//! `SESSION_LOOKUP_HOME` and `SESSION_MINT_HOME` list those files, over
-//! every crate, and fail the same two ways: on a file that uses the layer
-//! without a row, and on a row whose file no longer does.
+//! it, the writing of a session row, and the call that makes a guest's
+//! session. `RAW_SESSION_HOME`, `SESSION_LOOKUP_HOME`, `SESSION_MINT_HOME`
+//! and `GUEST_MINT_HOME` list those files, over every crate, and fail the
+//! same two ways: on a file that uses the layer without a row, and on a row
+//! whose file no longer does.
 //!
-//! `GUEST_ROUTES` is EMPTY for now: guest access ships switched off and no
-//! route is open to a guest yet. The first routes are opened by the slice
-//! that adds guest creation.
+//! The scans above read code with comments and inline test modules cut, and
+//! the two cutters can be fooled (a brace left open in a string, a test
+//! module marked in a way they do not know). So one more scan trusts
+//! neither: a route file that so much as mentions the guard, anywhere in
+//! its text, has a row in `GUEST_ROUTES` or in `GUARD_ONLY_MENTIONED`.
+//!
+//! Guest access ships switched off: while it is off the guard refuses every
+//! guest, so the routes listed here are open to nobody new.
 //!
 //! Adding a row is a security decision, not a way to make this test pass.
 //! The routes a guest may reach are an allowlist in the guest access plan;
@@ -52,8 +58,127 @@ use crate::util::test::{without_comments, without_whitespace};
 const GUARD: &str = "GuestOrUser";
 
 /// Route files that take the guard, relative to the routes directory, each
-/// with the reason a guest is let in there
-const GUEST_ROUTES: &[(&str, &str)] = &[];
+/// with the reason a guest is let in there. In path order.
+///
+/// A file is listed, not a route: `channels/poll_fetch.rs` holds two routes
+/// and opens one. `guest_walk_tests` has the list by route, and checks that
+/// its files are these.
+pub(super) const GUEST_ROUTES: &[(&str, &str)] = &[
+    (
+        "channels/channel_ack.rs",
+        "marks a channel the guest can view as read; refused in a thread",
+    ),
+    (
+        "channels/channel_fetch.rs",
+        "a channel the guest can view; refused in a thread",
+    ),
+    (
+        "channels/message_delete.rs",
+        "the guest's own message, in a channel it can still view; refused in a thread",
+    ),
+    (
+        "channels/message_edit.rs",
+        "the guest's own message, under the same guest chat checks as a send; refused in a thread",
+    ),
+    (
+        "channels/message_fetch.rs",
+        "one message of a channel the guest can view; refused in a thread",
+    ),
+    (
+        "channels/message_query.rs",
+        "history of a channel the guest can read; refused in a thread",
+    ),
+    (
+        "channels/message_react.rs",
+        "unicode and own-server emoji, rate limited per guest; refused in a thread",
+    ),
+    (
+        "channels/message_send.rs",
+        "plain text in a channel open to the guest, under the guest chat checks; refused in a \
+         thread",
+    ),
+    (
+        "channels/message_unreact.rs",
+        "the guest's own reaction only; refused in a thread",
+    ),
+    (
+        "channels/poll_fetch.rs",
+        "the single poll read only, so poll cards render; the bulk fetch in this file stays on \
+         `User`",
+    ),
+    (
+        "guest/upgrade.rs",
+        "a guest turns its own account into a full one; refuses a caller that is not a guest; \
+         touches no channel",
+    ),
+    (
+        "onboard/hello.rs",
+        "tells a guest it needs no onboarding, and answers 401 once the guest has expired or is \
+         being removed",
+    ),
+    (
+        "policy/acknowledge_policy_changes.rs",
+        "the guest's own acknowledgement",
+    ),
+    (
+        "safety/report_content.rs",
+        "a guest may report content of its own server, five times an hour, with the server's copy \
+         as the only evidence",
+    ),
+    (
+        "servers/emoji_list.rs",
+        "the emoji of the guest's own server",
+    ),
+    (
+        "servers/member_fetch.rs",
+        "a member of the guest's own server, to show names in chat",
+    ),
+    (
+        "servers/member_fetch_all.rs",
+        "the member list of the guest's own server",
+    ),
+    (
+        "servers/roles_fetch.rs",
+        "a role of the guest's own server, to show role colors",
+    ),
+    (
+        "servers/server_ack.rs",
+        "marks the guest's own server as read; threads are skipped for a guest",
+    ),
+    (
+        "servers/server_delete.rs",
+        "lets a guest leave its server, which removes the guest; a guest never deletes a server",
+    ),
+    (
+        "servers/server_fetch.rs",
+        "the one server the guest is a member of, while it takes guests; channels are filtered by \
+         the guest's permissions",
+    ),
+    (
+        "session/logout.rs",
+        "a guest that logs out is removed; everyone else is unchanged",
+    ),
+    (
+        "sync/get_unreads.rs",
+        "the guest's own unread rows; the client cannot start without them",
+    ),
+    (
+        "users/fetch_self.rs",
+        "the guest's own user; the client needs it to start",
+    ),
+    (
+        "users/fetch_user.rs",
+        "resolves the guest's own id; any other user is refused by the user permission check",
+    ),
+];
+
+/// Route files that mention the guard only where it opens nothing (a
+/// comment, a string, an inline test module), relative to the routes
+/// directory, each with what the mention is
+const GUARD_ONLY_MENTIONED: &[(&str, &str)] = &[(
+    "guest/create.rs",
+    "its tests pin that the creation route takes no session guard, this one included",
+)];
 
 /// The files outside the route files that name the guard, relative to
 /// `crates/`, each with why
@@ -317,7 +442,9 @@ const SESSION_LOOKUP_HOME: &[(&str, &str)] = &[
     ),
     (
         "core/database/src/models/users/model.rs",
-        "`User::from_token` (the events server): refuses a guest session, then a guest user",
+        "two lookups. `User::from_token` refuses a guest session, then a guest user. \
+         `User::from_token_for_events` (the events server, its only caller) is the one \
+         lookup that admits a guest: both marks, time left, and guest access on",
     ),
 ];
 
@@ -326,8 +453,11 @@ const SESSION_LOOKUP_HOME: &[(&str, &str)] = &[
 const SESSION_MINT_HOME: &[(&str, &str)] = &[
     (
         "core/database/src/models/accounts/model.rs",
-        "`Account::create_session`, the one place a session is made: refuses a guest \
-         account and writes `guest: false`",
+        "`Account::create_session`, where every ordinary session is made: refuses a guest \
+         account and writes `guest: false`; and `Account::create_guest_session`, the one \
+         place a guest's session is made: writes `guest: true` only for a stored, unexpired \
+         guest user whose account has no email and no password. GUEST_MINT_HOME lists who \
+         may call that: `routes/guest/create.rs` alone",
     ),
     (
         "core/database/src/models/sessions/model.rs",
@@ -346,6 +476,19 @@ const SESSION_MINT_HOME: &[(&str, &str)] = &[
         "the reference driver's write",
     ),
 ];
+
+/// The call that makes a guest's session, matched on code with every
+/// whitespace character removed
+const MINTS_GUEST_SESSION: &str = "create_guest_session(";
+
+/// The files that call `create_guest_session(`, relative to `crates/`, each
+/// with why it may. The definition in the account model is not a call and
+/// has no row.
+const GUEST_MINT_HOME: &[(&str, &str)] = &[(
+    "delta/src/routes/guest/create.rs",
+    "guest creation, the one place a guest is made: the call comes after the switch, the \
+     caps, the captcha, the invite and the Welcome refusal",
+)];
 
 /// One of the layers under the guards that hand over a session without
 /// refusing a guest, as the messages describe it
@@ -371,16 +514,31 @@ const SESSION_LOOKUP_LAYER: Layer = Layer {
     does: "calls `fetch_session_by_token`",
     why: "The call returns a guest session like any other, so each caller has to refuse a \
           guest itself, and one that forgets lets a guest token in. Go through a guard \
-          (`Session`, `User`) or `User::from_token` instead",
+          (`Session`, `User`) or `User::from_token` instead; \
+          `User::from_token_for_events` is the lookup that admits a live guest, and it is \
+          for the events server only",
 };
 
 const SESSION_MINT_LAYER: Layer = Layer {
     table: "SESSION_MINT_HOME",
     does: "builds a `Session` or calls `save_session`",
     why: "The `Session` and `Account` guards trust a session row without loading its user, \
-          which is safe only while every session is made by `Account::create_session`, \
-          which refuses a guest account. Call that instead; to change a session that \
-          exists, fetch it and call `Session::save`",
+          which is safe only while every session is made in `accounts/model.rs`: by \
+          `Account::create_session`, which refuses a guest account, or by \
+          `Account::create_guest_session`, which marks the session and refuses everyone but \
+          a live guest (its only caller is `routes/guest/create.rs`). To sign an account \
+          in, call `Account::create_session`; to change a session that exists, fetch it \
+          and call `Session::save`",
+};
+
+const GUEST_MINT_LAYER: Layer = Layer {
+    table: "GUEST_MINT_HOME",
+    does: "calls `create_guest_session`",
+    why: "The call marks a session as a guest's for any stored, live guest user. The \
+          switch on the server, the creation caps, the captcha, the invite and the \
+          Welcome refusal all sit in the creation route in front of it, so a second \
+          caller would make guests past every one of them. Go through `POST /auth/guest` \
+          instead",
 };
 
 /// The code of `source`: comments and inline `#[cfg(test)]` modules cut,
@@ -412,6 +570,34 @@ fn mints_session(source: &str) -> bool {
 
     let code = code_of(source);
     code.contains(SAVES_SESSION) || builds_session(&code)
+}
+
+/// How many times `code` (comments, whitespace and inline test modules cut)
+/// calls `create_guest_session`. The definition (`fn create_guest_session(`)
+/// is not a call, and `create_guest_session_with(` is another name.
+fn guest_mint_calls(code: &str) -> usize {
+    code.match_indices(MINTS_GUEST_SESSION)
+        .filter(|(at, _)| !code[..*at].ends_with("fn"))
+        .count()
+}
+
+/// Whether `source` calls `create_guest_session` in code
+fn mints_guest_session(source: &str) -> bool {
+    source.contains("create_guest_session") && guest_mint_calls(&code_of(source)) > 0
+}
+
+/// Whether `source` holds the guard's name anywhere at all: code, comments,
+/// strings and test modules alike
+fn mentions_guard(source: &str) -> bool {
+    source.contains(GUARD)
+}
+
+/// The code of one workspace file, given relative to `crates/`
+fn code_at(file: &str) -> String {
+    let path = Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/..")).join(file);
+    let source = std::fs::read_to_string(&path)
+        .unwrap_or_else(|error| panic!("read {}: {}", path.display(), error));
+    code_of(&source)
 }
 
 /// Whether `code` (comments, whitespace and inline test modules cut) holds a
@@ -676,6 +862,69 @@ fn nothing_outside_the_route_files_names_the_guest_guard() {
 }
 
 #[test]
+fn no_other_route_file_so_much_as_mentions_the_guest_guard() {
+    // Which files take the guard is decided on code with comments and
+    // inline test modules cut. This reads the text as it is, so a file the
+    // cutters got wrong still has to be listed by hand, in one table or the
+    // other.
+    let takes = route_files();
+    let mentions = source_files(
+        Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/src/routes")),
+        mentions_guard,
+    );
+    let open: BTreeSet<&str> = GUEST_ROUTES.iter().map(|(file, _)| *file).collect();
+    let quiet: BTreeSet<&str> = GUARD_ONLY_MENTIONED
+        .iter()
+        .map(|(file, _)| *file)
+        .collect();
+
+    let mut found = Vec::new();
+    for (file, mentioned) in &mentions {
+        if *mentioned && !open.contains(file.as_str()) && !quiet.contains(file.as_str()) {
+            found.push(format!(
+                "{}: mentions `{}` and has no row in GUEST_ROUTES or GUARD_ONLY_MENTIONED. If \
+                 the route is not meant for guests, word the comment or the test without the \
+                 name; if the mention has to stay, add a GUARD_ONLY_MENTIONED row saying what \
+                 it is, after checking by eye that no route in the file takes the guard",
+                file, GUARD
+            ));
+        }
+    }
+
+    found.extend(bad_rows(
+        &mentions,
+        GUARD_ONLY_MENTIONED,
+        "GUARD_ONLY_MENTIONED",
+    ));
+    for (file, _) in GUARD_ONLY_MENTIONED {
+        if takes.get(*file) == Some(&true) {
+            found.push(format!(
+                "{}: GUARD_ONLY_MENTIONED row, but the file takes `{}` in code: it belongs in \
+                 GUEST_ROUTES, with the reason a guest is let in",
+                file, GUARD
+            ));
+        }
+        if open.contains(*file) {
+            found.push(format!(
+                "{}: listed in both GUEST_ROUTES and GUARD_ONLY_MENTIONED",
+                file
+            ));
+        }
+    }
+    assert!(found.is_empty(), "Guest guard mention scan:\n{}", found.join("\n"));
+
+    // Every file that takes the guard mentions it, so the two readings of
+    // the tree agree where they must
+    for (file, uses) in &takes {
+        assert!(
+            !*uses || mentions.get(file) == Some(&true),
+            "{}: takes the guard without mentioning it",
+            file
+        );
+    }
+}
+
+#[test]
 fn only_the_listed_files_name_the_raw_session_lookup() {
     let files = workspace_files_where(names_raw_session);
     let found = layer_problems(&files, RAW_SESSION_HOME, &RAW_SESSION_LAYER);
@@ -718,10 +967,50 @@ fn only_the_listed_files_create_a_session() {
          stored session from it: `builds_session` needs another way",
         SESSION_ONLY_FIELD
     );
+    let accounts = code("core/database/src/models/accounts/model.rs");
     assert!(
-        builds_session(&code("core/database/src/models/accounts/model.rs")),
-        "the literal in `Account::create_session` is no longer seen as one"
+        builds_session(&accounts),
+        "the literals in `Account::create_session` and `Account::create_guest_session` are \
+         no longer seen as literals"
     );
+    // The account model builds two sessions: one that is never a guest's,
+    // and one that always is. A third, or a mark that is computed, wants a
+    // look.
+    assert_eq!(
+        accounts.matches("guest:false,").count(),
+        1,
+        "`accounts/model.rs` no longer writes `guest: false` in exactly one place"
+    );
+    assert_eq!(
+        accounts.matches("guest:true,").count(),
+        1,
+        "`accounts/model.rs` no longer writes `guest: true` in exactly one place"
+    );
+}
+
+#[test]
+fn only_the_guest_creation_route_makes_a_guest_session() {
+    let files = workspace_files_where(mints_guest_session);
+    let found = layer_problems(&files, GUEST_MINT_HOME, &GUEST_MINT_LAYER);
+    assert!(found.is_empty(), "Guest session scan:\n{}", found.join("\n"));
+
+    // A renamed call leaves the row stale, which fails above. The rest is
+    // pinned here: the call is still defined under this name, where the
+    // session tables say it is, and the creation route calls it once.
+    assert!(
+        code_at("core/database/src/models/accounts/model.rs")
+            .contains("pubasyncfncreate_guest_session("),
+        "`Account::create_guest_session` is no longer defined in `accounts/model.rs`: was it \
+         renamed or moved?"
+    );
+    for (file, _) in GUEST_MINT_HOME {
+        assert_eq!(
+            guest_mint_calls(&code_at(file)),
+            1,
+            "{}: calls `create_guest_session` more than once",
+            file
+        );
+    }
 }
 
 #[test]
@@ -773,6 +1062,20 @@ fn scan_sees_the_guard_in_code_and_nowhere_else() {
         "}\n",
     )));
     assert!(!uses_guard(
+        "pub async fn fetch(user: User) -> Result<()> { Ok(()) }\n"
+    ));
+
+    // The mention scan reads the text as it is: a comment and a test module
+    // count, and only a file without the name is quiet
+    assert!(mentions_guard("// takes `User`, not `GuestOrUser`\nfn f() {}\n"));
+    assert!(mentions_guard(concat!(
+        "fn f() {}\n",
+        "#[cfg(test)]\n",
+        "mod tests {\n",
+        "    const ABSENT: &str = \"GuestOrUser\";\n",
+        "}\n",
+    )));
+    assert!(!mentions_guard(
         "pub async fn fetch(user: User) -> Result<()> { Ok(()) }\n"
     ));
 
@@ -1069,6 +1372,46 @@ fn session_layer_scans_see_code_and_nowhere_else() {
         assert!(!mints_session(quiet), "{}", quiet);
     }
 
+    // A guest's session made, the call split over lines
+    for uses in [
+        "let session = account\n    .create_guest_session(db, &user, name)\n    .await?;\n",
+        "Account::create_guest_session(&account, db, &user, name).await?;\n",
+    ] {
+        assert!(mints_guest_session(uses), "{}", uses);
+    }
+    // The definition, the longer name it hands on to, comments, inline test
+    // modules and the ordinary call do not count
+    for quiet in [
+        concat!(
+            "pub async fn create_guest_session(\n",
+            "    &self,\n",
+            "    db: &Database,\n",
+            ") -> Result<Session> {\n",
+            "    self.create_guest_session_with(db, true, None).await\n",
+            "}\n",
+        ),
+        concat!(
+            "// account.create_guest_session(db, &user, name).await?;\n",
+            "/* account.create_guest_session(db, &user, name).await?; */\n",
+            "fn f() {}\n",
+            "#[cfg(test)]\n",
+            "mod tests {\n",
+            "    async fn g(db: &Database, account: &Account, user: &User) {\n",
+            "        account.create_guest_session(db, user, name()).await.unwrap();\n",
+            "    }\n",
+            "}\n",
+        ),
+        "account.create_session(db, name).await?;\n",
+    ] {
+        assert!(!mints_guest_session(quiet), "{}", quiet);
+    }
+    assert_eq!(
+        guest_mint_calls(
+            "a.create_guest_session(b);fncreate_guest_session(c)->d;e.create_guest_session(f);"
+        ),
+        2
+    );
+
     let files: BTreeMap<String, bool> = vec![
         ("core/uses.rs", true),
         ("core/listed.rs", true),
@@ -1083,6 +1426,7 @@ fn session_layer_scans_see_code_and_nowhere_else() {
         &RAW_SESSION_LAYER,
         &SESSION_LOOKUP_LAYER,
         &SESSION_MINT_LAYER,
+        &GUEST_MINT_LAYER,
     ] {
         // A file that uses the layer without a row: named, with why the
         // table exists and what a row means

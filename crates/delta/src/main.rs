@@ -128,6 +128,11 @@ pub async fn web_with_clients(
     let ratelimits = ratelimiter::RatelimitStorage::new(util::ratelimits::DeltaRatelimits);
 
     routes::mount(config, rocket)
+        // Rocket answers a failed request guard with a page of its own. This
+        // puts the refusal a guest was given (`GuestNotAllowed`,
+        // `GuestsDisabled`) in the body of that 403; every other answer is
+        // left as it was.
+        .register("/", vec![revolt_result::guard_refusal_catcher()])
         .attach(prometheus.clone())
         .mount("/metrics", prometheus)
         .mount("/", rocket_cors::catch_all_options_routes())

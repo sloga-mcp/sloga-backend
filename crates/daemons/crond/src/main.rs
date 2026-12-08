@@ -141,6 +141,7 @@ async fn main() {
         cron_task_wrapper(history_wipes::task, db.clone(), amqp.clone()),
         cron_task_wrapper(prune_protected_blobs::task, db.clone(), amqp.clone()),
         cron_task_wrapper(takedown::task, db.clone(), amqp.clone()),
+        cron_task_wrapper(purge_guests::task, db.clone(), amqp.clone()),
     );
 }
 
@@ -237,5 +238,12 @@ mod tests {
     #[test]
     fn prune_protected_blobs_is_registered_once() {
         assert_registered_once("prune_protected_blobs");
+    }
+
+    /// Guests are removed when their time is up, and the guest upgrade
+    /// reconciler runs
+    #[test]
+    fn purge_guests_is_registered_once() {
+        assert_registered_once("purge_guests");
     }
 }

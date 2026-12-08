@@ -3,6 +3,8 @@ use revolt_models::v0;
 use revolt_result::Result;
 use rocket::{serde::json::Json, State};
 
+use crate::util::guest;
+
 /// # Fetch Invite
 ///
 /// Fetch an invite by its id.
@@ -26,6 +28,12 @@ pub async fn fetch(db: &State<Database>, target: Reference<'_>) -> Result<Json<v
                 } => {
                     let server = db.fetch_server(&server).await?;
 
+                    // Whether a guest could come in through this invite
+                    // right now. A look only: creating the guest still
+                    // decides. Never true for the id of a discoverable
+                    // server answered in place of an invite.
+                    let guests_allowed = guest::guests_allowed(db, target.id, &server).await;
+
                     v0::InviteResponse::Server {
                         code: target.id.to_string(),
                         member_count: db.fetch_member_count(&server.id).await? as i64,
@@ -39,6 +47,7 @@ pub async fn fetch(db: &State<Database>, target: Reference<'_>) -> Result<Json<v
                         channel_description: description,
                         user_name: user.username,
                         user_avatar: user.avatar.map(|f| f.into()),
+                        guests_allowed,
                     }
                 }
                 _ => unreachable!(),
@@ -253,5 +262,204 @@ mod test {
             }
             _ => unreachable!(),
         };
+    }
+
+    mod guests_allowed {
+        //! `guests_allowed` on a server invite: whether a guest could come
+        //! in through it right now. The key is left out when it is false.
+        //!
+        //! The config is set once per process (`guests_on_with`), so each
+        //! test here needs a process of its own (nextest).
+        use revolt_database::{Channel, Invite, PartialServer, Server, User};
+        use revolt_models::v0::DataCreateGroup;
+        use rocket::http::Status;
+        use serde_json::Value;
+
+        use crate::routes::onboard::complete::welcome_fixtures::{
+            new_welcome_id, store_server_as,
+        };
+        use crate::util::test::{guests_on_with, new_guest, rt, TestHarness};
+
+        /// The invite response for `target`, as JSON
+        async fn fetched(harness: &TestHarness, target: &str) -> Value {
+            let response = harness
+                .client
+                .get(format!("/invites/{}", target))
+                .dispatch()
+                .await;
+            assert_eq!(response.status(), Status::Ok, "GET /invites/{}", target);
+            response.into_json().await.expect("an invite response")
+        }
+
+        /// What the response says about guests: None when the key is absent
+        fn advert(invite: &Value) -> Option<bool> {
+            invite.get("guests_allowed").and_then(Value::as_bool)
+        }
+
+        async fn set_server(harness: &TestHarness, server_id: &str, partial: PartialServer) {
+            harness
+                .db
+                .update_server(server_id, &partial, vec![])
+                .await
+                .expect("the server row");
+        }
+
+        async fn allow_guests(harness: &TestHarness, server_id: &str) {
+            set_server(
+                harness,
+                server_id,
+                PartialServer {
+                    allow_guests: Some(true),
+                    ..Default::default()
+                },
+            )
+            .await;
+        }
+
+        async fn invite_to(harness: &TestHarness, creator: &User, channel: &Channel) -> String {
+            Invite::create_channel_invite(&harness.db, creator, channel)
+                .await
+                .expect("`Invite`")
+                .code()
+                .to_string()
+        }
+
+        /// A server with one channel and an invite to it. Guests are not
+        /// turned on.
+        async fn server_with_invite(harness: &TestHarness, owner: &User) -> (Server, String) {
+            let (server, channels) = harness.new_server(owner).await;
+            let code = invite_to(harness, owner, &channels[0]).await;
+            (server, code)
+        }
+
+        #[test]
+        fn absent_while_guest_access_is_off() {
+            rt().block_on(absent_while_guest_access_is_off_case())
+        }
+
+        /// The default config. The server has guests turned on in its row,
+        /// so the switch is the only thing in the way.
+        ///
+        /// Fails if: an invite advertises guests while guest access is off,
+        /// or the response loses anything it had before.
+        async fn absent_while_guest_access_is_off_case() {
+            let harness = TestHarness::new().await;
+            let (_, _, owner) = harness.new_user().await;
+            let (server, code) = server_with_invite(&harness, &owner).await;
+            allow_guests(&harness, &server.id).await;
+
+            let invite = fetched(&harness, &code).await;
+            assert_eq!(advert(&invite), None, "{}", invite);
+            assert_eq!(invite["type"], "Server", "{}", invite);
+            assert_eq!(invite["code"], code.as_str(), "{}", invite);
+            assert_eq!(invite["server_id"], server.id.as_str(), "{}", invite);
+        }
+
+        #[test]
+        fn follows_the_server_and_the_invite() {
+            rt().block_on(follows_the_server_and_the_invite_case())
+        }
+
+        /// Guest access on, one live guest allowed per server, and a Welcome
+        /// server.
+        ///
+        /// Fails if: a server that takes guests and has room does not
+        /// advertise it; or one that has not turned guests on, the id of a
+        /// discoverable server used in place of an invite, a group invite,
+        /// the Welcome server or a full server does.
+        async fn follows_the_server_and_the_invite_case() {
+            let welcome_id = new_welcome_id();
+            let configured = welcome_id.clone();
+            guests_on_with(move |settings| {
+                settings.features.welcome_server = Some(configured);
+                settings.features.guests.per_server_alive = 1;
+            })
+            .await;
+            let harness = TestHarness::new().await;
+            let (_, _, owner) = harness.new_user().await;
+
+            // Not turned on by the server
+            let (server, code) = server_with_invite(&harness, &owner).await;
+            let invite = fetched(&harness, &code).await;
+            assert_eq!(advert(&invite), None, "not turned on: {}", invite);
+
+            // Turned on, with room
+            allow_guests(&harness, &server.id).await;
+            let invite = fetched(&harness, &code).await;
+            assert_eq!(advert(&invite), Some(true), "turned on: {}", invite);
+
+            // The id of a discoverable server answers like an invite, and is
+            // never a way in for a guest
+            set_server(
+                &harness,
+                &server.id,
+                PartialServer {
+                    discoverable: Some(true),
+                    ..Default::default()
+                },
+            )
+            .await;
+            let by_id = fetched(&harness, &server.id).await;
+            assert_eq!(by_id["server_id"], server.id.as_str(), "{}", by_id);
+            assert_eq!(advert(&by_id), None, "a server id: {}", by_id);
+            // The control: its real invite still says yes
+            assert_eq!(advert(&fetched(&harness, &code).await), Some(true));
+
+            // A group invite has no such key at all
+            let group = Channel::create_group(
+                &harness.db,
+                DataCreateGroup {
+                    name: "Group".to_string(),
+                    ..Default::default()
+                },
+                owner.id.clone(),
+            )
+            .await
+            .expect("`Channel`");
+            let group_code = invite_to(&harness, &owner, &group).await;
+            let invite = fetched(&harness, &group_code).await;
+            assert_eq!(invite["type"], "Group", "{}", invite);
+            assert_eq!(advert(&invite), None, "a group: {}", invite);
+
+            // The Welcome server, even with guests turned on in its row
+            let welcome = store_server_as(&harness, &owner, &welcome_id, false).await;
+            let welcome_channel = harness.new_channel(&welcome).await;
+            allow_guests(&harness, &welcome_id).await;
+            let welcome_code = invite_to(&harness, &owner, &welcome_channel).await;
+            let invite = fetched(&harness, &welcome_code).await;
+            assert_eq!(invite["server_id"], welcome_id.as_str(), "{}", invite);
+            assert_eq!(advert(&invite), None, "Welcome: {}", invite);
+
+            // Full: one live guest is all this config allows a server
+            let server = harness.db.fetch_server(&server.id).await.expect("`Server`");
+            new_guest(&harness.db, &server).await;
+            let invite = fetched(&harness, &code).await;
+            assert_eq!(advert(&invite), None, "a full server: {}", invite);
+
+            // Another server is not held back by it
+            let (other, other_code) = server_with_invite(&harness, &owner).await;
+            allow_guests(&harness, &other.id).await;
+            assert_eq!(advert(&fetched(&harness, &other_code).await), Some(true));
+        }
+
+        #[test]
+        fn absent_when_the_captcha_cannot_be_checked() {
+            rt().block_on(absent_when_the_captcha_cannot_be_checked_case())
+        }
+
+        /// Guest access on, a captcha required and no captcha key: creation
+        /// refuses everyone, so no invite may offer it.
+        ///
+        /// Fails if: an invite advertises guests while creation is shut.
+        async fn absent_when_the_captcha_cannot_be_checked_case() {
+            guests_on_with(|settings| settings.features.guests.require_captcha = true).await;
+            let harness = TestHarness::new().await;
+            let (_, _, owner) = harness.new_user().await;
+            let (server, code) = server_with_invite(&harness, &owner).await;
+            allow_guests(&harness, &server.id).await;
+
+            let invite = fetched(&harness, &code).await;
+            assert_eq!(advert(&invite), None, "{}", invite);
+        }
     }
 }

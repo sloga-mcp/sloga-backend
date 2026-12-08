@@ -40,10 +40,24 @@ fn relationship_status(status: &v0::RelationshipStatus) -> RelationshipStatus {
     }
 }
 
+/// Whether a server update changes what this connection may view. For a
+/// guest that is also the mature flag and the "Allow guests" switch: either
+/// one can close every channel of the server to it at once.
+fn server_update_recalculates(guest: bool, data: &v0::PartialServer) -> bool {
+    data.default_permissions.is_some()
+        || (guest && (data.nsfw.is_some() || data.allow_guests.is_some()))
+}
+
 /// Cache Manager
 impl Cache {
     /// Check whether the current user can view a channel
     pub async fn can_view_channel(&self, db: &Database, channel: &Channel) -> bool {
+        // A guest connection is judged by its own guest row and by nothing
+        // else; without one it views nothing.
+        if self.is_guest() && self.guest_self().is_none() {
+            return false;
+        }
+
         #[allow(deprecated)]
         match &channel {
             Channel::TextChannel { server, .. } | Channel::Forum { server, .. } => {
@@ -71,6 +85,13 @@ impl Cache {
                 parent_channel,
                 ..
             } => {
+                // A guest gets nothing in a thread or a forum post, whatever
+                // its parent allows. Answered here, before the parent stands
+                // in for the thread below.
+                if self.is_guest() {
+                    return false;
+                }
+
                 // A thread's visibility is exactly its parent channel's
                 // visibility (text channel, or forum for forum posts).
                 // Resolve the parent from cache, falling back to the
@@ -96,7 +117,8 @@ impl Cache {
                 let server = self.servers.get(server);
                 let mut query =
                     DatabasePermissionQuery::new(db, self.users.get(&self.user_id).unwrap())
-                        .channel(&parent);
+                        .channel(&parent)
+                        .asked_about(channel);
 
                 if let Some(member) = member {
                     query = query.member(member);
@@ -110,8 +132,44 @@ impl Cache {
                     .await
                     .has_channel_permission(ChannelPermission::ViewChannel)
             }
-            _ => true,
+            // Saved messages, direct messages and groups: always viewable,
+            // except for a guest, which has none of them
+            _ => !self.is_guest(),
         }
+    }
+
+    /// Whether a guest connection holds `SendMessage` in a cached channel
+    ///
+    /// The question is put about the channel itself, never about a parent
+    /// standing in for it, so a thread, a mature or protected channel and
+    /// any channel of a server that stopped taking guests all answer no.
+    /// Always false for a connection that is not a guest's.
+    pub async fn guest_can_send_in_channel(&self, db: &Database, channel_id: &str) -> bool {
+        let Some(user) = self.guest_self() else {
+            return false;
+        };
+
+        let Some(channel) = self.channels.get(channel_id) else {
+            return false;
+        };
+
+        let mut query = DatabasePermissionQuery::new(db, user)
+            .channel(channel)
+            .asked_about(channel);
+
+        if let Some(server_id) = channel.server() {
+            if let Some(member) = self.members.get(server_id) {
+                query = query.member(member);
+            }
+
+            if let Some(server) = self.servers.get(server_id) {
+                query = query.server(server);
+            }
+        }
+
+        calculate_channel_permissions(&mut query)
+            .await
+            .has_channel_permission(ChannelPermission::SendMessage)
     }
 
     /// Filter a given vector of channels to only include the ones we can access
@@ -717,8 +775,9 @@ impl State {
                     // left uncached, as Ready leaves it; recalculate_server
                     // finds it in `Server.channels` as an unknown once it
                     // becomes visible. (A later ChannelUpdate may cache it;
-                    // both states are handled there.)
-                    if matches!(db_channel, Channel::Thread { .. }) {
+                    // both states are handled there.) Not for a guest: no
+                    // grant can show a guest a thread.
+                    if !self.cache.is_guest() && matches!(db_channel, Channel::Thread { .. }) {
                         self.cache.channels.insert(id, db_channel);
                     }
 
@@ -883,6 +942,19 @@ impl State {
                 };
                 self.cache.members.insert(id.clone(), member);
 
+                // A guest is told about, and subscribed to, only the
+                // channels its own check lets it view, whatever the event
+                // carried.
+                if self.cache.is_guest() {
+                    let carried = std::mem::take(channels);
+                    for channel in carried {
+                        let db_channel: Channel = channel.clone().into();
+                        if self.cache.can_view_channel(db, &db_channel).await {
+                            channels.push(channel);
+                        }
+                    }
+                }
+
                 // The carried channels are already filtered to the ones we
                 // can view, and the client learns them from this event, so
                 // subscribe them now; recalculate_server would otherwise see
@@ -907,7 +979,7 @@ impl State {
                     server.apply_options(data.clone().into());
                 }
 
-                if data.default_permissions.is_some() {
+                if server_update_recalculates(self.cache.is_guest(), data) {
                     queue_server = Some(id.clone());
                 }
             }
@@ -1198,6 +1270,7 @@ mod tests {
             boost_tier: None,
             afk_channel_id: None,
             afk_timeout: None,
+            guest_voice_channel: None,
         };
 
         // Hidden: channel override denies ViewChannel for everyone.
@@ -1323,6 +1396,7 @@ mod tests {
             boost_tier: None,
             afk_channel_id: None,
             afk_timeout: None,
+            guest_voice_channel: None,
         }
     }
 
@@ -3209,5 +3283,459 @@ mod tests {
         assert!(me.relations.as_ref().map_or(true, Vec::is_empty));
 
         assert_new_channel_stays_hidden(&mut state, &db, "foreign events").await;
+    }
+
+    // ====================================================================
+    // Guest connections
+    // ====================================================================
+
+    /// A guest of `server` with a day left
+    fn guest_user(server: &str) -> User {
+        User {
+            id: SELF_ID.to_string(),
+            username: "guest".to_string(),
+            guest: Some(revolt_database::GuestInfo {
+                expires_at: revolt_database::iso8601_timestamp::Timestamp::now_utc()
+                    .checked_add(revolt_database::iso8601_timestamp::Duration::days(1))
+                    .expect("a time"),
+                server: server.to_string(),
+                upgrading: None,
+            }),
+            ..Default::default()
+        }
+    }
+
+    /// The same account without the guest marker, for the controls
+    fn ordinary_user() -> User {
+        User {
+            id: SELF_ID.to_string(),
+            username: "self".to_string(),
+            ..Default::default()
+        }
+    }
+
+    /// S taking guests, where everyone may view and send
+    fn guest_server(channels: &[&str]) -> Server {
+        let mut server = plain_server(SERVER_S, channels);
+        server.allow_guests = true;
+        server.default_permissions =
+            ChannelPermission::ViewChannel as i64 | ChannelPermission::SendMessage as i64;
+        server
+    }
+
+    fn mature_channel(id: &str, server: &str) -> Channel {
+        let mut channel = text_channel(id, server);
+        if let Channel::TextChannel { nsfw, .. } = &mut channel {
+            *nsfw = true;
+        }
+        channel
+    }
+
+    /// `user` as a member of `server` with what Ready would have given it:
+    /// the server topic and every channel in `channels`, cached and
+    /// subscribed. Flushed out of the `Reset` state (see `seeded_state`).
+    async fn seated(user: User, server: &Server, channels: &[Channel]) -> State {
+        let mut state = member_state(user, server);
+        state.insert_subscription(server.id.clone()).await;
+        for channel in channels {
+            state
+                .cache
+                .channels
+                .insert(channel.id().to_string(), channel.clone());
+            state.insert_subscription(channel.id().to_string()).await;
+        }
+        state.apply_state().await;
+        state
+    }
+
+    /// A guest views an open text channel and nothing of a thread under it.
+    /// The same seat without the guest marker views both.
+    #[tokio::test]
+    async fn guest_never_views_a_thread() {
+        let db = DatabaseInfo::Reference.connect().await.expect("database");
+        let server = guest_server(&[TEXT_S]);
+        let text = text_channel(TEXT_S, SERVER_S);
+        let post = thread(THREAD_S, SERVER_S, TEXT_S);
+
+        let guest = seated(guest_user(SERVER_S), &server, &[text.clone()]).await;
+        assert!(
+            guest.cache.can_view_channel(&db, &text).await,
+            "the control: the guest views the open parent"
+        );
+        assert!(
+            !guest.cache.can_view_channel(&db, &post).await,
+            "a guest views a thread under an open parent"
+        );
+
+        let member = seated(ordinary_user(), &server, &[text.clone()]).await;
+        assert!(
+            member.cache.can_view_channel(&db, &post).await,
+            "the control: an ordinary member views the thread"
+        );
+    }
+
+    /// Saved messages, a direct message and a group are never viewable for
+    /// a guest, and one announced to a guest is dropped. An ordinary
+    /// account is answered as before.
+    #[tokio::test]
+    async fn guest_views_no_dm_group_or_saved_channel() {
+        let db = DatabaseInfo::Reference.connect().await.expect("database");
+        let direct = Channel::DirectMessage {
+            id: "01CHANNEL0000000000000000DM".to_string(),
+            active: true,
+            recipients: vec![SELF_ID.to_string(), OTHER_ID.to_string()],
+            last_message_id: None,
+        };
+        let channels = [
+            Channel::SavedMessages {
+                id: "01CHANNEL0000000000000SAVED".to_string(),
+                user: SELF_ID.to_string(),
+            },
+            direct.clone(),
+            Channel::Group {
+                id: "01CHANNEL0000000000000GROUP".to_string(),
+                name: "group".to_string(),
+                owner: OTHER_ID.to_string(),
+                description: None,
+                recipients: vec![SELF_ID.to_string(), OTHER_ID.to_string()],
+                icon: None,
+                last_message_id: None,
+                permissions: None,
+                nsfw: false,
+                spoiler: false,
+                voice: None,
+                e2ee_only: false,
+            },
+        ];
+
+        let mut guest = State::from(guest_user(SERVER_S), "session".to_string());
+        let member = State::from(ordinary_user(), "session".to_string());
+        for channel in &channels {
+            assert!(
+                !guest.cache.can_view_channel(&db, channel).await,
+                "a guest views {channel:?}"
+            );
+            assert!(
+                member.cache.can_view_channel(&db, channel).await,
+                "the control: an ordinary account views {channel:?}"
+            );
+        }
+
+        guest.apply_state().await;
+        let mut event = EventV1::ChannelCreate(direct.clone().into());
+        assert!(
+            !guest.handle_incoming_event_v1(&db, &mut event).await,
+            "a direct message was announced to a guest"
+        );
+        assert!(!guest.cache.channels.contains_key(direct.id()));
+        assert!(!guest.subscribed.read().await.contains(direct.id()));
+    }
+
+    /// A thread announced under an open parent is dropped for a guest and
+    /// not kept in the cache, and the guest's own join reveals nothing. An
+    /// ordinary member in the same seat gets the thread.
+    #[tokio::test]
+    #[allow(clippy::disallowed_methods)]
+    async fn guest_thread_events_are_dropped() {
+        let db = test_db().await;
+        let server = guest_server(&[TEXT_S]);
+        let text = text_channel(TEXT_S, SERVER_S);
+        let post = thread(THREAD_S, SERVER_S, TEXT_S);
+        for channel in [&text, &post] {
+            db.insert_channel(channel).await.expect("insert channel");
+        }
+
+        let mut guest = seated(guest_user(SERVER_S), &server, &[text.clone()]).await;
+
+        let mut event = EventV1::ChannelCreate(post.clone().into());
+        assert!(
+            !guest.handle_incoming_event_v1(&db, &mut event).await,
+            "a thread was announced to a guest"
+        );
+        assert!(
+            !guest.cache.channels.contains_key(THREAD_S),
+            "nothing can show a guest a thread, so it is not cached"
+        );
+
+        let mut event = EventV1::ThreadMemberJoin {
+            id: THREAD_S.to_string(),
+            user: SELF_ID.to_string(),
+        };
+        assert!(
+            !guest.handle_incoming_event_v1(&db, &mut event).await,
+            "a guest's own join revealed a thread"
+        );
+        assert!(!guest.subscribed.read().await.contains(THREAD_S));
+
+        let mut member = seated(ordinary_user(), &server, &[text.clone()]).await;
+        let mut event = EventV1::ChannelCreate(post.clone().into());
+        assert!(
+            member.handle_incoming_event_v1(&db, &mut event).await,
+            "the control: an ordinary member is told about the thread"
+        );
+        assert!(member.subscribed.read().await.contains(THREAD_S));
+    }
+
+    /// A channel marked mature while a guest is seated is taken away from
+    /// it at once: a ChannelDelete instead of the update, and unsubscribed.
+    /// An ordinary member just gets the update.
+    #[tokio::test]
+    async fn guest_loses_a_channel_marked_mature() {
+        let db = DatabaseInfo::Reference.connect().await.expect("database");
+        let server = guest_server(&[TEXT_S]);
+        let text = text_channel(TEXT_S, SERVER_S);
+        let marked_mature = || EventV1::ChannelUpdate {
+            id: TEXT_S.to_string(),
+            data: v0::PartialChannel {
+                nsfw: Some(true),
+                ..Default::default()
+            },
+            clear: vec![],
+        };
+
+        let mut guest = seated(guest_user(SERVER_S), &server, &[text.clone()]).await;
+        let mut event = marked_mature();
+        assert!(guest.handle_incoming_event_v1(&db, &mut event).await);
+        assert!(
+            matches!(&event, EventV1::ChannelDelete { id } if id == TEXT_S),
+            "the guest must be told the channel is gone: {event:?}"
+        );
+        assert!(!guest.subscribed.read().await.contains(TEXT_S));
+
+        let mut member = seated(ordinary_user(), &server, &[text.clone()]).await;
+        let mut event = marked_mature();
+        assert!(member.handle_incoming_event_v1(&db, &mut event).await);
+        assert!(
+            matches!(event, EventV1::ChannelUpdate { .. }),
+            "the control: {event:?}"
+        );
+        assert!(member.subscribed.read().await.contains(TEXT_S));
+    }
+
+    /// A server that stops taking guests, or is marked mature, closes every
+    /// channel to a seated guest at once, not at its next connect. An
+    /// ordinary member is not recalculated and keeps its channels.
+    #[tokio::test]
+    async fn guest_loses_every_channel_when_the_server_closes_to_guests() {
+        let db = DatabaseInfo::Reference.connect().await.expect("database");
+        let server = guest_server(&[TEXT_S]);
+        let text = text_channel(TEXT_S, SERVER_S);
+
+        for (case, data) in [
+            (
+                "guests turned off",
+                v0::PartialServer {
+                    allow_guests: Some(false),
+                    ..Default::default()
+                },
+            ),
+            (
+                "marked mature",
+                v0::PartialServer {
+                    nsfw: Some(true),
+                    ..Default::default()
+                },
+            ),
+        ] {
+            let update = || EventV1::ServerUpdate {
+                id: SERVER_S.to_string(),
+                data: data.clone(),
+                clear: vec![],
+            };
+
+            let mut guest = seated(guest_user(SERVER_S), &server, &[text.clone()]).await;
+            assert!(
+                guest.cache.can_view_channel(&db, &text).await,
+                "{case}: the control: the guest views the channel before"
+            );
+            let mut event = update();
+            assert!(guest.handle_incoming_event_v1(&db, &mut event).await);
+
+            let (created, deleted, original) = split_bulk(&event);
+            assert!(
+                matches!(original, EventV1::ServerUpdate { .. }),
+                "{case}: the update itself must still be delivered"
+            );
+            assert!(created.is_empty(), "{case}: {created:?}");
+            assert_eq!(deleted, vec![TEXT_S.to_string()], "{case}");
+            assert!(
+                !guest.subscribed.read().await.contains(TEXT_S),
+                "{case}: the guest must be unsubscribed"
+            );
+
+            let mut member = seated(ordinary_user(), &server, &[text.clone()]).await;
+            let mut event = update();
+            assert!(member.handle_incoming_event_v1(&db, &mut event).await);
+            assert!(
+                matches!(event, EventV1::ServerUpdate { .. }),
+                "{case}: the control: nothing is added for a member: {event:?}"
+            );
+            assert!(member.subscribed.read().await.contains(TEXT_S), "{case}");
+        }
+    }
+
+    #[test]
+    fn server_update_recalculates_for_a_guest_on_the_mature_and_guest_switches() {
+        let renamed = v0::PartialServer {
+            name: Some("renamed".to_string()),
+            ..Default::default()
+        };
+        let permissions = v0::PartialServer {
+            default_permissions: Some(0),
+            ..Default::default()
+        };
+        let mature = v0::PartialServer {
+            nsfw: Some(false),
+            ..Default::default()
+        };
+        let guests = v0::PartialServer {
+            allow_guests: Some(true),
+            ..Default::default()
+        };
+
+        for guest in [false, true] {
+            assert!(!super::server_update_recalculates(guest, &renamed));
+            assert!(super::server_update_recalculates(guest, &permissions));
+            assert_eq!(super::server_update_recalculates(guest, &mature), guest);
+            assert_eq!(super::server_update_recalculates(guest, &guests), guest);
+        }
+    }
+
+    /// Text channel of S marked mature.
+    const MATURE_S: &str = "01CHANNEL000000000000MATURE";
+
+    /// A ServerCreate reaching a guest is cut down to the channels the
+    /// guest's own check lets it view, in the event and in what the
+    /// connection subscribes. For an ordinary account the carried channels
+    /// are taken as they come, as before.
+    #[tokio::test]
+    #[allow(clippy::disallowed_methods)]
+    async fn guest_server_create_keeps_only_viewable_channels() {
+        let db = test_db().await;
+        let server = guest_server(&[TEXT_S, MATURE_S]);
+        let text = text_channel(TEXT_S, SERVER_S);
+        let mature = mature_channel(MATURE_S, SERVER_S);
+        for channel in [&text, &mature] {
+            db.insert_channel(channel).await.expect("insert channel");
+        }
+
+        let create = || EventV1::ServerCreate {
+            id: SERVER_S.to_string(),
+            server: server.clone().into(),
+            channels: vec![text.clone().into(), mature.clone().into()],
+            emojis: vec![],
+            stickers: vec![],
+            voice_states: vec![],
+        };
+
+        let mut guest = State::from(guest_user(SERVER_S), "session".to_string());
+        guest.apply_state().await;
+        let mut event = create();
+        assert!(guest.handle_incoming_event_v1(&db, &mut event).await);
+
+        let EventV1::ServerCreate { channels, .. } = &event else {
+            panic!("nothing is added to ServerCreate: {event:?}");
+        };
+        let carried: Vec<String> = channels
+            .iter()
+            .map(|channel| {
+                let channel: Channel = channel.clone().into();
+                channel.id().to_string()
+            })
+            .collect();
+        assert_eq!(carried, vec![TEXT_S.to_string()]);
+        {
+            let subscribed = guest.subscribed.read().await;
+            assert!(subscribed.contains(SERVER_S));
+            assert!(subscribed.contains(TEXT_S));
+            assert!(!subscribed.contains(MATURE_S));
+        }
+        assert!(!guest.cache.channels.contains_key(MATURE_S));
+
+        let mut member = State::from(ordinary_user(), "session".to_string());
+        member.apply_state().await;
+        let mut event = create();
+        assert!(member.handle_incoming_event_v1(&db, &mut event).await);
+        let subscribed = member.subscribed.read().await;
+        assert!(subscribed.contains(TEXT_S));
+        assert!(
+            subscribed.contains(MATURE_S),
+            "the control: an ordinary account keeps every carried channel"
+        );
+    }
+
+    /// Where a guest holds `SendMessage`: an open text channel, and nowhere
+    /// else. Never answered for a connection that is not a guest's.
+    #[tokio::test]
+    async fn guest_can_send_only_in_an_open_channel() {
+        let db = DatabaseInfo::Reference.connect().await.expect("database");
+        let server = guest_server(&[TEXT_S, MATURE_S]);
+        let channels = [
+            text_channel(TEXT_S, SERVER_S),
+            mature_channel(MATURE_S, SERVER_S),
+            thread(THREAD_S, SERVER_S, TEXT_S),
+        ];
+
+        let mut guest = seated(guest_user(SERVER_S), &server, &channels).await;
+        assert!(guest.cache.guest_can_send_in_channel(&db, TEXT_S).await);
+        for id in [MATURE_S, THREAD_S, TEXT_X, SERVER_S] {
+            assert!(
+                !guest.cache.guest_can_send_in_channel(&db, id).await,
+                "{id}"
+            );
+        }
+
+        // Timed out: a guest can only read
+        guest.cache.members.get_mut(SERVER_S).expect("member").timeout = Some(
+            revolt_database::iso8601_timestamp::Timestamp::now_utc()
+                .checked_add(revolt_database::iso8601_timestamp::Duration::days(1))
+                .expect("a time"),
+        );
+        assert!(!guest.cache.guest_can_send_in_channel(&db, TEXT_S).await);
+        guest.cache.members.get_mut(SERVER_S).expect("member").timeout = None;
+        assert!(guest.cache.guest_can_send_in_channel(&db, TEXT_S).await);
+
+        // The server stops taking guests
+        guest
+            .cache
+            .servers
+            .get_mut(SERVER_S)
+            .expect("server")
+            .allow_guests = false;
+        assert!(!guest.cache.guest_can_send_in_channel(&db, TEXT_S).await);
+
+        let member = seated(ordinary_user(), &server, &channels).await;
+        assert!(
+            !member.cache.guest_can_send_in_channel(&db, TEXT_S).await,
+            "the question is only ever answered for a guest connection"
+        );
+    }
+
+    /// A guest connection is judged by its own guest row and by nothing
+    /// else. Without that row it is shown nothing, rather than being judged
+    /// as an ordinary account.
+    #[tokio::test]
+    async fn guest_connection_without_its_guest_row_views_nothing() {
+        let db = DatabaseInfo::Reference.connect().await.expect("database");
+        let server = guest_server(&[TEXT_S]);
+        let text = text_channel(TEXT_S, SERVER_S);
+
+        let mut guest = seated(guest_user(SERVER_S), &server, &[text.clone()]).await;
+        assert!(
+            guest.cache.can_view_channel(&db, &text).await,
+            "the control: with its row the guest views the channel"
+        );
+
+        guest
+            .cache
+            .users
+            .insert(SELF_ID.to_string(), ordinary_user());
+        assert!(guest.cache.is_guest());
+        assert!(!guest.cache.can_view_channel(&db, &text).await);
+        assert!(!guest.cache.guest_can_send_in_channel(&db, TEXT_S).await);
+
+        guest.cache.users.remove(SELF_ID);
+        assert!(!guest.cache.can_view_channel(&db, &text).await);
+        assert!(!guest.cache.guest_can_send_in_channel(&db, TEXT_S).await);
     }
 }

@@ -1,5 +1,4 @@
-//! Guest access: a guest's token gets no further than no token, on every
-//! mounted route.
+//! Guest access: what a guest's token gets on every mounted route.
 //!
 //! `guest_scan_tests` reads the source and catches a route file that takes
 //! the guest guard. This walks the routes the service really mounts and
@@ -7,58 +6,77 @@
 //! route mounted from somewhere unexpected, a guard that stopped refusing, a
 //! route that reads the session some other way.
 //!
-//! Every route is sent the same request three times: with no credentials,
-//! with a guest's session token and (GET routes only) with an ordinary
-//! user's. The rule for the guest's answer is one of:
+//! There are two kinds of walk.
 //!
-//! - it is refused as a guest: a 403 from a request guard, or a 403 that
-//!   says `GuestNotAllowed` or `GuestsDisabled`;
+//! With guest access switched off (the default, and how it ships), a guest's
+//! token gets no further than no token, on every route. Every route is sent
+//! the same request three times: with no credentials, with a guest's session
+//! token and (GET routes only) with an ordinary user's. The rule for the
+//! guest's answer is one of:
+//!
+//! - it is refused as a guest: a 403 that says `GuestNotAllowed` or
+//!   `GuestsDisabled`;
 //! - it is the answer the request without credentials got (same status,
 //!   same error type): the route takes no session, so the token is ignored.
 //!
 //! Anything else means the token got the guest somewhere, and fails.
 //!
-//! A request guard's refusal is answered by Rocket, not by the route: the
-//! client gets the status and Rocket's own error page, and the error the
-//! guard named is only logged. So a guard's guest refusal is seen here as a
-//! 403 whose body carries no error `type`, the same way the 401 of a missing
-//! session carries none. A route's own 403 (missing permission, not
-//! privileged) always carries one, which is what tells the two apart: a
-//! guest answered `NotPrivileged` got past the guard and fails this test.
+//! With guest access switched on, a live guest, made from the pieces guest
+//! creation uses, is sent to every route as well. The routes listed in
+//! `OPEN_TO_GUESTS` must let it past their guards; every other route must
+//! answer it by the rule above. That table is the allowlist by route, where
+//! the scan's `GUEST_ROUTES` is the allowlist by file, and the two are
+//! checked against each other.
 //!
-//! No route is open to guests yet, so nothing here expects a guest to be let
-//! in. When the first route takes `GuestOrUser`, with guest access switched
-//! off it still answers a guest 403 and this test keeps passing unchanged.
+//! A request guard's refusal is answered by Rocket, not by the route. The
+//! guards note a guest refusal on the request, and the 403 catcher the
+//! service registers (`revolt_result::guard_refusal_catcher`) puts it in the
+//! body. So a guest refused by a guard is told `GuestNotAllowed` (by the
+//! `User`, `Session` and `Account` guards) or `GuestsDisabled` (by the
+//! `GuestOrUser` guard while guest access is off). A 403 with no error
+//! `type` is not a guest refusal: here it would mean a guard stopped noting
+//! its refusal, or the catcher is no longer registered. The 401 of a missing
+//! session still comes from Rocket and carries no `type`, except on the two
+//! routes that take their guards as results and answer for themselves
+//! (logout and the onboarding check), which say `InvalidSession`. A route's
+//! own 403 (missing permission, not privileged) carries its own type, which
+//! is what tells it from a guest refusal: a guest answered `NotPrivileged`
+//! got past the guard and fails this test.
 //!
 //! Rate limits: every request here is the first of its bucket. The limiter
 //! counts per session, or per address without one, so each request carries a
 //! session saved for it alone and each route its own address. A 429 from
 //! anywhere fails the walk; it is never taken for a refusal.
 //!
-//! The ordinary user is only there to show the walk is not vacuous (its
-//! token does get past the guards the guest's is stopped by). It is sent to
-//! GET routes only: a write route with no id in its path would act on the
-//! caller (log out every session, schedule the account's deletion), and
-//! nothing here needs that. The guest and the request without credentials
-//! go to every method, with an empty JSON object where a body is allowed.
+//! The ordinary user is only there to show the walks with guest access off
+//! are not vacuous (its token does get past the guards the guest's is
+//! stopped by). It is sent to GET routes only: a write route with no id in
+//! its path would act on the caller (log out every session, schedule the
+//! account's deletion), and nothing here needs that. The guest and the
+//! request without credentials go to every method, with an empty JSON object
+//! where a body is allowed.
 
+use std::collections::BTreeSet;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 
 use iso8601_timestamp::{Duration, Timestamp};
-use revolt_database::{GuestInfo, PartialUser, Session, User};
+use revolt_database::{Channel, GuestInfo, PartialUser, Server, Session, User};
 use rocket::http::{Header, Method};
 use serde_json::Value;
 use ulid::Ulid;
 
-use crate::util::test::{rt, TestHarness};
+use super::guest_scan_tests::GUEST_ROUTES;
+use crate::util::guest_chat::test_support::stored_message;
+use crate::util::test::{guests_on_with, new_guest, rt, TestHarness};
 
 /// Stands in for every dynamic path segment. No such user, server, channel
 /// or anything else exists.
 const STAND_IN: &str = "01GUESTWALKSTANDIN00000000";
 
-/// The error types a route that lets guests in may refuse one with. The
-/// empty one is a request guard's refusal, which Rocket answers itself.
-const GUEST_REFUSALS: [&str; 3] = ["", "GuestNotAllowed", "GuestsDisabled"];
+/// The error types a guest is refused with, by a guard (through the 403
+/// catcher) or by a route that takes guests. A 403 without a type is not
+/// one of them.
+const GUEST_REFUSALS: [&str; 2] = ["GuestNotAllowed", "GuestsDisabled"];
 
 /// The service mounts about 370 routes (359 declared under `routes/`, plus
 /// the rate limit, CORS preflight, metrics, API description and Swagger
@@ -109,9 +127,11 @@ struct Answer {
 }
 
 impl Answer {
-    /// A request guard's refusal for want of a session
+    /// Refused for want of a session: by a request guard, which Rocket
+    /// answers without a type, or by a route that takes its guards as
+    /// results and says `InvalidSession` itself
     fn is_no_session(&self) -> bool {
-        self.status == 401 && self.kind.is_empty()
+        self.status == 401 && (self.kind.is_empty() || self.kind == "InvalidSession")
     }
 
     fn is_guest_refusal(&self) -> bool {
@@ -120,6 +140,15 @@ impl Answer {
 
     fn is_rate_limited(&self) -> bool {
         self.status == 429
+    }
+
+    /// The route itself answered: not a guest refusal, not the 401 of a
+    /// session that is not accepted, not a rate limit and not a server fault
+    fn is_past_the_guards(&self) -> bool {
+        !self.is_guest_refusal()
+            && self.status != 401
+            && !self.is_rate_limited()
+            && self.status < 500
     }
 }
 
@@ -197,6 +226,17 @@ async fn send(
     address: Ipv4Addr,
     token: Option<&str>,
 ) -> Answer {
+    send_body(harness, probe, address, token, "{}").await
+}
+
+/// `send`, with `body` where a body is allowed
+async fn send_body(
+    harness: &TestHarness,
+    probe: &Probe,
+    address: Ipv4Addr,
+    token: Option<&str>,
+    body: &str,
+) -> Answer {
     let media = probe.format.as_deref().unwrap_or("application/json");
 
     let mut request = harness
@@ -210,7 +250,7 @@ async fn send(
     if probe.method.supports_payload() {
         request = request
             .header(Header::new("Content-Type", media.to_string()))
-            .body("{}");
+            .body(body.to_string());
     }
     if let Some(token) = token {
         request = request.header(Header::new("x-session-token", token.to_string()));
@@ -261,6 +301,7 @@ async fn mark_user_guest(harness: &TestHarness, user: &User) -> User {
                 guest: Some(GuestInfo {
                     expires_at: far_future(),
                     server: Ulid::new().to_string(),
+                    upgrading: None,
                 }),
                 ..Default::default()
             },
@@ -448,9 +489,17 @@ async fn the_session_mark_alone_closes_every_route_case() {
     assert_walk(&rows, "ordinary user, guest session");
 }
 
-/// Routes that take `User` and nothing a request without a body could fail
-/// first
-const USER_GUARDED: &[&str] = &["/users/@me", "/users/dms", "/bots/@me", "/sync/unreads"];
+/// Routes that load the user row, with nothing a request without a body
+/// could fail first, each with what a guest row behind an unmarked session
+/// is told while guest access is off. Two take `User`, which refuses any
+/// guest row. Two are open to guests and take `GuestOrUser`, which refuses
+/// every marked request while the switch is off.
+const USER_GUARDED: &[(&str, &str)] = &[
+    ("/users/@me", "GuestsDisabled"),
+    ("/users/dms", "GuestNotAllowed"),
+    ("/bots/@me", "GuestNotAllowed"),
+    ("/sync/unreads", "GuestsDisabled"),
+];
 
 #[test]
 fn the_user_mark_alone_closes_the_routes_that_load_the_user() {
@@ -458,7 +507,9 @@ fn the_user_mark_alone_closes_the_routes_that_load_the_user() {
 }
 
 /// The mark on the user row only: a session of a guest account that was
-/// saved without the mark. The `User` guard loads the row and must refuse.
+/// saved without the mark. The `User` guard loads the row and must refuse,
+/// and so must `GuestOrUser` while guest access is off. Both refusals reach
+/// the client by name, through the 403 catcher.
 ///
 /// A route that takes only `Session` or `Account` never loads the user row,
 /// so for those the mark on the session is the whole defense. They rely on
@@ -468,7 +519,8 @@ fn the_user_mark_alone_closes_the_routes_that_load_the_user() {
 /// so the dependency is written down where a change to it will be noticed.
 ///
 /// Fails if: the `User` guard stops refusing a guest row behind an unmarked
-/// session.
+/// session, `GuestOrUser` lets one through with guest access off, or the
+/// refusal no longer reaches the client by name.
 async fn the_user_mark_alone_closes_the_routes_that_load_the_user_case() {
     let harness = TestHarness::new().await;
 
@@ -482,7 +534,7 @@ async fn the_user_mark_alone_closes_the_routes_that_load_the_user_case() {
     assert!(!session.guest, "the fixture: the session is not marked");
     let (_, ordinary, _) = harness.new_user().await;
 
-    for (index, path) in USER_GUARDED.iter().enumerate() {
+    for (index, (path, refusal)) in USER_GUARDED.iter().enumerate() {
         let probe = Probe::named(Method::Get, path);
         let address = Ipv4Addr::from(0x0A00_0001 + index as u32);
 
@@ -508,10 +560,11 @@ async fn the_user_mark_alone_closes_the_routes_that_load_the_user_case() {
         let unmarked = fresh_session(&harness, &session).await;
         let answer = send(&harness, &probe, address, Some(&unmarked.token)).await;
         assert!(
-            answer.status == 403 && answer.kind.is_empty(),
-            "{}: a guest account behind an unmarked session got {:?}",
+            answer.status == 403 && answer.kind == *refusal,
+            "{}: a guest account behind an unmarked session got {:?}, not a 403 `{}`",
             probe.label(),
-            answer
+            answer,
+            refusal
         );
     }
 
@@ -575,7 +628,11 @@ fn the_rule_tells_a_refusal_from_getting_in() {
     // Refused by a guard, refused by a route that lets guests in, and a
     // route that takes no session at all
     let passing = [
-        row(answer(401, ""), answer(403, ""), Some(answer(200, ""))),
+        row(
+            answer(401, ""),
+            answer(403, "GuestNotAllowed"),
+            Some(answer(200, "")),
+        ),
         row(answer(401, ""), answer(403, "GuestNotAllowed"), None),
         row(answer(401, ""), answer(403, "GuestsDisabled"), None),
         row(answer(200, ""), answer(200, ""), Some(answer(200, ""))),
@@ -583,6 +640,12 @@ fn the_rule_tells_a_refusal_from_getting_in() {
         row(answer(422, ""), answer(422, ""), None),
         // Still shut, though with the wrong status: no further than no token
         row(answer(401, ""), answer(401, ""), None),
+        // A route that answers a missing session itself
+        row(
+            answer(401, "InvalidSession"),
+            answer(403, "GuestsDisabled"),
+            None,
+        ),
     ];
     assert!(offenders(&passing).is_empty(), "{:#?}", offenders(&passing));
 
@@ -596,12 +659,19 @@ fn the_rule_tells_a_refusal_from_getting_in() {
         row(answer(401, ""), answer(403, "MissingPermission"), None),
         // Past the guard, into the body check
         row(answer(401, ""), answer(422, ""), None),
+        // A 403 that names no guest refusal: a guard that stopped noting
+        // its refusal, or the catcher gone
+        row(answer(401, ""), answer(403, ""), None),
         // A different answer on a route without a session guard
         row(answer(200, ""), answer(404, "NotFound"), None),
         // Rate limited, whoever it was and whatever else was answered
         row(answer(429, ""), answer(429, ""), None),
         row(answer(401, ""), answer(429, ""), None),
-        row(answer(401, ""), answer(403, ""), Some(answer(429, ""))),
+        row(
+            answer(401, ""),
+            answer(403, "GuestNotAllowed"),
+            Some(answer(429, "")),
+        ),
     ];
     for row in &failing {
         assert_eq!(
@@ -620,16 +690,931 @@ fn the_rule_tells_a_refusal_from_getting_in() {
     assert!(!passing[3].let_the_ordinary_user_in(), "no session guard");
     assert!(!passing[6].refused_the_guest(), "a 401 is not a guest refusal");
     assert!(
-        !row(answer(401, ""), answer(403, ""), Some(answer(401, ""))).let_the_ordinary_user_in(),
+        passing[7].refused_the_guest(),
+        "a missing session the route answered itself is still a missing session"
+    );
+    let refused = || answer(403, "GuestNotAllowed");
+    assert!(
+        !row(answer(401, ""), refused(), Some(answer(401, ""))).let_the_ordinary_user_in(),
         "the ordinary user was not let in"
     );
     assert!(
-        !row(answer(401, ""), answer(403, ""), Some(answer(403, ""))).let_the_ordinary_user_in(),
+        !row(answer(401, ""), refused(), Some(answer(403, ""))).let_the_ordinary_user_in(),
         "the ordinary user was stopped by a guard"
     );
     assert!(
-        row(answer(401, ""), answer(403, ""), Some(answer(404, "NotFound")))
-            .let_the_ordinary_user_in(),
+        row(answer(401, ""), refused(), Some(answer(404, "NotFound"))).let_the_ordinary_user_in(),
         "the ordinary user reached the route"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Guest access switched on
+// ---------------------------------------------------------------------------
+
+/// Every route a live guest may reach: the method, the mounted path (dynamic
+/// segments as the route file names them) and the route file, relative to
+/// the routes directory, as `GUEST_ROUTES` lists it.
+///
+/// This is the allowlist by route. Adding a row is the same security
+/// decision as adding one to `GUEST_ROUTES`: the route has to be one the
+/// guest access plan lists.
+const OPEN_TO_GUESTS: &[(Method, &str, &str)] = &[
+    (Method::Get, "/users/@me", "users/fetch_self.rs"),
+    (Method::Get, "/users/<target>", "users/fetch_user.rs"),
+    (Method::Get, "/servers/<target>", "servers/server_fetch.rs"),
+    (
+        Method::Delete,
+        "/servers/<target>",
+        "servers/server_delete.rs",
+    ),
+    (
+        Method::Get,
+        "/servers/<target>/members",
+        "servers/member_fetch_all.rs",
+    ),
+    (
+        Method::Get,
+        "/servers/<server_id>/members/<member_id>",
+        "servers/member_fetch.rs",
+    ),
+    (
+        Method::Get,
+        "/servers/<target>/roles/<role_id>",
+        "servers/roles_fetch.rs",
+    ),
+    (
+        Method::Get,
+        "/servers/<target>/emojis",
+        "servers/emoji_list.rs",
+    ),
+    (Method::Put, "/servers/<target>/ack", "servers/server_ack.rs"),
+    (
+        Method::Get,
+        "/channels/<target>",
+        "channels/channel_fetch.rs",
+    ),
+    (
+        Method::Put,
+        "/channels/<target>/ack/<message>",
+        "channels/channel_ack.rs",
+    ),
+    (
+        Method::Get,
+        "/channels/<target>/messages",
+        "channels/message_query.rs",
+    ),
+    (
+        Method::Post,
+        "/channels/<target>/messages",
+        "channels/message_send.rs",
+    ),
+    (
+        Method::Get,
+        "/channels/<target>/messages/<msg>",
+        "channels/message_fetch.rs",
+    ),
+    (
+        Method::Patch,
+        "/channels/<target>/messages/<msg>",
+        "channels/message_edit.rs",
+    ),
+    (
+        Method::Delete,
+        "/channels/<target>/messages/<msg>",
+        "channels/message_delete.rs",
+    ),
+    (
+        Method::Put,
+        "/channels/<target>/messages/<msg>/reactions/<emoji>",
+        "channels/message_react.rs",
+    ),
+    (
+        Method::Delete,
+        "/channels/<target>/messages/<msg>/reactions/<emoji>",
+        "channels/message_unreact.rs",
+    ),
+    (
+        Method::Get,
+        "/channels/<target>/polls/<poll_id>",
+        "channels/poll_fetch.rs",
+    ),
+    (Method::Get, "/sync/unreads", "sync/get_unreads.rs"),
+    (
+        Method::Post,
+        "/policy/acknowledge",
+        "policy/acknowledge_policy_changes.rs",
+    ),
+    (Method::Get, "/onboard/hello", "onboard/hello.rs"),
+    (Method::Post, "/auth/session/logout", "session/logout.rs"),
+    (Method::Post, "/safety/report", "safety/report_content.rs"),
+    (
+        Method::Post,
+        "/auth/guest/upgrade/start",
+        "guest/upgrade.rs",
+    ),
+    (
+        Method::Post,
+        "/auth/guest/upgrade/finish",
+        "guest/upgrade.rs",
+    ),
+];
+
+/// The open routes that remove the guest that calls them (logging out, and
+/// leaving its server). Each probe of one gets a guest of its own.
+const REMOVES_CALLER: &[(Method, &str)] = &[
+    (Method::Post, "/auth/session/logout"),
+    (Method::Delete, "/servers/<target>"),
+];
+
+/// Routes named here so that opening one cannot go unnoticed, each with why
+/// it is closed. Every route missing from `OPEN_TO_GUESTS` must refuse a
+/// guest anyway; these must also still be mounted, take a session, and
+/// answer a live guest 403 `GuestNotAllowed`.
+const CLOSED_TO_GUESTS: &[(Method, &str, &str)] = &[
+    (
+        Method::Post,
+        "/channels/<target>/polls/fetch",
+        "the bulk poll fetch, in the same file as the single fetch that is open",
+    ),
+    (
+        Method::Post,
+        "/channels/<target>/join_call",
+        "voice stays closed until its own guest rules exist",
+    ),
+    (
+        Method::Get,
+        "/channels/<target>/threads",
+        "a guest holds nothing in a thread",
+    ),
+    (
+        Method::Post,
+        "/onboard/complete",
+        "onboarding would rename the guest and join it to the Welcome server",
+    ),
+];
+
+/// A method and a path as one key, with the names of the dynamic segments
+/// dropped and no doubled or trailing slash, so a table row and a mounted
+/// route compare whatever the segments are called
+fn shape(method: Method, path: &str) -> String {
+    let path: String = path
+        .split('/')
+        .filter(|segment| !segment.is_empty())
+        .map(|segment| {
+            if segment.starts_with('<') && segment.ends_with('>') {
+                "/<>".to_string()
+            } else {
+                format!("/{}", segment)
+            }
+        })
+        .collect();
+
+    format!("{} {}", method, path)
+}
+
+/// The keys of the routes `OPEN_TO_GUESTS` lists
+fn open_shapes() -> BTreeSet<String> {
+    OPEN_TO_GUESTS
+        .iter()
+        .map(|(method, path, _)| shape(*method, path))
+        .collect()
+}
+
+/// What is wrong with one route's answers while guest access is on, if
+/// anything. `open` says whether `OPEN_TO_GUESTS` lists the route.
+///
+/// An open route takes a session and lets a live guest past its guards:
+/// the answer is the route's own, whatever it is (a stand-in id gets a 404,
+/// an empty body a 400 or a 422). Any other route answers the guest by the
+/// rule of the walks with guest access off.
+fn live_guest_problem(row: &Row, open: bool) -> Option<String> {
+    if row.anonymous.is_rate_limited() || row.guest.is_rate_limited() {
+        return Some(format!(
+            "{}: rate limited (no credentials {:?}, guest {:?}), so nothing was learned about \
+             this route",
+            row.label, row.anonymous, row.guest
+        ));
+    }
+
+    if open {
+        if !row.anonymous.is_no_session() {
+            return Some(format!(
+                "{}: listed in OPEN_TO_GUESTS, but it answered {:?} without credentials: a \
+                 route that takes no session needs no row",
+                row.label, row.anonymous
+            ));
+        }
+        if !row.guest.is_past_the_guards() {
+            return Some(format!(
+                "{}: listed in OPEN_TO_GUESTS, but a live guest got {:?}",
+                row.label, row.guest
+            ));
+        }
+        return None;
+    }
+
+    if row.guest.is_guest_refusal() || row.guest == row.anonymous {
+        return None;
+    }
+
+    Some(format!(
+        "{}: not listed in OPEN_TO_GUESTS, but a live guest got {:?} where no credentials got \
+         {:?}",
+        row.label, row.guest, row.anonymous
+    ))
+}
+
+/// Everything wrong with a walk made with guest access on: each route by
+/// `live_guest_problem`, each row of `OPEN_TO_GUESTS` mounted exactly once,
+/// and each row of `CLOSED_TO_GUESTS` mounted once and shut by a guard
+fn live_guest_offenders(rows: &[(String, Row)]) -> Vec<String> {
+    let open = open_shapes();
+    let mut found = Vec::new();
+
+    for (key, row) in rows {
+        found.extend(live_guest_problem(row, open.contains(key)));
+    }
+
+    for (method, path, _) in OPEN_TO_GUESTS {
+        let key = shape(*method, path);
+        let mounted = rows.iter().filter(|(walked, _)| *walked == key).count();
+        if mounted != 1 {
+            found.push(format!(
+                "{} {}: OPEN_TO_GUESTS row, but {} mounted routes have that method and path",
+                method, path, mounted
+            ));
+        }
+    }
+
+    for (method, path, why) in CLOSED_TO_GUESTS {
+        let key = shape(*method, path);
+        let walked: Vec<&Row> = rows
+            .iter()
+            .filter(|(walked, _)| *walked == key)
+            .map(|(_, row)| row)
+            .collect();
+        if walked.len() != 1 {
+            found.push(format!(
+                "{} {}: CLOSED_TO_GUESTS row, but {} mounted routes have that method and path",
+                method,
+                path,
+                walked.len()
+            ));
+        }
+        for row in walked {
+            let shut = row.anonymous.is_no_session()
+                && row.guest.status == 403
+                && row.guest.kind == "GuestNotAllowed";
+            if !shut {
+                found.push(format!(
+                    "{}: must stay closed to guests ({}), but no credentials got {:?} and a \
+                     live guest got {:?}",
+                    row.label, why, row.anonymous, row.guest
+                ));
+            }
+        }
+    }
+
+    found
+}
+
+/// A new live guest of `server`, noted in `made`; its session
+async fn another_guest(
+    harness: &TestHarness,
+    server: &Server,
+    made: &mut Vec<String>,
+) -> Session {
+    let (guest, session) = new_guest(&harness.db, server).await;
+    made.push(guest.id.clone());
+    session
+}
+
+/// Send every mounted route two requests: one with no credentials, one as a
+/// live guest. The guest is `walker`, on a session of its own per request,
+/// except on the routes that remove their caller, which get a new guest of
+/// `server` each. Every row comes with its route's key.
+async fn walk_as_live_guest(
+    harness: &TestHarness,
+    walker: &Session,
+    server: &Server,
+    made: &mut Vec<String>,
+) -> Vec<(String, Row)> {
+    let removes: BTreeSet<String> = REMOVES_CALLER
+        .iter()
+        .map(|(method, path)| shape(*method, path))
+        .collect();
+    let mut rows = Vec::new();
+
+    for (index, probe) in probes(harness).iter().enumerate() {
+        // 10.64.0.1 onwards, one address per route
+        let address = Ipv4Addr::from(0x0A40_0001 + index as u32);
+        let key = shape(probe.method, &probe.template);
+
+        let anonymous = send(harness, probe, address, None).await;
+
+        let session = if removes.contains(&key) {
+            another_guest(harness, server, made).await
+        } else {
+            fresh_session(harness, walker).await
+        };
+        let guest = send(harness, probe, address, Some(&session.token)).await;
+
+        rows.push((
+            key,
+            Row {
+                label: probe.label(),
+                anonymous,
+                guest,
+                ordinary: None,
+            },
+        ));
+    }
+
+    rows
+}
+
+/// One open route asked for something the guest really has
+struct Own {
+    method: Method,
+    /// The row of `OPEN_TO_GUESTS` this is a request to
+    template: &'static str,
+    path: String,
+    body: &'static str,
+}
+
+impl Own {
+    fn new(method: Method, template: &'static str, path: String) -> Own {
+        Own {
+            method,
+            template,
+            path,
+            body: "{}",
+        }
+    }
+
+    fn probe(&self) -> Probe {
+        Probe {
+            method: self.method,
+            template: self.template.to_string(),
+            path: self.path.clone(),
+            format: None,
+        }
+    }
+}
+
+/// The open routes that can be asked for something of the guest's own with
+/// nothing more than a server, a channel, a message and a role: each must
+/// answer a live guest with a success.
+///
+/// Left to the tests in their own files, because a success there takes more
+/// setting up than a walk should carry: a poll, the guest's own message
+/// (edit, delete), a reaction, a report and the two upgrade steps. The walk
+/// with stand-in ids still shows each of those lets a guest past its guards.
+fn own_requests(
+    server: &str,
+    channel: &str,
+    message: &str,
+    role: &str,
+    guest: &str,
+) -> Vec<Own> {
+    let mut requests = vec![
+        Own::new(Method::Get, "/users/@me", "/users/@me".to_string()),
+        Own::new(Method::Get, "/users/<target>", format!("/users/{}", guest)),
+        Own::new(
+            Method::Get,
+            "/servers/<target>",
+            format!("/servers/{}", server),
+        ),
+        Own::new(
+            Method::Get,
+            "/servers/<target>/members",
+            format!("/servers/{}/members", server),
+        ),
+        Own::new(
+            Method::Get,
+            "/servers/<server_id>/members/<member_id>",
+            format!("/servers/{}/members/{}", server, guest),
+        ),
+        Own::new(
+            Method::Get,
+            "/servers/<target>/roles/<role_id>",
+            format!("/servers/{}/roles/{}", server, role),
+        ),
+        Own::new(
+            Method::Get,
+            "/servers/<target>/emojis",
+            format!("/servers/{}/emojis", server),
+        ),
+        Own::new(
+            Method::Put,
+            "/servers/<target>/ack",
+            format!("/servers/{}/ack", server),
+        ),
+        Own::new(
+            Method::Get,
+            "/channels/<target>",
+            format!("/channels/{}", channel),
+        ),
+        Own::new(
+            Method::Put,
+            "/channels/<target>/ack/<message>",
+            format!("/channels/{}/ack/{}", channel, message),
+        ),
+        Own::new(
+            Method::Get,
+            "/channels/<target>/messages",
+            format!("/channels/{}/messages", channel),
+        ),
+        Own::new(
+            Method::Get,
+            "/channels/<target>/messages/<msg>",
+            format!("/channels/{}/messages/{}", channel, message),
+        ),
+        Own::new(Method::Get, "/sync/unreads", "/sync/unreads".to_string()),
+        Own::new(
+            Method::Post,
+            "/policy/acknowledge",
+            "/policy/acknowledge".to_string(),
+        ),
+        Own::new(Method::Get, "/onboard/hello", "/onboard/hello".to_string()),
+    ];
+
+    let mut message_send = Own::new(
+        Method::Post,
+        "/channels/<target>/messages",
+        format!("/channels/{}/messages", channel),
+    );
+    message_send.body = r#"{"content":"hello from a guest"}"#;
+    requests.push(message_send);
+
+    requests
+}
+
+#[test]
+fn a_live_guest_reaches_the_listed_routes_and_no_others() {
+    rt().block_on(a_live_guest_reaches_the_listed_routes_and_no_others_case())
+}
+
+/// Guest access on, a Welcome server configured, and guests made from the
+/// pieces guest creation uses (nextest only: the config is set once per
+/// process).
+///
+/// Fails if: a route outside `OPEN_TO_GUESTS` answers a live guest with
+/// anything but a guest refusal or what it answers no token at all; a
+/// listed route refuses the guest, or fails; a listed route no longer
+/// answers the guest's own server, channel or message with a success;
+/// logging out or leaving does not end the guest; or any guest made here
+/// ends up a member of the Welcome server.
+async fn a_live_guest_reaches_the_listed_routes_and_no_others_case() {
+    let welcome_id = Ulid::new().to_string();
+    let configured = welcome_id.clone();
+    guests_on_with(move |settings| {
+        settings.features.welcome_server = Some(configured);
+    })
+    .await;
+    let harness = TestHarness::new().await;
+    let db = &harness.db;
+
+    let (_, _, owner) = harness.new_user().await;
+    let (server, channels) = harness.new_server(&owner).await;
+    let role = harness.new_role(&server, 1, None).await;
+    let channel = channels
+        .into_iter()
+        .find(|channel| matches!(channel, Channel::TextChannel { .. }))
+        .expect("the server's default text channel");
+    let message = stored_message(
+        &harness,
+        channel.id(),
+        &owner.id,
+        "a message for the guest to read",
+    )
+    .await;
+
+    // `Server::create` picks its own id, so the row is copied under the
+    // configured one. It takes guests, so the Welcome rule alone keeps
+    // them out.
+    let welcome = Server {
+        id: welcome_id.clone(),
+        channels: vec![],
+        allow_guests: true,
+        ..server.clone()
+    };
+    db.insert_server(&welcome)
+        .await
+        .expect("the Welcome server");
+    assert_eq!(
+        revolt_config::config()
+            .await
+            .features
+            .welcome_server
+            .as_deref(),
+        Some(welcome_id.as_str()),
+        "the fixture: the Welcome server is configured"
+    );
+
+    let mut made = Vec::new();
+    let (walker_user, walker) = new_guest(db, &server).await;
+    made.push(walker_user.id.clone());
+    assert!(walker.guest, "the fixture: the session is a guest's");
+    assert!(
+        walker_user.is_guest() && !walker_user.guest_expired(),
+        "the fixture: a live guest"
+    );
+    db.fetch_member(&server.id, &walker_user.id)
+        .await
+        .expect("the fixture: the guest is a member of its server");
+
+    // Every mounted route, with stand-in ids
+    let rows = walk_as_live_guest(&harness, &walker, &server, &mut made).await;
+    let open = open_shapes();
+    let reached = rows
+        .iter()
+        .filter(|(key, row)| open.contains(key) && row.guest.is_past_the_guards())
+        .count();
+    let refused = rows
+        .iter()
+        .filter(|(_, row)| row.refused_the_guest())
+        .count();
+    let ignored = rows
+        .iter()
+        .filter(|(key, row)| {
+            !open.contains(key) && !row.refused_the_guest() && row.guest == row.anonymous
+        })
+        .count();
+    println!(
+        "live guest: {} routes; the guest got past the guards of {} listed routes, was refused \
+         as a guest on {} that take a session, and its token made no difference on {}",
+        rows.len(),
+        reached,
+        refused,
+        ignored
+    );
+
+    let found = live_guest_offenders(&rows);
+    assert!(
+        found.is_empty(),
+        "live guest: {} of {} routes answered against the allowlist:\n{}",
+        found.len(),
+        rows.len(),
+        found.join("\n")
+    );
+    assert!(
+        rows.len() >= ROUTES_FLOOR,
+        "live guest: only {} routes walked",
+        rows.len()
+    );
+    assert_eq!(
+        reached,
+        OPEN_TO_GUESTS.len(),
+        "live guest: the guest got past the guards of {} routes, and {} are listed",
+        reached,
+        OPEN_TO_GUESTS.len()
+    );
+    assert!(
+        refused >= REFUSED_FLOOR - OPEN_TO_GUESTS.len(),
+        "live guest: only {} routes answered 401 without credentials and a guest refusal to \
+         the guest",
+        refused
+    );
+
+    // The listed routes, asked for what the guest really has
+    let requests = own_requests(
+        &server.id,
+        channel.id(),
+        &message,
+        &role.id,
+        &walker_user.id,
+    );
+    for (index, own) in requests.iter().enumerate() {
+        assert!(
+            open.contains(&shape(own.method, own.template)),
+            "{} {}: not a row of OPEN_TO_GUESTS",
+            own.method,
+            own.template
+        );
+
+        // 10.66.0.1 onwards
+        let address = Ipv4Addr::from(0x0A42_0001 + index as u32);
+        let session = fresh_session(&harness, &walker).await;
+        let answer = send_body(
+            &harness,
+            &own.probe(),
+            address,
+            Some(&session.token),
+            own.body,
+        )
+        .await;
+        assert!(
+            (200..300).contains(&answer.status),
+            "{} {}: the guest asked for {} and got {:?}",
+            own.method,
+            own.template,
+            own.path,
+            answer
+        );
+    }
+
+    // The walker was never sent to a route that removes its caller with
+    // ids of its own, and nothing else may have removed it
+    let still = db.fetch_user(&walker_user.id).await.expect("the walker");
+    assert!(
+        still.is_guest() && !still.guest_expired(),
+        "the walker is no longer a live guest after the walk"
+    );
+    db.fetch_member(&server.id, &walker_user.id)
+        .await
+        .expect("the walker is still a member of its server");
+
+    // The two routes that remove their caller, each as a guest of its own:
+    // the route answers a success, and the token is dead afterwards
+    let removing = [
+        Own::new(
+            Method::Post,
+            "/auth/session/logout",
+            "/auth/session/logout".to_string(),
+        ),
+        Own::new(
+            Method::Delete,
+            "/servers/<target>",
+            format!("/servers/{}", server.id),
+        ),
+    ];
+    assert_eq!(removing.len(), REMOVES_CALLER.len());
+    for (index, own) in removing.iter().enumerate() {
+        assert!(
+            REMOVES_CALLER
+                .iter()
+                .any(|(method, path)| *method == own.method && *path == own.template),
+            "{} {}: not a row of REMOVES_CALLER",
+            own.method,
+            own.template
+        );
+
+        // 10.67.0.1 onwards, two addresses per route
+        let address = 0x0A43_0001 + 2 * index as u32;
+        let session = another_guest(&harness, &server, &mut made).await;
+        let answer = send(
+            &harness,
+            &own.probe(),
+            Ipv4Addr::from(address),
+            Some(&session.token),
+        )
+        .await;
+        assert!(
+            (200..300).contains(&answer.status),
+            "{} {}: a guest of its own got {:?}",
+            own.method,
+            own.template,
+            answer
+        );
+
+        let after = send(
+            &harness,
+            &Probe::named(Method::Get, "/users/@me"),
+            Ipv4Addr::from(address + 1),
+            Some(&session.token),
+        )
+        .await;
+        assert_eq!(
+            after.status, 401,
+            "{} {}: the guest's token still got {:?} afterwards",
+            own.method, own.template, after
+        );
+    }
+    db.fetch_server(&server.id)
+        .await
+        .expect("a guest that leaves does not delete the server");
+
+    // No guest made here is in the Welcome server, whatever it was sent to
+    assert!(
+        made.len() >= 1 + 2 * REMOVES_CALLER.len(),
+        "only {} guests were made",
+        made.len()
+    );
+    db.fetch_server(&welcome_id)
+        .await
+        .expect("the Welcome server is still there");
+    for guest in &made {
+        assert!(
+            db.fetch_member(&welcome_id, guest).await.is_err(),
+            "guest {} is a member of the Welcome server",
+            guest
+        );
+    }
+}
+
+#[test]
+fn the_open_routes_are_the_files_the_scan_lists() {
+    // By route here, by file there: the same allowlist
+    let walked: BTreeSet<&str> = OPEN_TO_GUESTS.iter().map(|(_, _, file)| *file).collect();
+    let scanned: BTreeSet<&str> = GUEST_ROUTES.iter().map(|(file, _)| *file).collect();
+    assert_eq!(
+        walked, scanned,
+        "OPEN_TO_GUESTS (left) and GUEST_ROUTES (right) list different route files"
+    );
+
+    // No route listed twice, under whatever names its segments have
+    let open = open_shapes();
+    assert_eq!(
+        open.len(),
+        OPEN_TO_GUESTS.len(),
+        "OPEN_TO_GUESTS lists a route twice"
+    );
+
+    // Only an open route can remove the guest that calls it, and a route
+    // is not both open and named as closed
+    for (method, path) in REMOVES_CALLER {
+        assert!(
+            open.contains(&shape(*method, path)),
+            "{} {}: in REMOVES_CALLER and not in OPEN_TO_GUESTS",
+            method,
+            path
+        );
+    }
+    for (method, path, why) in CLOSED_TO_GUESTS {
+        assert!(
+            !open.contains(&shape(*method, path)),
+            "{} {}: in both OPEN_TO_GUESTS and CLOSED_TO_GUESTS",
+            method,
+            path
+        );
+        assert!(!why.trim().is_empty(), "{} {}: no reason", method, path);
+    }
+
+    // The two routes of `channels/poll_fetch.rs`: one open, one named closed
+    let bulk = shape(Method::Post, "/channels/<target>/polls/fetch");
+    assert!(open.contains(&shape(Method::Get, "/channels/<a>/polls/<b>")));
+    assert!(CLOSED_TO_GUESTS
+        .iter()
+        .any(|(method, path, _)| shape(*method, path) == bulk));
+}
+
+#[test]
+fn a_route_key_ignores_segment_names_and_stray_slashes() {
+    assert_eq!(
+        shape(Method::Get, "/servers/<server_id>/members/<member_id>"),
+        "GET /servers/<>/members/<>"
+    );
+    assert_eq!(
+        shape(Method::Get, "/servers/<target>/members/<member>"),
+        shape(Method::Get, "/servers/<server_id>/members/<member_id>")
+    );
+    assert_eq!(shape(Method::Post, "/auth/guest/"), "POST /auth/guest");
+    assert_eq!(shape(Method::Post, "//auth//guest"), "POST /auth/guest");
+    assert_eq!(shape(Method::Get, "/"), "GET ");
+
+    // The method and the fixed segments still tell routes apart
+    assert_ne!(
+        shape(Method::Get, "/channels/<target>/polls/<poll_id>"),
+        shape(Method::Post, "/channels/<target>/polls/<poll_id>")
+    );
+    assert_ne!(
+        shape(Method::Post, "/channels/<target>/polls/fetch"),
+        shape(Method::Post, "/channels/<target>/polls/<poll_id>")
+    );
+}
+
+#[test]
+fn the_live_guest_rule_tells_an_open_route_from_a_closed_one() {
+    fn answer(status: u16, kind: &str) -> Answer {
+        Answer {
+            status,
+            kind: kind.to_string(),
+        }
+    }
+    fn row(anonymous: Answer, guest: Answer) -> Row {
+        Row {
+            label: "GET /somewhere".to_string(),
+            anonymous,
+            guest,
+            ordinary: None,
+        }
+    }
+
+    // An open route: whatever the route itself answers, a refusal of its
+    // own included
+    for guest in [
+        answer(200, ""),
+        answer(204, ""),
+        answer(404, "NotFound"),
+        answer(422, ""),
+        answer(400, "FailedValidation"),
+        answer(403, "MissingPermission"),
+    ] {
+        let probed = row(answer(401, ""), guest);
+        assert_eq!(live_guest_problem(&probed, true), None, "{:?}", probed);
+    }
+    let answers_for_itself = row(answer(401, "InvalidSession"), answer(200, ""));
+    assert_eq!(live_guest_problem(&answers_for_itself, true), None);
+
+    // An open route that did not let the guest in, or failed
+    for guest in [
+        answer(403, "GuestNotAllowed"),
+        answer(403, "GuestsDisabled"),
+        answer(401, ""),
+        answer(401, "InvalidSession"),
+        answer(500, "InternalError"),
+        answer(429, ""),
+    ] {
+        let probed = row(answer(401, ""), guest);
+        assert!(live_guest_problem(&probed, true).is_some(), "{:?}", probed);
+    }
+    // A row for a route that takes no session
+    assert!(live_guest_problem(&row(answer(200, ""), answer(200, "")), true).is_some());
+
+    // Any other route: refused as a guest, or the token made no difference
+    for passing in [
+        row(answer(401, ""), answer(403, "GuestNotAllowed")),
+        row(answer(200, ""), answer(200, "")),
+        row(answer(404, "NotFound"), answer(404, "NotFound")),
+        row(answer(422, ""), answer(422, "")),
+        row(answer(401, ""), answer(401, "")),
+    ] {
+        assert_eq!(live_guest_problem(&passing, false), None, "{:?}", passing);
+    }
+    for failing in [
+        // Let in
+        row(answer(401, ""), answer(200, "")),
+        row(answer(401, ""), answer(204, "")),
+        // Past the guard, to a route that then found nothing or refused
+        row(answer(401, ""), answer(404, "NotFound")),
+        row(answer(401, ""), answer(403, "MissingPermission")),
+        row(answer(401, ""), answer(422, "")),
+        // A 403 that names no guest refusal
+        row(answer(401, ""), answer(403, "")),
+        // A failure only the guest got
+        row(answer(401, ""), answer(500, "InternalError")),
+        // A different answer on a route without a session guard
+        row(answer(200, ""), answer(404, "NotFound")),
+        // Rate limited, whoever it was
+        row(answer(429, ""), answer(429, "")),
+        row(answer(401, ""), answer(429, "")),
+    ] {
+        assert!(
+            live_guest_problem(&failing, false).is_some(),
+            "{:?}",
+            failing
+        );
+    }
+
+    // The tables are checked against what was walked
+    let walked = |skip: Option<&str>| -> Vec<(String, Row)> {
+        let mut rows: Vec<(String, Row)> = OPEN_TO_GUESTS
+            .iter()
+            .map(|(method, path, _)| {
+                (
+                    shape(*method, path),
+                    row(answer(401, ""), answer(404, "NotFound")),
+                )
+            })
+            .collect();
+        rows.extend(CLOSED_TO_GUESTS.iter().map(|(method, path, _)| {
+            (
+                shape(*method, path),
+                row(answer(401, ""), answer(403, "GuestNotAllowed")),
+            )
+        }));
+        rows.retain(|(key, _)| Some(key.as_str()) != skip);
+        rows
+    };
+    let clean = live_guest_offenders(&walked(None));
+    assert!(clean.is_empty(), "{:#?}", clean);
+
+    // A listed route that is not mounted, and one mounted twice
+    let unmounted = live_guest_offenders(&walked(Some("GET /users/@me")));
+    assert_eq!(unmounted.len(), 1, "{:#?}", unmounted);
+    assert!(
+        unmounted[0].contains("0 mounted routes"),
+        "{:#?}",
+        unmounted
+    );
+    let mut twice = walked(None);
+    twice.push((
+        "GET /users/@me".to_string(),
+        row(answer(401, ""), answer(200, "")),
+    ));
+    let found = live_guest_offenders(&twice);
+    assert_eq!(found.len(), 1, "{:#?}", found);
+    assert!(found[0].contains("2 mounted routes"), "{:#?}", found);
+
+    // A route named as closed that is gone, and one that let the guest in
+    let gone = live_guest_offenders(&walked(Some("POST /channels/<>/join_call")));
+    assert_eq!(gone.len(), 1, "{:#?}", gone);
+    assert!(gone[0].contains("CLOSED_TO_GUESTS row"), "{:#?}", gone);
+    let mut opened = walked(Some("POST /channels/<>/polls/fetch"));
+    opened.push((
+        "POST /channels/<>/polls/fetch".to_string(),
+        row(answer(401, ""), answer(404, "NotFound")),
+    ));
+    let found = live_guest_offenders(&opened);
+    // Once by the rule for a route that is not listed, once by name
+    assert_eq!(found.len(), 2, "{:#?}", found);
+    assert!(
+        found
+            .iter()
+            .any(|problem| problem.contains("must stay closed to guests")),
+        "{:#?}",
+        found
     );
 }

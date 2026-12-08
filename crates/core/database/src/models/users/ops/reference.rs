@@ -551,13 +551,16 @@ impl AbstractUsers for ReferenceDb {
     async fn claim_guest_purge(
         &self,
         user_id: &str,
+        server_id: Option<&str>,
         now: Timestamp,
         cause: &str,
         actor: Option<&str>,
     ) -> Result<Option<User>> {
         let mut users = self.users.lock().await;
         match users.get_mut(user_id) {
-            Some(user) if guest_purge_claimable(user, now) => {
+            Some(user)
+                if guest_purge_claimable(user, now) && in_purge_scope(user, server_id) =>
+            {
                 claim_guest_purge_on(user, now, cause, actor);
                 Ok(Some(user.clone()))
             }
@@ -708,6 +711,27 @@ impl AbstractUsers for ReferenceDb {
         }
     }
 
+    /// Finish an upgrade from under a held purge claim: checked and written
+    /// under the one lock
+    async fn finish_guest_upgrade_claimed(
+        &self,
+        user_id: &str,
+        claimed_at: Timestamp,
+        at: Timestamp,
+    ) -> Result<bool> {
+        let mut users = self.users.lock().await;
+        match users.get_mut(user_id) {
+            Some(user) if under_guest_purge_claim(user, claimed_at) => {
+                user.guest = None;
+                user.guest_purge = None;
+                user.guest_reacted.clear();
+                user.upgraded_at = Some(super::guest_stamp(at));
+                Ok(true)
+            }
+            _ => Ok(false),
+        }
+    }
+
     /// Fetch up to `limit` guests carrying the upgrade mark, oldest expiry
     /// first
     async fn fetch_guests_mid_upgrade(&self, limit: usize) -> Result<Vec<User>> {
@@ -780,6 +804,15 @@ fn guest_purge_claimable(user: &User, now: Timestamp) -> bool {
             .guest_purge
             .as_ref()
             .is_none_or(|purge| purge.claimed_at <= super::guest_purge_cutoff(now))
+}
+
+/// Whether a purge claim held to `server_id` reaches this row: a guest of
+/// that server, or any row when the claim names no server
+fn in_purge_scope(user: &User, server_id: Option<&str>) -> bool {
+    match server_id {
+        Some(server_id) => is_guest_of(user, server_id),
+        None => true,
+    }
 }
 
 /// Take the purge claim. A new claim records its cause and actor; a stale

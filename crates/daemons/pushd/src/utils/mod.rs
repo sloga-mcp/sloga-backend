@@ -11,9 +11,17 @@ pub use timed::{message_push_still_wanted, push_still_wanted};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use revolt_database::{
-    events::rabbit::DmCallPayload, iso8601_timestamp::Timestamp, WebPushSubscription,
+    events::rabbit::DmCallPayload, iso8601_timestamp::Timestamp, Session, WebPushSubscription,
 };
 use revolt_models::v0;
+
+/// Whether this session may be sent a push at all.
+///
+/// A guest session never is, whatever subscription it carries. Every loop that turns
+/// sessions into pushes asks this before it reads the subscription.
+pub fn session_takes_push(session: &Session) -> bool {
+    !session.guest
+}
 
 /// What a push is about, as far as a session's push preferences care
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -159,14 +167,14 @@ mod tests {
     use revolt_database::{
         events::rabbit::{DmCallPayload, CALL_REASON_ANSWERED_ELSEWHERE},
         iso8601_timestamp::{Duration, Timestamp},
-        WebPushSubscription,
+        Session, WebPushSubscription,
     };
     use revolt_models::v0;
     use serde_json::json;
 
     use super::{
-        call_push_ttl, message_push_class, now_unix, session_wants, session_wants_call,
-        CallPushTtl, PushClass,
+        call_push_ttl, message_push_class, now_unix, session_takes_push, session_wants,
+        session_wants_call, CallPushTtl, PushClass,
     };
 
     /// The three states a stored preference can be in
@@ -602,5 +610,135 @@ mod tests {
         // After 2023 and before 2286
         assert!(now > 1_700_000_000, "{now}");
         assert!(now < 10_000_000_000, "{now}");
+    }
+
+    /// A stored session of one user, with a subscription a push could go to
+    fn stored_session(id: &str, guest: bool) -> Session {
+        Session {
+            id: id.to_string(),
+            user_id: "01USER".to_string(),
+            token: format!("token-{id}"),
+            name: "a device".to_string(),
+            last_seen: Timestamp::UNIX_EPOCH,
+            origin: None,
+            subscription: Some(session(None, None)),
+            guest,
+        }
+    }
+
+    #[test]
+    fn a_guest_session_takes_no_push_and_any_other_session_does() {
+        assert!(session_takes_push(&stored_session("01DEVICE", false)));
+        assert!(!session_takes_push(&stored_session("01GUEST", true)));
+    }
+
+    /// The subscription makes no difference: a guest session that somehow holds one is
+    /// still skipped, and an ordinary session of the same user is still delivered to.
+    #[test]
+    fn a_guest_session_with_a_subscription_is_skipped_beside_a_normal_one() {
+        let sessions = vec![
+            stored_session("01GUEST", true),
+            stored_session("01DEVICE", false),
+        ];
+        assert!(sessions.iter().all(|session| {
+            session.subscription.is_some() && session.user_id == "01USER"
+        }));
+
+        let delivered: Vec<String> = sessions
+            .into_iter()
+            .filter(session_takes_push)
+            .map(|session| session.id)
+            .collect();
+
+        assert_eq!(delivered, vec!["01DEVICE".to_string()]);
+    }
+
+    /// A session stored before guests existed has no `guest` key and is not a guest
+    #[test]
+    fn a_stored_session_without_the_guest_key_takes_pushes() {
+        let stored: Session = serde_json::from_value(json!({
+            "_id": "01DEVICE",
+            "user_id": "01USER",
+            "token": "token",
+            "name": "a device",
+            "last_seen": "2026-09-23T00:00:00.000Z",
+            "subscription": { "endpoint": "fcm", "p256dh": "", "auth": "token" }
+        }))
+        .expect("a session");
+
+        assert!(session_takes_push(&stored));
+    }
+
+    /// The code above a file's tests, with all whitespace removed
+    fn shipping(source: &str) -> String {
+        source
+            .split("#[cfg(test)]")
+            .next()
+            .expect("the code above the tests")
+            .split_whitespace()
+            .collect()
+    }
+
+    /// The skip as it stands in a loop over sessions, right before the subscription is read
+    const LOOP_SKIP: &str = "forsessioninsessions{\
+                             if!session_takes_push(&session){continue;}\
+                             ifletSome(sub)=session.subscription{";
+
+    /// The same skip inside the badge consumer's filter
+    const FILTER_SKIP: &str = ".filter(|session|{\
+                               if!session_takes_push(session){returnfalse;}\
+                               ifletSome(sub)=&session.subscription{";
+
+    /// Every inbound consumer gets its sessions one of two ways. The lookup by
+    /// subscription leaves guest sessions out by itself. The plain lookup returns them,
+    /// so a consumer using it has to skip them before it reads a subscription. The
+    /// consumers cannot run here, so this is pinned on the source of every file in the
+    /// directory, a new one included.
+    #[test]
+    fn every_inbound_consumer_skips_guest_sessions_before_reading_a_subscription() {
+        let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/src/consumers/inbound");
+
+        let mut filtered_lookup = 0;
+        let mut skipping = 0;
+
+        for entry in std::fs::read_dir(dir).expect("the inbound consumers") {
+            let path = entry.expect("a directory entry").path();
+            let name = path.display().to_string();
+            if !name.ends_with(".rs") || name.ends_with("mod.rs") {
+                continue;
+            }
+
+            let source = shipping(&std::fs::read_to_string(&path).expect("a consumer"));
+
+            let plain = source.matches(".fetch_sessions(").count();
+            let reads = source.matches("session.subscription").count();
+            assert!(reads > 0, "{name}: reads no subscription");
+
+            if plain == 0 {
+                assert!(
+                    source.contains(".fetch_sessions_with_subscription("),
+                    "{name}: where do its sessions come from?"
+                );
+                filtered_lookup += 1;
+                continue;
+            }
+
+            assert_eq!(plain, 1, "{name}");
+            assert_eq!(source.matches("session_takes_push(").count(), 1, "{name}");
+
+            let skip = [LOOP_SKIP, FILTER_SKIP]
+                .iter()
+                .find_map(|pin| source.find(pin))
+                .unwrap_or_else(|| panic!("{name}: guest sessions are not skipped"));
+            let first_read = source.find("session.subscription").unwrap();
+
+            assert!(
+                source.find(".fetch_sessions(").unwrap() < skip && skip < first_read,
+                "{name}: the skip must come before any subscription is read"
+            );
+            skipping += 1;
+        }
+
+        assert_eq!((filtered_lookup, skipping), (4, 4));
     }
 }

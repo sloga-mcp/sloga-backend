@@ -1060,6 +1060,12 @@ impl User {
         target: &mut User,
         note: Option<String>,
     ) -> Result<()> {
+        // A guest has no friends, as either side. Said before the existing
+        // relationship is looked at, so it holds for accepting a request too
+        if self.is_guest() || target.is_guest() {
+            return Err(create_error!(GuestNotAllowed));
+        }
+
         match self.relationship_with(&target.id) {
             RelationshipStatus::User => Err(create_error!(NoEffect)),
             RelationshipStatus::Friend => Err(create_error!(AlreadyFriends)),
@@ -1135,6 +1141,12 @@ impl User {
 
     /// Block another user
     pub async fn block_user(&mut self, db: &Database, target: &mut User) -> Result<()> {
+        // A guest has no relationships: it blocks nobody and is blocked by
+        // nobody
+        if self.is_guest() || target.is_guest() {
+            return Err(create_error!(GuestNotAllowed));
+        }
+
         match self.relationship_with(&target.id) {
             RelationshipStatus::User | RelationshipStatus::Blocked => Err(create_error!(NoEffect)),
             RelationshipStatus::BlockedOther => {

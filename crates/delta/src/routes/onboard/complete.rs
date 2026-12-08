@@ -162,7 +162,7 @@ impl OnboardedUser {
     /// The welcome-server join runs only when `has_confirmed_email` is true
     /// (`Account::has_confirmed_email` of the account this user belongs to).
     /// An account without one joins once it confirms an email
-    /// (`email_add_finish`).
+    /// (`email_add_finish`). A guest is never joined, whatever is passed.
     pub(crate) async fn settle(self, db: &Database, has_confirmed_email: bool) -> User {
         let OnboardedUser { user, referral } = self;
 
@@ -178,10 +178,11 @@ impl OnboardedUser {
         }
 
         // Auto-join the configured welcome / landing-spot server, if one is set
-        // and the account has a confirmed email (no join without one).
+        // and the account has a confirmed email (no join without one). A guest
+        // never joins it; no route hands one in, and this does not rely on that.
         // Best-effort: onboarding must never fail because of this. We ignore a
         // missing/misconfigured server id, an existing membership, a ban, etc.
-        let welcome_server = if has_confirmed_email {
+        let welcome_server = if has_confirmed_email && !user.is_guest() {
             config().await.features.welcome_server
         } else {
             None
@@ -211,6 +212,9 @@ impl OnboardedUser {
 /// # Complete Onboarding
 ///
 /// This sets a new username, completes onboarding and allows a user to start using Sloga.
+///
+/// Closed to guests: `Session` refuses a guest's session, and `User` a
+/// guest's row behind any other session.
 #[openapi(tag = "Onboarding")]
 #[post("/complete", data = "<data>")]
 pub async fn complete(
@@ -616,5 +620,117 @@ mod test {
         harness.db.fetch_user(&account.id).await.expect("user");
         assert!(harness.db.fetch_server(&welcome_id).await.is_ok());
         assert!(!is_member(&harness, &welcome_id, &account.id).await);
+    }
+}
+
+#[cfg(test)]
+mod guest_test {
+    use super::welcome_fixtures::{is_member, new_welcome_id, store_server_as};
+    use super::OnboardedUser;
+    use crate::util::test::{guests_on_with, new_guest, TestHarness};
+    use rocket::http::{ContentType, Header, Status};
+    use serde_json::json;
+
+    /// Guest access on and `welcome_id` as the welcome server, then a
+    /// harness (nextest only: the override is per process)
+    async fn harness_with_guests_and_welcome(welcome_id: &str) -> TestHarness {
+        let welcome_id = welcome_id.to_string();
+        guests_on_with(move |settings| {
+            settings.features.welcome_server = Some(welcome_id);
+        })
+        .await;
+
+        TestHarness::new().await
+    }
+
+    async fn onboard(harness: &TestHarness, token: &str) -> Status {
+        harness
+            .client
+            .post("/onboard/complete")
+            .header(Header::new("x-session-token", token.to_string()))
+            .header(ContentType::JSON)
+            .body(json!({ "username": TestHarness::rand_string() }).to_string())
+            .dispatch()
+            .await
+            .status()
+    }
+
+    #[test]
+    fn a_guest_cannot_complete_onboarding() {
+        crate::util::test::rt().block_on(a_guest_cannot_complete_onboarding_case())
+    }
+
+    /// A guest is refused onboarding: its user is left as it was and it is
+    /// not in the welcome server afterwards.
+    ///
+    /// Control, same config: a new ordinary account onboards and joins it.
+    async fn a_guest_cannot_complete_onboarding_case() {
+        let welcome_id = new_welcome_id();
+        let harness = harness_with_guests_and_welcome(&welcome_id).await;
+        let (_, _, owner) = harness.new_user().await;
+        store_server_as(&harness, &owner, &welcome_id, false).await;
+        let (server, _) = harness.new_server(&owner).await;
+        let (guest, session) = new_guest(&harness.db, &server).await;
+
+        assert_eq!(onboard(&harness, &session.token).await, Status::Forbidden);
+
+        let stored = harness.db.fetch_user(&guest.id).await.expect("the guest");
+        assert_eq!(stored.username, guest.username);
+        assert!(stored.is_guest());
+        assert!(!is_member(&harness, &welcome_id, &guest.id).await);
+        assert!(is_member(&harness, &server.id, &guest.id).await);
+
+        let id = ulid::Ulid::new().to_string();
+        let (_, pending) = harness.account_from_user(id.clone()).await;
+        assert_eq!(onboard(&harness, &pending.token).await, Status::Ok);
+        assert!(is_member(&harness, &welcome_id, &id).await);
+    }
+
+    #[test]
+    fn settling_a_guest_never_joins_the_welcome_server() {
+        crate::util::test::rt().block_on(settling_a_guest_never_joins_the_welcome_server_case())
+    }
+
+    /// The follow-up writes handed a guest, with "has a confirmed email"
+    /// claimed, leave the guest out of the welcome server. (`Member::create`
+    /// refuses it as well; the text pin below holds the check made here.)
+    async fn settling_a_guest_never_joins_the_welcome_server_case() {
+        let welcome_id = new_welcome_id();
+        let harness = harness_with_guests_and_welcome(&welcome_id).await;
+        let (_, _, owner) = harness.new_user().await;
+        store_server_as(&harness, &owner, &welcome_id, false).await;
+        let (server, _) = harness.new_server(&owner).await;
+        let (guest, _) = new_guest(&harness.db, &server).await;
+
+        let settled = OnboardedUser {
+            user: guest.clone(),
+            referral: None,
+        }
+        .settle(&harness.db, true)
+        .await;
+
+        assert_eq!(settled.id, guest.id);
+        assert!(!is_member(&harness, &welcome_id, &guest.id).await);
+    }
+
+    /// `settle` skips the welcome join for a guest before it reads the
+    /// config or fetches the server. Pinned on the source because the join
+    /// itself refuses a guest too, so no test can tell the two apart.
+    #[test]
+    fn the_welcome_join_is_skipped_for_a_guest() {
+        const SOURCE: &str = include_str!("complete.rs");
+        let start = SOURCE
+            .find("pub(crate) async fn settle(")
+            .expect("`settle`");
+        let end = start
+            + SOURCE[start..]
+                .find("pub async fn complete(")
+                .expect("the route");
+        let body = &SOURCE[start..end];
+
+        assert!(
+            body.contains("let welcome_server = if has_confirmed_email && !user.is_guest()"),
+            "`settle` must skip the welcome server for a guest"
+        );
     }
 }

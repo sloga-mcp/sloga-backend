@@ -251,12 +251,19 @@ pub trait AbstractUsers: Sync + Send {
     /// and deleted count and only gets the new stamp. Either way the
     /// guest's expiry is lowered to `now`.
     ///
+    /// With `server_id` the claim also applies only to a guest of that
+    /// server, as part of the same atomic write: for a guest of any other
+    /// server nothing is written and `None` is returned. Every removal a
+    /// server asks for passes its own id here. `None` is for the guest
+    /// acting on itself.
+    ///
     /// Returns the claimed user. Its `guest_purge.claimed_at` (`now` in
     /// whole milliseconds) is the fence for `add_guest_purge_progress` and
     /// `delete_guest_user`.
     async fn claim_guest_purge(
         &self,
         user_id: &str,
+        server_id: Option<&str>,
         now: Timestamp,
         cause: &str,
         actor: Option<&str>,
@@ -323,6 +330,17 @@ pub trait AbstractUsers: Sync + Send {
     /// Applies only where the upgrade mark is set: removes the guest details
     /// (and the guest-only bookkeeping) and records `at` as `upgraded_at`.
     async fn finish_guest_upgrade(&self, user_id: &str, at: Timestamp) -> Result<bool>;
+
+    /// Finish an upgrade from under a held purge claim: the row is a guest that is
+    /// NOT mid-upgrade and whose `guest_purge.claimed_at` is this runner's stamp.
+    /// Same write as `finish_guest_upgrade` (drop `guest`, stamp `upgraded_at`,
+    /// drop `guest_purge` and `guest_reacted`). Returns whether it applied.
+    async fn finish_guest_upgrade_claimed(
+        &self,
+        user_id: &str,
+        claimed_at: Timestamp,
+        at: Timestamp,
+    ) -> Result<bool>;
 
     /// Fetch up to `limit` guests carrying the upgrade mark, oldest expiry
     /// first
@@ -899,7 +917,7 @@ mod tests {
 
             for refused in [&ordinary.id, &parked.id, &Ulid::new().to_string()] {
                 assert!(db
-                    .claim_guest_purge(refused, now, "kicked", Some(MODERATOR))
+                    .claim_guest_purge(refused, None, now, "kicked", Some(MODERATOR))
                     .await
                     .unwrap()
                     .is_none());
@@ -911,7 +929,7 @@ mod tests {
             let guest = live_guest();
             db.insert_user(&guest).await.unwrap();
             let claimed = db
-                .claim_guest_purge(&guest.id, now, "kicked", Some(MODERATOR))
+                .claim_guest_purge(&guest.id, None, now, "kicked", Some(MODERATOR))
                 .await
                 .unwrap()
                 .expect("a live guest is claimable");
@@ -934,7 +952,7 @@ mod tests {
 
             // While the claim is fresh nobody else gets it
             assert!(db
-                .claim_guest_purge(&guest.id, from_now(Duration::minutes(1)), "left", None)
+                .claim_guest_purge(&guest.id, None, from_now(Duration::minutes(1)), "left", None)
                 .await
                 .unwrap()
                 .is_none());
@@ -945,7 +963,7 @@ mod tests {
             let lapsed_at = quiet.guest.as_ref().unwrap().expires_at;
             db.insert_user(&quiet).await.unwrap();
             let claimed = db
-                .claim_guest_purge(&quiet.id, now, "left", None)
+                .claim_guest_purge(&quiet.id, None, now, "left", None)
                 .await
                 .unwrap()
                 .expect("an expired guest is claimable");
@@ -957,6 +975,85 @@ mod tests {
                 lapsed_at,
                 "the claim raised an expiry that was already in the past"
             );
+        });
+    }
+
+    /// A purge claim held to a server takes a guest of that server only,
+    /// unclaimed or under a stale claim, and writes nothing on anyone else
+    #[tokio::test]
+    async fn claim_guest_purge_for_a_server_takes_only_its_guests() {
+        database_test!(|db| async move {
+            let now = from_now(Duration::ZERO);
+            let (stale_at, _) = stale_and_fresh_stamps();
+
+            let unclaimed = live_guest();
+            let stale = User {
+                guest_purge: Some(purge_claim(stale_at)),
+                ..lapsed_guest()
+            };
+            let ordinary = ordinary_user();
+            for user in [&unclaimed, &stale, &ordinary] {
+                db.insert_user(user).await.unwrap();
+            }
+
+            // Another server, no server at all, and an id that is no server
+            for id in [&unclaimed.id, &stale.id, &ordinary.id] {
+                let before = db.fetch_user(id).await.unwrap();
+                for server in [GUEST_ELSEWHERE, "", MODERATOR] {
+                    assert!(
+                        db.claim_guest_purge(id, Some(server), now, "banned", Some(MODERATOR))
+                            .await
+                            .unwrap()
+                            .is_none(),
+                        "a claim for server {server:?} took a row that is not its guest"
+                    );
+                }
+                assert_eq!(
+                    db.fetch_user(id).await.unwrap(),
+                    before,
+                    "a refused claim wrote to the row"
+                );
+            }
+
+            // Its own server claims it
+            let claimed = db
+                .claim_guest_purge(&unclaimed.id, Some(GUEST_HOME), now, "banned", Some(MODERATOR))
+                .await
+                .unwrap()
+                .expect("a guest of the server is claimable");
+            assert_eq!(
+                claimed.guest_purge,
+                Some(GuestPurge {
+                    claimed_at: now,
+                    cause: "banned".to_string(),
+                    actor: Some(MODERATOR.to_string()),
+                    deleted: 0,
+                })
+            );
+            assert_eq!(claimed.guest.as_ref().unwrap().expires_at, now);
+            assert_eq!(db.fetch_user(&unclaimed.id).await.unwrap(), claimed);
+
+            // A stale claim is taken over by its own server and keeps its record
+            let retaken = db
+                .claim_guest_purge(&stale.id, Some(GUEST_HOME), now, "kicked", None)
+                .await
+                .unwrap()
+                .expect("a stale claim is claimable again");
+            assert_eq!(
+                retaken.guest_purge,
+                Some(GuestPurge {
+                    claimed_at: now,
+                    ..purge_claim(stale_at)
+                })
+            );
+
+            // An ordinary account is no server's guest
+            assert!(db
+                .claim_guest_purge(&ordinary.id, Some(GUEST_HOME), now, "banned", None)
+                .await
+                .unwrap()
+                .is_none());
+            assert_eq!(db.fetch_user(&ordinary.id).await.unwrap().guest_purge, None);
         });
     }
 
@@ -1000,7 +1097,7 @@ mod tests {
 
             for id in &fresh_ids {
                 assert!(
-                    db.claim_guest_purge(id, now, "expired", None)
+                    db.claim_guest_purge(id, None, now, "expired", None)
                         .await
                         .unwrap()
                         .is_none(),
@@ -1018,7 +1115,7 @@ mod tests {
                 ..purge_claim(stale_at)
             };
             let by_id = db
-                .claim_guest_purge(&stale_ids[0], now, "expired", None)
+                .claim_guest_purge(&stale_ids[0], None, now, "expired", None)
                 .await
                 .unwrap()
                 .expect("a stale claim is claimable again");
@@ -1032,7 +1129,7 @@ mod tests {
                 assert_eq!(db.fetch_user(id).await.unwrap().guest_purge, Some(kept.clone()));
                 // The new stamp starts a new lease
                 assert!(db
-                    .claim_guest_purge(id, now, "expired", None)
+                    .claim_guest_purge(id, None, now, "expired", None)
                     .await
                     .unwrap()
                     .is_none());
@@ -1169,7 +1266,7 @@ mod tests {
             db.insert_user(&guest).await.unwrap();
 
             let stamp = db
-                .claim_guest_purge(&guest.id, now, "left", None)
+                .claim_guest_purge(&guest.id, None, now, "left", None)
                 .await
                 .unwrap()
                 .expect("claimed")
@@ -1219,7 +1316,7 @@ mod tests {
                 .await
                 .unwrap());
             assert!(db
-                .claim_guest_purge(&lost.id, now, "expired", None)
+                .claim_guest_purge(&lost.id, None, now, "expired", None)
                 .await
                 .unwrap()
                 .is_some());
@@ -1299,11 +1396,11 @@ mod tests {
                 let (upgraded, purged) = if round % 2 == 0 {
                     tokio::join!(
                         db.claim_guest_upgrade(&guest.id, now),
-                        db.claim_guest_purge(&guest.id, now, "kicked", None)
+                        db.claim_guest_purge(&guest.id, None, now, "kicked", None)
                     )
                 } else {
                     let (purged, upgraded) = tokio::join!(
-                        db.claim_guest_purge(&guest.id, now, "kicked", None),
+                        db.claim_guest_purge(&guest.id, None, now, "kicked", None),
                         db.claim_guest_upgrade(&guest.id, now)
                     );
                     (upgraded, purged)
@@ -1335,7 +1432,8 @@ mod tests {
 
                 let guest = live_guest();
                 db.insert_user(&guest).await.unwrap();
-                let claims = (0..4).map(|_| db.claim_guest_purge(&guest.id, now, "kicked", None));
+                let claims =
+                    (0..4).map(|_| db.claim_guest_purge(&guest.id, None, now, "kicked", None));
                 let won = futures::future::join_all(claims)
                     .await
                     .into_iter()
@@ -1463,6 +1561,117 @@ mod tests {
         });
     }
 
+    /// Under the purge claim that is on the row, a guest that is not being
+    /// upgraded becomes an ordinary upgraded user, and the purge that held
+    /// the claim can no longer delete it. Any other stamp or state is refused.
+    #[tokio::test]
+    async fn finish_guest_upgrade_claimed_needs_the_held_claim() {
+        database_test!(|db| async move {
+            let now = from_now(Duration::ZERO);
+
+            let guest = live_guest();
+            db.insert_user(&guest).await.unwrap();
+            assert!(db.record_guest_reaction(&guest.id, "m1", 5).await.unwrap());
+            let stamp = db
+                .claim_guest_purge(&guest.id, None, now, "expired", None)
+                .await
+                .unwrap()
+                .expect("claimed")
+                .guest_purge
+                .expect("the claim is on the row")
+                .claimed_at;
+            assert!(db
+                .add_guest_purge_progress(&guest.id, stamp, 3)
+                .await
+                .unwrap());
+            let other = stamp + Duration::milliseconds(1);
+            let at = from_now(Duration::seconds(5));
+
+            // A guest nobody claimed
+            let unclaimed = live_guest();
+            // A guest being upgraded that carries the same claim
+            let mut parked = User {
+                guest_purge: Some(purge_claim(stamp)),
+                ..live_guest()
+            };
+            parked.guest.as_mut().unwrap().upgrading = Some(stamp);
+            // An ordinary user carrying a claim it should never have
+            let ordinary = User {
+                guest_purge: Some(purge_claim(stamp)),
+                ..ordinary_user()
+            };
+            for user in [&unclaimed, &parked, &ordinary] {
+                db.insert_user(user).await.unwrap();
+            }
+
+            let unknown = Ulid::new().to_string();
+            for id in [&unclaimed.id, &parked.id, &ordinary.id, &unknown] {
+                assert!(
+                    !db.finish_guest_upgrade_claimed(id, stamp, at).await.unwrap(),
+                    "{id} was upgraded"
+                );
+            }
+            assert_eq!(
+                db.fetch_user(&unclaimed.id).await.unwrap().guest,
+                unclaimed.guest
+            );
+            assert_eq!(db.fetch_user(&unclaimed.id).await.unwrap().upgraded_at, None);
+            let still_parked = db.fetch_user(&parked.id).await.unwrap();
+            assert_eq!(still_parked.guest, parked.guest);
+            assert_eq!(still_parked.upgraded_at, None);
+            assert!(still_parked.guest_purge.is_some());
+            let still_ordinary = db.fetch_user(&ordinary.id).await.unwrap();
+            assert_eq!(still_ordinary.upgraded_at, None);
+            assert!(still_ordinary.guest_purge.is_some());
+
+            // Another runner's stamp, and the strict finish, leave the guest alone
+            assert!(!db
+                .finish_guest_upgrade_claimed(&guest.id, other, at)
+                .await
+                .unwrap());
+            assert!(!db.finish_guest_upgrade(&guest.id, at).await.unwrap());
+            let held = db.fetch_user(&guest.id).await.unwrap();
+            assert!(held.is_guest(), "a wrong claim stamp upgraded the guest");
+            assert_eq!(held.upgraded_at, None);
+            assert_eq!(held.guest_purge.map(|purge| purge.deleted), Some(3));
+
+            // The held claim
+            assert!(db
+                .finish_guest_upgrade_claimed(&guest.id, stamp, at)
+                .await
+                .unwrap());
+            let finished = db.fetch_user(&guest.id).await.unwrap();
+            assert!(!finished.is_guest());
+            assert_eq!(finished.guest, None);
+            assert_eq!(finished.upgraded_at, Some(at));
+            assert_eq!(finished.guest_purge, None);
+            assert!(
+                finished.guest_reacted.is_empty(),
+                "the guest-only reaction list outlived the upgrade"
+            );
+            assert_eq!(finished.username, guest.username);
+
+            // The purge that held the claim has nothing left to act on
+            assert!(!db.delete_guest_user(&guest.id, stamp).await.unwrap());
+            assert!(!db
+                .add_guest_purge_progress(&guest.id, stamp, 1)
+                .await
+                .unwrap());
+            assert!(db
+                .claim_guest_purge(&guest.id, None, from_now(Duration::hours(1)), "kicked", None)
+                .await
+                .unwrap()
+                .is_none());
+            assert!(!db
+                .finish_guest_upgrade_claimed(&guest.id, stamp, now)
+                .await
+                .unwrap());
+            let after = db.fetch_user(&guest.id).await.unwrap();
+            assert_eq!(after.upgraded_at, Some(at), "a second finish moved upgraded_at");
+            assert_eq!(after.guest_purge, None);
+        });
+    }
+
     /// The reaction list takes a message once, stops at the cap, still
     /// answers true for a message it already holds, and is closed to anyone
     /// who is not a guest or is being removed
@@ -1517,7 +1726,7 @@ mod tests {
             // Once a removal has claimed the guest nothing more is recorded
             assert!(db.record_guest_reaction(&removed.id, "m1", 2).await.unwrap());
             assert!(db
-                .claim_guest_purge(&removed.id, Timestamp::now_utc(), "kicked", None)
+                .claim_guest_purge(&removed.id, None, Timestamp::now_utc(), "kicked", None)
                 .await
                 .unwrap()
                 .is_some());
@@ -1775,7 +1984,7 @@ mod tests {
             assert!(!db.record_guest_reaction(&hollow.id, "m1", 5).await.unwrap());
             assert!(!db.claim_guest_upgrade(&hollow.id, now).await.unwrap());
             assert!(db
-                .claim_guest_purge(&hollow.id, from_now(Duration::hours(1)), "kicked", None)
+                .claim_guest_purge(&hollow.id, None, from_now(Duration::hours(1)), "kicked", None)
                 .await
                 .unwrap()
                 .is_none());

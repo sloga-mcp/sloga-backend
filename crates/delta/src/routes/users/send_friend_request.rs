@@ -61,6 +61,11 @@ pub async fn send_friend_request(
             return Err(create_error!(IsBot));
         }
 
+        // A guest has no friends, as either side
+        if user.is_guest() || target.is_guest() {
+            return Err(create_error!(GuestNotAllowed));
+        }
+
         // A note is text a stranger reads. A new account without a confirmed
         // email may only attach one for someone it shares a server or group
         // with; the request itself still goes without it. Only a new request
@@ -557,5 +562,97 @@ mod tests {
         assert_eq!(relation.note.as_deref(), Some(NOTE));
         let outgoing = relationship(&harness, &sender, &stranger).await;
         assert!(matches!(outgoing.status, RelationshipStatus::Outgoing));
+    }
+
+    // ---- a guest has no friends, as either side ----------------------------
+
+    /// `user` with the guest mark on its row, as stored. The refusals read
+    /// nothing but that mark, so no guest has to be created and guest access
+    /// can stay switched off, as it ships.
+    async fn marked_as_guest(harness: &TestHarness, mut user: User) -> User {
+        user.update(
+            &harness.db,
+            revolt_database::PartialUser {
+                guest: Some(revolt_database::GuestInfo {
+                    expires_at: iso8601_timestamp::Timestamp::now_utc()
+                        .checked_add(iso8601_timestamp::Duration::hours(1))
+                        .expect("an hour from now"),
+                    server: ulid::Ulid::new().to_string(),
+                    upgrading: None,
+                }),
+                ..Default::default()
+            },
+            vec![],
+        )
+        .await
+        .expect("the guest mark on the user");
+
+        let stored = harness.db.fetch_user(&user.id).await.expect("`User`");
+        assert!(stored.is_guest(), "the guest mark must be stored");
+        stored
+    }
+
+    /// Whether `result` is the `GuestNotAllowed` refusal
+    fn is_guest_refusal<T>(result: revolt_result::Result<T>) -> bool {
+        matches!(
+            result,
+            Err(error) if matches!(error.error_type, revolt_result::ErrorType::GuestNotAllowed)
+        )
+    }
+
+    #[test]
+    fn a_friend_request_to_or_from_a_guest_is_refused() {
+        crate::util::test::rt().block_on(a_friend_request_to_or_from_a_guest_is_refused_case())
+    }
+
+    /// Fails if: a request to a guest is answered with anything but 403
+    /// `GuestNotAllowed`, or reaches the guest; or a request from an account
+    /// that carries the guest mark gets through, over HTTP (the guard, 403)
+    /// or through the route itself, called as Rocket calls it for a caller
+    /// no guard stopped (`GuestNotAllowed`). Control: the same sender's
+    /// request to an ordinary account lands.
+    async fn a_friend_request_to_or_from_a_guest_is_refused_case() {
+        let harness = TestHarness::new().await;
+        let (_, session, user) = harness.new_user().await;
+        let (_, _, target) = harness.new_user().await;
+        let (_, guest_session, to_mark) = harness.new_user().await;
+        let guest = marked_as_guest(&harness, to_mark).await;
+
+        // To a guest.
+        let (status, body) = request(&harness, &session, &guest, None).await;
+        assert_eq!(status, Status::Forbidden, "{body}");
+        assert_eq!(body["type"], "GuestNotAllowed", "{body}");
+        assert!(
+            incoming_from(&harness, &guest, &user).await.is_none(),
+            "a refused request must not reach the guest"
+        );
+
+        // From a guest: the guard, then the route itself.
+        let (status, body) = request(&harness, &guest_session, &target, None).await;
+        assert_eq!(status, Status::Forbidden, "{body}");
+        let refused = super::send_friend_request(
+            rocket::State::from(&harness.db),
+            rocket::State::from(&harness.amqp),
+            guest.clone(),
+            rocket::serde::json::Json(v0::DataSendFriendRequest {
+                username: format!("{}#{}", target.username, target.discriminator),
+                note: None,
+            }),
+        )
+        .await;
+        assert!(
+            is_guest_refusal(refused),
+            "the route itself must refuse a guest sender"
+        );
+        assert!(
+            incoming_from(&harness, &target, &guest).await.is_none(),
+            "a refused request must not reach its target"
+        );
+
+        // Control: an ordinary request.
+        let (status, body) = request(&harness, &session, &target, None).await;
+        assert_eq!(status, Status::Ok, "{body}");
+        let relation = relationship(&harness, &target, &user).await;
+        assert!(matches!(relation.status, RelationshipStatus::Incoming));
     }
 }

@@ -2,8 +2,9 @@ use std::collections::HashSet;
 
 use revolt_database::{
     util::{
-        audit_reason::AuditLogReason, noemail_guard::is_welcome_server,
-        permissions::DatabasePermissionQuery, reference::Reference,
+        audit_reason::AuditLogReason, guest_teardown::remove_server_guests,
+        noemail_guard::is_welcome_server, permissions::DatabasePermissionQuery,
+        reference::Reference,
     },
     voice::{sync_afk_designation_change, VoiceClient},
     AuditLogAction, AuditLogChange, AuditLogDraft, AuditLogEntry, AuditValue, Database, File,
@@ -151,8 +152,10 @@ pub async fn edit(
     // two cases: while guest access is switched off for the whole deployment
     // (so no server builds up an opt-in that would go live the moment the
     // switch is flipped), and on the Welcome server, which never takes
-    // guests. Turning it OFF is always allowed.
-    if data.allow_guests == Some(true) {
+    // guests. Turning it OFF is always allowed, and so is sending `true` for
+    // a server that already has it on: that changes nothing, and a client
+    // that sends its whole form back must not be refused the other fields.
+    if data.allow_guests == Some(true) && !server.allow_guests {
         let config = revolt_config::config().await;
         if !config.features.guests.enabled {
             return Err(create_error!(GuestsDisabled));
@@ -161,6 +164,23 @@ pub async fn edit(
         if is_welcome_server(&server.id, config.features.welcome_server.as_deref()) {
             return Err(create_error!(GuestNotAllowed));
         }
+    }
+
+    // The guest voice channel: the voice channel a guest of this server is
+    // taken to when it arrives. It needs `ManageServer`, like the AFK
+    // channel (see `edit_authorization`). It may be set while guest access
+    // is switched off for the deployment, since nothing reads it then. It
+    // is never set and removed in one edit, and a new one must be a voice
+    // channel of this server that is not its AFK channel, judged against
+    // the AFK channel as this edit leaves it. The Welcome server never
+    // takes one. All of it before anything is written.
+    validate_guest_voice_edit(&data)?;
+    if let Some(guest_voice_channel) = &data.guest_voice_channel {
+        let server_as_edited = Server {
+            afk_channel_id: afk_channel_after_edit(server.afk_channel_id.as_deref(), &data),
+            ..server.clone()
+        };
+        Server::validate_guest_voice_channel(db, &server_as_edited, guest_voice_channel).await?;
     }
 
     // Changing categories requires manage channel
@@ -197,6 +217,7 @@ pub async fn edit(
         voice_region,
         afk_channel_id,
         afk_timeout,
+        guest_voice_channel,
         owner,
         mut remove,
     } = data;
@@ -218,6 +239,20 @@ pub async fn edit(
         && !remove.contains(&v0::FieldsServer::AfkTimeout)
     {
         remove.push(v0::FieldsServer::AfkTimeout);
+    }
+
+    // The guest voice channel is never the AFK channel. An edit that names
+    // one channel as both was refused above. An edit that makes the stored
+    // guest voice channel the AFK channel clears the guest voice channel,
+    // an action rather than a refusal for the reason given above: choosing
+    // an AFK channel is a valid request that must not leave the pointer
+    // behind.
+    if afk_channel_id.is_some()
+        && guest_voice_channel.is_none()
+        && afk_channel_id == server.guest_voice_channel
+        && !remove.contains(&v0::FieldsServer::GuestVoiceChannel)
+    {
+        remove.push(v0::FieldsServer::GuestVoiceChannel);
     }
 
     // Any explicit transition of `discoverable` clears the pending request:
@@ -243,6 +278,7 @@ pub async fn edit(
         voice_region,
         afk_channel_id,
         afk_timeout,
+        guest_voice_channel,
         owner: owner.clone(),
         ..Default::default()
     };
@@ -328,10 +364,21 @@ pub async fn edit(
     // record of an edit that has already landed.
     record_audit_entries(db, &user, &server_before_edit, &server, reason).await;
 
-    // Not built yet: when this edit turned `allow_guests` off, the guests
-    // already in the server have to be removed. That removal belongs here,
-    // once the edit is persisted and recorded, and ahead of the voice re-sync
-    // below so that its `?` cannot skip it.
+    // Turning guest access off removes the guests already in the server:
+    // every one of them stops being accepted at once, and their accounts
+    // and what they wrote are deleted (the purge task takes over what is not
+    // finished here). It runs once the edit is persisted and recorded, and
+    // ahead of the voice re-sync below so that its `?` cannot skip it. It
+    // runs for every edit that asks for off, also when the server had it
+    // off already: a client that was answered an error here sends the same
+    // edit again, and that edit must do the work the first one did not.
+    // Only the write that stops the guests can fail it. That error is kept
+    // and answered after the re-sync (500, with the edit already stored).
+    let guests_removed = if allow_guests == Some(false) && !server.allow_guests {
+        remove_server_guests(db, voice_client, &server, &user.id).await
+    } else {
+        Ok(())
+    };
 
     // A5: re-sync voice permissions on BOTH sides of a designation change.
     // Without this, flagging an already-occupied channel is inert until some
@@ -352,6 +399,8 @@ pub async fn edit(
         incoming_afk_channel.as_ref(),
     )
     .await?;
+
+    guests_removed?;
 
     Ok(Json(server.into()))
 }
@@ -538,6 +587,12 @@ fn server_update_changes(before: &Server, after: &Server) -> Vec<AuditLogChange>
             .afk_timeout
             .map(|seconds| AuditValue::Int(seconds.into())),
     );
+    push_if_changed(
+        &mut changes,
+        "guest_voice_channel",
+        text(&before.guest_voice_channel),
+        text(&after.guest_voice_channel),
+    );
 
     changes
 }
@@ -625,6 +680,7 @@ fn edit_authorization(data: &v0::DataEditServer) -> EditAuthorization {
         voice_region,
         afk_channel_id,
         afk_timeout,
+        guest_voice_channel,
         owner,
         remove,
     } = data;
@@ -644,6 +700,7 @@ fn edit_authorization(data: &v0::DataEditServer) -> EditAuthorization {
         && voice_region.is_none()
         && afk_channel_id.is_none()
         && afk_timeout.is_none()
+        && guest_voice_channel.is_none()
         && owner.is_none()
         && remove.is_empty()
     {
@@ -657,6 +714,7 @@ fn edit_authorization(data: &v0::DataEditServer) -> EditAuthorization {
         || voice_region.is_some()
         || afk_channel_id.is_some()
         || afk_timeout.is_some()
+        || guest_voice_channel.is_some()
         || !remove.is_empty()
     {
         EditAuthorization::ManageServer
@@ -718,6 +776,34 @@ fn validate_afk_edit(
     }
 
     Ok(())
+}
+
+/// The guest voice channel may not be set and removed in one edit.
+///
+/// The collision `validate_afk_edit` refuses for the AFK channel, for the
+/// same reason: the two drivers disagree about what such an edit stores, and
+/// the `ServerUpdate` that fans out would carry both the set and the clear.
+fn validate_guest_voice_edit(data: &v0::DataEditServer) -> Result<()> {
+    if data.guest_voice_channel.is_some()
+        && data.remove.contains(&v0::FieldsServer::GuestVoiceChannel)
+    {
+        return Err(create_error!(InvalidOperation));
+    }
+
+    Ok(())
+}
+
+/// The AFK channel of a server that has `current` now, once `data` is
+/// applied: the one arriving, none when it is being removed, else the one it
+/// has. Setting and removing it in one edit is refused before this is asked.
+fn afk_channel_after_edit(current: Option<&str>, data: &v0::DataEditServer) -> Option<String> {
+    if let Some(incoming) = &data.afk_channel_id {
+        Some(incoming.clone())
+    } else if data.remove.contains(&v0::FieldsServer::AfkChannel) {
+        None
+    } else {
+        current.map(str::to_string)
+    }
 }
 
 #[cfg(test)]
@@ -2123,7 +2209,7 @@ mod test {
         owner_gate_for("discovery_requested");
         let owner_gate = owner_gate_for("allow_guests");
 
-        const SWITCH: &str = "if data.allow_guests == Some(true) \u{7b} \
+        const SWITCH: &str = "if data.allow_guests == Some(true) && !server.allow_guests \u{7b} \
              let config = revolt_config::config().await; \
              if !config.features.guests.enabled \u{7b} \
              return Err(create_error!(GuestsDisabled)); \u{7d} \
@@ -2600,6 +2686,7 @@ mod test {
                 guest: Some(GuestInfo {
                     expires_at,
                     server: server.id.clone(),
+                    upgrading: None,
                 }),
                 ..Default::default()
             },
@@ -2687,5 +2774,773 @@ mod test {
             .unwrap_or_else(|| panic!("no transfer entry: {entries:?}"));
         assert_eq!(transfer.actor.as_deref(), Some(owner.id.as_str()));
         assert_eq!(transfer.target.as_deref(), Some(heir.id.as_str()));
+    }
+
+    // ---- guest access: re-sending the stored switch -------------------------
+
+    /// With guest access switched off for the deployment (set explicitly;
+    /// nextest only), a server that opted in while it was on.
+    ///
+    /// Fails if: an edit that sends `allow_guests: true` back for that
+    /// server is refused, or loses the other field it carries, or records a
+    /// change of the switch. Control: a server that has the switch off is
+    /// still refused, with `GuestsDisabled`.
+    #[test]
+    fn resending_the_stored_switch_is_not_refused_while_guest_access_is_off() {
+        crate::util::test::rt().block_on(async {
+            revolt_config::overwrite_config(|settings| {
+                settings.features.guests.enabled = false;
+            })
+            .await;
+            resending_the_stored_switch_is_not_refused_while_guest_access_is_off_case().await
+        })
+    }
+
+    async fn resending_the_stored_switch_is_not_refused_while_guest_access_is_off_case() {
+        let harness = TestHarness::new().await;
+        let (_, owner_session, owner) = harness.new_user().await;
+        let (server, _) = harness.new_server(&owner).await;
+        let (closed, _) = harness.new_server(&owner).await;
+        harness
+            .db
+            .update_server(
+                &server.id,
+                &PartialServer {
+                    allow_guests: Some(true),
+                    ..Default::default()
+                },
+                vec![],
+            )
+            .await
+            .expect("the switch is forced on in the database");
+
+        let (status, answer) = edit_answer(
+            &harness,
+            &server.id,
+            &owner_session,
+            json!({ "allow_guests": true, "name": "Kept open" }),
+        )
+        .await;
+        assert_eq!(status, Status::Ok, "{answer}");
+        let stored = harness.db.fetch_server(&server.id).await.expect("`Server`");
+        assert!(stored.allow_guests);
+        assert_eq!(stored.name, "Kept open", "the other field must land");
+
+        let entries = audit_entries(&harness, &server.id).await;
+        assert_eq!(entries.len(), 1, "{entries:?}");
+        assert_eq!(
+            entries[0].changes,
+            vec![AuditLogChange::new(
+                "name",
+                Some(AuditValue::String("Test Server".to_string())),
+                Some(AuditValue::String("Kept open".to_string())),
+            )]
+        );
+
+        // Control: turning it on is still refused.
+        let (status, answer) = edit_answer(
+            &harness,
+            &closed.id,
+            &owner_session,
+            json!({ "allow_guests": true, "name": "Open house" }),
+        )
+        .await;
+        assert_eq!(status, Status::Forbidden, "{answer}");
+        assert_eq!(answer["type"], "GuestsDisabled", "{answer}");
+        let stored = harness.db.fetch_server(&closed.id).await.expect("`Server`");
+        assert!(!stored.allow_guests);
+        assert_eq!(stored.name, "Test Server", "nothing in the request may land");
+    }
+
+    // ---- guest access: turning it off removes the guests --------------------
+
+    /// Where the removal sits in the route, word for word: asked for by the
+    /// request's own value (through the destructure, so the two pinned reads
+    /// of `data.allow_guests` stay the only ones) and by the server as
+    /// stored after the update; after the update and its audit record;
+    /// ahead of the voice re-sync; its error kept and answered last.
+    /// Controls: the removal moved above the update or below the re-sync;
+    /// its error returned on the spot or dropped.
+    #[test]
+    fn the_route_removes_guests_once_the_edit_is_recorded() {
+        const REMOVAL: &str = "let guests_removed = if allow_guests == Some(false) && \
+             !server.allow_guests \u{7b} \
+             remove_server_guests(db, voice_client, &server, &user.id).await \
+             \u{7d} else \u{7b} Ok(()) \u{7d};";
+        const TAIL: &str = "guests_removed?; Ok(Json(server.into())) \u{7d}";
+
+        let body = route_body();
+        assert_eq!(body.matches("remove_server_guests(").count(), 1, "{body}");
+        assert_eq!(body.matches("guests_removed").count(), 2, "{body}");
+
+        let mut previous = 0;
+        for step in [
+            ".update(db, partial,",
+            "record_audit_entries(db, &user, &server_before_edit, &server, reason).await;",
+            REMOVAL,
+            "sync_afk_designation_change(",
+            TAIL,
+        ] {
+            assert_eq!(body.matches(step).count(), 1, "`{step}` once: {body}");
+            let at = body.find(step).expect("counted above");
+            assert!(previous < at, "`{}` is out of order: {}", step, body);
+            previous = at;
+        }
+        assert!(body.ends_with(TAIL), "the kept error is answered last: {}", body);
+    }
+
+    /// A message stored as it is, with no send path and no events. Returns
+    /// its id.
+    #[allow(clippy::disallowed_methods)] // a test fixture, stored directly
+    async fn stored_message(harness: &TestHarness, channel: &str, author: &str) -> String {
+        let id = ulid::Ulid::new().to_string();
+        harness
+            .db
+            .insert_message(&revolt_database::Message {
+                id: id.clone(),
+                channel: channel.to_string(),
+                author: author.to_string(),
+                content: Some("guest check".to_string()),
+                ..Default::default()
+            })
+            .await
+            .expect("message");
+        id
+    }
+
+    /// Whether nothing is left of a guest: user row, account, session,
+    /// member row
+    async fn guest_is_gone(harness: &TestHarness, server_id: &str, guest: &User) -> bool {
+        harness.db.fetch_user(&guest.id).await.is_err()
+            && harness.db.fetch_account(&guest.id).await.is_err()
+            && harness
+                .db
+                .fetch_sessions(&guest.id)
+                .await
+                .expect("the sessions read")
+                .is_empty()
+            && harness
+                .db
+                .fetch_member(server_id, &guest.id)
+                .await
+                .is_err()
+    }
+
+    /// Every entry of `server_id` with this action
+    async fn entries_of(
+        harness: &TestHarness,
+        server_id: &str,
+        action: AuditLogAction,
+    ) -> Vec<AuditLogEntry> {
+        audit_entries(harness, server_id)
+            .await
+            .into_iter()
+            .filter(|entry| entry.action == action)
+            .collect()
+    }
+
+    /// With guest access switched on for the deployment (nextest only).
+    ///
+    /// Fails if: the owner turns `allow_guests` off and a guest of that
+    /// server keeps its user row, account, session, member row or messages;
+    /// or the switch is not stored off; or the two removals are not in the
+    /// audit log in the owner's name with their message counts; or a guest
+    /// of another server, or a member's message, is touched; or asking for
+    /// off again, for a server that is off already, leaves a guest behind.
+    #[test]
+    fn turning_guest_access_off_removes_the_guests_of_that_server() {
+        crate::util::test::rt().block_on(async {
+            crate::util::test::guests_on().await;
+            turning_guest_access_off_removes_the_guests_of_that_server_case().await
+        })
+    }
+
+    async fn turning_guest_access_off_removes_the_guests_of_that_server_case() {
+        use crate::util::test::new_guest;
+
+        let harness = TestHarness::new().await;
+        let (_, owner_session, owner) = harness.new_user().await;
+        let (_, _, member) = harness.new_user().await;
+        let (server, _) = harness.new_server(&owner).await;
+        let (other, _) = harness.new_server(&owner).await;
+        let channel = harness.new_channel(&server).await;
+        harness.join_server(&server, &member).await;
+
+        let (first, _) = new_guest(&harness.db, &server).await;
+        let (second, _) = new_guest(&harness.db, &server).await;
+        let (bystander, bystander_session) = new_guest(&harness.db, &other).await;
+        assert!(
+            stored_allow_guests(&harness, &server.id).await,
+            "precondition: the server takes guests"
+        );
+
+        let first_messages = [
+            stored_message(&harness, channel.id(), &first.id).await,
+            stored_message(&harness, channel.id(), &first.id).await,
+        ];
+        let second_message = stored_message(&harness, channel.id(), &second.id).await;
+        let member_message = stored_message(&harness, channel.id(), &member.id).await;
+
+        let (status, answer) = edit_answer(
+            &harness,
+            &server.id,
+            &owner_session,
+            json!({ "allow_guests": false }),
+        )
+        .await;
+        assert_eq!(status, Status::Ok, "{answer}");
+        assert!(
+            !stored_allow_guests(&harness, &server.id).await,
+            "the server is saved with guest access off"
+        );
+
+        for guest in [&first, &second] {
+            assert!(
+                guest_is_gone(&harness, &server.id, guest).await,
+                "nothing may be left of guest {}",
+                guest.id
+            );
+        }
+        for id in first_messages.iter().chain([&second_message]) {
+            assert!(
+                harness.db.fetch_message(id).await.is_err(),
+                "a removed guest's message must be deleted"
+            );
+        }
+        harness
+            .db
+            .fetch_message(&member_message)
+            .await
+            .expect("a member's message is not touched");
+
+        // The other server and its guest are left alone.
+        let kept = harness
+            .db
+            .fetch_user(&bystander.id)
+            .await
+            .expect("the guest of another server stays");
+        assert!(kept.is_guest() && !kept.guest_expired(), "{:?}", kept.guest);
+        harness
+            .db
+            .fetch_session(&bystander_session.id)
+            .await
+            .expect("the session of another server's guest stays");
+        assert!(stored_allow_guests(&harness, &other.id).await);
+        assert_eq!(
+            entries_of(&harness, &other.id, AuditLogAction::GuestRemove).await,
+            vec![]
+        );
+
+        // One entry per guest, in the owner's name, beside the edit's own.
+        let removals = entries_of(&harness, &server.id, AuditLogAction::GuestRemove).await;
+        assert_eq!(removals.len(), 2, "{removals:?}");
+        for (guest, count) in [(&first, 2), (&second, 1)] {
+            let removal = removals
+                .iter()
+                .find(|entry| entry.target.as_deref() == Some(guest.id.as_str()))
+                .unwrap_or_else(|| panic!("no removal of {}: {:?}", guest.id, removals));
+            assert_eq!(removal.actor.as_deref(), Some(owner.id.as_str()));
+            assert_eq!(removal.count, Some(count), "{removal:?}");
+            assert_eq!(
+                removal.changes.first(),
+                Some(&AuditLogChange::new(
+                    "cause",
+                    None,
+                    Some(AuditValue::String("guests_turned_off".to_string()))
+                )),
+                "{removal:?}"
+            );
+        }
+        let updates = entries_of(&harness, &server.id, AuditLogAction::ServerUpdate).await;
+        assert_eq!(updates.len(), 1, "{updates:?}");
+        assert_eq!(
+            updates[0].changes,
+            vec![AuditLogChange::new(
+                "allow_guests",
+                Some(AuditValue::Bool(true)),
+                Some(AuditValue::Bool(false)),
+            )]
+        );
+
+        // A guest still there although the server is stored as off (an
+        // earlier edit whose removal did not get that far): asking for off
+        // again removes it, and records no second change of the switch.
+        let (late, _) = new_guest(&harness.db, &server).await;
+        harness
+            .db
+            .update_server(
+                &server.id,
+                &PartialServer {
+                    allow_guests: Some(false),
+                    ..Default::default()
+                },
+                vec![],
+            )
+            .await
+            .expect("the switch is put back off in the database");
+        let (status, answer) = edit_answer(
+            &harness,
+            &server.id,
+            &owner_session,
+            json!({ "allow_guests": false }),
+        )
+        .await;
+        assert_eq!(status, Status::Ok, "{answer}");
+        assert!(
+            guest_is_gone(&harness, &server.id, &late).await,
+            "asking for off again must remove a guest that was left behind"
+        );
+        assert_eq!(
+            entries_of(&harness, &server.id, AuditLogAction::GuestRemove)
+                .await
+                .len(),
+            3
+        );
+        assert_eq!(
+            entries_of(&harness, &server.id, AuditLogAction::ServerUpdate)
+                .await
+                .len(),
+            1
+        );
+    }
+
+    // ---- guest access: the guest voice channel ------------------------------
+
+    /// Setting the guest voice channel, or removing it, needs `ManageServer`
+    /// on its own, like the AFK channel: this route has no membership check,
+    /// so without it any account could repoint where another server's guests
+    /// land. A field with its own gate beside it waives nothing.
+    #[test]
+    fn the_guest_voice_channel_needs_manage_server_on_its_own() {
+        for body in [
+            json!({ "guest_voice_channel": "01ARZ3NDEKTSV4RRFFQ69G5FAV" }),
+            json!({ "remove": ["GuestVoiceChannel"] }),
+            json!({ "allow_guests": true, "guest_voice_channel": "01ARZ3NDEKTSV4RRFFQ69G5FAV" }),
+        ] {
+            assert_eq!(
+                authorization(body.clone()),
+                super::EditAuthorization::ManageServer,
+                "{body} must need ManageServer"
+            );
+        }
+    }
+
+    /// Setting and removing the guest voice channel in one edit is refused,
+    /// as it is for the AFK channel; either on its own is not.
+    #[test]
+    fn guest_voice_channel_set_and_remove_in_one_edit_is_refused() {
+        let data: v0::DataEditServer = serde_json::from_value(json!({
+            "name": "Somewhere",
+            "guest_voice_channel": "01ARZ3NDEKTSV4RRFFQ69G5FAV",
+            "remove": ["GuestVoiceChannel"]
+        }))
+        .expect("`DataEditServer`");
+        let error = super::validate_guest_voice_edit(&data)
+            .expect_err("set-and-remove of one field must be refused");
+        assert!(matches!(error.error_type, ErrorType::InvalidOperation));
+
+        for body in [
+            json!({}),
+            json!({ "guest_voice_channel": "01ARZ3NDEKTSV4RRFFQ69G5FAV" }),
+            json!({ "remove": ["GuestVoiceChannel"] }),
+            json!({
+                "guest_voice_channel": "01ARZ3NDEKTSV4RRFFQ69G5FAV",
+                "remove": ["AfkChannel"]
+            }),
+        ] {
+            let data: v0::DataEditServer =
+                serde_json::from_value(body.clone()).expect("`DataEditServer`");
+            assert!(super::validate_guest_voice_edit(&data).is_ok(), "{}", body);
+        }
+    }
+
+    /// The AFK channel the guest voice channel is judged against is the one
+    /// the edit leaves behind, not the one the server has now.
+    #[test]
+    fn the_afk_channel_as_an_edit_leaves_it() {
+        const OLD: &str = "01ARZ3NDEKTSV4RRFFQ69G5FAV";
+        const NEW: &str = "01BX5ZZKBKACTAV9WEVGEMMVRZ";
+
+        for (current, body, expected) in [
+            (None, json!({}), None),
+            (Some(OLD), json!({ "name": "Somewhere" }), Some(OLD)),
+            (None, json!({ "afk_channel_id": NEW }), Some(NEW)),
+            (Some(OLD), json!({ "afk_channel_id": NEW }), Some(NEW)),
+            (Some(OLD), json!({ "remove": ["AfkChannel"] }), None),
+            (Some(OLD), json!({ "remove": ["GuestVoiceChannel"] }), Some(OLD)),
+        ] {
+            let data: v0::DataEditServer =
+                serde_json::from_value(body.clone()).expect("`DataEditServer`");
+            assert_eq!(
+                super::afk_channel_after_edit(current, &data).as_deref(),
+                expected,
+                "{body}"
+            );
+        }
+    }
+
+    /// Where the guest voice channel is checked in the route: after the
+    /// `ManageServer` decision, before anything is deleted, claimed or
+    /// written, against the server as the edit leaves it; and the value
+    /// travels from the request into the partial.
+    #[test]
+    fn the_route_validates_the_guest_voice_channel_before_any_write() {
+        const RESOLVE: &str = "Server::validate_guest_voice_channel(db, &server_as_edited, \
+             guest_voice_channel).await?;";
+
+        let body = route_body();
+        let gate = body
+            .find("match edit_authorization(&data)")
+            .unwrap_or_else(|| panic!("the route lost its gate: {}", body));
+
+        for check in ["validate_guest_voice_edit(&data)?;", RESOLVE] {
+            assert_eq!(body.matches(check).count(), 1, "`{check}` once: {body}");
+            let at = body.find(check).expect("counted above");
+            assert!(gate < at, "the gate must precede `{}`: {}", check, body);
+            for later in [
+                "db.mark_attachment_as_deleted(",
+                "File::use_server_icon(",
+                "File::use_server_banner(",
+                ".update(db, partial,",
+            ] {
+                let write = body
+                    .find(later)
+                    .unwrap_or_else(|| panic!("the route lost `{}`: {}", later, body));
+                assert!(at < write, "`{}` must precede `{}`: {}", check, later, body);
+            }
+        }
+        assert_eq!(
+            body.matches("Server::validate_guest_voice_channel(").count(),
+            1,
+            "{body}"
+        );
+
+        // Once in the destructure of the request, once in the partial.
+        assert_eq!(
+            body.matches("afk_timeout, guest_voice_channel, owner").count(),
+            2,
+            "{body}"
+        );
+    }
+
+    /// A new channel of the server, with or without voice, made from the
+    /// stored server so its channel list is never written from a stale copy
+    async fn new_server_channel(
+        harness: &TestHarness,
+        server_id: &str,
+        voice: bool,
+    ) -> revolt_database::Channel {
+        let mut server = harness.db.fetch_server(server_id).await.expect("`Server`");
+        revolt_database::Channel::create_server_channel(
+            &harness.db,
+            &mut server,
+            v0::DataCreateServerChannel {
+                channel_type: v0::LegacyServerChannelType::Text,
+                name: if voice { "Voice" } else { "Text" }.to_string(),
+                voice: voice.then(|| v0::VoiceInformation {
+                    max_users: None,
+                    disabled: false,
+                }),
+                ..Default::default()
+            },
+            true,
+        )
+        .await
+        .expect("channel")
+    }
+
+    async fn stored_guest_voice_channel(harness: &TestHarness, server_id: &str) -> Option<String> {
+        harness
+            .db
+            .fetch_server(server_id)
+            .await
+            .expect("`Server`")
+            .guest_voice_channel
+    }
+
+    /// The guest voice channel as one audit change
+    fn guest_voice_change(old: Option<&str>, new: Option<&str>) -> Vec<AuditLogChange> {
+        let text = |value: Option<&str>| value.map(|id| AuditValue::String(id.to_string()));
+        vec![AuditLogChange::new(
+            "guest_voice_channel",
+            text(old),
+            text(new),
+        )]
+    }
+
+    /// With guest access switched off for the deployment, as it ships: the
+    /// guest voice channel can be set all the same, since nothing reads it.
+    ///
+    /// Fails if: a text channel, the AFK channel, a channel of another
+    /// server, an id with no channel, one channel named as both AFK and
+    /// guest voice channel, or a set-and-remove is accepted, stores
+    /// anything or leaves an audit entry; or a member without `ManageServer`
+    /// or an outsider sets or removes it; or the owner cannot set, replace
+    /// and remove it, with the value stored, returned and recorded.
+    #[test]
+    fn the_guest_voice_channel_takes_only_a_voice_channel_of_the_server() {
+        crate::util::test::rt()
+            .block_on(the_guest_voice_channel_takes_only_a_voice_channel_of_the_server_case())
+    }
+
+    async fn the_guest_voice_channel_takes_only_a_voice_channel_of_the_server_case() {
+        assert!(
+            !revolt_config::config().await.features.guests.enabled,
+            "run with guest access off, as it ships"
+        );
+
+        let harness = TestHarness::new().await;
+        let (_, owner_session, owner) = harness.new_user().await;
+        let (_, member_session, member) = harness.new_user().await;
+        let (_, outsider_session, _) = harness.new_user().await;
+        let (server, _) = harness.new_server(&owner).await;
+        let (elsewhere, _) = harness.new_server(&owner).await;
+        harness.join_server(&server, &member).await;
+
+        let lobby = new_server_channel(&harness, &server.id, true).await;
+        let second = new_server_channel(&harness, &server.id, true).await;
+        let afk = new_server_channel(&harness, &server.id, true).await;
+        let text = new_server_channel(&harness, &server.id, false).await;
+        let foreign = new_server_channel(&harness, &elsewhere.id, true).await;
+        // Stored directly: the AFK channel's own route rules are not what
+        // is under test here.
+        harness
+            .db
+            .update_server(
+                &server.id,
+                &PartialServer {
+                    afk_channel_id: Some(afk.id().to_string()),
+                    ..Default::default()
+                },
+                vec![],
+            )
+            .await
+            .expect("the AFK channel is set in the database");
+
+        for (body, kind) in [
+            (json!({ "guest_voice_channel": text.id() }), "InvalidProperty"),
+            (json!({ "guest_voice_channel": afk.id() }), "InvalidProperty"),
+            (json!({ "guest_voice_channel": foreign.id() }), "UnknownChannel"),
+            (
+                json!({ "guest_voice_channel": "01ARZ3NDEKTSV4RRFFQ69G5FAV" }),
+                "UnknownChannel",
+            ),
+            (
+                json!({ "guest_voice_channel": lobby.id(), "remove": ["GuestVoiceChannel"] }),
+                "InvalidOperation",
+            ),
+            (
+                json!({ "guest_voice_channel": second.id(), "afk_channel_id": second.id() }),
+                "InvalidProperty",
+            ),
+        ] {
+            let (status, answer) =
+                edit_answer(&harness, &server.id, &owner_session, body.clone()).await;
+            assert_ne!(status, Status::Ok, "{body}: {answer}");
+            assert_eq!(answer["type"], kind, "{body}: {answer}");
+        }
+
+        for session in [&member_session, &outsider_session] {
+            for body in [
+                json!({ "guest_voice_channel": lobby.id() }),
+                json!({ "remove": ["GuestVoiceChannel"] }),
+            ] {
+                let (status, answer) =
+                    edit_answer(&harness, &server.id, session, body.clone()).await;
+                assert_eq!(status, Status::Forbidden, "{body}: {answer}");
+                assert_eq!(answer["type"], "MissingPermission", "{body}: {answer}");
+            }
+        }
+
+        assert_eq!(stored_guest_voice_channel(&harness, &server.id).await, None);
+        assert_eq!(audit_entries(&harness, &server.id).await, vec![]);
+
+        // Set, replaced and removed by the owner.
+        let mut expected = vec![];
+        for (body, old, new) in [
+            (
+                json!({ "guest_voice_channel": lobby.id() }),
+                None,
+                Some(lobby.id()),
+            ),
+            (
+                json!({ "guest_voice_channel": second.id() }),
+                Some(lobby.id()),
+                Some(second.id()),
+            ),
+            (
+                json!({ "remove": ["GuestVoiceChannel"] }),
+                Some(second.id()),
+                None,
+            ),
+        ] {
+            let (status, answer) =
+                edit_answer(&harness, &server.id, &owner_session, body.clone()).await;
+            assert_eq!(status, Status::Ok, "{body}: {answer}");
+            assert_eq!(
+                answer.get("guest_voice_channel").and_then(|id| id.as_str()),
+                new,
+                "{body}: {answer}"
+            );
+            assert_eq!(
+                stored_guest_voice_channel(&harness, &server.id)
+                    .await
+                    .as_deref(),
+                new,
+                "{body}"
+            );
+            expected.push(guest_voice_change(old, new));
+        }
+
+        let entries = audit_entries(&harness, &server.id).await;
+        assert_eq!(entries.len(), expected.len(), "{entries:?}");
+        for changes in expected {
+            let entry = entries
+                .iter()
+                .find(|entry| entry.changes == changes)
+                .unwrap_or_else(|| panic!("no entry for {:?}: {:?}", changes, entries));
+            assert_eq!(entry.action, AuditLogAction::ServerUpdate);
+            assert_eq!(entry.actor.as_deref(), Some(owner.id.as_str()));
+        }
+    }
+
+    /// Fails if: making the stored guest voice channel the server's AFK
+    /// channel is refused, or leaves it as the guest voice channel too, or
+    /// the clear is missing from the answer or the audit entry.
+    // Compile-only without RabbitMQ and Redis: the AFK re-sync reads the
+    // voice state.
+    #[test]
+    fn making_the_guest_voice_channel_the_afk_channel_clears_it() {
+        crate::util::test::rt()
+            .block_on(making_the_guest_voice_channel_the_afk_channel_clears_it_case())
+    }
+
+    async fn making_the_guest_voice_channel_the_afk_channel_clears_it_case() {
+        let harness = TestHarness::new().await;
+        let (_, owner_session, owner) = harness.new_user().await;
+        let (server, _) = harness.new_server(&owner).await;
+        let lobby = new_server_channel(&harness, &server.id, true).await;
+        harness
+            .db
+            .update_server(
+                &server.id,
+                &PartialServer {
+                    guest_voice_channel: Some(lobby.id().to_string()),
+                    ..Default::default()
+                },
+                vec![],
+            )
+            .await
+            .expect("the guest voice channel is set in the database");
+
+        let (status, answer) = edit_answer(
+            &harness,
+            &server.id,
+            &owner_session,
+            json!({ "afk_channel_id": lobby.id() }),
+        )
+        .await;
+        assert_eq!(status, Status::Ok, "{answer}");
+        assert_eq!(answer["afk_channel_id"], lobby.id(), "{answer}");
+        assert_eq!(answer.get("guest_voice_channel"), None, "{answer}");
+
+        let stored = harness.db.fetch_server(&server.id).await.expect("`Server`");
+        assert_eq!(stored.afk_channel_id.as_deref(), Some(lobby.id()));
+        assert_eq!(stored.guest_voice_channel, None);
+
+        let entries = audit_entries(&harness, &server.id).await;
+        assert_eq!(entries.len(), 1, "{entries:?}");
+        assert!(
+            entries[0]
+                .changes
+                .contains(&guest_voice_change(Some(lobby.id()), None)[0]),
+            "{:?}",
+            entries
+        );
+    }
+
+    /// With `welcome_id` as the Welcome server (nextest only).
+    ///
+    /// Fails if: the owner or a privileged account gives the Welcome server
+    /// a guest voice channel, or is refused with anything but
+    /// `GuestNotAllowed`, or anything else in that request lands, or the
+    /// refusal leaves an audit entry; or removing one there is refused; or
+    /// the owner's other server is refused.
+    #[test]
+    fn the_guest_voice_channel_is_refused_on_the_welcome_server() {
+        crate::util::test::rt().block_on(async {
+            let welcome_id = new_welcome_id();
+            let configured = welcome_id.clone();
+            revolt_config::overwrite_config(move |settings| {
+                settings.features.welcome_server = Some(configured);
+            })
+            .await;
+            the_guest_voice_channel_is_refused_on_the_welcome_server_case(welcome_id).await
+        })
+    }
+
+    async fn the_guest_voice_channel_is_refused_on_the_welcome_server_case(welcome_id: String) {
+        let harness = TestHarness::new().await;
+        let (_, owner_session, owner) = harness.new_user().await;
+        let admin_session = new_privileged_session(&harness).await;
+        let welcome = store_server_as(&harness, &owner, &welcome_id, false).await;
+        let (other, _) = harness.new_server(&owner).await;
+        let welcome_voice = new_server_channel(&harness, &welcome.id, true).await;
+        let other_voice = new_server_channel(&harness, &other.id, true).await;
+
+        for session in [&owner_session, &admin_session] {
+            let (status, answer) = edit_answer(
+                &harness,
+                &welcome.id,
+                session,
+                json!({ "guest_voice_channel": welcome_voice.id(), "name": "Open house" }),
+            )
+            .await;
+            assert_eq!(status, Status::Forbidden, "{answer}");
+            assert_eq!(answer["type"], "GuestNotAllowed", "{answer}");
+        }
+        let stored = harness.db.fetch_server(&welcome.id).await.expect("`Server`");
+        assert_eq!(stored.guest_voice_channel, None);
+        assert_eq!(stored.name, welcome.name, "nothing in the request may land");
+        assert_eq!(audit_entries(&harness, &welcome.id).await, vec![]);
+
+        // Removing is harmless there, for a row that somehow has one.
+        harness
+            .db
+            .update_server(
+                &welcome.id,
+                &PartialServer {
+                    guest_voice_channel: Some(welcome_voice.id().to_string()),
+                    ..Default::default()
+                },
+                vec![],
+            )
+            .await
+            .expect("the guest voice channel is forced in the database");
+        let (status, answer) = edit_answer(
+            &harness,
+            &welcome.id,
+            &owner_session,
+            json!({ "remove": ["GuestVoiceChannel"] }),
+        )
+        .await;
+        assert_eq!(status, Status::Ok, "{answer}");
+        assert_eq!(stored_guest_voice_channel(&harness, &welcome.id).await, None);
+
+        // Control: the same owner, any other server.
+        let (status, answer) = edit_answer(
+            &harness,
+            &other.id,
+            &owner_session,
+            json!({ "guest_voice_channel": other_voice.id() }),
+        )
+        .await;
+        assert_eq!(status, Status::Ok, "{answer}");
+        assert_eq!(
+            stored_guest_voice_channel(&harness, &other.id)
+                .await
+                .as_deref(),
+            Some(other_voice.id())
+        );
     }
 }

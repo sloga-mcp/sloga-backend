@@ -1,10 +1,13 @@
 use revolt_database::{
-    util::reference::Reference,
+    util::{
+        guest_teardown::{finish_guest_removal, GuestRemovalCause, GuestScope},
+        reference::Reference,
+    },
     voice::{delete_voice_channel, remove_user_from_server_voice, UserVoiceChannel, VoiceClient},
-    Database, RemovalIntention, User,
+    Database, GuestOrUser, RemovalIntention,
 };
 use revolt_models::v0;
-use revolt_result::{ErrorType, Result, ToRevoltError};
+use revolt_result::{create_error, ErrorType, Result, ToRevoltError};
 use rocket::State;
 
 use rocket_empty::EmptyResponse;
@@ -12,19 +15,28 @@ use rocket_empty::EmptyResponse;
 /// # Delete / Leave Server
 ///
 /// Deletes a server if owner otherwise leaves.
+///
+/// A guest can only leave, and a guest that leaves its server is removed.
 #[openapi(tag = "Server Information")]
 #[delete("/<target>?<options..>")]
 pub async fn delete(
     db: &State<Database>,
     voice_client: &State<VoiceClient>,
-    user: User,
+    user: GuestOrUser,
     target: Reference<'_>,
     options: v0::OptionsServerDelete,
 ) -> Result<EmptyResponse> {
+    let GuestOrUser(user) = user;
     let server = target.as_server(db).await?;
     let member = db.fetch_member(target.id, &user.id).await?;
 
     if server.owner == user.id {
+        // A guest never owns a server. Should a row ever say so, a guest
+        // still deletes nothing.
+        if user.is_guest() {
+            return Err(create_error!(GuestNotAllowed));
+        }
+
         for channel_id in &server.channels {
             delete_voice_channel(
                 db,
@@ -54,6 +66,22 @@ pub async fn delete(
                 options.leave_silently.unwrap_or_default(),
             )
             .await?;
+
+        // A guest that leaves its server is removed for good: sessions,
+        // messages and account. The removal above already stopped its
+        // token; whatever this does not finish, the purge task does. Held
+        // to the server that was left, which is the only one a guest has.
+        if user.is_guest() {
+            finish_guest_removal(
+                db,
+                voice_client,
+                &user.id,
+                GuestScope::Server(&server.id),
+                GuestRemovalCause::Left,
+                None,
+            )
+            .await;
+        }
 
         // Every call in the server is reached, not only the one the
         // per-server pointer names (S-3 F-3). Leaving is the user's own
@@ -528,5 +556,194 @@ mod test {
                 body
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod guest_test {
+    use crate::util::test::{guests_on, new_guest, TestHarness};
+    use revolt_database::{Member, Message, PartialServer, User};
+    use revolt_result::ErrorType;
+    use rocket::http::{Header, Status};
+    use serde_json::Value;
+    use ulid::Ulid;
+
+    /// The status and the error `type` ("" when the body has none)
+    async fn leave(harness: &TestHarness, token: &str, server_id: &str) -> (Status, String) {
+        let response = harness
+            .client
+            .delete(format!("/servers/{server_id}"))
+            .header(Header::new("x-session-token", token.to_string()))
+            .dispatch()
+            .await;
+        let status = response.status();
+        let kind = response
+            .into_json::<Value>()
+            .await
+            .and_then(|body| body["type"].as_str().map(str::to_string))
+            .unwrap_or_default();
+        (status, kind)
+    }
+
+    async fn fetch_self(harness: &TestHarness, token: &str) -> Status {
+        harness
+            .client
+            .get("/users/@me")
+            .header(Header::new("x-session-token", token.to_string()))
+            .dispatch()
+            .await
+            .status()
+    }
+
+    /// A plain message row from `author` in `channel`
+    #[allow(clippy::disallowed_methods)] // fixtures are stored directly
+    async fn stored_message(harness: &TestHarness, channel: &str, author: &User) -> Message {
+        let message = Message {
+            id: Ulid::new().to_string(),
+            channel: channel.to_string(),
+            author: author.id.clone(),
+            content: Some("stored message".to_string()),
+            ..Default::default()
+        };
+        harness.db.insert_message(&message).await.expect("message");
+        message
+    }
+
+    #[test]
+    fn a_guest_that_leaves_its_server_is_removed() {
+        crate::util::test::rt().block_on(a_guest_that_leaves_its_server_is_removed_case())
+    }
+
+    /// A guest leaving its server is removed: member row, user, account,
+    /// session and its messages are gone and its token is dead. The server
+    /// is still there. An ordinary member who leaves only loses the
+    /// membership.
+    ///
+    /// Control: the removal call dropped -> the guest's user row, session
+    /// and message are still there.
+    async fn a_guest_that_leaves_its_server_is_removed_case() {
+        guests_on().await;
+        let harness = TestHarness::new().await;
+        let (_, _, owner) = harness.new_user().await;
+        let (_, member_session, member) = harness.new_user().await;
+        let (server, channels) = harness.new_server(&owner).await;
+        Member::create(&harness.db, &server, &member, None)
+            .await
+            .expect("member");
+        let (guest, session) = new_guest(&harness.db, &server).await;
+
+        let theirs = stored_message(&harness, channels[0].id(), &guest).await;
+        let kept = stored_message(&harness, channels[0].id(), &member).await;
+
+        // A server the guest is not in is not there for it, and costs it
+        // nothing
+        let (other, _) = harness.new_server(&owner).await;
+        let (status, kind) = leave(&harness, &session.token, &other.id).await;
+        assert_eq!(status, Status::NotFound, "{kind}");
+        assert!(harness.db.fetch_user(&guest.id).await.is_ok());
+        assert!(harness
+            .db
+            .fetch_member(&server.id, &guest.id)
+            .await
+            .is_ok());
+
+        let (status, kind) = leave(&harness, &session.token, &server.id).await;
+        assert_eq!(status, Status::NoContent, "{kind}");
+
+        assert!(harness
+            .db
+            .fetch_member(&server.id, &guest.id)
+            .await
+            .is_err());
+        assert!(matches!(
+            harness
+                .db
+                .fetch_user(&guest.id)
+                .await
+                .expect_err("the user row is gone")
+                .error_type,
+            ErrorType::NotFound
+        ));
+        assert!(harness.db.fetch_account(&guest.id).await.is_err());
+        assert!(harness.db.fetch_session(&session.id).await.is_err());
+        assert!(harness.db.fetch_message(&theirs.id).await.is_err());
+        assert_eq!(
+            fetch_self(&harness, &session.token).await,
+            Status::Unauthorized
+        );
+        assert!(
+            harness.db.fetch_server(&server.id).await.is_ok(),
+            "a guest leaves, and never deletes"
+        );
+
+        // An ordinary member: the membership goes, the rest stays
+        let (status, kind) = leave(&harness, &member_session.token, &server.id).await;
+        assert_eq!(status, Status::NoContent, "{kind}");
+        assert!(harness
+            .db
+            .fetch_member(&server.id, &member.id)
+            .await
+            .is_err());
+        assert!(harness.db.fetch_user(&member.id).await.is_ok());
+        assert!(harness.db.fetch_account(&member.id).await.is_ok());
+        assert!(harness.db.fetch_session(&member_session.id).await.is_ok());
+        assert!(harness.db.fetch_message(&kept.id).await.is_ok());
+        assert_eq!(
+            fetch_self(&harness, &member_session.token).await,
+            Status::Ok
+        );
+    }
+
+    #[test]
+    fn a_guest_never_deletes_a_server() {
+        crate::util::test::rt().block_on(a_guest_never_deletes_a_server_case())
+    }
+
+    /// A guest whose server row names it as the owner (no path writes
+    /// that; the row is edited by hand) is refused, and nothing is deleted.
+    ///
+    /// Control: the guest check in the owner branch dropped -> 204 and the
+    /// server is gone.
+    async fn a_guest_never_deletes_a_server_case() {
+        guests_on().await;
+        let harness = TestHarness::new().await;
+        let (_, _, owner) = harness.new_user().await;
+        let (server, _) = harness.new_server(&owner).await;
+        let (guest, session) = new_guest(&harness.db, &server).await;
+
+        harness
+            .db
+            .update_server(
+                &server.id,
+                &PartialServer {
+                    owner: Some(guest.id.clone()),
+                    ..Default::default()
+                },
+                vec![],
+            )
+            .await
+            .expect("the guest written in as the owner");
+        assert_eq!(
+            harness
+                .db
+                .fetch_server(&server.id)
+                .await
+                .expect("server")
+                .owner,
+            guest.id,
+            "the fixture: the stored row names the guest as its owner"
+        );
+
+        let (status, kind) = leave(&harness, &session.token, &server.id).await;
+        assert_eq!(status, Status::Forbidden);
+        assert_eq!(kind, "GuestNotAllowed");
+
+        assert!(harness.db.fetch_server(&server.id).await.is_ok());
+        assert!(harness.db.fetch_user(&guest.id).await.is_ok());
+        assert!(harness
+            .db
+            .fetch_member(&server.id, &guest.id)
+            .await
+            .is_ok());
     }
 }

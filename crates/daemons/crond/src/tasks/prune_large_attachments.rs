@@ -254,6 +254,7 @@ mod tests {
             voice_region: None,
             afk_channel_id: None,
             afk_timeout: None,
+            guest_voice_channel: None,
         }
     }
 

@@ -1,7 +1,9 @@
 use iso8601_timestamp::Timestamp;
 use revolt_database::{
     util::{
-        audit_reason::sanitize_reason_text, permissions::DatabasePermissionQuery,
+        audit_reason::sanitize_reason_text,
+        guest_teardown::{finish_guest_removal, GuestRemovalCause, GuestScope},
+        permissions::DatabasePermissionQuery,
         reference::Reference,
     },
     voice::{remove_user_from_server_voice, VoiceClient},
@@ -224,6 +226,24 @@ pub async fn ban(
     // removal, the release and the purge.
     removed?;
     released?;
+
+    // A banned guest has nowhere else to be: its account, its sessions and
+    // what it wrote here go with it, recorded in the moderator's name. Only
+    // a guest of this server: the ban takes any id, member or not, and the
+    // scope is what keeps the guest of another server out of its reach. For
+    // any other account this does nothing. It never fails the ban: a guest
+    // that was a member had its time ended by the removal above, and what is
+    // left undone here is finished by the purge task. An "already banned"
+    // retry runs it again.
+    finish_guest_removal(
+        db,
+        voice_client,
+        target.id,
+        GuestScope::Server(&server.id),
+        GuestRemovalCause::Banned,
+        Some(user.id.as_str()),
+    )
+    .await;
 
     // We do this outside the member check so we can sweep hit-and-run spammers who already left.
     if let Some(seconds) = data.delete_message_seconds {
@@ -2761,6 +2781,325 @@ pub(crate) mod test {
             depth_at(&body, reason) > 1,
             "the reason check is not a statement of the route itself: {}",
             body
+        );
+    }
+
+    // ---- a banned guest is removed for good --------------------------------
+
+    /// Every entry of `server_id` with this action
+    async fn entries_of(
+        harness: &TestHarness,
+        server_id: &str,
+        action: AuditLogAction,
+    ) -> Vec<AuditLogEntry> {
+        audit_entries(harness, server_id)
+            .await
+            .into_iter()
+            .filter(|entry| entry.action == action)
+            .collect()
+    }
+
+    // Nextest only: the guest switch is set once per process. Compile-only
+    // without RabbitMQ and Redis: see the section note above.
+    #[test]
+    fn banning_a_guest_removes_its_account_and_what_it_wrote() {
+        crate::util::test::rt().block_on(async {
+            crate::util::test::guests_on().await;
+            banning_a_guest_removes_its_account_and_what_it_wrote_case().await
+        })
+    }
+
+    /// A guest banned while it is a member is gone for good: no member row,
+    /// user row, account or session, and none of its messages, although the
+    /// ban asked for no purge. The ban row stands and is recorded as any ban
+    /// is, and one `guest_remove` entry names the moderator, the guest, the
+    /// cause and how many messages went. Control: an ordinary member banned
+    /// right after keeps its account, its session and its messages, and
+    /// gets no `guest_remove` entry. Mutation: the guest removal dropped
+    /// from the route.
+    async fn banning_a_guest_removes_its_account_and_what_it_wrote_case() {
+        let harness = TestHarness::new().await;
+        let (_a, session_a, owner) = harness.new_user().await;
+        let (account_b, session_b, member) = harness.new_user().await;
+        let (server, _channels) = harness.new_server(&owner).await;
+        let channel = harness.new_channel(&server).await;
+        Member::create(&harness.db, &server, &member, None)
+            .await
+            .expect("member");
+        let (guest, guest_session) = crate::util::test::new_guest(&harness.db, &server).await;
+
+        let guest_messages = [
+            ulid::Ulid::new().to_string(),
+            ulid::Ulid::new().to_string(),
+        ];
+        for id in &guest_messages {
+            stored_message(&harness, id, channel.id(), &guest.id).await;
+        }
+        let member_message = ulid::Ulid::new().to_string();
+        stored_message(&harness, &member_message, channel.id(), &member.id).await;
+
+        let response = ban_user(&harness, &session_a.token, &server.id, &guest.id, "spam").await;
+        let ban = ban_answered(response, "banning a guest").await;
+        assert_eq!(ban.id.user, guest.id);
+        assert!(
+            harness.db.fetch_ban(&server.id, &guest.id).await.is_ok(),
+            "the ban row stands after the guest is gone"
+        );
+
+        for (what, gone) in [
+            (
+                "member row",
+                harness
+                    .db
+                    .fetch_member(&server.id, &guest.id)
+                    .await
+                    .is_err(),
+            ),
+            ("user row", harness.db.fetch_user(&guest.id).await.is_err()),
+            (
+                "account",
+                harness.db.fetch_account(&guest.id).await.is_err(),
+            ),
+            (
+                "session",
+                harness
+                    .db
+                    .fetch_session(&guest_session.id)
+                    .await
+                    .is_err(),
+            ),
+        ] {
+            assert!(gone, "the banned guest's {} must be gone", what);
+        }
+        assert!(
+            harness
+                .db
+                .fetch_sessions(&guest.id)
+                .await
+                .expect("the sessions read")
+                .is_empty(),
+            "the banned guest must have no session left"
+        );
+        for id in &guest_messages {
+            let read = harness.db.fetch_message(id).await;
+            assert!(
+                matches!(&read, Err(error) if matches!(error.error_type, ErrorType::NotFound)),
+                "the banned guest's message must be deleted, found {:?}",
+                read
+            );
+        }
+        harness
+            .db
+            .fetch_message(&member_message)
+            .await
+            .expect("another member's message survives the guest's ban");
+
+        let bans = entries_of(&harness, &server.id, AuditLogAction::MemberBanAdd).await;
+        assert_eq!(bans.len(), 1, "the ban is recorded as a ban: {bans:?}");
+        assert_eq!(bans[0].target.as_deref(), Some(guest.id.as_str()));
+        let removals = entries_of(&harness, &server.id, AuditLogAction::GuestRemove).await;
+        assert_eq!(removals.len(), 1, "one guest_remove entry: {removals:?}");
+        let removal = &removals[0];
+        assert_eq!(removal.actor.as_deref(), Some(owner.id.as_str()));
+        assert_eq!(removal.target.as_deref(), Some(guest.id.as_str()));
+        assert_eq!(removal.count, Some(2), "{removal:?}");
+        assert_eq!(
+            removal.changes.first(),
+            Some(&AuditLogChange::new(
+                "cause",
+                None,
+                Some(AuditValue::String("banned".to_string()))
+            )),
+            "{removal:?}"
+        );
+
+        // Control: an ordinary member, banned by the same owner.
+        let response = ban_user(&harness, &session_a.token, &server.id, &member.id, "rude").await;
+        ban_answered(response, "banning an ordinary member").await;
+        assert!(harness
+            .db
+            .fetch_member(&server.id, &member.id)
+            .await
+            .is_err());
+        harness
+            .db
+            .fetch_user(&member.id)
+            .await
+            .expect("an ordinary account survives its ban");
+        harness
+            .db
+            .fetch_account(&account_b.id)
+            .await
+            .expect("an ordinary account survives its ban");
+        harness
+            .db
+            .fetch_session(&session_b.id)
+            .await
+            .expect("an ordinary session survives the ban");
+        harness
+            .db
+            .fetch_message(&member_message)
+            .await
+            .expect("a ban without a purge deletes no message of an ordinary member");
+        let removals = entries_of(&harness, &server.id, AuditLogAction::GuestRemove).await;
+        assert_eq!(
+            removals.len(),
+            1,
+            "an ordinary ban writes no guest_remove entry: {removals:?}"
+        );
+    }
+
+    // Nextest only: the guest switch is set once per process. Compile-only
+    // without RabbitMQ and Redis: see the section note above.
+    #[test]
+    fn banning_another_servers_guest_removes_nothing() {
+        crate::util::test::rt().block_on(async {
+            crate::util::test::guests_on().await;
+            banning_another_servers_guest_removes_nothing_case().await
+        })
+    }
+
+    /// The ban takes any id, so the owner of one server can ban the id of
+    /// another server's guest. That bans it from the banning server and does
+    /// nothing else: the guest keeps its user row (unclaimed, its time not
+    /// ended), its account, its session, its membership and its message, and
+    /// no `guest_remove` entry is written in either server, on the first ban
+    /// and on an "already banned" retry. Control: the guest's own server
+    /// then bans it, and it is gone. Mutation: the scope of the guest
+    /// removal dropped (the claim made by the user id alone).
+    async fn banning_another_servers_guest_removes_nothing_case() {
+        let harness = TestHarness::new().await;
+        let (_a, session_a, attacker) = harness.new_user().await;
+        let (_b, session_b, host) = harness.new_user().await;
+        let (attacker_server, _channels) = harness.new_server(&attacker).await;
+        let (home, _channels) = harness.new_server(&host).await;
+        let channel = harness.new_channel(&home).await;
+        let (guest, guest_session) = crate::util::test::new_guest(&harness.db, &home).await;
+
+        let guest_message = ulid::Ulid::new().to_string();
+        stored_message(&harness, &guest_message, channel.id(), &guest.id).await;
+        let before = harness.db.fetch_user(&guest.id).await.expect("the guest");
+        assert!(before.is_guest(), "the fixture: a guest of the other server");
+
+        for attempt in ["the first ban", "an already banned retry"] {
+            let response = ban_user(
+                &harness,
+                &session_a.token,
+                &attacker_server.id,
+                &guest.id,
+                "not mine",
+            )
+            .await;
+            let ban = ban_answered(response, attempt).await;
+            assert_eq!(ban.id.user, guest.id);
+
+            assert_eq!(
+                harness
+                    .db
+                    .fetch_user(&guest.id)
+                    .await
+                    .expect("the guest's user row survives"),
+                before,
+                "{}: the guest's user row must be untouched",
+                attempt
+            );
+            harness
+                .db
+                .fetch_account(&guest.id)
+                .await
+                .expect("the guest's account survives");
+            harness
+                .db
+                .fetch_session(&guest_session.id)
+                .await
+                .expect("the guest's session survives");
+            harness
+                .db
+                .fetch_member(&home.id, &guest.id)
+                .await
+                .expect("the guest's membership survives");
+            harness
+                .db
+                .fetch_message(&guest_message)
+                .await
+                .expect("the guest's message survives");
+            for server_id in [&home.id, &attacker_server.id] {
+                let removals = entries_of(&harness, server_id, AuditLogAction::GuestRemove).await;
+                assert!(
+                    removals.is_empty(),
+                    "{}: no guest_remove entry may be written: {:?}",
+                    attempt,
+                    removals
+                );
+            }
+        }
+        assert!(
+            harness
+                .db
+                .fetch_ban(&attacker_server.id, &guest.id)
+                .await
+                .is_ok(),
+            "the ban row of the banning server stands"
+        );
+        assert!(
+            harness.db.fetch_ban(&home.id, &guest.id).await.is_err(),
+            "no ban in the guest's own server"
+        );
+
+        // Control: its own server bans it, and it is gone.
+        let response = ban_user(&harness, &session_b.token, &home.id, &guest.id, "mine").await;
+        ban_answered(response, "its own server's ban").await;
+        assert!(
+            harness.db.fetch_user(&guest.id).await.is_err(),
+            "its own server removes the guest"
+        );
+        let removals = entries_of(&harness, &home.id, AuditLogAction::GuestRemove).await;
+        assert_eq!(removals.len(), 1, "one guest_remove entry: {removals:?}");
+        assert_eq!(removals[0].actor.as_deref(), Some(host.id.as_str()));
+    }
+
+    /// The guest removal is held to this server: its scope is the route's
+    /// own server id and nothing else, so the id of another server's guest,
+    /// which the ban takes like any other id, removes nothing. It is a
+    /// statement of the ban itself (a retry of an "already banned" guest
+    /// runs it again), run once, for the banned id, as a ban, in the
+    /// moderator's name: after the kept errors are answered and before the
+    /// purge. Nothing of it can fail the ban. Controls: the scope dropped,
+    /// or changed to `GuestScope::Own` or to any other id; the call moved
+    /// inside the member check or the `newly_banned` block; a `?` put on
+    /// it; the cause changed.
+    #[test]
+    fn the_ban_removes_a_guest_after_the_kept_errors() {
+        const GUEST: &str = "finish_guest_removal( db, voice_client, target.id, \
+             GuestScope::Server(&server.id), GuestRemovalCause::Banned, \
+             Some(user.id.as_str()), ) .await;";
+
+        let body = route_body();
+        assert_eq!(
+            body.matches("finish_guest_removal(").count(),
+            1,
+            "one guest removal: {body}"
+        );
+        assert_eq!(
+            body.matches("GuestScope::").count(),
+            1,
+            "one scope, the ban's own server: {body}"
+        );
+        let mut last = 0;
+        for needle in [EVICT, KEPT, GUEST, PURGE] {
+            assert_eq!(
+                body.matches(needle).count(),
+                1,
+                "the ban must carry `{needle}` exactly once: {body}"
+            );
+            let at = body.find(needle).expect("counted above");
+            assert!(last < at, "`{}` is out of order: {}", needle, body);
+            last = at;
+        }
+        assert_eq!(
+            depth_at(&body, body.find(GUEST).expect("counted above")),
+            1,
+            "the guest removal must not sit inside any block: {body}"
         );
     }
 }
