@@ -7,7 +7,7 @@ use revolt_database::{
     util::permissions::DatabasePermissionQuery,
     util::unreads::fetch_unreads_with_summary,
     voice::{get_channel_voice_state, UserVoiceChannel},
-    Channel, Database, Member, MemberCompositeKey, Presence, RelationshipStatus,
+    Channel, Database, Member, MemberCompositeKey, Presence, Relationship, RelationshipStatus,
 };
 use revolt_models::v0;
 use revolt_permissions::{calculate_channel_permissions, ChannelPermission};
@@ -25,6 +25,19 @@ fn own_memberships(members: &[Member], user_id: &str) -> HashMap<String, Member>
         .filter(|member| member.id.user == user_id)
         .map(|member| (member.id.server.clone(), member.clone()))
         .collect()
+}
+
+/// A relationship as carried in an event, in the form the user cache stores
+fn relationship_status(status: &v0::RelationshipStatus) -> RelationshipStatus {
+    match status {
+        v0::RelationshipStatus::None => RelationshipStatus::None,
+        v0::RelationshipStatus::User => RelationshipStatus::User,
+        v0::RelationshipStatus::Friend => RelationshipStatus::Friend,
+        v0::RelationshipStatus::Outgoing => RelationshipStatus::Outgoing,
+        v0::RelationshipStatus::Incoming => RelationshipStatus::Incoming,
+        v0::RelationshipStatus::Blocked => RelationshipStatus::Blocked,
+        v0::RelationshipStatus::BlockedOther => RelationshipStatus::BlockedOther,
+    }
 }
 
 /// Cache Manager
@@ -144,6 +157,39 @@ impl Cache {
             }
         } else {
             false
+        }
+    }
+
+    /// Record our relationship with another user on the cached self.
+    ///
+    /// Touches that one entry of `relations` and nothing else, so the
+    /// identity and flags permission checks read stay our own.
+    pub fn set_relationship(
+        &mut self,
+        other: &str,
+        status: RelationshipStatus,
+        note: Option<String>,
+    ) {
+        if other == self.user_id {
+            return;
+        }
+
+        let Some(user) = self.users.get_mut(&self.user_id) else {
+            return;
+        };
+
+        let relations = user.relations.get_or_insert_with(Vec::new);
+        relations.retain(|relation| relation.id != other);
+
+        if !matches!(
+            status,
+            RelationshipStatus::None | RelationshipStatus::User
+        ) {
+            relations.push(Relationship {
+                id: other.to_string(),
+                status,
+                note,
+            });
         }
     }
 }
@@ -969,12 +1015,37 @@ impl State {
                 *event_id = None;
             }
             EventV1::UserRelationship { id, user, .. } => {
-                self.cache.users.insert(id.clone(), user.clone().into());
+                // `id` is our own id and `user` is the other party. Their
+                // row must never be stored as the cached self, which every
+                // permission check on this connection runs as; only our
+                // relationship with them is taken from the event.
+                if *id != self.cache.user_id || user.id == self.cache.user_id {
+                    return false;
+                }
 
-                if self.cache.can_subscribe_to_user(id) {
-                    self.insert_subscription(id.clone()).await;
-                } else {
-                    self.remove_subscription(id).await;
+                let other = user.id.clone();
+                let was_followed = self.cache.users.get(&self.cache.user_id).is_some_and(|me| {
+                    matches!(
+                        me.relationship_with(&other),
+                        RelationshipStatus::Friend
+                            | RelationshipStatus::Incoming
+                            | RelationshipStatus::Outgoing
+                    )
+                });
+
+                self.cache.set_relationship(
+                    &other,
+                    relationship_status(&user.relationship),
+                    user.relationship_note.clone(),
+                );
+
+                // Their topic is dropped only if the relationship was the
+                // reason for it: Ready also follows users for other reasons
+                // (a shared voice channel) that the cache cannot re-check.
+                if self.cache.can_subscribe_to_user(&other) {
+                    self.insert_subscription(other).await;
+                } else if was_followed {
+                    self.remove_subscription(&other).await;
                 }
             }
 
@@ -2906,5 +2977,237 @@ mod tests {
         assert!(!state.cache.channels.contains_key(PRIVATE_S));
         let (add, _) = queued_changes(state.apply_state().await);
         assert!(add.is_empty(), "no Redis subscribe: {add:?}");
+    }
+
+    // --- relationship events and the cached self ---
+
+    const STAFF_ID: &str = "01USER0000000000000000STAFF";
+    const FRIEND_ID: &str = "01USER000000000000000FRIEND";
+
+    /// What `apply_relationship` publishes to our private topic: our own id,
+    /// and the other party as we now see them.
+    async fn relationship_event(other: User, status: v0::RelationshipStatus) -> EventV1 {
+        let mut user = other.into_known(None, false).await;
+        user.relationship = status;
+        EventV1::UserRelationship {
+            id: SELF_ID.to_string(),
+            user,
+        }
+    }
+
+    fn other_user(id: &str, privileged: bool) -> User {
+        User {
+            id: id.to_string(),
+            username: "other".to_string(),
+            privileged,
+            ..Default::default()
+        }
+    }
+
+    fn cached_self(state: &State) -> &User {
+        state.cache.users.get(SELF_ID).expect("cached self")
+    }
+
+    /// A hidden channel created after the relationship event must stay
+    /// hidden: neither forwarded, cached nor subscribed.
+    async fn assert_new_channel_stays_hidden(state: &mut State, db: &Database, case: &str) {
+        let mut event = EventV1::ChannelCreate(text_channel(NEW_TEXT, SERVER_G).into());
+        assert!(
+            !state.handle_incoming_event_v1(db, &mut event).await,
+            "{case}: a hidden channel was forwarded"
+        );
+        assert!(
+            !state.subscribed.read().await.contains(NEW_TEXT),
+            "{case}: a hidden channel was subscribed"
+        );
+        assert!(!state.cache.channels.contains_key(NEW_TEXT), "{case}");
+    }
+
+    /// The other party of a relationship event must never become the user
+    /// this connection's permission checks run as. Blocking the server owner
+    /// would otherwise hand the socket the owner's view of the server.
+    #[tokio::test]
+    async fn relationship_with_server_owner_keeps_the_cached_self() {
+        let db = test_db().await;
+        // owned by OTHER_ID, and nothing grants this member ViewChannel
+        let mut state = member_with_roles(&role_gated_server(&[]), &[]).await;
+
+        let mut event =
+            relationship_event(other_user(OTHER_ID, false), v0::RelationshipStatus::Blocked).await;
+        assert!(
+            state.handle_incoming_event_v1(&db, &mut event).await,
+            "our own relationship change is forwarded"
+        );
+
+        let me = cached_self(&state);
+        assert_eq!(me.id, SELF_ID, "the cached self was replaced");
+        assert_eq!(me.username, "self");
+        assert_eq!(
+            me.relationship_with(OTHER_ID),
+            revolt_database::RelationshipStatus::Blocked
+        );
+
+        assert_new_channel_stays_hidden(&mut state, &db, "blocked the owner").await;
+    }
+
+    /// Same for a platform staff account: `privileged` travels in the event
+    /// and must not land on the cached self.
+    #[tokio::test]
+    async fn relationship_with_staff_account_keeps_the_cached_self() {
+        let db = test_db().await;
+        let mut state = member_with_roles(&role_gated_server(&[]), &[]).await;
+
+        for status in [
+            v0::RelationshipStatus::Outgoing,
+            v0::RelationshipStatus::Blocked,
+            v0::RelationshipStatus::None,
+        ] {
+            let mut event = relationship_event(other_user(STAFF_ID, true), status.clone()).await;
+
+            // the flag survives the encoding the event travels in
+            let wire = serde_json::to_string(&event).expect("encode");
+            let decoded: EventV1 = serde_json::from_str(&wire).expect("decode");
+            let EventV1::UserRelationship { user, .. } = &decoded else {
+                unreachable!()
+            };
+            assert!(user.privileged, "fixture: the event carries the flag");
+
+            assert!(state.handle_incoming_event_v1(&db, &mut event).await);
+
+            let me = cached_self(&state);
+            assert_eq!(me.id, SELF_ID, "{status:?}: the cached self was replaced");
+            assert!(!me.privileged, "{status:?}: privileged leaked onto self");
+
+            assert_new_channel_stays_hidden(&mut state, &db, &format!("{status:?}")).await;
+        }
+    }
+
+    /// The event changes one entry of our relations and nothing else, and
+    /// follows the other user's topic, not our own.
+    #[tokio::test]
+    async fn relationship_event_merges_into_own_relations_and_follows_the_other_user() {
+        let db = test_db().await;
+        let mut state = member_with_roles(&role_gated_server(&[]), &[]).await;
+        state.insert_subscription(SELF_ID.to_string()).await;
+        state.apply_state().await;
+        state
+            .cache
+            .users
+            .get_mut(SELF_ID)
+            .expect("cached self")
+            .relations = Some(vec![revolt_database::Relationship {
+            id: FRIEND_ID.to_string(),
+            status: revolt_database::RelationshipStatus::Friend,
+            note: None,
+        }]);
+
+        // a new friend: their topic is subscribed, ours is kept
+        let mut event =
+            relationship_event(other_user(STAFF_ID, false), v0::RelationshipStatus::Friend).await;
+        assert!(state.handle_incoming_event_v1(&db, &mut event).await);
+
+        let me = cached_self(&state);
+        assert_eq!(
+            me.relationship_with(STAFF_ID),
+            revolt_database::RelationshipStatus::Friend
+        );
+        assert_eq!(
+            me.relationship_with(FRIEND_ID),
+            revolt_database::RelationshipStatus::Friend,
+            "an unrelated relation was lost"
+        );
+        assert_eq!(me.relations.as_ref().map(Vec::len), Some(2));
+
+        let (add, remove) = queued_changes(state.apply_state().await);
+        assert_eq!(add, vec![STAFF_ID.to_string()]);
+        assert!(remove.is_empty(), "nothing is dropped: {remove:?}");
+        assert!(state.subscribed.read().await.contains(SELF_ID));
+
+        // the same user again: one entry, updated in place
+        let mut event =
+            relationship_event(other_user(STAFF_ID, false), v0::RelationshipStatus::Blocked).await;
+        assert!(state.handle_incoming_event_v1(&db, &mut event).await);
+
+        let me = cached_self(&state);
+        assert_eq!(
+            me.relationship_with(STAFF_ID),
+            revolt_database::RelationshipStatus::Blocked
+        );
+        assert_eq!(me.relations.as_ref().map(Vec::len), Some(2));
+
+        let (add, remove) = queued_changes(state.apply_state().await);
+        assert!(add.is_empty(), "{add:?}");
+        assert_eq!(remove, vec![STAFF_ID.to_string()]);
+        assert!(state.subscribed.read().await.contains(SELF_ID));
+
+        // removed: the entry goes, the rest stays
+        let mut event =
+            relationship_event(other_user(STAFF_ID, false), v0::RelationshipStatus::None).await;
+        assert!(state.handle_incoming_event_v1(&db, &mut event).await);
+
+        let me = cached_self(&state);
+        assert_eq!(
+            me.relationship_with(STAFF_ID),
+            revolt_database::RelationshipStatus::None
+        );
+        assert_eq!(me.relations.as_ref().map(Vec::len), Some(1));
+        assert!(state.subscribed.read().await.contains(SELF_ID));
+    }
+
+    /// A user followed for another reason (Ready follows voice participants)
+    /// stays followed when a relationship that never caused it changes.
+    #[tokio::test]
+    async fn relationship_event_keeps_a_topic_it_did_not_cause() {
+        let db = test_db().await;
+        let mut state = member_with_roles(&role_gated_server(&[]), &[]).await;
+        state.insert_subscription(STAFF_ID.to_string()).await;
+        state.apply_state().await;
+
+        for status in [
+            v0::RelationshipStatus::Blocked,
+            v0::RelationshipStatus::BlockedOther,
+            v0::RelationshipStatus::None,
+        ] {
+            let mut event = relationship_event(other_user(STAFF_ID, false), status.clone()).await;
+            assert!(state.handle_incoming_event_v1(&db, &mut event).await);
+
+            let (add, remove) = queued_changes(state.apply_state().await);
+            assert!(
+                add.is_empty() && remove.is_empty(),
+                "{status:?}: {add:?} {remove:?}"
+            );
+            assert!(
+                state.subscribed.read().await.contains(STAFF_ID),
+                "{status:?}"
+            );
+        }
+    }
+
+    /// An event that is not about our own relationships changes nothing and
+    /// is not forwarded.
+    #[tokio::test]
+    async fn relationship_event_for_another_user_is_dropped() {
+        let db = test_db().await;
+        let mut state = member_with_roles(&role_gated_server(&[]), &[]).await;
+
+        let mut foreign = EventV1::UserRelationship {
+            id: FRIEND_ID.to_string(),
+            user: other_user(OTHER_ID, true).into_known(None, false).await,
+        };
+        assert!(!state.handle_incoming_event_v1(&db, &mut foreign).await);
+        assert!(!state.cache.users.contains_key(FRIEND_ID));
+
+        let mut about_self = EventV1::UserRelationship {
+            id: SELF_ID.to_string(),
+            user: other_user(SELF_ID, true).into_known(None, false).await,
+        };
+        assert!(!state.handle_incoming_event_v1(&db, &mut about_self).await);
+
+        let me = cached_self(&state);
+        assert_eq!(me.username, "self");
+        assert!(!me.privileged);
+        assert!(me.relations.as_ref().map_or(true, Vec::is_empty));
+
+        assert_new_channel_stays_hidden(&mut state, &db, "foreign events").await;
     }
 }
