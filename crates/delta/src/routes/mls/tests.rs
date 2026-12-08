@@ -127,6 +127,7 @@ async fn voice_channel_with_members(
             voice: Some(v0::VoiceInformation {
                 max_users: None,
                 disabled: false,
+                ..Default::default()
             }),
             announcement: None,
             ..Default::default()

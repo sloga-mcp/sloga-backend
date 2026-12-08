@@ -1,12 +1,17 @@
 use revolt_database::{
-    client_gate_is_set,
+    channel_takes_guest_calls, client_gate_is_set, merge_voice_edit,
     util::{
         audit_reason::AuditLogReason, permissions::DatabasePermissionQuery,
         protected_access::reconcile_channel, reference::Reference,
     },
-    voice::{delete_voice_channel, UserVoiceChannel, VoiceClient},
-    AuditLogAction, AuditLogChange, AuditLogDraft, AuditLogEntry, AuditValue, Channel, Database,
-    File, PartialChannel, Server, SystemMessage, User, AMQP,
+    voice::{
+        delete_voice_channel, end_voice_channel_call, remove_guests_from_voice_channel,
+        voice_channel_call_live, UserVoiceChannel, VoiceClient,
+    },
+    voice_edit_needs_mode_feature, voice_edit_weakens, AuditLogAction, AuditLogChange,
+    AuditLogDraft, AuditLogEntry, AuditValue, Channel, Database, File, PartialChannel, Server,
+    SystemMessage, User, VoiceE2eeMode, VoiceEditRefusal, VoiceInformation, AMQP,
+    VOICE_MODE_CLEAR_FIRST,
 };
 use revolt_models::v0;
 use revolt_permissions::{calculate_channel_permissions, ChannelPermission};
@@ -230,6 +235,12 @@ pub async fn edit(
         }
     }
 
+    // What this edit stores in `voice`, with every refusal that goes with
+    // it: a channel type that takes no such setting, the feature switch,
+    // the AFK channel, a call in progress. Hard gates like the one above
+    // (the owner is refused too), before anything is written.
+    let mut voice_edit = check_voice_edit(db, voice_client, &channel, &data).await?;
+
     let mut partial: PartialChannel = Default::default();
 
     // Transfer group ownership
@@ -336,9 +347,11 @@ pub async fn edit(
                 partial.spoiler = Some(new_spoiler);
             }
 
-            if let Some(new_voice) = data.voice {
-                *voice = Some(new_voice.clone().into());
-                partial.voice = Some(new_voice.into());
+            // A group has no call encryption mode and takes no guests
+            // (both were refused above), so its settings are replaced whole.
+            if let Some(new_voice) = voice_edit.write.take() {
+                *voice = Some(new_voice.clone());
+                partial.voice = Some(new_voice);
             }
 
             // Send out mutation system messages.
@@ -455,9 +468,14 @@ pub async fn edit(
                 partial.spoiler = Some(new_spoiler);
             }
 
-            if let Some(new_voice) = data.voice {
-                *voice = Some(new_voice.clone().into());
-                partial.voice = Some(new_voice.into());
+            // `voice` is stored whole, so this writes back the settings as
+            // merged onto the copy loaded above, and two edits at once can
+            // lose one writer's key. Not closed here: the write has to
+            // become conditional on the mode that was read before the mode
+            // feature is turned on.
+            if let Some(new_voice) = voice_edit.write.take() {
+                *voice = Some(new_voice.clone());
+                partial.voice = Some(new_voice);
             }
 
             if let Some(new_slowmode) = data.slowmode {
@@ -618,20 +636,34 @@ pub async fn edit(
         _ => return Err(create_error!(InvalidOperation)),
     };
 
+    // An edit whose only ask is a `voice` body that asks for the settings
+    // as they are stored (`VoiceEdit::asks_for_stored`) has nothing to
+    // store: no write and no update, as for an edit that asks nothing. The
+    // steps after the write still run (`follow_up_voice_edit`).
+    let stores_nothing = voice_edit.asks_for_stored
+        && partial == PartialChannel::default()
+        && data.remove.is_empty();
+
     // A group's voice reset was written as a default configuration above, so
-    // it must not also be cleared.
+    // it must not also be cleared. The user limit is cleared inside the
+    // `voice` written above, so that field goes no further: the model
+    // refuses it, and apps and services from before it existed cannot read
+    // it in an update's `clear`.
     let is_group = matches!(channel, Channel::Group { .. });
-    channel
-        .update(
-            db,
-            partial,
-            data.remove
-                .into_iter()
-                .filter(|field| !(is_group && matches!(field, v0::FieldsChannel::Voice)))
-                .map(|f| f.into())
-                .collect(),
-        )
-        .await?;
+    if !stores_nothing {
+        channel
+            .update(
+                db,
+                partial,
+                data.remove
+                    .into_iter()
+                    .filter(|field| !(is_group && matches!(field, v0::FieldsChannel::Voice)))
+                    .filter(|field| !matches!(field, v0::FieldsChannel::VoiceMaxUsers))
+                    .map(|f| f.into())
+                    .collect(),
+            )
+            .await?;
+    }
 
     // Written only once the edit is persisted, and before the de-voice block
     // below: its `?`s can still fail a request whose edit has already landed.
@@ -653,6 +685,23 @@ pub async fn edit(
     } else {
         Ok(Vec::new())
     };
+
+    // After every edit: guests out of a channel that no longer takes them,
+    // and the call ended when the edit asked for that (see
+    // `follow_up_voice_edit` for when each runs, and why sending the same
+    // edit again repairs a run that failed here). The result is kept like
+    // the one above: the voice steps below always run, then a failure is
+    // answered with the edit in place.
+    let voice_followed_up = follow_up_voice_edit(
+        db,
+        voice_client,
+        amqp,
+        &user,
+        &channel_before_edit,
+        &channel,
+        &voice_edit,
+    )
+    .await;
 
     if channel.voice().is_none() {
         // Pointer integrity: this PATCH may have just removed the channel's
@@ -702,9 +751,381 @@ pub async fn edit(
         }
     }
 
+    voice_followed_up?;
     reconciled?;
 
     Ok(Json(channel.into()))
+}
+
+/// What an edit does to a channel's voice settings, decided before anything
+/// is written.
+#[derive(Debug, Default, PartialEq)]
+struct VoiceEdit {
+    /// The settings to store in `voice`. Set only for a request that carries
+    /// a `voice` body or clears the user limit, and not for one that asks
+    /// for the settings as they are stored (`asks_for_stored`); nothing else
+    /// writes `voice`.
+    write: Option<VoiceInformation>,
+    /// Whether the channel's call encryption mode differs after the edit.
+    mode_changes: bool,
+    /// Whether the request names the call encryption mode or the guest
+    /// setting in its `voice` body, or removes `voice` (server channels
+    /// only). No body an app from before the mode sends names either key.
+    names_guest_or_mode: bool,
+    /// Whether the request asks for the call to be ended: `end_call`
+    /// together with a named mode or a removed `voice` (server channels
+    /// only).
+    ends_call: bool,
+    /// Whether the request's `voice` body is `e2ee_mode: "Automatic"` and
+    /// nothing else, on voice settings that store no mode: it asks for what
+    /// is stored, so nothing is written for it, and an edit that asks
+    /// nothing else stores and announces nothing (F17). Server channels
+    /// only.
+    asks_for_stored: bool,
+}
+
+fn mode_of(voice: Option<&VoiceInformation>) -> VoiceE2eeMode {
+    voice.map(|voice| voice.mode()).unwrap_or_default()
+}
+
+fn guests_of(voice: Option<&VoiceInformation>) -> bool {
+    voice.is_some_and(|voice| voice.guests_allowed())
+}
+
+/// The error a refused voice settings edit answers. Voice settings that
+/// carry a mode this build does not know take no edit until the mode is
+/// cleared, and say so; the rest are plain invalid requests.
+fn voice_edit_refusal_error(refusal: VoiceEditRefusal) -> revolt_result::Error {
+    match refusal {
+        VoiceEditRefusal::StoredModeUnknown => create_error!(FailedValidation {
+            error: VOICE_MODE_CLEAR_FIRST.to_string()
+        }),
+        VoiceEditRefusal::UnknownMode
+        | VoiceEditRefusal::GuestsNeedOpen
+        | VoiceEditRefusal::MaxUsersConflict => create_error!(InvalidOperation),
+    }
+}
+
+/// What this edit stores in `voice`, or its refusal. No reads: the channel
+/// as loaded, the request, and whether the mode feature is on.
+///
+/// A body with neither `e2ee_mode` nor `allow_guests` is what apps from
+/// before the mode existed send: it replaces the limit and the switch whole
+/// and keeps the stored mode and guest setting. A body with either, or a
+/// `VoiceMaxUsers` in `remove`, keeps every key it leaves out
+/// (`merge_voice_edit`). `remove` runs first, as in the route, so a body
+/// beside a removed `Voice` is merged onto nothing.
+///
+/// `e2ee_mode: "Automatic"` and nothing else, on voice settings that store
+/// no mode, is what is stored: nothing is written for it
+/// (`VoiceEdit::asks_for_stored`). It still names the mode, so the work
+/// after the edit runs as for any other body that names it.
+///
+/// Refused with `InvalidOperation` unless named:
+/// - the mode, the guest setting, `VoiceMaxUsers`, or `end_call` beside a
+///   `voice` body, on anything but a server text channel (a thread's
+///   creator gets here without ManageChannel);
+/// - `VoiceMaxUsers` on a channel with no voice settings, or beside a
+///   removed `Voice` or a body `max_users`;
+/// - a removed `Voice` beside a body that names the mode or the guest
+///   setting;
+/// - guests without the Open mode, and a mode this build does not know;
+/// - any voice edit but clearing the mode while the stored mode is one
+///   this build does not know (`FailedValidation`, see
+///   `voice_edit_refusal_error`);
+/// - with the feature off, an edit that newly sets a mode or newly lets
+///   guests in (`FeatureDisabled`). Going back to Automatic, turning guests
+///   off and sending a stored value again stay allowed.
+///
+/// A group keeps its whole-settings replace and never gets a mode.
+fn plan_voice_edit(
+    channel: &Channel,
+    data: &v0::DataEditChannel,
+    mode_feature_enabled: bool,
+) -> Result<VoiceEdit> {
+    let body_mode = data.voice.as_ref().and_then(|voice| voice.e2ee_mode);
+    let names_mode = body_mode.is_some();
+    let has_new_key = names_mode
+        || data
+            .voice
+            .as_ref()
+            .is_some_and(|voice| voice.allow_guests.is_some());
+    let clears_limit = data.remove.contains(&v0::FieldsChannel::VoiceMaxUsers);
+    let removes_voice = data.remove.contains(&v0::FieldsChannel::Voice);
+    let wants_call_ended = data.end_call == Some(true);
+
+    let Channel::TextChannel { voice: stored, .. } = channel else {
+        if has_new_key || clears_limit || (wants_call_ended && data.voice.is_some()) {
+            return Err(create_error!(InvalidOperation));
+        }
+
+        let write = match (channel, &data.voice) {
+            (Channel::Group { .. }, Some(body)) => {
+                Some(merge_voice_edit(None, Some(body), false).map_err(voice_edit_refusal_error)?)
+            }
+            _ => None,
+        };
+
+        return Ok(VoiceEdit {
+            write,
+            ..Default::default()
+        });
+    };
+    let stored = stored.as_ref();
+    let stored_mode = mode_of(stored);
+
+    if clears_limit && (removes_voice || stored.is_none()) {
+        return Err(create_error!(InvalidOperation));
+    }
+
+    if removes_voice && has_new_key {
+        return Err(create_error!(InvalidOperation));
+    }
+
+    if data.voice.is_none() && !clears_limit {
+        // `voice` is left alone, or removed whole and its mode with it.
+        return Ok(VoiceEdit {
+            write: None,
+            mode_changes: removes_voice && stored_mode != VoiceE2eeMode::Automatic,
+            names_guest_or_mode: removes_voice,
+            ends_call: wants_call_ended && removes_voice,
+            asks_for_stored: false,
+        });
+    }
+
+    // Over a mode this build does not know, only clearing it is taken.
+    if stored_mode == VoiceE2eeMode::Unknown
+        && !removes_voice
+        && body_mode.is_some_and(|mode| mode != v0::VoiceE2eeMode::Automatic)
+    {
+        return Err(voice_edit_refusal_error(
+            VoiceEditRefusal::StoredModeUnknown,
+        ));
+    }
+
+    let base = if removes_voice { None } else { stored };
+    let merged = merge_voice_edit(base, data.voice.as_ref(), clears_limit)
+        .map_err(voice_edit_refusal_error)?;
+
+    if !mode_feature_enabled && voice_edit_needs_mode_feature(stored, Some(&merged)) {
+        return Err(create_error!(FeatureDisabled {
+            feature: "voice_e2ee_mode".to_string()
+        }));
+    }
+
+    // Automatic alone over settings that store no mode (F17): what would
+    // be written is what is stored, so nothing is. A written-out Automatic,
+    // or any other key beside it, is still a write.
+    let only_automatic = data.voice.as_ref().is_some_and(|body| {
+        body.e2ee_mode == Some(v0::VoiceE2eeMode::Automatic)
+            && body.allow_guests.is_none()
+            && body.max_users.is_none()
+            && body.disabled.is_none()
+    });
+    let asks_for_stored =
+        only_automatic && !clears_limit && !removes_voice && stored == Some(&merged);
+
+    Ok(VoiceEdit {
+        mode_changes: merged.mode() != stored_mode,
+        write: if asks_for_stored { None } else { Some(merged) },
+        names_guest_or_mode: has_new_key || removes_voice,
+        ends_call: wants_call_ended && (names_mode || removes_voice),
+        asks_for_stored,
+    })
+}
+
+/// `plan_voice_edit` with the configured feature switch, then the two
+/// refusals that need a read. See `check_voice_edit_with`.
+async fn check_voice_edit(
+    db: &Database,
+    voice_client: &VoiceClient,
+    channel: &Channel,
+    data: &v0::DataEditChannel,
+) -> Result<VoiceEdit> {
+    let mode_feature_enabled = revolt_config::config()
+        .await
+        .features
+        .voice_e2ee_mode
+        .enabled;
+
+    check_voice_edit_with(db, voice_client, channel, data, mode_feature_enabled).await
+}
+
+/// `check_voice_edit`, given the feature switch.
+///
+/// On a server text channel, after `plan_voice_edit`:
+/// - the server's AFK channel may not start to require an encryption
+///   device: the idle sweep moves members into it whatever app they use
+///   (`InvalidOperation`);
+/// - a mode change while a call is live is refused with `VoiceCallActive`
+///   unless the request carries `end_call: true`. Removing `voice` from a
+///   channel that has a mode is such a change. A failed read refuses too.
+async fn check_voice_edit_with(
+    db: &Database,
+    voice_client: &VoiceClient,
+    channel: &Channel,
+    data: &v0::DataEditChannel,
+    mode_feature_enabled: bool,
+) -> Result<VoiceEdit> {
+    let edit = plan_voice_edit(channel, data, mode_feature_enabled)?;
+
+    let Channel::TextChannel { server, id, .. } = channel else {
+        return Ok(edit);
+    };
+
+    let requires_device_after = edit
+        .write
+        .as_ref()
+        .is_some_and(|voice| voice.mode().requires_device());
+    if requires_device_after && !channel.voice_mode().requires_device() {
+        let designated = db.fetch_server(server).await?.afk_channel_id;
+        if designated.as_deref() == Some(id.as_str()) {
+            return Err(create_error!(InvalidOperation));
+        }
+    }
+
+    if edit.mode_changes
+        && data.end_call != Some(true)
+        && voice_channel_call_live(db, voice_client, &UserVoiceChannel::from_channel(channel))
+            .await?
+    {
+        return Err(create_error!(VoiceCallActive));
+    }
+
+    Ok(edit)
+}
+
+/// The work an edit leaves behind once it is stored. Server text channels
+/// only; the route calls it after every edit.
+///
+/// - The channel now takes no guest calls (`channel_takes_guest_calls`),
+///   and either the request named the guest setting, the mode or a
+///   removed `voice` (`VoiceEdit::names_guest_or_mode`), or the channel
+///   took guest calls before this edit, whatever field took that away (it
+///   went mature, calling was turned off): the server's guest voice
+///   channel is cleared if it is this channel, and guests are removed from
+///   the call. Both halves at once run it once.
+/// - The request asked for the call to be ended (`VoiceEdit::ends_call`):
+///   it is ended, whether or not the mode changed this time.
+///
+/// An edit of a channel that took no guest calls, naming neither key
+/// (every body an app from before the mode sends, on an ordinary voice
+/// channel), asks nothing of the call: no roster read and no question to
+/// the media server, so a failing media server cannot fail that edit.
+///
+/// Both steps are safe to run again. A request that names the key runs the
+/// guest step whatever is stored, so sending a guest toggle-off, a mode
+/// change or a removed `voice` again repairs a run that failed, although
+/// the channel no longer took guest calls before the second send (F1). A
+/// change that names neither key (going mature) runs it on the transition
+/// only; after a failed run, an edit naming `allow_guests: false` repairs
+/// it, and a disabled or removed `voice` is torn down whole by the route.
+/// Every step runs; the first error is answered, except a failed guest step
+/// after an edit that asks for the stored settings
+/// (`VoiceEdit::asks_for_stored`), which is logged: that edit never fails.
+///
+/// The notice describes a change, so it is posted only when this edit made
+/// calls less protected, into the channel's own chat. A failed send does
+/// not fail the edit.
+async fn follow_up_voice_edit(
+    db: &Database,
+    voice_client: &VoiceClient,
+    amqp: &AMQP,
+    actor: &User,
+    before: &Channel,
+    after: &Channel,
+    edit: &VoiceEdit,
+) -> Result<()> {
+    let Channel::TextChannel { server, id, .. } = after else {
+        return Ok(());
+    };
+
+    let call = UserVoiceChannel::from_channel(after);
+    let mut outcome: Result<()> = Ok(());
+
+    // Never keyed on a `voice` body alone: every limit or switch edit from
+    // an app before the mode would then read the roster and ask the media
+    // server, and fail when it fails (R1/R2-M1).
+    if !channel_takes_guest_calls(after)
+        && (edit.names_guest_or_mode || channel_takes_guest_calls(before))
+    {
+        let cleared = Server::clear_guest_voice_channel_if_pointing_at(db, server, id).await;
+        let removed = remove_guests_from_voice_channel(db, voice_client, &call).await;
+        let guests_out = cleared.and(removed);
+        if edit.asks_for_stored {
+            // `e2ee_mode: "Automatic"` over no mode does nothing and gives no
+            // error, flag on or off (the steward's F17 rule). The step still
+            // runs, so sending this body again repairs a run that failed
+            // (F1), but its own failure (a stale node key, a media server
+            // that is down) is logged and not answered.
+            if let Err(error) = guests_out {
+                log::warn!(
+                    "guest step after an edit that changed nothing in channel {}: {:?}",
+                    id,
+                    error
+                );
+            }
+        } else {
+            outcome = outcome.and(guests_out);
+        }
+    }
+
+    if edit.ends_call {
+        let ended = end_voice_channel_call(db, voice_client, &call).await;
+        outcome = outcome.and(ended);
+    }
+
+    if let Some(content) = weakening_notice(before.stored_voice(), after.stored_voice()) {
+        SystemMessage::Text { content }
+            .into_message(id.to_string())
+            .send(
+                db,
+                Some(amqp),
+                actor.as_author_for_system(),
+                None,
+                None,
+                after,
+                false,
+            )
+            .await
+            .ok();
+    }
+
+    outcome
+}
+
+/// The notice for an edit that made calls in a channel less protected, if
+/// it did (`voice_edit_weakens`): the mode went to Open, or from one that
+/// requires encryption back to Automatic, or guests were let in.
+fn weakening_notice(
+    before: Option<&VoiceInformation>,
+    after: Option<&VoiceInformation>,
+) -> Option<String> {
+    if !voice_edit_weakens(before, after) {
+        return None;
+    }
+
+    let (old, new) = (mode_of(before), mode_of(after));
+    let mut lines = Vec::new();
+
+    if new == VoiceE2eeMode::Open && old != VoiceE2eeMode::Open {
+        lines.push("Calls in this channel are no longer end-to-end encrypted.");
+    } else if new == VoiceE2eeMode::Automatic && old.requires_device() {
+        lines.push(
+            "Calls in this channel no longer require encryption. A call here is \
+             unencrypted while someone in it cannot encrypt.",
+        );
+    }
+
+    if guests_of(after) && !guests_of(before) {
+        lines.push("Guests can now join calls in this channel.");
+    }
+
+    if lines.is_empty() {
+        None
+    } else {
+        Some(lines.join(" "))
+    }
 }
 
 /// Write the `channel_update` audit entry for an edit that has been persisted.
@@ -765,6 +1186,9 @@ async fn record_channel_update(
 /// - `voice`, `tags` and `default_permissions` are structured, so they carry
 ///   only `new: Bool(true)`, meaning "changed". Their contents are not copied
 ///   into the log.
+/// - `voice.e2ee_mode` (the mode's name) and `voice.allow_guests` (`Bool`)
+///   carry old and new, beside the `voice` marker and right after it. No
+///   voice settings, or none of that key, read as `Automatic` and `false`.
 ///
 /// Left out: `archived_timestamp`, which the route stamps as a side effect of
 /// `archived`, and `owner`, which only groups have. A group, or any other
@@ -899,6 +1323,18 @@ fn channel_update_changes(before: &Channel, after: &Channel) -> Vec<AuditLogChan
             },
         ) => {
             changed_marker(&mut changes, "voice", old_voice != voice, true);
+            push_if_changed(
+                &mut changes,
+                "voice.e2ee_mode",
+                variant_name(&mode_of(old_voice.as_ref())),
+                variant_name(&mode_of(voice.as_ref())),
+            );
+            push_if_changed(
+                &mut changes,
+                "voice.allow_guests",
+                flag(guests_of(old_voice.as_ref())),
+                flag(guests_of(voice.as_ref())),
+            );
             push_if_changed(
                 &mut changes,
                 "slowmode",
@@ -1057,16 +1493,27 @@ fn gates_turned_on(channel: &Channel, data: &v0::DataEditChannel) -> bool {
 /// wins over a `Voice` in `remove` here, and the stored result of that
 /// conflict is driver-dependent in the same way. Any other channel type
 /// answers `false`.
+///
+/// The settings after the edit are the ones the route stores
+/// (`merge_voice_edit`): a body from before the mode existed turns calling
+/// on unless it says `disabled`, and a body that names the mode or the
+/// guest setting keeps the stored switch. An edit the merge refuses answers
+/// `false`; the route refuses it right after.
 fn voice_after_edit(channel: &Channel, data: &v0::DataEditChannel) -> bool {
     let Channel::TextChannel { voice, .. } = channel else {
         return false;
     };
 
-    match &data.voice {
-        Some(voice) => !voice.disabled,
-        None if data.remove.contains(&v0::FieldsChannel::Voice) => false,
-        None => voice.as_ref().is_some_and(|voice| !voice.disabled),
+    let removes_voice = data.remove.contains(&v0::FieldsChannel::Voice);
+    let clears_limit = data.remove.contains(&v0::FieldsChannel::VoiceMaxUsers);
+
+    if data.voice.is_none() && !clears_limit {
+        return !removes_voice && voice.as_ref().is_some_and(|voice| !voice.disabled);
     }
+
+    let stored = if removes_voice { None } else { voice.as_ref() };
+    merge_voice_edit(stored, data.voice.as_ref(), clears_limit)
+        .is_ok_and(|voice| !voice.disabled)
 }
 
 /// Validate a submitted forum tag set against the forum's current tags and
@@ -2502,6 +2949,7 @@ mod tests {
             Some(revolt_database::VoiceInformation {
                 max_users: None,
                 disabled: true,
+                ..Default::default()
             }),
         );
         assert!(!voice_after_edit(&disabled, &edit_body(json!({}))));
@@ -2806,6 +3254,7 @@ mod tests {
             Some(revolt_database::VoiceInformation {
                 max_users: None,
                 disabled: true,
+                ..Default::default()
             })
         };
 
@@ -2903,6 +3352,7 @@ mod tests {
         let off = revolt_database::VoiceInformation {
             max_users: None,
             disabled: true,
+            ..Default::default()
         };
         // Seeded straight through the model, past every route check.
         let mut afk = new_voice_channel(
@@ -4209,5 +4659,2457 @@ mod tests {
                 "de-voicing the guest voice channel clears the pointer ({body})"
             );
         }
+    }
+
+    // ---- Call encryption mode and the guest setting --------------------------
+    //
+    // The HTTP tests below run with the mode feature off, as shipped, unless
+    // their name says otherwise: a stored mode is seeded straight into the
+    // database. The ones that turn it on overwrite the config, which a
+    // process can do once, so they are for nextest (one process a test).
+
+    use revolt_database::{events::client::EventV1, VoiceE2eeMode, VoiceInformation};
+
+    /// What a refused voice edit over a mode this build does not know says.
+    const CLEAR_FIRST: &str = "clear the channel's encryption mode first";
+
+    fn settings(
+        max_users: Option<usize>,
+        disabled: bool,
+        e2ee_mode: Option<VoiceE2eeMode>,
+        allow_guests: Option<bool>,
+    ) -> VoiceInformation {
+        VoiceInformation {
+            max_users,
+            disabled,
+            e2ee_mode,
+            allow_guests,
+        }
+    }
+
+    fn decoded(value: serde_json::Value) -> revolt_database::Channel {
+        serde_json::from_value(value.clone()).unwrap_or_else(|error| panic!("{}: {}", value, error))
+    }
+
+    /// `plan_voice_edit`, a refusal as the debug text of its error type.
+    fn planned(
+        channel: &revolt_database::Channel,
+        body: serde_json::Value,
+        mode_feature_enabled: bool,
+    ) -> std::result::Result<super::VoiceEdit, String> {
+        super::plan_voice_edit(channel, &edit_body(body), mode_feature_enabled)
+            .map_err(|error| format!("{:?}", error.error_type))
+    }
+
+    /// The route's text around the voice edit: the check runs once, after
+    /// the protected refusal and before anything is written; `voice` is
+    /// written only from its answer; `VoiceMaxUsers` is taken out of what
+    /// the model gets; the follow-up is bound once to a name, after the
+    /// audit record and the kept reconcile and before the de-voice block,
+    /// and answered just before the kept reconcile. Mutations: the check
+    /// moved below `let mut partial`; an arm writing `data.voice`; the
+    /// filter dropped; `?` on the follow-up call; the kept result dropped.
+    ///
+    /// None of these strings is in the route as it was before the mode
+    /// existed.
+    #[test]
+    fn the_voice_edit_is_checked_before_any_write_and_followed_up_after_it() {
+        const CHECK: &str =
+            "let mut voice_edit = check_voice_edit(db, voice_client, &channel, &data).await?;";
+        const PROTECTED: &str = "return Err(create_error!(ChannelProtected));";
+        const WRITE: &str = "if let Some(new_voice) = voice_edit.write.take() { \
+             *voice = Some(new_voice.clone()); partial.voice = Some(new_voice); }";
+        const STRIP: &str =
+            ".filter(|field| !matches!(field, v0::FieldsChannel::VoiceMaxUsers))";
+        const RECORD: &str =
+            "record_channel_update(db, &user, &channel_before_edit, &channel, reason).await;";
+        const KEPT: &str = "let reconciled = if clears_default_permissions {";
+        const FOLLOW: &str = "let voice_followed_up = follow_up_voice_edit( db, voice_client, \
+             amqp, &user, &channel_before_edit, &channel, &voice_edit, ) .await;";
+        const DEVOICE: &str = "if channel.voice().is_none() {";
+        const TAIL: &str = "voice_followed_up?; reconciled?; Ok(Json(channel.into())) }";
+
+        let body = route_body();
+        let at = |needle: &str| {
+            assert_eq!(body.matches(needle).count(), 1, "`{}` in {}", needle, body);
+            body.find(needle).expect("counted above")
+        };
+
+        let check = at(CHECK);
+        assert!(at(PROTECTED) < check, "{}", body);
+        for needle in [
+            "let mut partial",
+            "db.mark_attachment_as_deleted(",
+            "File::use_channel_icon(",
+            "SystemMessage::",
+            "channel .update(",
+        ] {
+            let first = body.find(needle).expect("the route has it");
+            assert!(check < first, "the check must precede `{}`: {}", needle, body);
+        }
+
+        // Both arms that can hold voice settings write the check's answer,
+        // and nothing else writes them but the group reset.
+        assert_eq!(body.matches(WRITE).count(), 2, "{}", body);
+        assert_eq!(body.matches("partial.voice =").count(), 3, "{}", body);
+        assert_eq!(
+            body.matches("partial.voice = Some(Default::default());").count(),
+            1,
+            "{}",
+            body
+        );
+        assert!(!body.contains("= data.voice"), "{}", body);
+
+        let update = body.find("channel .update(").expect("the write");
+        let strip = at(STRIP);
+        let record = at(RECORD);
+        assert!(update < strip && strip < record, "{}", body);
+
+        let follow = at(FOLLOW);
+        assert!(
+            record < follow && at(KEPT) < follow && follow < at(DEVOICE),
+            "after the record and the kept reconcile, before the voice steps: {}",
+            body
+        );
+        assert!(body.ends_with(TAIL), "{}", body);
+        assert_eq!(body.matches("voice_followed_up").count(), 2, "{}", body);
+        assert_eq!(body.matches("follow_up_voice_edit(").count(), 1, "{}", body);
+    }
+
+    /// The three bodies shipped apps send, on voice settings without a mode
+    /// and with one, the feature on or off: the limit and the switch are
+    /// replaced whole exactly as before (a limit left out is cleared,
+    /// `disabled` left out turns calling on) and the stored mode and guest
+    /// setting are kept. They name neither the mode nor the guest setting,
+    /// so on a channel that took no guest calls they run no guest step
+    /// (R1/R2-M1). Controls: the legacy rule merged per key (the limit and
+    /// the switch survive); every `voice` body counted as naming a key.
+    #[test]
+    fn shipped_app_bodies_replace_the_limit_and_the_switch_and_keep_the_mode() {
+        for (mode, guests) in [
+            (None, None),
+            (Some(VoiceE2eeMode::EncryptedOnly), None),
+            (Some(VoiceE2eeMode::Open), Some(true)),
+        ] {
+            let channel = text_channel(
+                false,
+                false,
+                None,
+                Some(settings(Some(9), true, mode, guests)),
+            );
+            for enabled in [false, true] {
+                for (voice, max_users, disabled) in [
+                    (json!({}), None, false),
+                    (json!({ "disabled": true }), None, true),
+                    (json!({ "max_users": 5 }), Some(5), false),
+                ] {
+                    let edit = planned(&channel, json!({ "voice": voice }), enabled)
+                        .unwrap_or_else(|error| panic!("{} refused: {}", voice, error));
+                    assert_eq!(
+                        edit,
+                        super::VoiceEdit {
+                            write: Some(settings(max_users, disabled, mode, guests)),
+                            mode_changes: false,
+                            names_guest_or_mode: false,
+                            ends_call: false,
+                            asks_for_stored: false,
+                        },
+                        "{voice} over {mode:?}, feature {enabled}"
+                    );
+                }
+            }
+        }
+
+        // On a plain text channel each still makes it a voice channel.
+        let plain = text_channel(false, false, None, None);
+        for voice in [json!({}), json!({ "max_users": 5 })] {
+            let edit = planned(&plain, json!({ "voice": voice }), false).expect("taken");
+            assert!(edit.write.is_some(), "{}", voice);
+        }
+    }
+
+    /// What each edit stores in `voice`, or how it is refused. Controls:
+    /// the feature check dropped (the `FeatureDisabled` rows go through),
+    /// the feature check on the body instead of on what changes (the
+    /// re-sent and the going-back rows are refused).
+    #[test]
+    fn voice_edit_plan_cases() {
+        use revolt_database::VoiceE2eeMode::{EncryptedOnly, Open, Unknown};
+
+        const REFUSED: &str = "InvalidOperation";
+        const OFF: &str = "voice_e2ee_mode";
+
+        let limited = settings(Some(9), true, None, None);
+        let locked = settings(Some(9), true, Some(EncryptedOnly), None);
+        let open = settings(None, false, Some(Open), Some(true));
+        let open_no_guests = settings(None, false, Some(Open), None);
+        let unknown = settings(Some(9), false, Some(Unknown), None);
+        fn wrote(
+            voice: VoiceInformation,
+        ) -> std::result::Result<Option<VoiceInformation>, &'static str> {
+            Ok(Some(voice))
+        }
+
+        let rows: Vec<(
+            Option<&VoiceInformation>,
+            serde_json::Value,
+            bool,
+            std::result::Result<Option<VoiceInformation>, &'static str>,
+        )> = vec![
+            // Automatic alone over no mode is what is stored: nothing is
+            // written, the feature on or off (F17).
+            (
+                Some(&limited),
+                json!({ "voice": { "e2ee_mode": "Automatic" } }),
+                false,
+                Ok(None),
+            ),
+            (
+                Some(&limited),
+                json!({ "voice": { "e2ee_mode": "Automatic" } }),
+                true,
+                Ok(None),
+            ),
+            // A body with a new key keeps what it leaves out.
+            (
+                Some(&limited),
+                json!({ "voice": { "e2ee_mode": "Automatic", "max_users": 9 } }),
+                false,
+                wrote(limited.clone()),
+            ),
+            (
+                Some(&limited),
+                json!({ "voice": { "allow_guests": false } }),
+                false,
+                wrote(limited.clone()),
+            ),
+            (
+                Some(&locked),
+                json!({ "voice": { "allow_guests": false, "max_users": 3 } }),
+                false,
+                wrote(settings(Some(3), true, Some(EncryptedOnly), None)),
+            ),
+            (
+                Some(&limited),
+                json!({ "voice": { "e2ee_mode": "EncryptedOnly" } }),
+                true,
+                wrote(locked.clone()),
+            ),
+            (
+                Some(&limited),
+                json!({ "voice": { "e2ee_mode": "Open", "allow_guests": true } }),
+                true,
+                wrote(settings(Some(9), true, Some(Open), Some(true))),
+            ),
+            (
+                Some(&open_no_guests),
+                json!({ "voice": { "allow_guests": true } }),
+                true,
+                wrote(open.clone()),
+            ),
+            // The feature off: nothing new is set.
+            (
+                Some(&limited),
+                json!({ "voice": { "e2ee_mode": "EncryptedOnly" } }),
+                false,
+                Err(OFF),
+            ),
+            (
+                Some(&limited),
+                json!({ "voice": { "e2ee_mode": "Open" } }),
+                false,
+                Err(OFF),
+            ),
+            (
+                Some(&locked),
+                json!({ "voice": { "e2ee_mode": "Open" } }),
+                false,
+                Err(OFF),
+            ),
+            (
+                Some(&open_no_guests),
+                json!({ "voice": { "allow_guests": true } }),
+                false,
+                Err(OFF),
+            ),
+            (
+                None,
+                json!({ "voice": { "e2ee_mode": "Open", "allow_guests": true } }),
+                false,
+                Err(OFF),
+            ),
+            // The feature off: a stored value sent again, and going back.
+            (
+                Some(&locked),
+                json!({ "voice": { "e2ee_mode": "EncryptedOnly" } }),
+                false,
+                wrote(locked.clone()),
+            ),
+            (
+                Some(&open),
+                json!({ "voice": { "e2ee_mode": "Open", "allow_guests": true } }),
+                false,
+                wrote(open.clone()),
+            ),
+            (
+                Some(&locked),
+                json!({ "voice": { "e2ee_mode": "Automatic" } }),
+                false,
+                wrote(limited.clone()),
+            ),
+            (
+                Some(&open),
+                json!({ "voice": { "allow_guests": false } }),
+                false,
+                wrote(open_no_guests.clone()),
+            ),
+            // Leaving Open drops the guest setting; Automatic is stored as
+            // no key at all.
+            (
+                Some(&open),
+                json!({ "voice": { "e2ee_mode": "Automatic" } }),
+                false,
+                wrote(settings(None, false, None, None)),
+            ),
+            (
+                None,
+                json!({ "voice": { "e2ee_mode": "Automatic" } }),
+                false,
+                wrote(VoiceInformation::default()),
+            ),
+            // Guests need Open; a mode nobody knows is never taken.
+            (
+                Some(&locked),
+                json!({ "voice": { "allow_guests": true } }),
+                true,
+                Err(REFUSED),
+            ),
+            (
+                Some(&limited),
+                json!({ "voice": { "e2ee_mode": "EncryptedOnly", "allow_guests": true } }),
+                true,
+                Err(REFUSED),
+            ),
+            (
+                Some(&limited),
+                json!({ "voice": { "e2ee_mode": "Unknown" } }),
+                true,
+                Err(REFUSED),
+            ),
+            (
+                Some(&limited),
+                json!({ "voice": { "e2ee_mode": "SomethingNew" } }),
+                true,
+                Err(REFUSED),
+            ),
+            // The user limit, cleared through `remove`.
+            (
+                Some(&locked),
+                json!({ "remove": ["VoiceMaxUsers"] }),
+                false,
+                wrote(settings(None, true, Some(EncryptedOnly), None)),
+            ),
+            (
+                Some(&locked),
+                json!({ "remove": ["VoiceMaxUsers"], "voice": {} }),
+                false,
+                wrote(settings(None, true, Some(EncryptedOnly), None)),
+            ),
+            (
+                Some(&locked),
+                json!({ "remove": ["VoiceMaxUsers"], "voice": { "disabled": false } }),
+                false,
+                wrote(settings(None, false, Some(EncryptedOnly), None)),
+            ),
+            (
+                Some(&locked),
+                json!({ "remove": ["VoiceMaxUsers"], "voice": { "max_users": 4 } }),
+                false,
+                Err(REFUSED),
+            ),
+            (
+                None,
+                json!({ "remove": ["VoiceMaxUsers"] }),
+                false,
+                Err(REFUSED),
+            ),
+            (
+                Some(&locked),
+                json!({ "remove": ["Voice", "VoiceMaxUsers"] }),
+                false,
+                Err(REFUSED),
+            ),
+            // `voice` removed: nothing is written into it, and a body with
+            // a new key beside it is refused.
+            (Some(&locked), json!({ "remove": ["Voice"] }), false, Ok(None)),
+            (
+                Some(&locked),
+                json!({ "remove": ["Voice"], "voice": { "e2ee_mode": "Automatic" } }),
+                true,
+                Err(REFUSED),
+            ),
+            (
+                Some(&locked),
+                json!({ "remove": ["Voice"], "voice": { "max_users": 2 } }),
+                false,
+                wrote(settings(Some(2), false, None, None)),
+            ),
+            // An edit that is not about voice never writes it.
+            (Some(&locked), json!({ "name": "renamed" }), false, Ok(None)),
+            (Some(&unknown), json!({ "name": "renamed" }), false, Ok(None)),
+            // A stored mode this build does not know: cleared, or left alone.
+            (
+                Some(&unknown),
+                json!({ "voice": { "e2ee_mode": "Automatic" } }),
+                false,
+                wrote(settings(Some(9), false, None, None)),
+            ),
+            (
+                Some(&unknown),
+                json!({ "voice": { "e2ee_mode": "Open" } }),
+                true,
+                Err(CLEAR_FIRST),
+            ),
+            (
+                Some(&unknown),
+                json!({ "voice": { "e2ee_mode": "EncryptedOnly" } }),
+                true,
+                Err(CLEAR_FIRST),
+            ),
+            (
+                Some(&unknown),
+                json!({ "voice": { "e2ee_mode": "Open" } }),
+                false,
+                Err(CLEAR_FIRST),
+            ),
+            (
+                Some(&unknown),
+                json!({ "voice": { "max_users": 5 } }),
+                true,
+                Err(CLEAR_FIRST),
+            ),
+            (
+                Some(&unknown),
+                json!({ "voice": { "disabled": true } }),
+                false,
+                Err(CLEAR_FIRST),
+            ),
+            (
+                Some(&unknown),
+                json!({ "voice": { "allow_guests": false } }),
+                true,
+                Err(CLEAR_FIRST),
+            ),
+            (
+                Some(&unknown),
+                json!({ "remove": ["VoiceMaxUsers"] }),
+                true,
+                Err(CLEAR_FIRST),
+            ),
+        ];
+
+        for (stored, body, enabled, want) in rows {
+            let channel = text_channel(false, false, None, stored.cloned());
+            let got = planned(&channel, body.clone(), enabled);
+            match want {
+                Ok(write) => assert_eq!(
+                    got.as_ref().map(|edit| &edit.write),
+                    Ok(&write),
+                    "{body} over {stored:?}, feature {enabled}"
+                ),
+                Err(kind) => {
+                    assert!(
+                        got.as_ref().is_err_and(|error| error.contains(kind)),
+                        "{} over {:?}, feature {}: wanted {}, got {:?}",
+                        body,
+                        stored,
+                        enabled,
+                        kind,
+                        got
+                    );
+                    if kind == CLEAR_FIRST {
+                        assert!(
+                            got.as_ref().is_err_and(|error| error.contains("FailedValidation")),
+                            "{}: {:?}",
+                            body,
+                            got
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    /// (mode changes, mode or guest setting named, call end asked for). A
+    /// mode change is the mode before against the mode after, and removing
+    /// `voice` from a channel with a mode is one. The mode or the guest
+    /// setting is named by a key in the body or by a removed `voice`, never
+    /// by a body from before the mode (R1/R2-M1). The call end is asked for
+    /// by `end_call` beside a named mode or a removed `voice`, changed or
+    /// not, and by nothing else. Controls: `ends_call` tied to
+    /// `mode_changes` (the re-sent row goes red); `end_call` alone counted
+    /// (the rename row); every `voice` body counted as naming a key (the
+    /// two `disabled` rows).
+    #[test]
+    fn a_mode_change_and_an_asked_for_call_end_are_told_apart() {
+        use revolt_database::VoiceE2eeMode::{EncryptedOnly, Unknown};
+
+        let limited = settings(Some(9), true, None, None);
+        let locked = settings(Some(9), false, Some(EncryptedOnly), None);
+        let unknown = settings(None, false, Some(Unknown), None);
+
+        for (stored, body, want) in [
+            (
+                &locked,
+                json!({ "voice": { "e2ee_mode": "Automatic" } }),
+                (true, true, false),
+            ),
+            (
+                &locked,
+                json!({ "voice": { "e2ee_mode": "Automatic" }, "end_call": true }),
+                (true, true, true),
+            ),
+            // The same body again, once the mode is gone.
+            (
+                &limited,
+                json!({ "voice": { "e2ee_mode": "Automatic" }, "end_call": true }),
+                (false, true, true),
+            ),
+            (
+                &limited,
+                json!({ "voice": { "e2ee_mode": "Automatic" } }),
+                (false, true, false),
+            ),
+            (
+                &limited,
+                json!({ "voice": { "disabled": false }, "end_call": true }),
+                (false, false, false),
+            ),
+            (
+                &limited,
+                json!({ "name": "renamed", "end_call": true }),
+                (false, false, false),
+            ),
+            (&locked, json!({ "remove": ["Voice"] }), (true, true, false)),
+            (
+                &locked,
+                json!({ "remove": ["Voice"], "end_call": true }),
+                (true, true, true),
+            ),
+            (&limited, json!({ "remove": ["Voice"] }), (false, true, false)),
+            (
+                &locked,
+                json!({ "remove": ["Voice"], "voice": { "max_users": 2 } }),
+                (true, true, false),
+            ),
+            (
+                &locked,
+                json!({ "voice": { "disabled": true } }),
+                (false, false, false),
+            ),
+            (
+                &locked,
+                json!({ "remove": ["VoiceMaxUsers"] }),
+                (false, false, false),
+            ),
+            (
+                &unknown,
+                json!({ "voice": { "e2ee_mode": "Automatic" } }),
+                (true, true, false),
+            ),
+            (&unknown, json!({ "remove": ["Voice"] }), (true, true, false)),
+        ] {
+            let channel = text_channel(false, false, None, Some(stored.clone()));
+            for enabled in [false, true] {
+                let edit = planned(&channel, body.clone(), enabled)
+                    .unwrap_or_else(|error| panic!("{} refused: {}", body, error));
+                assert_eq!(
+                    (edit.mode_changes, edit.names_guest_or_mode, edit.ends_call),
+                    want,
+                    "{body} over {stored:?}, feature {enabled}"
+                );
+            }
+        }
+    }
+
+    /// `e2ee_mode: "Automatic"` and nothing else, on voice settings that
+    /// store no mode, asks for what is stored (F17): nothing to write, the
+    /// feature on or off. It still names the mode, so the guest step and an
+    /// asked-for call end run as for any body that names it. Any other key
+    /// beside it, a stored mode, a written-out Automatic, or no voice
+    /// settings at all is a write as before. Controls: the "nothing else"
+    /// half dropped (the `max_users` and `allow_guests` rows stop writing);
+    /// the comparison with what is stored dropped (the EncryptedOnly, the
+    /// written-out and the unknown rows stop writing).
+    #[test]
+    fn automatic_alone_over_no_mode_asks_for_what_is_stored() {
+        use revolt_database::VoiceE2eeMode::{Automatic, EncryptedOnly, Unknown};
+
+        let limited = settings(Some(9), true, None, None);
+        let asked = |ends_call: bool| super::VoiceEdit {
+            write: None,
+            mode_changes: false,
+            names_guest_or_mode: true,
+            ends_call,
+            asks_for_stored: true,
+        };
+
+        for enabled in [false, true] {
+            let channel = text_channel(false, false, None, Some(limited.clone()));
+            assert_eq!(
+                planned(&channel, json!({ "voice": { "e2ee_mode": "Automatic" } }), enabled),
+                Ok(asked(false)),
+                "feature {enabled}"
+            );
+            assert_eq!(
+                planned(
+                    &channel,
+                    json!({ "voice": { "e2ee_mode": "Automatic" }, "end_call": true }),
+                    enabled,
+                ),
+                Ok(asked(true)),
+                "feature {enabled}"
+            );
+
+            for (stored, body, want) in [
+                (
+                    Some(limited.clone()),
+                    json!({ "voice": { "e2ee_mode": "Automatic", "max_users": 9 } }),
+                    limited.clone(),
+                ),
+                (
+                    Some(limited.clone()),
+                    json!({ "voice": { "e2ee_mode": "Automatic", "allow_guests": false } }),
+                    limited.clone(),
+                ),
+                (
+                    Some(settings(Some(9), true, Some(EncryptedOnly), None)),
+                    json!({ "voice": { "e2ee_mode": "Automatic" } }),
+                    limited.clone(),
+                ),
+                (
+                    Some(settings(Some(9), true, Some(Automatic), None)),
+                    json!({ "voice": { "e2ee_mode": "Automatic" } }),
+                    limited.clone(),
+                ),
+                (
+                    Some(settings(Some(9), false, Some(Unknown), None)),
+                    json!({ "voice": { "e2ee_mode": "Automatic" } }),
+                    settings(Some(9), false, None, None),
+                ),
+                (
+                    None,
+                    json!({ "voice": { "e2ee_mode": "Automatic" } }),
+                    VoiceInformation::default(),
+                ),
+            ] {
+                let channel = text_channel(false, false, None, stored.clone());
+                let edit = planned(&channel, body.clone(), enabled)
+                    .unwrap_or_else(|error| panic!("{} refused: {}", body, error));
+                assert_eq!(edit.write, Some(want), "{body} over {stored:?}, feature {enabled}");
+                assert!(!edit.asks_for_stored, "{} over {:?}", body, stored);
+            }
+        }
+    }
+
+    /// The body of the function whose definition starts with `definition`
+    /// in this file, comment lines dropped and whitespace collapsed (as
+    /// `route_body`).
+    fn fn_body(definition: &str) -> String {
+        const SOURCE: &str = include_str!("channel_edit.rs");
+        let at = SOURCE.find(definition).expect("the function is defined");
+        let open = at + SOURCE[at..].find('{').expect("a body");
+        braced(SOURCE, open)
+            .lines()
+            .filter(|line| !line.trim_start().starts_with("//"))
+            .collect::<Vec<_>>()
+            .join(" ")
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+    }
+
+    /// R1/R2-M1 and M2 on the text. The follow-up's guest step, and only
+    /// it, clears the guest voice channel and removes guests; it runs when
+    /// the channel takes no guest calls after the edit and the request
+    /// named the key or the channel took guest calls before it, never on a
+    /// `voice` body alone. Its failure is answered, except after an edit
+    /// that asks for the stored settings, where it is logged (F17: that
+    /// edit never fails). The route skips its write only for an edit that
+    /// asks for the stored settings and nothing else. Mutations: the rule
+    /// before this fix (`edit.touches_voice && ...`); the `before` half
+    /// dropped; the failure answered whatever was asked; the write run
+    /// whatever is asked (the F17 route tests go red too).
+    #[test]
+    fn the_guest_step_follows_a_named_key_or_a_lost_guest_channel() {
+        const GUARD: &str = "if !channel_takes_guest_calls(after) && \
+             (edit.names_guest_or_mode || channel_takes_guest_calls(before)) {";
+        const STEP: &str = "let cleared = Server::clear_guest_voice_channel_if_pointing_at(db, \
+             server, id).await; let removed = remove_guests_from_voice_channel(db, \
+             voice_client, &call).await; let guests_out = cleared.and(removed); \
+             if edit.asks_for_stored { if let Err(error) = guests_out { log::warn!(";
+        const ANSWERED: &str = "} else { outcome = outcome.and(guests_out); } }";
+        const NOTHING: &str = "let stores_nothing = voice_edit.asks_for_stored && \
+             partial == PartialChannel::default() && data.remove.is_empty();";
+        const SKIP: &str = "if !stores_nothing { channel .update(";
+
+        let body = fn_body("async fn follow_up_voice_edit(");
+        assert_eq!(body.matches(GUARD).count(), 1, "{}", body);
+        let guard = body.find(GUARD).expect("counted above");
+        let step = braced(&body, guard + GUARD.len() - 1);
+        assert!(step[2..].starts_with(STEP), "{}", step);
+        assert!(step.ends_with(ANSWERED), "{}", step);
+        assert_eq!(step.matches("guests_out").count(), 3, "{}", step);
+        for needle in [
+            "clear_guest_voice_channel_if_pointing_at(",
+            "remove_guests_from_voice_channel(",
+            "names_guest_or_mode",
+            "asks_for_stored",
+        ] {
+            assert_eq!(body.matches(needle).count(), 1, "`{}` in {}", needle, body);
+        }
+
+        let route = route_body();
+        assert_eq!(route.matches(NOTHING).count(), 1, "{}", route);
+        assert_eq!(route.matches(SKIP).count(), 1, "{}", route);
+        assert_eq!(route.matches("channel .update(").count(), 1, "{}", route);
+        assert!(
+            route.find(NOTHING) < route.find(SKIP),
+            "the decision precedes the write: {}",
+            route
+        );
+    }
+
+    /// A group, a forum and a thread take no mode, no guest setting, no
+    /// `VoiceMaxUsers` and no `end_call` beside a `voice` body, feature on
+    /// or off. A group still takes the old whole-settings body; a forum and
+    /// a thread still ignore one. Control: the type refusal dropped.
+    #[test]
+    fn only_a_server_voice_channel_takes_the_new_voice_keys() {
+        let group = decoded(json!({
+            "channel_type": "Group", "_id": "G", "name": "group", "owner": "O",
+            "recipients": [], "voice": { "max_users": 9, "disabled": true }
+        }));
+        let forum = decoded(json!({
+            "channel_type": "Forum", "_id": "F", "server": "S", "name": "forum",
+            "default_auto_archive_minutes": 4320
+        }));
+        let thread = decoded(json!({
+            "channel_type": "Thread", "_id": "T", "server": "S", "parent_channel": "F",
+            "name": "post", "creator": "U", "auto_archive_minutes": 1440
+        }));
+
+        for channel in [&group, &forum, &thread] {
+            for enabled in [false, true] {
+                for body in [
+                    json!({ "voice": { "e2ee_mode": "Open" } }),
+                    json!({ "voice": { "e2ee_mode": "Automatic" } }),
+                    json!({ "voice": { "allow_guests": false } }),
+                    json!({ "remove": ["VoiceMaxUsers"] }),
+                    json!({ "voice": {}, "end_call": true }),
+                ] {
+                    let got = planned(channel, body.clone(), enabled);
+                    assert!(
+                        got.as_ref().is_err_and(|error| error.contains("InvalidOperation")),
+                        "{} on {:?}: {:?}",
+                        body,
+                        channel,
+                        got
+                    );
+                }
+
+                assert_eq!(
+                    planned(channel, json!({ "name": "renamed", "end_call": true }), enabled),
+                    Ok(super::VoiceEdit::default()),
+                    "{channel:?}"
+                );
+            }
+        }
+
+        for (voice, want) in [
+            (json!({}), settings(None, false, None, None)),
+            (json!({ "max_users": 4 }), settings(Some(4), false, None, None)),
+            (json!({ "disabled": true }), settings(None, true, None, None)),
+        ] {
+            assert_eq!(
+                planned(&group, json!({ "voice": voice }), false),
+                Ok(super::VoiceEdit {
+                    write: Some(want),
+                    ..Default::default()
+                }),
+                "{voice}"
+            );
+            for channel in [&forum, &thread] {
+                assert_eq!(
+                    planned(channel, json!({ "voice": voice }), false),
+                    Ok(super::VoiceEdit::default()),
+                    "{voice} on {channel:?}"
+                );
+            }
+        }
+    }
+
+    /// `voice_after_edit` answers for the settings the route stores: a body
+    /// that names the mode or the guest setting keeps the stored switch,
+    /// where a body from before the mode turns calling on. The rows of
+    /// `voice_after_edit_cases` stay as they were. Control: the old rule
+    /// (`!disabled.unwrap_or(false)`) for every body.
+    #[test]
+    fn voice_after_edit_reads_the_stored_result() {
+        use super::voice_after_edit;
+
+        let disabled = text_channel(
+            false,
+            false,
+            None,
+            Some(settings(Some(9), true, None, None)),
+        );
+        for (body, want) in [
+            (json!({ "voice": {} }), true),
+            (json!({ "voice": { "max_users": 5 } }), true),
+            (json!({ "voice": { "e2ee_mode": "Automatic" } }), false),
+            (json!({ "voice": { "allow_guests": false } }), false),
+            (
+                json!({ "voice": { "e2ee_mode": "Automatic", "disabled": false } }),
+                true,
+            ),
+            (json!({ "remove": ["VoiceMaxUsers"] }), false),
+            (json!({ "remove": ["VoiceMaxUsers"], "voice": {} }), false),
+            // Refused by the merge, so not a voice channel by this answer.
+            (
+                json!({ "voice": { "e2ee_mode": "EncryptedOnly", "allow_guests": true } }),
+                false,
+            ),
+        ] {
+            assert_eq!(
+                voice_after_edit(&disabled, &edit_body(body.clone())),
+                want,
+                "{body}"
+            );
+        }
+
+        let enabled_voice = text_channel(false, false, None, enabled());
+        for (body, want) in [
+            (json!({ "voice": { "e2ee_mode": "Automatic" } }), true),
+            (
+                json!({ "voice": { "e2ee_mode": "Automatic", "disabled": true } }),
+                false,
+            ),
+            (json!({ "remove": ["VoiceMaxUsers"] }), true),
+        ] {
+            assert_eq!(
+                voice_after_edit(&enabled_voice, &edit_body(body.clone())),
+                want,
+                "{body}"
+            );
+        }
+    }
+
+    /// The audit rows: the `voice` marker as before, then the mode and the
+    /// guest setting with old and new, each only when it really differs.
+    /// Controls: the rows pushed whenever `voice` changed (the limit row
+    /// goes red); the mode read as its stored option (text to voice gains a
+    /// spurious row in `channel_update_changes_cases`).
+    #[test]
+    fn a_mode_or_guest_change_gets_its_own_audit_rows() {
+        use super::channel_update_changes;
+        use revolt_database::{AuditLogChange, AuditValue};
+        use revolt_database::VoiceE2eeMode::{EncryptedOnly, Open};
+
+        let at = |voice: Option<VoiceInformation>| text_channel(false, false, None, voice);
+        let marker = || AuditLogChange::new("voice", None, Some(AuditValue::Bool(true)));
+        let mode = |old: &str, new: &str| {
+            AuditLogChange::new(
+                "voice.e2ee_mode",
+                Some(AuditValue::String(old.to_string())),
+                Some(AuditValue::String(new.to_string())),
+            )
+        };
+        let guests = |old: bool, new: bool| {
+            AuditLogChange::new(
+                "voice.allow_guests",
+                Some(AuditValue::Bool(old)),
+                Some(AuditValue::Bool(new)),
+            )
+        };
+
+        let plain = settings(Some(9), false, None, None);
+        let locked = settings(Some(9), false, Some(EncryptedOnly), None);
+        let open = settings(Some(9), false, Some(Open), Some(true));
+
+        assert_eq!(
+            channel_update_changes(&at(Some(plain.clone())), &at(Some(locked.clone()))),
+            vec![marker(), mode("Automatic", "EncryptedOnly")]
+        );
+        assert_eq!(
+            channel_update_changes(&at(Some(locked.clone())), &at(Some(open.clone()))),
+            vec![marker(), mode("EncryptedOnly", "Open"), guests(false, true)]
+        );
+        assert_eq!(
+            channel_update_changes(&at(None), &at(Some(open.clone()))),
+            vec![marker(), mode("Automatic", "Open"), guests(false, true)]
+        );
+        // `voice` removed: the mode and the guests go with it.
+        assert_eq!(
+            channel_update_changes(&at(Some(open.clone())), &at(None)),
+            vec![marker(), mode("Open", "Automatic"), guests(true, false)]
+        );
+        // Only the limit: the marker alone, as before.
+        assert_eq!(
+            channel_update_changes(
+                &at(Some(locked.clone())),
+                &at(Some(settings(None, true, Some(EncryptedOnly), None)))
+            ),
+            vec![marker()]
+        );
+        assert_eq!(
+            channel_update_changes(&at(Some(open.clone())), &at(Some(open))),
+            vec![]
+        );
+    }
+
+    /// The notice is for an edit that made calls less protected, and for no
+    /// other. Control: the notice built whenever the mode changed (the
+    /// Automatic to EncryptedOnly row gets one).
+    #[test]
+    fn the_notice_is_only_for_a_weakening() {
+        use super::weakening_notice;
+        use revolt_database::VoiceE2eeMode::{EncryptedOnly, Open, Unknown};
+
+        let plain = settings(None, false, None, None);
+        let locked = settings(None, false, Some(EncryptedOnly), None);
+        let unknown = settings(None, false, Some(Unknown), None);
+        let open = settings(None, false, Some(Open), None);
+        let open_guests = settings(None, false, Some(Open), Some(true));
+        let relimited = settings(Some(4), true, Some(EncryptedOnly), None);
+
+        for (before, after, want) in [
+            (Some(&plain), Some(&open), Some("no longer end-to-end encrypted")),
+            (Some(&locked), Some(&open), Some("no longer end-to-end encrypted")),
+            (None, Some(&open), Some("no longer end-to-end encrypted")),
+            (Some(&locked), Some(&plain), Some("no longer require encryption")),
+            (Some(&unknown), Some(&plain), Some("no longer require encryption")),
+            (Some(&open), Some(&open_guests), Some("Guests can now join")),
+            (Some(&plain), Some(&locked), None),
+            (Some(&open), Some(&locked), None),
+            (Some(&open), Some(&plain), None),
+            (Some(&open_guests), Some(&open), None),
+            (Some(&locked), None, None),
+            (Some(&plain), Some(&plain), None),
+            (Some(&locked), Some(&relimited), None),
+        ] {
+            let notice = weakening_notice(before, after);
+            match want {
+                Some(text) => assert!(
+                    notice.as_deref().is_some_and(|notice| notice.contains(text)),
+                    "{:?} to {:?}: {:?}",
+                    before,
+                    after,
+                    notice
+                ),
+                None => assert_eq!(notice, None, "{before:?} to {after:?}"),
+            }
+        }
+
+        // To Open with guests in one edit says both.
+        let both = weakening_notice(Some(&plain), Some(&open_guests)).expect("a notice");
+        assert!(
+            both.contains("no longer end-to-end encrypted") && both.contains("Guests can now join"),
+            "{}",
+            both
+        );
+    }
+
+    /// The voice settings, a channel update and its `clear` list as every
+    /// build before the mode knew them.
+    #[derive(serde::Deserialize, Debug, PartialEq)]
+    struct VoiceBefore {
+        max_users: Option<usize>,
+        #[serde(default)]
+        disabled: bool,
+    }
+
+    #[derive(serde::Deserialize, Debug)]
+    struct PartialBefore {
+        voice: Option<VoiceBefore>,
+    }
+
+    #[derive(serde::Deserialize, Debug, PartialEq)]
+    enum FieldsBefore {
+        Description,
+        Icon,
+        DefaultPermissions,
+        Voice,
+        Tags,
+    }
+
+    #[derive(serde::Deserialize, Debug)]
+    #[serde(tag = "type")]
+    enum EventBefore {
+        ChannelUpdate {
+            id: String,
+            data: PartialBefore,
+            #[serde(default)]
+            clear: Vec<FieldsBefore>,
+        },
+    }
+
+    /// A service or app from before the mode reads a channel update that
+    /// carries the new keys: it sees the limit and the switch and ignores
+    /// the rest. What it could NOT read is a `clear` value it does not
+    /// know, which is why `VoiceMaxUsers` never goes into one. As JSON, the
+    /// encoding this crate can produce; the keys and names are the same in
+    /// the other encodings.
+    #[test]
+    fn a_build_from_before_the_mode_reads_an_update_that_carries_it() {
+        let event: EventV1 = serde_json::from_value(json!({
+            "type": "ChannelUpdate",
+            "id": "C",
+            "data": { "voice": {
+                "max_users": 5, "disabled": true, "e2ee_mode": "Open", "allow_guests": true
+            } },
+            "clear": ["Icon"]
+        }))
+        .expect("the event");
+        let wire = serde_json::to_string(&event).expect("encoded");
+        assert!(
+            wire.contains(r#""e2ee_mode":"Open""#) && wire.contains(r#""allow_guests":true"#),
+            "the event carries the new keys: {}",
+            wire
+        );
+
+        let EventBefore::ChannelUpdate { id, data, clear } =
+            serde_json::from_str(&wire).expect("an older build reads it");
+        assert_eq!(id, "C");
+        assert_eq!(
+            data.voice,
+            Some(VoiceBefore {
+                max_users: Some(5),
+                disabled: true,
+            })
+        );
+        assert_eq!(clear, vec![FieldsBefore::Icon]);
+
+        // Every other old `clear` value still reads.
+        for (name, field) in [
+            ("Description", FieldsBefore::Description),
+            ("DefaultPermissions", FieldsBefore::DefaultPermissions),
+            ("Voice", FieldsBefore::Voice),
+            ("Tags", FieldsBefore::Tags),
+        ] {
+            let EventBefore::ChannelUpdate { clear, .. } =
+                serde_json::from_str(&wire.replace("\"Icon\"", &format!("\"{}\"", name)))
+                    .expect("an older build reads it");
+            assert_eq!(clear, vec![field]);
+        }
+
+        // Control: the one thing it cannot read.
+        let unreadable = wire.replace("\"Icon\"", "\"VoiceMaxUsers\"");
+        assert!(serde_json::from_str::<EventBefore>(&unreadable).is_err());
+    }
+
+    async fn seed_voice(harness: &TestHarness, id: &str, voice: VoiceInformation) {
+        harness
+            .db
+            .update_channel(
+                id,
+                &revolt_database::PartialChannel {
+                    voice: Some(voice),
+                    ..Default::default()
+                },
+                vec![],
+            )
+            .await
+            .expect("seed the voice settings");
+    }
+
+    async fn stored_voice(harness: &TestHarness, id: &str) -> Option<VoiceInformation> {
+        stored_voice_channel(harness, id).await.3
+    }
+
+    /// PATCH, answered as the status and the JSON body.
+    async fn patched(
+        harness: &TestHarness,
+        session: &revolt_database::Session,
+        channel_id: &str,
+        body: serde_json::Value,
+    ) -> (Status, serde_json::Value) {
+        let response = patch(harness, session, channel_id, body).await;
+        let status = response.status();
+        let text = response.into_string().await.unwrap_or_default();
+        (
+            status,
+            serde_json::from_str(&text).unwrap_or(serde_json::Value::Null),
+        )
+    }
+
+    /// The `voice` subdocument exactly as MongoDB holds it. `None` on the
+    /// reference driver, which keeps values and no documents.
+    async fn raw_voice(
+        harness: &TestHarness,
+        id: &str,
+    ) -> Option<revolt_database::mongodb::bson::Document> {
+        use revolt_database::mongodb::bson::{doc, Document};
+
+        let revolt_database::Database::MongoDb(mongo) = &harness.db else {
+            return None;
+        };
+        let channel = mongo
+            .col::<Document>("channels")
+            .find_one(doc! { "_id": id })
+            .await
+            .expect("the raw read")
+            .expect("the channel document");
+        Some(
+            channel
+                .get_document("voice")
+                .expect("a voice subdocument")
+                .clone(),
+        )
+    }
+
+    /// No `e2ee_mode` and no `allow_guests` in what is stored: the value
+    /// read back, and on MongoDB the document itself.
+    async fn assert_no_mode_stored(harness: &TestHarness, id: &str) {
+        let voice = stored_voice(harness, id).await.expect("voice settings");
+        assert_eq!(voice.e2ee_mode, None, "{:?}", voice);
+        assert_eq!(voice.allow_guests, None, "{:?}", voice);
+        if let Some(raw) = raw_voice(harness, id).await {
+            assert!(!raw.contains_key("e2ee_mode"), "{:?}", raw);
+            assert!(!raw.contains_key("allow_guests"), "{:?}", raw);
+        }
+    }
+
+    /// An open call group in the channel, which is one of the things that
+    /// make its call live. Written straight to the database, so it is the
+    /// same on both drivers and needs no media server.
+    async fn open_call_group(harness: &TestHarness, channel_id: &str, user_id: &str) {
+        let creator = revolt_database::MlsMemberDevice {
+            user_id: user_id.to_string(),
+            device_id: "aa".repeat(16),
+        };
+        let outcome = harness
+            .db
+            .create_mls_group(
+                &revolt_database::MlsGroup {
+                    id: format!("{:064x}", ulid::Ulid::new().0),
+                    channel_id: channel_id.to_string(),
+                    open: true,
+                    created_by: creator.clone(),
+                    created_at: iso8601_timestamp::Timestamp::now_utc(),
+                    current_epoch: 1,
+                    members: vec![creator],
+                    closed_at: None,
+                    superseded_by: None,
+                    kind: revolt_database::MlsGroupKind::Call,
+                    generation: None,
+                    seat_list_ad_sha256: None,
+                    pending_removals: vec![],
+                    member_added: vec![],
+                    pending_device_removals: vec![],
+                    signer_lost: None,
+                    rejoin_readd: vec![],
+                    history_visible_at_create: None,
+                },
+                None,
+            )
+            .await
+            .expect("the call group");
+        assert!(matches!(
+            outcome,
+            revolt_database::MlsGroupCreateOutcome::Created
+        ));
+    }
+
+    async fn call_group_is_open(harness: &TestHarness, channel_id: &str) -> bool {
+        harness
+            .db
+            .fetch_open_mls_group_for_channel(channel_id, revolt_database::MlsGroupKind::Call)
+            .await
+            .expect("the group read")
+            .is_some()
+    }
+
+    #[test]
+    fn shipped_app_bodies_through_the_route_keep_the_mode() {
+        crate::util::test::rt().block_on(shipped_app_bodies_through_the_route_keep_the_mode_case())
+    }
+
+    /// The three shipped-app bodies through the route, on voice settings
+    /// with no mode, with EncryptedOnly and with Open and guests: the limit
+    /// and the switch are replaced whole as before, the mode and the guest
+    /// setting survive in the database and in the reply, and a channel with
+    /// no mode stores and answers no new key. Control: the route writing
+    /// the request's `voice` as it came (the mode is wiped).
+    async fn shipped_app_bodies_through_the_route_keep_the_mode_case() {
+        let harness = TestHarness::new().await;
+        let (_, session, owner) = harness.new_user().await;
+        let (server, _) = harness.new_server(&owner).await;
+
+        for (mode, guests) in [
+            (None, None),
+            (Some(VoiceE2eeMode::EncryptedOnly), None),
+            (Some(VoiceE2eeMode::Open), Some(true)),
+        ] {
+            for (voice, max_users, disabled) in [
+                (json!({}), None, false),
+                (json!({ "disabled": true }), None, true),
+                (json!({ "max_users": 5 }), Some(5), false),
+            ] {
+                let channel = new_listed_voice_channel(&harness, &server.id, "Lounge").await;
+                seed_voice(&harness, channel.id(), settings(Some(9), true, mode, guests)).await;
+
+                let (status, reply) =
+                    patched(&harness, &session, channel.id(), json!({ "voice": voice })).await;
+                assert_eq!(status, Status::Ok, "{voice} over {mode:?}: {reply}");
+
+                let want = settings(max_users, disabled, mode, guests);
+                assert_eq!(
+                    stored_voice(&harness, channel.id()).await,
+                    Some(want.clone()),
+                    "{voice} over {mode:?}"
+                );
+                assert_eq!(
+                    reply["voice"],
+                    serde_json::to_value(&want).expect("voice settings"),
+                    "{voice} over {mode:?}"
+                );
+                if mode.is_none() {
+                    assert_no_mode_stored(&harness, channel.id()).await;
+                    assert!(reply["voice"].get("e2ee_mode").is_none(), "{}", reply);
+                    assert!(reply["voice"].get("allow_guests").is_none(), "{}", reply);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_body_with_a_new_key_keeps_the_limit_and_the_switch() {
+        crate::util::test::rt()
+            .block_on(a_body_with_a_new_key_keeps_the_limit_and_the_switch_case())
+    }
+
+    /// A body that names the mode or the guest setting is merged: the limit
+    /// and the switch it leaves out stay, where the same edit without the
+    /// new key would wipe the limit and turn calling on. Control: every
+    /// body treated as a whole replace.
+    async fn a_body_with_a_new_key_keeps_the_limit_and_the_switch_case() {
+        let harness = TestHarness::new().await;
+        let (_, session, owner) = harness.new_user().await;
+        let (server, _) = harness.new_server(&owner).await;
+        let locked = settings(Some(9), true, Some(VoiceE2eeMode::EncryptedOnly), None);
+
+        for (voice, want) in [
+            (json!({ "allow_guests": false }), locked.clone()),
+            (
+                json!({ "allow_guests": false, "max_users": 3 }),
+                settings(Some(3), true, Some(VoiceE2eeMode::EncryptedOnly), None),
+            ),
+            (
+                json!({ "e2ee_mode": "EncryptedOnly", "disabled": false }),
+                settings(Some(9), false, Some(VoiceE2eeMode::EncryptedOnly), None),
+            ),
+            (
+                json!({ "e2ee_mode": "Automatic" }),
+                settings(Some(9), true, None, None),
+            ),
+        ] {
+            let channel = new_listed_voice_channel(&harness, &server.id, "Lounge").await;
+            seed_voice(&harness, channel.id(), locked.clone()).await;
+
+            let (status, reply) =
+                patched(&harness, &session, channel.id(), json!({ "voice": voice })).await;
+            assert_eq!(status, Status::Ok, "{voice}: {reply}");
+            assert_eq!(
+                stored_voice(&harness, channel.id()).await,
+                Some(want.clone()),
+                "{voice}"
+            );
+            assert_eq!(
+                reply["voice"],
+                serde_json::to_value(&want).expect("voice settings"),
+                "{voice}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_user_limit_is_cleared_through_remove() {
+        crate::util::test::rt().block_on(the_user_limit_is_cleared_through_remove_case())
+    }
+
+    /// `remove: ["VoiceMaxUsers"]` clears the limit and keeps the switch,
+    /// the mode and the rest. The update announces the whole `voice` and
+    /// its `clear` list does not carry the new name, so a build from before
+    /// it reads the event. Refused: beside a body `max_users`, beside a
+    /// removed `Voice`, on a channel with no voice settings, on a forum,
+    /// and on a thread sent by its creator, who has no ManageChannel.
+    /// Controls: the filter on the model's `remove` dropped (the edit
+    /// answers `InvalidOperation`); the type refusal dropped (the thread
+    /// and forum rows go through).
+    async fn the_user_limit_is_cleared_through_remove_case() {
+        let fx = forum_fixture().await;
+        let mut harness = fx.harness;
+        let session = fx.owner_session;
+        let server_id = fx.server.id.clone();
+        let locked = settings(Some(9), true, Some(VoiceE2eeMode::EncryptedOnly), None);
+
+        let channel = new_listed_voice_channel(&harness, &server_id, "Lounge").await;
+        seed_voice(&harness, channel.id(), locked.clone()).await;
+
+        for body in [
+            json!({ "remove": ["VoiceMaxUsers"], "voice": { "max_users": 4 } }),
+            json!({ "remove": ["Voice", "VoiceMaxUsers"] }),
+        ] {
+            let response = patch(&harness, &session, channel.id(), body.clone()).await;
+            assert_error(response, Status::BadRequest, "InvalidOperation").await;
+            assert_eq!(
+                stored_voice(&harness, channel.id()).await,
+                Some(locked.clone()),
+                "{body} must write nothing"
+            );
+        }
+
+        let plain = harness.new_channel(&fx.server).await;
+        for (id, session) in [
+            (plain.id(), &session),
+            (fx.forum.id(), &session),
+            (fx.post.id(), &session),
+            (fx.post.id(), &fx.creator_session),
+        ] {
+            let clear_limit = json!({ "remove": ["VoiceMaxUsers"] });
+            let response = patch(&harness, session, id, clear_limit).await;
+            assert_error(response, Status::BadRequest, "InvalidOperation").await;
+        }
+        assert_eq!(stored_voice(&harness, plain.id()).await, None);
+
+        let (status, reply) = patched(
+            &harness,
+            &session,
+            channel.id(),
+            json!({ "remove": ["VoiceMaxUsers"] }),
+        )
+        .await;
+        assert_eq!(status, Status::Ok, "{reply}");
+        let want = settings(None, true, Some(VoiceE2eeMode::EncryptedOnly), None);
+        assert_eq!(stored_voice(&harness, channel.id()).await, Some(want.clone()));
+        assert_eq!(
+            reply["voice"],
+            serde_json::to_value(&want).expect("voice settings")
+        );
+        if let Some(raw) = raw_voice(&harness, channel.id()).await {
+            assert!(!raw.contains_key("max_users"), "{:?}", raw);
+            assert_eq!(raw.get_str("e2ee_mode").ok(), Some("EncryptedOnly"), "{:?}", raw);
+        }
+
+        let channel_id = channel.id().to_string();
+        let event = harness
+            .wait_for_event(&server_id, |event| {
+                matches!(
+                    event,
+                    EventV1::ChannelUpdate { id, data, .. }
+                        if id == &channel_id && data.voice.is_some()
+                )
+            })
+            .await;
+        let EventV1::ChannelUpdate { data, clear, .. } = &event else {
+            unreachable!()
+        };
+        assert!(clear.is_empty(), "{:?}", clear);
+        assert_eq!(
+            data.voice.clone().map(VoiceInformation::from),
+            Some(want),
+            "the update carries the whole `voice`"
+        );
+
+        let wire = serde_json::to_string(&event).expect("encoded");
+        assert!(!wire.contains("VoiceMaxUsers"), "{}", wire);
+        let EventBefore::ChannelUpdate { id, data, clear } =
+            serde_json::from_str(&wire).expect("an older build reads the real event");
+        assert_eq!(id, channel_id);
+        assert_eq!(
+            data.voice,
+            Some(VoiceBefore {
+                max_users: None,
+                disabled: true,
+            })
+        );
+        assert_eq!(clear, vec![]);
+    }
+
+    #[test]
+    fn guests_need_open_and_leave_with_it() {
+        crate::util::test::rt().block_on(guests_need_open_and_leave_with_it_case())
+    }
+
+    /// `allow_guests: true` on a channel whose mode is not Open is refused
+    /// and writes nothing. Leaving Open drops the guest setting, and the
+    /// server's guest voice channel is cleared when it is that channel.
+    /// Sending the same edit again clears a pointer that is (again) set:
+    /// the follow-up goes by what was asked and what is stored, not by what
+    /// changed. Controls: the guest setting kept across the mode; the
+    /// follow-up run only when the mode changed (the second send leaves the
+    /// pointer).
+    async fn guests_need_open_and_leave_with_it_case() {
+        let harness = TestHarness::new().await;
+        let (_, session, owner) = harness.new_user().await;
+        let (server, _) = harness.new_server(&owner).await;
+
+        for stored in [
+            settings(None, false, None, None),
+            settings(None, false, Some(VoiceE2eeMode::EncryptedOnly), None),
+        ] {
+            let channel = new_listed_voice_channel(&harness, &server.id, "Lounge").await;
+            seed_voice(&harness, channel.id(), stored.clone()).await;
+            let response = patch(
+                &harness,
+                &session,
+                channel.id(),
+                json!({ "voice": { "allow_guests": true } }),
+            )
+            .await;
+            assert_error(response, Status::BadRequest, "InvalidOperation").await;
+            assert_eq!(stored_voice(&harness, channel.id()).await, Some(stored));
+        }
+
+        let lobby = new_listed_voice_channel(&harness, &server.id, "Lobby").await;
+        seed_voice(
+            &harness,
+            lobby.id(),
+            settings(Some(9), false, Some(VoiceE2eeMode::Open), Some(true)),
+        )
+        .await;
+        point_guests_at(&harness, &server.id, lobby.id()).await;
+
+        // An edit that keeps the channel open to guests keeps the pointer.
+        let (status, reply) = patched(
+            &harness,
+            &session,
+            lobby.id(),
+            json!({ "voice": { "allow_guests": true, "max_users": 12 } }),
+        )
+        .await;
+        assert_eq!(status, Status::Ok, "{reply}");
+        assert_eq!(
+            guest_voice_channel(&harness, &server.id).await.as_deref(),
+            Some(lobby.id())
+        );
+
+        let leave = json!({ "voice": { "e2ee_mode": "Automatic" } });
+        for attempt in ["first", "again"] {
+            let (status, reply) = patched(&harness, &session, lobby.id(), leave.clone()).await;
+            assert_eq!(status, Status::Ok, "{attempt}: {reply}");
+            assert_eq!(
+                stored_voice(&harness, lobby.id()).await,
+                Some(settings(Some(12), false, None, None)),
+                "{attempt}"
+            );
+            assert_no_mode_stored(&harness, lobby.id()).await;
+            assert_eq!(
+                guest_voice_channel(&harness, &server.id).await,
+                None,
+                "{attempt}: the guest voice channel is cleared"
+            );
+
+            // As a failed first run would have left it.
+            point_guests_at(&harness, &server.id, lobby.id()).await;
+        }
+
+        // Guests turned off while the mode stays Open clears it too.
+        let hall = new_listed_voice_channel(&harness, &server.id, "Hall").await;
+        seed_voice(
+            &harness,
+            hall.id(),
+            settings(None, false, Some(VoiceE2eeMode::Open), Some(true)),
+        )
+        .await;
+        point_guests_at(&harness, &server.id, hall.id()).await;
+        let (status, reply) = patched(
+            &harness,
+            &session,
+            hall.id(),
+            json!({ "voice": { "allow_guests": false } }),
+        )
+        .await;
+        assert_eq!(status, Status::Ok, "{reply}");
+        assert_eq!(
+            stored_voice(&harness, hall.id()).await,
+            Some(settings(None, false, Some(VoiceE2eeMode::Open), None))
+        );
+        assert_eq!(guest_voice_channel(&harness, &server.id).await, None);
+    }
+
+    #[test]
+    fn the_new_voice_keys_still_need_manage_channel() {
+        crate::util::test::rt().block_on(the_new_voice_keys_still_need_manage_channel_case())
+    }
+
+    /// A member without ManageChannel is refused every new key with the
+    /// same `MissingPermission` as any other edit, before any voice rule
+    /// answers, and nothing is written or ended. Control: the voice check
+    /// moved above the permission check (the refusals turn into the voice
+    /// rules' own answers).
+    async fn the_new_voice_keys_still_need_manage_channel_case() {
+        let harness = TestHarness::new().await;
+        let (_, _, owner) = harness.new_user().await;
+        let (_, member_session, member) = harness.new_user().await;
+        let (server, _) = harness.new_server(&owner).await;
+        harness.join_server(&server, &member).await;
+
+        let channel = new_listed_voice_channel(&harness, &server.id, "Lounge").await;
+        let locked = settings(Some(9), false, Some(VoiceE2eeMode::EncryptedOnly), None);
+        seed_voice(&harness, channel.id(), locked.clone()).await;
+        open_call_group(&harness, channel.id(), &owner.id).await;
+
+        for body in [
+            json!({ "voice": { "e2ee_mode": "Automatic" } }),
+            json!({ "voice": { "e2ee_mode": "Automatic" }, "end_call": true }),
+            json!({ "voice": { "e2ee_mode": "Open" } }),
+            json!({ "voice": { "allow_guests": true } }),
+            json!({ "voice": { "allow_guests": false } }),
+            json!({ "remove": ["VoiceMaxUsers"] }),
+            json!({ "remove": ["Voice"], "end_call": true }),
+        ] {
+            let response = patch(&harness, &member_session, channel.id(), body.clone()).await;
+            assert_eq!(response.status(), Status::Forbidden, "{body}");
+            let text = response.into_string().await.unwrap_or_default();
+            assert!(text.contains("MissingPermission"), "{}: {}", body, text);
+            assert_eq!(
+                stored_voice(&harness, channel.id()).await,
+                Some(locked.clone()),
+                "{body} must write nothing"
+            );
+            assert!(
+                call_group_is_open(&harness, channel.id()).await,
+                "{} must end nothing",
+                body
+            );
+        }
+    }
+
+    /// The edit is refused because the mode feature is off.
+    async fn assert_refused_while_off(
+        harness: &TestHarness,
+        session: &revolt_database::Session,
+        channel_id: &str,
+        body: serde_json::Value,
+    ) {
+        let (status, reply) = patched(harness, session, channel_id, body.clone()).await;
+        assert_eq!(status, Status::BadRequest, "{body}: {reply}");
+        assert_eq!(reply["type"], "FeatureDisabled", "{body}: {reply}");
+        assert_eq!(reply["feature"], "voice_e2ee_mode", "{body}: {reply}");
+    }
+
+    #[test]
+    fn with_the_feature_off_a_mode_can_only_be_cleared() {
+        crate::util::test::rt().block_on(with_the_feature_off_a_mode_can_only_be_cleared_case())
+    }
+
+    /// The feature off, as shipped, and a channel that stores EncryptedOnly:
+    /// Open is refused with `FeatureDisabled` and writes nothing; clearing
+    /// the mode (`e2ee_mode: "Automatic"`) goes through, and then the
+    /// database holds no `e2ee_mode` key and the reply and the update carry
+    /// `voice` without one. After that, Open and EncryptedOnly are refused
+    /// again. Controls: the feature check dropped; Automatic stored or
+    /// announced as a word.
+    async fn with_the_feature_off_a_mode_can_only_be_cleared_case() {
+        let mut harness = TestHarness::new().await;
+        assert!(
+            !revolt_config::config().await.features.voice_e2ee_mode.enabled,
+            "this test is about the feature being off"
+        );
+        let (_, session, owner) = harness.new_user().await;
+        let (server, _) = harness.new_server(&owner).await;
+        let channel = new_listed_voice_channel(&harness, &server.id, "Lounge").await;
+        let locked = settings(Some(9), false, Some(VoiceE2eeMode::EncryptedOnly), None);
+        seed_voice(&harness, channel.id(), locked.clone()).await;
+
+        for body in [
+            json!({ "voice": { "e2ee_mode": "Open" } }),
+            json!({ "voice": { "e2ee_mode": "Open", "allow_guests": true } }),
+        ] {
+            assert_refused_while_off(&harness, &session, channel.id(), body).await;
+        }
+        assert_eq!(
+            stored_voice(&harness, channel.id()).await,
+            Some(locked.clone())
+        );
+
+        let (status, reply) = patched(
+            &harness,
+            &session,
+            channel.id(),
+            json!({ "voice": { "e2ee_mode": "Automatic" } }),
+        )
+        .await;
+        assert_eq!(status, Status::Ok, "{reply}");
+        assert_eq!(
+            stored_voice(&harness, channel.id()).await,
+            Some(settings(Some(9), false, None, None))
+        );
+        assert_no_mode_stored(&harness, channel.id()).await;
+        assert_eq!(reply["voice"], json!({ "max_users": 9 }), "{reply}");
+
+        for body in [
+            json!({ "voice": { "e2ee_mode": "Open" } }),
+            json!({ "voice": { "e2ee_mode": "EncryptedOnly" } }),
+        ] {
+            assert_refused_while_off(&harness, &session, channel.id(), body).await;
+        }
+        assert_no_mode_stored(&harness, channel.id()).await;
+
+        let channel_id = channel.id().to_string();
+        let event = harness
+            .wait_for_event(&server.id, |event| {
+                matches!(
+                    event,
+                    EventV1::ChannelUpdate { id, data, .. }
+                        if id == &channel_id && data.voice.is_some()
+                )
+            })
+            .await;
+        let wire = serde_json::to_value(&event).expect("encoded");
+        assert_eq!(wire["data"]["voice"], json!({ "max_users": 9 }), "{wire}");
+        assert_eq!(wire["clear"], json!([]), "{wire}");
+        harness.assert_no_buffered_event(&server.id, |event| {
+            matches!(
+                event,
+                EventV1::ChannelUpdate { id, data, .. }
+                    if id == &channel_id
+                        && data.voice.as_ref().is_some_and(|voice| voice.e2ee_mode.is_some())
+            )
+        });
+    }
+
+    /// `e2ee_mode: "Automatic"` on a channel that stores no mode changes
+    /// nothing and is not refused, even with a call live: no `end_call` is
+    /// asked for, the call is left alone, the stored settings are the same,
+    /// no key is added and nothing is recorded. Nothing is written or
+    /// announced either: alone it publishes no update of the channel, and
+    /// beside a description only the description is stored and announced
+    /// (m2). Control: the voice settings written back as they are (an
+    /// update carrying `voice` is buffered).
+    async fn automatic_over_no_mode_changes_nothing(harness: &mut TestHarness) {
+        let (_, session, owner) = harness.new_user().await;
+        let (server, _) = harness.new_server(&owner).await;
+        let channel = new_listed_voice_channel(harness, &server.id, "Lounge").await;
+        let stored = settings(Some(5), false, None, None);
+        seed_voice(harness, channel.id(), stored.clone()).await;
+        open_call_group(harness, channel.id(), &owner.id).await;
+
+        let (status, reply) = patched(
+            harness,
+            &session,
+            channel.id(),
+            json!({ "voice": { "e2ee_mode": "Automatic" } }),
+        )
+        .await;
+        assert_eq!(status, Status::Ok, "{reply}");
+        assert_eq!(reply["voice"], json!({ "max_users": 5 }), "{reply}");
+        assert_eq!(stored_voice(harness, channel.id()).await, Some(stored.clone()));
+        assert_no_mode_stored(harness, channel.id()).await;
+        assert!(
+            call_group_is_open(harness, channel.id()).await,
+            "the call is left alone"
+        );
+        assert_eq!(
+            channel_updates(harness, &server.id, channel.id()).await,
+            vec![]
+        );
+
+        // Beside a description. Its update is the marker: every event
+        // published before it is buffered once it is seen.
+        let (status, reply) = patched(
+            harness,
+            &session,
+            channel.id(),
+            json!({ "voice": { "e2ee_mode": "Automatic" }, "description": "about" }),
+        )
+        .await;
+        assert_eq!(status, Status::Ok, "{reply}");
+        assert_eq!(stored_voice(harness, channel.id()).await, Some(stored));
+        assert!(
+            call_group_is_open(harness, channel.id()).await,
+            "the call is left alone"
+        );
+
+        let channel_id = channel.id().to_string();
+        let marker = harness
+            .wait_for_event(&server.id, |event| {
+                matches!(
+                    event,
+                    EventV1::ChannelUpdate { id, data, .. }
+                        if id == &channel_id && data.description.as_deref() == Some("about")
+                )
+            })
+            .await;
+        let EventV1::ChannelUpdate { data, clear, .. } = &marker else {
+            unreachable!()
+        };
+        assert!(data.voice.is_none(), "{:?}", marker);
+        assert!(clear.is_empty(), "{:?}", marker);
+        harness.assert_no_buffered_event(&server.id, |event| {
+            matches!(
+                event,
+                EventV1::ChannelUpdate { id, data, .. }
+                    if id == &channel_id && data.description.as_deref() != Some("about")
+            )
+        });
+    }
+
+    #[test]
+    fn automatic_over_no_mode_changes_nothing_with_the_feature_off() {
+        crate::util::test::rt().block_on(async {
+            let mut harness = TestHarness::new().await;
+            assert!(!revolt_config::config().await.features.voice_e2ee_mode.enabled);
+            automatic_over_no_mode_changes_nothing(&mut harness).await;
+        })
+    }
+
+    /// The config is overwritten: for nextest.
+    #[test]
+    fn automatic_over_no_mode_changes_nothing_with_the_feature_on() {
+        crate::util::test::rt().block_on(async {
+            crate::util::test::voice_mode_on().await;
+            let mut harness = TestHarness::new().await;
+            assert!(revolt_config::config().await.features.voice_e2ee_mode.enabled);
+            automatic_over_no_mode_changes_nothing(&mut harness).await;
+        })
+    }
+
+    #[test]
+    fn a_shipped_app_voice_edit_asks_nothing_of_the_call() {
+        crate::util::test::rt().block_on(a_shipped_app_voice_edit_asks_nothing_of_the_call_case())
+    }
+
+    /// R1/R2-M1. The feature off, as shipped, and an ordinary voice channel
+    /// (no mode, no guests) whose call is pinned to a media server node the
+    /// test config does not have, so any question to the media server fails
+    /// (`UnknownNode`; the node name `remote_control.rs` uses). The bodies
+    /// shipped apps send that keep calling on answer 200 and are stored:
+    /// the edit asks nothing of the call. Control: the guest step run after
+    /// every `voice` body (the rule before this fix); the listing then
+    /// fails and the edit answers `UnknownNode` after it was stored.
+    async fn a_shipped_app_voice_edit_asks_nothing_of_the_call_case() {
+        use revolt_database::voice::{delete_channel_node, set_channel_node};
+
+        let harness = TestHarness::new().await;
+        assert!(!revolt_config::config().await.features.voice_e2ee_mode.enabled);
+        let (_, session, owner) = harness.new_user().await;
+        let (server, _) = harness.new_server(&owner).await;
+        let channel = new_listed_voice_channel(&harness, &server.id, "Lounge").await;
+        set_channel_node(channel.id(), "test-node-with-no-sfu")
+            .await
+            .expect("the node key");
+
+        let mut answers = Vec::new();
+        for (voice, want) in [
+            (json!({ "max_users": 5 }), settings(Some(5), false, None, None)),
+            (json!({}), settings(None, false, None, None)),
+            (
+                json!({ "max_users": 3, "disabled": false }),
+                settings(Some(3), false, None, None),
+            ),
+        ] {
+            let (status, reply) =
+                patched(&harness, &session, channel.id(), json!({ "voice": voice })).await;
+            let stored = stored_voice(&harness, channel.id()).await;
+            answers.push((voice, status, reply, stored, want));
+        }
+        delete_channel_node(channel.id()).await.expect("cleanup");
+
+        for (voice, status, reply, stored, want) in answers {
+            assert_eq!(status, Status::Ok, "{voice}: {reply}");
+            assert_eq!(stored, Some(want), "{voice}");
+        }
+    }
+
+    /// F17 with the call pinned to a media server node the test config does
+    /// not have, so the guest step this body still runs (F1) fails there.
+    /// `voice: { e2ee_mode: "Automatic" }` on voice settings with no mode
+    /// answers 200 all the same, stores nothing and publishes nothing; a
+    /// later description is the marker. Control: the guest step's failure
+    /// answered for this body too (400 `UnknownNode`).
+    async fn automatic_over_no_mode_never_fails_on_the_call(harness: &mut TestHarness) {
+        use revolt_database::voice::{delete_channel_node, set_channel_node};
+
+        let (_, session, owner) = harness.new_user().await;
+        let (server, _) = harness.new_server(&owner).await;
+        let channel = new_listed_voice_channel(harness, &server.id, "Lounge").await;
+        let stored = settings(Some(5), false, None, None);
+        seed_voice(harness, channel.id(), stored.clone()).await;
+        set_channel_node(channel.id(), "test-node-with-no-sfu")
+            .await
+            .expect("the node key");
+
+        let (status, reply) = patched(
+            harness,
+            &session,
+            channel.id(),
+            json!({ "voice": { "e2ee_mode": "Automatic" } }),
+        )
+        .await;
+        let (marker, marker_reply) =
+            patched(harness, &session, channel.id(), json!({ "description": "about" })).await;
+        delete_channel_node(channel.id()).await.expect("cleanup");
+
+        assert_eq!(status, Status::Ok, "{reply}");
+        assert_eq!(reply["voice"], json!({ "max_users": 5 }), "{reply}");
+        assert_eq!(stored_voice(harness, channel.id()).await, Some(stored));
+        assert_no_mode_stored(harness, channel.id()).await;
+        assert_eq!(marker, Status::Ok, "{marker_reply}");
+
+        let channel_id = channel.id().to_string();
+        harness
+            .wait_for_event(&server.id, |event| {
+                matches!(
+                    event,
+                    EventV1::ChannelUpdate { id, data, .. }
+                        if id == &channel_id && data.description.as_deref() == Some("about")
+                )
+            })
+            .await;
+        harness.assert_no_buffered_event(&server.id, |event| {
+            matches!(
+                event,
+                EventV1::ChannelUpdate { id, data, .. }
+                    if id == &channel_id && data.description.as_deref() != Some("about")
+            )
+        });
+    }
+
+    #[test]
+    fn automatic_over_no_mode_never_fails_on_the_call_with_the_feature_off() {
+        crate::util::test::rt().block_on(async {
+            let mut harness = TestHarness::new().await;
+            assert!(!revolt_config::config().await.features.voice_e2ee_mode.enabled);
+            automatic_over_no_mode_never_fails_on_the_call(&mut harness).await;
+        })
+    }
+
+    /// The config is overwritten: for nextest.
+    #[test]
+    fn automatic_over_no_mode_never_fails_on_the_call_with_the_feature_on() {
+        crate::util::test::rt().block_on(async {
+            crate::util::test::voice_mode_on().await;
+            let mut harness = TestHarness::new().await;
+            assert!(revolt_config::config().await.features.voice_e2ee_mode.enabled);
+            automatic_over_no_mode_never_fails_on_the_call(&mut harness).await;
+        })
+    }
+
+    /// R1/R2-M2. A channel that takes guest calls (Open, guests on) is the
+    /// server's guest voice channel, with its owner seated in the call and,
+    /// when `seat_a_guest`, a guest too. A rename keeps all of it, and
+    /// another such channel going mature leaves the pointer alone. This one
+    /// going mature (`nsfw: true`, no `voice` in the request) clears the
+    /// pointer and removes the guest from the call; the owner keeps the
+    /// seat. Control: the guest step run only for a request with a `voice`
+    /// body (the rule before this fix: the pointer and the guest stay).
+    async fn going_mature_takes_the_channel_from_guests(harness: &TestHarness, seat_a_guest: bool) {
+        use revolt_database::voice::{
+            create_voice_state, delete_channel_voice_state, get_voice_channel_members,
+            UserVoiceChannel,
+        };
+
+        let (_, session, owner) = harness.new_user().await;
+        let (server, _) = harness.new_server(&owner).await;
+        let lobby = harness.new_guest_voice_channel(&server).await;
+        let hall = harness.new_guest_voice_channel(&server).await;
+        point_guests_at(harness, &server.id, lobby.id()).await;
+
+        let call = UserVoiceChannel::from_channel(&lobby);
+        let mut seated = vec![owner.id.clone()];
+        if seat_a_guest {
+            let (guest, _) = crate::util::test::new_guest(&harness.db, &server).await;
+            seated.push(guest.id);
+        }
+        for id in &seated {
+            create_voice_state(&call, id, iso8601_timestamp::Timestamp::now_utc())
+                .await
+                .expect("a seat");
+        }
+
+        let mut kept = Vec::new();
+        for (id, body) in [
+            (lobby.id(), json!({ "name": "Lobby" })),
+            (hall.id(), json!({ "nsfw": true })),
+        ] {
+            let (status, reply) = patched(harness, &session, id, body.clone()).await;
+            let pointer = guest_voice_channel(harness, &server.id).await;
+            kept.push((body, status, reply, pointer));
+        }
+        let (status, reply) = patched(harness, &session, lobby.id(), json!({ "nsfw": true })).await;
+        let pointer = guest_voice_channel(harness, &server.id).await;
+        let roster = get_voice_channel_members(&call).await.expect("the roster");
+        delete_channel_voice_state(&call, &seated)
+            .await
+            .expect("cleanup");
+
+        for (body, status, reply, pointer) in kept {
+            assert_eq!(status, Status::Ok, "{body}: {reply}");
+            assert_eq!(pointer.as_deref(), Some(lobby.id()), "{body}");
+        }
+        assert_eq!(status, Status::Ok, "{reply}");
+        assert_eq!(pointer, None, "a mature channel is no guest voice channel");
+        assert_eq!(
+            roster,
+            Some(vec![owner.id.clone()]),
+            "the owner keeps the seat and the guest is out"
+        );
+    }
+
+    #[test]
+    fn a_guest_channel_gone_mature_is_no_guest_voice_channel() {
+        crate::util::test::rt().block_on(async {
+            let harness = TestHarness::new().await;
+            going_mature_takes_the_channel_from_guests(&harness, false).await;
+        })
+    }
+
+    /// The config is overwritten: for nextest.
+    #[test]
+    fn a_guest_channel_gone_mature_removes_its_seated_guests() {
+        crate::util::test::rt().block_on(async {
+            crate::util::test::guests_and_voice_mode_on().await;
+            let harness = TestHarness::new().await;
+            going_mature_takes_the_channel_from_guests(&harness, true).await;
+        })
+    }
+
+    #[test]
+    fn a_thread_creator_cannot_set_a_call_mode() {
+        crate::util::test::rt().block_on(a_thread_creator_cannot_set_a_call_mode_case())
+    }
+
+    /// A forum post's creator reaches this route without ManageChannel. A
+    /// call mode, a guest setting, or `end_call` beside a `voice` body, on
+    /// the post is refused with `InvalidOperation` before anything is
+    /// written: a name in the same body is not stored, and no update of the
+    /// post is announced. The server owner gets the same refusal. Control:
+    /// the type refusal in `plan_voice_edit` dropped (the thread arm
+    /// ignores `voice`, so the edit answers 200 and the name lands).
+    async fn a_thread_creator_cannot_set_a_call_mode_case() {
+        let fx = forum_fixture().await;
+        let mut harness = fx.harness;
+        let server_id = fx.server.id.clone();
+        let post_id = fx.post.id().to_string();
+        let before = stored_channel_name(&harness, &post_id).await;
+
+        for session in [&fx.creator_session, &fx.owner_session] {
+            for body in [
+                json!({ "voice": { "e2ee_mode": "Open" } }),
+                json!({ "voice": { "e2ee_mode": "Open" }, "name": "renamed" }),
+                json!({ "voice": { "e2ee_mode": "Automatic" }, "name": "renamed" }),
+                json!({ "voice": { "allow_guests": true }, "name": "renamed" }),
+                json!({ "voice": {}, "end_call": true, "name": "renamed" }),
+            ] {
+                let response = patch(&harness, session, &post_id, body.clone()).await;
+                assert_error(response, Status::BadRequest, "InvalidOperation").await;
+                assert_eq!(
+                    stored_channel_name(&harness, &post_id).await,
+                    before,
+                    "{body} must write nothing"
+                );
+            }
+        }
+
+        // The creator's own rename is the marker: every event published
+        // before it is buffered once it is seen.
+        let response = patch(
+            &harness,
+            &fx.creator_session,
+            &post_id,
+            json!({ "name": "marker" }),
+        )
+        .await;
+        assert_eq!(response.status(), Status::Ok);
+        drop(response);
+        harness
+            .wait_for_event(&server_id, |event| {
+                matches!(
+                    event,
+                    EventV1::ChannelUpdate { id, data, .. }
+                        if id == &post_id && data.name.as_deref() == Some("marker")
+                )
+            })
+            .await;
+        harness.assert_no_buffered_event(&server_id, |event| {
+            matches!(
+                event,
+                EventV1::ChannelUpdate { id, data, .. }
+                    if id == &post_id && data.name.as_deref() != Some("marker")
+            )
+        });
+    }
+
+    #[test]
+    fn a_mode_change_during_a_call_needs_end_call() {
+        crate::util::test::rt().block_on(a_mode_change_during_a_call_needs_end_call_case())
+    }
+
+    /// A call is live (an open call group) in a channel that stores
+    /// EncryptedOnly. Changing the mode, or removing `voice` and the mode
+    /// with it, answers `VoiceCallActive` and writes nothing; `end_call`
+    /// beside an edit that changes no mode ends nothing. With `end_call`
+    /// the change is stored and the call is ended. The same body again,
+    /// with a call live once more, ends that one too although the mode no
+    /// longer changes: a run that stored the edit and failed to end the
+    /// call is repaired by sending it again. Controls: the live check
+    /// dropped; the call ended only when the mode changed.
+    async fn a_mode_change_during_a_call_needs_end_call_case() {
+        let harness = TestHarness::new().await;
+        let (_, session, owner) = harness.new_user().await;
+        let (server, _) = harness.new_server(&owner).await;
+        let channel = new_listed_voice_channel(&harness, &server.id, "Lounge").await;
+        let locked = settings(Some(9), false, Some(VoiceE2eeMode::EncryptedOnly), None);
+        seed_voice(&harness, channel.id(), locked.clone()).await;
+        open_call_group(&harness, channel.id(), &owner.id).await;
+
+        for body in [
+            json!({ "voice": { "e2ee_mode": "Automatic" } }),
+            json!({ "voice": { "e2ee_mode": "Automatic" }, "end_call": false }),
+            json!({ "remove": ["Voice"] }),
+        ] {
+            let (status, reply) = patched(&harness, &session, channel.id(), body.clone()).await;
+            assert_eq!(status, Status::BadRequest, "{body}: {reply}");
+            assert_eq!(reply, json!({ "type": "VoiceCallActive" }), "{body}");
+            assert_eq!(
+                stored_voice(&harness, channel.id()).await,
+                Some(locked.clone()),
+                "{body} must write nothing"
+            );
+            assert!(call_group_is_open(&harness, channel.id()).await, "{}", body);
+        }
+
+        // No mode change: nothing is refused and nothing is ended.
+        for body in [
+            json!({ "name": "Hall", "end_call": true }),
+            json!({ "voice": { "max_users": 4 }, "end_call": true }),
+        ] {
+            let (status, reply) = patched(&harness, &session, channel.id(), body.clone()).await;
+            assert_eq!(status, Status::Ok, "{body}: {reply}");
+            assert!(call_group_is_open(&harness, channel.id()).await, "{}", body);
+        }
+
+        let clear = json!({ "voice": { "e2ee_mode": "Automatic" }, "end_call": true });
+        for attempt in ["first", "again"] {
+            let (status, reply) = patched(&harness, &session, channel.id(), clear.clone()).await;
+            assert_eq!(status, Status::Ok, "{attempt}: {reply}");
+            assert_eq!(
+                stored_voice(&harness, channel.id()).await,
+                Some(settings(Some(4), false, None, None)),
+                "{attempt}"
+            );
+            assert!(
+                !call_group_is_open(&harness, channel.id()).await,
+                "{}: the call is ended",
+                attempt
+            );
+
+            // As a first run that failed to end the call would have left it.
+            open_call_group(&harness, channel.id(), &owner.id).await;
+        }
+
+        // `voice` removed with `end_call`: stored, and the call ended.
+        let other = new_listed_voice_channel(&harness, &server.id, "Other").await;
+        seed_voice(&harness, other.id(), locked).await;
+        open_call_group(&harness, other.id(), &owner.id).await;
+        let (status, reply) = patched(
+            &harness,
+            &session,
+            other.id(),
+            json!({ "remove": ["Voice"], "end_call": true }),
+        )
+        .await;
+        assert_eq!(status, Status::Ok, "{reply}");
+        assert_eq!(stored_voice(&harness, other.id()).await, None);
+        assert!(!call_group_is_open(&harness, other.id()).await);
+    }
+
+    /// Whether a voice edit that names no mode is refused on a channel
+    /// whose stored mode this build does not know. One switch for the rows
+    /// that follow from that rule.
+    const A_MODELESS_EDIT_OVER_AN_UNKNOWN_MODE_IS_REFUSED: bool = true;
+
+    /// Give the channel's stored voice settings a mode this build does not
+    /// know. On MongoDB the word a newer build would have written goes into
+    /// the raw document; the reference driver keeps values, so there it is
+    /// `Unknown` from the start.
+    async fn store_an_unknown_mode(harness: &TestHarness, id: &str) {
+        match &harness.db {
+            revolt_database::Database::Reference(reference) => {
+                match reference.channels.lock().await.get_mut(id) {
+                    Some(revolt_database::Channel::TextChannel {
+                        voice: Some(voice), ..
+                    }) => voice.e2ee_mode = Some(VoiceE2eeMode::Unknown),
+                    other => panic!("expected a voice channel, got {:?}", other),
+                }
+            }
+            revolt_database::Database::MongoDb(mongo) => {
+                use revolt_database::mongodb::bson::{doc, Document};
+
+                let result = mongo
+                    .col::<Document>("channels")
+                    .update_one(
+                        doc! { "_id": id },
+                        doc! { "$set": { "voice.e2ee_mode": "SomethingNew" } },
+                    )
+                    .await
+                    .expect("the raw write");
+                assert_eq!(result.matched_count, 1);
+            }
+        }
+    }
+
+    /// The unknown mode is still stored as it was: `Unknown` when read, and
+    /// on MongoDB the very word in the raw document.
+    async fn assert_unknown_mode_untouched(harness: &TestHarness, id: &str, max_users: usize) {
+        assert_eq!(
+            stored_voice(harness, id).await,
+            Some(settings(
+                Some(max_users),
+                false,
+                Some(VoiceE2eeMode::Unknown),
+                None
+            ))
+        );
+        if let Some(raw) = raw_voice(harness, id).await {
+            assert_eq!(raw.get_str("e2ee_mode").ok(), Some("SomethingNew"), "{:?}", raw);
+        }
+    }
+
+    #[test]
+    fn a_channel_with_a_mode_this_build_does_not_know() {
+        crate::util::test::rt().block_on(a_channel_with_a_mode_this_build_does_not_know_case())
+    }
+
+    /// A channel whose stored voice settings carry a mode a newer build
+    /// wrote. A rename and a description go through and never write
+    /// `voice`: on MongoDB the raw document still holds the word, on the
+    /// reference driver the stored value is unchanged, and the update
+    /// announces no `voice`. Open and EncryptedOnly over it, the limit
+    /// cleared, and (while the switch above says so) a shipped-app
+    /// `voice: { max_users }` are refused with `FailedValidation` and its
+    /// text, never a 500, and write nothing. Clearing the mode goes
+    /// through with the feature off, and the key is gone. Controls: the
+    /// route writing the loaded `voice` back on every edit (MongoDB then
+    /// holds "Unknown"); the refusal mapped to `InvalidOperation`.
+    async fn a_channel_with_a_mode_this_build_does_not_know_case() {
+        let mut harness = TestHarness::new().await;
+        assert!(!revolt_config::config().await.features.voice_e2ee_mode.enabled);
+        let (_, session, owner) = harness.new_user().await;
+        let (server, _) = harness.new_server(&owner).await;
+        let channel = new_listed_voice_channel(&harness, &server.id, "Lounge").await;
+        seed_voice(&harness, channel.id(), settings(Some(9), false, None, None)).await;
+        store_an_unknown_mode(&harness, channel.id()).await;
+        assert_unknown_mode_untouched(&harness, channel.id(), 9).await;
+
+        for body in [
+            json!({ "name": "Hall" }),
+            json!({ "description": "about" }),
+        ] {
+            let (status, reply) = patched(&harness, &session, channel.id(), body.clone()).await;
+            assert_eq!(status, Status::Ok, "{body}: {reply}");
+            assert_unknown_mode_untouched(&harness, channel.id(), 9).await;
+        }
+        assert_eq!(stored_channel_name(&harness, channel.id()).await, "Hall");
+
+        let channel_id = channel.id().to_string();
+        harness
+            .wait_for_event(&server.id, |event| {
+                matches!(
+                    event,
+                    EventV1::ChannelUpdate { id, data, .. }
+                        if id == &channel_id && data.description.as_deref() == Some("about")
+                )
+            })
+            .await;
+        harness.assert_no_buffered_event(&server.id, |event| {
+            matches!(
+                event,
+                EventV1::ChannelUpdate { id, data, .. }
+                    if id == &channel_id && data.voice.is_some()
+            )
+        });
+
+        let mut refused = vec![
+            json!({ "voice": { "e2ee_mode": "Open" } }),
+            json!({ "voice": { "e2ee_mode": "EncryptedOnly" } }),
+            json!({ "remove": ["VoiceMaxUsers"] }),
+        ];
+        let modeless = json!({ "voice": { "max_users": 5 } });
+        if A_MODELESS_EDIT_OVER_AN_UNKNOWN_MODE_IS_REFUSED {
+            refused.push(modeless.clone());
+        }
+        for body in refused {
+            let (status, reply) = patched(&harness, &session, channel.id(), body.clone()).await;
+            assert_eq!(status, Status::BadRequest, "{body}: {reply}");
+            assert_eq!(reply["type"], "FailedValidation", "{body}: {reply}");
+            assert_eq!(reply["error"], CLEAR_FIRST, "{body}: {reply}");
+            assert_unknown_mode_untouched(&harness, channel.id(), 9).await;
+        }
+        if !A_MODELESS_EDIT_OVER_AN_UNKNOWN_MODE_IS_REFUSED {
+            let (status, reply) = patched(&harness, &session, channel.id(), modeless).await;
+            assert_eq!(status, Status::Ok, "{reply}");
+            assert_unknown_mode_untouched(&harness, channel.id(), 5).await;
+        }
+
+        let (status, reply) = patched(
+            &harness,
+            &session,
+            channel.id(),
+            json!({ "voice": { "e2ee_mode": "Automatic" } }),
+        )
+        .await;
+        assert_eq!(status, Status::Ok, "{reply}");
+        assert_no_mode_stored(&harness, channel.id()).await;
+        assert!(reply["voice"].get("e2ee_mode").is_none(), "{}", reply);
+        assert_eq!(
+            stored_voice(&harness, channel.id())
+                .await
+                .and_then(|voice| voice.max_users),
+            Some(9),
+            "clearing the mode keeps the rest"
+        );
+    }
+
+    async fn stored_group_voice(harness: &TestHarness, id: &str) -> Option<VoiceInformation> {
+        match harness.db.fetch_channel(id).await.expect("group") {
+            revolt_database::Channel::Group { voice, .. } => voice,
+            other => panic!("expected a group, got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn a_group_takes_no_mode_and_keeps_its_voice_edit() {
+        crate::util::test::rt().block_on(a_group_takes_no_mode_and_keeps_its_voice_edit_case())
+    }
+
+    /// A group refuses the mode, the guest setting and `VoiceMaxUsers`, and
+    /// still takes the old whole-settings body. Control: the type refusal
+    /// dropped (a group stores a mode).
+    async fn a_group_takes_no_mode_and_keeps_its_voice_edit_case() {
+        let harness = TestHarness::new().await;
+        let (_, session, owner) = harness.new_user().await;
+        let group = revolt_database::Channel::create_group(
+            &harness.db,
+            v0::DataCreateGroup {
+                name: "group".to_string(),
+                ..Default::default()
+            },
+            owner.id.clone(),
+        )
+        .await
+        .expect("group");
+        let before = stored_group_voice(&harness, group.id()).await;
+
+        for body in [
+            json!({ "voice": { "e2ee_mode": "Open" } }),
+            json!({ "voice": { "e2ee_mode": "Automatic" } }),
+            json!({ "voice": { "allow_guests": false } }),
+            json!({ "remove": ["VoiceMaxUsers"] }),
+            json!({ "voice": { "max_users": 4 }, "end_call": true }),
+        ] {
+            let response = patch(&harness, &session, group.id(), body.clone()).await;
+            assert_error(response, Status::BadRequest, "InvalidOperation").await;
+            assert_eq!(
+                stored_group_voice(&harness, group.id()).await,
+                before,
+                "{body} must write nothing"
+            );
+        }
+
+        let (status, reply) = patched(
+            &harness,
+            &session,
+            group.id(),
+            json!({ "voice": { "max_users": 4, "disabled": true } }),
+        )
+        .await;
+        assert_eq!(status, Status::Ok, "{reply}");
+        assert_eq!(
+            stored_group_voice(&harness, group.id()).await,
+            Some(settings(Some(4), true, None, None))
+        );
+
+        let (status, reply) = patched(&harness, &session, group.id(), json!({ "voice": {} })).await;
+        assert_eq!(status, Status::Ok, "{reply}");
+        assert_eq!(
+            stored_group_voice(&harness, group.id()).await,
+            Some(VoiceInformation::default())
+        );
+    }
+
+    /// The config is overwritten: for nextest.
+    #[test]
+    fn with_the_feature_on_a_mode_is_set_recorded_and_announced() {
+        crate::util::test::rt()
+            .block_on(with_the_feature_on_a_mode_is_set_recorded_and_announced_case())
+    }
+
+    /// The feature on. EncryptedOnly is stored, answered and recorded with
+    /// its own audit row, and posts no notice. The server's AFK channel
+    /// refuses it, owner included. Open with guests is stored, recorded,
+    /// and a notice is posted in the channel. With a call live, a mode
+    /// change answers `VoiceCallActive`. Controls: the AFK check dropped;
+    /// the notice posted on every mode change.
+    async fn with_the_feature_on_a_mode_is_set_recorded_and_announced_case() {
+        use revolt_database::{AuditLogChange, AuditValue};
+
+        crate::util::test::voice_mode_on().await;
+        let mut harness = TestHarness::new().await;
+        assert!(revolt_config::config().await.features.voice_e2ee_mode.enabled);
+        let (_, session, owner) = harness.new_user().await;
+        let (mut server, _) = harness.new_server(&owner).await;
+
+        let channel = new_listed_voice_channel(&harness, &server.id, "Lounge").await;
+        seed_voice(&harness, channel.id(), settings(Some(9), true, None, None)).await;
+        let mode_row = |old: &str, new: &str| {
+            AuditLogChange::new(
+                "voice.e2ee_mode",
+                Some(AuditValue::String(old.to_string())),
+                Some(AuditValue::String(new.to_string())),
+            )
+        };
+        let marker = || AuditLogChange::new("voice", None, Some(AuditValue::Bool(true)));
+
+        let (status, reply) = patched(
+            &harness,
+            &session,
+            channel.id(),
+            json!({ "voice": { "e2ee_mode": "EncryptedOnly" } }),
+        )
+        .await;
+        assert_eq!(status, Status::Ok, "{reply}");
+        assert_eq!(
+            reply["voice"],
+            json!({ "max_users": 9, "disabled": true, "e2ee_mode": "EncryptedOnly" }),
+            "{reply}"
+        );
+        assert_eq!(
+            stored_voice(&harness, channel.id()).await,
+            Some(settings(Some(9), true, Some(VoiceE2eeMode::EncryptedOnly), None))
+        );
+        let entries = channel_updates(&harness, &server.id, channel.id()).await;
+        assert_eq!(entries.len(), 1, "{:?}", entries);
+        assert_eq!(
+            entries[0].changes,
+            vec![marker(), mode_row("Automatic", "EncryptedOnly")]
+        );
+
+        // Guests need Open, feature or not.
+        let response = patch(
+            &harness,
+            &session,
+            channel.id(),
+            json!({ "voice": { "allow_guests": true } }),
+        )
+        .await;
+        assert_error(response, Status::BadRequest, "InvalidOperation").await;
+
+        // The AFK channel never requires a device.
+        let server_id = server.id.clone();
+        let afk = new_listed_voice_channel(&harness, &server_id, "AFK").await;
+        designate(&harness, &mut server, afk.id()).await;
+        let response = patch(
+            &harness,
+            &session,
+            afk.id(),
+            json!({ "voice": { "e2ee_mode": "EncryptedOnly" } }),
+        )
+        .await;
+        assert_error(response, Status::BadRequest, "InvalidOperation").await;
+        assert_eq!(
+            stored_voice(&harness, afk.id()).await,
+            Some(VoiceInformation::default())
+        );
+        assert_eq!(
+            designated(&harness, &server_id).await.as_deref(),
+            Some(afk.id())
+        );
+
+        // Open with guests: stored, recorded, and told to the channel.
+        let (status, reply) = patched(
+            &harness,
+            &session,
+            channel.id(),
+            json!({ "voice": { "e2ee_mode": "Open", "allow_guests": true } }),
+        )
+        .await;
+        assert_eq!(status, Status::Ok, "{reply}");
+        assert_eq!(
+            stored_voice(&harness, channel.id()).await,
+            Some(settings(
+                Some(9),
+                true,
+                Some(VoiceE2eeMode::Open),
+                Some(true)
+            ))
+        );
+        let entries = channel_updates(&harness, &server_id, channel.id()).await;
+        assert_eq!(entries.len(), 2, "{:?}", entries);
+        assert!(
+            entries.iter().any(|entry| entry.changes
+                == vec![
+                    marker(),
+                    mode_row("EncryptedOnly", "Open"),
+                    AuditLogChange::new(
+                        "voice.allow_guests",
+                        Some(AuditValue::Bool(false)),
+                        Some(AuditValue::Bool(true)),
+                    ),
+                ]),
+            "{:?}",
+            entries
+        );
+
+        let channel_id = channel.id().to_string();
+        let is_notice = |event: &EventV1, text: &str| {
+            matches!(
+                event,
+                EventV1::Message(message)
+                    if message.channel == channel_id
+                        && matches!(
+                            &message.system,
+                            Some(v0::SystemMessage::Text { content }) if content.contains(text)
+                        )
+            )
+        };
+        harness
+            .wait_for_event(&channel_id, |event| {
+                is_notice(event, "no longer end-to-end encrypted")
+                    && is_notice(event, "Guests can now join")
+            })
+            .await;
+        // Everything before that notice is buffered: the edit to
+        // EncryptedOnly posted none.
+        harness.assert_no_buffered_event(&channel_id, |event| is_notice(event, ""));
+
+        // A call is live: the mode does not change under it.
+        open_call_group(&harness, channel.id(), &owner.id).await;
+        let (status, reply) = patched(
+            &harness,
+            &session,
+            channel.id(),
+            json!({ "voice": { "e2ee_mode": "EncryptedOnly" } }),
+        )
+        .await;
+        assert_eq!(status, Status::BadRequest, "{reply}");
+        assert_eq!(reply, json!({ "type": "VoiceCallActive" }));
+        let (status, reply) = patched(
+            &harness,
+            &session,
+            channel.id(),
+            json!({ "voice": { "e2ee_mode": "EncryptedOnly" }, "end_call": true }),
+        )
+        .await;
+        assert_eq!(status, Status::Ok, "{reply}");
+        assert!(!call_group_is_open(&harness, channel.id()).await);
+        assert_eq!(
+            stored_voice(&harness, channel.id()).await,
+            Some(settings(Some(9), true, Some(VoiceE2eeMode::EncryptedOnly), None)),
+            "leaving Open drops the guest setting"
+        );
     }
 }

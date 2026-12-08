@@ -4,7 +4,7 @@ use revolt_database::{
     util::reference::Reference,
     voice::{get_voice_state, UserVoiceChannel},
     Channel, ChannelEntitlement, Database, MlsGroup, MlsGroupCreateOutcome, MlsGroupKind,
-    MlsMemberDevice, SeatList, SeatListBody, Session, TextGroupCreator, User,
+    MlsMemberDevice, SeatList, SeatListBody, Session, TextGroupCreator, User, VoiceE2eeMode,
     MAX_TEXT_GROUP_GENERATION, MIN_TEXT_PROTOCOL_V2,
 };
 use revolt_models::v0;
@@ -25,6 +25,9 @@ use super::{Arbitrated, TextGate};
 /// group. `supersedes` runs the poisoned-epoch successor flow (plan §1.4):
 /// the named group is atomically closed and this one registered in its
 /// place.
+///
+/// A channel whose calls are set to Open (never encrypted) takes no call
+/// group: the create answers `FeatureDisabled` for `media_e2ee`.
 ///
 /// With `kind: Text` it registers a protected channel's Text group, or its
 /// successor, instead (protected channels design 6.1, 7.2): only the device
@@ -97,6 +100,19 @@ pub async fn create_group(
 
     if channel.voice().is_none() {
         return Err(create_error!(NotAVoiceChannel));
+    }
+
+    // Calls in an Open channel are unencrypted by design, for everyone in
+    // them. A call group there would have apps set up encryption and show
+    // the call as encrypted, so none is ever created, a successor included.
+    // The answer is the one apps already read as "this call is not
+    // encrypted": they carry on in the clear and say so. It comes before
+    // the presence check so that it never depends on how soon the voice
+    // server reports the join.
+    if channel.voice_mode() == VoiceE2eeMode::Open {
+        return Err(create_error!(FeatureDisabled {
+            feature: "media_e2ee".to_string()
+        }));
     }
 
     // The creator must actually be in the channel's call. Voice presence
@@ -636,7 +652,8 @@ mod tests {
     use crate::routes::mls::require_channel_access;
     use crate::routes::mls::text::text_group_id;
     use crate::util::test::{
-        ProtectedChannel, TestHarness, FIXTURE_ISSUED_AT, MEMBER_DEVICE_SEED, NEW_OWNER_DEVICE_SEED,
+        without_comments, without_whitespace, ProtectedChannel, TestHarness, FIXTURE_ISSUED_AT,
+        MEMBER_DEVICE_SEED, NEW_OWNER_DEVICE_SEED,
     };
 
     fn random_group_id() -> String {
@@ -852,6 +869,27 @@ mod tests {
         protected: &ProtectedChannel,
         user: &User,
     ) -> Channel {
+        voice_channel_with(harness, protected, user, voice_in_mode(None)).await
+    }
+
+    /// Voice settings with a call encryption mode (`None`: no mode stored)
+    fn voice_in_mode(e2ee_mode: Option<v0::VoiceE2eeMode>) -> v0::VoiceInformation {
+        v0::VoiceInformation {
+            max_users: None,
+            disabled: false,
+            e2ee_mode,
+            allow_guests: None,
+        }
+    }
+
+    /// [`voice_channel`] with the given voice settings, stored as they are:
+    /// `Channel::create_server_channel` checks nothing about them
+    async fn voice_channel_with(
+        harness: &TestHarness,
+        protected: &ProtectedChannel,
+        user: &User,
+        voice: v0::VoiceInformation,
+    ) -> Channel {
         let channel = Channel::create_server_channel(
             &harness.db,
             &mut protected.server.clone(),
@@ -861,10 +899,7 @@ mod tests {
                 description: None,
                 nsfw: Some(false),
                 spoiler: None,
-                voice: Some(v0::VoiceInformation {
-                    max_users: None,
-                    disabled: false,
-                }),
+                voice: Some(voice),
                 announcement: None,
                 ..Default::default()
             },
@@ -2841,5 +2876,321 @@ mod tests {
             .expect("the recovery successor");
         assert_eq!(successor.created_by.device_id, second.device_id);
         assert_eq!(successor.history_visible_at_create, Some(true));
+    }
+
+    // -----------------------------------------------------------------------
+    // Call groups and the channel's call encryption mode
+    // -----------------------------------------------------------------------
+
+    /// A Call create for `channel_id` from `device_id`
+    fn call_request(
+        channel_id: &str,
+        device_id: &str,
+        kind: Option<v0::MlsGroupKind>,
+        supersedes: Option<&str>,
+    ) -> v0::DataCreateMlsGroup {
+        v0::DataCreateMlsGroup {
+            group_id: random_group_id(),
+            channel_id: channel_id.to_string(),
+            device_id: device_id.to_string(),
+            supersedes: supersedes.map(str::to_string),
+            kind,
+            generation: None,
+            protocol: None,
+        }
+    }
+
+    async fn assert_no_open_call_group(db: &Database, channel_id: &str, case: &str) {
+        let open = db
+            .fetch_open_mls_group_for_channel(channel_id, revolt_database::MlsGroupKind::Call)
+            .await
+            .expect("the open group read");
+        assert!(open.is_none(), "{}: an open call group", case);
+    }
+
+    #[test]
+    fn a_call_group_is_refused_in_an_open_channel() {
+        crate::util::test::rt().block_on(a_call_group_is_refused_in_an_open_channel_case())
+    }
+
+    /// An Open channel's calls are never encrypted, so it takes no call
+    /// group: an absent and an explicit Call kind, with and without guests
+    /// let in, answer `FeatureDisabled` for `media_e2ee` (what apps read as
+    /// "not encrypted") and store nothing. A group left open from before
+    /// the channel became Open gets no successor. The refusal sits after
+    /// the access and voice-channel checks and before the presence check.
+    async fn a_call_group_is_refused_in_an_open_channel_case() {
+        let fixture = fixture().await;
+        let harness = &fixture.harness;
+        let db = fixture.db();
+        let device = fixture.protected.owner_device.device_id.clone();
+        let open = Some(v0::VoiceE2eeMode::Open);
+
+        for (guests, allow_guests) in [("no guests", None), ("guests", Some(true))] {
+            for kind in [None, Some(v0::MlsGroupKind::Call)] {
+                let case = format!("open, {guests}, {kind:?}");
+                let voice = voice_channel_with(
+                    harness,
+                    &fixture.protected,
+                    &fixture.owner,
+                    v0::VoiceInformation {
+                        allow_guests,
+                        ..voice_in_mode(open)
+                    },
+                )
+                .await;
+                let stored = db.fetch_channel(voice.id()).await.expect("the channel");
+                assert_eq!(
+                    stored.voice_mode(),
+                    revolt_database::VoiceE2eeMode::Open,
+                    "{}",
+                    case
+                );
+
+                let request = call_request(voice.id(), &device, kind.clone(), None);
+                assert_disabled(
+                    fixture.create_as_owner(request.clone()).await,
+                    "media_e2ee",
+                    &case,
+                );
+
+                // Over HTTP: the exact body apps match on
+                let (status, body) = post(harness, &fixture.owner_session, &request).await;
+                assert_eq!(status, Status::BadRequest, "{}: {}", case, body);
+                assert_eq!(
+                    serde_json::from_str::<serde_json::Value>(&body).expect("JSON"),
+                    serde_json::json!({ "type": "FeatureDisabled", "feature": "media_e2ee" }),
+                    "{} over HTTP",
+                    case
+                );
+
+                assert_no_group(db, &request.group_id, &case).await;
+                assert_no_open_call_group(db, voice.id(), &case).await;
+            }
+        }
+
+        // A group that was open when the channel became Open is not replaced
+        let voice = voice_channel_with(
+            harness,
+            &fixture.protected,
+            &fixture.owner,
+            voice_in_mode(open),
+        )
+        .await;
+        let creator = MlsMemberDevice {
+            user_id: fixture.owner.id.clone(),
+            device_id: device.clone(),
+        };
+        let stale = MlsGroup {
+            id: random_group_id(),
+            channel_id: voice.id().to_string(),
+            open: true,
+            created_by: creator.clone(),
+            created_at: fixture_time(),
+            current_epoch: 0,
+            members: vec![creator],
+            closed_at: None,
+            superseded_by: None,
+            kind: revolt_database::MlsGroupKind::Call,
+            generation: None,
+            seat_list_ad_sha256: None,
+            pending_removals: vec![],
+            member_added: vec![],
+            pending_device_removals: vec![],
+            signer_lost: None,
+            rejoin_readd: vec![],
+            history_visible_at_create: None,
+        };
+        assert!(matches!(
+            db.create_mls_group(&stale, None)
+                .await
+                .expect("the stale group"),
+            MlsGroupCreateOutcome::Created
+        ));
+        let successor = call_request(voice.id(), &device, None, Some(stale.id.as_str()));
+        assert_disabled(
+            fixture.create_as_owner(successor.clone()).await,
+            "media_e2ee",
+            "open, a successor",
+        );
+        assert_no_group(db, &successor.group_id, "open, a successor").await;
+        let stale = db
+            .fetch_mls_group(&stale.id)
+            .await
+            .expect("the stale group");
+        assert!(stale.open);
+        assert_eq!(stale.superseded_by, None);
+
+        // Calls turned off: not a voice channel, whatever its mode
+        let off = voice_channel_with(
+            harness,
+            &fixture.protected,
+            &fixture.owner,
+            v0::VoiceInformation {
+                disabled: true,
+                ..voice_in_mode(open)
+            },
+        )
+        .await;
+        assert_refused(
+            fixture
+                .create_as_owner(call_request(off.id(), &device, None, None))
+                .await,
+            "NotAVoiceChannel",
+            "open, calls turned off",
+        );
+
+        // A member with a bound device who is in no call
+        let (_, member_session, member) = harness.new_user().await;
+        harness.join_server(&fixture.protected.server, &member).await;
+        let member_device = harness
+            .new_e2ee_device(&member, &member_session.id, MEMBER_DEVICE_SEED)
+            .await;
+
+        // The refusal does not wait for the caller to be seen in the call
+        let voice = voice_channel_with(
+            harness,
+            &fixture.protected,
+            &fixture.owner,
+            voice_in_mode(open),
+        )
+        .await;
+        let request = call_request(voice.id(), &member_device.device_id, None, None);
+        assert_disabled(
+            create(harness, &member, &member_session, request.clone()).await,
+            "media_e2ee",
+            "open, caller not in the call",
+        );
+        assert_no_group(db, &request.group_id, "open, caller not in the call").await;
+
+        // Someone who cannot view the channel learns nothing of its mode: a
+        // hidden Open channel answers exactly as a hidden one with no mode
+        let mut answers = vec![];
+        for mode in [open, None] {
+            let voice = voice_channel_with(
+                harness,
+                &fixture.protected,
+                &fixture.owner,
+                voice_in_mode(mode),
+            )
+            .await;
+            hide(db, &voice).await;
+            let request = call_request(voice.id(), &member_device.device_id, None, None);
+            answers.push(refusal(
+                create(harness, &member, &member_session, request.clone()).await,
+                &format!("hidden, {mode:?}"),
+            ));
+            assert_no_group(db, &request.group_id, "hidden").await;
+        }
+        assert_eq!(answers[0], answers[1], "hidden Open against hidden unset");
+        assert!(!answers[0].contains("FeatureDisabled"), "{}", answers[0]);
+    }
+
+    #[test]
+    fn group_creation_itself_refuses_no_mode_but_open() {
+        crate::util::test::rt().block_on(group_creation_itself_refuses_no_mode_but_open_case())
+    }
+
+    /// Unchanged: a channel with no mode set, one that spells out Automatic
+    /// and an Encrypted-only one create their call group as before.
+    ///
+    /// The last row, a channel whose stored mode this build does not know,
+    /// is NOT an admission. Nobody is let into a call there: every join,
+    /// move and screen leg is refused by the mode gate. This route simply
+    /// adds no refusal of its own for it, and the row records that, with the
+    /// caller's presence written straight into the voice state by the
+    /// fixture, which no real join could have done.
+    async fn group_creation_itself_refuses_no_mode_but_open_case() {
+        let fixture = fixture().await;
+        let harness = &fixture.harness;
+        let db = fixture.db();
+        let device = fixture.protected.owner_device.device_id.clone();
+
+        for mode in [
+            None,
+            Some(v0::VoiceE2eeMode::Automatic),
+            Some(v0::VoiceE2eeMode::EncryptedOnly),
+            Some(v0::VoiceE2eeMode::Unknown),
+        ] {
+            let case = format!("{mode:?}");
+            let voice = voice_channel_with(
+                harness,
+                &fixture.protected,
+                &fixture.owner,
+                voice_in_mode(mode),
+            )
+            .await;
+            let stored = db.fetch_channel(voice.id()).await.expect("the channel");
+            assert_eq!(
+                stored.voice_mode(),
+                mode.map(revolt_database::VoiceE2eeMode::from)
+                    .unwrap_or_default(),
+                "{}",
+                case
+            );
+
+            let request = call_request(voice.id(), &device, None, None);
+            assert_created(fixture.create_as_owner(request.clone()).await, &case);
+            let group = db
+                .fetch_mls_group(&request.group_id)
+                .await
+                .expect("the call group");
+            assert_eq!(group.kind, revolt_database::MlsGroupKind::Call, "{}", case);
+            assert!(group.open, "{}", case);
+            assert_eq!(group.channel_id, voice.id(), "{}", case);
+        }
+    }
+
+    /// Where `needle` stands in `code`; it must be there exactly once
+    #[track_caller]
+    fn once(code: &str, needle: &str) -> usize {
+        assert_eq!(
+            code.matches(needle).count(),
+            1,
+            "`{needle}` must appear exactly once"
+        );
+        code.find(needle).expect("counted above")
+    }
+
+    /// The order the tests above lean on, pinned on the text: the one place
+    /// a Call group is created sits behind the Open refusal, and the
+    /// refusal sits after the access and voice-channel checks (a caller who
+    /// cannot view the channel learns nothing) and before the presence
+    /// check (it must not depend on when the voice server reports a join).
+    #[test]
+    fn the_open_channel_refusal_stands_before_the_one_call_group_create() {
+        let shipping = include_str!("groups_create.rs")
+            .split("#[cfg(test)]")
+            .next()
+            .expect("the shipping half");
+        let code = without_whitespace(&without_comments(shipping));
+
+        let access = once(
+            &code,
+            "super::require_channel_access(db,&user,&channel).await?;",
+        );
+        let not_voice = once(
+            &code,
+            "ifchannel.voice().is_none(){returnErr(create_error!(NotAVoiceChannel));}",
+        );
+        let open = once(
+            &code,
+            "ifchannel.voice_mode()==VoiceE2eeMode::Open\
+             {returnErr(create_error!(FeatureDisabled{feature:\"media_e2ee\".to_string()}));}",
+        );
+        let presence = once(&code, "get_voice_state(&user_voice_channel,&user.id)");
+        let create = once(
+            &code,
+            "db.create_mls_group(&group,data.supersedes.as_deref())",
+        );
+        assert!(
+            access < not_voice && not_voice < open && open < presence && presence < create,
+            "access, voice channel, Open refusal, presence, create"
+        );
+        assert_eq!(
+            code.matches("create_mls_group(").count(),
+            1,
+            "one Call group create, behind the refusal"
+        );
     }
 }

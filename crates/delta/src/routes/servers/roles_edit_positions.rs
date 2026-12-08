@@ -1437,6 +1437,7 @@ pub(crate) mod protected_hook {
                     voice: Some(v0::VoiceInformation {
                         max_users: None,
                         disabled: false,
+                        ..Default::default()
                     }),
                     announcement: None,
                     ..Default::default()

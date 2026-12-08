@@ -295,6 +295,9 @@ pub enum ErrorType {
     /// any more; the client shows "Call ended" instead of starting a new
     /// call
     CallEnded,
+    /// A call is in progress in this voice channel, so its call encryption
+    /// setting cannot change without ending the call
+    VoiceCallActive,
     // ? Remote control errors
     /// The sharer already has a pending control offer in this channel — a
     /// second offer must not silently overwrite the first while the target's
@@ -736,6 +739,25 @@ mod tests {
     fn call_ended_error_serializes_by_name() {
         let value = serde_json::to_value(create_error!(CallEnded)).unwrap();
         assert_eq!(value, serde_json::json!({ "type": "CallEnded" }));
+    }
+
+    /// The type the client keys its "end the call first" prompt on; it
+    /// carries no field
+    #[cfg(feature = "serde")]
+    #[test]
+    fn voice_call_active_error_serializes_by_name() {
+        let error = create_error!(VoiceCallActive);
+        assert!(!error.location.is_empty());
+
+        let value = serde_json::to_value(&error).unwrap();
+        assert_eq!(value, serde_json::json!({ "type": "VoiceCallActive" }));
+        assert_eq!(
+            serde_json::to_string(&error).unwrap(),
+            r#"{"type":"VoiceCallActive"}"#
+        );
+
+        let decoded = serde_json::from_value::<crate::Error>(value).unwrap();
+        assert!(matches!(decoded.error_type, ErrorType::VoiceCallActive));
     }
 
     #[cfg(feature = "serde")]

@@ -128,6 +128,7 @@ impl IntoResponse for Error {
             ErrorType::AlreadyConnected => StatusCode::BAD_REQUEST,
             ErrorType::UnknownNode => StatusCode::BAD_REQUEST,
             ErrorType::CallEnded => StatusCode::BAD_REQUEST,
+            ErrorType::VoiceCallActive => StatusCode::BAD_REQUEST,
             ErrorType::RemoteControlOfferPending => StatusCode::CONFLICT,
             ErrorType::RemoteControlGrantActive => StatusCode::CONFLICT,
             ErrorType::WatchSessionExists => StatusCode::CONFLICT,
@@ -670,6 +671,25 @@ mod tests {
         let body = ready(axum::body::to_bytes(response.into_body(), usize::MAX)).expect("body");
         let body: serde_json::Value = serde_json::from_slice(&body).expect("JSON body");
         assert_eq!(body, serde_json::json!({ "type": "ProtectedBlobInvalid" }));
+    }
+
+    /// A mode change refused over a live call is a 400 and a body that is
+    /// the type alone; `rocket.rs` pins the same answer
+    #[test]
+    fn voice_call_active_is_bad_request_with_type_only_body() {
+        let response = crate::create_error!(VoiceCallActive).into_response();
+
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(
+            response
+                .headers()
+                .get(header::CONTENT_TYPE)
+                .map(|value| value.as_bytes()),
+            Some(&b"application/json"[..])
+        );
+
+        let body = ready(axum::body::to_bytes(response.into_body(), usize::MAX)).expect("body");
+        assert_eq!(&body[..], &br#"{"type":"VoiceCallActive"}"#[..]);
     }
 
     /// Pins the guest errors' statuses: each is a 403 refusal, never a 401

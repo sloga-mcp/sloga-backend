@@ -1382,6 +1382,7 @@ mod test {
                 voice: Some(v0::VoiceInformation {
                     max_users,
                     disabled: false,
+                    ..Default::default()
                 }),
                 announcement: None,
                 ..Default::default()
@@ -5815,6 +5816,7 @@ mod test {
                 voice: Some(v0::VoiceInformation {
                     max_users: Some(max_users),
                     disabled: false,
+                    ..Default::default()
                 }),
                 announcement: None,
                 ..Default::default()

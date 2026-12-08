@@ -386,6 +386,9 @@ impl Server {
     ///   moved into the AFK channel without being asked, so it must never be
     ///   a channel some of them have not been let into. The server cannot
     ///   tell who has passed a gate, so any gate refuses.
+    /// - calls in the channel require an encryption device (Encrypted only,
+    ///   or a mode this build does not know) -> `InvalidProperty`. An idle
+    ///   member is moved in whatever app they have open.
     ///
     /// There is no `VoiceChannel` type - migration 46 removed it. A voice
     /// channel is a `TextChannel` carrying `voice: Some(..)`, and
@@ -415,6 +418,10 @@ impl Server {
         }
 
         if channel.has_client_gate() {
+            return Err(create_error!(InvalidProperty));
+        }
+
+        if channel.voice_mode().requires_device() {
             return Err(create_error!(InvalidProperty));
         }
 
@@ -541,17 +548,25 @@ impl Server {
     ///   server at all (DM, group, saved messages) -> `UnknownChannel`
     /// - the channel is not a voice channel, or calling is turned off in it
     ///   (`Channel::voice`) -> `InvalidProperty`
+    /// - guests cannot be let into its calls (`channel_takes_guest_calls`,
+    ///   the channel half of the rule a guest's join is held to): its mode
+    ///   is not Open, its own guest setting is off, or it is mature or
+    ///   protected -> `InvalidProperty`
     /// - the channel is this server's AFK channel -> `InvalidProperty`
     ///   (everyone in it is muted)
     ///
     /// Takes the server, not an id, because it reads `afk_channel_id`: hand
     /// it the server as the edit will leave it.
     ///
+    /// The server's own guest switch and the guests feature are not looked
+    /// at: a server may pick its channel before it lets guests in.
+    ///
     /// This validates at write time only. The pointer can go stale afterwards
-    /// (the channel can be deleted, lose its voice information or become the
-    /// AFK channel), so every reader must resolve-then-check rather than
-    /// trust it. The channel's encryption mode and its own guest setting are
-    /// not looked at: neither exists yet.
+    /// (the channel can be deleted, lose its voice information, leave Open,
+    /// lose its guest setting or become the AFK channel). The channel edit
+    /// clears it when it does, and every reader still checks again and never
+    /// trusts it: the guest landing sends nobody to a channel that fails
+    /// `guest_voice_joinable`, and the join itself refuses.
     pub async fn validate_guest_voice_channel(
         db: &Database,
         server: &Server,
@@ -591,6 +606,10 @@ impl Server {
         }
 
         if channel.voice().is_none() {
+            return Err(create_error!(InvalidProperty));
+        }
+
+        if !crate::channel_takes_guest_calls(&channel) {
             return Err(create_error!(InvalidProperty));
         }
 
@@ -989,6 +1008,8 @@ mod tests {
                 Some(v0::VoiceInformation {
                     max_users: None,
                     disabled: true,
+                    e2ee_mode: None,
+                    allow_guests: None,
                 }),
             )
             .await;
@@ -1183,6 +1204,8 @@ mod tests {
                             voice: Some(crate::VoiceInformation {
                                 max_users: None,
                                 disabled: true,
+                                e2ee_mode: None,
+                                allow_guests: None,
                             }),
                             ..Default::default()
                         },
@@ -1311,10 +1334,16 @@ mod tests {
         });
     }
 
-    /// The order the doc promises: server, then voice, then gate. Server first
-    /// because a DM is callable (see above); the gate last, so a gated text
-    /// channel keeps the not-a-voice-channel refusal it always had. Control:
-    /// the gate arm moved above the voice arm.
+    /// The order the doc promises: server, then voice, then gate, then the
+    /// call encryption mode. Server first because a DM is callable (see
+    /// above); the gate after the voice check, so a gated text channel keeps
+    /// the not-a-voice-channel refusal it always had. Control: the gate arm
+    /// moved above the voice arm.
+    ///
+    /// The mode arm was added with the call encryption mode (the AFK channel
+    /// never requires an encryption device), which is why this pin now counts
+    /// a fourth check. It comes last, so every refusal that existed before
+    /// still answers first.
     #[test]
     fn validate_afk_channel_checks_server_then_voice_then_gate() {
         const SOURCE: &str = include_str!("model.rs");
@@ -1335,9 +1364,61 @@ mod tests {
         let server = position("if channel.server().is_none_or(");
         let voice = position("if channel.voice().is_none()");
         let gate = position("if channel.has_client_gate()");
+        let mode = position("if channel.voice_mode().requires_device()");
 
         assert!(server < voice, "{body}");
         assert!(voice < gate, "{body}");
+        assert!(gate < mode, "{body}");
+    }
+
+    /// The AFK channel never requires an encryption device: idle members are
+    /// moved into it in whatever app they have open. Encrypted only is
+    /// refused with `InvalidProperty`, and so is a mode this build does not
+    /// know. Controls: the same channel with no mode, with Automatic spelled
+    /// out and with Open is accepted.
+    #[tokio::test]
+    async fn validate_afk_channel_refuses_a_channel_that_requires_a_device() {
+        database_test!(|db| async move {
+            let mut server = new_server(&db, "AfkModeOwner").await;
+
+            let rows = [
+                ("Unset", None, true),
+                ("Automatic", Some(v0::VoiceE2eeMode::Automatic), true),
+                ("Open", Some(v0::VoiceE2eeMode::Open), true),
+                ("EncryptedOnly", Some(v0::VoiceE2eeMode::EncryptedOnly), false),
+                ("Unknown", Some(v0::VoiceE2eeMode::Unknown), false),
+            ];
+            for (name, e2ee_mode, accepted) in rows {
+                let channel = new_channel(
+                    &db,
+                    &mut server,
+                    name,
+                    v0::LegacyServerChannelType::Voice,
+                    Some(v0::VoiceInformation {
+                        max_users: None,
+                        disabled: false,
+                        e2ee_mode,
+                        allow_guests: None,
+                    }),
+                )
+                .await;
+                assert!(channel.voice().is_some(), "{name} is a voice channel");
+
+                match Server::validate_afk_channel(&db, &server.id, channel.id()).await {
+                    Ok(resolved) => {
+                        assert!(accepted, "{name} was accepted");
+                        assert_eq!(resolved.id(), channel.id());
+                    }
+                    Err(error) => {
+                        assert!(!accepted, "{name}: {error:?}");
+                        assert!(
+                            matches!(error.error_type, ErrorType::InvalidProperty),
+                            "{name}: {error:?}"
+                        );
+                    }
+                }
+            }
+        });
     }
 
     // ---- Message scope (ban purge) -----------------------------------------
@@ -1654,6 +1735,17 @@ mod tests {
             .expect("guest voice channel");
     }
 
+    /// Voice settings of a channel that takes guests in its calls: Open,
+    /// with the channel's own guest setting on
+    fn guest_voice() -> v0::VoiceInformation {
+        v0::VoiceInformation {
+            max_users: None,
+            disabled: false,
+            e2ee_mode: Some(v0::VoiceE2eeMode::Open),
+            allow_guests: Some(true),
+        }
+    }
+
     /// The error a refused guest voice channel answered, with `welcome` as
     /// the Welcome server's id
     async fn guest_voice_refusal(
@@ -1671,7 +1763,12 @@ mod tests {
     /// `Server::validate_guest_voice_channel` takes a voice channel of the
     /// server and nothing else: not an unknown id, a DM, another server's
     /// voice channel, a text channel, a voice channel with calling turned
-    /// off, or the server's AFK channel. On the Welcome server everything is
+    /// off, or the server's AFK channel. Every voice channel here is Open
+    /// with its guest setting on, which the validator asks for since the
+    /// call encryption mode exists (a plain voice channel used to do), so
+    /// each refusal is for the one thing its row names; the mode and the
+    /// guest setting have their own test below. On the Welcome server
+    /// everything is
     /// refused, the channel that is fine anywhere else included. The Welcome
     /// server's id is handed in, as a test cannot change the settings of the
     /// process. Controls: the accepting cases, so a blanket refusal cannot
@@ -1687,7 +1784,7 @@ mod tests {
                 &mut server,
                 "Voice",
                 v0::LegacyServerChannelType::Voice,
-                None,
+                Some(guest_voice()),
             )
             .await;
             let afk = new_channel(
@@ -1695,7 +1792,7 @@ mod tests {
                 &mut server,
                 "AFK",
                 v0::LegacyServerChannelType::Voice,
-                None,
+                Some(guest_voice()),
             )
             .await;
             let text = new_channel(
@@ -1712,8 +1809,8 @@ mod tests {
                 "Disabled",
                 v0::LegacyServerChannelType::Voice,
                 Some(v0::VoiceInformation {
-                    max_users: None,
                     disabled: true,
+                    ..guest_voice()
                 }),
             )
             .await;
@@ -1722,7 +1819,7 @@ mod tests {
                 &mut other_server,
                 "Voice",
                 v0::LegacyServerChannelType::Voice,
-                None,
+                Some(guest_voice()),
             )
             .await;
 
@@ -1799,6 +1896,171 @@ mod tests {
                 );
             }
         });
+    }
+
+    /// The guest voice channel is only ever a channel a guest could join a
+    /// call in: Open, with the channel's own guest setting on, not mature
+    /// and not protected. One refusal per condition, each `InvalidProperty`,
+    /// each on a channel that is fine in every other way (calling turned off
+    /// is in the test above). Controls: the channel with nothing flipped is
+    /// accepted, made from a Voice body or from a Text body with `voice`, and
+    /// whether or not the server itself lets guests in, which is not this
+    /// check.
+    #[tokio::test]
+    async fn validate_guest_voice_channel_takes_only_a_channel_guests_can_join() {
+        database_test!(|db| async move {
+            let mut server = new_server(&db, "GvcJoinableOwner").await;
+
+            let open = new_channel(
+                &db,
+                &mut server,
+                "Open",
+                v0::LegacyServerChannelType::Voice,
+                Some(guest_voice()),
+            )
+            .await;
+            let as_text = new_channel(
+                &db,
+                &mut server,
+                "OpenText",
+                v0::LegacyServerChannelType::Text,
+                Some(guest_voice()),
+            )
+            .await;
+            for allow_guests in [false, true] {
+                let mut asked = server.clone();
+                asked.allow_guests = allow_guests;
+                for channel in [&open, &as_text] {
+                    Server::validate_guest_voice_channel_with_welcome(
+                        &db,
+                        &asked,
+                        channel.id(),
+                        None,
+                    )
+                    .await
+                    .expect("an Open voice channel that takes guests");
+                }
+            }
+
+            // What used to be enough: a voice channel with no settings
+            let plain = new_channel(
+                &db,
+                &mut server,
+                "Plain",
+                v0::LegacyServerChannelType::Voice,
+                None,
+            )
+            .await;
+            assert!(plain.voice().is_some(), "the fixture: a voice channel");
+            let error = guest_voice_refusal(&db, &server, plain.id(), None).await;
+            assert!(matches!(error, ErrorType::InvalidProperty), "{error:?}");
+
+            // The mode and the channel's guest setting, stored as given
+            let rows = [
+                ("NoMode", None, Some(true)),
+                ("Automatic", Some(v0::VoiceE2eeMode::Automatic), Some(true)),
+                (
+                    "EncryptedOnly",
+                    Some(v0::VoiceE2eeMode::EncryptedOnly),
+                    Some(true),
+                ),
+                ("Unknown", Some(v0::VoiceE2eeMode::Unknown), Some(true)),
+                ("GuestsUnset", Some(v0::VoiceE2eeMode::Open), None),
+                ("GuestsOff", Some(v0::VoiceE2eeMode::Open), Some(false)),
+            ];
+            for (name, e2ee_mode, allow_guests) in rows {
+                let channel = new_channel(
+                    &db,
+                    &mut server,
+                    name,
+                    v0::LegacyServerChannelType::Voice,
+                    Some(v0::VoiceInformation {
+                        max_users: None,
+                        disabled: false,
+                        e2ee_mode,
+                        allow_guests,
+                    }),
+                )
+                .await;
+                assert!(channel.voice().is_some(), "{name} is a voice channel");
+
+                let error = guest_voice_refusal(&db, &server, channel.id(), None).await;
+                assert!(
+                    matches!(error, ErrorType::InvalidProperty),
+                    "{name}: {error:?}"
+                );
+            }
+
+            // A mature channel
+            let mature = Channel::create_server_channel(
+                &db,
+                &mut server,
+                DataCreateServerChannel {
+                    channel_type: v0::LegacyServerChannelType::Voice,
+                    name: "Mature".to_string(),
+                    nsfw: Some(true),
+                    voice: Some(guest_voice()),
+                    ..Default::default()
+                },
+                true,
+            )
+            .await
+            .expect("`Channel`");
+            let error = guest_voice_refusal(&db, &server, mature.id(), None).await;
+            assert!(matches!(error, ErrorType::InvalidProperty), "{error:?}");
+
+            // A protected channel. No route makes one with voice settings,
+            // so the row is written by hand: a copy of the good channel
+            // under a new id, marked protected
+            let mut protected = open.clone();
+            if let Channel::TextChannel {
+                id,
+                protected: mark,
+                ..
+            } = &mut protected
+            {
+                *id = Ulid::new().to_string();
+                *mark = true;
+            }
+            db.insert_channel(&protected).await.expect("`Channel`");
+            assert!(protected.is_protected(), "the fixture: a protected channel");
+            assert_ne!(protected.id(), open.id());
+            let error = guest_voice_refusal(&db, &server, protected.id(), None).await;
+            assert!(matches!(error, ErrorType::InvalidProperty), "{error:?}");
+        });
+    }
+
+    /// The validator asks the shared rule (`channel_takes_guest_calls`, the
+    /// one a guest's join and the guest landing are held to) and writes no
+    /// copy of it, after the checks that answer `UnknownChannel` and the
+    /// voice check, and before the AFK check. Control: the call removed.
+    #[test]
+    fn validate_guest_voice_channel_asks_the_shared_guest_call_rule() {
+        const SOURCE: &str = include_str!("model.rs");
+
+        let at = SOURCE
+            .find("async fn validate_guest_voice_channel_with_welcome(")
+            .expect("the validator");
+        let end = at
+            + SOURCE[at..]
+                .find("\n    }\n")
+                .expect("the end of the validator");
+        let body = &SOURCE[at..end];
+
+        let position = |needle: &str| {
+            assert_eq!(body.matches(needle).count(), 1, "`{needle}`: {body}");
+            body.find(needle).expect("counted above")
+        };
+        let welcome = position("if is_welcome_server(&server.id, welcome)");
+        let server = position("if channel.server().is_none_or(");
+        let voice = position("if channel.voice().is_none()");
+        let calls = position("if !crate::channel_takes_guest_calls(&channel)");
+        let afk = position("if server.afk_channel_id.as_deref() == Some(channel_id)");
+
+        assert!(welcome < server, "{body}");
+        assert!(server < voice, "{body}");
+        assert!(voice < calls, "{body}");
+        assert!(calls < afk, "{body}");
     }
 
     /// `Server::clear_guest_voice_channel_if_pointing_at` clears the pointer

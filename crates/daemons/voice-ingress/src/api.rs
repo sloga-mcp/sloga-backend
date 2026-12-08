@@ -1,5 +1,5 @@
 use livekit_api::{access_token::TokenVerifier, webhooks::WebhookReceiver};
-use livekit_protocol::{ParticipantInfo, TrackType};
+use livekit_protocol::{participant_info, ParticipantInfo, TrackType};
 use revolt_database::{
     events::{
         client::EventV1,
@@ -18,10 +18,10 @@ use revolt_database::{
         screen_leg_left, set_call_ring, set_voice_participant_identity, take_call_answer_marker,
         take_call_ring, take_call_video_hint, update_voice_state, update_voice_state_tracks,
         user_id_from_participant_identity, video_roster_over_cap, voice_connect_still_allowed,
-        AfkGate, CallRing, ConnectionLeave, RingMint, RoomMetadata, UserVoiceChannel, VoiceClient,
-        MAX_VIDEO_PARTICIPANTS,
+        voice_mode_gate, AfkGate, CallRing, ConnectionLeave, RingMint, RoomMetadata,
+        UserVoiceChannel, VoiceClient, MAX_VIDEO_PARTICIPANTS,
     },
-    Database, DmCallSignal, AMQP,
+    voice_seat_of_identity, Database, DmCallSignal, AMQP,
 };
 use revolt_models::v0::{PartialUserVoiceState, UserVoiceState};
 use revolt_permissions::{calculate_channel_permissions, ChannelPermission};
@@ -89,6 +89,50 @@ pub async fn ingress(
         }
         _ => None,
     };
+
+    // Only a standard participant is a user's connection. Anything else the
+    // media server can put in a room (an ingress, an egress, a SIP caller,
+    // an agent) is no user, whatever its identity says, and takes no seat.
+    // Nothing here creates one. Its join is removed before the identity is
+    // read as a user's below, and nothing is written for it. A failed
+    // removal answers 500 so LiveKit retries.
+    if event.event == "participant_joined"
+        && event
+            .participant
+            .as_ref()
+            .is_some_and(|participant| !is_user_participant(participant.kind))
+    {
+        let identity = identity.to_internal_error()?;
+        let channel_id = channel_id.to_internal_error()?;
+        voice_client
+            .remove_connection_if_present(node, identity, channel_id)
+            .await?;
+        log::warn!("Removed {identity} from {channel_id}: not a user's connection.");
+        return Ok(EmptyResponse);
+    }
+
+    // Every other event of such a participant (its leave, and the publish,
+    // unpublish, mute and unmute of its tracks) is ignored here, before any
+    // arm below reads its identity. Neither arm may run for it: the user id
+    // its identity names is not its user, so a leave would clear that
+    // user's seat and announce it, and a track event would light, clear or
+    // mute that user's flags. Nothing in this build seats one (its join is
+    // removed above, writing nothing), so it holds nothing to clear. It is
+    // not removed on these events either: nothing is written, published or
+    // removed, and the answer is 200. The check names no event, so a newer
+    // event that carries such a participant is ignored too; a
+    // `room_finished` carries no participant and is never held here.
+    if event
+        .participant
+        .as_ref()
+        .is_some_and(|participant| !is_user_participant(participant.kind))
+    {
+        log::debug!(
+            "Ignored {} from {identity:?} in {channel_id:?}: not a user's connection.",
+            event.event
+        );
+        return Ok(EmptyResponse);
+    }
 
     // A SCREEN LEG (identity `{user}:{device}:screen`, android-screen-share
     // plan §2.3) is a HELPER of the user it belongs to, never a member of the
@@ -186,19 +230,23 @@ pub async fn ingress(
                 // grant spelled out, and the leg lives seconds between the
                 // mint and this join: a Video revoke or an AFK designation
                 // landing in that window is otherwise never seen, and the leg
-                // keeps the grant it was minted with. Fails CLOSED exactly as
-                // the channel check above.
-                let may_publish = match screen_leg_owner_may_publish(db, channel_id, user_id).await
-                {
-                    Ok(may_publish) => may_publish,
-                    Err(error) => {
-                        log::error!("Publish re-check for screen leg {identity} in {channel_id} failed ({error}); failing closed and removing the leg.");
-                        // ERROR + Sentry with the cause; the answer is
-                        // decided here, so the converted error is discarded.
-                        let _ = Err::<(), _>(error).to_internal_error();
-                        false
-                    }
-                };
+                // keeps the grant it was minted with. The channel's call mode
+                // is read again with it, for the seat this leg's own identity
+                // names: the leg never passes the member join's re-check, and
+                // a mode stored since the mint binds it as it binds its
+                // primary. Fails CLOSED exactly as the channel check above.
+                let may_publish =
+                    match screen_leg_owner_may_publish(db, channel_id, user_id, identity).await {
+                        Ok(may_publish) => may_publish,
+                        Err(error) => {
+                            log::error!("Publish re-check for screen leg {identity} in {channel_id} failed ({error}); failing closed and removing the leg.");
+                            // ERROR + Sentry with the cause; the answer is
+                            // decided here, so the converted error is
+                            // discarded.
+                            let _ = Err::<(), _>(error).to_internal_error();
+                            false
+                        }
+                    };
                 if !may_publish {
                     log::warn!("Removing screen leg {identity} from channel {channel_id}: its owner may no longer publish video here.");
                     // Recorded BEFORE the eject. Webhooks are not ordered, so
@@ -1554,6 +1602,14 @@ pub async fn ingress(
     Ok(EmptyResponse)
 }
 
+/// Whether a participant of this `kind` is a user's own connection: only a
+/// standard one is. An ingress, an egress, a SIP caller, an agent and any
+/// kind this build does not know are not. A webhook that carries no kind
+/// reads as standard. Pure.
+fn is_user_participant(kind: i32) -> bool {
+    kind == participant_info::Kind::Standard as i32
+}
+
 /// The server of a call room, as [`room_server_id`] finds it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum RoomServer {
@@ -1634,12 +1690,20 @@ async fn stored_room_channel(channel_id: &str, user_ids: &[String]) -> Result<Us
 /// answers `GrantAllSafe` for the server owner and privileged accounts
 /// before it reads any override.
 ///
+/// Between the two sits the channel's call mode, for the seat `identity`
+/// (the leg's own) names, on the channel as it is stored now: the gate a
+/// join asks, and a hard gate after the calculus too. A leg whose primary
+/// has no encryption device is refused where a device is required, and a
+/// guest has no leg anywhere. No feature flag is read for it here: a stored
+/// mode is always enforced.
+///
 /// A user or channel that no longer exists is `Ok(false)`. Any other read
 /// failure is returned, and the caller fails CLOSED on it.
 async fn screen_leg_owner_may_publish(
     db: &Database,
     channel_id: &str,
     user_id: &str,
+    identity: &str,
 ) -> Result<bool> {
     let user = match db.fetch_user(user_id).await {
         Ok(user) => user,
@@ -1657,6 +1721,13 @@ async fn screen_leg_owner_may_publish(
         .await
         .has_channel_permission(ChannelPermission::Video)
     {
+        return Ok(false);
+    }
+
+    if let Err(refusal) =
+        voice_mode_gate(db, &user, &channel, voice_seat_of_identity(identity)).await?
+    {
+        log::info!("Screen leg {identity} in {channel_id} is refused by the channel's call mode ({refusal:?}).");
         return Ok(false);
     }
 
@@ -2960,9 +3031,12 @@ mod tests {
     /// track going live with its owner elsewhere), whose leg would otherwise
     /// stay live with nothing left to catch it; the eighth is the member
     /// join's registration check; the ninth and tenth are the member and leg
-    /// joins of a room whose channel is gone. The one leg eject still
-    /// best-effort, the limits disconnect's `remove_identity`, is not
-    /// counted.
+    /// joins of a room whose channel is gone; the eleventh removes a
+    /// participant that is no user on its join, ahead of both arms (pinned in
+    /// `a_participant_that_is_no_user_is_removed_before_its_identity_is_read`;
+    /// the count went from ten to eleven when that removal was added). The
+    /// one leg eject still best-effort, the limits disconnect's
+    /// `remove_identity`, is not counted.
     #[test]
     fn every_ingress_enforcement_addresses_the_event_identity() {
         let dense = dense();
@@ -2970,10 +3044,11 @@ mod tests {
         let mutes = call_args(&dense, "mute_track_identity(");
         assert_eq!(
             removals.len(),
-            10,
+            11,
             "the three member eviction sites, the leg's BE-3 eviction, its \
-             three orphan ejects, the member join's registration check and \
-             the two gone-channel evictions"
+             three orphan ejects, the member join's registration check, \
+             the two gone-channel evictions and the removal of a participant \
+             that is no user"
         );
         assert_eq!(mutes.len(), 4, "two leg mutes and two member mutes");
         for args in removals.iter().chain(&mutes) {
@@ -3544,9 +3619,11 @@ mod tests {
     #[test]
     fn a_screen_leg_join_rechecks_video_and_the_afk_gate() {
         let body = leg_arm("\"participant_joined\"");
+        // The call hands over the leg's identity as well since the call mode
+        // joined this re-check (`a_screen_leg_join_is_held_to_the_channel_mode`).
         let check = once(
             &body,
-            "let may_publish = match screen_leg_owner_may_publish(db, channel_id, user_id).await \u{7b}",
+            "let may_publish = match screen_leg_owner_may_publish(db, channel_id, user_id, identity).await \u{7b}",
         );
         let refused = once(&body, "if !may_publish \u{7b}");
         assert!(check < refused, "{body}");
@@ -3735,6 +3812,198 @@ mod tests {
             1,
             "the sid-gated helper is the only marker delete in the ingress"
         );
+    }
+
+    /// A participant that is no user (an ingress, an egress, a SIP caller,
+    /// an agent) is removed on its join before its identity is read at all:
+    /// ahead of the screen-leg split, so it reaches neither join arm and is
+    /// never taken for a user's seat, whatever identity it carries. It is
+    /// removed by the event identity, the removal's error propagated, and
+    /// nothing is written or announced for it. Mutations this catches: the
+    /// filter dropped or moved below the split (a participant whose identity
+    /// is a user id is then seated as that user, on a bare seat), the
+    /// removal's error discarded, the `return` deleted, and any write added
+    /// to the branch (its body is pinned whole).
+    #[test]
+    fn a_participant_that_is_no_user_is_removed_before_its_identity_is_read() {
+        let code = code();
+        // The first of the two kind checks, the join's. The second, every
+        // other event's, is pinned in
+        // `every_other_event_of_a_participant_that_is_no_user_is_ignored`.
+        let filter = code
+            .find("is_user_participant(participant.kind)")
+            .expect("the join's kind check");
+        let split = once(&code, "if identity.is_some_and(|identity| is_screen_leg(identity))");
+        assert!(filter < split, "the kind is read before the identity");
+        for reader in [
+            "is_screen_leg(",
+            "participant_leg(",
+            "voice_seat_of_identity(",
+            "registered_device(",
+            "voice_connect_still_allowed(",
+        ] {
+            assert!(
+                !code[..filter].contains(reader),
+                "`{reader}` reads an identity before the kind is checked"
+            );
+        }
+
+        let flat = code.split_whitespace().collect::<Vec<_>>().join(" ");
+        once(
+            &flat,
+            "if event.event == \"participant_joined\" && event .participant .as_ref() \
+             .is_some_and(|participant| !is_user_participant(participant.kind)) \u{7b}",
+        );
+        assert_eq!(
+            block_from(&code, filter),
+            "let identity = identity.to_internal_error()?; \
+             let channel_id = channel_id.to_internal_error()?; \
+             voice_client .remove_connection_if_present(node, identity, channel_id) .await?; \
+             log::warn!(\"Removed \u{7b}identity\u{7d} from \u{7b}channel_id\u{7d}: \
+             not a user's connection.\"); \
+             return Ok(EmptyResponse);",
+            "the branch removes the participant and writes nothing"
+        );
+    }
+
+    /// Every other event of a participant that is no user (its leave, and
+    /// the publish, unpublish, mute and unmute of its tracks) is ignored, by
+    /// a second kind check that sits right after the join's removal and
+    /// right before the screen-leg split. So in every arm, the leg arms and
+    /// the member arms alike, the kind is checked before the identity is
+    /// parsed, and none of them runs with the user id such an identity
+    /// names. The branch logs at debug and writes, publishes and removes
+    /// nothing, and answers 200; it names no event, so no event that
+    /// carries such a participant gets past it. Mutations this catches: the
+    /// branch dropped, moved below the split or into one arm (a leave then
+    /// clears the seat of the user the identity names and announces it, a
+    /// track event lights or mutes that user's flags), its condition
+    /// narrowed to a list of events, its `return` deleted, and a removal or
+    /// any write added to it (its text is pinned whole, between its two
+    /// neighbours).
+    #[test]
+    fn every_other_event_of_a_participant_that_is_no_user_is_ignored() {
+        let code = code();
+        let kinds: Vec<usize> = code
+            .match_indices("is_user_participant(participant.kind)")
+            .map(|(at, _)| at)
+            .collect();
+        assert_eq!(kinds.len(), 2, "the join's kind check and every other event's");
+        let (removal, ignore) = (kinds[0], kinds[1]);
+        let split = once(&code, "if identity.is_some_and(|identity| is_screen_leg(identity))");
+        assert!(removal < ignore && ignore < split, "both kind checks precede the split");
+
+        let flat = code.split_whitespace().collect::<Vec<_>>().join(" ");
+        once(
+            &flat,
+            "not a user's connection.\"); return Ok(EmptyResponse); \u{7d} \
+             if event .participant .as_ref() \
+             .is_some_and(|participant| !is_user_participant(participant.kind)) \u{7b} \
+             log::debug!( \"Ignored \u{7b}\u{7d} from \u{7b}identity:?\u{7d} in \
+             \u{7b}channel_id:?\u{7d}: not a user's connection.\", event.event ); \
+             return Ok(EmptyResponse); \u{7d} \
+             if identity.is_some_and(|identity| is_screen_leg(identity)) \u{7b}",
+        );
+
+        for head in [
+            "\"participant_joined\" => \u{7b}",
+            "\"participant_left\" => \u{7b}",
+            LEG_TRACK_ARM,
+        ] {
+            let arms: Vec<usize> = code.match_indices(head).map(|(at, _)| at).collect();
+            assert_eq!(arms.len(), 2, "a leg arm and a member arm: `{head}`");
+            assert!(arms.iter().all(|&arm| split < arm), "`{head}` above the split");
+        }
+        for parse in [
+            "identity.to_internal_error()",
+            "user_id.to_internal_error()",
+            "is_screen_leg(",
+            "participant_leg(",
+            "voice_seat_of_identity(",
+            "registered_device(",
+            "voice_connect_still_allowed(",
+        ] {
+            for (at, _) in code.match_indices(parse) {
+                assert!(
+                    ignore < at || (removal < at && parse == "identity.to_internal_error()"),
+                    "`{parse}` at byte {at} reads an identity before the kind is checked"
+                );
+            }
+        }
+    }
+
+    /// The screen-leg JOIN is held to the channel's call mode. The leg arm
+    /// never reaches the member join's Connect re-check, so its own re-check
+    /// asks the shared mode gate, for the seat the EVENT identity names, on
+    /// the user and the channel it has just read. The gate sits after the
+    /// `Video` check and ahead of the AFK gate; a refusal answers `false`
+    /// (the leg is recorded and ejected as any refused leg, pinned in
+    /// `a_screen_leg_join_rechecks_video_and_the_afk_gate`), and a failed
+    /// read is returned, which the arm fails closed on. Mutations this
+    /// catches: the gate dropped (a leg of a primary with no device then
+    /// publishes into a channel that requires one, and a guest gets a leg),
+    /// the gate handed anything but the leg's identity, its refusal ignored,
+    /// and its error swallowed.
+    #[test]
+    fn a_screen_leg_join_is_held_to_the_channel_mode() {
+        let body = leg_arm("\"participant_joined\"");
+        once(&body, "screen_leg_owner_may_publish(db, channel_id, user_id, identity)");
+        assert!(
+            !body.contains("let identity"),
+            "the leg join hands over the event identity: {body}"
+        );
+
+        let flat = code().split_whitespace().collect::<Vec<_>>().join(" ");
+        once(
+            &flat,
+            "async fn screen_leg_owner_may_publish( db: &Database, channel_id: &str, \
+             user_id: &str, identity: &str, ) -> Result<bool> \u{7b}",
+        );
+
+        let helper = fn_body("async fn screen_leg_owner_may_publish(");
+        let video = once(&helper, ".has_channel_permission(ChannelPermission::Video)");
+        let gate = once(
+            &helper,
+            "if let Err(refusal) = voice_mode_gate(db, &user, &channel, \
+             voice_seat_of_identity(identity)).await? \u{7b}",
+        );
+        let afk = once(&helper, "AfkGate::resolve(");
+        assert!(video < gate && gate < afk, "{helper}");
+        assert!(
+            helper[gate..afk].ends_with("return Ok(false); \u{7d} Ok(!"),
+            "a leg the mode refuses may not publish: {helper}"
+        );
+        assert!(
+            !helper.contains("let identity"),
+            "the gate reads the identity it was handed: {helper}"
+        );
+        let dense = dense();
+        for (call, count) in [("voice_mode_gate(", 1), ("voice_seat_of_identity(", 1)] {
+            assert_eq!(dense.matches(call).count(), count, "`{call}`");
+        }
+    }
+
+    /// A stored call mode is enforced whatever the mode feature flag says:
+    /// that flag only gates setting a mode, in the API. So no shipping file
+    /// of this crate reads it, and both joins put their question to the
+    /// database crate, which answers from the stored channel: the member
+    /// join through the Connect re-check, handed the event identity, and the
+    /// leg join through the mode gate, handed the leg's. Mutations this
+    /// catches: the flag read anywhere in this crate (switching it off would
+    /// then let a seat with no device into a call that requires one), and
+    /// either join losing its question.
+    #[test]
+    fn a_stored_call_mode_is_enforced_whatever_the_flag_says() {
+        for (file, code) in crate_shipping_sources() {
+            assert!(!code.contains("voice_e2ee_mode"), "{file} reads the call mode flag");
+        }
+        let dense = dense();
+        for question in [
+            "voice_connect_still_allowed(db,channel_id,user_id,identity)",
+            "voice_mode_gate(db,&user,&channel,voice_seat_of_identity(identity))",
+        ] {
+            assert_eq!(dense.matches(question).count(), 1, "`{question}`");
+        }
     }
 
     use super::{
@@ -4260,6 +4529,365 @@ mod tests {
                 );
             }
         });
+    }
+
+    use super::is_user_participant;
+    use livekit_protocol::participant_info::Kind as ParticipantKind;
+    use revolt_database::{
+        voice::{is_screen_leg, screen_leg_identity},
+        voice_mode_admits, voice_seat_of_identity, VoiceAdmission, VoiceModeRefusal, VoiceSeat,
+    };
+
+    /// Only a standard participant is a user. Every other kind the media
+    /// server knows is not, nor is a number this build does not know; a
+    /// webhook that carries no kind reads as standard, so no user is ever
+    /// filtered out. Mutation this catches: the rule turned into a list of
+    /// refused kinds (`kind != Egress`), which lets every kind not listed
+    /// through.
+    #[test]
+    fn only_a_standard_participant_is_a_user() {
+        assert!(is_user_participant(ParticipantKind::Standard as i32));
+        assert!(is_user_participant(ParticipantInfo::default().kind));
+        for kind in [
+            ParticipantKind::Ingress,
+            ParticipantKind::Egress,
+            ParticipantKind::Sip,
+            ParticipantKind::Agent,
+            ParticipantKind::Connector,
+            ParticipantKind::Bridge,
+        ] {
+            assert!(!is_user_participant(kind as i32), "{kind:?}");
+        }
+        for unknown in [5, 6, 9, 99, -1, i32::MAX] {
+            assert!(!is_user_participant(unknown), "{unknown}");
+        }
+    }
+
+    /// A `participant_joined` body as the media server posts it, decoded the
+    /// way the handler decodes it. `WebhookReceiver::receive` checks the
+    /// signature and then runs `serde_json::from_str` into a `WebhookEvent`;
+    /// this runs that last step alone, since a test holds no signed token.
+    /// A participant whose body carries no `kind`, or `STANDARD`, or `0`,
+    /// is a user and goes on to the join arms (a screen leg here); an
+    /// egress, spelled `EGRESS` or `2`, is not. So a media server that never
+    /// sends the field has nobody filtered out. Mutations this catches: the
+    /// rule comparing against anything but the decoded standard value, and
+    /// the handler reading another field than the decoded `kind`.
+    #[test]
+    fn a_decoded_join_is_a_user_only_when_its_kind_is_standard() {
+        let body = |kind: &str| {
+            [
+                r#"{"event":"participant_joined","room":{"sid":"RM_test","name":"01CHANNEL","#,
+                r#""metadata":"{\"server\":\"01SERVER\"}"},"participant":{"sid":"PA_test","#,
+                r#""identity":"01USER:dev1:screen","state":"ACTIVE","joinedAt":"1790000000","#,
+                r#""isPublisher":true"#,
+                kind,
+                r#"},"id":"EV_test","createdAt":"1790000000"}"#,
+            ]
+            .concat()
+        };
+
+        for (kind, is_user) in [
+            ("", true),
+            (r#","kind":"STANDARD""#, true),
+            (r#","kind":0"#, true),
+            (r#","kind":"EGRESS""#, false),
+            (r#","kind":2"#, false),
+        ] {
+            let decoded = serde_json::from_str::<livekit_protocol::WebhookEvent>(&body(kind));
+            let event = decoded.unwrap_or_else(|error| panic!("`{kind}`: {error}"));
+            assert_eq!(event.event, "participant_joined", "`{kind}`");
+            assert_eq!(
+                event.room.as_ref().map(|room| room.name.as_str()),
+                Some("01CHANNEL"),
+                "`{kind}`"
+            );
+
+            let participant = event.participant.as_ref().expect("a participant");
+            assert_eq!(participant.identity, "01USER:dev1:screen", "`{kind}`");
+            assert!(is_screen_leg(&participant.identity), "`{kind}`");
+            assert_eq!(is_user_participant(participant.kind), is_user, "`{kind}`");
+
+            // The condition the handler removes a join on, as it writes it.
+            let removed = event.event == "participant_joined"
+                && event
+                    .participant
+                    .as_ref()
+                    .is_some_and(|participant| !is_user_participant(participant.kind));
+            assert_eq!(removed, !is_user, "`{kind}`");
+        }
+    }
+
+    /// Each event that carries a participant, as the media server posts it
+    /// and decoded as the handler decodes it, put through the handler's two
+    /// kind checks in its order and as it writes them. A participant that is
+    /// no user (every kind but standard, by name or by number) is removed on
+    /// its join and ignored on its leave and on every track event, whatever
+    /// its identity says: a bare user id, a device seat or a screen leg. A
+    /// user (no kind, `STANDARD` or `0`) is held by neither and goes on to
+    /// the arms. A `room_finished` carries no participant and is held by
+    /// neither. Mutations this catches: the ignore narrowed to the leave or
+    /// to the track events, the join ignored instead of removed, and either
+    /// check reading another field than the decoded `kind`.
+    #[test]
+    fn a_decoded_event_of_no_user_is_removed_on_its_join_and_ignored_otherwise() {
+        let body = |event: &str, identity: &str, kind: &str| {
+            let track = if event.starts_with("track_") {
+                r#","track":{"sid":"TR_test"}"#
+            } else {
+                ""
+            };
+            [
+                r#"{"event":""#,
+                event,
+                r#"","room":{"sid":"RM_test","name":"01CHANNEL"},"#,
+                r#""participant":{"sid":"PA_test","identity":""#,
+                identity,
+                r#"","state":"ACTIVE","joinedAt":"1790000000","isPublisher":true"#,
+                kind,
+                "\u{7d}",
+                track,
+                r#","id":"EV_test","createdAt":"1790000000"}"#,
+            ]
+            .concat()
+        };
+        // The two checks the handler makes, in its order, as it writes them.
+        let held = |event: &livekit_protocol::WebhookEvent| {
+            let removed = event.event == "participant_joined"
+                && event
+                    .participant
+                    .as_ref()
+                    .is_some_and(|participant| !is_user_participant(participant.kind));
+            let ignored = !removed
+                && event
+                    .participant
+                    .as_ref()
+                    .is_some_and(|participant| !is_user_participant(participant.kind));
+            (removed, ignored)
+        };
+
+        let mut kinds = vec![
+            (String::new(), true),
+            (r#","kind":"STANDARD""#.to_string(), true),
+            (r#","kind":0"#.to_string(), true),
+        ];
+        for kind in [
+            ParticipantKind::Ingress,
+            ParticipantKind::Egress,
+            ParticipantKind::Sip,
+            ParticipantKind::Agent,
+            ParticipantKind::Connector,
+            ParticipantKind::Bridge,
+        ] {
+            kinds.push((format!(r#","kind":"{}""#, kind.as_str_name()), false));
+            kinds.push((format!(r#","kind":{}"#, kind as i32), false));
+        }
+
+        for name in [
+            "participant_joined",
+            "participant_left",
+            "track_published",
+            "track_unpublished",
+            "track_muted",
+            "track_unmuted",
+        ] {
+            for identity in ["01USER", "01USER:dev1", "01USER:dev1:screen"] {
+                for (kind, is_user) in kinds.iter() {
+                    let what = format!("`{name}` `{identity}` `{kind}`");
+                    let text = body(name, identity, kind.as_str());
+                    let decoded = serde_json::from_str::<livekit_protocol::WebhookEvent>(&text);
+                    let event = decoded.unwrap_or_else(|error| panic!("{what}: {error}"));
+                    assert_eq!(event.event, name, "{what}");
+                    let participant = event.participant.as_ref().expect("a participant");
+                    assert_eq!(participant.identity, identity, "{what}");
+                    assert_eq!(is_user_participant(participant.kind), *is_user, "{what}");
+
+                    let joined = name == "participant_joined";
+                    let no_user = !*is_user;
+                    assert_eq!(held(&event), (joined && no_user, !joined && no_user), "{what}");
+                }
+            }
+        }
+
+        let finished = concat!(
+            r#"{"event":"room_finished","room":{"sid":"RM_test","name":"01CHANNEL"},"#,
+            r#""id":"EV_test","createdAt":"1790000000"}"#,
+        );
+        let event = serde_json::from_str::<livekit_protocol::WebhookEvent>(finished)
+            .expect("a room_finished");
+        assert!(event.participant.is_none());
+        assert_eq!(held(&event), (false, false));
+    }
+
+    /// The split the ingress makes on an identity (`is_screen_leg`: the leg
+    /// arm, or else the member arm) against the seat the mode rules read
+    /// from the same identity. A leg seat is only ever met in the leg arm
+    /// and a primary seat only in the member arm, and everything else is
+    /// malformed in whichever arm it lands, where the mode gate refuses it:
+    /// `u:d:screen:extra` and `u:` are no primaries although the member arm
+    /// gets them. The registration check reads a device exactly where the
+    /// seat is a device seat. Mutations this catches: either parser changed
+    /// alone (a fourth segment read as a leg, an empty device segment read
+    /// as a bare or a device seat).
+    #[test]
+    fn the_join_arms_and_the_seat_rules_read_an_identity_alike() {
+        let leg = |primary_has_device| VoiceSeat::ScreenLeg { primary_has_device };
+        for (identity, in_leg_arm, seat) in [
+            ("u", false, VoiceSeat::Bare),
+            ("u:d", false, VoiceSeat::Device),
+            ("u:d:screen", true, leg(true)),
+            ("u::screen", true, leg(false)),
+            ("u:d:screen:extra", false, VoiceSeat::Malformed),
+            ("u::screen:extra", false, VoiceSeat::Malformed),
+            ("u:d:x", false, VoiceSeat::Malformed),
+            ("u:d:", false, VoiceSeat::Malformed),
+            ("u:", false, VoiceSeat::Malformed),
+            ("u::", false, VoiceSeat::Malformed),
+            (":d", false, VoiceSeat::Malformed),
+            (":d:screen", true, VoiceSeat::Malformed),
+            ("::screen", true, VoiceSeat::Malformed),
+            ("", false, VoiceSeat::Malformed),
+        ] {
+            let got = voice_seat_of_identity(identity);
+            assert_eq!(got, seat, "`{identity}`");
+            assert_eq!(is_screen_leg(identity), in_leg_arm, "`{identity}`");
+            if matches!(got, VoiceSeat::ScreenLeg { .. }) {
+                assert!(in_leg_arm, "a leg seat in the member arm: `{identity}`");
+            }
+            if matches!(got, VoiceSeat::Bare | VoiceSeat::Device) {
+                assert!(!in_leg_arm, "a primary seat in the leg arm: `{identity}`");
+            }
+            assert_eq!(
+                registered_device(identity).is_some(),
+                got == VoiceSeat::Device,
+                "`{identity}`"
+            );
+        }
+    }
+
+    /// The leg identity built for a primary names that primary's seat: the
+    /// leg of a bare primary reads as a leg with no device, the leg of a
+    /// device primary as a leg with one, and both go to the leg arm. The two
+    /// primaries are the two shapes a join or a move token carries (`{user}`
+    /// and `{user}:{device}`). Mutation this catches: `screen_leg_identity`
+    /// building `user:screen` for a bare primary, which reads as a device
+    /// seat named `screen`.
+    #[test]
+    fn a_leg_identity_names_the_seat_of_its_primary() {
+        for (primary, primary_seat, primary_has_device) in [
+            ("U", VoiceSeat::Bare, false),
+            ("U:D", VoiceSeat::Device, true),
+        ] {
+            assert_eq!(voice_seat_of_identity(primary), primary_seat, "`{primary}`");
+            assert!(!is_screen_leg(primary), "`{primary}`");
+
+            let leg = screen_leg_identity(primary);
+            assert!(is_screen_leg(&leg), "`{leg}`");
+            assert_eq!(
+                voice_seat_of_identity(&leg),
+                VoiceSeat::ScreenLeg { primary_has_device },
+                "`{leg}`"
+            );
+        }
+    }
+
+    /// The mode rule as it reads a leg's identity, on channel rows as they
+    /// are stored. A malformed identity is refused in every channel, first.
+    /// A channel that stores a mode this build does not know refuses every
+    /// other seat with `UnknownMode` (plan F19), a member's leg with a device
+    /// or without one and a guest's leg alike: nobody is seated there until
+    /// the server is updated. Otherwise a member's leg is refused only where
+    /// the channel requires a device (Encrypted-only) and its primary has
+    /// none, and that holds for a disabled channel too; a channel with no
+    /// stored mode, and an Open one, take every well-formed leg, as before
+    /// the mode existed; and a guest has no leg in any channel. Mutations
+    /// this catches: an unknown mode read as Automatic, or as Encrypted-only
+    /// (a leg with a device then gets in), the mode read through the
+    /// enabled-only voice settings (a disabled channel then reads as
+    /// Automatic), and a guest's leg let into an Open channel.
+    #[test]
+    fn a_leg_is_refused_where_the_mode_refuses_its_primary() {
+        let voice_channel = |voice: &serde_json::Value| {
+            channel_row(serde_json::json!({
+                "channel_type": "TextChannel",
+                "_id": "RVOICE",
+                "server": "RSERVER",
+                "name": "voice",
+                "voice": voice,
+            }))
+        };
+        let admits = |channel: &Channel, is_guest: bool, identity: &str| {
+            voice_mode_admits(&VoiceAdmission::for_channel(
+                channel,
+                None,
+                false,
+                None,
+                is_guest,
+                voice_seat_of_identity(identity),
+                false,
+            ))
+        };
+
+        let device_required = Err(VoiceModeRefusal::DeviceRequired);
+        let unknown_mode = Err(VoiceModeRefusal::UnknownMode);
+        let not_open = Err(VoiceModeRefusal::GuestChannelNotOpen);
+        for (voice, bare_leg, device_leg, guest_leg) in [
+            (serde_json::json!({}), Ok(()), Ok(()), not_open),
+            (
+                serde_json::json!({ "max_users": 5 }),
+                Ok(()),
+                Ok(()),
+                not_open,
+            ),
+            (
+                serde_json::json!({ "e2ee_mode": "Open" }),
+                Ok(()),
+                Ok(()),
+                not_open,
+            ),
+            (
+                serde_json::json!({ "e2ee_mode": "Open", "allow_guests": true }),
+                Ok(()),
+                Ok(()),
+                not_open,
+            ),
+            (
+                serde_json::json!({ "e2ee_mode": "EncryptedOnly" }),
+                device_required,
+                Ok(()),
+                not_open,
+            ),
+            (
+                serde_json::json!({ "e2ee_mode": "EncryptedOnly", "disabled": true }),
+                device_required,
+                Ok(()),
+                not_open,
+            ),
+            (
+                serde_json::json!({ "e2ee_mode": "SomethingNewer" }),
+                unknown_mode,
+                unknown_mode,
+                unknown_mode,
+            ),
+        ] {
+            let channel = voice_channel(&voice);
+            assert_eq!(admits(&channel, false, "u::screen"), bare_leg, "{voice}");
+            assert_eq!(admits(&channel, false, "u:d:screen"), device_leg, "{voice}");
+            for leg in ["u::screen", "u:d:screen"] {
+                assert_eq!(
+                    admits(&channel, true, leg),
+                    guest_leg,
+                    "a guest's leg `{leg}`: {voice}"
+                );
+            }
+            for malformed in ["u:d:screen:extra", "u:", "::screen"] {
+                assert_eq!(
+                    admits(&channel, false, malformed),
+                    Err(VoiceModeRefusal::MalformedSeat),
+                    "`{malformed}`: {voice}"
+                );
+            }
+        }
     }
 
     use super::{room_server_id, stored_room_channel, RoomMetadata, RoomServer};

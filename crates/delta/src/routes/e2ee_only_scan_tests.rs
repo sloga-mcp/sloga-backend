@@ -47,8 +47,9 @@ const EXEMPT: &[(&str, &str)] = &[
     ),
     (
         "channels/channel_edit.rs",
-        "server-written system rows only (renamed, description, icon, owner); \
-         group name and description are metadata",
+        "server-written system rows only (renamed, description, icon, owner, and the notice \
+         that a server voice channel's call settings were loosened, which no DM or group \
+         gets); group name and description are metadata",
     ),
     (
         "channels/follow_create.rs",

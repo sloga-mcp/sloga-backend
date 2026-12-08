@@ -547,6 +547,7 @@ mod test {
                 voice: Some(v0::VoiceInformation {
                     max_users: None,
                     disabled: false,
+                    ..Default::default()
                 }),
                 announcement: None,
                 ..Default::default()

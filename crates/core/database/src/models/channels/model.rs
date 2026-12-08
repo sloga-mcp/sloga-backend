@@ -307,6 +307,22 @@ auto_derived!(
         ClassicPlus,
     }
 
+    /// How calls in a server voice channel are encrypted
+    #[derive(Default, Copy, Hash)]
+    pub enum VoiceE2eeMode {
+        /// Encrypted while everyone can, otherwise downgraded
+        #[default]
+        Automatic,
+        /// Never encrypted
+        Open,
+        /// Only apps with an encryption device may join
+        EncryptedOnly,
+        /// A mode this build does not know, so a channel stored by a newer
+        /// build still reads. Never taken from a request
+        #[serde(other)]
+        Unknown,
+    }
+
     #[derive(Default)]
     pub struct VoiceInformation {
         /// Maximium amount of users allowed in the voice channel at once
@@ -315,6 +331,14 @@ auto_derived!(
         /// Whether voice/video calling is turned off for this channel
         #[serde(skip_serializing_if = "crate::if_false", default)]
         pub disabled: bool,
+        /// How calls here are encrypted (server voice channels only).
+        /// Absent means `Automatic`, and `Automatic` is stored as absent
+        #[serde(skip_serializing_if = "Option::is_none", default)]
+        pub e2ee_mode: Option<VoiceE2eeMode>,
+        /// Whether guests may join calls here. Only counts in an `Open`
+        /// channel; off is stored as absent
+        #[serde(skip_serializing_if = "Option::is_none", default)]
+        pub allow_guests: Option<bool>,
     }
 
     /// A protected channel's pre-protect history (design 2.1 "S4")
@@ -419,8 +443,33 @@ auto_derived!(
         DefaultPermissions,
         Voice,
         Tags,
+        /// The user limit inside `voice`. Here only so every API value has a
+        /// database one: the edit route applies it itself and never passes
+        /// it to `Channel::update`, which refuses it
+        VoiceMaxUsers,
     }
 );
+
+impl VoiceE2eeMode {
+    /// Whether only a seat with an encryption device may join. A mode this
+    /// build does not know counts as the strictest one
+    pub fn requires_device(self) -> bool {
+        matches!(self, VoiceE2eeMode::EncryptedOnly | VoiceE2eeMode::Unknown)
+    }
+}
+
+impl VoiceInformation {
+    /// Call encryption mode of these settings; absent reads as `Automatic`
+    pub fn mode(&self) -> VoiceE2eeMode {
+        self.e2ee_mode.unwrap_or_default()
+    }
+
+    /// Whether these settings let guests into calls: only an `Open` channel
+    /// with the guest toggle on
+    pub fn guests_allowed(&self) -> bool {
+        self.mode() == VoiceE2eeMode::Open && self.allow_guests == Some(true)
+    }
+}
 
 impl PartialChannel {
     /// Whether this partial sets a field a protected channel never takes:
@@ -550,6 +599,8 @@ impl Channel {
     }*/
 
     /// Create a new server channel
+    ///
+    /// Stores the voice settings it is handed unchecked; the create route validates them.
     pub async fn create_server_channel(
         db: &Database,
         server: &mut Server,
@@ -1385,6 +1436,19 @@ impl Channel {
         }
     }
 
+    /// Stored voice settings of a server channel, enabled or not (unlike `voice()`)
+    pub fn stored_voice(&self) -> Option<&VoiceInformation> {
+        match self {
+            Self::TextChannel { voice, .. } => voice.as_ref(),
+            _ => None,
+        }
+    }
+
+    /// Call encryption mode of this channel; Automatic for anything that is not a server voice channel
+    pub fn voice_mode(&self) -> VoiceE2eeMode {
+        self.stored_voice().map(|voice| voice.mode()).unwrap_or_default()
+    }
+
     /// Whether clients put this channel behind an age, spoiler or password
     /// gate: [`client_gate_is_set`] over the channel's own fields.
     ///
@@ -1471,6 +1535,14 @@ impl Channel {
         partial: PartialChannel,
         remove: Vec<FieldsChannel>,
     ) -> Result<()> {
+        // The edit route clears the user limit by writing `voice` whole and
+        // has to take this field out of `remove` first. From here it would
+        // reach the driver (MongoDB refuses a set and an unset under one
+        // path) and the event's `clear`, which older apps cannot read.
+        if remove.contains(&FieldsChannel::VoiceMaxUsers) {
+            return Err(create_error!(InvalidOperation));
+        }
+
         // Before anything is mutated, written or broadcast.
         let partial = self.guard_protected_partial(partial)?;
 
@@ -1540,6 +1612,15 @@ impl Channel {
             FieldsChannel::Tags => match self {
                 Self::Forum { tags, .. } => {
                     tags.clear();
+                }
+                _ => {}
+            },
+            // Clears the user limit and keeps the rest of the voice settings
+            FieldsChannel::VoiceMaxUsers => match self {
+                Self::Group { voice, .. } | Self::TextChannel { voice, .. } => {
+                    if let Some(voice) = voice {
+                        voice.max_users = None;
+                    }
                 }
                 _ => {}
             },
@@ -2004,6 +2085,10 @@ impl IntoDocumentPath for FieldsChannel {
             FieldsChannel::DefaultPermissions => "default_permissions",
             FieldsChannel::Voice => "voice",
             FieldsChannel::Tags => "tags",
+            // The edit route never passes this to a driver: the same update
+            // sets `voice` whole, and MongoDB refuses a set and an unset
+            // under one path
+            FieldsChannel::VoiceMaxUsers => "voice.max_users",
         })
     }
 }
@@ -2104,6 +2189,7 @@ mod tests {
         match revolt_models::v0::Channel::from(group(Some(VoiceInformation {
             max_users: None,
             disabled: true,
+            ..Default::default()
         }))) {
             revolt_models::v0::Channel::Group { voice, .. } => {
                 assert!(voice.expect("a disabled group reports voice").disabled);
@@ -2115,6 +2201,7 @@ mod tests {
         let enabled = group(Some(VoiceInformation {
             max_users: None,
             disabled: false,
+            ..Default::default()
         }));
         assert!(enabled.voice().is_some());
         assert_eq!(enabled.voice().unwrap().max_users, None);
@@ -2123,6 +2210,7 @@ mod tests {
         let limited = group(Some(VoiceInformation {
             max_users: Some(5),
             disabled: false,
+            ..Default::default()
         }));
         assert_eq!(limited.voice().unwrap().max_users, Some(5));
 
@@ -2130,6 +2218,7 @@ mod tests {
         let off = group(Some(VoiceInformation {
             max_users: Some(5),
             disabled: true,
+            ..Default::default()
         }));
         assert!(off.voice().is_none());
     }
@@ -4524,5 +4613,474 @@ mod guest_second_layer_tests {
             let fetched = db.fetch_server(&server.id).await.expect("`Server`");
             assert_eq!(fetched.guest_voice_channel, None);
         });
+    }
+}
+
+/// The call encryption mode and the guest toggle on the stored voice
+/// settings: what they read as, where a channel has them, and how they are
+/// stored. No database.
+#[cfg(test)]
+mod voice_mode_tests {
+    use std::collections::HashMap;
+
+    use serde::{Deserialize, Serialize};
+
+    use crate::{
+        Channel, FieldsChannel, ForumLayout, ForumSortOrder, VoiceE2eeMode, VoiceInformation,
+    };
+
+    /// The voice settings as every build before the mode knew them
+    #[derive(Serialize, Deserialize, Debug, PartialEq)]
+    struct VoiceInformationBefore {
+        #[serde(skip_serializing_if = "Option::is_none")]
+        max_users: Option<usize>,
+        #[serde(skip_serializing_if = "crate::if_false", default)]
+        disabled: bool,
+    }
+
+    const MODES: [VoiceE2eeMode; 4] = [
+        VoiceE2eeMode::Automatic,
+        VoiceE2eeMode::Open,
+        VoiceE2eeMode::EncryptedOnly,
+        VoiceE2eeMode::Unknown,
+    ];
+
+    fn settings(e2ee_mode: Option<VoiceE2eeMode>, allow_guests: Option<bool>) -> VoiceInformation {
+        VoiceInformation {
+            e2ee_mode,
+            allow_guests,
+            ..Default::default()
+        }
+    }
+
+    /// Every field set
+    fn full() -> VoiceInformation {
+        VoiceInformation {
+            max_users: Some(5),
+            disabled: true,
+            e2ee_mode: Some(VoiceE2eeMode::Open),
+            allow_guests: Some(true),
+        }
+    }
+
+    fn text(voice: Option<VoiceInformation>) -> Channel {
+        Channel::TextChannel {
+            id: "T".to_string(),
+            server: "S".to_string(),
+            name: "text".to_string(),
+            description: None,
+            icon: None,
+            last_message_id: None,
+            default_permissions: None,
+            role_permissions: HashMap::new(),
+            nsfw: false,
+            spoiler: false,
+            voice,
+            slowmode: None,
+            announcement: None,
+            protected: false,
+            protected_history: None,
+        }
+    }
+
+    fn group(voice: Option<VoiceInformation>) -> Channel {
+        Channel::Group {
+            id: "G".to_string(),
+            name: "group".to_string(),
+            owner: "O".to_string(),
+            description: None,
+            recipients: vec![],
+            icon: None,
+            last_message_id: None,
+            permissions: None,
+            nsfw: false,
+            spoiler: false,
+            voice,
+            e2ee_only: false,
+        }
+    }
+
+    fn dm() -> Channel {
+        Channel::DirectMessage {
+            id: "D".to_string(),
+            active: true,
+            recipients: vec!["A".to_string(), "B".to_string()],
+            last_message_id: None,
+        }
+    }
+
+    /// Every channel that is not a server text channel. The group carries
+    /// settings a group can never be given, to show they are not read.
+    fn not_server_text_channels() -> Vec<Channel> {
+        vec![
+            Channel::SavedMessages {
+                id: "M".to_string(),
+                user: "U".to_string(),
+            },
+            dm(),
+            group(None),
+            group(Some(full())),
+            Channel::Thread {
+                id: "H".to_string(),
+                server: "S".to_string(),
+                parent_channel: "T".to_string(),
+                name: "thread".to_string(),
+                creator: "O".to_string(),
+                origin_message_id: None,
+                last_message_id: None,
+                archived: false,
+                archived_timestamp: None,
+                auto_archive_minutes: Channel::default_auto_archive_minutes(),
+                locked: false,
+                applied_tags: vec![],
+            },
+            Channel::Forum {
+                id: "F".to_string(),
+                server: "S".to_string(),
+                name: "forum".to_string(),
+                description: None,
+                icon: None,
+                last_message_id: None,
+                default_permissions: None,
+                role_permissions: HashMap::new(),
+                nsfw: false,
+                spoiler: false,
+                tags: vec![],
+                require_tag: false,
+                default_sort: ForumSortOrder::default(),
+                force_sort: false,
+                default_layout: ForumLayout::default(),
+                default_auto_archive_minutes: Channel::default_forum_auto_archive_minutes(),
+            },
+        ]
+    }
+
+    /// Encrypted-only needs a device, and so does a mode this build does
+    /// not know; Automatic and Open do not. Automatic is the default.
+    #[test]
+    fn requires_device_per_mode() {
+        for (mode, want) in [
+            (VoiceE2eeMode::Automatic, false),
+            (VoiceE2eeMode::Open, false),
+            (VoiceE2eeMode::EncryptedOnly, true),
+            (VoiceE2eeMode::Unknown, true),
+        ] {
+            assert_eq!(mode.requires_device(), want, "{mode:?}");
+        }
+
+        assert_eq!(VoiceE2eeMode::default(), VoiceE2eeMode::Automatic);
+    }
+
+    /// An absent mode reads as Automatic; a stored one reads as itself
+    #[test]
+    fn mode_reads_absent_as_automatic() {
+        assert_eq!(settings(None, None).mode(), VoiceE2eeMode::Automatic);
+        assert_eq!(VoiceInformation::default().mode(), VoiceE2eeMode::Automatic);
+        for mode in MODES {
+            assert_eq!(settings(Some(mode), None).mode(), mode);
+        }
+    }
+
+    /// Over every mode and every toggle value, guests are allowed in
+    /// exactly one row: Open with the toggle on
+    #[test]
+    fn guests_are_allowed_only_in_an_open_channel_with_the_toggle_on() {
+        let mut modes: Vec<Option<VoiceE2eeMode>> = vec![None];
+        modes.extend(MODES.into_iter().map(Some));
+
+        let mut allowed = Vec::new();
+        for mode in modes {
+            for toggle in [None, Some(false), Some(true)] {
+                if settings(mode, toggle).guests_allowed() {
+                    allowed.push((mode, toggle));
+                }
+            }
+        }
+
+        assert_eq!(allowed, vec![(Some(VoiceE2eeMode::Open), Some(true))]);
+    }
+
+    /// `stored_voice` hands back the settings of a text channel whether or
+    /// not calling is turned off, where `voice` answers `None` for a
+    /// disabled one. No other kind of channel has stored settings.
+    #[test]
+    fn stored_voice_reads_a_disabled_channel() {
+        let off = full();
+        assert!(off.disabled);
+        let channel = text(Some(off.clone()));
+        assert!(channel.voice().is_none());
+        assert_eq!(channel.stored_voice(), Some(&off));
+
+        let on = VoiceInformation {
+            disabled: false,
+            ..full()
+        };
+        let channel = text(Some(on.clone()));
+        assert_eq!(channel.voice().as_deref(), Some(&on));
+        assert_eq!(channel.stored_voice(), Some(&on));
+
+        assert_eq!(text(None).stored_voice(), None);
+        for channel in not_server_text_channels() {
+            assert_eq!(channel.stored_voice(), None, "{channel:?}");
+        }
+    }
+
+    /// Only a server text channel with voice settings has a mode; a DM, a
+    /// group and a text channel without voice are Automatic. The mode of a
+    /// disabled channel is still read.
+    #[test]
+    fn voice_mode_is_automatic_off_a_server_voice_channel() {
+        let mut channels = not_server_text_channels();
+        channels.push(text(None));
+        channels.push(text(Some(VoiceInformation::default())));
+        for channel in channels {
+            assert_eq!(channel.voice_mode(), VoiceE2eeMode::Automatic, "{channel:?}");
+        }
+
+        for mode in MODES {
+            for disabled in [false, true] {
+                let channel = text(Some(VoiceInformation {
+                    disabled,
+                    ..settings(Some(mode), None)
+                }));
+                assert_eq!(channel.voice_mode(), mode, "disabled: {disabled}");
+            }
+        }
+
+        // The settings `voice()` makes up for a DM and an unconfigured group
+        // carry no mode and no guests
+        for channel in [dm(), group(None)] {
+            let voice = channel.voice().expect("call-capable");
+            assert_eq!(voice.mode(), VoiceE2eeMode::Automatic);
+            assert!(!voice.guests_allowed());
+        }
+    }
+
+    /// Settings stored before the mode existed read with both new fields
+    /// absent and are written back byte for byte, in JSON and with no new
+    /// BSON key
+    #[test]
+    fn untouched_settings_keep_their_stored_form() {
+        for stored in [
+            "{}",
+            r#"{"max_users":5}"#,
+            r#"{"disabled":true}"#,
+            r#"{"max_users":5,"disabled":true}"#,
+        ] {
+            let voice: VoiceInformation = serde_json::from_str(stored).unwrap();
+            assert_eq!(voice.e2ee_mode, None, "{stored}");
+            assert_eq!(voice.allow_guests, None, "{stored}");
+            assert_eq!(serde_json::to_string(&voice).unwrap(), stored);
+
+            #[cfg(feature = "mongodb")]
+            {
+                let expected: serde_json::Map<String, serde_json::Value> =
+                    serde_json::from_str(stored).unwrap();
+                let document = bson::to_document(&voice).unwrap();
+                assert_eq!(
+                    document.keys().collect::<Vec<_>>(),
+                    expected.keys().collect::<Vec<_>>()
+                );
+                assert_eq!(
+                    bson::from_document::<VoiceInformation>(document).unwrap(),
+                    voice
+                );
+            }
+
+            // The copy of the old shape below really is the old shape
+            let before: VoiceInformationBefore = serde_json::from_str(stored).unwrap();
+            assert_eq!(serde_json::to_string(&before).unwrap(), stored);
+        }
+    }
+
+    /// The names the mode and the toggle are stored and sent under
+    #[test]
+    fn mode_and_toggle_are_stored_under_their_keys() {
+        for (mode, name) in [
+            (VoiceE2eeMode::Automatic, "Automatic"),
+            (VoiceE2eeMode::Open, "Open"),
+            (VoiceE2eeMode::EncryptedOnly, "EncryptedOnly"),
+        ] {
+            let stored = format!(r#"{{"e2ee_mode":"{name}"}}"#);
+            let voice: VoiceInformation = serde_json::from_str(&stored).unwrap();
+            assert_eq!(voice, settings(Some(mode), None));
+            assert_eq!(serde_json::to_string(&voice).unwrap(), stored);
+        }
+
+        let stored = r#"{"max_users":5,"disabled":true,"e2ee_mode":"Open","allow_guests":true}"#;
+        let voice: VoiceInformation = serde_json::from_str(stored).unwrap();
+        assert_eq!(voice, full());
+        assert_eq!(serde_json::to_string(&voice).unwrap(), stored);
+
+        #[cfg(feature = "mongodb")]
+        {
+            let document = bson::to_document(&voice).unwrap();
+            assert_eq!(document.get_str("e2ee_mode").unwrap(), "Open");
+            assert!(document.get_bool("allow_guests").unwrap());
+            assert_eq!(
+                bson::from_document::<VoiceInformation>(document).unwrap(),
+                voice
+            );
+        }
+    }
+
+    /// A mode name this build does not know reads as `Unknown` instead of
+    /// failing the read of the settings or of the whole channel, from JSON
+    /// and from BSON. It needs a device and never lets guests in.
+    #[test]
+    fn an_unknown_stored_mode_reads_as_unknown() {
+        let voice: VoiceInformation =
+            serde_json::from_str(r#"{"e2ee_mode":"Whatever","allow_guests":true}"#).unwrap();
+        assert_eq!(voice.e2ee_mode, Some(VoiceE2eeMode::Unknown));
+        assert!(voice.mode().requires_device());
+        assert!(!voice.guests_allowed());
+
+        #[cfg(feature = "mongodb")]
+        {
+            let mut document = bson::Document::new();
+            document.insert("e2ee_mode", "Whatever");
+            let voice: VoiceInformation = bson::from_document(document).unwrap();
+            assert_eq!(voice.e2ee_mode, Some(VoiceE2eeMode::Unknown));
+        }
+
+        let channel: Channel = serde_json::from_str(
+            r#"{"channel_type":"TextChannel","_id":"T","server":"S","name":"text","voice":{"e2ee_mode":"Whatever"}}"#,
+        )
+        .unwrap();
+        assert_eq!(channel, text(Some(settings(Some(VoiceE2eeMode::Unknown), None))));
+        assert_eq!(channel.voice_mode(), VoiceE2eeMode::Unknown);
+    }
+
+    /// Mixed versions: a build from before the mode reads settings that
+    /// carry both new keys without error, from JSON and from BSON. What it
+    /// writes back has lost them, which is why such a build must not edit
+    /// voice settings once a mode is stored.
+    #[test]
+    fn a_build_without_the_mode_reads_settings_that_carry_it() {
+        let stored =
+            r#"{"max_users":5,"disabled":true,"e2ee_mode":"EncryptedOnly","allow_guests":true}"#;
+        let want = VoiceInformationBefore {
+            max_users: Some(5),
+            disabled: true,
+        };
+
+        let before: VoiceInformationBefore = serde_json::from_str(stored).unwrap();
+        assert_eq!(before, want);
+        assert_eq!(
+            serde_json::to_string(&before).unwrap(),
+            r#"{"max_users":5,"disabled":true}"#
+        );
+
+        let now: VoiceInformation = serde_json::from_str(stored).unwrap();
+        assert_eq!(now.e2ee_mode, Some(VoiceE2eeMode::EncryptedOnly));
+        #[cfg(feature = "mongodb")]
+        {
+            let document = bson::to_document(&now).unwrap();
+            assert_eq!(
+                bson::from_document::<VoiceInformationBefore>(document).unwrap(),
+                want
+            );
+        }
+    }
+
+    /// Removing the user limit clears `max_users` alone, on a text channel
+    /// and on a group, and does nothing to a channel with no voice settings
+    #[test]
+    fn removing_the_user_limit_keeps_the_other_settings() {
+        let want = VoiceInformation {
+            max_users: None,
+            ..full()
+        };
+
+        let mut channel = text(Some(full()));
+        channel.remove_field(&FieldsChannel::VoiceMaxUsers);
+        assert_eq!(channel, text(Some(want.clone())));
+
+        let mut channel = group(Some(full()));
+        channel.remove_field(&FieldsChannel::VoiceMaxUsers);
+        assert_eq!(channel, group(Some(want)));
+
+        let mut channel = text(None);
+        channel.remove_field(&FieldsChannel::VoiceMaxUsers);
+        assert_eq!(channel, text(None));
+
+        // Removing `Voice` still takes the whole object
+        let mut channel = text(Some(full()));
+        channel.remove_field(&FieldsChannel::Voice);
+        assert_eq!(channel, text(None));
+    }
+
+    /// `Channel::update` refuses a `remove` that names the user limit, alone
+    /// or beside other fields and whatever the partial holds: the caller's
+    /// copy and the stored channel are left as they were. The same update
+    /// without it still goes through. Runs on whichever driver `TEST_DB`
+    /// names.
+    ///
+    /// Control: the `remove.contains(&FieldsChannel::VoiceMaxUsers)` refusal
+    /// removed.
+    #[tokio::test]
+    async fn update_refuses_to_remove_the_user_limit() {
+        database_test!(|db| async move {
+            use crate::PartialChannel;
+            use revolt_result::ErrorType;
+
+            let mut channel = text(Some(full()));
+            if let Channel::TextChannel { id, .. } = &mut channel {
+                *id = ulid::Ulid::new().to_string();
+            }
+            let id = channel.id().to_string();
+            db.insert_channel(&channel).await.expect("insert");
+
+            let rename = || PartialChannel {
+                name: Some("renamed".to_string()),
+                ..Default::default()
+            };
+
+            for partial in [PartialChannel::default(), rename()] {
+                for remove in [
+                    vec![FieldsChannel::VoiceMaxUsers],
+                    vec![FieldsChannel::Description, FieldsChannel::VoiceMaxUsers],
+                ] {
+                    let mut copy = channel.clone();
+                    let result = copy.update(&db, partial.clone(), remove.clone()).await;
+                    assert!(
+                        matches!(
+                            &result,
+                            Err(error) if matches!(error.error_type, ErrorType::InvalidOperation)
+                        ),
+                        "{partial:?} removing {remove:?}: {result:?}"
+                    );
+                    assert_eq!(copy, channel, "the caller's copy was changed");
+
+                    let stored = db.fetch_channel(&id).await.expect("fetch");
+                    assert_eq!(stored, channel, "the stored channel was changed");
+                }
+            }
+
+            // Without the field the update is taken, and the limit stays
+            let mut copy = channel.clone();
+            copy.update(&db, rename(), vec![FieldsChannel::Description])
+                .await
+                .expect("an update that does not name the user limit");
+            let stored = db.fetch_channel(&id).await.expect("fetch");
+            let Channel::TextChannel { name, voice, .. } = &stored else {
+                panic!("{stored:?}");
+            };
+            assert_eq!(name, "renamed");
+            assert_eq!(voice, &Some(full()));
+        });
+    }
+
+    /// The path the user limit would be unset at, next to the whole object's
+    #[cfg(feature = "mongodb")]
+    #[test]
+    fn the_user_limit_has_its_own_document_path() {
+        use crate::IntoDocumentPath;
+
+        assert_eq!(
+            FieldsChannel::VoiceMaxUsers.as_path(),
+            Some("voice.max_users")
+        );
+        assert_eq!(FieldsChannel::Voice.as_path(), Some("voice"));
     }
 }

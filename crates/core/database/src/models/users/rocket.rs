@@ -102,7 +102,9 @@ async fn resolve_user(request: &Request<'_>) -> Result<User, Error> {
 /// that was created without the mark.
 ///
 /// Any route that takes `User` is therefore closed to guests. A route that
-/// is meant to let a guest in has to ask for `GuestOrUser` instead.
+/// is meant to let a guest in has to ask for one of the two guards that
+/// accept guests instead: `GuestOrUser`, or `GuestOrUserSession` where the
+/// route needs the session as well.
 ///
 /// Rocket answers a failed guard with a page of its own, so a refusal is
 /// noted on the request first: the 403 catcher then tells the client it was

@@ -352,6 +352,21 @@ auto_derived!(
         ClassicPlus,
     }
 
+    /// How calls in a server voice channel are encrypted
+    #[derive(Default, Copy, Hash)]
+    pub enum VoiceE2eeMode {
+        /// Encrypted while everyone can, otherwise downgraded
+        #[default]
+        Automatic,
+        /// Never encrypted
+        Open,
+        /// Only apps with an encryption device may join
+        EncryptedOnly,
+        /// A mode this build does not know
+        #[cfg_attr(feature = "serde", serde(other))]
+        Unknown,
+    }
+
     /// Voice information for a channel
     #[derive(Default)]
     #[cfg_attr(feature = "validator", derive(validator::Validate))]
@@ -366,6 +381,55 @@ auto_derived!(
             serde(skip_serializing_if = "crate::if_false", default)
         )]
         pub disabled: bool,
+        /// How calls in this channel are encrypted (server voice channels
+        /// only). Absent means Automatic.
+        #[cfg_attr(
+            feature = "serde",
+            serde(skip_serializing_if = "Option::is_none", default)
+        )]
+        pub e2ee_mode: Option<VoiceE2eeMode>,
+        /// Whether guests may join calls in this channel. Only ever set
+        /// while the mode is Open; absent means no.
+        #[cfg_attr(
+            feature = "serde",
+            serde(skip_serializing_if = "Option::is_none", default)
+        )]
+        pub allow_guests: Option<bool>,
+    }
+
+    /// Voice settings as sent in a channel edit
+    ///
+    /// Every key is optional, so a key left out can be told apart from one
+    /// set to its default.
+    #[derive(Default)]
+    #[cfg_attr(feature = "validator", derive(validator::Validate))]
+    pub struct DataEditVoiceInformation {
+        /// Maximium amount of users allowed in the voice channel at once
+        #[cfg_attr(feature = "validator", validate(range(min = 1)))]
+        #[cfg_attr(
+            feature = "serde",
+            serde(skip_serializing_if = "Option::is_none", default)
+        )]
+        pub max_users: Option<usize>,
+        /// Whether voice/video calling is turned off for this channel
+        #[cfg_attr(
+            feature = "serde",
+            serde(skip_serializing_if = "Option::is_none", default)
+        )]
+        pub disabled: Option<bool>,
+        /// How calls in this channel are encrypted (server voice channels
+        /// only)
+        #[cfg_attr(
+            feature = "serde",
+            serde(skip_serializing_if = "Option::is_none", default)
+        )]
+        pub e2ee_mode: Option<VoiceE2eeMode>,
+        /// Whether guests may join calls in this channel (Open mode only)
+        #[cfg_attr(
+            feature = "serde",
+            serde(skip_serializing_if = "Option::is_none", default)
+        )]
+        pub allow_guests: Option<bool>,
     }
 
     /// A protected channel's pre-protect history (design §2.1 "S4")
@@ -467,6 +531,9 @@ auto_derived!(
         DefaultPermissions,
         Voice,
         Tags,
+        /// Clears the voice user limit. Never echoed back in an update's
+        /// `clear`.
+        VoiceMaxUsers,
     }
 
     /// New webhook information
@@ -503,8 +570,18 @@ auto_derived!(
         /// Whether this channel is archived
         pub archived: Option<bool>,
 
-        /// Voice Information for voice channels
-        pub voice: Option<VoiceInformation>,
+        /// Voice settings for voice channels
+        ///
+        /// Sent with neither `e2ee_mode` nor `allow_guests`, it replaces
+        /// the user limit and the on/off switch as a whole and keeps the
+        /// stored mode and guest setting. Sent with either, every key left
+        /// out keeps its stored value.
+        pub voice: Option<DataEditVoiceInformation>,
+
+        /// Only meaningful together with a voice mode change: ends the live
+        /// call so the change can apply
+        #[cfg_attr(feature = "serde", serde(default))]
+        pub end_call: Option<bool>,
 
         /// The channel's slow mode delay in seconds, up to 6 hours
         #[cfg_attr(feature = "validator", validate(range(min = 0, max = 21600)))]
@@ -783,6 +860,13 @@ auto_derived!(
         pub token: String,
         /// Url of the livekit server to connect to
         pub url: String,
+        /// The channel's call encryption mode for this call. Absent means
+        /// Automatic.
+        #[cfg_attr(
+            feature = "serde",
+            serde(skip_serializing_if = "Option::is_none", default)
+        )]
+        pub e2ee_mode: Option<VoiceE2eeMode>,
     }
 
     /// Voice state for a channel
@@ -832,6 +916,13 @@ auto_derived!(
         /// grants nothing.
         #[cfg_attr(feature = "serde", serde(default))]
         pub video: Option<bool>,
+        /// The newest call encryption mode rules this app knows.
+        ///
+        /// CLIENT-CLAIMED: a self-report the server cannot verify. It is
+        /// used only to keep apps that predate the Encrypted-only mode out
+        /// of such calls; it grants nothing.
+        #[cfg_attr(feature = "serde", serde(default))]
+        pub voice_mode_level: Option<u32>,
     }
 
     /// Report that this client has been idle in a voice call
@@ -1596,5 +1687,201 @@ mod protected_history_dto_tests {
             serde_json::from_str::<DataProtectChannel>(&wire).unwrap(),
             wiped
         );
+    }
+}
+
+#[cfg(test)]
+mod voice_mode_tests {
+    use super::{
+        Channel, CreateVoiceUserResponse, DataEditChannel, DataEditVoiceInformation, DataJoinCall,
+        FieldsChannel, VoiceE2eeMode, VoiceInformation,
+    };
+
+    /// A voice channel nobody gave a mode serializes exactly as it did
+    /// before the mode existed, and reads back the same
+    #[test]
+    fn untouched_voice_information_keeps_its_bytes() {
+        for (value, wire) in [
+            (VoiceInformation::default(), r#"{}"#),
+            (
+                VoiceInformation {
+                    max_users: Some(5),
+                    ..Default::default()
+                },
+                r#"{"max_users":5}"#,
+            ),
+            (
+                VoiceInformation {
+                    disabled: true,
+                    ..Default::default()
+                },
+                r#"{"disabled":true}"#,
+            ),
+        ] {
+            assert_eq!(serde_json::to_string(&value).unwrap(), wire);
+            assert_eq!(serde_json::from_str::<VoiceInformation>(wire).unwrap(), value);
+            assert_eq!(value.e2ee_mode, None);
+            assert_eq!(value.allow_guests, None);
+        }
+
+        // The same inside a whole channel object
+        let channel = r#"{"channel_type":"TextChannel","_id":"01JA0000000000000000CHANNEL","server":"01JA00000000000000000SERVER","name":"lounge","voice":{"max_users":5}}"#;
+        let parsed: Channel = serde_json::from_str(channel).unwrap();
+        assert_eq!(serde_json::to_string(&parsed).unwrap(), channel);
+    }
+
+    /// The two new keys travel under exactly these names, after the old ones
+    #[test]
+    fn voice_mode_keys_round_trip() {
+        let wire = r#"{"max_users":5,"disabled":true,"e2ee_mode":"Open","allow_guests":true}"#;
+        let parsed: VoiceInformation = serde_json::from_str(wire).unwrap();
+        assert_eq!(
+            parsed,
+            VoiceInformation {
+                max_users: Some(5),
+                disabled: true,
+                e2ee_mode: Some(VoiceE2eeMode::Open),
+                allow_guests: Some(true),
+            }
+        );
+        assert_eq!(serde_json::to_string(&parsed).unwrap(), wire);
+
+        for (mode, name) in [
+            (VoiceE2eeMode::Automatic, "Automatic"),
+            (VoiceE2eeMode::Open, "Open"),
+            (VoiceE2eeMode::EncryptedOnly, "EncryptedOnly"),
+        ] {
+            assert_eq!(serde_json::to_value(mode).unwrap(), name);
+            assert_eq!(
+                serde_json::from_value::<VoiceE2eeMode>(serde_json::json!(name)).unwrap(),
+                mode
+            );
+        }
+        assert_eq!(VoiceE2eeMode::default(), VoiceE2eeMode::Automatic);
+
+        // A mode that is spelled out is kept apart from an absent one
+        let spelled: VoiceInformation =
+            serde_json::from_str(r#"{"e2ee_mode":"Automatic"}"#).unwrap();
+        assert_eq!(spelled.e2ee_mode, Some(VoiceE2eeMode::Automatic));
+    }
+
+    /// A mode name this build does not know must not fail the read
+    #[test]
+    fn unknown_mode_reads_as_unknown() {
+        let parsed: VoiceInformation =
+            serde_json::from_str(r#"{"e2ee_mode":"SomethingNew"}"#).unwrap();
+        assert_eq!(parsed.e2ee_mode, Some(VoiceE2eeMode::Unknown));
+
+        let channel = r#"{"channel_type":"TextChannel","_id":"01JA0000000000000000CHANNEL","server":"01JA00000000000000000SERVER","name":"lounge","voice":{"e2ee_mode":"SomethingNew"}}"#;
+        let Channel::TextChannel { voice, .. } = serde_json::from_str::<Channel>(channel).unwrap()
+        else {
+            panic!("a text channel");
+        };
+        assert_eq!(voice.and_then(|voice| voice.e2ee_mode), Some(VoiceE2eeMode::Unknown));
+    }
+
+    /// The edit body tells a key that was left out from one sent as false
+    #[test]
+    fn edit_voice_tells_absent_from_false() {
+        let empty: DataEditVoiceInformation = serde_json::from_str(r#"{}"#).unwrap();
+        assert_eq!(empty, DataEditVoiceInformation::default());
+        assert_eq!(empty.disabled, None);
+        assert_eq!(empty.max_users, None);
+        assert_eq!(empty.e2ee_mode, None);
+        assert_eq!(empty.allow_guests, None);
+        assert_eq!(serde_json::to_string(&empty).unwrap(), r#"{}"#);
+
+        let off: DataEditVoiceInformation = serde_json::from_str(r#"{"disabled":false}"#).unwrap();
+        assert_eq!(off.disabled, Some(false));
+        assert_ne!(off, empty);
+        assert_eq!(serde_json::to_string(&off).unwrap(), r#"{"disabled":false}"#);
+
+        let wire =
+            r#"{"max_users":5,"disabled":true,"e2ee_mode":"EncryptedOnly","allow_guests":false}"#;
+        let full: DataEditVoiceInformation = serde_json::from_str(wire).unwrap();
+        assert_eq!(
+            full,
+            DataEditVoiceInformation {
+                max_users: Some(5),
+                disabled: Some(true),
+                e2ee_mode: Some(VoiceE2eeMode::EncryptedOnly),
+                allow_guests: Some(false),
+            }
+        );
+        assert_eq!(serde_json::to_string(&full).unwrap(), wire);
+    }
+
+    /// The edit request takes the mode and `end_call`; a body from an app
+    /// that knows neither still parses
+    #[test]
+    fn edit_channel_takes_voice_mode_and_end_call() {
+        let data: DataEditChannel =
+            serde_json::from_str(r#"{"voice":{"e2ee_mode":"Open"},"end_call":true}"#).unwrap();
+        assert_eq!(
+            data.voice,
+            Some(DataEditVoiceInformation {
+                e2ee_mode: Some(VoiceE2eeMode::Open),
+                ..Default::default()
+            })
+        );
+        assert_eq!(data.end_call, Some(true));
+        assert!(data.remove.is_empty());
+
+        let data: DataEditChannel = serde_json::from_str(r#"{"voice":{"disabled":true}}"#).unwrap();
+        assert_eq!(data.end_call, None);
+        assert_eq!(
+            data.voice,
+            Some(DataEditVoiceInformation {
+                disabled: Some(true),
+                ..Default::default()
+            })
+        );
+
+        let data: DataEditChannel = serde_json::from_str(r#"{"voice":{}}"#).unwrap();
+        assert_eq!(data.voice, Some(DataEditVoiceInformation::default()));
+
+        let data: DataEditChannel = serde_json::from_str(r#"{"name":"lounge"}"#).unwrap();
+        assert_eq!(data.voice, None);
+        assert_eq!(data.end_call, None);
+    }
+
+    /// The user limit is cleared through `remove`, under exactly this name
+    #[test]
+    fn edit_channel_remove_takes_voice_max_users() {
+        let data: DataEditChannel =
+            serde_json::from_str(r#"{"remove":["VoiceMaxUsers"]}"#).unwrap();
+        assert_eq!(data.remove, vec![FieldsChannel::VoiceMaxUsers]);
+        assert_eq!(data.voice, None);
+        assert_eq!(serde_json::to_value(FieldsChannel::VoiceMaxUsers).unwrap(), "VoiceMaxUsers");
+    }
+
+    /// A join reply for an Automatic channel is exactly the two old keys
+    #[test]
+    fn join_reply_without_a_mode_keeps_its_two_keys() {
+        let old = r#"{"token":"t","url":"u"}"#;
+        let reply = CreateVoiceUserResponse {
+            token: "t".to_string(),
+            url: "u".to_string(),
+            e2ee_mode: None,
+        };
+        assert_eq!(serde_json::to_string(&reply).unwrap(), old);
+        assert_eq!(serde_json::from_str::<CreateVoiceUserResponse>(old).unwrap(), reply);
+
+        let reply = CreateVoiceUserResponse {
+            e2ee_mode: Some(VoiceE2eeMode::EncryptedOnly),
+            ..reply
+        };
+        let wire = r#"{"token":"t","url":"u","e2ee_mode":"EncryptedOnly"}"#;
+        assert_eq!(serde_json::to_string(&reply).unwrap(), wire);
+        assert_eq!(serde_json::from_str::<CreateVoiceUserResponse>(wire).unwrap(), reply);
+    }
+
+    /// An app that predates the mode sends no level and still joins as before
+    #[test]
+    fn join_call_voice_mode_level_defaults_to_absent() {
+        let data: DataJoinCall = serde_json::from_str(r#"{"force_disconnect":true}"#).unwrap();
+        assert_eq!(data.voice_mode_level, None);
+        let data: DataJoinCall = serde_json::from_str(r#"{"voice_mode_level":2}"#).unwrap();
+        assert_eq!(data.voice_mode_level, Some(2));
     }
 }

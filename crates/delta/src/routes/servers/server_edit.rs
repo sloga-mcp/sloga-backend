@@ -3238,11 +3238,33 @@ mod test {
     }
 
     /// A new channel of the server, with or without voice, made from the
-    /// stored server so its channel list is never written from a stale copy
+    /// stored server so its channel list is never written from a stale copy.
+    ///
+    /// The voice channel is one that can be the guest voice channel: its
+    /// calls are not encrypted and it is open to guests.
     async fn new_server_channel(
         harness: &TestHarness,
         server_id: &str,
         voice: bool,
+    ) -> revolt_database::Channel {
+        new_channel_with_voice(
+            harness,
+            server_id,
+            voice.then(|| v0::VoiceInformation {
+                e2ee_mode: Some(v0::VoiceE2eeMode::Open),
+                allow_guests: Some(true),
+                ..Default::default()
+            }),
+        )
+        .await
+    }
+
+    /// A new channel of the server with these voice settings, stored as
+    /// they are given
+    async fn new_channel_with_voice(
+        harness: &TestHarness,
+        server_id: &str,
+        voice: Option<v0::VoiceInformation>,
     ) -> revolt_database::Channel {
         let mut server = harness.db.fetch_server(server_id).await.expect("`Server`");
         revolt_database::Channel::create_server_channel(
@@ -3250,11 +3272,8 @@ mod test {
             &mut server,
             v0::DataCreateServerChannel {
                 channel_type: v0::LegacyServerChannelType::Text,
-                name: if voice { "Voice" } else { "Text" }.to_string(),
-                voice: voice.then(|| v0::VoiceInformation {
-                    max_users: None,
-                    disabled: false,
-                }),
+                name: if voice.is_some() { "Voice" } else { "Text" }.to_string(),
+                voice,
                 ..Default::default()
             },
             true,
@@ -3285,7 +3304,9 @@ mod test {
     /// With guest access switched off for the deployment, as it ships: the
     /// guest voice channel can be set all the same, since nothing reads it.
     ///
-    /// Fails if: a text channel, the AFK channel, a channel of another
+    /// Fails if: a text channel, a voice channel guests cannot join calls in
+    /// (the default settings, or unencrypted with guests left off), the AFK
+    /// channel, a channel of another
     /// server, an id with no channel, one channel named as both AFK and
     /// guest voice channel, or a set-and-remove is accepted, stores
     /// anything or leaves an audit entry; or a member without `ManageServer`
@@ -3316,6 +3337,19 @@ mod test {
         let afk = new_server_channel(&harness, &server.id, true).await;
         let text = new_server_channel(&harness, &server.id, false).await;
         let foreign = new_server_channel(&harness, &elsewhere.id, true).await;
+        // Voice channels of this server that guests cannot join calls in.
+        let plain =
+            new_channel_with_voice(&harness, &server.id, Some(v0::VoiceInformation::default()))
+                .await;
+        let no_guests = new_channel_with_voice(
+            &harness,
+            &server.id,
+            Some(v0::VoiceInformation {
+                e2ee_mode: Some(v0::VoiceE2eeMode::Open),
+                ..Default::default()
+            }),
+        )
+        .await;
         // Stored directly: the AFK channel's own route rules are not what
         // is under test here.
         harness
@@ -3333,6 +3367,8 @@ mod test {
 
         for (body, kind) in [
             (json!({ "guest_voice_channel": text.id() }), "InvalidProperty"),
+            (json!({ "guest_voice_channel": plain.id() }), "InvalidProperty"),
+            (json!({ "guest_voice_channel": no_guests.id() }), "InvalidProperty"),
             (json!({ "guest_voice_channel": afk.id() }), "InvalidProperty"),
             (json!({ "guest_voice_channel": foreign.id() }), "UnknownChannel"),
             (

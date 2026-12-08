@@ -32,8 +32,9 @@
 //! guards note a guest refusal on the request, and the 403 catcher the
 //! service registers (`revolt_result::guard_refusal_catcher`) puts it in the
 //! body. So a guest refused by a guard is told `GuestNotAllowed` (by the
-//! `User`, `Session` and `Account` guards) or `GuestsDisabled` (by the
-//! `GuestOrUser` guard while guest access is off). A 403 with no error
+//! `User`, `Session` and `Account` guards) or `GuestsDisabled` (by
+//! `GuestOrUser` and `GuestOrUserSession`, the two guards that take a
+//! guest, while guest access is off). A 403 with no error
 //! `type` is not a guest refusal: here it would mean a guard stopped noting
 //! its refusal, or the catcher is no longer registered. The 401 of a missing
 //! session still comes from Rocket and carries no `type`, except on the two
@@ -61,6 +62,7 @@ use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 
 use iso8601_timestamp::{Duration, Timestamp};
 use revolt_database::{Channel, GuestInfo, PartialUser, Server, Session, User};
+use revolt_models::v0;
 use rocket::http::{Header, Method};
 use serde_json::Value;
 use ulid::Ulid;
@@ -799,6 +801,11 @@ const OPEN_TO_GUESTS: &[(Method, &str, &str)] = &[
         "/channels/<target>/polls/<poll_id>",
         "channels/poll_fetch.rs",
     ),
+    (
+        Method::Post,
+        "/channels/<target>/join_call",
+        "channels/voice_join.rs",
+    ),
     (Method::Get, "/sync/unreads", "sync/get_unreads.rs"),
     (
         Method::Post,
@@ -827,20 +834,39 @@ const REMOVES_CALLER: &[(Method, &str)] = &[
     (Method::Delete, "/servers/<target>"),
 ];
 
+/// Why the remote control routes are closed
+const NO_REMOTE_CONTROL: &str = "a guest neither offers, takes nor asks for remote control";
+
+/// Why the watch-together routes are closed
+const NO_WATCH_TOGETHER: &str = "watch-together is not for guests";
+
+/// Why the screen share annotation routes are closed
+const NO_ANNOTATIONS: &str = "a guest draws on nobody's screen share";
+
+/// Why the AFK idle routes are closed
+const NO_AFK: &str = "a guest is never moved to the AFK channel, which takes no guests";
+
+/// Why the routes of a ringing call are closed
+const NO_RINGING: &str = "calls ring in direct messages and groups, and a guest is in neither";
+
+/// Why the MLS routes are closed
+const NO_DEVICE: &str = "a guest has no encryption device, so no part in an encrypted call or chat";
+
 /// Routes named here so that opening one cannot go unnoticed, each with why
 /// it is closed. Every route missing from `OPEN_TO_GUESTS` must refuse a
 /// guest anyway; these must also still be mounted, take a session, and
 /// answer a live guest 403 `GuestNotAllowed`.
+///
+/// The call join is open to guests, in one kind of channel. So the rest of
+/// what a call offers is named here: a guest gets a microphone in an Open
+/// voice channel and nothing more. A request guard answers before a path
+/// segment or a query is read, so the routes that want a number or a query
+/// the walk does not send are named like the others.
 const CLOSED_TO_GUESTS: &[(Method, &str, &str)] = &[
     (
         Method::Post,
         "/channels/<target>/polls/fetch",
         "the bulk poll fetch, in the same file as the single fetch that is open",
-    ),
-    (
-        Method::Post,
-        "/channels/<target>/join_call",
-        "voice stays closed until its own guest rules exist",
     ),
     (
         Method::Get,
@@ -851,6 +877,134 @@ const CLOSED_TO_GUESTS: &[(Method, &str, &str)] = &[
         Method::Post,
         "/onboard/complete",
         "onboarding would rename the guest and join it to the Welcome server",
+    ),
+    // Calls: everything but the join
+    (
+        Method::Post,
+        "/channels/<target>/screen_leg",
+        "a guest shares no screen, so it gets no second seat for one",
+    ),
+    (
+        Method::Post,
+        "/channels/<target>/control/offer",
+        NO_REMOTE_CONTROL,
+    ),
+    (
+        Method::Put,
+        "/channels/<target>/control/offers/<offer_id>/respond",
+        NO_REMOTE_CONTROL,
+    ),
+    (
+        Method::Delete,
+        "/channels/<target>/control/<grant_id>",
+        NO_REMOTE_CONTROL,
+    ),
+    (
+        Method::Post,
+        "/channels/<target>/control/heartbeat",
+        NO_REMOTE_CONTROL,
+    ),
+    (
+        Method::Post,
+        "/channels/<target>/control/request",
+        NO_REMOTE_CONTROL,
+    ),
+    (
+        Method::Put,
+        "/channels/<target>/rc_capable",
+        NO_REMOTE_CONTROL,
+    ),
+    (Method::Post, "/channels/<target>/watch", NO_WATCH_TOGETHER),
+    (Method::Patch, "/channels/<target>/watch", NO_WATCH_TOGETHER),
+    (Method::Delete, "/channels/<target>/watch", NO_WATCH_TOGETHER),
+    (Method::Get, "/channels/<target>/watch", NO_WATCH_TOGETHER),
+    (
+        Method::Put,
+        "/channels/<target>/watch/host",
+        NO_WATCH_TOGETHER,
+    ),
+    (Method::Put, "/channels/<target>/watching", NO_WATCH_TOGETHER),
+    (
+        Method::Post,
+        "/channels/<target>/soundboard/<sound_id>",
+        "a guest plays no sounds into a call",
+    ),
+    (
+        Method::Put,
+        "/channels/<target>/recording",
+        "a guest records no call",
+    ),
+    (
+        Method::Delete,
+        "/channels/<target>/recording",
+        "a guest records no call",
+    ),
+    (
+        Method::Post,
+        "/channels/<target>/annotations",
+        NO_ANNOTATIONS,
+    ),
+    (
+        Method::Put,
+        "/channels/<target>/annotations/allow",
+        NO_ANNOTATIONS,
+    ),
+    (
+        Method::Delete,
+        "/channels/<target>/annotations/allow",
+        NO_ANNOTATIONS,
+    ),
+    (
+        Method::Get,
+        "/channels/<target>/annotations/allow",
+        NO_ANNOTATIONS,
+    ),
+    (
+        Method::Post,
+        "/channels/<target>/captions",
+        "a guest sends no captions",
+    ),
+    (Method::Put, "/channels/<target>/afk_idle", NO_AFK),
+    (Method::Delete, "/channels/<target>/afk_idle", NO_AFK),
+    (Method::Put, "/channels/<target>/decline_call", NO_RINGING),
+    (
+        Method::Put,
+        "/channels/<target>/end_ring/<target_user>",
+        NO_RINGING,
+    ),
+    (
+        Method::Patch,
+        "/servers/<server_id>/members/<member_id>",
+        "a guest moves, mutes and renames nobody, itself included",
+    ),
+    // Encrypted calls and chats
+    (Method::Put, "/mls/key_packages", NO_DEVICE),
+    (Method::Post, "/mls/key_packages/claim", NO_DEVICE),
+    (Method::Post, "/mls/groups", NO_DEVICE),
+    (Method::Post, "/mls/groups/<group_id>/join_intent", NO_DEVICE),
+    (Method::Post, "/mls/groups/<group_id>/commits", NO_DEVICE),
+    (Method::Get, "/mls/groups/<group_id>/commits", NO_DEVICE),
+    (Method::Post, "/mls/groups/<group_id>/messages", NO_DEVICE),
+    (Method::Get, "/mls/groups/<group_id>/welcome", NO_DEVICE),
+    (
+        Method::Put,
+        "/mls/groups/<group_id>/history_links/<epoch>",
+        NO_DEVICE,
+    ),
+    (
+        Method::Get,
+        "/mls/groups/<group_id>/history_links",
+        NO_DEVICE,
+    ),
+    (
+        Method::Get,
+        "/mls/channels/<channel_id>/open_group",
+        NO_DEVICE,
+    ),
+    (
+        Method::Get,
+        "/mls/channels/<channel_id>/text_group",
+        NO_DEVICE,
     ),
 ];
 
@@ -1071,6 +1225,8 @@ impl Own {
 /// setting up than a walk should carry: a poll, the guest's own message
 /// (edit, delete), a reaction, a report and the two upgrade steps. The walk
 /// with stand-in ids still shows each of those lets a guest past its guards.
+/// The call join has no success without a voice server; the walk asks it
+/// about channels of its own instead, after these.
 fn own_requests(
     server: &str,
     channel: &str,
@@ -1163,9 +1319,11 @@ fn a_live_guest_reaches_the_listed_routes_and_no_others() {
 /// Fails if: a route outside `OPEN_TO_GUESTS` answers a live guest with
 /// anything but a guest refusal or what it answers no token at all; a
 /// listed route refuses the guest, or fails; a listed route no longer
-/// answers the guest's own server, channel or message with a success;
-/// logging out or leaving does not end the guest; or any guest made here
-/// ends up a member of the Welcome server.
+/// answers the guest's own server, channel or message with a success; the
+/// call join takes the guest in any channel but an Open voice channel with
+/// guests turned on, or refuses it there; logging out or leaving does not
+/// end the guest; or any guest made here ends up a member of the Welcome
+/// server.
 async fn a_live_guest_reaches_the_listed_routes_and_no_others_case() {
     let welcome_id = Ulid::new().to_string();
     let configured = welcome_id.clone();
@@ -1315,6 +1473,80 @@ async fn a_live_guest_reaches_the_listed_routes_and_no_others_case() {
         );
     }
 
+    // The call join, asked about real channels of the guest's server. A
+    // guest may join one kind only: an Open voice channel with guests
+    // turned on. There the join gets as far as picking a voice server, and
+    // the test setup has none (400 `UnknownNode`); every refusal comes
+    // before that. The settings are stored straight on the channels: a
+    // stored mode is obeyed whatever the switch for setting one says.
+    let automatic = harness.new_voice_channel(&server).await;
+    let encrypted_only = harness
+        .new_voice_channel_with(&server, Some(v0::VoiceE2eeMode::EncryptedOnly), None)
+        .await;
+    let open_without_guests = harness
+        .new_voice_channel_with(&server, Some(v0::VoiceE2eeMode::Open), None)
+        .await;
+    let open_to_guests = harness.new_guest_voice_channel(&server).await;
+    let joins: [(&str, &str, Option<(u16, &str)>); 5] = [
+        // Not a voice channel: refused, with whatever the route says first
+        ("the text channel", channel.id(), None),
+        (
+            "an Automatic voice channel",
+            automatic.id(),
+            Some((403, "GuestCallEncrypted")),
+        ),
+        (
+            "an Encrypted only voice channel",
+            encrypted_only.id(),
+            Some((403, "GuestCallEncrypted")),
+        ),
+        (
+            "an Open voice channel with guests off",
+            open_without_guests.id(),
+            Some((403, "GuestNotAllowed")),
+        ),
+        (
+            "an Open voice channel with guests on",
+            open_to_guests.id(),
+            Some((400, "UnknownNode")),
+        ),
+    ];
+    for (index, (what, id, expected)) in joins.iter().enumerate() {
+        let own = Own::new(
+            Method::Post,
+            "/channels/<target>/join_call",
+            format!("/channels/{}/join_call", id),
+        );
+        assert!(
+            open.contains(&shape(own.method, own.template)),
+            "{} {}: not a row of OPEN_TO_GUESTS",
+            own.method,
+            own.template
+        );
+
+        // 10.68.0.1 onwards
+        let address = Ipv4Addr::from(0x0A44_0001 + index as u32);
+        let session = fresh_session(&harness, &walker).await;
+        let answer = send(&harness, &own.probe(), address, Some(&session.token)).await;
+        let as_expected = match expected {
+            Some((status, kind)) => answer.status == *status && answer.kind == *kind,
+            None => {
+                (400..500).contains(&answer.status)
+                    && answer.status != 401
+                    && !answer.is_rate_limited()
+                    && answer.kind != "UnknownNode"
+            }
+        };
+        assert!(
+            as_expected,
+            "{} {}: the guest asked to join {} and got {:?}",
+            own.method,
+            own.template,
+            what,
+            answer
+        );
+    }
+
     // The walker was never sent to a route that removes its caller with
     // ids of its own, and nothing else may have removed it
     let still = db.fetch_user(&walker_user.id).await.expect("the walker");
@@ -1448,6 +1680,28 @@ fn the_open_routes_are_the_files_the_scan_lists() {
     assert!(CLOSED_TO_GUESTS
         .iter()
         .any(|(method, path, _)| shape(*method, path) == bulk));
+
+    // The call join is open, and the rest of a call is named closed: the
+    // screen leg in the file beside it, call group creation, and the
+    // member edit that moves a seat
+    assert!(
+        open.contains(&shape(Method::Post, "/channels/<target>/join_call")),
+        "the call join is not in OPEN_TO_GUESTS"
+    );
+    for (method, path) in [
+        (Method::Post, "/channels/<target>/screen_leg"),
+        (Method::Post, "/mls/groups"),
+        (Method::Patch, "/servers/<server>/members/<member>"),
+    ] {
+        let key = shape(method, path);
+        assert!(
+            CLOSED_TO_GUESTS
+                .iter()
+                .any(|(method, path, _)| shape(*method, path) == key),
+            "{}: not named in CLOSED_TO_GUESTS",
+            key
+        );
+    }
 }
 
 #[test]
@@ -1598,8 +1852,16 @@ fn the_live_guest_rule_tells_an_open_route_from_a_closed_one() {
     assert_eq!(found.len(), 1, "{:#?}", found);
     assert!(found[0].contains("2 mounted routes"), "{:#?}", found);
 
-    // A route named as closed that is gone, and one that let the guest in
+    // The call join is a listed route like any other, so gone it is missed
+    // as an open route. It was named as closed until guests could join
+    // calls, and this was the example of a closed row that is gone.
     let gone = live_guest_offenders(&walked(Some("POST /channels/<>/join_call")));
+    assert_eq!(gone.len(), 1, "{:#?}", gone);
+    assert!(gone[0].contains("OPEN_TO_GUESTS row"), "{:#?}", gone);
+    assert!(gone[0].contains("0 mounted routes"), "{:#?}", gone);
+
+    // A route named as closed that is gone, and one that let the guest in
+    let gone = live_guest_offenders(&walked(Some("GET /channels/<>/threads")));
     assert_eq!(gone.len(), 1, "{:#?}", gone);
     assert!(gone[0].contains("CLOSED_TO_GUESTS row"), "{:#?}", gone);
     let mut opened = walked(Some("POST /channels/<>/polls/fetch"));

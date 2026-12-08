@@ -4358,6 +4358,7 @@ mod afk_backfill_tests {
         let disabled = VoiceInformation {
             max_users: None,
             disabled: true,
+            ..Default::default()
         };
         let channels = [channel("A", "S", "afk", Some(disabled))];
         assert_eq!(afk_backfill_designation("S", false, &channels), None);
@@ -4368,6 +4369,7 @@ mod afk_backfill_tests {
         let disabled = VoiceInformation {
             max_users: None,
             disabled: true,
+            ..Default::default()
         };
         let channels = [channel("A", "S", "afk", Some(disabled)), voice("B", "AFK")];
         assert_eq!(

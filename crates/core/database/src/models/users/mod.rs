@@ -10,6 +10,6 @@ mod rocket;
 mod schema;
 
 #[cfg(feature = "rocket-impl")]
-pub use guest_guard::GuestOrUser;
+pub use guest_guard::{GuestOrUser, GuestOrUserSession};
 pub use model::*;
 pub use ops::*;

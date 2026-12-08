@@ -1087,6 +1087,12 @@ async fn create_channels(
                 Some(v0::VoiceInformation {
                     max_users: max_users.map(|value| value as usize),
                     disabled: false,
+                    // Spelled out, like the channel literal below: an
+                    // imported voice channel gets no call encryption mode
+                    // (the default one) and takes no guests. Discord has
+                    // nothing to import for either.
+                    e2ee_mode: None,
+                    allow_guests: None,
                 }),
                 None,
                 None,
@@ -2221,6 +2227,40 @@ mod tests {
         assert!(
             !dto.contains("..Default::default()"),
             "the channel-create DTO must stay an exhaustive literal"
+        );
+    }
+
+    /// An imported voice channel gets no call encryption mode and takes no
+    /// guests, and its literal says so field by field: a spread there would
+    /// decide that for the next field without anyone looking.
+    #[test]
+    fn an_imported_voice_channel_spells_out_its_call_settings() {
+        let source = include_str!("worker.rs");
+        let production = &source[..source.find("#[cfg(test)]").expect("test module")];
+        let start = production
+            .find("Some(v0::VoiceInformation")
+            .expect("create_channels builds the voice settings");
+        let literal = &production[start..];
+        // The closing brace as an escape: a bare one in a string would
+        // unbalance the brace matching other scans do over this file.
+        let literal = &literal[..literal.find("\u{7d}),").expect("the literal is closed")];
+        let literal = literal
+            .lines()
+            .map(|line| line.split("//").next().unwrap_or(""))
+            .collect::<Vec<_>>()
+            .join("\n");
+
+        assert_eq!(
+            production.matches("v0::VoiceInformation").count(),
+            1,
+            "one voice literal in the import"
+        );
+        for field in ["e2ee_mode: None,", "allow_guests: None,"] {
+            assert!(literal.contains(field), "`{field}` is gone: {literal}");
+        }
+        assert!(
+            !literal.contains("..Default::default()"),
+            "the voice settings must stay an exhaustive literal: {literal}"
         );
     }
 

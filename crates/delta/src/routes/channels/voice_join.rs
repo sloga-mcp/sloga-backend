@@ -7,10 +7,11 @@ use revolt_database::{
         join_call_occupancy_refuses, raise_if_in_voice, recorded_voice_connections,
         set_call_answer_marker, set_call_notification_recipients, set_call_video_hint,
         set_channel_node, set_voice_participant_session, take_call_answer_marker,
-        take_call_video_hint, tear_down_removed_connections, EvictionFailure, UserVoiceChannel,
-        VoiceClient,
+        take_call_video_hint, tear_down_removed_connections, voice_mode_gate,
+        voice_mode_refusal_error, EvictionFailure, UserVoiceChannel, VoiceClient,
     },
-    Channel, Database, Session, User,
+    Channel, Database, GuestOrUserSession, Session, User, VoiceE2eeMode, VoiceSeat,
+    VOICE_MODE_APP_TOO_OLD, VOICE_MODE_MIN_CLIENT_LEVEL,
 };
 use revolt_models::v0;
 use revolt_permissions::{calculate_channel_permissions, ChannelPermission};
@@ -50,6 +51,44 @@ pub(crate) async fn assert_device_bound_session(
     identity.assert_bound_session(&session.id)
 }
 
+/// Whether this is a guest on its way out: one that is being removed, or one
+/// that is being turned into a full account. The request guard looks at
+/// neither, so `join_call` asks. Never true for an account that is not a
+/// guest.
+fn guest_is_leaving(user: &User) -> bool {
+    user.is_guest() && (user.guest_purge.is_some() || user.guest_upgrading())
+}
+
+/// The seat a join asks for: a device seat when the request names an
+/// encryption device, a bare one when it does not. The device itself is
+/// proven by `assert_device_bound_session`.
+fn request_seat(names_device: bool) -> VoiceSeat {
+    if names_device {
+        VoiceSeat::Device
+    } else {
+        VoiceSeat::Bare
+    }
+}
+
+/// Whether the app is too old to join a channel in this mode: the channel
+/// needs an encryption device and the app did not report a level that knows
+/// the Encrypted-only rules. Shipped apps report no level, and nothing asks
+/// for one in an Automatic or Open channel.
+///
+/// CLIENT-CLAIMED: `level` is only the app's word about itself. It grants
+/// nothing: it can only add this one refusal, which keeps honest older apps,
+/// with their "stay unencrypted" paths, out of Encrypted-only calls.
+fn app_too_old_for_mode(mode: VoiceE2eeMode, level: Option<u32>) -> bool {
+    mode.requires_device()
+        && !matches!(level, Some(level) if level >= VOICE_MODE_MIN_CLIENT_LEVEL)
+}
+
+/// The mode a join reply names: none for Automatic, so the reply for a
+/// channel with no stored mode is what it always was.
+fn reply_mode(mode: VoiceE2eeMode) -> Option<v0::VoiceE2eeMode> {
+    (mode != VoiceE2eeMode::Automatic).then(|| mode.into())
+}
+
 /// # Join Call
 ///
 /// Asks the voice server for a token to join the call.
@@ -58,11 +97,15 @@ pub(crate) async fn assert_device_bound_session(
 pub async fn call(
     db: &State<Database>,
     voice_client: &State<VoiceClient>,
-    user: User,
-    session: Session,
+    guard: GuestOrUserSession,
     target: Reference<'_>,
     data: Json<v0::DataJoinCall>,
 ) -> Result<Json<v0::CreateVoiceUserResponse>> {
+    // The one voice route a guest's session gets into. The guard says who is
+    // calling and nothing more: what a guest may join is decided below, by
+    // the permission check and then by the mode gate.
+    let GuestOrUserSession { user, session } = guard;
+
     if !voice_client.is_enabled() {
         return Err(create_error!(LiveKitUnavailable));
     }
@@ -75,10 +118,18 @@ pub async fn call(
         rejoin,
         answer,
         video,
+        voice_mode_level,
     } = data.into_inner();
 
     if user.bot.is_some() && force_disconnect == Some(true) {
         return Err(create_error!(IsBot));
+    }
+
+    // A guest that is being removed, or is being turned into a full account,
+    // joins no call. Asked before anything is read for the request, so such
+    // a guest learns nothing about the channel.
+    if guest_is_leaving(&user) {
+        return Err(create_error!(GuestNotAllowed));
     }
 
     assert_device_bound_session(db, &user, &session, device_id.as_deref()).await?;
@@ -105,6 +156,27 @@ pub async fn call(
     let Some(voice_info) = channel.voice() else {
         return Err(create_error!(NotAVoiceChannel));
     };
+
+    // The channel's call encryption mode and the guest rules, as one gate
+    // shared with every other way into a call. It stands after the
+    // permission check because it binds the server owner and staff too, and
+    // before the roster is read, so before anything is torn down, minted or
+    // recorded. The seat is the one this request asks for. A guest gets in
+    // only where the gate says so: an Open channel with guests turned on,
+    // in a server that takes guests, on a bare seat.
+    let seat = request_seat(device_id.is_some());
+    if let Err(refusal) = voice_mode_gate(db, &user, &channel, seat).await? {
+        return Err(voice_mode_refusal_error(refusal));
+    }
+
+    // Past the gate, so a seat with a device where one is needed. An app
+    // that does not say it knows the Encrypted-only rules is still kept out
+    // of such a channel.
+    if app_too_old_for_mode(channel.voice_mode(), voice_mode_level) {
+        return Err(create_error!(FailedValidation {
+            error: VOICE_MODE_APP_TOO_OLD.to_string()
+        }));
+    }
 
     let user_voice_channel = UserVoiceChannel::from_channel(&channel);
 
@@ -404,8 +476,9 @@ pub async fn call(
 
     log::debug!("Created room {}", room.name);
 
+    // A guest never chooses who is told about a call.
     if let Some(recipients) = recipients {
-        if room.num_participants == 0 && !recipients.is_empty() {
+        if room.num_participants == 0 && !recipients.is_empty() && !user.is_guest() {
             set_call_notification_recipients(channel.id(), &user.id, &recipients).await?;
         }
     }
@@ -485,6 +558,7 @@ pub async fn call(
     Ok(Json(v0::CreateVoiceUserResponse {
         token,
         url: node_host.clone(),
+        e2ee_mode: reply_mode(channel.voice_mode()),
     }))
 }
 
@@ -572,10 +646,7 @@ mod test {
                 description: None,
                 nsfw: Some(false),
                 spoiler: None,
-                voice: Some(v0::VoiceInformation {
-                    max_users: None,
-                    disabled: false,
-                }),
+                voice: Some(voice_settings(None, None)),
                 announcement: None,
                 ..Default::default()
             },
@@ -617,6 +688,7 @@ mod test {
                     rejoin: None,
                     answer: None,
                     video: None,
+                    voice_mode_level: None,
                 })
                 .unwrap(),
             )
@@ -1852,6 +1924,14 @@ mod test {
     /// the record is written after `create_room`, which fails without a live
     /// LiveKit. Controls REC-NONE (`None` as the fourth argument), REC-OTHER
     /// (`Some(session.id.as_str())` as the fourth argument), REC-EARLY.
+    ///
+    /// Two pins moved when the call encryption mode came in. The destructure
+    /// gained `voice_mode_level`, the app's own report of the mode rules it
+    /// knows. And `device_id` has a fourth read: the mode gate is told
+    /// whether the request names a device (`device_id.is_some()`, a device
+    /// seat or a bare one). That read binds nothing and passes no device on,
+    /// so the three `as_deref()` reads are still the only places the device
+    /// itself goes.
     #[test]
     fn the_record_names_the_seat_the_join_minted() {
         use crate::util::test::statement_at;
@@ -1861,7 +1941,7 @@ mod test {
         let body = join_call_body();
         statement_at(
             &body,
-            "letv0::DataJoinCall\u{7b}node,force_disconnect,recipients,device_id,rejoin,answer,video,\u{7d}=data.into_inner();",
+            "letv0::DataJoinCall\u{7b}node,force_disconnect,recipients,device_id,rejoin,answer,video,voice_mode_level,\u{7d}=data.into_inner();",
         );
         assert_eq!(
             body.matches(SEAT).count(),
@@ -1869,9 +1949,16 @@ mod test {
             "the device check, the token and the record each read the request's device: {body}"
         );
         assert_eq!(
+            body.matches("device_id.is_some()").count(),
+            1,
+            "the mode gate is told once whether the request names a device: {body}"
+        );
+        statement_at(&body, "letseat=request_seat(device_id.is_some());");
+        assert_eq!(
             body.matches("device_id").count(),
-            1 + 3,
-            "`device_id` is the destructure's binding and its three reads, nothing else: {body}"
+            1 + 3 + 1,
+            "`device_id` is the destructure's binding, its three reads of the device and the \
+             gate's one question, nothing else: {body}"
         );
 
         let checked_at = statement_at(
@@ -2596,8 +2683,10 @@ mod test {
     fn the_ring_flags_are_read_after_every_refusal_and_only_where_calls_ring() {
         use crate::util::test::statement_at;
 
+        // `voice_mode_level` joined the destructure with the call encryption
+        // mode. It is read once, well before `rings`, by the level rule.
         const BOUND: &str = "letv0::DataJoinCall\u{7b}node,force_disconnect,recipients,device_id,\
-             rejoin,answer,video,\u{7d}=data.into_inner();";
+             rejoin,answer,video,voice_mode_level,\u{7d}=data.into_inner();";
         const RINGS: &str = "letrings=config.features.call_signals&&matches!(channel,\
              Channel::DirectMessage\u{7b}..\u{7d}|Channel::Group\u{7b}..\u{7d});";
         const ANSWERING: &str = "letanswering=join_answers_a_ring(rings,answer,rejoin);";
@@ -3027,6 +3116,7 @@ mod test {
                     rejoin,
                     answer,
                     video,
+                    voice_mode_level: None,
                 })
                 .unwrap(),
             )
@@ -3730,5 +3820,1520 @@ mod test {
 
         forget_call(&group_voice, &[user.id.clone(), somebody.clone()]).await;
         forget_call(&channel_voice, &[user.id.clone(), somebody]).await;
+    }
+
+    // ---- call encryption mode and guests ---------------------------------
+    //
+    // A mode is stored here through the model, which checks nothing, so
+    // these run with `features.voice_e2ee_mode` off, as shipped: a stored
+    // mode is obeyed whatever that switch says. The tests with a guest in
+    // them turn `features.guests` on, once per process (nextest).
+
+    use crate::util::guest_chat::test_support::{
+        call as request, guest_room, protect_raw, refusal, GuestRoom,
+    };
+    use crate::util::test::{
+        guests_on, new_guest_expiring, GUEST_TEST_ROOMY_CAP, OWNER_DEVICE_SEED,
+    };
+    use revolt_database::{
+        Database, Session, VoiceE2eeMode, VoiceSeat, VOICE_MODE_APP_TOO_OLD,
+        VOICE_MODE_DEVICE_REQUIRED,
+    };
+    use rocket::http::Method;
+    use serde_json::{json, Value};
+
+    /// Voice settings as stored: a mode and the channel's guest setting
+    fn voice_settings(
+        mode: Option<v0::VoiceE2eeMode>,
+        allow_guests: Option<bool>,
+    ) -> v0::VoiceInformation {
+        v0::VoiceInformation {
+            max_users: None,
+            disabled: false,
+            e2ee_mode: mode,
+            allow_guests,
+        }
+    }
+
+    /// An Open channel with "Guests can join" on
+    fn open_to_guests() -> v0::VoiceInformation {
+        voice_settings(Some(v0::VoiceE2eeMode::Open), Some(true))
+    }
+
+    /// A voice channel of the stored server `server_id`, its voice settings
+    /// stored as given
+    async fn voice_channel_in(
+        harness: &TestHarness,
+        server_id: &str,
+        voice: v0::VoiceInformation,
+        mature: bool,
+    ) -> Channel {
+        let mut server = harness.db.fetch_server(server_id).await.expect("server");
+        Channel::create_server_channel(
+            &harness.db,
+            &mut server,
+            v0::DataCreateServerChannel {
+                channel_type: v0::LegacyServerChannelType::Text,
+                name: "Voice".to_string(),
+                description: None,
+                nsfw: Some(mature),
+                spoiler: None,
+                voice: Some(voice),
+                announcement: None,
+                ..Default::default()
+            },
+            true,
+        )
+        .await
+        .expect("voice channel")
+    }
+
+    /// POST join_call with exactly `body`, so a key that is left out is
+    /// absent on the wire. The status and the JSON body.
+    async fn join_with(
+        harness: &TestHarness,
+        session_token: &str,
+        channel_id: &str,
+        body: Value,
+    ) -> (Status, Value) {
+        request(
+            harness,
+            Method::Post,
+            format!("/channels/{channel_id}/join_call"),
+            session_token,
+            Some(body),
+        )
+        .await
+    }
+
+    /// A join body with only the keys that are given
+    fn join_body(device_id: Option<&str>, level: Option<u32>) -> Value {
+        let mut body = serde_json::Map::new();
+        if let Some(device_id) = device_id {
+            body.insert("device_id".to_string(), json!(device_id));
+        }
+        if let Some(level) = level {
+            body.insert("voice_mode_level".to_string(), json!(level));
+        }
+        Value::Object(body)
+    }
+
+    fn assert_refusal(
+        answer: &(Status, Value),
+        status: Status,
+        kind: &str,
+        error: &str,
+        what: &str,
+    ) {
+        assert_eq!(answer.0, status, "{}: {}", what, answer.1);
+        assert_eq!(
+            refusal(&answer.1),
+            (kind.to_string(), error.to_string()),
+            "{}: {}",
+            what,
+            answer.1
+        );
+    }
+
+    /// The join passed every refusal up to node resolution, which fails here
+    /// for want of a node: nothing above it refused.
+    fn assert_admitted(answer: &(Status, Value), what: &str) {
+        assert_refusal(answer, Status::BadRequest, "UnknownNode", "", what);
+    }
+
+    /// A server with its owner and one more member: the server's id, the
+    /// owner's session, and the member with their session
+    async fn member_room(harness: &TestHarness) -> (String, Session, Session, User) {
+        let (_, owner_session, owner) = harness.new_user().await;
+        let (_, member_session, member) = harness.new_user().await;
+        let (server, _) = harness.new_server(&owner).await;
+        Member::create(&harness.db, &server, &member, None)
+            .await
+            .expect("member");
+        (server.id, owner_session, member_session, member)
+    }
+
+    /// The small rules `call` asks, by value. Controls: `request_seat`
+    /// answering `Bare` for a device; `>=` turned `>` in
+    /// `app_too_old_for_mode` (level 2 is refused); `!=` turned `==` in
+    /// `reply_mode` (Automatic is named, the others are not).
+    #[test]
+    fn the_seat_the_level_rule_and_the_reply_mode_by_value() {
+        use super::{app_too_old_for_mode, reply_mode, request_seat};
+
+        assert_eq!(request_seat(false), VoiceSeat::Bare);
+        assert_eq!(request_seat(true), VoiceSeat::Device);
+
+        // Only a channel that needs a device asks for a level at all
+        for mode in [VoiceE2eeMode::Automatic, VoiceE2eeMode::Open] {
+            for level in [None, Some(0), Some(1), Some(2), Some(u32::MAX)] {
+                assert!(
+                    !app_too_old_for_mode(mode, level),
+                    "{mode:?} asked for a level ({level:?})"
+                );
+            }
+        }
+        for (level, too_old) in [
+            (None, true),
+            (Some(0), true),
+            (Some(1), true),
+            (Some(2), false),
+            (Some(3), false),
+            (Some(u32::MAX), false),
+        ] {
+            assert_eq!(
+                app_too_old_for_mode(VoiceE2eeMode::EncryptedOnly, level),
+                too_old,
+                "Encrypted only, level {level:?}"
+            );
+        }
+
+        assert_eq!(reply_mode(VoiceE2eeMode::Automatic), None);
+        assert_eq!(
+            reply_mode(VoiceE2eeMode::Open),
+            Some(v0::VoiceE2eeMode::Open)
+        );
+        assert_eq!(
+            reply_mode(VoiceE2eeMode::EncryptedOnly),
+            Some(v0::VoiceE2eeMode::EncryptedOnly)
+        );
+    }
+
+    /// What this change added to `call`, pinned on its text, because a
+    /// route test cannot see an order: the guard that hands out the user and
+    /// the session (bound under the names every other pin reads), the
+    /// refusal of a guest that is on its way out before anything is read for
+    /// it, and the mode gate with the level rule behind it, both after the
+    /// voice shape and before the roster read, so before every token, room
+    /// and record. The gate is asked once, about this user, this channel and
+    /// the seat the request names. A guest never names who is told about a
+    /// call, and the reply reads the mode off the channel. Each of these
+    /// fails on the text from before the change. Controls: the gate moved
+    /// below the roster read; `seat` replaced by `VoiceSeat::Device`; the
+    /// level rule deleted; `&& !user.is_guest()` dropped.
+    #[test]
+    fn join_call_gates_the_mode_and_the_guest_before_the_roster() {
+        use crate::util::test::statement_at;
+
+        let body = join_call_body();
+        let call = &body[..body
+            .find("fnrejoin_conflict(")
+            .expect("the fn after `call`")];
+
+        assert!(
+            call.contains("guard:GuestOrUserSession,")
+                && !call.contains("user:User,")
+                && !call.contains("session:Session,"),
+            "the user and the session come from the one guard: {call}"
+        );
+        let unpacked_at = statement_at(
+            call,
+            "letGuestOrUserSession\u{7b}user,session\u{7d}=guard;",
+        );
+
+        let bot_at = statement_at(call, "returnErr(create_error!(IsBot));");
+        const LEAVING: &str =
+            "ifguest_is_leaving(&user)\u{7b}returnErr(create_error!(GuestNotAllowed));\u{7d}";
+        assert_eq!(call.matches(LEAVING).count(), 1, "{call}");
+        let leaving_at = call.find(LEAVING).expect("counted above");
+        let device_at = call
+            .find("assert_device_bound_session(")
+            .expect("the device check");
+        let fetched_at = call.find("target.as_channel(db)").expect("the channel read");
+        assert!(
+            unpacked_at < bot_at
+                && bot_at < leaving_at
+                && leaving_at < device_at
+                && leaving_at < fetched_at,
+            "a guest on its way out is refused before anything is read: {call}"
+        );
+
+        let shaped_at = statement_at(call, "returnErr(create_error!(NotAVoiceChannel));");
+        let seat_at = statement_at(call, "letseat=request_seat(device_id.is_some());");
+        const GATE: &str = "ifletErr(refusal)=voice_mode_gate(db,&user,&channel,seat).await?\
+             \u{7b}returnErr(voice_mode_refusal_error(refusal));\u{7d}";
+        assert_eq!(call.matches(GATE).count(), 1, "{call}");
+        let gate_at = call.find(GATE).expect("counted above");
+        let (asked, _) = only_call_args(call, "voice_mode_gate(");
+        assert_eq!(
+            asked,
+            ["db", "&user", "&channel", "seat"],
+            "the gate is asked once, about this user, this channel and this seat"
+        );
+        const LEVEL: &str = "ifapp_too_old_for_mode(channel.voice_mode(),voice_mode_level)\
+             \u{7b}returnErr(create_error!(FailedValidation\u{7b}\
+             error:VOICE_MODE_APP_TOO_OLD.to_string()\u{7d}));\u{7d}";
+        assert_eq!(call.matches(LEVEL).count(), 1, "{call}");
+        let level_at = call.find(LEVEL).expect("counted above");
+        assert_eq!(
+            call.matches("voice_mode_level").count(),
+            2,
+            "the level is bound once and read once: {call}"
+        );
+        let roster_at = statement_at(
+            call,
+            "letmembers=get_voice_channel_members(&user_voice_channel).await?;",
+        );
+        assert!(
+            shaped_at < seat_at && seat_at < gate_at && gate_at < level_at && level_at < roster_at,
+            "the voice shape, the seat, the gate, the level rule, then the roster: {call}"
+        );
+        for later in [
+            "assert_call_caps_admit(",
+            "get_channel_node(",
+            "drop_voice_participant_session(",
+            "raise_if_in_voice(",
+            ".create_token(",
+            ".create_room(",
+            "set_channel_node(",
+            "set_voice_participant_session(",
+        ] {
+            let at = call
+                .find(later)
+                .unwrap_or_else(|| panic!("`{}` left join_call", later));
+            assert!(level_at < at, "`{}` runs before the mode gate", later);
+        }
+
+        assert_eq!(
+            call.matches(
+                "ifroom.num_participants==0&&!recipients.is_empty()&&!user.is_guest()\u{7b}"
+            )
+            .count(),
+            1,
+            "a guest names nobody to be told about a call: {call}"
+        );
+        assert!(
+            call.contains(
+                "Ok(Json(v0::CreateVoiceUserResponse\u{7b}token,url:node_host.clone(),\
+                 e2ee_mode:reply_mode(channel.voice_mode()),\u{7d}))"
+            ),
+            "the reply names the mode of the channel that was joined: {call}"
+        );
+    }
+
+    // Needs RabbitMQ and Redis, as every route test in this module does.
+    #[test]
+    fn a_join_that_names_no_level_gets_in_where_no_mode_or_open_is_stored() {
+        crate::util::test::rt()
+            .block_on(a_join_that_names_no_level_gets_in_where_no_mode_or_open_is_stored_case())
+    }
+
+    /// Shipped apps send no `voice_mode_level`. On a channel with no stored
+    /// mode, with Automatic stored, and on an Open channel (guests on or
+    /// off) such a join is admitted exactly as before, bare or with its
+    /// device, by a member and by the owner; a level, when one is sent,
+    /// changes nothing there. Controls: `mode.requires_device() &&` dropped
+    /// from `app_too_old_for_mode` (every level-less join is refused); the
+    /// gate refusing a device seat in an Open channel.
+    async fn a_join_that_names_no_level_gets_in_where_no_mode_or_open_is_stored_case() {
+        let harness = TestHarness::new().await;
+        let (server_id, owner_session, member_session, member) = member_room(&harness).await;
+        let device = harness
+            .new_e2ee_device(&member, &member_session.id, OWNER_DEVICE_SEED)
+            .await;
+
+        for (voice, stored) in [
+            (voice_settings(None, None), "no mode"),
+            (
+                voice_settings(Some(v0::VoiceE2eeMode::Automatic), None),
+                "Automatic",
+            ),
+            (voice_settings(Some(v0::VoiceE2eeMode::Open), None), "Open"),
+            (open_to_guests(), "Open with guests"),
+        ] {
+            let channel = voice_channel_in(&harness, &server_id, voice, false).await;
+
+            for (body, sent) in [
+                (json!({}), "an empty body"),
+                (json!({ "force_disconnect": true }), "force_disconnect only"),
+                (join_body(Some(device.device_id.as_str()), None), "a device, no level"),
+                (join_body(None, Some(1)), "level 1, bare"),
+                (join_body(Some(device.device_id.as_str()), Some(2)), "a device, level 2"),
+            ] {
+                let answer = join_with(&harness, &member_session.token, channel.id(), body).await;
+                assert_admitted(&answer, &format!("{stored} stored, member, {sent}"));
+            }
+
+            let answer = join_with(&harness, &owner_session.token, channel.id(), json!({})).await;
+            assert_admitted(&answer, &format!("{stored} stored, owner, an empty body"));
+        }
+    }
+
+    // Needs RabbitMQ and Redis, as every route test in this module does.
+    #[test]
+    fn an_encrypted_only_channel_takes_a_device_from_a_new_app_only() {
+        crate::util::test::rt()
+            .block_on(an_encrypted_only_channel_takes_a_device_from_a_new_app_only_case())
+    }
+
+    /// Encrypted only, every row of device x level. Without a device the
+    /// join is refused for the device whatever level it names; with one it
+    /// is refused as too old unless it names level 2 or more. The owner is
+    /// bound like anyone. Both refusals are `FailedValidation`, told apart
+    /// by their text. Controls: the gate call deleted (a bare join is
+    /// admitted or told "newer app"); the level rule deleted (a device with
+    /// no level is admitted).
+    async fn an_encrypted_only_channel_takes_a_device_from_a_new_app_only_case() {
+        let harness = TestHarness::new().await;
+        let (server_id, owner_session, member_session, member) = member_room(&harness).await;
+        let device = harness
+            .new_e2ee_device(&member, &member_session.id, OWNER_DEVICE_SEED)
+            .await;
+        let channel = voice_channel_in(
+            &harness,
+            &server_id,
+            voice_settings(Some(v0::VoiceE2eeMode::EncryptedOnly), None),
+            false,
+        )
+        .await;
+
+        for (with_device, level, refused) in [
+            (false, None, Some(VOICE_MODE_DEVICE_REQUIRED)),
+            (false, Some(1), Some(VOICE_MODE_DEVICE_REQUIRED)),
+            (false, Some(2), Some(VOICE_MODE_DEVICE_REQUIRED)),
+            (true, None, Some(VOICE_MODE_APP_TOO_OLD)),
+            (true, Some(0), Some(VOICE_MODE_APP_TOO_OLD)),
+            (true, Some(1), Some(VOICE_MODE_APP_TOO_OLD)),
+            (true, Some(2), None),
+            (true, Some(3), None),
+        ] {
+            let what = format!("device {with_device}, level {level:?}");
+            let body = join_body(with_device.then_some(device.device_id.as_str()), level);
+            let answer = join_with(&harness, &member_session.token, channel.id(), body).await;
+            match refused {
+                Some(error) => assert_refusal(
+                    &answer,
+                    Status::BadRequest,
+                    "FailedValidation",
+                    error,
+                    &what,
+                ),
+                None => assert_admitted(&answer, &what),
+            }
+        }
+
+        // An explicit null is no level, as a missing key is
+        let answer = join_with(
+            &harness,
+            &member_session.token,
+            channel.id(),
+            json!({ "device_id": device.device_id.clone(), "voice_mode_level": null }),
+        )
+        .await;
+        assert_refusal(
+            &answer,
+            Status::BadRequest,
+            "FailedValidation",
+            VOICE_MODE_APP_TOO_OLD,
+            "a device, level null",
+        );
+
+        let answer = join_with(
+            &harness,
+            &owner_session.token,
+            channel.id(),
+            join_body(None, Some(2)),
+        )
+        .await;
+        assert_refusal(
+            &answer,
+            Status::BadRequest,
+            "FailedValidation",
+            VOICE_MODE_DEVICE_REQUIRED,
+            "the owner, bare",
+        );
+    }
+
+    // Needs RabbitMQ and Redis, as every route test in this module does.
+    #[test]
+    fn a_stored_mode_is_obeyed_while_the_mode_switch_is_off() {
+        crate::util::test::rt()
+            .block_on(a_stored_mode_is_obeyed_while_the_mode_switch_is_off_case())
+    }
+
+    /// The kill switch stops new settings only. With
+    /// `features.voice_e2ee_mode` off, a channel that already stores
+    /// Encrypted only still refuses a join with no device and a join with no
+    /// level. Control: the gate or the level rule made to read the switch.
+    async fn a_stored_mode_is_obeyed_while_the_mode_switch_is_off_case() {
+        let harness = TestHarness::new().await;
+        assert!(
+            !revolt_config::config()
+                .await
+                .features
+                .voice_e2ee_mode
+                .enabled,
+            "the fixture: the mode switch is off"
+        );
+        let (server_id, _owner_session, member_session, member) = member_room(&harness).await;
+        let device = harness
+            .new_e2ee_device(&member, &member_session.id, OWNER_DEVICE_SEED)
+            .await;
+        let channel = voice_channel_in(
+            &harness,
+            &server_id,
+            voice_settings(Some(v0::VoiceE2eeMode::EncryptedOnly), None),
+            false,
+        )
+        .await;
+
+        let answer = join_with(&harness, &member_session.token, channel.id(), json!({})).await;
+        assert_refusal(
+            &answer,
+            Status::BadRequest,
+            "FailedValidation",
+            VOICE_MODE_DEVICE_REQUIRED,
+            "no device, no level",
+        );
+
+        let answer = join_with(
+            &harness,
+            &member_session.token,
+            channel.id(),
+            join_body(Some(device.device_id.as_str()), None),
+        )
+        .await;
+        assert_refusal(
+            &answer,
+            Status::BadRequest,
+            "FailedValidation",
+            VOICE_MODE_APP_TOO_OLD,
+            "a device, no level",
+        );
+    }
+
+    // Needs RabbitMQ and Redis, as every route test in this module does.
+    #[test]
+    fn the_reply_names_the_mode_only_where_one_is_stored() {
+        crate::util::test::rt()
+            .block_on(the_reply_names_the_mode_only_where_one_is_stored_case())
+    }
+
+    /// Joins that get their room from the stub. With no mode stored the
+    /// reply is what it always was, a token and a url and no other key; an
+    /// Open channel and an Encrypted-only one name their mode. Controls:
+    /// `reply_mode` answering `Some` for Automatic (a third key appears);
+    /// `e2ee_mode: None` in the reply.
+    async fn the_reply_names_the_mode_only_where_one_is_stored_case() {
+        let stub = SfuStub::start(|_| ()).await;
+        let harness = TestHarness::new().await;
+        let (server_id, _owner_session, member_session, member) = member_room(&harness).await;
+        let device = harness
+            .new_e2ee_device(&member, &member_session.id, OWNER_DEVICE_SEED)
+            .await;
+        let press = |device_id: Option<&str>, level: Option<u32>| {
+            let mut body = join_body(device_id, level);
+            body["node"] = json!(sfu_stub::NODE);
+            body["force_disconnect"] = json!(true);
+            body
+        };
+
+        let plain = voice_channel_in(&harness, &server_id, voice_settings(None, None), false).await;
+        let answer = join_with(
+            &harness,
+            &member_session.token,
+            plain.id(),
+            press(None, None),
+        )
+        .await;
+        assert_eq!(answer.0, Status::Ok, "{}", answer.1);
+        let mut keys: Vec<&str> = answer
+            .1
+            .as_object()
+            .expect("an object")
+            .keys()
+            .map(String::as_str)
+            .collect();
+        keys.sort_unstable();
+        assert_eq!(keys, ["token", "url"], "no mode stored, no new key");
+
+        let open = voice_channel_in(
+            &harness,
+            &server_id,
+            voice_settings(Some(v0::VoiceE2eeMode::Open), None),
+            false,
+        )
+        .await;
+        let answer = join_with(
+            &harness,
+            &member_session.token,
+            open.id(),
+            press(None, None),
+        )
+        .await;
+        assert_eq!(answer.0, Status::Ok, "{}", answer.1);
+        assert_eq!(answer.1["e2ee_mode"], "Open", "{}", answer.1);
+
+        let encrypted = voice_channel_in(
+            &harness,
+            &server_id,
+            voice_settings(Some(v0::VoiceE2eeMode::EncryptedOnly), None),
+            false,
+        )
+        .await;
+        let answer = join_with(
+            &harness,
+            &member_session.token,
+            encrypted.id(),
+            press(Some(device.device_id.as_str()), Some(2)),
+        )
+        .await;
+        assert_eq!(answer.0, Status::Ok, "{}", answer.1);
+        assert_eq!(answer.1["e2ee_mode"], "EncryptedOnly", "{}", answer.1);
+        assert!(
+            stub.seen().iter().any(|path| path == CREATE_ROOM),
+            "the joins got their rooms from the stub: {:?}",
+            stub.seen()
+        );
+
+        for channel in [&plain, &open, &encrypted] {
+            forget_call(
+                &UserVoiceChannel::from_channel(channel),
+                &[member.id.clone()],
+            )
+            .await;
+        }
+    }
+
+    // ---- a mode this build does not know ----------------------------------
+
+    /// Rewrite the stored `channel` so its mode is a string this build does
+    /// not know, and return the channel as this build reads that document.
+    /// The document is read from JSON first, which is the read that must not
+    /// fail. On the reference driver the channel as read replaces the stored
+    /// one (it holds values, not documents). On MongoDB the raw string is
+    /// written into the stored document, so the row really carries
+    /// "SomethingNew", which is checked.
+    async fn store_a_mode_from_a_newer_build(harness: &TestHarness, channel: &Channel) -> Channel {
+        let mut document = serde_json::to_value(channel).expect("the channel as JSON");
+        document["voice"]["e2ee_mode"] = json!("SomethingNew");
+        let read: Channel = serde_json::from_value(document)
+            .expect("a channel with a mode this build does not know still reads");
+        assert_eq!(read.voice_mode(), VoiceE2eeMode::Unknown);
+
+        match &harness.db {
+            Database::Reference(reference) => {
+                reference
+                    .channels
+                    .lock()
+                    .await
+                    .insert(channel.id().to_string(), read.clone());
+            }
+            Database::MongoDb(mongo) => {
+                use revolt_database::mongodb::bson::{doc, Document};
+
+                let result = mongo
+                    .col::<Document>("channels")
+                    .update_one(
+                        doc! { "_id": channel.id() },
+                        doc! { "$set": { "voice.e2ee_mode": "SomethingNew" } },
+                    )
+                    .await
+                    .expect("raw mode");
+                assert_eq!(result.matched_count, 1);
+
+                let raw = mongo
+                    .col::<Document>("channels")
+                    .find_one(doc! { "_id": channel.id() })
+                    .await
+                    .expect("raw read")
+                    .expect("the stored channel");
+                assert_eq!(
+                    raw.get_document("voice")
+                        .expect("voice")
+                        .get_str("e2ee_mode")
+                        .expect("mode"),
+                    "SomethingNew",
+                    "the stored document carries the raw string"
+                );
+            }
+        }
+
+        read
+    }
+
+    // Needs RabbitMQ and Redis, as every route test in this module does.
+    #[test]
+    fn a_channel_with_a_mode_this_build_does_not_know_reads_and_refuses_every_join() {
+        crate::util::test::rt().block_on(
+            a_channel_with_a_mode_this_build_does_not_know_reads_and_refuses_every_join_case(),
+        )
+    }
+
+    /// A channel whose stored mode is a string from a newer build. It still
+    /// loads, alone and with the rest of its server's channels, and the
+    /// fetch route still answers it. Every join is refused with
+    /// `InvalidOperation`: a member with a registered device and level 2, a
+    /// bare join, and the owner. A sibling channel with no mode is joined as
+    /// before, so the refusal is the mode's. Controls: the gate call
+    /// deleted; the unknown mode treated as Encrypted only (the device join
+    /// is admitted).
+    async fn a_channel_with_a_mode_this_build_does_not_know_reads_and_refuses_every_join_case() {
+        let harness = TestHarness::new().await;
+        let (server_id, owner_session, member_session, member) = member_room(&harness).await;
+        let device = harness
+            .new_e2ee_device(&member, &member_session.id, OWNER_DEVICE_SEED)
+            .await;
+        let sibling =
+            voice_channel_in(&harness, &server_id, voice_settings(None, None), false).await;
+        let channel = voice_channel_in(
+            &harness,
+            &server_id,
+            voice_settings(Some(v0::VoiceE2eeMode::EncryptedOnly), None),
+            false,
+        )
+        .await;
+        store_a_mode_from_a_newer_build(&harness, &channel).await;
+
+        // (1) the channel still loads, by itself and with its server
+        let fetched = harness
+            .db
+            .fetch_channel(channel.id())
+            .await
+            .expect("the channel still reads");
+        assert_eq!(fetched.voice_mode(), VoiceE2eeMode::Unknown);
+        assert!(fetched.voice().is_some(), "it is still a voice channel");
+        let server = harness.db.fetch_server(&server_id).await.expect("server");
+        assert!(
+            server.channels.iter().any(|id| id == channel.id()),
+            "the fixture: the server lists the channel"
+        );
+        let loaded = harness
+            .db
+            .fetch_channels(&server.channels)
+            .await
+            .expect("the server's channels still load");
+        assert!(
+            loaded.iter().any(|loaded| loaded.id() == channel.id())
+                && loaded.iter().any(|loaded| loaded.id() == sibling.id()),
+            "the load returns the channel and its sibling"
+        );
+        let (status, body) = request(
+            &harness,
+            Method::Get,
+            format!("/channels/{}", channel.id()),
+            &member_session.token,
+            None,
+        )
+        .await;
+        assert_eq!(status, Status::Ok, "{}", body);
+        assert_eq!(body["_id"], channel.id(), "{}", body);
+
+        // (2) a device and a new app are refused
+        let answer = join_with(
+            &harness,
+            &member_session.token,
+            channel.id(),
+            join_body(Some(device.device_id.as_str()), Some(2)),
+        )
+        .await;
+        assert_refusal(
+            &answer,
+            Status::BadRequest,
+            "InvalidOperation",
+            "",
+            "a device, level 2",
+        );
+
+        // (3) and so is a bare join, the owner's included
+        for (token, who) in [
+            (&member_session.token, "a member"),
+            (&owner_session.token, "the owner"),
+        ] {
+            for body in [json!({}), join_body(None, Some(2))] {
+                let answer = join_with(&harness, token, channel.id(), body).await;
+                assert_refusal(
+                    &answer,
+                    Status::BadRequest,
+                    "InvalidOperation",
+                    "",
+                    &format!("{who}, bare"),
+                );
+            }
+        }
+
+        let answer = join_with(&harness, &member_session.token, sibling.id(), json!({})).await;
+        assert_admitted(&answer, "the sibling with no mode");
+    }
+
+    // ---- guests ------------------------------------------------------------
+
+    /// Guest access on, and a server with an owner, a member and a live
+    /// guest. One config overwrite, so one of these per process.
+    async fn guest_voice_room() -> (TestHarness, GuestRoom) {
+        guests_on().await;
+        let harness = TestHarness::new().await;
+        let room = guest_room(&harness).await;
+        (harness, room)
+    }
+
+    /// The guest of `room` joins a channel of its server that takes guests:
+    /// the control every refusal below starts from.
+    async fn assert_guest_gets_into_a_guest_channel(harness: &TestHarness, room: &GuestRoom) {
+        let good = voice_channel_in(harness, &room.server.id, open_to_guests(), false).await;
+        let answer = join_with(harness, &room.guest_token, good.id(), json!({})).await;
+        assert_admitted(&answer, "the control: a guest channel");
+    }
+
+    // Needs RabbitMQ and Redis, as every route test in this module does.
+    #[test]
+    fn a_guest_joins_an_open_channel_that_takes_guests_and_gets_its_room() {
+        crate::util::test::rt()
+            .block_on(a_guest_joins_an_open_channel_that_takes_guests_and_gets_its_room_case())
+    }
+
+    /// The whole way in, through the real guard, with guest access on: a
+    /// live guest's own session token joins an Open channel with "Guests can
+    /// join" on, gets its room from the stub and a token, is told the mode,
+    /// and is recorded on a bare seat. The people it named to be told about
+    /// the call are not stored. Controls: the route taking `User` and
+    /// `Session` again (403 `GuestNotAllowed`); `&& !user.is_guest()`
+    /// dropped (the names are stored).
+    async fn a_guest_joins_an_open_channel_that_takes_guests_and_gets_its_room_case() {
+        use revolt_database::voice::{
+            get_call_notification_recipients, get_voice_participant_session_seat, SeatKind,
+        };
+
+        let stub = SfuStub::start(|settings| {
+            let guests = &mut settings.features.guests;
+            guests.enabled = true;
+            guests.require_captcha = false;
+            guests.per_ip_hour = GUEST_TEST_ROOMY_CAP;
+            guests.site_hour = GUEST_TEST_ROOMY_CAP;
+            guests.site_day = GUEST_TEST_ROOMY_CAP;
+            guests.per_server_alive = GUEST_TEST_ROOMY_CAP;
+        })
+        .await;
+        let harness = TestHarness::new().await;
+        let room = guest_room(&harness).await;
+        assert!(room.guest.is_guest(), "the fixture: a guest");
+        let channel = voice_channel_in(&harness, &room.server.id, open_to_guests(), false).await;
+
+        let answer = join_with(
+            &harness,
+            &room.guest_token,
+            channel.id(),
+            json!({
+                "node": sfu_stub::NODE,
+                "force_disconnect": true,
+                "recipients": [room.member.id.clone()],
+            }),
+        )
+        .await;
+        assert_eq!(answer.0, Status::Ok, "{}", answer.1);
+        assert!(answer.1["token"].is_string(), "{}", answer.1);
+        assert_eq!(answer.1["e2ee_mode"], "Open", "{}", answer.1);
+        assert_eq!(stub.seen(), [CREATE_ROOM], "the guest gets its room");
+
+        let seat = get_voice_participant_session_seat(channel.id(), &room.guest.id)
+            .await
+            .expect("record read")
+            .expect("the join records its session");
+        assert_eq!(seat.1, SeatKind::Bare, "a guest sits on a bare seat");
+        assert_eq!(
+            get_call_notification_recipients(channel.id(), &room.guest.id)
+                .await
+                .expect("recipients read"),
+            None,
+            "a guest names nobody to be told about a call"
+        );
+
+        forget_call(
+            &UserVoiceChannel::from_channel(&channel),
+            &[room.guest.id.clone()],
+        )
+        .await;
+    }
+
+    // Needs RabbitMQ and Redis, as every route test in this module does.
+    #[test]
+    fn a_member_is_not_touched_by_the_guest_settings() {
+        crate::util::test::rt().block_on(a_member_is_not_touched_by_the_guest_settings_case())
+    }
+
+    /// In a server with a guest in it, a member and the owner join an Open
+    /// channel whether "Guests can join" is on or off, a channel with no
+    /// mode, and all of them again once the server stops taking guests.
+    /// Control: the guest rule applied to everybody (`is_guest` forced
+    /// true in the gate).
+    async fn a_member_is_not_touched_by_the_guest_settings_case() {
+        use revolt_database::PartialServer;
+
+        let (harness, room) = guest_voice_room().await;
+        let mut channels = Vec::new();
+        for voice in [
+            voice_settings(None, None),
+            voice_settings(Some(v0::VoiceE2eeMode::Open), None),
+            open_to_guests(),
+        ] {
+            channels.push(voice_channel_in(&harness, &room.server.id, voice, false).await);
+        }
+
+        for server_takes_guests in [true, false] {
+            if !server_takes_guests {
+                harness
+                    .db
+                    .update_server(
+                        &room.server.id,
+                        &PartialServer {
+                            allow_guests: Some(false),
+                            ..Default::default()
+                        },
+                        vec![],
+                    )
+                    .await
+                    .expect("guests off");
+            }
+            for channel in &channels {
+                for (token, who) in [(&room.member_token, "member"), (&room.owner_token, "owner")] {
+                    let answer = join_with(&harness, token, channel.id(), json!({})).await;
+                    assert_admitted(
+                        &answer,
+                        &format!("{who}, server takes guests: {server_takes_guests}"),
+                    );
+                }
+            }
+        }
+    }
+
+    // Needs RabbitMQ and Redis, as every route test in this module does.
+    #[test]
+    fn a_guest_is_refused_an_encrypted_only_channel() {
+        crate::util::test::rt().block_on(a_guest_is_refused_an_encrypted_only_channel_case())
+    }
+
+    /// Fails if a guest gets into an Encrypted-only channel, or is refused
+    /// with anything but `GuestCallEncrypted`.
+    async fn a_guest_is_refused_an_encrypted_only_channel_case() {
+        let (harness, room) = guest_voice_room().await;
+        assert_guest_gets_into_a_guest_channel(&harness, &room).await;
+
+        let channel = voice_channel_in(
+            &harness,
+            &room.server.id,
+            voice_settings(Some(v0::VoiceE2eeMode::EncryptedOnly), None),
+            false,
+        )
+        .await;
+        for body in [json!({}), join_body(None, Some(2))] {
+            let answer = join_with(&harness, &room.guest_token, channel.id(), body).await;
+            assert_refusal(
+                &answer,
+                Status::Forbidden,
+                "GuestCallEncrypted",
+                "",
+                "Encrypted only",
+            );
+        }
+    }
+
+    // Needs RabbitMQ and Redis, as every route test in this module does.
+    #[test]
+    fn a_guest_is_refused_a_channel_with_no_mode() {
+        crate::util::test::rt().block_on(a_guest_is_refused_a_channel_with_no_mode_case())
+    }
+
+    /// Automatic, stored or not: calls there may be encrypted, so a guest
+    /// is refused with `GuestCallEncrypted`. This is every voice channel
+    /// that exists today. Control: the gate call deleted (the guest holds
+    /// Connect in the calculation and gets in).
+    async fn a_guest_is_refused_a_channel_with_no_mode_case() {
+        let (harness, room) = guest_voice_room().await;
+        assert_guest_gets_into_a_guest_channel(&harness, &room).await;
+
+        for voice in [
+            voice_settings(None, None),
+            voice_settings(Some(v0::VoiceE2eeMode::Automatic), None),
+            // The guest setting alone, with no Open beside it, opens nothing
+            voice_settings(None, Some(true)),
+        ] {
+            let channel = voice_channel_in(&harness, &room.server.id, voice, false).await;
+            let answer = join_with(&harness, &room.guest_token, channel.id(), json!({})).await;
+            assert_refusal(
+                &answer,
+                Status::Forbidden,
+                "GuestCallEncrypted",
+                "",
+                "Automatic",
+            );
+        }
+    }
+
+    // Needs RabbitMQ and Redis, as every route test in this module does.
+    #[test]
+    fn a_guest_is_refused_an_open_channel_without_the_guest_setting() {
+        crate::util::test::rt()
+            .block_on(a_guest_is_refused_an_open_channel_without_the_guest_setting_case())
+    }
+
+    /// Open, with "Guests can join" unset and with it stored as false:
+    /// `GuestNotAllowed`.
+    async fn a_guest_is_refused_an_open_channel_without_the_guest_setting_case() {
+        let (harness, room) = guest_voice_room().await;
+        assert_guest_gets_into_a_guest_channel(&harness, &room).await;
+
+        for allow_guests in [None, Some(false)] {
+            let channel = voice_channel_in(
+                &harness,
+                &room.server.id,
+                voice_settings(Some(v0::VoiceE2eeMode::Open), allow_guests),
+                false,
+            )
+            .await;
+            let answer = join_with(&harness, &room.guest_token, channel.id(), json!({})).await;
+            assert_refusal(
+                &answer,
+                Status::Forbidden,
+                "GuestNotAllowed",
+                "",
+                &format!("Open, guests {allow_guests:?}"),
+            );
+        }
+    }
+
+    // Needs RabbitMQ and Redis, as every route test in this module does.
+    #[test]
+    fn a_guest_is_refused_once_an_open_call_group_exists() {
+        crate::util::test::rt().block_on(a_guest_is_refused_once_an_open_call_group_exists_case())
+    }
+
+    /// An Open channel that takes guests but has an open call group (left
+    /// by a create that raced the mode change): the call may be encrypted,
+    /// so the guest is refused with `GuestCallEncrypted`.
+    async fn a_guest_is_refused_once_an_open_call_group_exists_case() {
+        let (harness, room) = guest_voice_room().await;
+        let channel = voice_channel_in(&harness, &room.server.id, open_to_guests(), false).await;
+        let answer = join_with(&harness, &room.guest_token, channel.id(), json!({})).await;
+        assert_admitted(&answer, "the control: no call group yet");
+
+        let creator = MlsMemberDevice {
+            user_id: room.member.id.clone(),
+            device_id: "cc".repeat(16),
+        };
+        let outcome = harness
+            .db
+            .create_mls_group(
+                &MlsGroup {
+                    id: "33".repeat(32),
+                    channel_id: channel.id().to_string(),
+                    open: true,
+                    created_by: creator.clone(),
+                    created_at: Timestamp::now_utc(),
+                    current_epoch: 1,
+                    members: vec![creator],
+                    closed_at: None,
+                    superseded_by: None,
+                    kind: revolt_database::MlsGroupKind::Call,
+                    generation: None,
+                    seat_list_ad_sha256: None,
+                    pending_removals: vec![],
+                    member_added: vec![],
+                    pending_device_removals: vec![],
+                    signer_lost: None,
+                    rejoin_readd: vec![],
+                    history_visible_at_create: None,
+                },
+                None,
+            )
+            .await
+            .expect("group seed");
+        assert!(matches!(outcome, MlsGroupCreateOutcome::Created));
+
+        let answer = join_with(&harness, &room.guest_token, channel.id(), json!({})).await;
+        assert_refusal(
+            &answer,
+            Status::Forbidden,
+            "GuestCallEncrypted",
+            "",
+            "an open call group",
+        );
+    }
+
+    // Needs RabbitMQ and Redis, as every route test in this module does.
+    #[test]
+    fn a_guest_that_names_a_device_is_refused() {
+        crate::util::test::rt().block_on(a_guest_that_names_a_device_is_refused_case())
+    }
+
+    /// A guest has no encryption device. One it names is not registered, so
+    /// the device check answers first, in a channel it could otherwise join.
+    async fn a_guest_that_names_a_device_is_refused_case() {
+        let (harness, room) = guest_voice_room().await;
+        let channel = voice_channel_in(&harness, &room.server.id, open_to_guests(), false).await;
+        let answer = join_with(&harness, &room.guest_token, channel.id(), json!({})).await;
+        assert_admitted(&answer, "the control: no device named");
+
+        let named = "ab".repeat(16);
+        let answer = join_with(
+            &harness,
+            &room.guest_token,
+            channel.id(),
+            join_body(Some(named.as_str()), None),
+        )
+        .await;
+        assert_refusal(
+            &answer,
+            Status::BadRequest,
+            "FailedValidation",
+            "joining device is not registered",
+            "a guest naming a device",
+        );
+    }
+
+    // Needs RabbitMQ and Redis, as every route test in this module does.
+    #[test]
+    fn a_guest_is_refused_a_direct_message_call() {
+        crate::util::test::rt().block_on(a_guest_is_refused_a_direct_message_call_case())
+    }
+
+    /// No guest is ever made a recipient of a direct message, so one is
+    /// stored by hand. The guest holds nothing there: the permission check
+    /// refuses it, before the voice shape is read.
+    async fn a_guest_is_refused_a_direct_message_call_case() {
+        let (harness, room) = guest_voice_room().await;
+        assert_guest_gets_into_a_guest_channel(&harness, &room).await;
+
+        let id = ulid::Ulid::new().to_string();
+        let direct: Channel = serde_json::from_value(json!({
+            "channel_type": "DirectMessage",
+            "_id": id.clone(),
+            "active": true,
+            "recipients": [room.guest.id.clone(), room.member.id.clone()],
+        }))
+        .expect("a direct message");
+        harness
+            .db
+            .insert_channel(&direct)
+            .await
+            .expect("stored by hand");
+
+        let answer = join_with(&harness, &room.guest_token, &id, json!({})).await;
+        assert_refusal(
+            &answer,
+            Status::Forbidden,
+            "MissingPermission",
+            "",
+            "a direct message",
+        );
+    }
+
+    // Needs RabbitMQ and Redis, as every route test in this module does.
+    #[test]
+    fn a_guest_is_refused_a_group_call() {
+        crate::util::test::rt().block_on(a_guest_is_refused_a_group_call_case())
+    }
+
+    /// As for a direct message: a group with the guest in it, stored by
+    /// hand because nothing adds a guest to one.
+    async fn a_guest_is_refused_a_group_call_case() {
+        let (harness, room) = guest_voice_room().await;
+        assert_guest_gets_into_a_guest_channel(&harness, &room).await;
+
+        let id = ulid::Ulid::new().to_string();
+        let group: Channel = serde_json::from_value(json!({
+            "channel_type": "Group",
+            "_id": id.clone(),
+            "name": "Group",
+            "owner": room.member.id.clone(),
+            "recipients": [room.member.id.clone(), room.guest.id.clone()],
+        }))
+        .expect("a group");
+        harness
+            .db
+            .insert_channel(&group)
+            .await
+            .expect("stored by hand");
+
+        let answer = join_with(&harness, &room.guest_token, &id, json!({})).await;
+        assert_refusal(
+            &answer,
+            Status::Forbidden,
+            "MissingPermission",
+            "",
+            "a group",
+        );
+    }
+
+    // Needs RabbitMQ and Redis, as every route test in this module does.
+    #[test]
+    fn a_guest_is_refused_in_a_server_that_stopped_taking_guests() {
+        crate::util::test::rt()
+            .block_on(a_guest_is_refused_in_a_server_that_stopped_taking_guests_case())
+    }
+
+    /// The server's own switch turned off in its row (the edit route also
+    /// removes the guests; this is the guest that is still there). The
+    /// guest holds nothing in the server, so the permission check refuses a
+    /// channel it could join a moment before.
+    async fn a_guest_is_refused_in_a_server_that_stopped_taking_guests_case() {
+        use revolt_database::PartialServer;
+
+        let (harness, room) = guest_voice_room().await;
+        let channel = voice_channel_in(&harness, &room.server.id, open_to_guests(), false).await;
+        let answer = join_with(&harness, &room.guest_token, channel.id(), json!({})).await;
+        assert_admitted(&answer, "the control: the server takes guests");
+
+        harness
+            .db
+            .update_server(
+                &room.server.id,
+                &PartialServer {
+                    allow_guests: Some(false),
+                    ..Default::default()
+                },
+                vec![],
+            )
+            .await
+            .expect("guests off");
+
+        let answer = join_with(&harness, &room.guest_token, channel.id(), json!({})).await;
+        assert_refusal(
+            &answer,
+            Status::Forbidden,
+            "MissingPermission",
+            "",
+            "a server that takes no guests",
+        );
+    }
+
+    // Needs RabbitMQ and Redis, as every route test in this module does.
+    #[test]
+    fn a_guest_is_refused_a_mature_channel() {
+        crate::util::test::rt().block_on(a_guest_is_refused_a_mature_channel_case())
+    }
+
+    /// A mature channel that is otherwise set up for guests. A guest holds
+    /// nothing in a mature channel, so the permission check refuses.
+    async fn a_guest_is_refused_a_mature_channel_case() {
+        let (harness, room) = guest_voice_room().await;
+        assert_guest_gets_into_a_guest_channel(&harness, &room).await;
+
+        let channel = voice_channel_in(&harness, &room.server.id, open_to_guests(), true).await;
+        let answer = join_with(&harness, &room.guest_token, channel.id(), json!({})).await;
+        assert_refusal(
+            &answer,
+            Status::Forbidden,
+            "MissingPermission",
+            "",
+            "a mature channel",
+        );
+    }
+
+    // Needs RabbitMQ and Redis, as every route test in this module does.
+    #[test]
+    fn a_guest_is_refused_a_protected_channel() {
+        crate::util::test::rt().block_on(a_guest_is_refused_a_protected_channel_case())
+    }
+
+    /// A channel set up for guests and then marked protected by hand (no
+    /// route leaves a protected channel with voice). The guest could join
+    /// it before the mark and holds nothing in it after.
+    async fn a_guest_is_refused_a_protected_channel_case() {
+        let (harness, room) = guest_voice_room().await;
+        let channel = voice_channel_in(&harness, &room.server.id, open_to_guests(), false).await;
+        let answer = join_with(&harness, &room.guest_token, channel.id(), json!({})).await;
+        assert_admitted(&answer, "the control: not protected yet");
+
+        protect_raw(&harness.db, channel.id()).await;
+
+        let answer = join_with(&harness, &room.guest_token, channel.id(), json!({})).await;
+        assert_refusal(
+            &answer,
+            Status::Forbidden,
+            "MissingPermission",
+            "",
+            "a protected channel",
+        );
+    }
+
+    // Needs RabbitMQ and Redis, as every route test in this module does.
+    #[test]
+    fn the_gate_refuses_a_guest_in_the_welcome_server_and_with_guest_access_off() {
+        crate::util::test::rt().block_on(
+            the_gate_refuses_a_guest_in_the_welcome_server_and_with_guest_access_off_case(),
+        )
+    }
+
+    /// No fixture can put a guest in the Welcome server (every way in
+    /// refuses), and with guest access off the guard answers before the
+    /// route. So the gate the route calls is asked directly, about a guest
+    /// and a channel the route admits: with the guest's own server named as
+    /// the Welcome server, and with guest access off, it refuses, and the
+    /// refusal is the `GuestNotAllowed` the route would answer. With
+    /// neither it admits, so the two refusals are those rules'.
+    async fn the_gate_refuses_a_guest_in_the_welcome_server_and_with_guest_access_off_case() {
+        use revolt_database::{
+            voice::{voice_mode_gate_with, voice_mode_refusal_error},
+            VoiceModeRefusal,
+        };
+        use revolt_result::ErrorType;
+
+        let (harness, room) = guest_voice_room().await;
+        let channel = voice_channel_in(&harness, &room.server.id, open_to_guests(), false).await;
+        let answer = join_with(&harness, &room.guest_token, channel.id(), json!({})).await;
+        assert_admitted(&answer, "the control: the route admits this guest here");
+
+        let guest = harness
+            .db
+            .fetch_user(&room.guest.id)
+            .await
+            .expect("the guest");
+
+        assert_eq!(
+            voice_mode_gate_with(&harness.db, &guest, &channel, VoiceSeat::Bare, true, None)
+                .await
+                .expect("gate read"),
+            Ok(()),
+            "the control: no Welcome server, guest access on"
+        );
+
+        for (guests_enabled, welcome, what) in [
+            (true, Some(room.server.id.as_str()), "the Welcome server"),
+            (false, None, "guest access off"),
+        ] {
+            let refused = voice_mode_gate_with(
+                &harness.db,
+                &guest,
+                &channel,
+                VoiceSeat::Bare,
+                guests_enabled,
+                welcome,
+            )
+            .await
+            .expect("gate read")
+            .expect_err(what);
+            assert_eq!(refused, VoiceModeRefusal::GuestsOffHere, "{}", what);
+            assert!(
+                matches!(
+                    voice_mode_refusal_error(refused).error_type,
+                    ErrorType::GuestNotAllowed
+                ),
+                "{}",
+                what
+            );
+        }
+    }
+
+    // Needs RabbitMQ and Redis, as every route test in this module does.
+    #[test]
+    fn a_guest_session_is_refused_while_guest_access_is_off() {
+        crate::util::test::rt()
+            .block_on(a_guest_session_is_refused_while_guest_access_is_off_case())
+    }
+
+    /// The shipped config: guest access off. A guest stored by hand (nothing
+    /// makes one then) is refused by the guard with `GuestsDisabled`,
+    /// whatever the channel is set to.
+    async fn a_guest_session_is_refused_while_guest_access_is_off_case() {
+        use revolt_database::{Account, GuestInfo, PartialUser};
+
+        let harness = TestHarness::new().await;
+        assert!(
+            !revolt_config::config().await.features.guests.enabled,
+            "the fixture: guest access is off"
+        );
+        let (server_id, _owner_session, _member_session, _member) = member_room(&harness).await;
+        let channel = voice_channel_in(&harness, &server_id, open_to_guests(), false).await;
+
+        let account = Account::new_guest().expect("`Account`");
+        harness.db.save_account(&account).await.expect("`Account`");
+        let user = User::create(
+            &harness.db,
+            format!("guest_{}", &TestHarness::rand_string()[..6]),
+            Some(account.id.clone()),
+            Some(PartialUser {
+                guest: Some(GuestInfo {
+                    expires_at: Timestamp::now_utc()
+                        .checked_add(iso8601_timestamp::Duration::days(1))
+                        .expect("a timestamp"),
+                    server: server_id.clone(),
+                    upgrading: None,
+                }),
+                ..Default::default()
+            }),
+        )
+        .await
+        .expect("`User`");
+        let session = Session {
+            id: ulid::Ulid::new().to_string(),
+            user_id: user.id.clone(),
+            token: format!(
+                "{}{}{}",
+                TestHarness::rand_string(),
+                TestHarness::rand_string(),
+                TestHarness::rand_string()
+            ),
+            name: "Guest".to_string(),
+            last_seen: Timestamp::now_utc(),
+            origin: None,
+            subscription: None,
+            guest: true,
+        };
+        harness.db.save_session(&session).await.expect("`Session`");
+
+        let answer = join_with(&harness, &session.token, channel.id(), json!({})).await;
+        assert_refusal(
+            &answer,
+            Status::Forbidden,
+            "GuestsDisabled",
+            "",
+            "guest access off",
+        );
+    }
+
+    // Needs RabbitMQ and Redis, as every route test in this module does.
+    #[test]
+    fn a_guest_whose_time_is_up_is_signed_out() {
+        crate::util::test::rt().block_on(a_guest_whose_time_is_up_is_signed_out_case())
+    }
+
+    /// An expired guest gets 401 from the guard, in a channel a live guest
+    /// of the same server joins.
+    async fn a_guest_whose_time_is_up_is_signed_out_case() {
+        let (harness, room) = guest_voice_room().await;
+        let channel = voice_channel_in(&harness, &room.server.id, open_to_guests(), false).await;
+        let answer = join_with(&harness, &room.guest_token, channel.id(), json!({})).await;
+        assert_admitted(&answer, "the control: a live guest");
+
+        let past = Timestamp::now_utc()
+            .checked_sub(iso8601_timestamp::Duration::days(1))
+            .expect("a timestamp");
+        let (expired, expired_session) =
+            new_guest_expiring(&harness.db, &room.server, past).await;
+        assert!(expired.guest_expired(), "the fixture: out of time");
+
+        let answer = join_with(&harness, &expired_session.token, channel.id(), json!({})).await;
+        assert_eq!(answer.0, Status::Unauthorized, "{}", answer.1);
+    }
+
+    // Needs RabbitMQ and Redis, as every route test in this module does.
+    #[test]
+    fn a_guest_that_is_being_removed_joins_no_call() {
+        crate::util::test::rt().block_on(a_guest_that_is_being_removed_joins_no_call_case())
+    }
+
+    /// A removal claims the guest and ends its time in the same write, so
+    /// the guard signs it out (401). The guard does not look at the claim
+    /// itself, so the route does: a claimed guest that has time left again
+    /// (set by hand, as a write racing the claim would leave it) is refused
+    /// with `GuestNotAllowed`, in a channel it joined before the claim.
+    /// Control: `user.guest_purge.is_some()` dropped from
+    /// `guest_is_leaving` (the second join is admitted).
+    async fn a_guest_that_is_being_removed_joins_no_call_case() {
+        use revolt_database::PartialUser;
+
+        let (harness, room) = guest_voice_room().await;
+        let channel = voice_channel_in(&harness, &room.server.id, open_to_guests(), false).await;
+        let answer = join_with(&harness, &room.guest_token, channel.id(), json!({})).await;
+        assert_admitted(&answer, "the control: before the removal");
+
+        let claimed = harness
+            .db
+            .claim_guest_purge(
+                &room.guest.id,
+                None,
+                Timestamp::now_utc(),
+                "kicked",
+                None,
+            )
+            .await
+            .expect("claim")
+            .expect("the control: the removal claimed the guest");
+
+        let answer = join_with(&harness, &room.guest_token, channel.id(), json!({})).await;
+        assert_eq!(
+            answer.0,
+            Status::Unauthorized,
+            "claimed and out of time: {}",
+            answer.1
+        );
+
+        let mut details = claimed.guest.clone().expect("still a guest");
+        details.expires_at = Timestamp::now_utc()
+            .checked_add(iso8601_timestamp::Duration::days(1))
+            .expect("a timestamp");
+        harness
+            .db
+            .update_user(
+                &room.guest.id,
+                &PartialUser {
+                    guest: Some(details),
+                    ..Default::default()
+                },
+                vec![],
+            )
+            .await
+            .expect("time left again");
+        let stored = harness
+            .db
+            .fetch_user(&room.guest.id)
+            .await
+            .expect("the guest");
+        assert!(
+            stored.guest_purge.is_some() && !stored.guest_expired(),
+            "the fixture: claimed, with time left"
+        );
+
+        let answer = join_with(&harness, &room.guest_token, channel.id(), json!({})).await;
+        assert_refusal(
+            &answer,
+            Status::Forbidden,
+            "GuestNotAllowed",
+            "",
+            "claimed, with time left",
+        );
+    }
+
+    // Needs RabbitMQ and Redis, as every route test in this module does.
+    #[test]
+    fn a_guest_that_is_becoming_an_account_joins_no_call() {
+        crate::util::test::rt()
+            .block_on(a_guest_that_is_becoming_an_account_joins_no_call_case())
+    }
+
+    /// A guest marked as being turned into a full account is still a guest
+    /// to the guard. The route refuses it with `GuestNotAllowed`, in a
+    /// channel it joined before the mark. Control: `user.guest_upgrading()`
+    /// dropped from `guest_is_leaving`.
+    async fn a_guest_that_is_becoming_an_account_joins_no_call_case() {
+        use revolt_database::PartialUser;
+
+        let (harness, room) = guest_voice_room().await;
+        let channel = voice_channel_in(&harness, &room.server.id, open_to_guests(), false).await;
+        let answer = join_with(&harness, &room.guest_token, channel.id(), json!({})).await;
+        assert_admitted(&answer, "the control: before the mark");
+
+        let mut details = room.guest.guest.clone().expect("a guest");
+        details.upgrading = Some(Timestamp::now_utc());
+        harness
+            .db
+            .update_user(
+                &room.guest.id,
+                &PartialUser {
+                    guest: Some(details),
+                    ..Default::default()
+                },
+                vec![],
+            )
+            .await
+            .expect("the mark");
+        let stored = harness
+            .db
+            .fetch_user(&room.guest.id)
+            .await
+            .expect("the guest");
+        assert!(
+            stored.guest_upgrading() && !stored.guest_expired(),
+            "the fixture: marked, with time left"
+        );
+
+        let answer = join_with(&harness, &room.guest_token, channel.id(), json!({})).await;
+        assert_refusal(
+            &answer,
+            Status::Forbidden,
+            "GuestNotAllowed",
+            "",
+            "being turned into an account",
+        );
     }
 }

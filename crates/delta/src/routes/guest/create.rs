@@ -333,8 +333,8 @@ mod tests {
     };
     use crate::util::guest::{self, CounterPeriod};
     use crate::util::test::{
-        guests_on, guests_on_with, new_guest, rt, without_comments, without_whitespace,
-        TestHarness, GUEST_TEST_ROOMY_CAP,
+        guests_and_voice_mode_on, guests_and_voice_mode_on_with, guests_on, guests_on_with,
+        new_guest, rt, without_comments, without_whitespace, TestHarness, GUEST_TEST_ROOMY_CAP,
     };
 
     const CREATE: &str = "/auth/guest";
@@ -721,6 +721,8 @@ mod tests {
         assert_eq!(token.len(), 64);
         let parsed: v0::ResponseCreateGuest =
             serde_json::from_value(answer.clone()).expect("`ResponseCreateGuest`");
+        // No voice channel: the invite's channel is a text channel and the
+        // server names none
         assert_eq!(parsed.landing.voice_channel, None);
 
         assert_eq!(rows(&harness, &server.id).await, one_more(&before));
@@ -797,6 +799,287 @@ mod tests {
             matches!(&first.system, Some(v0::SystemMessage::UserJoined { id }) if id == &ordinary.id),
             "the first notice in the channel is {:?}",
             first.system
+        );
+    }
+
+    /// Voice settings of a channel that takes guests in its calls: Open,
+    /// with the channel's own guest setting on
+    fn guest_voice() -> v0::VoiceInformation {
+        v0::VoiceInformation {
+            max_users: None,
+            disabled: false,
+            e2ee_mode: Some(v0::VoiceE2eeMode::Open),
+            allow_guests: Some(true),
+        }
+    }
+
+    /// A new voice channel of the server with these settings, stored as
+    /// given (the model checks nothing), and the code of an invite to it.
+    /// Made from the stored server, so its channel list is never written
+    /// from a stale copy.
+    async fn voice_channel_and_invite(
+        harness: &TestHarness,
+        owner: &User,
+        server_id: &str,
+        mature: bool,
+        voice: v0::VoiceInformation,
+    ) -> (Channel, String) {
+        let mut server = harness.db.fetch_server(server_id).await.expect("`Server`");
+        let channel = Channel::create_server_channel(
+            &harness.db,
+            &mut server,
+            v0::DataCreateServerChannel {
+                channel_type: v0::LegacyServerChannelType::Voice,
+                name: "Voice".to_string(),
+                nsfw: Some(mature),
+                voice: Some(voice),
+                ..Default::default()
+            },
+            true,
+        )
+        .await
+        .expect("`Channel`");
+        let code = invite_to(harness, owner, &channel).await;
+
+        (channel, code)
+    }
+
+    /// Write the server's guest voice channel on the stored row, with no
+    /// event and no validation
+    async fn send_guests_to(harness: &TestHarness, server_id: &str, channel_id: &str) {
+        harness
+            .db
+            .update_server(
+                server_id,
+                &PartialServer {
+                    guest_voice_channel: Some(channel_id.to_string()),
+                    ..Default::default()
+                },
+                vec![],
+            )
+            .await
+            .expect("the server row");
+    }
+
+    /// The landing a guest made through `code` is given
+    async fn landing_through(harness: &TestHarness, code: &str) -> Value {
+        let (status, answer) = post(harness, body(code)).await;
+        assert_eq!(status, Status::Ok, "{}", answer);
+
+        answer["landing"].clone()
+    }
+
+    #[test]
+    fn a_guest_lands_in_a_voice_channel_that_takes_guests() {
+        rt().block_on(a_guest_lands_in_a_voice_channel_that_takes_guests_case())
+    }
+
+    /// Guest access and the voice channel mode feature both on.
+    ///
+    /// Fails if: a guest that comes in through an invite to an Open voice
+    /// channel with guests on is not taken into it; the channel the server
+    /// names is not used for an invite to a text channel; a voice channel is
+    /// named when the invite's is a text channel and the server names none;
+    /// or one is named for a channel with any one condition flipped (not
+    /// Open, guest setting unset or off, calling off, mature, protected),
+    /// that channel being both the invite's and the one the server names.
+    async fn a_guest_lands_in_a_voice_channel_that_takes_guests_case() {
+        guests_and_voice_mode_on().await;
+        let harness = TestHarness::new().await;
+
+        let (owner, server, text, text_code) = guest_server(&harness).await;
+        let (voice, voice_code) =
+            voice_channel_and_invite(&harness, &owner, &server.id, false, guest_voice()).await;
+
+        // Through an invite to the voice channel
+        assert_eq!(
+            landing_through(&harness, &voice_code).await,
+            json!({ "server": server.id, "channel": voice.id(), "voice_channel": voice.id() })
+        );
+
+        // Through an invite to a text channel, the server naming none
+        assert_eq!(
+            landing_through(&harness, &text_code).await,
+            json!({ "server": server.id, "channel": text.id() })
+        );
+
+        // The server names the voice channel
+        send_guests_to(&harness, &server.id, voice.id()).await;
+        assert_eq!(
+            landing_through(&harness, &text_code).await,
+            json!({ "server": server.id, "channel": text.id(), "voice_channel": voice.id() })
+        );
+
+        // One condition flipped at a time
+        let settings = |e2ee_mode, allow_guests| v0::VoiceInformation {
+            max_users: None,
+            disabled: false,
+            e2ee_mode,
+            allow_guests,
+        };
+        let rows = [
+            ("no mode", false, settings(None, Some(true))),
+            (
+                "Encrypted only",
+                false,
+                settings(Some(v0::VoiceE2eeMode::EncryptedOnly), Some(true)),
+            ),
+            (
+                "guests unset",
+                false,
+                settings(Some(v0::VoiceE2eeMode::Open), None),
+            ),
+            (
+                "guests off",
+                false,
+                settings(Some(v0::VoiceE2eeMode::Open), Some(false)),
+            ),
+            (
+                "calling off",
+                false,
+                v0::VoiceInformation {
+                    disabled: true,
+                    ..guest_voice()
+                },
+            ),
+            ("mature channel", true, guest_voice()),
+        ];
+        for (row, mature, voice_settings) in rows {
+            let (flipped, code) =
+                voice_channel_and_invite(&harness, &owner, &server.id, mature, voice_settings)
+                    .await;
+            send_guests_to(&harness, &server.id, flipped.id()).await;
+
+            let landing = landing_through(&harness, &code).await;
+            assert_eq!(landing["server"], server.id.as_str(), "{}", row);
+            assert_eq!(landing.get("voice_channel"), None, "{}: {}", row, landing);
+        }
+
+        // A protected channel. No route makes one with voice settings, so
+        // the row is written by hand: a copy of the good channel under a
+        // new id, marked protected
+        let mut protected = voice.clone();
+        if let Channel::TextChannel {
+            id,
+            protected: mark,
+            ..
+        } = &mut protected
+        {
+            *id = Ulid::new().to_string();
+            *mark = true;
+        }
+        harness
+            .db
+            .insert_channel(&protected)
+            .await
+            .expect("`Channel`");
+        assert!(protected.is_protected(), "the fixture: a protected channel");
+        let code = invite_to(&harness, &owner, &protected).await;
+        send_guests_to(&harness, &server.id, protected.id()).await;
+        let landing = landing_through(&harness, &code).await;
+        assert_eq!(landing.get("voice_channel"), None, "protected: {}", landing);
+
+        // The control, last: the good channel is still used
+        send_guests_to(&harness, &server.id, voice.id()).await;
+        assert_eq!(
+            landing_through(&harness, &text_code).await,
+            json!({ "server": server.id, "channel": text.id(), "voice_channel": voice.id() })
+        );
+    }
+
+    #[test]
+    fn a_guest_lands_in_voice_with_the_voice_mode_feature_off() {
+        rt().block_on(a_guest_lands_in_voice_with_the_voice_mode_feature_off_case())
+    }
+
+    /// Guest access on, the voice channel mode feature off (as shipped, and
+    /// as after that switch is turned off again). The channel is Open with
+    /// guests on, stored by hand, as a channel set up while the feature was
+    /// on is. The join reads only guest access, so turning the feature off
+    /// does not stop guest voice there, and the landing follows the join.
+    ///
+    /// Fails if: the landing stops naming that voice channel because the
+    /// feature is off, by the invite or by the server's pointer.
+    async fn a_guest_lands_in_voice_with_the_voice_mode_feature_off_case() {
+        guests_on().await;
+        let harness = TestHarness::new().await;
+        assert!(
+            !config().await.features.voice_e2ee_mode.enabled,
+            "the fixture: the feature is off unless a test turns it on"
+        );
+
+        let (owner, server, text, text_code) = guest_server(&harness).await;
+        let (voice, code) =
+            voice_channel_and_invite(&harness, &owner, &server.id, false, guest_voice()).await;
+
+        // Through an invite to the voice channel, the server naming none
+        assert_eq!(
+            landing_through(&harness, &code).await,
+            json!({ "server": server.id, "channel": voice.id(), "voice_channel": voice.id() })
+        );
+
+        // Through an invite to a text channel, the server naming the voice
+        // channel
+        send_guests_to(&harness, &server.id, voice.id()).await;
+        assert_eq!(
+            landing_through(&harness, &text_code).await,
+            json!({ "server": server.id, "channel": text.id(), "voice_channel": voice.id() })
+        );
+    }
+
+    #[test]
+    fn the_welcome_server_lands_nobody_in_voice() {
+        rt().block_on(the_welcome_server_lands_nobody_in_voice_case())
+    }
+
+    /// Both features on, and a Welcome server whose row has guests turned
+    /// on, an Open voice channel with guests on, and that channel named as
+    /// its guest voice channel: nothing but the id is in the way.
+    ///
+    /// Fails if: a guest is made for the Welcome server (so there is a
+    /// landing at all), or the landing itself, asked directly, names a
+    /// voice channel there. The control: the same channel settings in
+    /// another server take the guest into voice, in this process.
+    async fn the_welcome_server_lands_nobody_in_voice_case() {
+        let welcome_id = new_welcome_id();
+        let configured = welcome_id.clone();
+        guests_and_voice_mode_on_with(move |settings| {
+            settings.features.welcome_server = Some(configured);
+        })
+        .await;
+        let harness = TestHarness::new().await;
+
+        let (_, _, owner) = harness.new_user().await;
+        store_server_as(&harness, &owner, &welcome_id, false).await;
+        set_allow_guests(&harness, &welcome_id, true).await;
+        let (voice, code) =
+            voice_channel_and_invite(&harness, &owner, &welcome_id, false, guest_voice()).await;
+        send_guests_to(&harness, &welcome_id, voice.id()).await;
+        let welcome = harness.db.fetch_server(&welcome_id).await.expect("`Server`");
+        assert!(welcome.allow_guests, "the fixture: its row takes guests");
+        assert_eq!(welcome.guest_voice_channel.as_deref(), Some(voice.id()));
+
+        let before = rows(&harness, &welcome_id).await;
+        let answer = post(&harness, body(&code)).await;
+        assert_refused(&answer, Status::Forbidden, "GuestNotAllowed", "Welcome");
+        assert_eq!(rows(&harness, &welcome_id).await, before);
+
+        let seen = [voice.clone()];
+        let landing = guest::landing(&harness.db, &welcome, voice.id(), &seen).await;
+        assert_eq!(landing.server, welcome_id);
+        assert_eq!(landing.voice_channel, None);
+
+        let (other_owner, other, _, _) = guest_server(&harness).await;
+        let (other_voice, other_code) =
+            voice_channel_and_invite(&harness, &other_owner, &other.id, false, guest_voice())
+                .await;
+        assert_eq!(
+            landing_through(&harness, &other_code).await,
+            json!({
+                "server": other.id,
+                "channel": other_voice.id(),
+                "voice_channel": other_voice.id()
+            })
         );
     }
 

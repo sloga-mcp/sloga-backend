@@ -43,6 +43,12 @@ pub async fn create_server_channel(
     let permissions = calculate_server_permissions(&mut query).await;
     permissions.throw_if_lacking_channel_permission(ChannelPermission::ManageChannel)?;
 
+    // Voice settings are checked and put in their stored form before
+    // anything is created, and after the permission check: the rules bind
+    // the server owner too. A body with no `voice` is not touched.
+    let voice = new_voice_settings(data.voice.as_ref()).await?;
+    let data = v0::DataCreateServerChannel { voice, ..data };
+
     // The AFK designation is a SERVER-level write (`Server.afk_channel_id`),
     // so it needs `ManageServer` on top of this route's `ManageChannel` - and
     // every check for it has to run BEFORE the channel is created.
@@ -99,7 +105,10 @@ pub async fn create_server_channel(
                     None,
                     Some(AuditValue::String(audit_type.to_string())),
                 ),
-            ],
+            ]
+            .into_iter()
+            .chain(audit_voice_changes(channel.stored_voice()))
+            .collect(),
             reason,
             ..Default::default()
         },
@@ -207,6 +216,85 @@ fn audit_channel_type(channel_type: &v0::LegacyServerChannelType) -> &'static st
     }
 }
 
+/// The voice settings of a new channel in the form they are stored in, or
+/// the refusal.
+///
+/// - `e2ee_mode: "Automatic"` and `allow_guests: false` are what an absent
+///   key means, so neither is stored.
+/// - A mode this build does not know, and guests in a channel that is not
+///   Open, are refused with `InvalidOperation`.
+/// - While the `voice_e2ee_mode` feature is off, a mode other than Automatic
+///   and guests turned on are refused with `FeatureDisabled`.
+///
+/// Keyed on `voice` being in the body, not on the channel type: a Text body
+/// that carries `voice` makes a voice channel too. Settings with neither new
+/// key come back as they were sent, whatever the feature switch says.
+///
+/// `Channel::create_server_channel` stores what it is handed unchecked, so
+/// the route replaces the body's `voice` with this before it creates.
+fn new_voice_settings_with(
+    voice: Option<&v0::VoiceInformation>,
+    mode_feature_enabled: bool,
+) -> Result<Option<v0::VoiceInformation>> {
+    let Some(voice) = voice else {
+        return Ok(None);
+    };
+
+    let stored =
+        revolt_database::normalize_new_voice(voice).map_err(|_| create_error!(InvalidOperation))?;
+
+    if !mode_feature_enabled && revolt_database::voice_edit_needs_mode_feature(None, Some(&stored))
+    {
+        return Err(create_error!(FeatureDisabled {
+            feature: "voice_e2ee_mode".to_string()
+        }));
+    }
+
+    Ok(Some(stored.into()))
+}
+
+/// [`new_voice_settings_with`], with the feature switch as the config has it
+async fn new_voice_settings(
+    voice: Option<&v0::VoiceInformation>,
+) -> Result<Option<v0::VoiceInformation>> {
+    let config = revolt_config::config().await;
+
+    new_voice_settings_with(voice, config.features.voice_e2ee_mode.enabled)
+}
+
+/// The rows a `channel_create` audit entry gains for voice settings that are
+/// not the default: the call encryption mode, and guests let in. A channel
+/// created with neither records nothing here, so its entry is what it was
+/// before the settings existed. Same keys as the channel edit's rows.
+///
+/// Read from the channel as it was stored, not from the body: a Forum body
+/// may carry `voice` and the channel it makes has none.
+fn audit_voice_changes(voice: Option<&revolt_database::VoiceInformation>) -> Vec<AuditLogChange> {
+    let mut changes = Vec::new();
+    let Some(voice) = voice else {
+        return changes;
+    };
+
+    let mode = voice.mode();
+    if mode != revolt_database::VoiceE2eeMode::Automatic {
+        changes.push(AuditLogChange::new(
+            "voice.e2ee_mode",
+            None,
+            Some(AuditValue::String(format!("{:?}", mode))),
+        ));
+    }
+
+    if voice.guests_allowed() {
+        changes.push(AuditLogChange::new(
+            "voice.allow_guests",
+            None,
+            Some(AuditValue::Bool(true)),
+        ));
+    }
+
+    changes
+}
+
 /// Would the channel this request is about to create actually be a valid AFK
 /// target?
 ///
@@ -244,6 +332,10 @@ fn audit_channel_type(channel_type: &v0::LegacyServerChannelType) -> &'static st
 /// so the body decides exactly what `Channel::has_client_gate` would say
 /// about the channel it creates.
 ///
+/// The mode half: `Server::validate_afk_channel` refuses a channel whose
+/// calls require an encryption device, so this refuses a body that would
+/// create one. Idle members are moved in whatever app they have open.
+///
 /// `InvalidProperty` on every arm, matching the sibling rejections inside
 /// `Server::validate_afk_channel`. Rejected loudly rather than silently
 /// dropped (which is how the `Voice` arm treats `announcement`): the caller
@@ -255,6 +347,15 @@ fn validate_afk_creation_shape(data: &v0::DataCreateServerChannel) -> Result<()>
     }
 
     if data.voice.as_ref().is_some_and(|voice| voice.disabled) {
+        return Err(create_error!(InvalidProperty));
+    }
+
+    if data
+        .voice
+        .as_ref()
+        .and_then(|voice| voice.e2ee_mode)
+        .is_some_and(|mode| revolt_database::VoiceE2eeMode::from(mode).requires_device())
+    {
         return Err(create_error!(InvalidProperty));
     }
 
@@ -302,7 +403,10 @@ fn afk_create_timeout(
 
 #[cfg(test)]
 mod tests {
-    use super::{afk_create_timeout, audit_channel_type, validate_afk_creation_shape};
+    use super::{
+        afk_create_timeout, audit_channel_type, audit_voice_changes, new_voice_settings_with,
+        validate_afk_creation_shape,
+    };
     use revolt_models::v0;
     use revolt_result::ErrorType;
 
@@ -333,6 +437,8 @@ mod tests {
             Some(v0::VoiceInformation {
                 max_users: None,
                 disabled: true,
+                e2ee_mode: None,
+                allow_guests: None,
             }),
         ))
         .expect_err("a disabled voice channel is not a voice channel");
@@ -349,6 +455,8 @@ mod tests {
             Some(v0::VoiceInformation {
                 max_users: Some(5),
                 disabled: false,
+                e2ee_mode: None,
+                allow_guests: None,
             }),
         ))
         .is_ok());
@@ -1001,5 +1109,603 @@ mod tests {
         assert_eq!(entries.len(), 1, "{:?}", entries);
         assert_eq!(entries[0].action, AuditLogAction::ChannelCreate);
         assert_eq!(entries[0].reason.as_deref(), Some(longest.as_str()));
+    }
+
+    // ---- voice settings on create ------------------------------------------
+
+    fn voice(
+        e2ee_mode: Option<v0::VoiceE2eeMode>,
+        allow_guests: Option<bool>,
+    ) -> v0::VoiceInformation {
+        v0::VoiceInformation {
+            max_users: Some(5),
+            disabled: false,
+            e2ee_mode,
+            allow_guests,
+        }
+    }
+
+    /// The error refused voice settings answer
+    fn voice_refusal(voice: &v0::VoiceInformation, mode_feature_enabled: bool) -> ErrorType {
+        new_voice_settings_with(Some(voice), mode_feature_enabled)
+            .expect_err("the settings must be refused")
+            .error_type
+    }
+
+    /// Settings with neither new key are stored as they were sent, whatever
+    /// the feature switch says: nothing changes for the apps that exist. A
+    /// body with no `voice` stays without one.
+    #[test]
+    fn voice_without_the_new_keys_is_left_as_sent() {
+        for enabled in [false, true] {
+            assert_eq!(
+                new_voice_settings_with(None, enabled).expect("no voice"),
+                None
+            );
+
+            for sent in [
+                v0::VoiceInformation::default(),
+                voice(None, None),
+                v0::VoiceInformation {
+                    max_users: None,
+                    disabled: true,
+                    e2ee_mode: None,
+                    allow_guests: None,
+                },
+            ] {
+                assert_eq!(
+                    new_voice_settings_with(Some(&sent), enabled).expect("accepted"),
+                    Some(sent.clone()),
+                    "feature {}",
+                    enabled
+                );
+            }
+        }
+    }
+
+    /// `Automatic` and "no guests" are what an absent key means, so neither
+    /// is ever stored, with the feature on or off. Control: the mode beside
+    /// them survives.
+    #[test]
+    fn the_default_voice_spellings_are_not_stored() {
+        for enabled in [false, true] {
+            for sent in [
+                voice(Some(v0::VoiceE2eeMode::Automatic), None),
+                voice(None, Some(false)),
+                voice(Some(v0::VoiceE2eeMode::Automatic), Some(false)),
+            ] {
+                assert_eq!(
+                    new_voice_settings_with(Some(&sent), enabled).expect("accepted"),
+                    Some(voice(None, None)),
+                    "{:?}, feature {}",
+                    sent,
+                    enabled
+                );
+            }
+        }
+
+        assert_eq!(
+            new_voice_settings_with(
+                Some(&voice(Some(v0::VoiceE2eeMode::Open), Some(false))),
+                true
+            )
+            .expect("accepted"),
+            Some(voice(Some(v0::VoiceE2eeMode::Open), None))
+        );
+    }
+
+    /// With the feature on, a mode and the guest setting are stored as sent.
+    #[test]
+    fn a_mode_and_guests_are_stored_while_the_feature_is_on() {
+        for sent in [
+            voice(Some(v0::VoiceE2eeMode::Open), None),
+            voice(Some(v0::VoiceE2eeMode::EncryptedOnly), None),
+            voice(Some(v0::VoiceE2eeMode::Open), Some(true)),
+        ] {
+            assert_eq!(
+                new_voice_settings_with(Some(&sent), true).expect("accepted"),
+                Some(sent.clone())
+            );
+        }
+    }
+
+    /// A mode this build does not know is never stored, feature on or off.
+    #[test]
+    fn an_unknown_voice_mode_is_refused() {
+        for enabled in [false, true] {
+            for guests in [None, Some(false), Some(true)] {
+                let error =
+                    voice_refusal(&voice(Some(v0::VoiceE2eeMode::Unknown), guests), enabled);
+                assert!(
+                    matches!(error, ErrorType::InvalidOperation),
+                    "guests {:?}, feature {}: {:?}",
+                    guests,
+                    enabled,
+                    error
+                );
+            }
+        }
+    }
+
+    /// Guests are only let into a channel that is Open: asked for with no
+    /// mode, with Automatic or with Encrypted only, they are refused, feature
+    /// on or off. (Open with guests is accepted above.)
+    #[test]
+    fn guests_without_open_are_refused() {
+        for enabled in [false, true] {
+            for mode in [
+                None,
+                Some(v0::VoiceE2eeMode::Automatic),
+                Some(v0::VoiceE2eeMode::EncryptedOnly),
+            ] {
+                let error = voice_refusal(&voice(mode, Some(true)), enabled);
+                assert!(
+                    matches!(error, ErrorType::InvalidOperation),
+                    "mode {:?}, feature {}: {:?}",
+                    mode,
+                    enabled,
+                    error
+                );
+            }
+        }
+    }
+
+    /// With the feature off, nothing but the defaults can be stored: Open,
+    /// Encrypted only and guests turned on each answer `FeatureDisabled`
+    /// naming the feature. (The same settings are accepted with it on,
+    /// above.)
+    #[test]
+    fn a_mode_or_guests_are_refused_while_the_feature_is_off() {
+        for sent in [
+            voice(Some(v0::VoiceE2eeMode::Open), None),
+            voice(Some(v0::VoiceE2eeMode::EncryptedOnly), None),
+            voice(Some(v0::VoiceE2eeMode::Open), Some(true)),
+        ] {
+            let error = voice_refusal(&sent, false);
+            assert!(
+                matches!(
+                    &error,
+                    ErrorType::FeatureDisabled { feature } if feature == "voice_e2ee_mode"
+                ),
+                "{:?}: {:?}",
+                sent,
+                error
+            );
+        }
+    }
+
+    /// The AFK channel never requires an encryption device: a body that
+    /// would create one with `afk: true` is refused. Controls: no mode,
+    /// Automatic and Open are accepted.
+    #[test]
+    fn afk_rejects_a_channel_that_requires_a_device() {
+        for mode in [
+            v0::VoiceE2eeMode::EncryptedOnly,
+            v0::VoiceE2eeMode::Unknown,
+        ] {
+            let error = validate_afk_creation_shape(&data(
+                v0::LegacyServerChannelType::Voice,
+                Some(voice(Some(mode), None)),
+            ))
+            .expect_err("the AFK channel never requires a device");
+
+            assert!(
+                matches!(error.error_type, ErrorType::InvalidProperty),
+                "{:?}",
+                mode
+            );
+        }
+
+        for mode in [
+            None,
+            Some(v0::VoiceE2eeMode::Automatic),
+            Some(v0::VoiceE2eeMode::Open),
+        ] {
+            assert!(
+                validate_afk_creation_shape(&data(
+                    v0::LegacyServerChannelType::Voice,
+                    Some(voice(mode, None)),
+                ))
+                .is_ok(),
+                "{:?}",
+                mode
+            );
+        }
+    }
+
+    /// The audit rows: nothing for a channel with default settings, the mode
+    /// by its wire name when it is not Automatic, and guests only when on.
+    #[test]
+    fn the_audit_rows_name_only_voice_settings_that_are_not_the_default() {
+        use revolt_database::{AuditLogChange, AuditValue, VoiceE2eeMode};
+
+        let stored = |e2ee_mode, allow_guests| revolt_database::VoiceInformation {
+            max_users: Some(5),
+            disabled: false,
+            e2ee_mode,
+            allow_guests,
+        };
+
+        // No voice settings at all: a text channel, or a forum
+        assert!(audit_voice_changes(None).is_empty());
+        for plain in [
+            revolt_database::VoiceInformation::default(),
+            stored(None, None),
+            stored(Some(VoiceE2eeMode::Automatic), Some(false)),
+        ] {
+            assert!(audit_voice_changes(Some(&plain)).is_empty(), "{:?}", plain);
+        }
+
+        assert_eq!(
+            audit_voice_changes(Some(&stored(Some(VoiceE2eeMode::EncryptedOnly), None))),
+            vec![AuditLogChange::new(
+                "voice.e2ee_mode",
+                None,
+                Some(AuditValue::String("EncryptedOnly".to_string())),
+            )]
+        );
+        assert_eq!(
+            audit_voice_changes(Some(&stored(Some(VoiceE2eeMode::Open), Some(true)))),
+            vec![
+                AuditLogChange::new(
+                    "voice.e2ee_mode",
+                    None,
+                    Some(AuditValue::String("Open".to_string())),
+                ),
+                AuditLogChange::new("voice.allow_guests", None, Some(AuditValue::Bool(true))),
+            ]
+        );
+    }
+
+    /// The voice settings are checked, and replaced by their stored form,
+    /// after the permission check and before the AFK checks and the create:
+    /// a refusal must leave no channel behind, and the create must never be
+    /// handed the settings as they were sent (it stores them unchecked). The
+    /// audit rows are read from the channel as stored and ride in the one
+    /// entry. Mutations: the two statements removed, or moved below the
+    /// create.
+    #[test]
+    fn the_voice_settings_are_checked_before_the_channel_exists() {
+        const PERMISSION: &str =
+            "permissions.throw_if_lacking_channel_permission(ChannelPermission::ManageChannel)?;";
+        const CHECK: &str = "let voice = new_voice_settings(data.voice.as_ref()).await?; \
+             let data = v0::DataCreateServerChannel \u{7b} voice, ..data \u{7d};";
+        const AFK: &str = "validate_afk_creation_shape(&data)?;";
+        const CREATE: &str = "Channel::create_server_channel(db, &mut server, data, true).await?;";
+        const ROWS: &str =
+            "\u{5d} .into_iter() .chain(audit_voice_changes(channel.stored_voice())) .collect(),";
+
+        let body = route_body();
+        let mut last = 0;
+        for needle in [PERMISSION, CHECK, AFK, CREATE, ROWS] {
+            assert_eq!(
+                body.matches(needle).count(),
+                1,
+                "the create must carry `{}` exactly once: {}",
+                needle,
+                body
+            );
+            let at = body.find(needle).expect("counted above");
+            assert!(last < at, "`{}` is out of order: {}", needle, body);
+            last = at;
+        }
+    }
+
+    /// The voice settings a channel is stored with, read back from the
+    /// database
+    async fn stored_voice(
+        harness: &crate::util::test::TestHarness,
+        channel_id: &str,
+    ) -> Option<revolt_database::VoiceInformation> {
+        harness
+            .db
+            .fetch_channel(channel_id)
+            .await
+            .expect("the channel")
+            .stored_voice()
+            .cloned()
+    }
+
+    /// The id in a channel reply
+    fn created_id(text: &str) -> String {
+        serde_json::from_str::<serde_json::Value>(text).expect("a channel body")["_id"]
+            .as_str()
+            .expect("a channel id")
+            .to_string()
+    }
+
+    // Compile-only without RabbitMQ: see the behavior section note above.
+    #[test]
+    fn a_mode_or_guests_on_create_are_refused_while_the_feature_is_off() {
+        crate::util::test::rt()
+            .block_on(a_mode_or_guests_on_create_are_refused_while_the_feature_is_off_case())
+    }
+
+    /// The default config: the `voice_e2ee_mode` feature is off. Through the
+    /// route, as the server OWNER (who holds every permission, so a refusal
+    /// written as a permission check could not pass this): a mode, guests,
+    /// an unknown mode and guests without Open are each refused, nothing is
+    /// created and nothing is recorded. Bodies without the new keys, and the
+    /// default spellings, create the channel exactly as before: the reply and
+    /// the stored row carry neither key, and the audit entry has its two
+    /// rows. Every request has a server of its own, as creations are limited
+    /// per server.
+    async fn a_mode_or_guests_on_create_are_refused_while_the_feature_is_off_case() {
+        use crate::util::test::TestHarness;
+        use rocket::http::Status;
+
+        let harness = TestHarness::new().await;
+        assert!(
+            !revolt_config::config()
+                .await
+                .features
+                .voice_e2ee_mode
+                .enabled,
+            "the control: the feature is off in the test config"
+        );
+        let (_, session, owner) = harness.new_user().await;
+
+        let refused = [
+            (
+                serde_json::json!({
+                    "type": "Voice", "name": "v", "voice": { "e2ee_mode": "Open" }
+                }),
+                "FeatureDisabled",
+            ),
+            (
+                serde_json::json!({
+                    "type": "Voice", "name": "v", "voice": { "e2ee_mode": "EncryptedOnly" }
+                }),
+                "FeatureDisabled",
+            ),
+            (
+                serde_json::json!({
+                    "type": "Voice", "name": "v",
+                    "voice": { "e2ee_mode": "Open", "allow_guests": true }
+                }),
+                "FeatureDisabled",
+            ),
+            (
+                serde_json::json!({
+                    "type": "Text", "name": "t", "voice": { "e2ee_mode": "Open" }
+                }),
+                "FeatureDisabled",
+            ),
+            (
+                serde_json::json!({
+                    "type": "Voice", "name": "v", "voice": { "e2ee_mode": "SomethingNew" }
+                }),
+                "InvalidOperation",
+            ),
+            (
+                serde_json::json!({
+                    "type": "Voice", "name": "v", "voice": { "allow_guests": true }
+                }),
+                "InvalidOperation",
+            ),
+        ];
+        for (body, error) in refused {
+            let (server, _channels) = harness.new_server(&owner).await;
+            let (status, text) =
+                post_channel(&harness, &session.token, &server.id, &body, None).await;
+            assert_eq!(status, Status::BadRequest, "{}: {}", body, text);
+            assert!(text.contains(error), "{}: {}", body, text);
+            if error == "FeatureDisabled" {
+                assert!(text.contains("voice_e2ee_mode"), "{}: {}", body, text);
+            }
+
+            let stored = harness.db.fetch_server(&server.id).await.expect("server");
+            assert_eq!(stored.channels, server.channels, "{}: a channel was created", body);
+            let entries = audit_entries(&harness, &server.id).await;
+            assert!(entries.is_empty(), "{}: {:?}", body, entries);
+        }
+
+        let accepted = [
+            (
+                serde_json::json!({ "type": "Voice", "name": "plain" }),
+                serde_json::json!({}),
+            ),
+            (
+                serde_json::json!({
+                    "type": "Voice", "name": "limited", "voice": { "max_users": 5 }
+                }),
+                serde_json::json!({ "max_users": 5 }),
+            ),
+            (
+                serde_json::json!({
+                    "type": "Voice", "name": "off", "voice": { "disabled": true }
+                }),
+                serde_json::json!({ "disabled": true }),
+            ),
+            (
+                serde_json::json!({ "type": "Text", "name": "text-voice", "voice": {} }),
+                serde_json::json!({}),
+            ),
+            (
+                serde_json::json!({
+                    "type": "Voice", "name": "spelled",
+                    "voice": { "e2ee_mode": "Automatic", "allow_guests": false }
+                }),
+                serde_json::json!({}),
+            ),
+        ];
+        for (body, voice) in accepted {
+            let (server, _channels) = harness.new_server(&owner).await;
+            let (status, text) =
+                post_channel(&harness, &session.token, &server.id, &body, None).await;
+            assert_eq!(status, Status::Ok, "{}: {}", body, text);
+            let answer: serde_json::Value = serde_json::from_str(&text).expect("a channel body");
+            assert_eq!(answer["voice"], voice, "{}: {}", body, text);
+
+            let stored = stored_voice(&harness, &created_id(&text))
+                .await
+                .expect("voice settings");
+            assert_eq!(stored.e2ee_mode, None, "{}", body);
+            assert_eq!(stored.allow_guests, None, "{}", body);
+
+            let entries = audit_entries(&harness, &server.id).await;
+            assert_eq!(entries.len(), 1, "{}: {:?}", body, entries);
+            let keys: Vec<&str> = entries[0]
+                .changes
+                .iter()
+                .map(|change| change.key.as_str())
+                .collect();
+            assert_eq!(keys, ["name", "type"], "{}", body);
+        }
+
+        // A text channel with no `voice` still has none
+        let (server, _channels) = harness.new_server(&owner).await;
+        let body = serde_json::json!({ "type": "Text", "name": "text" });
+        let (status, text) = post_channel(&harness, &session.token, &server.id, &body, None).await;
+        assert_eq!(status, Status::Ok, "{}", text);
+        assert_eq!(stored_voice(&harness, &created_id(&text)).await, None);
+    }
+
+    // Compile-only without RabbitMQ: see the behavior section note above.
+    // nextest only: it sets the config, which works once per process.
+    #[test]
+    fn a_mode_and_guests_are_stored_on_create_with_the_feature_on() {
+        crate::util::test::rt()
+            .block_on(a_mode_and_guests_are_stored_on_create_with_the_feature_on_case())
+    }
+
+    /// The `voice_e2ee_mode` feature turned on. A mode and the guest setting
+    /// are stored as sent, reach the reply, and are named in the one audit
+    /// entry; a Text body with `voice` is checked the same way. Still
+    /// refused, with nothing created: an unknown mode, guests without Open,
+    /// and an AFK channel that would require a device. Controls: a plain
+    /// voice channel is stored with neither key, and an Open AFK channel is
+    /// designated.
+    async fn a_mode_and_guests_are_stored_on_create_with_the_feature_on_case() {
+        use crate::util::test::TestHarness;
+        use revolt_database::{AuditLogChange, AuditValue, VoiceE2eeMode};
+        use rocket::http::Status;
+
+        crate::util::test::voice_mode_on().await;
+        let harness = TestHarness::new().await;
+        let (_, session, owner) = harness.new_user().await;
+
+        // Open with guests
+        let (server, _channels) = harness.new_server(&owner).await;
+        let body = serde_json::json!({
+            "type": "Voice", "name": "lobby",
+            "voice": { "e2ee_mode": "Open", "allow_guests": true }
+        });
+        let (status, text) = post_channel(&harness, &session.token, &server.id, &body, None).await;
+        assert_eq!(status, Status::Ok, "{}", text);
+        let answer: serde_json::Value = serde_json::from_str(&text).expect("a channel body");
+        assert_eq!(
+            answer["voice"],
+            serde_json::json!({ "e2ee_mode": "Open", "allow_guests": true }),
+            "{}",
+            text
+        );
+        let stored = stored_voice(&harness, &created_id(&text))
+            .await
+            .expect("voice settings");
+        assert_eq!(stored.e2ee_mode, Some(VoiceE2eeMode::Open));
+        assert_eq!(stored.allow_guests, Some(true));
+        let entries = audit_entries(&harness, &server.id).await;
+        assert_eq!(entries.len(), 1, "{:?}", entries);
+        assert_eq!(
+            entries[0].changes,
+            vec![
+                AuditLogChange::new("name", None, Some(AuditValue::String("lobby".to_string()))),
+                AuditLogChange::new("type", None, Some(AuditValue::String("Voice".to_string()))),
+                AuditLogChange::new(
+                    "voice.e2ee_mode",
+                    None,
+                    Some(AuditValue::String("Open".to_string())),
+                ),
+                AuditLogChange::new("voice.allow_guests", None, Some(AuditValue::Bool(true))),
+            ]
+        );
+
+        // A Text body with `voice` is a voice channel too
+        let (server, _channels) = harness.new_server(&owner).await;
+        let body = serde_json::json!({
+            "type": "Text", "name": "sealed", "voice": { "e2ee_mode": "EncryptedOnly" }
+        });
+        let (status, text) = post_channel(&harness, &session.token, &server.id, &body, None).await;
+        assert_eq!(status, Status::Ok, "{}", text);
+        let stored = stored_voice(&harness, &created_id(&text))
+            .await
+            .expect("voice settings");
+        assert_eq!(stored.e2ee_mode, Some(VoiceE2eeMode::EncryptedOnly));
+        assert_eq!(stored.allow_guests, None);
+        let entries = audit_entries(&harness, &server.id).await;
+        assert_eq!(entries.len(), 1, "{:?}", entries);
+        assert_eq!(
+            entries[0].changes.last(),
+            Some(&AuditLogChange::new(
+                "voice.e2ee_mode",
+                None,
+                Some(AuditValue::String("EncryptedOnly".to_string())),
+            ))
+        );
+        assert_eq!(entries[0].changes.len(), 3, "{:?}", entries);
+
+        // Still refused, and nothing is created
+        let refused = [
+            (
+                serde_json::json!({
+                    "type": "Voice", "name": "v", "voice": { "e2ee_mode": "SomethingNew" }
+                }),
+                "InvalidOperation",
+            ),
+            (
+                serde_json::json!({
+                    "type": "Voice", "name": "v", "voice": { "allow_guests": true }
+                }),
+                "InvalidOperation",
+            ),
+            (
+                serde_json::json!({
+                    "type": "Voice", "name": "v",
+                    "voice": { "e2ee_mode": "EncryptedOnly", "allow_guests": true }
+                }),
+                "InvalidOperation",
+            ),
+            (
+                serde_json::json!({
+                    "type": "Voice", "name": "AFK", "afk": true,
+                    "voice": { "e2ee_mode": "EncryptedOnly" }
+                }),
+                "InvalidProperty",
+            ),
+        ];
+        for (body, error) in refused {
+            let (server, _channels) = harness.new_server(&owner).await;
+            let (status, text) =
+                post_channel(&harness, &session.token, &server.id, &body, None).await;
+            assert_eq!(status, Status::BadRequest, "{}: {}", body, text);
+            assert!(text.contains(error), "{}: {}", body, text);
+
+            let stored = harness.db.fetch_server(&server.id).await.expect("server");
+            assert_eq!(stored.channels, server.channels, "{}: a channel was created", body);
+            assert_eq!(stored.afk_channel_id, None, "{}", body);
+        }
+
+        // The controls: an Open AFK channel, and a plain voice channel
+        let (server, _channels) = harness.new_server(&owner).await;
+        let body = serde_json::json!({
+            "type": "Voice", "name": "AFK", "afk": true, "voice": { "e2ee_mode": "Open" }
+        });
+        let (status, text) = post_channel(&harness, &session.token, &server.id, &body, None).await;
+        assert_eq!(status, Status::Ok, "{}", text);
+        let stored = harness.db.fetch_server(&server.id).await.expect("server");
+        assert_eq!(stored.afk_channel_id, Some(created_id(&text)));
+
+        let (server, _channels) = harness.new_server(&owner).await;
+        let body = serde_json::json!({ "type": "Voice", "name": "plain" });
+        let (status, text) = post_channel(&harness, &session.token, &server.id, &body, None).await;
+        assert_eq!(status, Status::Ok, "{}", text);
+        let answer: serde_json::Value = serde_json::from_str(&text).expect("a channel body");
+        assert_eq!(answer["voice"], serde_json::json!({}), "{}", text);
+        let stored = stored_voice(&harness, &created_id(&text))
+            .await
+            .expect("voice settings");
+        assert_eq!(stored.e2ee_mode, None);
+        assert_eq!(stored.allow_guests, None);
     }
 }

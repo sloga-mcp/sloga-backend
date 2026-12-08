@@ -2987,6 +2987,51 @@ impl Default for FeaturesGuests {
     }
 }
 
+/// `[features.voice_e2ee_mode]`: the call encryption mode of a server voice
+/// channel (Automatic, Open, Encrypted only) and the channel's "Guests can
+/// join" setting, read at process start.
+///
+/// Ships OFF. Off, nobody can set a voice channel to Open or Encrypted only,
+/// and nobody can turn on "Guests can join" for a channel; putting a channel
+/// back to Automatic and turning guests off still work. A mode that is
+/// already stored is ALWAYS enforced, whatever this switch says: the switch
+/// decides who may set a mode, never whether one is obeyed.
+///
+/// Turn it on only after the apps that understand the mode are released.
+/// Prod sets it in Revolt.overrides.toml under an explicit
+/// `[features.voice_e2ee_mode]` header (env form
+/// `REVOLT__FEATURES__VOICE_E2EE_MODE__...`, double underscores), then
+/// RESTARTS delta, the only process that reads this switch: config sources
+/// are frozen into the process at first access.
+///
+/// Setting a channel up for guest voice needs this switch on. Turning it
+/// off later does not stop guest voice in channels already set up;
+/// `[features.guests]` is the switch for that.
+///
+/// The defaults are written twice and must agree: in the embedded
+/// `Revolt.toml`, and in the hand-written `Default` below, which is what a
+/// config without the table, or without a key, reads. A derived default
+/// would read `client_level` as 0.
+#[derive(Deserialize, Debug, Clone)]
+#[serde(default)]
+pub struct FeaturesVoiceE2eeMode {
+    /// Master switch
+    pub enabled: bool,
+    /// Lowest app level allowed to show the controls, advertised on `GET /`.
+    /// Production must never advertise below 2: the API reports at least 2
+    /// whatever is set here
+    pub client_level: u32,
+}
+
+impl Default for FeaturesVoiceE2eeMode {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            client_level: 2,
+        }
+    }
+}
+
 #[derive(Deserialize, Debug, Clone)]
 pub struct Features {
     pub limits: FeaturesLimitsCollection,
@@ -3169,6 +3214,11 @@ pub struct Features {
     /// keeps every default
     #[serde(default)]
     pub guests: FeaturesGuests,
+
+    /// Voice channel encryption mode (ships off; see FeaturesVoiceE2eeMode
+    /// docs); a missing table keeps every default
+    #[serde(default)]
+    pub voice_e2ee_mode: FeaturesVoiceE2eeMode,
 
     #[serde(default)]
     pub advanced: FeaturesAdvanced,
@@ -8314,5 +8364,173 @@ mod message_status_config_tests {
                 .message_status,
             "the single-underscore form is ignored"
         );
+    }
+}
+
+// The voice channel encryption mode switch (`[features.voice_e2ee_mode]`).
+// Built from in-process sources only, never the cached `config()`, so no
+// local Revolt.overrides.toml or environment variable can skew the result.
+#[cfg(test)]
+mod voice_e2ee_mode_config_tests {
+    use config::{Config, Environment, File, FileFormat};
+
+    use super::{FeaturesVoiceE2eeMode, Settings};
+
+    const EMBEDDED: &str = include_str!("../Revolt.toml");
+    const TABLE: &str = "[features.voice_e2ee_mode]\n";
+
+    fn build(toml: &[&str], env: &[(&str, &str)]) -> Settings {
+        let mut builder = Config::builder();
+        for source in toml {
+            builder = builder.add_source(File::from_str(source, FileFormat::Toml));
+        }
+        builder
+            .add_source(
+                Environment::with_prefix("REVOLT")
+                    .separator("__")
+                    .source(Some(
+                        env.iter()
+                            .map(|(key, value)| (key.to_string(), value.to_string()))
+                            .collect(),
+                    )),
+            )
+            .build()
+            .expect("the config builds")
+            .try_deserialize()
+            .expect("the config deserializes")
+    }
+
+    /// Where the table sits in `toml`: from its header up to the next table
+    /// header, or to the end when it is the last one
+    fn table_span(toml: &str) -> (usize, usize) {
+        let start = toml.find(TABLE).expect("the table is in the config");
+        let end = toml[start + TABLE.len()..]
+            .find("\n[")
+            .map_or(toml.len(), |at| start + TABLE.len() + at + 1);
+        (start, end)
+    }
+
+    /// The embedded Revolt.toml with its `[features.voice_e2ee_mode]` table
+    /// cut out: a config file written before the table existed
+    fn embedded_without_the_table() -> String {
+        let (start, end) = table_span(EMBEDDED);
+        let cut = format!("{}{}", &EMBEDDED[..start], &EMBEDDED[end..]);
+        assert!(!cut.contains("voice_e2ee_mode"), "the cut left the table behind");
+        assert!(!cut.contains("client_level"), "the cut left a key behind");
+        cut
+    }
+
+    fn assert_defaults(mode: &FeaturesVoiceE2eeMode) {
+        assert!(!mode.enabled);
+        assert_eq!(mode.client_level, 2);
+    }
+
+    #[test]
+    fn hand_written_default_is_off_at_level_two() {
+        assert_defaults(&FeaturesVoiceE2eeMode::default());
+    }
+
+    /// The embedded config ships the switch off at level 2, and its table
+    /// names both keys, so it cannot drift from the code default unseen
+    #[test]
+    fn the_embedded_config_ships_the_switch_off_at_level_two() {
+        assert_defaults(&build(&[EMBEDDED], &[]).features.voice_e2ee_mode);
+
+        let (start, end) = table_span(EMBEDDED);
+        let table = &EMBEDDED[start..end];
+        assert!(table.contains("\nenabled = false\n"), "{table}");
+        assert!(table.contains("\nclient_level = 2\n"), "{table}");
+    }
+
+    /// A config written before this table existed (a deployed file, a prod
+    /// override), or one with an empty table, still loads and reads the code
+    /// defaults: off, and level 2 (not u32's 0)
+    #[test]
+    fn a_config_without_the_table_takes_the_defaults() {
+        let without_table = embedded_without_the_table();
+        assert_defaults(&build(&[without_table.as_str()], &[]).features.voice_e2ee_mode);
+
+        let empty_table = format!("{without_table}\n{TABLE}");
+        assert_defaults(&build(&[empty_table.as_str()], &[]).features.voice_e2ee_mode);
+    }
+
+    /// A partial table (what an overrides file holds) keeps the other
+    /// default: turning the switch on does not drop the level to 0
+    #[test]
+    fn a_partial_table_keeps_the_other_default() {
+        let without_table = embedded_without_the_table();
+        for base in [without_table.as_str(), EMBEDDED] {
+            let mode = build(&[base, "[features.voice_e2ee_mode]\nenabled = true\n"], &[])
+                .features
+                .voice_e2ee_mode;
+            assert!(mode.enabled);
+            assert_eq!(mode.client_level, 2);
+
+            let mode = build(&[base, "[features.voice_e2ee_mode]\nclient_level = 3\n"], &[])
+                .features
+                .voice_e2ee_mode;
+            assert!(!mode.enabled);
+            assert_eq!(mode.client_level, 3);
+        }
+    }
+
+    #[test]
+    fn explicit_values_in_the_table_are_read() {
+        let without_table = embedded_without_the_table();
+        for base in [without_table.as_str(), EMBEDDED] {
+            let mode = build(
+                &[base, "[features.voice_e2ee_mode]\nenabled = true\nclient_level = 3\n"],
+                &[],
+            )
+            .features
+            .voice_e2ee_mode;
+            assert!(mode.enabled);
+            assert_eq!(mode.client_level, 3);
+        }
+    }
+
+    /// The documented environment form (double underscores), on the embedded
+    /// config and on one without the table
+    #[test]
+    fn the_environment_overrides_are_read() {
+        let without_table = embedded_without_the_table();
+        for base in [without_table.as_str(), EMBEDDED] {
+            let mode = build(
+                &[base],
+                &[
+                    ("REVOLT__FEATURES__VOICE_E2EE_MODE__ENABLED", "true"),
+                    ("REVOLT__FEATURES__VOICE_E2EE_MODE__CLIENT_LEVEL", "3"),
+                ],
+            )
+            .features
+            .voice_e2ee_mode;
+            assert!(mode.enabled);
+            assert_eq!(mode.client_level, 3);
+        }
+    }
+
+    /// The single-underscore form is dropped without a warning, so it
+    /// leaves the switch OFF
+    #[test]
+    fn a_single_underscore_prefix_is_ignored() {
+        let mode = build(
+            &[EMBEDDED],
+            &[("REVOLT_FEATURES__VOICE_E2EE_MODE__ENABLED", "true")],
+        )
+        .features
+        .voice_e2ee_mode;
+        assert_defaults(&mode);
+    }
+
+    /// Two separate switches: neither turns the other on
+    #[test]
+    fn the_switch_does_not_follow_guest_access() {
+        let settings = build(&[EMBEDDED, "[features.guests]\nenabled = true\n"], &[]);
+        assert!(settings.features.guests.enabled);
+        assert_defaults(&settings.features.voice_e2ee_mode);
+
+        let settings = build(&[EMBEDDED, "[features.voice_e2ee_mode]\nenabled = true\n"], &[]);
+        assert!(settings.features.voice_e2ee_mode.enabled);
+        assert!(!settings.features.guests.enabled);
     }
 }

@@ -13,6 +13,10 @@ use crate::{
     util::{permissions::DatabasePermissionQuery, reference::Reference},
     Database, Server, MAX_MLS_GROUP_MEMBERS,
 };
+use crate::{
+    voice_mode_admits, voice_seat_of_identity, VoiceAdmission, VoiceE2eeMode, VoiceModeRefusal,
+    VoiceSeat, VOICE_MODE_DEVICE_REQUIRED,
+};
 use iso8601_timestamp::{Duration, Timestamp};
 use livekit_protocol::{ParticipantInfo, ParticipantPermission, TrackSource};
 use redis_kiss::{
@@ -180,6 +184,94 @@ pub async fn assert_call_caps_admit(
         }));
     }
     Ok(())
+}
+
+/// The mode gate for a join or a move: the channel's call encryption mode
+/// and the guest rules, for the seat being taken. Asked after the permission
+/// check, and it binds everyone, the server owner included.
+///
+/// A stored mode is enforced whether or not the feature that lets a mode be
+/// set is switched on: that switch is never read here.
+///
+/// For a member the answer is in the channel alone. For a guest the
+/// channel's server and its open Call group are read as well.
+/// `Ok(Err(refusal))` is a refusal, `Err` a failed read.
+pub async fn voice_mode_gate(
+    db: &Database,
+    user: &User,
+    channel: &Channel,
+    seat: VoiceSeat,
+) -> Result<std::result::Result<(), VoiceModeRefusal>> {
+    let config = config().await;
+
+    voice_mode_gate_with(
+        db,
+        user,
+        channel,
+        seat,
+        config.features.guests.enabled,
+        config.features.welcome_server.as_deref(),
+    )
+    .await
+}
+
+/// [`voice_mode_gate`] with the guest settings handed in: whether guest
+/// access is switched on, and the configured Welcome server.
+pub async fn voice_mode_gate_with(
+    db: &Database,
+    user: &User,
+    channel: &Channel,
+    seat: VoiceSeat,
+    guests_enabled: bool,
+    welcome_server: Option<&str>,
+) -> Result<std::result::Result<(), VoiceModeRefusal>> {
+    // A member: nothing is read. The guest fields are not looked at for one.
+    if !user.is_guest() {
+        return Ok(voice_mode_admits(&VoiceAdmission::for_channel(
+            channel,
+            None,
+            guests_enabled,
+            welcome_server,
+            false,
+            seat,
+            false,
+        )));
+    }
+
+    let server = match channel.server() {
+        Some(server_id) => Some(db.fetch_server(server_id).await?),
+        None => None,
+    };
+    let call_group_open = db
+        .fetch_open_mls_group_for_channel(channel.id(), crate::MlsGroupKind::Call)
+        .await?
+        .is_some();
+
+    Ok(voice_mode_admits(&VoiceAdmission::for_channel(
+        channel,
+        server.as_ref(),
+        guests_enabled,
+        welcome_server,
+        true,
+        seat,
+        call_group_open,
+    )))
+}
+
+/// The error a route answers for a refusal: DeviceRequired ->
+/// FailedValidation { VOICE_MODE_DEVICE_REQUIRED }, GuestChannelNotOpen ->
+/// GuestCallEncrypted, GuestsOffHere -> GuestNotAllowed, MalformedSeat and
+/// UnknownMode -> InvalidOperation
+pub fn voice_mode_refusal_error(refusal: VoiceModeRefusal) -> revolt_result::Error {
+    match refusal {
+        VoiceModeRefusal::DeviceRequired => create_error!(FailedValidation {
+            error: VOICE_MODE_DEVICE_REQUIRED.to_string()
+        }),
+        VoiceModeRefusal::GuestChannelNotOpen => create_error!(GuestCallEncrypted),
+        VoiceModeRefusal::GuestsOffHere => create_error!(GuestNotAllowed),
+        VoiceModeRefusal::MalformedSeat => create_error!(InvalidOperation),
+        VoiceModeRefusal::UnknownMode => create_error!(InvalidOperation),
+    }
 }
 
 /// TOCTOU backstop predicate for voice-ingress `participant_joined`: once a
@@ -2973,6 +3065,10 @@ pub enum VoiceMoveOutcome {
     /// (a self-move is held to both rules at admission already); the route
     /// maps it to a 4xx, the sweep to a policy refusal with its normal
     /// backoff.
+    ///
+    /// Also answered, before any write as well, when the destination's call
+    /// encryption mode would refuse the seat the move puts there
+    /// ([`move_seat_refused`]).
     TargetCannotJoin,
 }
 
@@ -3160,6 +3256,17 @@ async fn admit_voice_move(
     // gate has to hold for them rather than merely be representable to them.
     permissions.throw_if_lacking_channel_permission(ChannelPermission::ViewChannel)?;
 
+    // A guest is moved only where a guest could join: an Open channel that
+    // takes guests, in a server that does. For every policy, a moderator's
+    // included. Asked for a guest alone, and as a bare seat, the only one a
+    // guest has: a member's rule depends on the seat that moves, which only
+    // the move itself knows ([`move_seat_refused`]).
+    if target.is_guest() {
+        if let Err(refusal) = voice_mode_gate(db, target, destination, VoiceSeat::Bare).await? {
+            return Err(voice_mode_refusal_error(refusal));
+        }
+    }
+
     // Connect only when the move is a join by the target in all but name
     // (a self-move). A moderator or the AFK sweep may move a target into a
     // channel the target could not join themselves (ruling D0-1: timeout
@@ -3268,6 +3375,15 @@ pub async fn assert_voice_move_admissible(
 /// the key (it needs Connect to be admitted at all), and the `moved_to`
 /// marker is a roster label, never an admission.
 ///
+/// THE CALL MODE. A channel with a stored call encryption mode, and any
+/// guest, is held to [`voice_mode_gate`] first, with the seat read off the
+/// joining `identity` ([`voice_seat_of_identity`]) and the channel as read
+/// here, never as it was when the token was minted. It comes before both
+/// admissions, so neither Connect nor a move's key carries a bare seat into
+/// an Encrypted-only channel or a guest into a channel that does not take
+/// guests. A refusal is `Ok(false)`; a failed read is returned. A member in
+/// a channel with no mode set is not asked and takes the path it always did.
+///
 /// Residual, accepted: once the key has expired, a later full livekit
 /// reconnect of the moved connection is re-checked like any other join, and
 /// evicted while Connect is still denied.
@@ -3291,6 +3407,15 @@ pub async fn voice_connect_still_allowed(
         }
         Err(error) => return Err(error),
     };
+
+    // The call mode and the guest rules, ahead of both admissions below.
+    if (channel.voice_mode() != VoiceE2eeMode::Automatic || user.is_guest())
+        && voice_mode_gate(db, &user, &channel, voice_seat_of_identity(identity))
+            .await?
+            .is_err()
+    {
+        return Ok(false);
+    }
 
     let mut query = DatabasePermissionQuery::new(db, &user).channel(&channel);
     let permissions = calculate_channel_permissions(&mut query).await;
@@ -3972,6 +4097,90 @@ fn owner_addressing(plan: &MoveTokenPlan, addressing: &MoveAddressing) -> MoveAd
     }
 }
 
+/// The call encryption mode of the channel a move starts from, or `None`
+/// when that channel no longer exists. Any other failed read fails the move.
+async fn move_source_mode(db: &Database, channel_id: &str) -> Result<Option<VoiceE2eeMode>> {
+    match db.fetch_channel(channel_id).await {
+        Ok(channel) => Ok(Some(channel.voice_mode())),
+        Err(error) if matches!(error.error_type, revolt_result::ErrorType::NotFound) => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
+/// A move's plan, held to the call modes of its two channels: between
+/// channels of different modes no token is minted. A token seats the client
+/// without `join_call`, and `join_call` is where an app is told the mode it
+/// joins under and is held to it, so the owner is told with no token and
+/// joins that way. A source that is gone (`None`) matches no mode. Who is
+/// told does not change. Pure, so the rule is pinned by value.
+fn move_plan_across_modes<'a>(
+    plan: MoveTokenPlan<'a>,
+    source: Option<VoiceE2eeMode>,
+    destination: VoiceE2eeMode,
+) -> MoveTokenPlan<'a> {
+    if source == Some(destination) {
+        return plan;
+    }
+
+    MoveTokenPlan {
+        mint: None,
+        session: plan.session,
+    }
+}
+
+/// Whether the destination's call mode refuses the seat a move would put
+/// there. `plan` is the plan after [`move_plan_across_modes`], `seat` the
+/// seat recorded for the owner in the source, `media_e2ee` the flag the
+/// move read once ([`media_e2ee_enabled`]).
+///
+/// - Nobody is told: a disconnect, which seats nothing. Never refused here.
+/// - A mode this build does not know seats nobody.
+/// - A destination that needs an encryption device, with media E2EE off,
+///   refuses every move somebody is told about (wave B r2). No token seats
+///   a device then, and `join_call` refuses every join into such a channel
+///   (a bare one for want of a device, a device one before the channel is
+///   read), so the target would be taken out of one call and refused the
+///   other.
+/// - With media E2EE on, such a destination refuses a bare token. Told with
+///   no token, the owner joins through `join_call`, which would refuse a
+///   join without a device: so the move is refused unless the recorded seat
+///   is a device seat, or the source is Open (an app with a device sits
+///   bare there, and joins with its device).
+///
+/// The guest rules are not here: [`admit_voice_move`] asks them. Pure.
+fn move_seat_refused(
+    plan: &MoveTokenPlan,
+    seat: &SeatKind,
+    source: Option<VoiceE2eeMode>,
+    destination: VoiceE2eeMode,
+    media_e2ee: bool,
+) -> bool {
+    if plan.session.is_none() {
+        return false;
+    }
+
+    if destination == VoiceE2eeMode::Unknown {
+        return true;
+    }
+
+    if !destination.requires_device() {
+        return false;
+    }
+
+    if !media_e2ee {
+        return true;
+    }
+
+    match plan.mint {
+        Some(Some(_)) => false,
+        Some(None) => true,
+        None => {
+            !matches!(seat, SeatKind::Device(device_id) if !device_id.is_empty())
+                && source != Some(VoiceE2eeMode::Open)
+        }
+    }
+}
+
 /// Whether the target has left the source channel a caller decided about:
 /// `expected_from` names that channel, `from` is what the `{user}:{server}`
 /// pointer names now. There is no "no expectation" any more (AFK S-3
@@ -4316,6 +4525,14 @@ pub async fn move_user_to_voice_channel_expecting(
             .map(|row| row.last_session_id.as_str()),
     );
     let plan = move_token_plan(&delivery);
+    // The call modes of the two channels. Between different modes the plan
+    // loses its token (`move_plan_across_modes`), so the owner goes through
+    // `join_call` and is told, and held to, the destination's mode there.
+    // The source channel is read once, for its mode alone; a failed read
+    // fails the move here, before anything is written.
+    let destination_mode = destination.voice_mode();
+    let source_mode = move_source_mode(db, &from).await?;
+    let plan = move_plan_across_modes(plan, source_mode, destination_mode);
     let event_addressing = owner_addressing(&plan, &addressing);
 
     // Merge slice P2A-3 / M2B-1: told with no token, the owner's client must
@@ -4342,6 +4559,22 @@ pub async fn move_user_to_voice_channel_expecting(
         {
             return Ok(VoiceMoveOutcome::TargetCannotJoin);
         }
+    }
+
+    // The destination's call mode against the seat this move would put
+    // there (`move_seat_refused`), under the media E2EE flag as read above:
+    // with it off, a channel that needs a device seats nobody a move tells.
+    // Refused like the tokenless case above and for the same reason:
+    // carried out, the target would be taken out of one call and refused
+    // the other.
+    if move_seat_refused(
+        &plan,
+        &owner_seat,
+        source_mode,
+        destination_mode,
+        media_e2ee,
+    ) {
+        return Ok(VoiceMoveOutcome::TargetCannotJoin);
     }
 
     // First write. Everything above this line is side-effect free.
@@ -7784,7 +8017,9 @@ mod permission_tests {
     /// `bool` and no device from its caller, and hands no literal to
     /// `qualified_move_device`. Merge slice S6B-3: the one binding is the
     /// only one (no shadowing, no `mut`), and it is the exact third argument
-    /// of the one `qualified_move_device(` call and used nowhere else.
+    /// of the one `qualified_move_device(` call. Wave B r2 gives it exactly
+    /// one more use, the last argument of the one `move_seat_refused(` call,
+    /// which can only refuse a move; it is used nowhere else.
     /// Control F9-SHADOW (`let media_e2ee = media_e2ee || true;` right after
     /// the read, green before).
     #[test]
@@ -7828,8 +8063,16 @@ mod permission_tests {
             1,
             "the flag as read is the exact third argument: {flat}"
         );
-        // The identifier occurs exactly twice: its binding and that
-        // argument. A shadowing, a reassignment or a second use adds one.
+        // Wave B r2: the seat rule's last argument, the only other use.
+        const SEAT_ARGUMENT: &str = "ifmove_seat_refused(&plan,&owner_seat,source_mode,\
+             destination_mode,media_e2ee,)\u{7b}";
+        assert_eq!(
+            squeezed.matches(SEAT_ARGUMENT).count(),
+            1,
+            "the flag as read is the seat rule's last argument: {flat}"
+        );
+        // The identifier occurs exactly three times: its binding and those
+        // two arguments. A shadowing, a reassignment or another use adds one.
         let is_ident = |ch: char| ch.is_alphanumeric() || ch == '_';
         let uses = flat
             .match_indices("media_e2ee")
@@ -7838,9 +8081,10 @@ mod permission_tests {
                     && !flat[at + word.len()..].chars().next().is_some_and(is_ident)
             })
             .count();
-        assert_eq!(uses, 2, "`media_e2ee`: one binding, one use: {flat}");
+        assert_eq!(uses, 3, "`media_e2ee`: one binding, two uses: {flat}");
         assert!(
-            first(&flat, "let media_e2ee") < first(&flat, "qualified_move_device("),
+            first(&flat, "let media_e2ee") < first(&flat, "qualified_move_device(")
+                && first(&flat, "let media_e2ee") < first(&flat, "move_seat_refused("),
             "{flat}"
         );
         for literal in [", true)", ", false)"] {
@@ -7970,6 +8214,889 @@ mod permission_tests {
              once, and never as the inline expression it was taken from (inline {inline}, \
              helper {helper})"
         );
+    }
+
+    // ---- the call encryption mode on the seating paths of this file ----
+
+    fn mode_plan(
+        mint: Option<Option<&'static str>>,
+        session: Option<&'static str>,
+    ) -> super::MoveTokenPlan<'static> {
+        super::MoveTokenPlan { mint, session }
+    }
+
+    /// What a route answers for each refusal of the mode gate. The
+    /// device-required text is the one apps match on.
+    #[test]
+    fn a_mode_refusal_maps_to_the_error_a_route_answers() {
+        use super::voice_mode_refusal_error as error_of;
+        use crate::{VoiceModeRefusal, VOICE_MODE_DEVICE_REQUIRED};
+        use revolt_result::ErrorType;
+
+        match error_of(VoiceModeRefusal::DeviceRequired).error_type {
+            ErrorType::FailedValidation { error } => {
+                assert_eq!(error, VOICE_MODE_DEVICE_REQUIRED);
+                assert_eq!(error, "voice channel requires an encryption device");
+            }
+            other => panic!("DeviceRequired answered {other:?}"),
+        }
+        assert!(matches!(
+            error_of(VoiceModeRefusal::GuestChannelNotOpen).error_type,
+            ErrorType::GuestCallEncrypted
+        ));
+        assert!(matches!(
+            error_of(VoiceModeRefusal::GuestsOffHere).error_type,
+            ErrorType::GuestNotAllowed
+        ));
+        assert!(matches!(
+            error_of(VoiceModeRefusal::MalformedSeat).error_type,
+            ErrorType::InvalidOperation
+        ));
+        assert!(matches!(
+            error_of(VoiceModeRefusal::UnknownMode).error_type,
+            ErrorType::InvalidOperation
+        ));
+    }
+
+    /// The identities this file mints or derives are read back as the seats
+    /// they are: a move token's (the same format a join token has) and a
+    /// screen leg's, for a bare and a device primary alike.
+    #[test]
+    fn minted_identities_are_read_back_as_the_seats_they_are() {
+        use super::{move_token_identity, screen_leg_identity};
+        use crate::{voice_seat_of_identity as seat_of, VoiceSeat};
+
+        let bare = move_token_identity("01USER", None);
+        let device = move_token_identity("01USER", Some("DEVICE1"));
+        assert_eq!(seat_of(&bare), VoiceSeat::Bare);
+        assert_eq!(seat_of(&device), VoiceSeat::Device);
+        assert_eq!(
+            seat_of(&screen_leg_identity(&bare)),
+            VoiceSeat::ScreenLeg {
+                primary_has_device: false
+            }
+        );
+        assert_eq!(
+            seat_of(&screen_leg_identity(&device)),
+            VoiceSeat::ScreenLeg {
+                primary_has_device: true
+            }
+        );
+        // A leg has no leg of its own, and an empty device is no device.
+        assert_eq!(
+            seat_of(&format!("{}:screen", screen_leg_identity(&device))),
+            VoiceSeat::Malformed
+        );
+        assert_eq!(
+            seat_of(&move_token_identity("01USER", Some(""))),
+            VoiceSeat::Malformed
+        );
+    }
+
+    /// Between channels of different call modes a move mints no token, for
+    /// a device seat and a bare one alike, and still tells the same
+    /// session. Between channels of the same mode the plan is untouched. A
+    /// source that is gone matches no mode.
+    #[test]
+    fn a_move_across_two_call_modes_carries_no_token() {
+        use super::move_plan_across_modes as across;
+        use crate::VoiceE2eeMode::{Automatic, EncryptedOnly, Open, Unknown};
+
+        let modes = [Automatic, Open, EncryptedOnly, Unknown];
+        let plans = [
+            (Some(Some("D1")), Some("S")),
+            (Some(None), Some("S")),
+            (None, Some("S")),
+            (None, None),
+        ];
+
+        let mut kept = 0;
+        for source in modes {
+            for destination in modes {
+                for (mint, session) in plans {
+                    let expected = if source == destination { mint } else { None };
+                    if expected.is_some() {
+                        kept += 1;
+                    }
+                    assert_eq!(
+                        across(mode_plan(mint, session), Some(source), destination),
+                        mode_plan(expected, session),
+                        "{source:?} to {destination:?}, {mint:?}"
+                    );
+                }
+            }
+        }
+        // Counted by hand: two minting plans, kept in the four same-mode
+        // pairs only.
+        assert_eq!(kept, 8);
+
+        for destination in modes {
+            for (mint, session) in plans {
+                assert_eq!(
+                    across(mode_plan(mint, session), None, destination),
+                    mode_plan(None, session),
+                    "a source that is gone, to {destination:?}, {mint:?}"
+                );
+            }
+        }
+    }
+
+    /// The seat rule of a move, by value.
+    #[test]
+    fn the_destination_mode_refuses_the_seat_a_move_would_put_there() {
+        use super::{move_seat_refused as refused, SeatKind};
+        use crate::VoiceE2eeMode::{Automatic, EncryptedOnly, Open, Unknown};
+
+        let device = SeatKind::Device("D1".to_string());
+        let no_device = SeatKind::Device(String::new());
+        let token_for_device = mode_plan(Some(Some("D1")), Some("S"));
+        let bare_token = mode_plan(Some(None), Some("S"));
+        let tokenless = mode_plan(None, Some("S"));
+        let nobody = mode_plan(None, None);
+
+        let rows = [
+            (
+                "no mode, bare token",
+                &bare_token,
+                &SeatKind::Bare,
+                Some(Automatic),
+                Automatic,
+                false,
+            ),
+            (
+                "no mode, tokenless",
+                &tokenless,
+                &SeatKind::Unknown,
+                Some(Automatic),
+                Automatic,
+                false,
+            ),
+            ("Open, bare token", &bare_token, &SeatKind::Bare, Some(Open), Open, false),
+            (
+                "Open, tokenless bare seat",
+                &tokenless,
+                &SeatKind::Bare,
+                Some(EncryptedOnly),
+                Open,
+                false,
+            ),
+            (
+                "device needed, device token",
+                &token_for_device,
+                &device,
+                Some(EncryptedOnly),
+                EncryptedOnly,
+                false,
+            ),
+            (
+                "device needed, bare token",
+                &bare_token,
+                &SeatKind::Bare,
+                Some(EncryptedOnly),
+                EncryptedOnly,
+                true,
+            ),
+            (
+                "device needed, tokenless device seat",
+                &tokenless,
+                &device,
+                Some(Automatic),
+                EncryptedOnly,
+                false,
+            ),
+            (
+                "device needed, tokenless device seat, source gone",
+                &tokenless,
+                &device,
+                None,
+                EncryptedOnly,
+                false,
+            ),
+            (
+                "device needed, tokenless bare seat",
+                &tokenless,
+                &SeatKind::Bare,
+                Some(Automatic),
+                EncryptedOnly,
+                true,
+            ),
+            (
+                "device needed, tokenless unknown seat",
+                &tokenless,
+                &SeatKind::Unknown,
+                Some(Automatic),
+                EncryptedOnly,
+                true,
+            ),
+            (
+                "device needed, tokenless empty device",
+                &tokenless,
+                &no_device,
+                Some(Automatic),
+                EncryptedOnly,
+                true,
+            ),
+            (
+                "device needed, tokenless bare seat, same mode",
+                &tokenless,
+                &SeatKind::Bare,
+                Some(EncryptedOnly),
+                EncryptedOnly,
+                true,
+            ),
+            (
+                "device needed, tokenless bare seat from Open",
+                &tokenless,
+                &SeatKind::Bare,
+                Some(Open),
+                EncryptedOnly,
+                false,
+            ),
+            (
+                "device needed, tokenless unknown seat from Open",
+                &tokenless,
+                &SeatKind::Unknown,
+                Some(Open),
+                EncryptedOnly,
+                false,
+            ),
+            (
+                "device needed, tokenless bare seat, source gone",
+                &tokenless,
+                &SeatKind::Bare,
+                None,
+                EncryptedOnly,
+                true,
+            ),
+            (
+                "device needed, nobody told",
+                &nobody,
+                &SeatKind::Bare,
+                Some(Automatic),
+                EncryptedOnly,
+                false,
+            ),
+            (
+                "unknown mode, device token",
+                &token_for_device,
+                &device,
+                Some(Unknown),
+                Unknown,
+                true,
+            ),
+            (
+                "unknown mode, tokenless device seat",
+                &tokenless,
+                &device,
+                Some(Automatic),
+                Unknown,
+                true,
+            ),
+            (
+                "unknown mode, tokenless bare seat from Open",
+                &tokenless,
+                &SeatKind::Bare,
+                Some(Open),
+                Unknown,
+                true,
+            ),
+            (
+                "unknown mode, nobody told",
+                &nobody,
+                &SeatKind::Unknown,
+                Some(Automatic),
+                Unknown,
+                false,
+            ),
+        ];
+
+        for (name, plan, seat, source, destination, expected) in rows {
+            assert_eq!(
+                refused(plan, seat, source, destination, true),
+                expected,
+                "{name}"
+            );
+        }
+
+        // Media E2EE off (wave B r2): a destination that needs a device
+        // refuses every move somebody is told about, whatever the plan, the
+        // seat or the source, since `join_call` refuses every join into it.
+        // The rows marked "was let through" are let through with the flag on
+        // (rows above). With the flag off no device token is minted at all
+        // (`qualified_move_device`), so the device-token row is defense
+        // only. Nobody told, and a destination that needs no device, answer
+        // as with the flag on.
+        let media_off = [
+            (
+                "device token, was let through",
+                &token_for_device,
+                &device,
+                Some(EncryptedOnly),
+                EncryptedOnly,
+                true,
+            ),
+            (
+                "bare token",
+                &bare_token,
+                &SeatKind::Bare,
+                Some(EncryptedOnly),
+                EncryptedOnly,
+                true,
+            ),
+            (
+                "tokenless device seat, was let through",
+                &tokenless,
+                &device,
+                Some(Automatic),
+                EncryptedOnly,
+                true,
+            ),
+            (
+                "tokenless device seat, source gone, was let through",
+                &tokenless,
+                &device,
+                None,
+                EncryptedOnly,
+                true,
+            ),
+            (
+                "tokenless bare seat from Open, was let through",
+                &tokenless,
+                &SeatKind::Bare,
+                Some(Open),
+                EncryptedOnly,
+                true,
+            ),
+            (
+                "tokenless unknown seat from Open, was let through",
+                &tokenless,
+                &SeatKind::Unknown,
+                Some(Open),
+                EncryptedOnly,
+                true,
+            ),
+            (
+                "tokenless bare seat",
+                &tokenless,
+                &SeatKind::Bare,
+                Some(Automatic),
+                EncryptedOnly,
+                true,
+            ),
+            (
+                "nobody told",
+                &nobody,
+                &SeatKind::Bare,
+                Some(Automatic),
+                EncryptedOnly,
+                false,
+            ),
+            (
+                "Open, tokenless bare seat",
+                &tokenless,
+                &SeatKind::Bare,
+                Some(EncryptedOnly),
+                Open,
+                false,
+            ),
+            (
+                "no mode, bare token",
+                &bare_token,
+                &SeatKind::Bare,
+                Some(Automatic),
+                Automatic,
+                false,
+            ),
+            (
+                "unknown mode, tokenless device seat",
+                &tokenless,
+                &device,
+                Some(Automatic),
+                Unknown,
+                true,
+            ),
+        ];
+
+        for (name, plan, seat, source, destination, expected) in media_off {
+            assert_eq!(
+                refused(plan, seat, source, destination, false),
+                expected,
+                "media off, {name}"
+            );
+        }
+    }
+
+    /// The two rules together, as the move applies them: the plan the
+    /// recorded seat would get, held to the modes, then to the seat rule.
+    /// `Some(true)` is moved with a token, `Some(false)` moved without one,
+    /// `None` refused.
+    #[test]
+    fn a_move_between_call_modes_is_tokenless_or_refused() {
+        use super::{move_plan_across_modes as across, move_seat_refused as refused, SeatKind};
+        use crate::VoiceE2eeMode::{Automatic, EncryptedOnly, Open, Unknown};
+
+        let device = SeatKind::Device("D1".to_string());
+        let device_mint = Some(Some("D1"));
+        let bare_mint = Some(None);
+
+        let rows = [
+            (
+                "no mode either side, bare",
+                Automatic,
+                Automatic,
+                bare_mint,
+                &SeatKind::Bare,
+                Some(true),
+            ),
+            ("no mode either side, device", Automatic, Automatic, device_mint, &device, Some(true)),
+            (
+                "Encrypted-only both, device",
+                EncryptedOnly,
+                EncryptedOnly,
+                device_mint,
+                &device,
+                Some(true),
+            ),
+            (
+                "Encrypted-only both, bare",
+                EncryptedOnly,
+                EncryptedOnly,
+                bare_mint,
+                &SeatKind::Bare,
+                None,
+            ),
+            (
+                "into Encrypted-only, device",
+                Automatic,
+                EncryptedOnly,
+                device_mint,
+                &device,
+                Some(false),
+            ),
+            (
+                "into Encrypted-only, bare",
+                Automatic,
+                EncryptedOnly,
+                bare_mint,
+                &SeatKind::Bare,
+                None,
+            ),
+            (
+                "Open into Encrypted-only, bare",
+                Open,
+                EncryptedOnly,
+                bare_mint,
+                &SeatKind::Bare,
+                Some(false),
+            ),
+            (
+                "Open into Encrypted-only, device",
+                Open,
+                EncryptedOnly,
+                device_mint,
+                &device,
+                Some(false),
+            ),
+            ("into Open, device", Automatic, Open, device_mint, &device, Some(false)),
+            ("into Open, bare", EncryptedOnly, Open, bare_mint, &SeatKind::Bare, Some(false)),
+            ("out of Open, bare", Open, Automatic, bare_mint, &SeatKind::Bare, Some(false)),
+            (
+                "out of Encrypted-only, device",
+                EncryptedOnly,
+                Automatic,
+                device_mint,
+                &device,
+                Some(false),
+            ),
+            ("into an unknown mode, device", Automatic, Unknown, device_mint, &device, None),
+            ("unknown mode both, device", Unknown, Unknown, device_mint, &device, None),
+            (
+                "out of an unknown mode, bare",
+                Unknown,
+                Automatic,
+                bare_mint,
+                &SeatKind::Bare,
+                Some(false),
+            ),
+        ];
+
+        for (name, source, destination, mint, seat, expected) in rows {
+            let plan = across(mode_plan(mint, Some("S")), Some(source), destination);
+            let answer = if refused(&plan, seat, Some(source), destination, true) {
+                None
+            } else {
+                Some(plan.mint.is_some())
+            };
+            assert_eq!(answer, expected, "{name}");
+        }
+
+        // Media E2EE off (wave B r2): nothing is moved into a channel that
+        // needs a device (the first row is moved without a token with the
+        // flag on); elsewhere the answers are the ones above. No device
+        // token is minted with the flag off, so the plans here are bare.
+        let media_off = [
+            (
+                "Open into Encrypted-only, bare",
+                Open,
+                EncryptedOnly,
+                &SeatKind::Bare,
+                None,
+            ),
+            (
+                "into Encrypted-only, device seat",
+                Automatic,
+                EncryptedOnly,
+                &device,
+                None,
+            ),
+            (
+                "Encrypted-only both, device seat",
+                EncryptedOnly,
+                EncryptedOnly,
+                &device,
+                None,
+            ),
+            (
+                "into Open, bare",
+                EncryptedOnly,
+                Open,
+                &SeatKind::Bare,
+                Some(false),
+            ),
+            (
+                "no mode either side, bare",
+                Automatic,
+                Automatic,
+                &SeatKind::Bare,
+                Some(true),
+            ),
+        ];
+
+        for (name, source, destination, seat, expected) in media_off {
+            let plan = across(mode_plan(bare_mint, Some("S")), Some(source), destination);
+            let answer = if refused(&plan, seat, Some(source), destination, false) {
+                None
+            } else {
+                Some(plan.mint.is_some())
+            };
+            assert_eq!(answer, expected, "media off, {name}");
+        }
+    }
+
+    /// This file's shipping text, read without the workspace scan (wave B
+    /// R3-m1), for the four pins below. `this_file_shipping` and
+    /// `move_body_code` come from `shipping_sources`, which strips the test
+    /// items of every Rust file in the workspace and panics on a file of
+    /// another crate (baseline F13), so a pin built on them never reaches an
+    /// assertion.
+    ///
+    /// Here only this file is read. Each top-level test module is cut out by
+    /// its own shape: a `#[cfg(test)]` line, a `mod` line, and the first line
+    /// after it that is a lone `}` at column 0, which rustfmt writes for the
+    /// module's close and for nothing inside it (everything inside is
+    /// indented). The comments are then blanked as `shipping_sources` blanks
+    /// them, literals kept. A module that never closes panics, and so does a
+    /// cut that leaves this helper's own module in the text.
+    fn own_shipping_text() -> String {
+        const SOURCE: &str = include_str!("mod.rs");
+        const TEST_MODULE: &str = "\n#[cfg(test)]\nmod ";
+        const MODULE_CLOSE: &str = "\n}\n";
+
+        let mut kept = String::with_capacity(SOURCE.len());
+        let mut rest = SOURCE;
+        let mut cut = 0;
+        while let Some(at) = rest.find(TEST_MODULE) {
+            kept.push_str(&rest[..at]);
+            let module = &rest[at + 1..];
+            let close = module
+                .find(MODULE_CLOSE)
+                .expect("a test module of mod.rs never closes");
+            // The newline after the `}` stays: the next module may open on it.
+            rest = &module[close + 2..];
+            cut += 1;
+        }
+        kept.push_str(rest);
+
+        assert!(cut > 0, "no test module was cut out of mod.rs");
+        assert!(
+            !kept.contains("fn own_shipping_text("),
+            "the cut left the test module of this helper in the shipping text"
+        );
+        blanked("core/database/src/voice/mod.rs", &kept, false)
+    }
+
+    /// Where the move asks the two rules: the plan is held to the modes
+    /// right after it is made and before the addressing is decided from it
+    /// (so a plan that lost its token names no connection), and the seat
+    /// rule sits right after the tokenless refusal and before the first
+    /// write, as a statement of its own answering `TargetCannotJoin`, with
+    /// the media E2EE flag as the move read it (wave B r2).
+    #[test]
+    fn the_move_holds_its_plan_and_its_seat_to_the_call_modes() {
+        let flat = flat_fn_body(
+            &own_shipping_text(),
+            "pub async fn move_user_to_voice_channel_expecting(",
+        );
+
+        const ACROSS: &str = "let plan = move_token_plan(&delivery); \
+             let destination_mode = destination.voice_mode(); \
+             let source_mode = move_source_mode(db, &from).await?; \
+             let plan = move_plan_across_modes(plan, source_mode, destination_mode); \
+             let event_addressing = owner_addressing(&plan, &addressing);";
+        assert_eq!(flat.matches(ACROSS).count(), 1, "{flat}");
+        for (once, count) in [
+            ("move_source_mode(", 1),
+            ("move_plan_across_modes(", 1),
+            ("move_seat_refused(", 1),
+            ("let plan =", 2),
+            ("let source_mode", 1),
+            ("let destination_mode", 1),
+        ] {
+            assert_eq!(flat.matches(once).count(), count, "`{once}`: {flat}");
+        }
+
+        const SEAT: &str = "if move_seat_refused( &plan, &owner_seat, source_mode, \
+             destination_mode, media_e2ee, ) \u{7b} \
+             return Ok(VoiceMoveOutcome::TargetCannotJoin); \u{7d}";
+        assert_eq!(flat.matches(SEAT).count(), 1, "{flat}");
+        let seat = first(&flat, SEAT);
+        assert_eq!(depth_at(&flat, seat), 0, "a statement of its own: {flat}");
+
+        let tokenless = first(&flat, "if plan.session.is_some() && plan.mint.is_none() \u{7b}");
+        let (_, tokenless_end) = block_after(&flat, tokenless);
+        assert_eq!(
+            flat[tokenless_end..seat].trim(),
+            "",
+            "the seat rule comes right after the tokenless refusal: {flat}"
+        );
+        assert!(
+            first(&flat, ACROSS) < tokenless,
+            "the tokenless refusal reads the plan as held to the modes: {flat}"
+        );
+        for write in [
+            "carry_voice_participant_session(",
+            "set_channel_node(",
+            "create_room(",
+            ".create_token(",
+            "release_remote_control_for_user(",
+        ] {
+            assert!(
+                seat < first(&flat, write),
+                "the seat rule must precede `{write}`: {flat}"
+            );
+        }
+    }
+
+    /// Where the other seating paths of this file ask the mode gate: the
+    /// move's admission for a guest, after the view check and before it
+    /// admits; and the connect re-check ahead of the permission calculus,
+    /// so ahead of both of its admissions.
+    #[test]
+    fn the_admission_and_the_connect_recheck_ask_the_mode_gate() {
+        let shipping = own_shipping_text();
+
+        let admit = flat_fn_body(&shipping, "async fn admit_voice_move(");
+        const GUEST: &str = "if target.is_guest() \u{7b} if let Err(refusal) = \
+             voice_mode_gate(db, target, destination, VoiceSeat::Bare).await? \u{7b} \
+             return Err(voice_mode_refusal_error(refusal)); \u{7d} \u{7d}";
+        assert_eq!(admit.matches(GUEST).count(), 1, "{admit}");
+        assert_eq!(admit.matches("voice_mode_gate(").count(), 1, "{admit}");
+        let guest = first(&admit, GUEST);
+        assert!(
+            first(
+                &admit,
+                "permissions.throw_if_lacking_channel_permission(ChannelPermission::ViewChannel)?;"
+            ) < guest
+                && guest < first(&admit, "Ok(VoiceMoveAdmission \u{7b} permissions \u{7d})"),
+            "the view check, then the guest rule, then the admission: {admit}"
+        );
+
+        let recheck = flat_fn_body(&shipping, "pub async fn voice_connect_still_allowed(");
+        const MODE: &str = "if (channel.voice_mode() != VoiceE2eeMode::Automatic || \
+             user.is_guest()) && voice_mode_gate(db, &user, &channel, \
+             voice_seat_of_identity(identity)) .await? .is_err() \u{7b} return Ok(false); \u{7d}";
+        assert_eq!(recheck.matches(MODE).count(), 1, "{recheck}");
+        assert_eq!(recheck.matches("voice_mode_gate(").count(), 1, "{recheck}");
+        let mode = first(&recheck, MODE);
+        for admission in [
+            "calculate_channel_permissions(",
+            "return Ok(true);",
+            "peek_move_admission(",
+        ] {
+            assert!(
+                mode < first(&recheck, admission),
+                "the mode gate must precede `{admission}`: {recheck}"
+            );
+        }
+    }
+
+    /// A stored mode is enforced whatever the switch for setting one says:
+    /// the gate reads the guest settings and nothing else from the
+    /// configuration, and no shipping line of this file names that switch.
+    #[test]
+    fn the_mode_gate_never_reads_the_switch_for_setting_a_mode() {
+        let shipping = own_shipping_text();
+
+        let gate = flat_fn_body(&shipping, "pub async fn voice_mode_gate(");
+        assert!(
+            gate.ends_with(
+                "voice_mode_gate_with( db, user, channel, seat, config.features.guests.enabled, \
+                 config.features.welcome_server.as_deref(), ) .await"
+            ),
+            "{gate}"
+        );
+        assert_eq!(gate.matches("config.").count(), 2, "{gate}");
+
+        let with = flat_fn_body(&shipping, "pub async fn voice_mode_gate_with(");
+        assert!(!with.contains("config"), "{with}");
+        assert_eq!(with.matches("voice_mode_admits(").count(), 2, "{with}");
+        assert_eq!(with.matches("VoiceAdmission::for_channel(").count(), 2, "{with}");
+
+        assert!(
+            !shipping.contains("voice_e2ee_mode"),
+            "this file must not read `features.voice_e2ee_mode`: it gates setting a mode, \
+             never enforcing one"
+        );
+    }
+
+    /// The order ending a call works in, and that it assumes neither a
+    /// roster nor a node: the roster read, the Call group closed, then ONE
+    /// listing deciding whether there is a room to delete, then the state,
+    /// then the leaves no webhook will announce. A second listing runs only
+    /// when the delete failed, and its answer goes through
+    /// `room_gone_after_failed_delete` (wave B r5). The leaves go through
+    /// `leaves_to_announce`, fed the users whose own connection the listing
+    /// named (wave B r1). And the guest removal lists the room once and
+    /// removes guests only.
+    #[test]
+    fn ending_a_call_closes_the_group_before_it_asks_the_sfu() {
+        let shipping = own_shipping_text();
+
+        let end = flat_fn_body(&shipping, "pub async fn end_voice_channel_call(");
+        const RELIST: &str = "if let Err(error) = \
+             voice_client.delete_room(&node, &channel.id).await \u{7b} \
+             let relisted = voice_client \
+             .list_participants_if_present(&node, &channel.id) .await; \
+             room_gone_after_failed_delete(error, relisted)?; \u{7d}";
+        const IN_ROOM: &str = "let primaries: BTreeSet<String> = participants .iter() \
+             .filter(|participant| !is_screen_leg(&participant.identity)) \
+             .map(|participant| \u{7b} \
+             user_id_from_participant_identity(&participant.identity).to_string() \u{7d}) \
+             .collect(); in_room = Some(primaries);";
+        const LEAVES: &str = "for user_id in leaves_to_announce(recorded, in_room.as_ref()) \
+             \u{7b} EventV1::VoiceChannelLeave \u{7b}";
+        let order = [
+            "get_voice_channel_members(channel)",
+            "fetch_open_mls_group_for_channel(&channel.id, crate::MlsGroupKind::Call)",
+            "db.close_mls_group(&group.id).await?;",
+            "release_remote_control_for_channel(",
+            "get_channel_node(&channel.id).await?",
+            ".list_participants_if_present(&node, &channel.id)",
+            IN_ROOM,
+            RELIST,
+            "delete_channel_voice_state(channel, &users).await?;",
+            LEAVES,
+        ];
+        for pair in order.windows(2) {
+            assert!(
+                first(&end, pair[0]) < first(&end, pair[1]),
+                "`{}` must precede `{}`: {end}",
+                pair[0],
+                pair[1]
+            );
+        }
+        for (once, count) in [
+            (".list_participants_if_present(", 2),
+            (RELIST, 1),
+            (IN_ROOM, 1),
+            (LEAVES, 1),
+            ("in_room =", 1),
+            ("EventV1::", 1),
+            (".delete_room(", 1),
+            ("close_mls_group(", 1),
+            (".unwrap()", 0),
+            ("delete_voice_channel(", 0),
+        ] {
+            assert_eq!(end.matches(once).count(), count, "`{once}`: {end}");
+        }
+
+        let guests = flat_fn_body(&shipping, "pub async fn remove_guests_from_voice_channel(");
+        assert_eq!(
+            guests.matches(".list_participants_reported(").count(),
+            1,
+            "{guests}"
+        );
+        assert!(
+            guests.contains(
+                "if !user.is_guest() \u{7b} continue; \u{7d} let removed = \
+                 remove_user_from_voice_channel(db, voice_client, channel, &user.id).await; \
+                 outcomes.push(removal_outcome(&channel.id, &user.id, removed));"
+            ),
+            "{guests}"
+        );
+        assert!(guests.ends_with("member_sync_result(outcomes)"), "{guests}");
+    }
+
+    /// A delete that failed, by what the room's second listing says (wave B
+    /// r5): no such room is success, the room having finished on its own
+    /// between the listing and the delete; a room still there, empty or
+    /// not, or a listing that failed, leaves the delete's own error as the
+    /// answer (`InternalError` here, told from the listing's `UnknownNode`).
+    #[test]
+    fn a_room_gone_after_a_failed_delete_ends_the_call() {
+        use super::room_gone_after_failed_delete as answer;
+        use revolt_result::{create_error, ErrorType};
+
+        let gone = answer::<Vec<&str>>(create_error!(InternalError), Ok(None));
+        assert!(gone.is_ok(), "{gone:?}");
+        for relisted in [
+            Ok(Some(Vec::new())),
+            Ok(Some(vec!["01USER"])),
+            Err(create_error!(UnknownNode)),
+        ] {
+            let error = answer(create_error!(InternalError), relisted)
+                .expect_err("the room may still be up");
+            assert!(
+                matches!(error.error_type, ErrorType::InternalError),
+                "{error:?}"
+            );
+        }
+    }
+
+    /// Who ending a call announces as having left (wave B r1): every
+    /// recorded user when no room was deleted; else only the recorded users
+    /// whose own connection the room's listing did not name, since the
+    /// others get their leave from voice-ingress, once, when the deleted
+    /// room's `participant_left` webhooks land. Nobody the roster does not
+    /// name is announced here.
+    #[test]
+    fn ending_a_call_announces_only_the_leaves_no_webhook_will() {
+        use super::leaves_to_announce as announced;
+        use std::collections::BTreeSet;
+
+        let recorded = || vec!["A".to_string(), "B".to_string(), "C".to_string()];
+        let listed = |users: &[&str]| -> BTreeSet<String> {
+            users.iter().map(|user| user.to_string()).collect()
+        };
+
+        assert_eq!(
+            announced(recorded(), None),
+            recorded(),
+            "no room was deleted"
+        );
+        assert_eq!(
+            announced(recorded(), Some(&listed(&["A", "C", "X"]))),
+            vec!["B".to_string()],
+            "only the one the room did not list"
+        );
+        let everyone_listed = announced(recorded(), Some(&listed(&["A", "B", "C"])));
+        assert!(everyone_listed.is_empty(), "{everyone_listed:?}");
+        assert_eq!(
+            announced(recorded(), Some(&listed(&[]))),
+            recorded(),
+            "a room listing nobody"
+        );
+        assert!(announced(Vec::new(), Some(&listed(&["A"]))).is_empty());
     }
 
     /// Merge slice P2A-4 / P2A-5: the admission key the voice-ingress D-3
@@ -14430,6 +15557,234 @@ pub async fn delete_voice_channel(
     };
 
     Ok(())
+}
+
+/// Whether a call is live in this channel: roster non-empty, or an open Call
+/// group, or a node key whose room the SFU lists with at least one
+/// participant (an SFU error reads as live). Read errors propagate.
+///
+/// The roster alone is not enough: it is written from webhooks, so a join
+/// whose webhook has not landed, or was lost, is missing from it.
+pub async fn voice_channel_call_live(
+    db: &Database,
+    voice_client: &VoiceClient,
+    channel: &UserVoiceChannel,
+) -> Result<bool> {
+    if get_voice_channel_members(channel).await?.is_some() {
+        return Ok(true);
+    }
+
+    if db
+        .fetch_open_mls_group_for_channel(&channel.id, crate::MlsGroupKind::Call)
+        .await?
+        .is_some()
+    {
+        return Ok(true);
+    }
+
+    let Some(node) = get_channel_node(&channel.id).await? else {
+        return Ok(false);
+    };
+
+    // A node key can outlive the last leave, so the SFU is asked. One that
+    // cannot answer may be holding a call.
+    let listed = voice_client
+        .list_participants_if_present(&node, &channel.id)
+        .await;
+
+    Ok(match listed {
+        Ok(listed) => listed.is_some_and(|participants| !participants.is_empty()),
+        Err(_) => true,
+    })
+}
+
+/// What a failed `DeleteRoom` amounts to (wave B r5). The room the listing
+/// found can finish on its own before the delete reaches it (its last
+/// participant left), and the SFU then answers `not_found`.
+/// [`VoiceClient::delete_room`] answers every failure alike (an
+/// `InternalError`; the Twirp code is not kept), so the room is listed once
+/// more: the SFU having no such room (`Ok(None)`) means the room is gone,
+/// which is all the delete was for. Any other answer to that listing (the
+/// room is still there, empty or not, or the SFU did not answer) leaves the
+/// delete's own error as the answer. Pure.
+fn room_gone_after_failed_delete<T>(
+    deleted: revolt_result::Error,
+    relisted: Result<Option<T>>,
+) -> Result<()> {
+    match relisted {
+        Ok(None) => Ok(()),
+        Ok(Some(_)) | Err(_) => Err(deleted),
+    }
+}
+
+/// The recorded users whose leave [`end_voice_channel_call`] announces
+/// itself (wave B r1). Deleting a room makes the SFU send
+/// `participant_left` for each connection in it, and voice-ingress
+/// announces each as a last leave (the state is cleared by then), as it
+/// does after [`delete_voice_channel`]. Announced here too, every one of
+/// them would get two. So only the recorded users no such webhook covers
+/// are announced here: every one when no room was deleted (`in_room` is
+/// `None`), else those whose own connection the room's listing did not
+/// name. Pure.
+fn leaves_to_announce(recorded: Vec<String>, in_room: Option<&BTreeSet<String>>) -> Vec<String> {
+    match in_room {
+        None => recorded,
+        Some(in_room) => recorded
+            .into_iter()
+            .filter(|user_id| !in_room.contains(user_id))
+            .collect(),
+    }
+}
+
+/// Ends the call in a channel: closes the open Call group, deletes the room
+/// when the SFU still has it, clears the channel's voice state. Safe to run
+/// again; a room already gone is success, also when it goes between the
+/// listing and the delete ([`room_gone_after_failed_delete`]).
+///
+/// Unlike [`delete_voice_channel`] it does not depend on a recorded roster
+/// (a room with a node and nobody recorded is deleted too), never assumes a
+/// node, and closes the Call group itself.
+///
+/// The Call group is closed HERE, first, and not left to the SFU's
+/// `room_finished` webhook: that webhook is asynchronous and can be lost,
+/// and with no room there is none at all. A group left open would keep
+/// taking commits for a call that was ended, would keep a guest out of an
+/// Open channel, and holds the one slot a call under the new mode needs for
+/// a group of its own. Closing is a database write that strands nobody, so
+/// it comes before the SFU is asked for anything.
+///
+/// A failure returns with the steps before it done, and a second run picks
+/// up from what is left: the group is found closed, a room the SFU no
+/// longer has is skipped, and clearing state that is gone clears nothing.
+/// A node key naming a node this process has no client for is an error
+/// every time, never a silent skip: the room could still be up.
+pub async fn end_voice_channel_call(
+    db: &Database,
+    voice_client: &VoiceClient,
+    channel: &UserVoiceChannel,
+) -> Result<()> {
+    let recorded = get_voice_channel_members(channel)
+        .await?
+        .unwrap_or_default();
+
+    if let Some(group) = db
+        .fetch_open_mls_group_for_channel(&channel.id, crate::MlsGroupKind::Call)
+        .await?
+    {
+        db.close_mls_group(&group.id).await?;
+    }
+
+    // The room may still be up and deleting it can fail, so every
+    // remote-control grant in it is actively revoked first.
+    remote_control::release_remote_control_for_channel(
+        db,
+        voice_client,
+        &channel.id,
+        "call_ended",
+        true,
+    )
+    .await;
+
+    // ONE listing: it says whether there is a room to delete, and names
+    // everyone in it, recorded or not. Only a failed delete lists the room
+    // again, to tell a room that went on its own from one still up.
+    let mut seated: BTreeSet<String> = recorded.iter().cloned().collect();
+    let mut in_room: Option<BTreeSet<String>> = None;
+    if let Some(node) = get_channel_node(&channel.id).await? {
+        if let Some(participants) = voice_client
+            .list_participants_if_present(&node, &channel.id)
+            .await?
+        {
+            seated.extend(participants.iter().map(|participant| {
+                user_id_from_participant_identity(&participant.identity).to_string()
+            }));
+            // The users with a connection of their own in the room: each
+            // such connection gets a `participant_left` once the room is
+            // deleted. A screen leg's leave announces nothing.
+            let primaries: BTreeSet<String> = participants
+                .iter()
+                .filter(|participant| !is_screen_leg(&participant.identity))
+                .map(|participant| {
+                    user_id_from_participant_identity(&participant.identity).to_string()
+                })
+                .collect();
+            in_room = Some(primaries);
+            if let Err(error) = voice_client.delete_room(&node, &channel.id).await {
+                let relisted = voice_client
+                    .list_participants_if_present(&node, &channel.id)
+                    .await;
+                room_gone_after_failed_delete(error, relisted)?;
+            }
+        }
+    }
+
+    let users: Vec<String> = seated.into_iter().collect();
+    delete_channel_voice_state(channel, &users).await?;
+
+    // The state is gone before the deleted room's leave webhooks land, so
+    // voice-ingress reads each of them as a last leave and announces it, as
+    // it does after `delete_voice_channel` (wave B r1: the B4 note that no
+    // webhook would announce them was wrong, and announcing everybody here
+    // sent the room's users two leaves each). Announced here: the recorded
+    // users no webhook covers, all of them when no room was deleted.
+    for user_id in leaves_to_announce(recorded, in_room.as_ref()) {
+        EventV1::VoiceChannelLeave {
+            id: channel.id.clone(),
+            user: user_id,
+        }
+        .p(channel.id.clone())
+        .await;
+    }
+
+    Ok(())
+}
+
+/// Removes every guest seated in this channel (the recorded roster and one
+/// SFU listing together). Safe to run again.
+///
+/// The listing reaches a guest the roster does not name (a join whose
+/// webhook was lost). Each guest goes through
+/// [`remove_user_from_voice_channel`], and every one is tried before the
+/// first failure is returned. A failed roster read, listing or user fetch
+/// returns before anybody is removed.
+pub async fn remove_guests_from_voice_channel(
+    db: &Database,
+    voice_client: &VoiceClient,
+    channel: &UserVoiceChannel,
+) -> Result<()> {
+    let mut seated: BTreeSet<String> = get_voice_channel_members(channel)
+        .await?
+        .unwrap_or_default()
+        .into_iter()
+        .collect();
+
+    if let Some(node) = get_channel_node(&channel.id).await? {
+        if let Some(participants) = voice_client
+            .list_participants_reported(&node, &channel.id)
+            .await?
+        {
+            seated.extend(participants.iter().map(|participant| {
+                user_id_from_participant_identity(&participant.identity).to_string()
+            }));
+        }
+    }
+
+    if seated.is_empty() {
+        return Ok(());
+    }
+
+    let seated: Vec<String> = seated.into_iter().collect();
+    let mut outcomes = Vec::new();
+    for user in db.fetch_users(&seated).await? {
+        if !user.is_guest() {
+            continue;
+        }
+
+        let removed = remove_user_from_voice_channel(db, voice_client, channel, &user.id).await;
+        outcomes.push(removal_outcome(&channel.id, &user.id, removed));
+    }
+
+    member_sync_result(outcomes)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -21090,5 +22445,953 @@ mod tests {
                 "{teardown} must tear down exactly the listed keys, in the list's order"
             );
         }
+    }
+
+    // ---- the call encryption mode and the guest rules ----
+    //
+    // The gate, the connect re-check, the move and the two call teardowns
+    // against a real database, Redis on the shared runtime and the SFU
+    // stub. The feature switches are off in this crate's test configuration,
+    // so the rows with guest access on go through `voice_mode_gate_with`.
+
+    /// A server, its owner, and one ordinary member of it.
+    async fn mode_server(db: &Database, tag: &str) -> (Server, User, User) {
+        use crate::Member;
+        use revolt_models::v0::DataCreateServer;
+
+        let owner = User::create(db, format!("ModeOwner{tag}"), None, None)
+            .await
+            .expect("`User`");
+        let server = Server::create(
+            db,
+            DataCreateServer {
+                name: format!("ModeServer{tag}"),
+                description: None,
+                nsfw: None,
+            },
+            &owner,
+            false,
+        )
+        .await
+        .expect("`Server`")
+        .0;
+        let member = User::create(db, format!("ModeMember{tag}"), None, None)
+            .await
+            .expect("`User`");
+        Member::create(db, &server, &member, None)
+            .await
+            .expect("`Member`");
+
+        (server, owner, member)
+    }
+
+    /// Store call settings on a voice channel. Nothing is written for a
+    /// channel that is to have none.
+    async fn set_call_settings(
+        db: &Database,
+        channel: &mut Channel,
+        e2ee_mode: Option<VoiceE2eeMode>,
+        allow_guests: Option<bool>,
+    ) {
+        use crate::PartialChannel;
+
+        if e2ee_mode.is_none() && allow_guests.is_none() {
+            return;
+        }
+        channel
+            .update(
+                db,
+                PartialChannel {
+                    voice: Some(crate::VoiceInformation {
+                        e2ee_mode,
+                        allow_guests,
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                },
+                vec![],
+            )
+            .await
+            .expect("the call settings");
+    }
+
+    /// A voice channel of `server` with the given call settings stored.
+    async fn mode_voice_channel(
+        db: &Database,
+        server: &mut Server,
+        name: &str,
+        e2ee_mode: Option<VoiceE2eeMode>,
+        allow_guests: Option<bool>,
+    ) -> Channel {
+        use revolt_models::v0::{DataCreateServerChannel, LegacyServerChannelType};
+
+        let mut channel = Channel::create_server_channel(
+            db,
+            server,
+            DataCreateServerChannel {
+                channel_type: LegacyServerChannelType::Voice,
+                name: name.to_string(),
+                ..Default::default()
+            },
+            true,
+        )
+        .await
+        .expect("`Channel`");
+        set_call_settings(db, &mut channel, e2ee_mode, allow_guests).await;
+        channel
+    }
+
+    /// An open Call group of `channel_id`, created by `user_id`.
+    fn open_call_group(channel_id: &str, user_id: &str) -> crate::MlsGroup {
+        let creator = crate::MlsMemberDevice {
+            user_id: user_id.to_string(),
+            device_id: "01".repeat(16),
+        };
+
+        crate::MlsGroup {
+            id: "ab".repeat(32),
+            channel_id: channel_id.to_string(),
+            open: true,
+            created_by: creator.clone(),
+            created_at: Timestamp::now_utc(),
+            current_epoch: 0,
+            members: vec![creator],
+            closed_at: None,
+            superseded_by: None,
+            kind: crate::MlsGroupKind::Call,
+            generation: None,
+            seat_list_ad_sha256: None,
+            pending_removals: vec![],
+            member_added: vec![],
+            pending_device_removals: vec![],
+            signer_lost: None,
+            rejoin_readd: vec![],
+            history_visible_at_create: None,
+        }
+    }
+
+    /// What makes a user a guest of `server_id`.
+    fn guest_info_of(server_id: &str) -> crate::GuestInfo {
+        crate::GuestInfo {
+            expires_at: Timestamp::now_utc() + Duration::days(7),
+            server: server_id.to_string(),
+            upgrading: None,
+        }
+    }
+
+    /// The gate by mode, seat and guest, on the database `TEST_DB` names.
+    ///
+    /// Members: a channel with no mode and an Open one take any well-formed
+    /// seat; an Encrypted-only one takes a device seat and the leg of one,
+    /// and refuses a bare seat and the leg of one; a mode this build does
+    /// not know refuses every seat; a malformed seat is refused everywhere.
+    /// The server owner is bound like anybody. All of it with the switch for
+    /// setting a mode OFF, which is how this crate's tests run: a stored
+    /// mode is enforced regardless.
+    ///
+    /// Guests: admitted only as a bare seat in an Open channel with the
+    /// guest toggle on, in a server that takes guests and is not the Welcome
+    /// server, with guest access on and no Call group open.
+    #[test]
+    fn the_mode_gate_answers_by_mode_seat_and_guest() {
+        rt().block_on(async {
+            database_test!(|db| async move { the_mode_gate_case(db).await });
+        })
+    }
+
+    async fn the_mode_gate_case(db: Database) {
+        use crate::{PartialServer, VoiceModeRefusal as Refusal, VoiceSeat as Seat};
+
+        let config = config().await;
+        assert!(
+            !config.features.voice_e2ee_mode.enabled && !config.features.guests.enabled,
+            "these rows are about both switches being off"
+        );
+
+        let (mut server, owner, member) = mode_server(&db, "Gate").await;
+        let automatic = mode_voice_channel(&db, &mut server, "Automatic", None, None).await;
+        let open = mode_voice_channel(&db, &mut server, "Open", Some(VoiceE2eeMode::Open), None)
+            .await;
+        let open_guests = mode_voice_channel(
+            &db,
+            &mut server,
+            "OpenGuests",
+            Some(VoiceE2eeMode::Open),
+            Some(true),
+        )
+        .await;
+        let encrypted = mode_voice_channel(
+            &db,
+            &mut server,
+            "Encrypted",
+            Some(VoiceE2eeMode::EncryptedOnly),
+            None,
+        )
+        .await;
+        let unknown = mode_voice_channel(
+            &db,
+            &mut server,
+            "Unknown",
+            Some(VoiceE2eeMode::Unknown),
+            None,
+        )
+        .await;
+
+        let leg = |primary_has_device| Seat::ScreenLeg { primary_has_device };
+        let member_rows = [
+            ("no mode, bare", &automatic, Seat::Bare, Ok(())),
+            ("no mode, device", &automatic, Seat::Device, Ok(())),
+            ("no mode, leg of a bare seat", &automatic, leg(false), Ok(())),
+            ("no mode, malformed", &automatic, Seat::Malformed, Err(Refusal::MalformedSeat)),
+            ("Open, bare", &open, Seat::Bare, Ok(())),
+            ("Open, device", &open, Seat::Device, Ok(())),
+            ("Open with guests, device", &open_guests, Seat::Device, Ok(())),
+            ("Encrypted-only, bare", &encrypted, Seat::Bare, Err(Refusal::DeviceRequired)),
+            ("Encrypted-only, device", &encrypted, Seat::Device, Ok(())),
+            ("Encrypted-only, leg of a device", &encrypted, leg(true), Ok(())),
+            (
+                "Encrypted-only, leg of a bare seat",
+                &encrypted,
+                leg(false),
+                Err(Refusal::DeviceRequired),
+            ),
+            ("Encrypted-only, malformed", &encrypted, Seat::Malformed, Err(Refusal::MalformedSeat)),
+            ("unknown mode, device", &unknown, Seat::Device, Err(Refusal::UnknownMode)),
+            ("unknown mode, bare", &unknown, Seat::Bare, Err(Refusal::UnknownMode)),
+            ("unknown mode, leg of a device", &unknown, leg(true), Err(Refusal::UnknownMode)),
+        ];
+        for (name, channel, seat, expected) in member_rows {
+            assert_eq!(
+                voice_mode_gate(&db, &member, channel, seat)
+                    .await
+                    .expect("a member's answer reads nothing"),
+                expected,
+                "member: {name}"
+            );
+        }
+        assert_eq!(
+            voice_mode_gate(&db, &owner, &encrypted, Seat::Bare)
+                .await
+                .expect("the gate"),
+            Err(Refusal::DeviceRequired),
+            "the server owner is bound too"
+        );
+        assert_eq!(
+            voice_mode_gate(&db, &owner, &unknown, Seat::Device)
+                .await
+                .expect("the gate"),
+            Err(Refusal::UnknownMode),
+            "the server owner is bound too"
+        );
+
+        let mut guest = User::create(&db, "ModeGuestGate".to_string(), None, None)
+            .await
+            .expect("`User`");
+        guest.guest = Some(guest_info_of(&server.id));
+
+        async fn guest_gate(
+            db: &Database,
+            guest: &User,
+            channel: &Channel,
+            seat: Seat,
+            guests_enabled: bool,
+            welcome: Option<&str>,
+        ) -> std::result::Result<(), Refusal> {
+            voice_mode_gate_with(db, guest, channel, seat, guests_enabled, welcome)
+                .await
+                .expect("the gate reads")
+        }
+
+        // The server does not take guests yet.
+        assert_eq!(
+            guest_gate(&db, &guest, &open_guests, Seat::Bare, true, None).await,
+            Err(Refusal::GuestsOffHere),
+            "a server that does not take guests"
+        );
+
+        db.update_server(
+            &server.id,
+            &PartialServer {
+                allow_guests: Some(true),
+                ..Default::default()
+            },
+            vec![],
+        )
+        .await
+        .expect("the server takes guests");
+
+        let other_server = Some("01SOMEOTHERSERVER000000000");
+        let this_server = Some(server.id.as_str());
+        let guest_rows = [
+            ("everything in place", &open_guests, Seat::Bare, true, None, Ok(())),
+            ("another Welcome server", &open_guests, Seat::Bare, true, other_server, Ok(())),
+            (
+                "guest access switched off",
+                &open_guests,
+                Seat::Bare,
+                false,
+                None,
+                Err(Refusal::GuestsOffHere),
+            ),
+            (
+                "the Welcome server",
+                &open_guests,
+                Seat::Bare,
+                true,
+                this_server,
+                Err(Refusal::GuestsOffHere),
+            ),
+            ("Open, guest toggle off", &open, Seat::Bare, true, None, Err(Refusal::GuestsOffHere)),
+            ("no mode", &automatic, Seat::Bare, true, None, Err(Refusal::GuestChannelNotOpen)),
+            (
+                "Encrypted-only",
+                &encrypted,
+                Seat::Bare,
+                true,
+                None,
+                Err(Refusal::GuestChannelNotOpen),
+            ),
+            ("unknown mode", &unknown, Seat::Bare, true, None, Err(Refusal::UnknownMode)),
+            (
+                "a device seat",
+                &open_guests,
+                Seat::Device,
+                true,
+                None,
+                Err(Refusal::GuestChannelNotOpen),
+            ),
+            (
+                "a screen leg",
+                &open_guests,
+                leg(false),
+                true,
+                None,
+                Err(Refusal::GuestChannelNotOpen),
+            ),
+            (
+                "a malformed seat",
+                &open_guests,
+                Seat::Malformed,
+                true,
+                None,
+                Err(Refusal::MalformedSeat),
+            ),
+        ];
+        for (name, channel, seat, guests_enabled, welcome, expected) in guest_rows {
+            assert_eq!(
+                guest_gate(&db, &guest, channel, seat, guests_enabled, welcome).await,
+                expected,
+                "guest: {name}"
+            );
+        }
+
+        // The configuration as it is: guest access off, so no guest gets in.
+        assert_eq!(
+            voice_mode_gate(&db, &guest, &open_guests, Seat::Bare)
+                .await
+                .expect("the gate reads"),
+            Err(Refusal::GuestsOffHere),
+            "guest access is off in this configuration"
+        );
+
+        // An open Call group means calls here may be encrypted.
+        let group = open_call_group(open_guests.id(), &member.id);
+        db.create_mls_group(&group, None)
+            .await
+            .expect("the Call group");
+        assert_eq!(
+            guest_gate(&db, &guest, &open_guests, Seat::Bare, true, None).await,
+            Err(Refusal::GuestChannelNotOpen),
+            "a Call group is open"
+        );
+        assert_eq!(
+            voice_mode_gate(&db, &member, &open_guests, Seat::Bare)
+                .await
+                .expect("the gate"),
+            Ok(()),
+            "a member is not asked about the Call group"
+        );
+        db.close_mls_group(&group.id)
+            .await
+            .expect("the group closes");
+        assert_eq!(
+            guest_gate(&db, &guest, &open_guests, Seat::Bare, true, None).await,
+            Ok(()),
+            "control: with the group closed the guest is admitted again"
+        );
+    }
+
+    /// The connect re-check holds the joining identity to the channel's
+    /// call mode, on both of its admissions.
+    ///
+    /// A member in a channel with no mode takes the path it always did, a
+    /// malformed identity included. With a mode stored: Open takes a bare
+    /// and a device seat and refuses a malformed one; Encrypted-only takes a
+    /// device seat and its leg and refuses a bare seat, its leg and a
+    /// malformed identity; an unknown mode refuses every identity.
+    ///
+    /// And the move admission key (a member without Connect): a key naming
+    /// the bare identity admits it into a channel with no mode, and no
+    /// longer once the channel is Encrypted-only, where a key naming the
+    /// device identity still admits that one.
+    #[test]
+    fn the_connect_recheck_holds_a_connection_to_the_call_mode() {
+        rt().block_on(the_connect_recheck_holds_a_connection_to_the_call_mode_case())
+    }
+
+    async fn the_connect_recheck_holds_a_connection_to_the_call_mode_case() {
+        use crate::PartialChannel;
+        use revolt_permissions::OverrideField;
+
+        let db = Database::Reference(Default::default());
+        let (mut server, _owner, member) = mode_server(&db, "Recheck").await;
+        let automatic = mode_voice_channel(&db, &mut server, "Automatic", None, None).await;
+        let open = mode_voice_channel(&db, &mut server, "Open", Some(VoiceE2eeMode::Open), None)
+            .await;
+        let encrypted = mode_voice_channel(
+            &db,
+            &mut server,
+            "Encrypted",
+            Some(VoiceE2eeMode::EncryptedOnly),
+            None,
+        )
+        .await;
+        let unknown = mode_voice_channel(
+            &db,
+            &mut server,
+            "Unknown",
+            Some(VoiceE2eeMode::Unknown),
+            None,
+        )
+        .await;
+        let mut moved_into = mode_voice_channel(&db, &mut server, "MovedInto", None, None).await;
+
+        let user = member.id.clone();
+        let bare = user.clone();
+        let device = format!("{user}:D1");
+        let device_leg = format!("{user}:D1:screen");
+        let bare_leg = format!("{user}::screen");
+        let odd = format!("{user}:D1:x");
+
+        async fn allowed(db: &Database, channel: &Channel, user: &str, identity: &str) -> bool {
+            voice_connect_still_allowed(db, channel.id(), user, identity)
+                .await
+                .expect("the re-check reads")
+        }
+
+        let rows = [
+            ("no mode, bare", &automatic, &bare, true),
+            ("no mode, device", &automatic, &device, true),
+            ("no mode, malformed: as before the modes", &automatic, &odd, true),
+            ("Open, bare", &open, &bare, true),
+            ("Open, device", &open, &device, true),
+            ("Open, malformed", &open, &odd, false),
+            ("Encrypted-only, bare", &encrypted, &bare, false),
+            ("Encrypted-only, device", &encrypted, &device, true),
+            ("Encrypted-only, leg of a device", &encrypted, &device_leg, true),
+            ("Encrypted-only, leg of a bare seat", &encrypted, &bare_leg, false),
+            ("Encrypted-only, malformed", &encrypted, &odd, false),
+            ("unknown mode, bare", &unknown, &bare, false),
+            ("unknown mode, device", &unknown, &device, false),
+            ("unknown mode, leg of a device", &unknown, &device_leg, false),
+        ];
+        let mut answers = Vec::new();
+        for (name, channel, identity, expected) in rows {
+            answers.push((name, allowed(&db, channel, &user, identity).await, expected));
+        }
+
+        // The admission key exit: no Connect, a key naming the identity.
+        moved_into
+            .update(
+                &db,
+                PartialChannel {
+                    default_permissions: Some(OverrideField {
+                        a: 0,
+                        d: ChannelPermission::Connect as i64,
+                    }),
+                    ..Default::default()
+                },
+                vec![],
+            )
+            .await
+            .expect("channel override");
+        write_move_admission(&user, moved_into.id(), &bare, MOVE_ADMISSION_TTL_SECS)
+            .await
+            .unwrap();
+        let bare_by_key = allowed(&db, &moved_into, &user, &bare).await;
+
+        set_call_settings(&db, &mut moved_into, Some(VoiceE2eeMode::EncryptedOnly), None).await;
+        let bare_by_key_encrypted = allowed(&db, &moved_into, &user, &bare).await;
+        write_move_admission(&user, moved_into.id(), &device, MOVE_ADMISSION_TTL_SECS)
+            .await
+            .unwrap();
+        let device_by_key_encrypted = allowed(&db, &moved_into, &user, &device).await;
+
+        let _: () = get_connection()
+            .await
+            .unwrap()
+            .del(move_admission_key(&user, moved_into.id()))
+            .await
+            .unwrap();
+
+        for (name, answer, expected) in answers {
+            assert_eq!(answer, expected, "{name}");
+        }
+        assert!(
+            bare_by_key,
+            "control: with no mode the key admits the bare identity it names"
+        );
+        assert!(
+            !bare_by_key_encrypted,
+            "the same key no longer carries a bare seat into an Encrypted-only channel"
+        );
+        assert!(
+            device_by_key_encrypted,
+            "a key naming a device identity still admits it there"
+        );
+    }
+
+    /// The move, end to end on the SFU stub, across call modes. The event
+    /// reaches the owning session with a token only between channels of the
+    /// same mode; between different modes with none; and a seat the
+    /// destination's mode would refuse is not moved at all, with nothing
+    /// written and nothing published. `Some(true)`: moved with a token,
+    /// `Some(false)`: moved without one, `None`: `TargetCannotJoin`.
+    #[test]
+    fn a_move_across_call_modes_is_tokenless_or_refused_end_to_end() {
+        rt().block_on(a_move_across_call_modes_case())
+    }
+
+    async fn a_move_across_call_modes_case() {
+        use crate::VoiceE2eeMode::{EncryptedOnly, Open, Unknown};
+
+        let rows = [
+            ("no mode either side, bare", None, None, None, Some(true)),
+            (
+                "Encrypted-only both, device",
+                Some(EncryptedOnly),
+                Some(EncryptedOnly),
+                Some("D1"),
+                Some(true),
+            ),
+            ("into Encrypted-only, device", None, Some(EncryptedOnly), Some("D1"), Some(false)),
+            ("into Encrypted-only, bare", None, Some(EncryptedOnly), None, None),
+            ("Open into Encrypted-only, bare", Some(Open), Some(EncryptedOnly), None, Some(false)),
+            ("into Open, device", None, Some(Open), Some("D1"), Some(false)),
+            ("out of Open, bare", Some(Open), None, None, Some(false)),
+            ("into an unknown mode, device", None, Some(Unknown), Some("D1"), None),
+            ("unknown mode both, device", Some(Unknown), Some(Unknown), Some("D1"), None),
+        ];
+
+        for (name, source_mode, destination_mode, device, expected) in rows {
+            let mut case = move_case("M").await;
+            set_call_settings(&case.db, &mut case.source, source_mode, None).await;
+            set_call_settings(&case.db, &mut case.destination, destination_mode, None).await;
+            let owner = unique_session("MODE", &case);
+            let owner = owner.as_str();
+            let identity = move_token_identity(&case.target.id, device);
+            if let Some(device) = device {
+                case.db
+                    .insert_e2ee_identity(&identity_row(&case.target.id, device, owner))
+                    .await
+                    .expect("identity row");
+            }
+            case.connect(Some(owner), device).await;
+            let sfu = move_stub(&[(identity.as_str(), "N-MODE")]);
+            let voice_client = case.voice_client(&sfu);
+
+            let (result, on_session, on_user) = moves_published_by(
+                &case.target.id,
+                owner,
+                case.move_now(&voice_client, Some(owner), MovePolicy::Moderator),
+            )
+            .await;
+            let seen = sfu.finish();
+            let node = get_channel_node(case.destination.id()).await.unwrap();
+            let carried = get_voice_participant_session(case.destination.id(), &case.target.id)
+                .await
+                .unwrap();
+            case.cleanup().await;
+
+            assert!(on_user.is_empty(), "{name}: {on_user:?}");
+            match expected {
+                None => {
+                    assert_eq!(
+                        result.expect("an outcome, not an error"),
+                        VoiceMoveOutcome::TargetCannotJoin,
+                        "{name}"
+                    );
+                    assert!(on_session.is_empty(), "{name}: {on_session:?}");
+                    assert_eq!(
+                        seen,
+                        sfu_requests(&[(stub::LIST, "")]),
+                        "{name}: nothing but the listing"
+                    );
+                    assert_eq!((node, carried), (None, None), "{name}: nothing written");
+                }
+                Some(with_token) => {
+                    assert!(
+                        matches!(result, Ok(VoiceMoveOutcome::Moved { .. })),
+                        "{name}: {result:?}"
+                    );
+                    assert_eq!(on_session.len(), 1, "{name}: {on_session:?}");
+                    let EventV1::UserMoveVoiceChannel {
+                        device_id,
+                        conn_nonce,
+                        token,
+                        ..
+                    } = on_session[0].clone()
+                    else {
+                        unreachable!()
+                    };
+                    assert_eq!(token.is_some(), with_token, "{name}");
+                    if let Some(token) = token {
+                        let claims = livekit_api::access_token::Claims::from_unverified(&token)
+                            .expect("decode token");
+                        assert_eq!(claims.sub, identity, "{name}");
+                    } else {
+                        assert_eq!(
+                            (device_id, conn_nonce),
+                            (None, None),
+                            "{name}: a move with no token names no connection"
+                        );
+                    }
+                    assert_eq!(carried.as_deref(), Some(owner), "{name}: the owner is carried");
+                }
+            }
+        }
+    }
+
+    /// One answer of `voice_channel_call_live` with a node pinned and the
+    /// SFU answering its listing with `reply`.
+    async fn live_with_listing(
+        db: &Database,
+        channel: &UserVoiceChannel,
+        reply: stub::Reply,
+    ) -> bool {
+        let sfu = stub::Stub::serve(stub::routes(vec![(stub::LIST, reply)]));
+        let live = voice_channel_call_live(db, &stub::voice_client(sfu.url()), channel)
+            .await
+            .expect("the read");
+        sfu.finish();
+        live
+    }
+
+    /// "Live" is a recorded roster, or an open Call group, or a node whose
+    /// room the SFU lists somebody in. A node alone is not: the key can
+    /// outlive the last leave. An SFU that cannot answer reads as live.
+    #[test]
+    fn a_call_is_live_by_roster_call_group_or_listed_room() {
+        rt().block_on(a_call_is_live_case())
+    }
+
+    async fn a_call_is_live_case() {
+        let (channel, user, _server) = connection_case_ids("LIVE");
+        let db = Database::Reference(Default::default());
+
+        let unasked = stub::Stub::serve(|_, _| stub::internal());
+        let quiet = stub::voice_client(unasked.url());
+        let nothing = voice_channel_call_live(&db, &quiet, &channel).await.unwrap();
+
+        create_voice_state(&channel, &user, Timestamp::now_utc())
+            .await
+            .unwrap();
+        let roster = voice_channel_call_live(&db, &quiet, &channel).await.unwrap();
+        delete_voice_state(&channel, &user).await.expect("cleanup");
+
+        let group = open_call_group(&channel.id, &user);
+        db.create_mls_group(&group, None)
+            .await
+            .expect("the Call group");
+        let call_group = voice_channel_call_live(&db, &quiet, &channel).await.unwrap();
+        db.close_mls_group(&group.id).await.expect("closed");
+        let closed_group = voice_channel_call_live(&db, &quiet, &channel).await.unwrap();
+        let asked = unasked.finish();
+
+        set_channel_node(&channel.id, stub::NODE).await.unwrap();
+        let listed = live_with_listing(
+            &db,
+            &channel,
+            stub::ok(stub::list_participants_response(&[(user.as_str(), "")])),
+        )
+        .await;
+        let empty_room = live_with_listing(
+            &db,
+            &channel,
+            stub::ok(stub::list_participants_response(&[])),
+        )
+        .await;
+        let no_room = live_with_listing(&db, &channel, stub::not_found()).await;
+        let sfu_down = live_with_listing(&db, &channel, stub::internal()).await;
+        delete_channel_node(&channel.id).await.expect("cleanup");
+
+        assert!(!nothing, "no roster, no group, no node");
+        assert!(roster, "a recorded roster");
+        assert!(call_group, "an open Call group");
+        assert!(!closed_group, "control: a closed group is not a live call");
+        assert!(asked.is_empty(), "with no node the SFU is not asked: {asked:?}");
+        assert!(listed, "a node whose room the SFU lists somebody in");
+        assert!(!empty_room, "a node whose room is empty");
+        assert!(!no_room, "a node whose room the SFU no longer has");
+        assert!(sfu_down, "an SFU that cannot answer reads as live");
+    }
+
+    /// Ending a call: the open Call group is closed, the room is deleted
+    /// when the SFU still has it, and the voice state is cleared, for
+    /// everybody recorded and everybody listed. Three cases:
+    ///
+    /// - a live room: listed once, deleted once, and a second run finds
+    ///   nothing left and asks the SFU nothing;
+    /// - a room the SFU no longer has: no delete, still success;
+    /// - a delete that fails: the error is returned with the group already
+    ///   closed and the state still standing, and the run after it finishes
+    ///   the job;
+    /// - (wave B r5) a delete answered `not_found` for a room that, listed
+    ///   again, is gone: success; and, the control, for a room still listed:
+    ///   the error.
+    #[test]
+    fn ending_a_call_closes_the_group_and_can_be_run_again() {
+        rt().block_on(ending_a_call_case())
+    }
+
+    async fn ending_a_call_case() {
+        use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
+
+        async fn seeded(tag: &str) -> (Database, UserVoiceChannel, String, crate::MlsGroup) {
+            let (channel, user, _server) = connection_case_ids(tag);
+            let db = Database::Reference(Default::default());
+            let group = open_call_group(&channel.id, &user);
+            db.create_mls_group(&group, None)
+                .await
+                .expect("the Call group");
+            create_voice_state(&channel, &user, Timestamp::now_utc())
+                .await
+                .unwrap();
+            set_channel_node(&channel.id, stub::NODE).await.unwrap();
+            (db, channel, user, group)
+        }
+
+        async fn left_behind(
+            db: &Database,
+            channel: &UserVoiceChannel,
+        ) -> (Option<Vec<String>>, Option<String>, bool) {
+            (
+                get_voice_channel_members(channel).await.unwrap(),
+                get_channel_node(&channel.id).await.unwrap(),
+                db.fetch_open_mls_group_for_channel(&channel.id, crate::MlsGroupKind::Call)
+                    .await
+                    .unwrap()
+                    .is_some(),
+            )
+        }
+
+        // A live room, with somebody in it the roster does not name.
+        let (db, channel, user, _group) = seeded("END1").await;
+        let unrecorded = format!("{user}X:D1");
+        let sfu = stub::Stub::serve(stub::routes(vec![
+            (
+                stub::LIST,
+                stub::ok(stub::list_participants_response(&[
+                    (user.as_str(), ""),
+                    (unrecorded.as_str(), ""),
+                ])),
+            ),
+            (stub::DELETE_ROOM, stub::ok(Vec::new())),
+        ]));
+        let ended = end_voice_channel_call(&db, &stub::voice_client(sfu.url()), &channel).await;
+        let seen = sfu.finish();
+        let after = left_behind(&db, &channel).await;
+        let quiet = stub::Stub::serve(|_, _| stub::internal());
+        let again = end_voice_channel_call(&db, &stub::voice_client(quiet.url()), &channel).await;
+        let seen_again = quiet.finish();
+
+        assert!(ended.is_ok(), "{ended:?}");
+        assert_eq!(
+            seen.iter().map(|(path, _)| path.as_str()).collect::<Vec<_>>(),
+            vec![stub::LIST, stub::DELETE_ROOM],
+            "one listing, then the delete"
+        );
+        assert_eq!(after, (None, None, false), "roster, node and open group are gone");
+        assert!(again.is_ok(), "a second run is success: {again:?}");
+        assert!(seen_again.is_empty(), "and asks the SFU nothing: {seen_again:?}");
+
+        // A room the SFU no longer has.
+        let (db, channel, _user, _group) = seeded("END2").await;
+        let sfu = stub::Stub::serve(stub::routes(vec![(stub::LIST, stub::not_found())]));
+        let ended = end_voice_channel_call(&db, &stub::voice_client(sfu.url()), &channel).await;
+        let seen = sfu.finish();
+        let after = left_behind(&db, &channel).await;
+
+        assert!(ended.is_ok(), "a room already gone is success: {ended:?}");
+        assert!(requested(&seen, stub::DELETE_ROOM).is_empty(), "{seen:?}");
+        assert_eq!(after, (None, None, false));
+
+        // A delete that fails, then the run after it.
+        let (db, channel, user, _group) = seeded("END3").await;
+        let listing = stub::list_participants_response(&[(user.as_str(), "")]);
+        let down = stub::Stub::serve(stub::routes(vec![(stub::LIST, stub::ok(listing.clone()))]));
+        let failed = end_voice_channel_call(&db, &stub::voice_client(down.url()), &channel).await;
+        down.finish();
+        let after_failure = left_behind(&db, &channel).await;
+        let working = stub::Stub::serve(stub::routes(vec![
+            (stub::LIST, stub::ok(listing)),
+            (stub::DELETE_ROOM, stub::ok(Vec::new())),
+        ]));
+        let retried =
+            end_voice_channel_call(&db, &stub::voice_client(working.url()), &channel).await;
+        let seen = working.finish();
+        let after_retry = left_behind(&db, &channel).await;
+        delete_channel_voice_state(&channel, &[user.clone()])
+            .await
+            .expect("cleanup");
+
+        assert!(failed.is_err(), "a failed delete is the answer");
+        assert_eq!(
+            after_failure,
+            (Some(vec![user.clone()]), Some(stub::NODE.to_string()), false),
+            "the group is closed before the SFU is asked; the state still stands"
+        );
+        assert!(retried.is_ok(), "{retried:?}");
+        assert_eq!(requested(&seen, stub::DELETE_ROOM).len(), 1, "{seen:?}");
+        assert_eq!(after_retry, (None, None, false));
+
+        // Wave B r5: a room that goes between the listing and the delete.
+        // The delete answers `not_found`, and the room, listed once more, is
+        // gone too: success, and the state is cleared.
+        let (db, channel, user, _group) = seeded("END4").await;
+        let listing = stub::list_participants_response(&[(user.as_str(), "")]);
+        let listings = AtomicUsize::new(0);
+        let gone = stub::Stub::serve(move |path, _| {
+            if path == stub::LIST && listings.fetch_add(1, AtomicOrdering::SeqCst) == 0 {
+                stub::ok(listing.clone())
+            } else if path == stub::LIST || path == stub::DELETE_ROOM {
+                stub::not_found()
+            } else {
+                stub::internal()
+            }
+        });
+        let ended = end_voice_channel_call(&db, &stub::voice_client(gone.url()), &channel).await;
+        let seen = gone.finish();
+        let after_gone = left_behind(&db, &channel).await;
+
+        assert!(
+            ended.is_ok(),
+            "a room gone by the delete is success: {ended:?}"
+        );
+        assert_eq!(
+            seen.iter().map(|(path, _)| path.as_str()).collect::<Vec<_>>(),
+            vec![stub::LIST, stub::DELETE_ROOM, stub::LIST],
+            "the listing, the delete, and one more listing after it failed"
+        );
+        assert_eq!(after_gone, (None, None, false));
+
+        // Control: the same `not_found` from the delete while the room is
+        // still listed is the error, and the state still stands.
+        let (db, channel, user, _group) = seeded("END5").await;
+        let listing = stub::list_participants_response(&[(user.as_str(), "")]);
+        let up = stub::Stub::serve(stub::routes(vec![
+            (stub::LIST, stub::ok(listing)),
+            (stub::DELETE_ROOM, stub::not_found()),
+        ]));
+        let still_up = end_voice_channel_call(&db, &stub::voice_client(up.url()), &channel).await;
+        up.finish();
+        let after_still_up = left_behind(&db, &channel).await;
+        delete_channel_voice_state(&channel, &[user.clone()])
+            .await
+            .expect("cleanup");
+
+        assert!(still_up.is_err(), "the room is still up: {still_up:?}");
+        assert_eq!(after_still_up.0, Some(vec![user.clone()]));
+        assert_eq!(after_still_up.1.as_deref(), Some(stub::NODE));
+        assert!(!after_still_up.2, "the group is closed first");
+    }
+
+    /// Removing the guests of a call: the recorded roster and ONE listing
+    /// name who is seated, and only the guests among them are removed. A
+    /// guest the roster does not name is reached through the listing; a
+    /// member, recorded and listed, is left alone. A second run is success.
+    #[test]
+    fn only_the_guests_of_a_call_are_removed() {
+        rt().block_on(only_the_guests_of_a_call_are_removed_case())
+    }
+
+    async fn only_the_guests_of_a_call_are_removed_case() {
+        use crate::PartialUser;
+
+        let (channel, _user, server) = connection_case_ids("GST");
+        let db = Database::Reference(Default::default());
+        let guest_data = || PartialUser {
+            guest: Some(guest_info_of(&server)),
+            ..Default::default()
+        };
+        let member = User::create(&db, "GstMember".to_string(), None, None)
+            .await
+            .expect("`User`");
+        let recorded_guest = User::create(&db, "GstRecorded".to_string(), None, guest_data())
+            .await
+            .expect("`User`");
+        let listed_guest = User::create(&db, "GstListed".to_string(), None, guest_data())
+            .await
+            .expect("`User`");
+        assert!(
+            recorded_guest.is_guest() && listed_guest.is_guest() && !member.is_guest(),
+            "the fixture"
+        );
+
+        for seated in [&member, &recorded_guest] {
+            create_voice_state(&channel, &seated.id, Timestamp::now_utc())
+                .await
+                .unwrap();
+        }
+        set_channel_node(&channel.id, stub::NODE).await.unwrap();
+
+        let listing = stub::list_participants_response(&[
+            (member.id.as_str(), ""),
+            (recorded_guest.id.as_str(), ""),
+            (listed_guest.id.as_str(), ""),
+        ]);
+        let serve = || {
+            stub::Stub::serve(stub::routes(vec![
+                (stub::LIST, stub::ok(listing.clone())),
+                (stub::REMOVE, stub::ok(Vec::new())),
+            ]))
+        };
+
+        let sfu = serve();
+        let removed =
+            remove_guests_from_voice_channel(&db, &stub::voice_client(sfu.url()), &channel).await;
+        let seen = sfu.finish();
+        let roster = get_voice_channel_members(&channel).await.unwrap();
+
+        let sfu = serve();
+        let again =
+            remove_guests_from_voice_channel(&db, &stub::voice_client(sfu.url()), &channel).await;
+        sfu.finish();
+
+        delete_channel_voice_state(
+            &channel,
+            &[member.id.clone(), recorded_guest.id.clone(), listed_guest.id.clone()],
+        )
+        .await
+        .expect("cleanup");
+
+        assert!(removed.is_ok(), "{removed:?}");
+        let evicted: BTreeSet<String> = requested(&seen, stub::REMOVE)
+            .iter()
+            .map(|identity| user_id_from_participant_identity(identity).to_string())
+            .collect();
+        assert_eq!(
+            evicted,
+            [recorded_guest.id.clone(), listed_guest.id.clone()]
+                .into_iter()
+                .collect::<BTreeSet<String>>(),
+            "both guests and nobody else: {seen:?}"
+        );
+        assert_eq!(
+            roster,
+            Some(vec![member.id.clone()]),
+            "the member keeps the seat; the guest's state is gone"
+        );
+        assert!(again.is_ok(), "a second run is success: {again:?}");
     }
 }

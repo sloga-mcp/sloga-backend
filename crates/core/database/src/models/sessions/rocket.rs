@@ -14,10 +14,11 @@ use rocket::{
 ///
 /// The ordinary guards (`Session`, and `User` and `Account` through it) sit
 /// on top and refuse a guest session, so a guest token is useless on every
-/// route that has not opted in to guests. Only two things read this layer
+/// route that has not opted in to guests. Only these read this layer
 /// directly: the rate limiter, so a guest keeps a bucket of its own instead
-/// of sharing one with everyone on its network, and the guard that accepts
-/// guests, which applies its own rules to what it finds.
+/// of sharing one with everyone on its network, and the two guards that
+/// accept guests (`GuestOrUser` and `GuestOrUserSession`), which apply their
+/// own rules to what they find.
 ///
 /// Do not take this as a route guard to get at a session: it skips the guest
 /// refusal. Use `Session`.

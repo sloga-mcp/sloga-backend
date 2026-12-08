@@ -50,7 +50,7 @@ use revolt_database::{
         get_voice_participant_session, move_user_to_voice_channel_expecting, MovePolicy,
         VoiceClient, VoiceMoveOutcome, MOVE_ADMISSION_TTL_SECS,
     },
-    Channel, Database, AMQP,
+    Channel, Database, AMQP, VOICE_MODE_DEVICE_REQUIRED,
 };
 use revolt_result::{create_error, ErrorType, Result, ToRevoltError};
 use tokio::time::{error::Elapsed, sleep};
@@ -192,6 +192,13 @@ enum SweepAction {
 /// member of would otherwise be retried every tick), and `InvalidOperation`
 /// the move's own refusal of a sweep with no owning session, which
 /// `process_candidate` already skips before the call.
+///
+/// The last three are the answers of the AFK channel's call encryption
+/// mode: a guest can only be seated in a channel that is open to guests
+/// (an idle guest stays where it is), and a seat without an encryption
+/// device cannot be moved into a channel that requires one. The move
+/// answers that last one as `TargetCannotJoin`; the error is named here
+/// too so it is backed off whichever way it arrives.
 fn refusal_kind(error: &ErrorType) -> Option<&'static str> {
     Some(match error {
         ErrorType::MissingPermission { .. } => "MissingPermission",
@@ -203,6 +210,11 @@ fn refusal_kind(error: &ErrorType) -> Option<&'static str> {
         ErrorType::UnknownNode => "UnknownNode",
         ErrorType::NotFound => "NotFound",
         ErrorType::InvalidOperation => "InvalidOperation",
+        ErrorType::GuestCallEncrypted => "GuestCallEncrypted",
+        ErrorType::GuestNotAllowed => "GuestNotAllowed",
+        ErrorType::FailedValidation { error } if error.as_str() == VOICE_MODE_DEVICE_REQUIRED => {
+            "VoiceModeDeviceRequired"
+        }
         _ => return None,
     })
 }
@@ -427,6 +439,13 @@ async fn resolve_afk_config(db: &Database, server_id: &str) -> AfkConfig {
 /// its channel re-validated. The sweep then moves nobody, rather than moving
 /// idle members into a channel some of them were never let into. It costs no
 /// I/O: the channel is already in hand, and the config is cached per tick.
+///
+/// The mode arm is the same kind of backstop. A channel whose calls only
+/// take apps with an encryption device cannot be made the AFK channel, and
+/// the AFK channel cannot be given that mode, but a race between the two
+/// edits can still leave it so. The sweep then moves nobody, rather than
+/// asking tick after tick for moves that most seats are refused. A mode
+/// this build does not know counts as that one.
 fn afk_channel_unusable(channel: &Channel, server_id: &str) -> Option<&'static str> {
     if channel.server() != Some(server_id) {
         return Some("the AFK channel is not in this server");
@@ -438,6 +457,10 @@ fn afk_channel_unusable(channel: &Channel, server_id: &str) -> Option<&'static s
 
     if channel.has_client_gate() {
         return Some("the AFK channel is behind an age, password or spoiler gate");
+    }
+
+    if channel.voice_mode().requires_device() {
+        return Some("the AFK channel only takes apps with an encryption device");
     }
 
     None
@@ -1301,12 +1324,29 @@ mod tests {
             // move's refusal of a sweep with no owning session.
             (ErrorType::NotFound, "NotFound"),
             (ErrorType::InvalidOperation, "InvalidOperation"),
+            // The AFK channel's call encryption mode: a guest it is not open
+            // to, and a seat without the device it requires.
+            (ErrorType::GuestCallEncrypted, "GuestCallEncrypted"),
+            (ErrorType::GuestNotAllowed, "GuestNotAllowed"),
+            (
+                ErrorType::FailedValidation {
+                    error: VOICE_MODE_DEVICE_REQUIRED.to_string(),
+                },
+                "VoiceModeDeviceRequired",
+            ),
         ];
         for (error_type, kind) in refusals {
             assert_eq!(sweep_action(&error(error_type)), SweepAction::Refused(kind));
         }
 
-        for other in [ErrorType::InternalError, ErrorType::NotAuthenticated] {
+        for other in [
+            ErrorType::InternalError,
+            ErrorType::NotAuthenticated,
+            // Any other validation failure is not the mode's answer.
+            ErrorType::FailedValidation {
+                error: "something else".to_string(),
+            },
+        ] {
             assert_eq!(
                 sweep_action(&error(other)),
                 SweepAction::Other("move failed")
@@ -2010,11 +2050,62 @@ mod tests {
         let disabled = Some(revolt_database::VoiceInformation {
             max_users: None,
             disabled: true,
+            ..Default::default()
         });
         assert_eq!(
             afk_channel_unusable(&afk_channel("S", false, false, None, disabled), "S"),
             Some("the AFK channel is not a voice channel")
         );
+    }
+
+    /// A designated AFK channel whose calls only take apps with an encryption
+    /// device is a config the sweep cannot use, and so is one with a mode
+    /// this build does not know. No mode, the default one and the
+    /// unencrypted one are usable. The older arms answer first. Control: the
+    /// mode arm deleted.
+    #[test]
+    fn an_afk_channel_that_requires_a_device_is_unusable() {
+        use revolt_database::VoiceE2eeMode;
+
+        const DEVICE: &str = "the AFK channel only takes apps with an encryption device";
+        let voice = |e2ee_mode: Option<VoiceE2eeMode>, disabled: bool| {
+            Some(revolt_database::VoiceInformation {
+                disabled,
+                e2ee_mode,
+                ..Default::default()
+            })
+        };
+
+        for mode in [None, Some(VoiceE2eeMode::Automatic), Some(VoiceE2eeMode::Open)] {
+            let channel = afk_channel("S", false, false, None, voice(mode, false));
+            assert_eq!(afk_channel_unusable(&channel, "S"), None, "{mode:?}");
+        }
+
+        for mode in [VoiceE2eeMode::EncryptedOnly, VoiceE2eeMode::Unknown] {
+            let enabled = || voice(Some(mode), false);
+            let channel = afk_channel("S", false, false, None, enabled());
+            assert_eq!(afk_channel_unusable(&channel, "S"), Some(DEVICE), "{mode:?}");
+
+            // The older arms come first and keep their reasons.
+            let elsewhere = afk_channel("T", false, false, None, enabled());
+            assert_eq!(
+                afk_channel_unusable(&elsewhere, "S"),
+                Some("the AFK channel is not in this server"),
+                "{mode:?}"
+            );
+            let disabled = afk_channel("S", false, false, None, voice(Some(mode), true));
+            assert_eq!(
+                afk_channel_unusable(&disabled, "S"),
+                Some("the AFK channel is not a voice channel"),
+                "{mode:?}"
+            );
+            let gated = afk_channel("S", true, false, None, enabled());
+            assert_eq!(
+                afk_channel_unusable(&gated, "S"),
+                Some("the AFK channel is behind an age, password or spoiler gate"),
+                "{mode:?}"
+            );
+        }
     }
 
     /// `resolve_afk_config` answers `Usable` only through

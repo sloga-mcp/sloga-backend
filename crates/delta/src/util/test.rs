@@ -1046,6 +1046,184 @@ pub async fn try_new_guest_expiring(
 }
 
 // ---------------------------------------------------------------------------
+// Voice mode fixtures
+//
+// The two switches a voice mode test may need, and server voice channels
+// with chosen call settings. The channels are written through the model,
+// which stores the settings it is handed unchecked: no route, no switch, no
+// tidying of the stored form. A stored mode is obeyed whatever the switches
+// say, so a test of a join or a move needs no switch for the mode itself.
+// ---------------------------------------------------------------------------
+
+/// Turn `[features.voice_e2ee_mode]` on for this test process (nextest runs
+/// one test per process), and leave `[features.guests]` off.
+///
+/// The rules of `guests_on` apply: call it FIRST, before
+/// `TestHarness::new()` and before anything else reads the config, and it is
+/// the test's one config overwrite. A test that needs guest access as well
+/// calls `guests_and_voice_mode_on` instead of this and `guests_on`.
+///
+/// Key set: `features.voice_e2ee_mode.enabled = true`. `client_level` is
+/// left as shipped (2).
+pub async fn voice_mode_on() {
+    voice_mode_on_with(|_| {}).await
+}
+
+/// `voice_mode_on`, then `extra` on the same settings, in the one overwrite
+/// the process gets
+pub async fn voice_mode_on_with(extra: impl FnOnce(&mut revolt_config::Settings)) {
+    revolt_config::overwrite_config(|settings| {
+        settings.features.voice_e2ee_mode.enabled = true;
+
+        extra(settings);
+    })
+    .await;
+
+    // Off here means the config was read before the overwrite (the 30 s
+    // cache), or `extra` turned the switch back off
+    assert!(
+        revolt_config::config()
+            .await
+            .features
+            .voice_e2ee_mode
+            .enabled,
+        "`voice_mode_on` did not take: call it before `TestHarness::new()` and before anything \
+         else reads the config"
+    );
+}
+
+/// Turn both `[features.guests]` and `[features.voice_e2ee_mode]` on for
+/// this test process: everything `guests_on` sets (the roomy caps and no
+/// captcha included), and `features.voice_e2ee_mode.enabled = true`. The
+/// same rules: call it FIRST, and it is the test's one config overwrite.
+pub async fn guests_and_voice_mode_on() {
+    guests_and_voice_mode_on_with(|_| {}).await
+}
+
+/// `guests_and_voice_mode_on`, then `extra` on the same settings, in the one
+/// overwrite the process gets. `extra` runs last.
+pub async fn guests_and_voice_mode_on_with(extra: impl FnOnce(&mut revolt_config::Settings)) {
+    guests_on_with(|settings| {
+        settings.features.voice_e2ee_mode.enabled = true;
+
+        extra(settings);
+    })
+    .await;
+
+    assert!(
+        revolt_config::config()
+            .await
+            .features
+            .voice_e2ee_mode
+            .enabled,
+        "`guests_and_voice_mode_on` did not take: `extra` turned the voice mode switch back off"
+    );
+}
+
+impl TestHarness {
+    /// A voice channel of `server` with the call settings a new channel
+    /// has: mode Automatic, guests off, and nothing stored for either
+    pub async fn new_voice_channel(&self, server: &Server) -> Channel {
+        self.new_voice_channel_with(server, None, None).await
+    }
+
+    /// A voice channel of `server` that stores exactly `e2ee_mode` and
+    /// `allow_guests` as its call settings, with no user limit and calling
+    /// on. Nothing is checked or tidied, so a test can also store what the
+    /// routes refuse (guests on without Open, the `Unknown` mode, a written
+    /// out `Automatic`).
+    ///
+    /// The server is read again first, so channels made one after another
+    /// from the same copy all end up in the server's list. The caller's
+    /// copy is not changed. Announces `ChannelCreate` like any new channel.
+    pub async fn new_voice_channel_with(
+        &self,
+        server: &Server,
+        e2ee_mode: Option<v0::VoiceE2eeMode>,
+        allow_guests: Option<bool>,
+    ) -> Channel {
+        let mut server = self.db.fetch_server(&server.id).await.expect("`Server`");
+
+        Channel::create_server_channel(
+            &self.db,
+            &mut server,
+            v0::DataCreateServerChannel {
+                channel_type: v0::LegacyServerChannelType::Voice,
+                name: "Test Voice".to_string(),
+                description: None,
+                nsfw: Some(false),
+                spoiler: None,
+                voice: Some(v0::VoiceInformation {
+                    max_users: None,
+                    disabled: false,
+                    e2ee_mode,
+                    allow_guests,
+                }),
+                announcement: None,
+                ..Default::default()
+            },
+            true,
+        )
+        .await
+        .expect("Failed to make test voice channel")
+    }
+
+    /// A voice channel of `server` whose calls a guest may join: mode Open
+    /// with guests turned on. Whether a guest gets in still depends on the
+    /// server taking guests (`new_guest` turns that on) and on
+    /// `[features.guests]`.
+    pub async fn new_guest_voice_channel(&self, server: &Server) -> Channel {
+        self.new_voice_channel_with(server, Some(v0::VoiceE2eeMode::Open), Some(true))
+            .await
+    }
+
+    /// Store `e2ee_mode` and `allow_guests` as the call settings of an
+    /// existing server channel, straight through the driver: nothing is
+    /// checked or tidied, no call is ended, nobody is removed and no event
+    /// is sent. The user limit and the calling switch stay as stored; a
+    /// channel that had no voice settings becomes a voice channel. Returns
+    /// the channel as stored afterwards.
+    pub async fn store_voice_settings(
+        &self,
+        channel: &Channel,
+        e2ee_mode: Option<v0::VoiceE2eeMode>,
+        allow_guests: Option<bool>,
+    ) -> Channel {
+        let stored = self
+            .db
+            .fetch_channel(channel.id())
+            .await
+            .expect("`Channel`");
+        let (max_users, disabled) = match stored.stored_voice() {
+            Some(voice) => (voice.max_users, voice.disabled),
+            None => (None, false),
+        };
+
+        self.db
+            .update_channel(
+                channel.id(),
+                &PartialChannel {
+                    voice: Some(revolt_database::VoiceInformation {
+                        max_users,
+                        disabled,
+                        e2ee_mode: e2ee_mode.map(Into::into),
+                        allow_guests,
+                    }),
+                    ..Default::default()
+                },
+                vec![],
+            )
+            .await
+            .expect("Failed to store test voice settings");
+
+        self.db
+            .fetch_channel(channel.id())
+            .await
+            .expect("`Channel`")
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Protected-channel fixtures (W2)
 //
 // Built through the database primitives, which verify no signature and run
@@ -2894,5 +3072,171 @@ mod guest_fixture_tests {
             db.fetch_member(&welcome_id, &guest.id).await.is_err(),
             "a guest is never in the Welcome server"
         );
+    }
+}
+
+/// The voice mode fixtures build what the voice mode and guest voice tests
+/// start from. Run under nextest (one process per test): three of these set
+/// the config.
+mod voice_fixture_tests {
+    use revolt_database::VoiceE2eeMode;
+
+    use super::*;
+
+    #[test]
+    fn the_voice_channel_fixtures_store_the_settings_they_are_handed() {
+        rt().block_on(the_voice_channel_fixtures_store_the_settings_they_are_handed_case())
+    }
+
+    /// Fails if: a fixture channel is not a voice channel, stores another
+    /// mode or guest setting than it was handed, stores anything for the
+    /// default, or is missing from the server's list; or `store_voice_settings`
+    /// does not store what it is handed, or loses the user limit.
+    async fn the_voice_channel_fixtures_store_the_settings_they_are_handed_case() {
+        let harness = TestHarness::new().await;
+        let db = &harness.db;
+        let (_, _, owner) = harness.new_user().await;
+        let (server, _) = harness.new_server(&owner).await;
+
+        let automatic = harness.new_voice_channel(&server).await;
+        let encrypted_only = harness
+            .new_voice_channel_with(&server, Some(v0::VoiceE2eeMode::EncryptedOnly), None)
+            .await;
+        let open = harness
+            .new_voice_channel_with(&server, Some(v0::VoiceE2eeMode::Open), None)
+            .await;
+        let guests = harness.new_guest_voice_channel(&server).await;
+
+        for (channel, mode, takes_guests) in [
+            (&automatic, VoiceE2eeMode::Automatic, false),
+            (&encrypted_only, VoiceE2eeMode::EncryptedOnly, false),
+            (&open, VoiceE2eeMode::Open, false),
+            (&guests, VoiceE2eeMode::Open, true),
+        ] {
+            let stored = db
+                .fetch_channel(channel.id())
+                .await
+                .expect("the stored channel");
+            assert!(
+                stored.voice().is_some(),
+                "{}: not a voice channel",
+                channel.id()
+            );
+            assert_eq!(stored.voice_mode(), mode, "{}", channel.id());
+
+            let voice = stored.stored_voice().expect("the stored voice settings");
+            assert_eq!(voice.guests_allowed(), takes_guests, "{}", channel.id());
+            assert_eq!(voice.max_users, None);
+            assert!(!voice.disabled);
+        }
+
+        // The default is stored as nothing at all
+        let voice = db
+            .fetch_channel(automatic.id())
+            .await
+            .expect("the stored channel");
+        let voice = voice.stored_voice().expect("the stored voice settings");
+        assert_eq!((voice.e2ee_mode, voice.allow_guests), (None, None));
+
+        // All four are in the server's list, though each was made from the
+        // same copy of the server, which is as it was
+        assert!(!server.channels.iter().any(|id| id.as_str() == guests.id()));
+        let listed = db.fetch_server(&server.id).await.expect("`Server`").channels;
+        for channel in [&automatic, &encrypted_only, &open, &guests] {
+            assert!(
+                listed.iter().any(|id| id.as_str() == channel.id()),
+                "{}: not in the server's channel list",
+                channel.id()
+            );
+        }
+
+        // Settings stored over a channel that exists: the limit is kept
+        db.update_channel(
+            automatic.id(),
+            &PartialChannel {
+                voice: Some(revolt_database::VoiceInformation {
+                    max_users: Some(5),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+            vec![],
+        )
+        .await
+        .expect("the user limit");
+        let changed = harness
+            .store_voice_settings(&automatic, Some(v0::VoiceE2eeMode::Open), Some(true))
+            .await;
+        assert_eq!(changed.voice_mode(), VoiceE2eeMode::Open);
+        let voice = changed.stored_voice().expect("the stored voice settings");
+        assert!(voice.guests_allowed());
+        assert_eq!(voice.max_users, Some(5));
+
+        // And taken off again
+        let back = harness.store_voice_settings(&automatic, None, None).await;
+        assert_eq!(back.voice_mode(), VoiceE2eeMode::Automatic);
+        let voice = back.stored_voice().expect("the stored voice settings");
+        assert_eq!((voice.e2ee_mode, voice.allow_guests), (None, None));
+        assert_eq!(voice.max_users, Some(5));
+
+        // A text channel handed settings becomes a voice channel
+        let text = harness.new_channel(&server).await;
+        assert!(text.voice().is_none(), "the control: a text channel");
+        let voiced = harness
+            .store_voice_settings(&text, Some(v0::VoiceE2eeMode::EncryptedOnly), None)
+            .await;
+        assert!(voiced.voice().is_some());
+        assert_eq!(voiced.voice_mode(), VoiceE2eeMode::EncryptedOnly);
+    }
+
+    /// Fails if: `voice_mode_on` leaves the voice mode switch off, changes
+    /// the advertised level, or turns guest access on with it.
+    #[test]
+    fn voice_mode_on_turns_the_voice_mode_switch_on_and_nothing_else() {
+        rt().block_on(async {
+            voice_mode_on().await;
+
+            let config = revolt_config::config().await;
+            assert!(config.features.voice_e2ee_mode.enabled);
+            assert_eq!(config.features.voice_e2ee_mode.client_level, 2);
+            assert!(
+                !config.features.guests.enabled,
+                "guest access stays off as shipped"
+            );
+        })
+    }
+
+    /// Fails if: `guests_and_voice_mode_on` leaves either switch off, or
+    /// drops what `guests_on` sets beside the switch.
+    #[test]
+    fn guests_and_voice_mode_on_turns_both_switches_on() {
+        rt().block_on(async {
+            guests_and_voice_mode_on().await;
+
+            let config = revolt_config::config().await;
+            assert!(config.features.voice_e2ee_mode.enabled);
+            assert!(config.features.guests.enabled);
+            assert!(!config.features.guests.require_captcha);
+            assert_eq!(config.features.guests.per_ip_hour, GUEST_TEST_ROOMY_CAP);
+        })
+    }
+
+    /// Fails if: the extra settings of either `_with` form are not applied
+    /// in the same overwrite, after the switches.
+    #[test]
+    fn the_extra_settings_go_into_the_same_overwrite() {
+        rt().block_on(async {
+            guests_and_voice_mode_on_with(|settings| {
+                settings.features.voice_e2ee_mode.client_level = 3;
+                settings.features.guests.per_ip_hour = 2;
+            })
+            .await;
+
+            let config = revolt_config::config().await;
+            assert!(config.features.voice_e2ee_mode.enabled);
+            assert!(config.features.guests.enabled);
+            assert_eq!(config.features.voice_e2ee_mode.client_level, 3);
+            assert_eq!(config.features.guests.per_ip_hour, 2);
+        })
     }
 }

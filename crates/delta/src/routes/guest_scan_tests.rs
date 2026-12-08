@@ -1,8 +1,11 @@
 //! Guest access: which route files may let a guest in.
 //!
 //! Every ordinary request guard (`User`, `Session`, `Account`) refuses a
-//! guest. The one guard that lets a guest through is `GuestOrUser`, so a
-//! route is open to guests exactly when it takes that guard. This scan keeps
+//! guest. Two guards let a guest through: `GuestOrUser`, and
+//! `GuestOrUserSession`, which applies the same rules and hands the route
+//! the session as well as the user. A route is open to guests exactly when
+//! it takes one of them. The second name contains the first, which is what
+//! the scans look for, so "the guard" below means either. This scan keeps
 //! the list of such routes in one reviewed place:
 //!
 //! - a route file whose code (comments and inline `#[cfg(test)]` modules
@@ -20,6 +23,11 @@
 //! `refuse_guest_in_thread` before it does; otherwise a guest would get the
 //! parent's permissions inside a thread. A route that fetches the parent by
 //! hand is not seen by this rule (see `thread_rule` for its limits).
+//!
+//! The guard that hands over the session is held to a shorter list of its
+//! own. A route that takes it holds a guest's session, so
+//! `SESSION_GUARD_ROUTES` names the route files that may, and fails the same
+//! two ways.
 //!
 //! Under the guards sit four layers that hand over a session without
 //! refusing a guest, each safe only because of the few files that use it:
@@ -54,8 +62,14 @@ use super::e2ee_only_scan_tests::{is_test_only, without_test_modules};
 use crate::util::test::{without_comments, without_whitespace};
 
 /// The guard's name. A use, an import, an alias and a qualified path all
-/// contain it.
+/// contain it. So does `GuestOrUserSession`, the guard that hands over the
+/// session too: every scan here counts both.
 const GUARD: &str = "GuestOrUser";
+
+/// The guard that hands the route the session as well as the user. It is
+/// counted wherever the guard is, and the route files that take it are
+/// listed a second time, in `SESSION_GUARD_ROUTES`.
+const SESSION_GUARD: &str = "GuestOrUserSession";
 
 /// Route files that take the guard, relative to the routes directory, each
 /// with the reason a guest is let in there. In path order.
@@ -105,6 +119,12 @@ pub(super) const GUEST_ROUTES: &[(&str, &str)] = &[
         "channels/poll_fetch.rs",
         "the single poll read only, so poll cards render; the bulk fetch in this file stays on \
          `User`",
+    ),
+    (
+        "channels/voice_join.rs",
+        "`call`, the call join: only a voice channel of the guest's own server that is Open and \
+         has guests turned on, and only without a device; the route refuses a guest in every \
+         other channel, a thread included",
     ),
     (
         "guest/upgrade.rs",
@@ -180,16 +200,25 @@ const GUARD_ONLY_MENTIONED: &[(&str, &str)] = &[(
     "its tests pin that the creation route takes no session guard, this one included",
 )];
 
+/// Route files that take `GuestOrUserSession`, relative to the routes
+/// directory, each with what the route needs a guest's session for. Every
+/// file here has a row in `GUEST_ROUTES` as well.
+const SESSION_GUARD_ROUTES: &[(&str, &str)] = &[(
+    "channels/voice_join.rs",
+    "a seat in a call is recorded against the session that joined, and a device seat is \
+     checked against it",
+)];
+
 /// The files outside the route files that name the guard, relative to
 /// `crates/`, each with why
 const GUARD_HOME: &[(&str, &str)] = &[
     (
         "core/database/src/models/users/guest_guard.rs",
-        "defines the guard",
+        "defines both guards",
     ),
     (
         "core/database/src/models/users/mod.rs",
-        "exports the guard from the database crate",
+        "exports both guards from the database crate",
     ),
 ];
 
@@ -203,6 +232,65 @@ fn uses_guard(source: &str) -> bool {
     // few files that mention the guard at all
     source.contains(GUARD)
         && without_test_modules(&without_whitespace(&without_comments(source))).contains(GUARD)
+}
+
+/// Whether `source` names the guard that hands over the session in code
+fn uses_session_guard(source: &str) -> bool {
+    source.contains(SESSION_GUARD) && code_of(source).contains(SESSION_GUARD)
+}
+
+/// Everything wrong between the route files that take the guard that hands
+/// over the session (`files`, each with whether it does) and `table`: a file
+/// that takes it without a row, and every bad row (listed twice, no reason,
+/// file gone, the file no longer takes it, or no row in `open`, the list of
+/// every route file a guest may reach)
+fn session_guard_problems(
+    files: &BTreeMap<String, bool>,
+    table: &[(&str, &str)],
+    open: &[(&str, &str)],
+) -> Vec<String> {
+    let open: BTreeSet<&str> = open.iter().map(|(file, _)| *file).collect();
+    let mut found = Vec::new();
+    let mut listed = BTreeSet::new();
+
+    for (file, reason) in table {
+        if !listed.insert(*file) {
+            found.push(format!("{}: listed in SESSION_GUARD_ROUTES twice", file));
+        }
+        if reason.trim().is_empty() {
+            found.push(format!("{}: SESSION_GUARD_ROUTES row without a reason", file));
+        }
+        match files.get(*file) {
+            None => found.push(format!(
+                "{}: SESSION_GUARD_ROUTES row for a file that does not exist: drop it",
+                file
+            )),
+            Some(false) => found.push(format!(
+                "{}: SESSION_GUARD_ROUTES row, but the file no longer takes `{}`: drop it",
+                file, SESSION_GUARD
+            )),
+            Some(true) => {}
+        }
+        if !open.contains(*file) {
+            found.push(format!(
+                "{}: SESSION_GUARD_ROUTES row without a GUEST_ROUTES row",
+                file
+            ));
+        }
+    }
+
+    for (file, uses) in files {
+        if *uses && !listed.contains(file.as_str()) {
+            found.push(format!(
+                "{}: takes `{}` but has no row in SESSION_GUARD_ROUTES: the route would hold a \
+                 guest's session. Take `{}` instead, or add a row with the reason if the guest \
+                 access plan gives this route the session",
+                file, SESSION_GUARD, GUARD
+            ));
+        }
+    }
+
+    found
 }
 
 /// The call that swaps a channel for the one its permissions come from: for
@@ -405,7 +493,8 @@ const RAW_SESSION_HOME: &[(&str, &str)] = &[
     ),
     (
         "core/database/src/models/users/guest_guard.rs",
-        "the `GuestOrUser` guard: loads the user and applies the guest rules itself",
+        "the `GuestOrUser` and `GuestOrUserSession` guards: each loads the user and applies \
+         the guest rules itself",
     ),
     (
         "core/ratelimits/src/rocket.rs",
@@ -924,6 +1013,42 @@ fn no_other_route_file_so_much_as_mentions_the_guest_guard() {
     }
 }
 
+/// Fails if: a route file other than the listed ones takes the guard that
+/// hands over a guest's session, a listed file stops taking it, or the two
+/// guards are no longer the only ones the guard's home defines.
+#[test]
+fn only_the_listed_route_files_take_the_guard_that_hands_over_the_session() {
+    let files = source_files(
+        Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/src/routes")),
+        uses_session_guard,
+    );
+    let found = session_guard_problems(&files, SESSION_GUARD_ROUTES, GUEST_ROUTES);
+    assert!(
+        found.is_empty(),
+        "Guest session guard scan:\n{}",
+        found.join("\n")
+    );
+
+    // Both guards are still defined under these names, where GUARD_HOME says
+    // they are, and there is no third. A rename has to be made here as well,
+    // or the scans go quiet.
+    let home = code_at("core/database/src/models/users/guest_guard.rs");
+    assert!(
+        home.contains("pubstructGuestOrUser(pubUser);"),
+        "`GuestOrUser` is no longer defined in `guest_guard.rs`: was it renamed or moved?"
+    );
+    assert!(
+        home.contains("pubstructGuestOrUserSession{"),
+        "`GuestOrUserSession` is no longer defined in `guest_guard.rs`: was it renamed or moved?"
+    );
+    assert_eq!(
+        home.matches("pubstructGuestOrUser").count(),
+        2,
+        "`guest_guard.rs` no longer defines exactly two guards that take a guest: a third \
+         wants a look, and a list of the routes that may take it"
+    );
+}
+
 #[test]
 fn only_the_listed_files_name_the_raw_session_lookup() {
     let files = workspace_files_where(names_raw_session);
@@ -1079,6 +1204,46 @@ fn scan_sees_the_guard_in_code_and_nowhere_else() {
         "pub async fn fetch(user: User) -> Result<()> { Ok(()) }\n"
     ));
 
+    // The guard that hands over the session is the guard too, as an
+    // argument and where the route takes it apart
+    let with_session = concat!(
+        "#[post(\"/<target>/join_call\")]\n",
+        "pub async fn call(\n",
+        "    guard:\n",
+        "        GuestOrUserSession,\n",
+        ") -> Result<()> {\n",
+        "    let GuestOrUserSession { user, session } = guard;\n",
+        "    seat(&user, &session).await\n",
+        "}\n",
+    );
+    assert!(uses_guard(with_session));
+    assert!(uses_session_guard(with_session));
+    assert!(mentions_guard(with_session));
+    assert!(uses_session_guard(
+        "pub async fn call(guard: revolt_database::GuestOrUserSession) -> Result<()> { Ok(()) }\n"
+    ));
+
+    // The plain guard hands over no session, and comments and inline test
+    // modules do not count here either
+    assert!(!uses_session_guard(
+        "pub async fn fetch(user: GuestOrUser) -> Result<()> { Ok(()) }\n"
+    ));
+    let closed_with_session = concat!(
+        "/// Takes `User` and `Session`, not `GuestOrUserSession`.\n",
+        "pub async fn call(user: User, session: Session) -> Result<()> {\n",
+        "    // guard: GuestOrUserSession\n",
+        "    /* let GuestOrUserSession { user, session } = guard; */\n",
+        "    seat(&user, &session).await\n",
+        "}\n",
+        "#[cfg(test)]\n",
+        "mod tests {\n",
+        "    fn f(_guard: GuestOrUserSession) {}\n",
+        "}\n",
+    );
+    assert!(!uses_session_guard(closed_with_session));
+    assert!(!uses_guard(closed_with_session));
+    assert!(mentions_guard(closed_with_session));
+
     let files: BTreeMap<String, bool> = vec![
         ("users/open.rs", true),
         ("users/listed.rs", true),
@@ -1138,6 +1303,53 @@ fn scan_sees_the_guard_in_code_and_nowhere_else() {
     assert!(unlisted(&files, &table, "TABLE").is_empty());
     assert!(bad_rows(&files, &table, "TABLE").is_empty());
     assert!(bad_rows(&files, &[], "TABLE").is_empty());
+
+    // The list of the routes that may take the guard that hands over the
+    // session, with `files` read as which files take that guard. A file
+    // that takes it without a row:
+    let found = session_guard_problems(&files, &[("users/listed.rs", "a real reason")], &table);
+    assert_eq!(found.len(), 1, "{:#?}", found);
+    assert!(
+        found[0].starts_with(
+            "users/open.rs: takes `GuestOrUserSession` but has no row in SESSION_GUARD_ROUTES"
+        ),
+        "{:#?}",
+        found
+    );
+
+    // Stale and malformed rows, and a row for a file guests may not reach
+    let found = session_guard_problems(
+        &files,
+        &[
+            ("users/open.rs", "a real reason"),
+            ("users/listed.rs", "a real reason"),
+            ("users/was_open.rs", "no longer takes the guard"),
+            ("users/gone.rs", "file removed"),
+            ("users/open.rs", " "),
+        ],
+        &table,
+    );
+    let expected = [
+        "users/was_open.rs: SESSION_GUARD_ROUTES row, but the file no longer takes",
+        "users/was_open.rs: SESSION_GUARD_ROUTES row without a GUEST_ROUTES row",
+        "users/gone.rs: SESSION_GUARD_ROUTES row for a file that does not exist",
+        "users/gone.rs: SESSION_GUARD_ROUTES row without a GUEST_ROUTES row",
+        "users/open.rs: SESSION_GUARD_ROUTES row without a reason",
+        "users/open.rs: listed in SESSION_GUARD_ROUTES twice",
+    ];
+    assert_eq!(found.len(), expected.len(), "{:#?}", found);
+    for start in expected {
+        assert!(
+            found.iter().any(|problem| problem.starts_with(start)),
+            "`{}` not reported: {:#?}",
+            start,
+            found
+        );
+    }
+
+    // Control: every file that takes it listed with a reason, each of them
+    // a file guests may reach
+    assert!(session_guard_problems(&files, &table, &table).is_empty());
 }
 
 #[test]
@@ -1250,6 +1462,19 @@ fn thread_scan_wants_the_refusal_before_the_parent_is_resolved() {
     );
     assert_eq!(thread_rule(closed), ThreadRule::ClosedToGuests);
     assert!(!uses_guard(closed));
+
+    // The guard that hands over the session is held to the same rule
+    let with_session = concat!(
+        "pub async fn call(db: &State<Database>, guard: GuestOrUserSession, target: Reference<'_>) -> Result<()> {\n",
+        "    let GuestOrUserSession { user, session } = guard;\n",
+        "    let channel = target.as_channel(db).await?;\n",
+        "    let permission_channel = channel.permission_target(db).await?.into_owned();\n",
+        "    seat(db, &user, &session, &permission_channel).await\n",
+        "}\n",
+    );
+    assert_eq!(thread_rule(with_session), ThreadRule::NeverRefuses);
+    assert!(uses_guard(with_session));
+    assert!(thread_problem("channels/open.rs", with_session).is_some());
 
     // The two scans agree on which samples take the guard
     for open in [never, late, first, commented, tested, tested_and_late, no_parent] {
@@ -1551,6 +1776,12 @@ fn session_literal_rule_tells_a_session_from_its_look_alikes() {
         "match session { Session { ref id, .. } => id.len() }\n",
         // A function that returns one
         "fn load(guest: bool) -> Session {\n    fetch(guest)\n}\n",
+        // The guest guard that carries a session: built, declared and
+        // taken apart. Its name ends in `Session` and it is not one.
+        "Outcome::Success(GuestOrUserSession { user, session })\n",
+        "pub struct GuestOrUserSession {\n    pub user: User,\n    pub session: Session,\n}\n",
+        "let GuestOrUserSession { user, session } = guard;\n",
+        "let pair = GuestOrUserSession { session, ..other };\n",
         // The field of a nested literal, and longer names that start alike
         "let api = Session { id, inner: Inner { guest: true }, name };\n",
         "let api = Session { id, guest_count: 2, guests, name };\n",

@@ -474,6 +474,27 @@ pub struct GuestsFeature {
     pub enabled: bool,
 }
 
+/// # Voice Channel Encryption Modes
+#[derive(Serialize, JsonSchema, Debug)]
+pub struct VoiceE2eeModeFeature {
+    /// Whether a voice channel's encryption mode and its guest toggle can
+    /// be set on this node. A mode that is already stored is enforced
+    /// either way
+    pub enabled: bool,
+    /// Lowest app level that may show the controls. Never below 2
+    pub client_level: u32,
+}
+
+/// Lowest `client_level` this server ever advertises
+const MIN_ADVERTISED_VOICE_MODE_LEVEL: u32 = 2;
+
+/// The `client_level` to advertise for the configured one. The level 1 app
+/// build shows the settings only and has none of the in-call half, so it
+/// must never be lit in production: anything below 2 is advertised as 2.
+pub fn advertised_voice_mode_level(configured: u32) -> u32 {
+    configured.max(MIN_ADVERTISED_VOICE_MODE_LEVEL)
+}
+
 /// # Feature Configuration
 #[derive(Serialize, JsonSchema, Debug)]
 pub struct RevoltFeatures {
@@ -537,6 +558,9 @@ pub struct RevoltFeatures {
     /// Guest access. Always sent by a server that has it; a reader that
     /// finds it missing must treat it as off
     pub guests: GuestsFeature,
+    /// Voice channel encryption modes. Always sent by a server that has
+    /// them; a reader that finds it missing must treat it as off
+    pub voice_e2ee_mode: VoiceE2eeModeFeature,
     /// Whether this server stores and enforces timed (disappearing) messages
     /// in 1:1 direct messages (`ephemeral` on send): the
     /// `features.ephemeral_dm` kill switch, off by default. A reader that
@@ -845,6 +869,14 @@ pub fn root_config(config: Settings, passkeys_usable: bool) -> RevoltConfig {
             // requirement and the caps are never advertised
             guests: GuestsFeature {
                 enabled: config.features.guests.enabled,
+            },
+            // The switch as configured; the level after the floor, never
+            // the raw setting
+            voice_e2ee_mode: VoiceE2eeModeFeature {
+                enabled: config.features.voice_e2ee_mode.enabled,
+                client_level: advertised_voice_mode_level(
+                    config.features.voice_e2ee_mode.client_level,
+                ),
             },
             // The kill switch as configured: off, the send refuses every
             // timer, and a client that reads false never offers one
@@ -2409,6 +2441,122 @@ mod test {
         let body: serde_json::Value =
             serde_json::from_str(&response.into_string().await.expect("body")).expect("json");
         assert_eq!(body["features"]["guests"], serde_json::json!({ "enabled": false }));
+    }
+
+    fn voice_e2ee_mode_json(config: revolt_config::Settings) -> serde_json::Value {
+        let body = serde_json::to_value(super::root_config(config, false)).unwrap();
+        body["features"]["voice_e2ee_mode"].clone()
+    }
+
+    /// The advertised level is the configured one, but never below 2: the
+    /// level 1 app build must not be lit by a low setting.
+    ///
+    /// Control: the function returning its argument.
+    #[test]
+    fn advertised_voice_mode_level_is_never_below_two() {
+        // (configured, advertised)
+        let table: [(u32, u32); 6] = [
+            (0, 2),
+            (1, 2),
+            (2, 2),
+            (3, 3),
+            (7, 7),
+            (u32::MAX, u32::MAX),
+        ];
+        for (configured, advertised) in table {
+            assert_eq!(
+                super::advertised_voice_mode_level(configured),
+                advertised,
+                "configured {configured}"
+            );
+        }
+    }
+
+    /// `features.voice_e2ee_mode` is always on the wire with both keys, and
+    /// the node's own config leaves it OFF at level 2
+    #[test]
+    fn root_advertises_voice_e2ee_mode() {
+        let config = crate::util::test::rt().block_on(revolt_config::config());
+        assert!(
+            !config.features.voice_e2ee_mode.enabled,
+            "voice channel modes ship switched off"
+        );
+        assert_eq!(config.features.voice_e2ee_mode.client_level, 2);
+        assert_eq!(
+            voice_e2ee_mode_json(config.clone()),
+            serde_json::json!({ "enabled": false, "client_level": 2 })
+        );
+
+        // The switch is carried as configured and does not move the level
+        let mut on = config;
+        on.features.voice_e2ee_mode.enabled = true;
+        assert_eq!(
+            voice_e2ee_mode_json(on),
+            serde_json::json!({ "enabled": true, "client_level": 2 })
+        );
+    }
+
+    /// The level on the wire is the floored one, with the switch on or off:
+    /// a configured 0 or 1 reads 2, and a higher level is carried as it is.
+    ///
+    /// Control: the advert carrying the raw setting.
+    #[test]
+    fn root_never_advertises_a_voice_mode_level_below_two() {
+        let config = crate::util::test::rt().block_on(revolt_config::config());
+
+        // (configured, advertised)
+        let table: [(u32, u64); 4] = [(0, 2), (1, 2), (2, 2), (3, 3)];
+        for enabled in [false, true] {
+            for (configured, advertised) in table {
+                let mut config = config.clone();
+                config.features.voice_e2ee_mode.enabled = enabled;
+                config.features.voice_e2ee_mode.client_level = configured;
+                assert_eq!(
+                    voice_e2ee_mode_json(config),
+                    serde_json::json!({ "enabled": enabled, "client_level": advertised }),
+                    "enabled {enabled}, configured {configured}"
+                );
+            }
+        }
+    }
+
+    /// The published schema lists `voice_e2ee_mode` as always present, with
+    /// the switch and the level and nothing else
+    #[test]
+    fn schema_lists_voice_e2ee_mode_as_required() {
+        let schema = serde_json::to_value(schemars::schema_for!(super::RevoltFeatures)).unwrap();
+        let required = schema["required"].as_array().expect("required list");
+        assert!(required.contains(&serde_json::json!("voice_e2ee_mode")));
+
+        let mode =
+            serde_json::to_value(schemars::schema_for!(super::VoiceE2eeModeFeature)).unwrap();
+        assert_eq!(mode["properties"]["enabled"]["type"], "boolean");
+        assert_eq!(mode["properties"]["client_level"]["type"], "integer");
+        assert_eq!(mode["properties"].as_object().map(serde_json::Map::len), Some(2));
+        let required = mode["required"].as_array().expect("required list");
+        assert!(required.contains(&serde_json::json!("enabled")));
+        assert!(required.contains(&serde_json::json!("client_level")));
+    }
+
+    /// `GET /` carries the advert for the node's own config: modes off at
+    /// level 2, and nothing else under `features.voice_e2ee_mode`
+    #[test]
+    fn root_serves_voice_e2ee_mode() {
+        crate::util::test::rt().block_on(root_serves_voice_e2ee_mode_case())
+    }
+
+    async fn root_serves_voice_e2ee_mode_case() {
+        let harness = crate::util::test::TestHarness::new().await;
+        let response = harness.client.get("/").dispatch().await;
+        assert_eq!(response.status(), Status::Ok);
+
+        // Raw JSON so the assertions cover the wire shape, not the typed struct
+        let body: serde_json::Value =
+            serde_json::from_str(&response.into_string().await.expect("body")).expect("json");
+        assert_eq!(
+            body["features"]["voice_e2ee_mode"],
+            serde_json::json!({ "enabled": false, "client_level": 2 })
+        );
     }
 
     /// The passkey advert for every combination of the four switches, the

@@ -1013,6 +1013,28 @@ per_server_alive = 50      # guests alive in one server at a time
 # false. Never leave it true.
 purge_all = false
 
+[features.voice_e2ee_mode]
+# The call encryption mode of a server voice channel (Automatic, Open,
+# Encrypted only) and the channel's "Guests can join" setting. Ships OFF.
+# With enabled = false nobody can set a voice channel to Open or Encrypted
+# only, and nobody can turn on "Guests can join" for a channel; putting a
+# channel back to Automatic and turning guests off still work. A mode that is
+# already stored is ALWAYS enforced, whatever this switch says.
+# Turn it on only after the apps that understand the mode are released. Prod
+# sets it in Revolt.overrides.toml under an explicit
+# [features.voice_e2ee_mode] header, or with
+# REVOLT__FEATURES__VOICE_E2EE_MODE__ENABLED (and __CLIENT_LEVEL), and
+# RESTARTS delta, the only process that reads this switch: config is frozen
+# into the process at first access. A config without a key keeps the value
+# shown here. Setting a channel up for guest voice needs this switch on.
+# Turning it off later does not stop guest voice in channels already set up;
+# [features.guests] is the switch for that.
+enabled = false
+# Lowest app level allowed to show the controls, advertised on GET /.
+# Production must never advertise below 2: the API reports at least 2
+# whatever is set here.
+client_level = 2
+
 [features.limits.guest]
 # Limits imposed on guest accounts (see [features.guests] above), a third
 # block next to new_user and default under [features.limits]. They apply for

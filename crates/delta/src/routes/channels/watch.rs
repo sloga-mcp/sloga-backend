@@ -487,6 +487,7 @@ mod test {
                 voice: Some(v0::VoiceInformation {
                     max_users: None,
                     disabled: false,
+                    ..Default::default()
                 }),
                 announcement: None,
                 ..Default::default()
@@ -1212,6 +1213,7 @@ mod test {
                     voice: Some(revolt_database::VoiceInformation {
                         max_users: None,
                         disabled: false,
+                        ..Default::default()
                     }),
                     ..Default::default()
                 },

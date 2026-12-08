@@ -614,6 +614,8 @@ impl From<FieldsChannel> for crate::FieldsChannel {
             FieldsChannel::DefaultPermissions => crate::FieldsChannel::DefaultPermissions,
             FieldsChannel::Voice => crate::FieldsChannel::Voice,
             FieldsChannel::Tags => crate::FieldsChannel::Tags,
+            // Never reaches a driver: the edit route takes it out of `remove` first
+            FieldsChannel::VoiceMaxUsers => crate::FieldsChannel::VoiceMaxUsers,
         }
     }
 }
@@ -626,6 +628,7 @@ impl From<crate::FieldsChannel> for FieldsChannel {
             crate::FieldsChannel::DefaultPermissions => FieldsChannel::DefaultPermissions,
             crate::FieldsChannel::Voice => FieldsChannel::Voice,
             crate::FieldsChannel::Tags => FieldsChannel::Tags,
+            crate::FieldsChannel::VoiceMaxUsers => FieldsChannel::VoiceMaxUsers,
         }
     }
 }
@@ -2468,11 +2471,37 @@ impl From<FieldsMessage> for crate::FieldsMessage {
     }
 }
 
+impl From<VoiceE2eeMode> for crate::VoiceE2eeMode {
+    fn from(value: VoiceE2eeMode) -> Self {
+        match value {
+            VoiceE2eeMode::Automatic => crate::VoiceE2eeMode::Automatic,
+            VoiceE2eeMode::Open => crate::VoiceE2eeMode::Open,
+            VoiceE2eeMode::EncryptedOnly => crate::VoiceE2eeMode::EncryptedOnly,
+            VoiceE2eeMode::Unknown => crate::VoiceE2eeMode::Unknown,
+        }
+    }
+}
+
+impl From<crate::VoiceE2eeMode> for VoiceE2eeMode {
+    fn from(value: crate::VoiceE2eeMode) -> Self {
+        match value {
+            crate::VoiceE2eeMode::Automatic => VoiceE2eeMode::Automatic,
+            crate::VoiceE2eeMode::Open => VoiceE2eeMode::Open,
+            crate::VoiceE2eeMode::EncryptedOnly => VoiceE2eeMode::EncryptedOnly,
+            crate::VoiceE2eeMode::Unknown => VoiceE2eeMode::Unknown,
+        }
+    }
+}
+
+// Mechanical in both directions: nothing is normalized or checked here, the
+// routes that write voice settings do that
 impl From<VoiceInformation> for crate::VoiceInformation {
     fn from(value: VoiceInformation) -> Self {
         crate::VoiceInformation {
             max_users: value.max_users,
             disabled: value.disabled,
+            e2ee_mode: value.e2ee_mode.map(Into::into),
+            allow_guests: value.allow_guests,
         }
     }
 }
@@ -2482,6 +2511,8 @@ impl From<crate::VoiceInformation> for VoiceInformation {
         VoiceInformation {
             max_users: value.max_users,
             disabled: value.disabled,
+            e2ee_mode: value.e2ee_mode.map(Into::into),
+            allow_guests: value.allow_guests,
         }
     }
 }
@@ -5016,5 +5047,202 @@ mod account_info_tests {
         let info: v0::AccountInfo = legacy.into();
         assert_eq!(info.email, "Tester@sloga.invalid");
         assert!(!info.email_absent);
+    }
+}
+
+#[cfg(test)]
+mod voice_mode_bridge_tests {
+    use revolt_models::v0;
+
+    /// Every mode, as (API, stored)
+    fn modes() -> [(v0::VoiceE2eeMode, crate::VoiceE2eeMode); 4] {
+        [
+            (v0::VoiceE2eeMode::Automatic, crate::VoiceE2eeMode::Automatic),
+            (v0::VoiceE2eeMode::Open, crate::VoiceE2eeMode::Open),
+            (v0::VoiceE2eeMode::EncryptedOnly, crate::VoiceE2eeMode::EncryptedOnly),
+            (v0::VoiceE2eeMode::Unknown, crate::VoiceE2eeMode::Unknown),
+        ]
+    }
+
+    /// Fails if: a mode is mapped to another one in either direction
+    #[test]
+    fn every_mode_maps_to_itself_both_ways() {
+        for (wire, stored) in modes() {
+            assert_eq!(crate::VoiceE2eeMode::from(wire), stored);
+            assert_eq!(v0::VoiceE2eeMode::from(stored), wire);
+        }
+    }
+
+    /// Fails if: a mode this build does not know is turned into a known one
+    /// on the way through, or fails the read
+    #[test]
+    fn an_unknown_mode_stays_unknown_both_ways() {
+        assert_eq!(
+            crate::VoiceE2eeMode::from(v0::VoiceE2eeMode::Unknown),
+            crate::VoiceE2eeMode::Unknown
+        );
+        assert_eq!(
+            v0::VoiceE2eeMode::from(crate::VoiceE2eeMode::Unknown),
+            v0::VoiceE2eeMode::Unknown
+        );
+
+        // A stored string from a later build
+        let stored: crate::VoiceInformation =
+            serde_json::from_value(serde_json::json!({ "e2ee_mode": "Sealed" })).unwrap();
+        assert_eq!(stored.e2ee_mode, Some(crate::VoiceE2eeMode::Unknown));
+
+        let wire: v0::VoiceInformation = stored.clone().into();
+        assert_eq!(wire.e2ee_mode, Some(v0::VoiceE2eeMode::Unknown));
+
+        let back: crate::VoiceInformation = wire.into();
+        assert_eq!(back, stored);
+    }
+
+    /// Fails if: the mode or the guest setting is lost or changed anywhere on
+    /// the way from the stored channel to a client and back
+    #[test]
+    fn a_stored_voice_with_mode_and_guests_survives_the_round_trip() {
+        let stored = crate::VoiceInformation {
+            max_users: Some(5),
+            disabled: true,
+            e2ee_mode: Some(crate::VoiceE2eeMode::Open),
+            allow_guests: Some(true),
+        };
+
+        let wire: v0::VoiceInformation = stored.clone().into();
+        assert_eq!(wire.max_users, Some(5));
+        assert!(wire.disabled);
+        assert_eq!(wire.e2ee_mode, Some(v0::VoiceE2eeMode::Open));
+        assert_eq!(wire.allow_guests, Some(true));
+
+        let json = serde_json::to_value(&wire).unwrap();
+        assert_eq!(
+            json,
+            serde_json::json!({
+                "max_users": 5,
+                "disabled": true,
+                "e2ee_mode": "Open",
+                "allow_guests": true,
+            })
+        );
+
+        let read: v0::VoiceInformation = serde_json::from_value(json).unwrap();
+        assert_eq!(read, wire);
+
+        let back: crate::VoiceInformation = read.into();
+        assert_eq!(back, stored);
+    }
+
+    /// Fails if: one of the modes does not come back as itself after the
+    /// same trip, with and without the guest setting
+    #[test]
+    fn every_mode_survives_the_round_trip() {
+        for (wire_mode, stored_mode) in modes() {
+            for allow_guests in [None, Some(false), Some(true)] {
+                let stored = crate::VoiceInformation {
+                    max_users: None,
+                    disabled: false,
+                    e2ee_mode: Some(stored_mode),
+                    allow_guests,
+                };
+
+                let wire: v0::VoiceInformation = stored.clone().into();
+                assert_eq!(wire.e2ee_mode, Some(wire_mode));
+                assert_eq!(wire.allow_guests, allow_guests);
+
+                let json = serde_json::to_string(&wire).unwrap();
+                let read: v0::VoiceInformation = serde_json::from_str(&json).unwrap();
+                let back: crate::VoiceInformation = read.into();
+                assert_eq!(back, stored, "{json}");
+            }
+        }
+    }
+
+    /// Fails if: a channel nobody touched starts to carry either new key, in
+    /// the API object or in the stored one
+    #[test]
+    fn a_default_voice_serializes_with_neither_key() {
+        let stored = crate::VoiceInformation::default();
+        assert_eq!(stored.e2ee_mode, None);
+        assert_eq!(stored.allow_guests, None);
+        assert_eq!(serde_json::to_value(&stored).unwrap(), serde_json::json!({}));
+
+        let wire: v0::VoiceInformation = stored.clone().into();
+        assert_eq!(wire.e2ee_mode, None);
+        assert_eq!(wire.allow_guests, None);
+
+        let json = serde_json::to_value(&wire).unwrap();
+        assert_eq!(json.get("e2ee_mode"), None);
+        assert_eq!(json.get("allow_guests"), None);
+        assert_eq!(json, serde_json::json!({}));
+
+        // A voice with a limit and nothing else keeps its old shape too
+        let limited: v0::VoiceInformation = crate::VoiceInformation {
+            max_users: Some(8),
+            disabled: true,
+            e2ee_mode: None,
+            allow_guests: None,
+        }
+        .into();
+        assert_eq!(
+            serde_json::to_value(&limited).unwrap(),
+            serde_json::json!({ "max_users": 8, "disabled": true })
+        );
+
+        let read: v0::VoiceInformation = serde_json::from_value(json).unwrap();
+        let back: crate::VoiceInformation = read.into();
+        assert_eq!(back, stored);
+    }
+
+    /// Fails if: the settings are dropped where a channel update carries them
+    #[test]
+    fn a_partial_channel_carries_the_mode_and_the_guest_setting() {
+        let voice = crate::VoiceInformation {
+            max_users: None,
+            disabled: false,
+            e2ee_mode: Some(crate::VoiceE2eeMode::EncryptedOnly),
+            allow_guests: None,
+        };
+
+        let partial: v0::PartialChannel = crate::PartialChannel {
+            voice: Some(voice.clone()),
+            ..Default::default()
+        }
+        .into();
+        let wire = partial.voice.clone().expect("the voice settings");
+        assert_eq!(wire.e2ee_mode, Some(v0::VoiceE2eeMode::EncryptedOnly));
+        assert_eq!(wire.allow_guests, None);
+
+        let back: crate::PartialChannel = partial.into();
+        assert_eq!(back.voice, Some(voice));
+    }
+
+    /// Fails if: clearing the user limit is mapped to another field (mapping
+    /// it to `Voice` would remove the whole voice object), or an existing
+    /// field stops mapping to itself
+    #[test]
+    fn every_channel_field_maps_to_itself_both_ways() {
+        let fields = [
+            (v0::FieldsChannel::Description, crate::FieldsChannel::Description),
+            (v0::FieldsChannel::Icon, crate::FieldsChannel::Icon),
+            (v0::FieldsChannel::DefaultPermissions, crate::FieldsChannel::DefaultPermissions),
+            (v0::FieldsChannel::Voice, crate::FieldsChannel::Voice),
+            (v0::FieldsChannel::Tags, crate::FieldsChannel::Tags),
+            (v0::FieldsChannel::VoiceMaxUsers, crate::FieldsChannel::VoiceMaxUsers),
+        ];
+
+        for (wire, stored) in fields {
+            assert_eq!(crate::FieldsChannel::from(wire.clone()), stored);
+            assert_eq!(v0::FieldsChannel::from(stored), wire);
+        }
+
+        assert_ne!(
+            crate::FieldsChannel::from(v0::FieldsChannel::VoiceMaxUsers),
+            crate::FieldsChannel::Voice
+        );
+        assert_ne!(
+            v0::FieldsChannel::from(crate::FieldsChannel::VoiceMaxUsers),
+            v0::FieldsChannel::Voice
+        );
     }
 }

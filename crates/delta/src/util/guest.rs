@@ -32,7 +32,7 @@ use redis_kiss::{get_connection, redis};
 use revolt_config::config;
 use revolt_database::util::captcha::check_captcha;
 use revolt_database::util::noemail_guard::is_welcome_server;
-use revolt_database::{Channel, Database, Invite, Server};
+use revolt_database::{guest_voice_joinable, Channel, Database, Invite, Server};
 use revolt_models::v0;
 use revolt_result::{create_error, Error, Result};
 use sha2::{Digest, Sha256};
@@ -109,16 +109,6 @@ impl CounterPeriod {
             CounterPeriod::Day => "day",
         }
     }
-}
-
-/// Whether a new guest can be taken straight into a voice channel.
-///
-/// False for now: no voice channel is open to guests yet, so a guest sent to
-/// one would only be refused there. This is the one place that changes when
-/// voice opens to guests. Whoever turns it on must also check every stored
-/// `Server::guest_voice_channel` again at read time (`landing` does).
-pub fn guest_voice_ready() -> bool {
-    false
 }
 
 /// The address counters are kept for, from what the request carried.
@@ -567,14 +557,47 @@ pub fn guest_username() -> String {
 /// this server in that list, else the first of the server's channels that
 /// is, else absent. An id the guest cannot see is never sent.
 ///
-/// `voice_channel` is the server's guest voice channel, and only while
-/// `guest_voice_ready()`: the pointer can go stale, so it is checked again
-/// here and must be in `viewable`.
+/// `voice_channel` is the voice channel the guest is taken into, when there
+/// is one: the invite's channel if a guest can join its calls, else the
+/// server's guest voice channel if a guest still can, else absent
+/// (`voice_landing`). Never set unless guest access is on, and never for
+/// the Welcome server. It is advice to the client: the join decides again.
+///
+/// The voice channel mode switch (`[features.voice_e2ee_mode]`) is not
+/// read, because the join does not read it: it only gates storing a mode,
+/// and turning it off does not stop guest voice in a channel already
+/// stored Open with its guest setting on. Only guest access closes that.
+/// The channel and the server are judged again for every guest
+/// (`voice_landing`), the stored `Server::guest_voice_channel` included.
 pub async fn landing(
     db: &Database,
     server: &Server,
     invite_channel: &str,
     viewable: &[Channel],
+) -> v0::GuestLanding {
+    let config = config().await;
+
+    landing_with(
+        db,
+        server,
+        invite_channel,
+        viewable,
+        config.features.guests.enabled,
+        config.features.welcome_server.as_deref(),
+    )
+    .await
+}
+
+/// [`landing`], given the guest access switch and the Welcome server's id.
+/// Private, and called only by it (and by this file's tests, which cannot
+/// change the settings of a running process).
+async fn landing_with(
+    db: &Database,
+    server: &Server,
+    invite_channel: &str,
+    viewable: &[Channel],
+    guests_enabled: bool,
+    welcome: Option<&str>,
 ) -> v0::GuestLanding {
     let can_open = |id: &str| {
         viewable.iter().any(|channel| {
@@ -593,24 +616,59 @@ pub async fn landing(
             .cloned()
     };
 
-    let mut voice_channel = None;
-    if guest_voice_ready() {
-        if let Some(id) = &server.guest_voice_channel {
-            if viewable.iter().any(|channel| channel.id() == id.as_str())
-                && Server::validate_guest_voice_channel(db, server, id)
-                    .await
-                    .is_ok()
-            {
-                voice_channel = Some(id.clone());
-            }
-        }
-    }
+    // With guest access off no channel is read: `guest_voice_joinable`
+    // would refuse every one
+    let voice_channel = if guests_enabled {
+        voice_landing(db, server, invite_channel, viewable, guests_enabled, welcome).await
+    } else {
+        None
+    };
 
     v0::GuestLanding {
         server: server.id.clone(),
         channel,
         voice_channel,
     }
+}
+
+/// The voice channel a new guest of `server` is taken into: the invite's
+/// channel, else the server's guest voice channel, whichever first is in
+/// `viewable` and passes `guest_voice_joinable` right now (an Open voice
+/// channel of this server with its guest setting on, enabled, not mature,
+/// not protected; the server taking guests, not mature, not the Welcome
+/// server; guest access on).
+///
+/// Each candidate is read again from the database. The copy in `viewable`
+/// may be out of date, and the server's pointer is checked when it is
+/// written, not kept true afterwards: a channel that has since left Open or
+/// lost its guest setting is not named, whether or not the pointer was
+/// cleared. A channel that fails to load is skipped. The server's AFK
+/// channel is never named: everyone in it is muted.
+async fn voice_landing(
+    db: &Database,
+    server: &Server,
+    invite_channel: &str,
+    viewable: &[Channel],
+    guests_enabled: bool,
+    welcome: Option<&str>,
+) -> Option<String> {
+    let named_by_server = server.guest_voice_channel.as_deref();
+
+    for id in std::iter::once(invite_channel).chain(named_by_server) {
+        if server.afk_channel_id.as_deref() == Some(id)
+            || !viewable.iter().any(|channel| channel.id() == id)
+        {
+            continue;
+        }
+
+        if let Ok(channel) = db.fetch_channel(id).await {
+            if guest_voice_joinable(&channel, server, guests_enabled, welcome) {
+                return Some(id.to_string());
+            }
+        }
+    }
+
+    None
 }
 
 #[cfg(test)]
@@ -623,16 +681,17 @@ mod tests {
 
     use chrono::{TimeZone, Utc};
     use redis_kiss::{get_connection, redis};
-    use revolt_database::{PartialServer, User};
+    use revolt_database::{Channel, PartialChannel, PartialServer, Server, User};
+    use revolt_models::v0;
     use ulid::Ulid;
 
     use super::{
-        caller_address, creation_counters, creation_usable, guest_username, guest_voice_ready,
-        hex, hmac_sha256, is_salt, landing, network_of, network_tag, network_tag_at,
-        reserve_all, reserve_creation_at, salt_in, salt_key, standing_refusal, tag_of,
-        CounterPeriod, GuestRefusal, DAY_KEY_TTL_SECS, HOUR_KEY_TTL_SECS,
+        caller_address, creation_counters, creation_usable, guest_username, hex, hmac_sha256,
+        is_salt, landing, landing_with, network_of, network_tag, network_tag_at, reserve_all,
+        reserve_creation_at, salt_in, salt_key, standing_refusal, tag_of, CounterPeriod,
+        GuestRefusal, DAY_KEY_TTL_SECS, HOUR_KEY_TTL_SECS,
     };
-    use crate::util::test::{rt, TestHarness};
+    use crate::util::test::{rt, without_comments, without_whitespace, TestHarness};
 
     async fn ttl(key: &str) -> i64 {
         let mut conn = get_connection().await.expect("redis").into_inner();
@@ -834,16 +893,10 @@ mod tests {
         assert_eq!(next[2].0, counters[2].0);
     }
 
-    /// Fails if: guests are sent to a voice channel before voice is open to
-    /// them.
-    #[test]
-    fn guests_are_not_taken_into_voice_yet() {
-        assert!(!guest_voice_ready());
-    }
-
     /// Fails if: the landing names a channel the guest cannot see or a
     /// channel of another server, stops preferring the invite's channel, or
-    /// sends a voice channel before voice is open to guests.
+    /// names a voice channel while guest access is off (the test config;
+    /// the channel the server names here is a plain text channel besides).
     #[test]
     fn the_landing_only_names_channels_the_guest_can_see() {
         rt().block_on(async {
@@ -857,7 +910,7 @@ mod tests {
             let (_, other_channels) = harness.new_server(&owner).await;
             let foreign = other_channels.into_iter().next().expect("a channel");
 
-            // The server names a guest voice channel: still not sent
+            // The server names a guest voice channel: not sent
             harness
                 .db
                 .update_server(
@@ -906,6 +959,407 @@ mod tests {
             let stray = landing(&harness.db, &server, foreign.id(), &with_foreign).await;
             assert_eq!(stray.channel, None);
         })
+    }
+
+    /// Voice settings of a channel that takes guests in its calls: Open,
+    /// with the channel's own guest setting on
+    fn guest_voice() -> v0::VoiceInformation {
+        v0::VoiceInformation {
+            max_users: None,
+            disabled: false,
+            e2ee_mode: Some(v0::VoiceE2eeMode::Open),
+            allow_guests: Some(true),
+        }
+    }
+
+    /// A new voice channel of the server with these settings, stored as
+    /// given (the model checks nothing). Made from the stored server, so its
+    /// channel list is never written from a stale copy.
+    async fn voice_channel(
+        harness: &TestHarness,
+        server_id: &str,
+        mature: bool,
+        voice: v0::VoiceInformation,
+    ) -> Channel {
+        let mut server = harness.db.fetch_server(server_id).await.expect("`Server`");
+        Channel::create_server_channel(
+            &harness.db,
+            &mut server,
+            v0::DataCreateServerChannel {
+                channel_type: v0::LegacyServerChannelType::Voice,
+                name: "Voice".to_string(),
+                nsfw: Some(mature),
+                voice: Some(voice),
+                ..Default::default()
+            },
+            true,
+        )
+        .await
+        .expect("`Channel`")
+    }
+
+    /// A stored copy of `channel` under a new id, marked protected. No route
+    /// makes a protected channel with voice settings, so the row is written
+    /// by hand.
+    async fn protected_copy(harness: &TestHarness, channel: &Channel) -> Channel {
+        let mut copy = channel.clone();
+        if let Channel::TextChannel { id, protected, .. } = &mut copy {
+            *id = Ulid::new().to_string();
+            *protected = true;
+        }
+        harness.db.insert_channel(&copy).await.expect("`Channel`");
+        assert!(copy.is_protected(), "the fixture: a protected channel");
+        copy
+    }
+
+    /// The server as guest creation holds it, with guests turned on
+    async fn taking_guests(harness: &TestHarness, server_id: &str) -> Server {
+        let server = Server {
+            allow_guests: true,
+            ..harness.db.fetch_server(server_id).await.expect("`Server`")
+        };
+        assert!(!server.nsfw, "the fixture: not a mature server");
+        assert_eq!(server.guest_voice_channel, None);
+        assert_eq!(server.afk_channel_id, None);
+        server
+    }
+
+    /// `server`, naming `channel_id` as its guest voice channel
+    fn sending_guests_to(server: &Server, channel_id: &str) -> Server {
+        Server {
+            guest_voice_channel: Some(channel_id.to_string()),
+            ..server.clone()
+        }
+    }
+
+    /// The landing with guest access on and no Welcome server. The voice
+    /// channel mode switch is not an input, so each of these is also the
+    /// landing with that switch off.
+    async fn landed(
+        harness: &TestHarness,
+        server: &Server,
+        invite_channel: &str,
+        viewable: &[Channel],
+    ) -> v0::GuestLanding {
+        landing_with(&harness.db, server, invite_channel, viewable, true, None).await
+    }
+
+    /// Fails if: a guest is not taken into a voice channel that takes
+    /// guests (by invite, or named by the server) while guest access is on,
+    /// whatever the voice channel mode switch says (it is not an input; the
+    /// textual pin below holds `landing` to that); the invite's channel
+    /// stops coming first; or a voice channel is named with guest access
+    /// off, for the Welcome server, for a server that does not take guests
+    /// or is mature, for a channel the guest cannot see, for the AFK channel
+    /// or for a channel of another server.
+    #[test]
+    fn a_guest_is_taken_into_voice_only_while_every_condition_holds() {
+        rt().block_on(async {
+            let harness = TestHarness::new().await;
+            let (_, _, owner) = harness.new_user().await;
+            let (server, channels) = harness.new_server(&owner).await;
+            let text = channels.into_iter().next().expect("a channel");
+            let voice = voice_channel(&harness, &server.id, false, guest_voice()).await;
+            let other = voice_channel(&harness, &server.id, false, guest_voice()).await;
+
+            let server = taking_guests(&harness, &server.id).await;
+            let seen = [text.clone(), voice.clone(), other.clone()];
+
+            // The invite's channel is one a guest can join: taken into it
+            let to_voice = landed(&harness, &server, voice.id(), &seen).await;
+            assert_eq!(to_voice.server, server.id);
+            assert_eq!(to_voice.channel.as_deref(), Some(voice.id()));
+            assert_eq!(to_voice.voice_channel.as_deref(), Some(voice.id()));
+
+            // An invite to a text channel, and the server names no channel
+            let to_text = landed(&harness, &server, text.id(), &seen).await;
+            assert_eq!(to_text.channel.as_deref(), Some(text.id()));
+            assert_eq!(to_text.voice_channel, None);
+
+            // The server names one: taken there, and the invite's channel
+            // is still the one opened
+            let pointing = sending_guests_to(&server, other.id());
+            let by_pointer = landed(&harness, &pointing, text.id(), &seen).await;
+            assert_eq!(by_pointer.channel.as_deref(), Some(text.id()));
+            assert_eq!(by_pointer.voice_channel.as_deref(), Some(other.id()));
+
+            // The invite's channel comes before the server's
+            let both = landed(&harness, &pointing, voice.id(), &seen).await;
+            assert_eq!(both.voice_channel.as_deref(), Some(voice.id()));
+
+            // Guest access alone decides, by invite or by pointer. On (with
+            // the voice channel mode switch off as much as on: it is not an
+            // input), the guest is taken in; off, no voice channel. Either
+            // way the channel to open is what it was
+            for (invite, taken_to) in [(voice.id(), voice.id()), (text.id(), other.id())] {
+                let on = landing_with(&harness.db, &pointing, invite, &seen, true, None).await;
+                assert_eq!(on.voice_channel.as_deref(), Some(taken_to), "guests on");
+                assert_eq!(on.channel.as_deref(), Some(invite));
+
+                let off = landing_with(&harness.db, &pointing, invite, &seen, false, None).await;
+                assert_eq!(off.voice_channel, None, "guests off");
+                assert_eq!(off.channel.as_deref(), Some(invite));
+            }
+
+            // The Welcome server: never, by invite or by pointer
+            for invite in [voice.id(), text.id()] {
+                let welcome = landing_with(
+                    &harness.db,
+                    &pointing,
+                    invite,
+                    &seen,
+                    true,
+                    Some(server.id.as_str()),
+                )
+                .await;
+                assert_eq!(welcome.voice_channel, None);
+            }
+            // Another server being the Welcome server changes nothing
+            let not_welcome = landing_with(
+                &harness.db,
+                &pointing,
+                voice.id(),
+                &seen,
+                true,
+                Some("01GUESTWELCOME000000000000"),
+            )
+            .await;
+            assert_eq!(not_welcome.voice_channel.as_deref(), Some(voice.id()));
+
+            // The server's own switch off, or a mature server
+            let closed = Server {
+                allow_guests: false,
+                ..pointing.clone()
+            };
+            let mature = Server {
+                nsfw: true,
+                ..pointing.clone()
+            };
+            for (row, asked) in [("guests off", &closed), ("mature", &mature)] {
+                for invite in [voice.id(), text.id()] {
+                    let landing = landed(&harness, asked, invite, &seen).await;
+                    assert_eq!(landing.voice_channel, None, "{}", row);
+                }
+            }
+
+            // A channel the guest cannot see is never named
+            let only_text = [text.clone()];
+            let unseen = landed(&harness, &pointing, voice.id(), &only_text).await;
+            assert_eq!(unseen.voice_channel, None);
+
+            // The AFK channel is never named; the other candidate still is
+            let afk_is_the_invite = Server {
+                afk_channel_id: Some(voice.id().to_string()),
+                ..pointing.clone()
+            };
+            let landing = landed(&harness, &afk_is_the_invite, voice.id(), &seen).await;
+            assert_eq!(landing.voice_channel.as_deref(), Some(other.id()));
+            let afk_is_named = Server {
+                afk_channel_id: Some(other.id().to_string()),
+                ..pointing.clone()
+            };
+            let landing = landed(&harness, &afk_is_named, text.id(), &seen).await;
+            assert_eq!(landing.voice_channel, None);
+
+            // A channel of another server, named by this one and listed
+            let (foreign_server, _) = harness.new_server(&owner).await;
+            let foreign = voice_channel(&harness, &foreign_server.id, false, guest_voice()).await;
+            let astray = sending_guests_to(&server, foreign.id());
+            let with_foreign = [text.clone(), foreign.clone()];
+            let landing = landed(&harness, &astray, foreign.id(), &with_foreign).await;
+            assert_eq!(landing.voice_channel, None);
+        })
+    }
+
+    /// One condition of the channel flipped at a time, everything else as in
+    /// the channel that works.
+    ///
+    /// Fails if: a guest is taken into a channel that is not Open (no mode,
+    /// Automatic, Encrypted only, a mode this build does not know), whose
+    /// guest setting is unset or off, with calling turned off, mature or
+    /// protected, as the invite's channel or as the one the server names; or
+    /// such a channel as the invite's stops the server's good one from being
+    /// used.
+    #[test]
+    fn a_channel_guests_cannot_join_is_never_the_voice_landing() {
+        rt().block_on(async {
+            let harness = TestHarness::new().await;
+            let (_, _, owner) = harness.new_user().await;
+            let (server, _) = harness.new_server(&owner).await;
+            let good = voice_channel(&harness, &server.id, false, guest_voice()).await;
+
+            let settings = |e2ee_mode, allow_guests| v0::VoiceInformation {
+                max_users: None,
+                disabled: false,
+                e2ee_mode,
+                allow_guests,
+            };
+            let stored = [
+                ("no mode", false, settings(None, Some(true))),
+                (
+                    "Automatic",
+                    false,
+                    settings(Some(v0::VoiceE2eeMode::Automatic), Some(true)),
+                ),
+                (
+                    "Encrypted only",
+                    false,
+                    settings(Some(v0::VoiceE2eeMode::EncryptedOnly), Some(true)),
+                ),
+                (
+                    "unknown mode",
+                    false,
+                    settings(Some(v0::VoiceE2eeMode::Unknown), Some(true)),
+                ),
+                (
+                    "guests unset",
+                    false,
+                    settings(Some(v0::VoiceE2eeMode::Open), None),
+                ),
+                (
+                    "guests off",
+                    false,
+                    settings(Some(v0::VoiceE2eeMode::Open), Some(false)),
+                ),
+                (
+                    "calling off",
+                    false,
+                    v0::VoiceInformation {
+                        disabled: true,
+                        ..guest_voice()
+                    },
+                ),
+                ("mature channel", true, guest_voice()),
+            ];
+            let mut flipped = Vec::new();
+            for (row, mature, voice) in stored {
+                flipped.push((row, voice_channel(&harness, &server.id, mature, voice).await));
+            }
+            flipped.push(("protected", protected_copy(&harness, &good).await));
+
+            let server = taking_guests(&harness, &server.id).await;
+
+            // The control: the channel with nothing flipped
+            let seen = [good.clone()];
+            let landing = landed(&harness, &server, good.id(), &seen).await;
+            assert_eq!(landing.voice_channel.as_deref(), Some(good.id()));
+
+            for (row, channel) in &flipped {
+                let seen = [channel.clone(), good.clone()];
+
+                // As the invite's channel
+                let landing = landed(&harness, &server, channel.id(), &seen).await;
+                assert_eq!(landing.voice_channel, None, "{} by invite", row);
+
+                // As the channel the server names
+                let pointing = sending_guests_to(&server, channel.id());
+                let landing =
+                    landed(&harness, &pointing, "01GUESTNOCHANNEL0000000000", &seen).await;
+                assert_eq!(landing.voice_channel, None, "{} by pointer", row);
+
+                // As the invite's channel, with the server naming a good one
+                let pointing = sending_guests_to(&server, good.id());
+                let landing = landed(&harness, &pointing, channel.id(), &seen).await;
+                assert_eq!(
+                    landing.voice_channel.as_deref(),
+                    Some(good.id()),
+                    "{}: the server's channel is still used",
+                    row
+                );
+            }
+        })
+    }
+
+    /// Fails if: the landing trusts the copy of the channel it was handed,
+    /// or the server's pointer, instead of the stored channel: a channel
+    /// whose guest setting was turned off a moment ago must not be named,
+    /// although the copy in hand still says guests are let in and the server
+    /// still points at it.
+    #[test]
+    fn the_voice_landing_reads_the_channel_again() {
+        rt().block_on(async {
+            let harness = TestHarness::new().await;
+            let (_, _, owner) = harness.new_user().await;
+            let (server, _) = harness.new_server(&owner).await;
+            let voice = voice_channel(&harness, &server.id, false, guest_voice()).await;
+            let server = sending_guests_to(&taking_guests(&harness, &server.id).await, voice.id());
+            let seen = [voice.clone()];
+
+            // The control: before the change it is named
+            let landing = landed(&harness, &server, voice.id(), &seen).await;
+            assert_eq!(landing.voice_channel.as_deref(), Some(voice.id()));
+
+            // The stored channel stays Open and loses its guest setting
+            let mut stored = voice.clone();
+            stored
+                .update(
+                    &harness.db,
+                    PartialChannel {
+                        voice: Some(revolt_database::VoiceInformation {
+                            max_users: None,
+                            disabled: false,
+                            e2ee_mode: Some(revolt_database::VoiceE2eeMode::Open),
+                            allow_guests: None,
+                        }),
+                        ..Default::default()
+                    },
+                    vec![],
+                )
+                .await
+                .expect("the guest setting turned off");
+            assert!(
+                revolt_database::channel_takes_guest_calls(&voice),
+                "the copy in hand still says guests are let in"
+            );
+
+            let landing = landed(&harness, &server, voice.id(), &seen).await;
+            assert_eq!(landing.voice_channel, None, "by invite");
+            let landing = landed(&harness, &server, "01GUESTNOCHANNEL0000000000", &seen).await;
+            assert_eq!(landing.voice_channel, None, "by pointer");
+        })
+    }
+
+    /// What no test above can reach, as this file's tests cannot change the
+    /// settings of the process: `landing` hands on the guest access switch
+    /// and the Welcome server as the config has them, and nothing else; the
+    /// voice channel is looked for whenever guest access is on, and the
+    /// voice channel mode switch is not read at all (the join does not read
+    /// it, so turning it off must not close guest voice where it is already
+    /// set up); and the channel is judged by the shared rule
+    /// (`guest_voice_joinable`, the one a guest's join is held to) and not
+    /// by a copy of it. Control: the text before this rule, where the
+    /// landing also asked for the voice channel mode switch, fails the first
+    /// two needles and the switch check.
+    #[test]
+    fn the_landing_reads_only_the_guest_switch_and_the_shared_rule() {
+        const SOURCE: &str = include_str!("guest.rs");
+        let shipping = SOURCE
+            .split("\n#[cfg(test)]\nmod tests \u{7b}")
+            .next()
+            .expect("the code above the tests");
+        let code = without_whitespace(&without_comments(shipping));
+
+        for needle in [
+            "landing_with(db,server,invite_channel,viewable,config.features.guests.enabled,\
+             config.features.welcome_server.as_deref(),).await",
+            "letvoice_channel=ifguests_enabled\
+             {voice_landing(db,server,invite_channel,viewable,guests_enabled,welcome).await}\
+             else{None};",
+            "ifguest_voice_joinable(&channel,server,guests_enabled,welcome)\
+             {returnSome(id.to_string());}",
+        ] {
+            assert_eq!(
+                code.matches(needle).count(),
+                1,
+                "the landing lost `{}`",
+                needle
+            );
+        }
+        assert_eq!(code.matches("guest_voice_joinable\u{28}").count(), 1);
+        assert!(
+            !code.contains("voice_e2ee_mode") && !code.contains("voice_mode_enabled"),
+            "the landing reads the voice channel mode switch"
+        );
     }
 
     /// Fails if: creation counts as usable with the switch off, with a

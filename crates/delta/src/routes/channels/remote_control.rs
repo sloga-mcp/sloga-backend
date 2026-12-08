@@ -118,6 +118,13 @@ async fn assert_offer_predicate(
         return Err(create_error!(IsBot));
     }
 
+    // A guest is on neither side. The request guard already keeps a guest
+    // from calling these routes; this keeps one from being named as the
+    // other party by a member who is in a call with it.
+    if sharer.is_guest() || target.is_guest() {
+        return Err(create_error!(GuestNotAllowed));
+    }
+
     // Reject a self-offer explicitly: every other check passes when a
     // sharer names themselves, and accepting your own offer would mint
     // `can_publish_data: true` for your own participant — a self-service
@@ -762,6 +769,7 @@ mod test {
                 voice: Some(v0::VoiceInformation {
                     max_users: None,
                     disabled: false,
+                    ..Default::default()
                 }),
                 announcement: None,
                 ..Default::default()
@@ -964,6 +972,34 @@ mod test {
         assert_error(response, Status::BadRequest, "NotInVoiceChannel").await;
 
         cleanup(&uvc, &[&user_a, &user_b, &user_c]).await;
+    }
+
+    // Nextest only: the guest switch is set once per process.
+    #[test]
+    fn an_offer_to_a_guest_is_refused() {
+        crate::util::test::rt().block_on(async {
+            crate::util::test::guests_on().await;
+            an_offer_to_a_guest_is_refused_case().await
+        })
+    }
+
+    /// A guest seated in the call cannot be offered control, not even by
+    /// the server owner, and no offer is left pending. Control: the same
+    /// sharer's offer to a member in the same call is taken.
+    async fn an_offer_to_a_guest_is_refused_case() {
+        let (harness, server, channel, uvc, (token_a, user_a), (_, user_b), (_, user_c)) =
+            server_call().await;
+        let (guest, _guest_session) = crate::util::test::new_guest(&harness.db, &server).await;
+        assert!(guest.is_guest(), "the fixture: a guest of this server");
+        connect(&channel, &guest, false).await;
+
+        let response = offer(&harness, &token_a, channel.id(), &guest.id).await;
+        assert_error(response, Status::Forbidden, "GuestNotAllowed").await;
+
+        let response = offer(&harness, &token_a, channel.id(), &user_b.id).await;
+        assert_eq!(response.status(), Status::Ok);
+
+        cleanup(&uvc, &[&user_a, &user_b, &user_c, &guest]).await;
     }
 
     #[test]
@@ -1188,6 +1224,7 @@ mod test {
                     voice: Some(revolt_database::VoiceInformation {
                         max_users: None,
                         disabled: false,
+                        ..Default::default()
                     }),
                     ..Default::default()
                 },
