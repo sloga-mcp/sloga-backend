@@ -12,14 +12,15 @@ use revolt_database::{
         delete_screen_leg, delete_voice_connection, delete_voice_connections, get_call_ring,
         get_screen_leg_sid, get_user_moved_to_voice, get_user_voice_channels,
         get_voice_channel_members, get_voice_state, is_in_voice_channel, is_screen_leg,
-        is_screenshare_video, is_video_source, mark_call_ring_answered, mls_cap_would_refuse,
+        is_screenshare_video, is_video_source, mark_call_ring_answered, minted_mode_matches,
+        mls_cap_would_refuse,
         participant_leg, record_screen_leg, record_voice_connection, recorded_voice_connections,
         remove_user_from_voice_channel, ring_mint_decision, ring_window_open, screen_leg_identity,
         screen_leg_left, set_call_ring, set_voice_participant_identity, take_call_answer_marker,
         take_call_ring, take_call_video_hint, update_voice_state, update_voice_state_tracks,
         user_id_from_participant_identity, video_roster_over_cap, voice_connect_still_allowed,
         voice_mode_gate, AfkGate, CallRing, ConnectionLeave, RingMint, RoomMetadata,
-        UserVoiceChannel, VoiceClient, MAX_VIDEO_PARTICIPANTS,
+        UserVoiceChannel, VoiceClient, MAX_VIDEO_PARTICIPANTS, VOICE_MODE_ATTRIBUTE,
     },
     voice_seat_of_identity, Database, DmCallSignal, AMQP,
 };
@@ -225,6 +226,9 @@ pub async fn ingress(
                 }
 
                 let sid = &event.participant.as_ref().to_internal_error()?.sid;
+                // The call mode the leg's own token was minted under, as this
+                // join reports it (final audit FA-M1).
+                let minted_mode = minted_mode_of(event.participant.as_ref().to_internal_error()?);
 
                 // Publish re-check (BE-3). The leg token is minted with its
                 // grant spelled out, and the leg lives seconds between the
@@ -234,9 +238,10 @@ pub async fn ingress(
                 // is read again with it, for the seat this leg's own identity
                 // names: the leg never passes the member join's re-check, and
                 // a mode stored since the mint binds it as it binds its
-                // primary. Fails CLOSED exactly as the channel check above.
+                // primary, as does the mode the leg's token was minted under.
+                // Fails CLOSED exactly as the channel check above.
                 let may_publish =
-                    match screen_leg_owner_may_publish(db, channel_id, user_id, identity).await {
+                    match screen_leg_owner_may_publish(db, channel_id, user_id, identity, minted_mode).await {
                         Ok(may_publish) => may_publish,
                         Err(error) => {
                             log::error!("Publish re-check for screen leg {identity} in {channel_id} failed ({error}); failing closed and removing the leg.");
@@ -650,7 +655,12 @@ pub async fn ingress(
             // event identity only if the key names exactly it (merge slice
             // P2A-4). The ingress only peeks it through the re-check; it never
             // drains or deletes it (see `voice_connect_still_allowed`).
-            let allowed = match voice_connect_still_allowed(db, channel_id, user_id, identity).await
+            //
+            // The re-check is handed the call mode this connection's token
+            // was minted under, as this join reports it, and refuses it when
+            // the channel stores another mode now (final audit FA-M1).
+            let minted_mode = minted_mode_of(event.participant.as_ref().to_internal_error()?);
+            let allowed = match voice_connect_still_allowed(db, channel_id, user_id, identity, minted_mode).await
             {
                 Ok(allowed) => allowed,
                 Err(error) => {
@@ -1697,6 +1707,12 @@ async fn stored_room_channel(channel_id: &str, user_ids: &[String]) -> Result<Us
 /// guest has no leg anywhere. No feature flag is read for it here: a stored
 /// mode is always enforced.
 ///
+/// Ahead of all three, the mode the leg's own token was minted under
+/// (`minted_mode`, its `VOICE_MODE_ATTRIBUTE` as the join reports it, `None`
+/// for Automatic) must be the mode the channel stores now (final audit
+/// FA-M1): a leg minted before the mode changed is refused, as its primary
+/// is by the member join's re-check.
+///
 /// A user or channel that no longer exists is `Ok(false)`. Any other read
 /// failure is returned, and the caller fails CLOSED on it.
 async fn screen_leg_owner_may_publish(
@@ -1704,6 +1720,7 @@ async fn screen_leg_owner_may_publish(
     channel_id: &str,
     user_id: &str,
     identity: &str,
+    minted_mode: Option<&str>,
 ) -> Result<bool> {
     let user = match db.fetch_user(user_id).await {
         Ok(user) => user,
@@ -1715,6 +1732,11 @@ async fn screen_leg_owner_may_publish(
         Err(error) if matches!(error.error_type, ErrorType::NotFound) => return Ok(false),
         Err(error) => return Err(error),
     };
+
+    if !minted_mode_matches(minted_mode, channel.voice_mode()) {
+        log::info!("Screen leg {identity} in {channel_id} was minted under another call mode.");
+        return Ok(false);
+    }
 
     let mut query = DatabasePermissionQuery::new(db, &user).channel(&channel);
     if !calculate_channel_permissions(&mut query)
@@ -1734,6 +1756,20 @@ async fn screen_leg_owner_may_publish(
     Ok(!AfkGate::resolve(db, &channel, None)
         .await?
         .denies_publishing())
+}
+
+/// The call mode a joining connection's token was minted under: its
+/// `VOICE_MODE_ATTRIBUTE` as the join event's participant carries it, `None`
+/// when the token set none (minted under Automatic). The attribute is set
+/// only at the mint and no grant lets a client change it after joining
+/// (join-time override: see `VOICE_MODE_ATTRIBUTE`). Read on the two joins
+/// only, and the only reader of a participant's attributes in this crate.
+/// Pure.
+fn minted_mode_of(participant: &ParticipantInfo) -> Option<&str> {
+    participant
+        .attributes
+        .get(VOICE_MODE_ATTRIBUTE)
+        .map(String::as_str)
 }
 
 /// What the member join's registration check found for a connection: a
@@ -3127,8 +3163,8 @@ mod tests {
         assert_eq!(calls.len(), 1, "one Connect re-check: {calls:?}");
         assert_eq!(
             calls[0],
-            ["db", "channel_id", "user_id", "identity"],
-            "the re-check must be handed the event identity"
+            ["db", "channel_id", "user_id", "identity", "minted_mode"],
+            "the re-check must be handed the event identity (and, FA-M1, the minted mode)"
         );
         assert_eq!(
             dense
@@ -3620,10 +3656,11 @@ mod tests {
     fn a_screen_leg_join_rechecks_video_and_the_afk_gate() {
         let body = leg_arm("\"participant_joined\"");
         // The call hands over the leg's identity as well since the call mode
-        // joined this re-check (`a_screen_leg_join_is_held_to_the_channel_mode`).
+        // joined this re-check (`a_screen_leg_join_is_held_to_the_channel_mode`),
+        // and the mode its token was minted under since FA-M1.
         let check = once(
             &body,
-            "let may_publish = match screen_leg_owner_may_publish(db, channel_id, user_id, identity).await \u{7b}",
+            "let may_publish = match screen_leg_owner_may_publish(db, channel_id, user_id, identity, minted_mode).await \u{7b}",
         );
         let refused = once(&body, "if !may_publish \u{7b}");
         assert!(check < refused, "{body}");
@@ -3841,6 +3878,7 @@ mod tests {
             "voice_seat_of_identity(",
             "registered_device(",
             "voice_connect_still_allowed(",
+            "minted_mode_of(",
         ] {
             assert!(
                 !code[..filter].contains(reader),
@@ -3922,6 +3960,7 @@ mod tests {
             "voice_seat_of_identity(",
             "registered_device(",
             "voice_connect_still_allowed(",
+            "minted_mode_of(",
         ] {
             for (at, _) in code.match_indices(parse) {
                 assert!(
@@ -3947,7 +3986,10 @@ mod tests {
     #[test]
     fn a_screen_leg_join_is_held_to_the_channel_mode() {
         let body = leg_arm("\"participant_joined\"");
-        once(&body, "screen_leg_owner_may_publish(db, channel_id, user_id, identity)");
+        once(
+            &body,
+            "screen_leg_owner_may_publish(db, channel_id, user_id, identity, minted_mode)",
+        );
         assert!(
             !body.contains("let identity"),
             "the leg join hands over the event identity: {body}"
@@ -3957,7 +3999,7 @@ mod tests {
         once(
             &flat,
             "async fn screen_leg_owner_may_publish( db: &Database, channel_id: &str, \
-             user_id: &str, identity: &str, ) -> Result<bool> \u{7b}",
+             user_id: &str, identity: &str, minted_mode: Option<&str>, ) -> Result<bool> \u{7b}",
         );
 
         let helper = fn_body("async fn screen_leg_owner_may_publish(");
@@ -3983,6 +4025,59 @@ mod tests {
         }
     }
 
+    /// FA-M1: the call mode a connection's token was minted under is read
+    /// off the JOIN event's participant, in the two join arms only, and
+    /// handed to the re-check each join asks (the member join's Connect
+    /// re-check, the leg join's publish re-check). `minted_mode_of` is the
+    /// only reader of a participant's attributes in this crate, so no other
+    /// event (a leave, a track event) can feed a re-check. The leg's re-check
+    /// compares it first, refusing before the permission calculus. Mutations
+    /// this catches: either join not reading it, or reading it after its
+    /// re-check; an attribute read anywhere else; the reader handed another
+    /// key; and the leg's comparison dropped or not refusing.
+    #[test]
+    fn the_minted_mode_is_read_off_the_join_and_rechecked() {
+        const READ: &str =
+            "let minted_mode = minted_mode_of(event.participant.as_ref().to_internal_error()?);";
+        let member = member_arm("participant_joined");
+        let read = once(&member, READ);
+        assert!(read < once(&member, "voice_connect_still_allowed("), "{member}");
+        let leg = leg_arm("\"participant_joined\"");
+        let read = once(&leg, READ);
+        assert!(read < once(&leg, "screen_leg_owner_may_publish("), "{leg}");
+
+        let dense = dense();
+        assert_eq!(
+            dense.matches("minted_mode_of(").count(),
+            3,
+            "the definition and the two joins"
+        );
+        assert_eq!(
+            dense.matches(".attributes").count(),
+            1,
+            "only `minted_mode_of` reads a participant's attributes"
+        );
+        assert_eq!(
+            fn_body("fn minted_mode_of("),
+            "participant .attributes .get(VOICE_MODE_ATTRIBUTE) .map(String::as_str)"
+        );
+
+        let helper = fn_body("async fn screen_leg_owner_may_publish(");
+        let minted = once(
+            &helper,
+            "if !minted_mode_matches(minted_mode, channel.voice_mode()) \u{7b}",
+        );
+        let refused = minted
+            + helper[minted..]
+                .find("return Ok(false); \u{7d}")
+                .expect("the minted mode refuses");
+        assert!(
+            once(&helper, "let channel = match db.fetch_channel(channel_id)") < minted
+                && refused < once(&helper, "DatabasePermissionQuery::new("),
+            "the reads, then the minted mode, then the calculus: {helper}"
+        );
+    }
+
     /// A stored call mode is enforced whatever the mode feature flag says:
     /// that flag only gates setting a mode, in the API. So no shipping file
     /// of this crate reads it, and both joins put their question to the
@@ -3999,7 +4094,7 @@ mod tests {
         }
         let dense = dense();
         for question in [
-            "voice_connect_still_allowed(db,channel_id,user_id,identity)",
+            "voice_connect_still_allowed(db,channel_id,user_id,identity,minted_mode)",
             "voice_mode_gate(db,&user,&channel,voice_seat_of_identity(identity))",
         ] {
             assert_eq!(dense.matches(question).count(), 1, "`{question}`");
@@ -4888,6 +4983,102 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// A join as the media server posts it, decoded the way the handler
+    /// decodes it: the `mode` attribute the token set reaches
+    /// `minted_mode_of`, and a participant whose token set none (minted
+    /// under Automatic) reads `None`, whatever other attributes it carries.
+    /// Mutation this catches: the reader handed another key than `mode`.
+    #[test]
+    fn a_decoded_join_carries_the_mode_its_token_was_minted_under() {
+        use super::minted_mode_of;
+
+        let body = |attributes: &str| {
+            [
+                r#"{"event":"participant_joined","room":{"sid":"RM_test","name":"01CHANNEL"},"#,
+                r#""participant":{"sid":"PA_test","identity":"01USER:dev1","state":"ACTIVE","#,
+                r#""joinedAt":"1790000000""#,
+                attributes,
+                r#"},"id":"EV_test","createdAt":"1790000000"}"#,
+            ]
+            .concat()
+        };
+
+        for (attributes, minted) in [
+            ("", None),
+            (r#","attributes":{"conn":"n1"}"#, None),
+            (
+                r#","attributes":{"conn":"n1","mode":"EncryptedOnly"}"#,
+                Some("EncryptedOnly"),
+            ),
+            (r#","attributes":{"mode":"Open"}"#, Some("Open")),
+        ] {
+            let decoded = serde_json::from_str::<livekit_protocol::WebhookEvent>(&body(attributes));
+            let event = decoded.unwrap_or_else(|error| panic!("`{attributes}`: {error}"));
+            let participant = event.participant.as_ref().expect("a participant");
+            assert_eq!(minted_mode_of(participant), minted, "`{attributes}`");
+        }
+    }
+
+    /// FA-M1, the leg join: a leg whose token was minted under Open, on a
+    /// channel that stores Encrypted-only now, is refused by the publish
+    /// re-check, as is a leg minted under Automatic (no attribute) or under a
+    /// value this build does not mint. The control: the same leg minted under
+    /// Encrypted-only is admitted, so the refusals are the minted mode's and
+    /// not the seat's, the permission's or the AFK gate's. The owner is used
+    /// so that the permission calculus admits (`GrantAllSafe`); the mode
+    /// binds the owner like anybody. Reference database.
+    #[test]
+    fn a_leg_minted_under_another_mode_is_refused() {
+        use super::screen_leg_owner_may_publish;
+        use revolt_database::{Server, User};
+        use revolt_models::v0::DataCreateServer;
+
+        rt().block_on(async {
+            let db = Database::Reference(Default::default());
+            let owner = User::create(&db, "LegModeOwner".to_string(), None, None)
+                .await
+                .expect("`User`");
+            let server = Server::create(
+                &db,
+                DataCreateServer {
+                    name: "LegModeServer".to_string(),
+                    description: None,
+                    nsfw: None,
+                },
+                &owner,
+                false,
+            )
+            .await
+            .expect("`Server`")
+            .0;
+            db.insert_channel(&channel_row(serde_json::json!({
+                "channel_type": "TextChannel",
+                "_id": "RLEGMODE",
+                "server": server.id.clone(),
+                "name": "voice",
+                "voice": { "e2ee_mode": "EncryptedOnly" },
+            })))
+            .await
+            .unwrap();
+            let leg = format!("{}:D1:screen", owner.id);
+
+            for (minted, expected) in [
+                (Some("EncryptedOnly"), true),
+                (Some("Open"), false),
+                (None, false),
+                (Some("SomethingNewer"), false),
+            ] {
+                assert_eq!(
+                    screen_leg_owner_may_publish(&db, "RLEGMODE", &owner.id, &leg, minted)
+                        .await
+                        .expect("the re-check reads"),
+                    expected,
+                    "a leg minted under {minted:?} on an Encrypted-only channel"
+                );
+            }
+        });
     }
 
     use super::{room_server_id, stored_room_channel, RoomMetadata, RoomServer};

@@ -39,8 +39,8 @@ pub mod watch;
 mod voice_client;
 pub use revoked_device::evict_revoked_device;
 pub use voice_client::{
-    screen_leg_participant_permissions, EvictionFailure, VoiceClient, MOVE_TOKEN_TTL,
-    SFU_BREAKER_WINDOW, SFU_CALL_TIMEOUT,
+    minted_mode_matches, screen_leg_participant_permissions, EvictionFailure, VoiceClient,
+    MOVE_TOKEN_TTL, SFU_BREAKER_WINDOW, SFU_CALL_TIMEOUT, VOICE_MODE_ATTRIBUTE,
 };
 
 async fn get_connection() -> Result<Conn> {
@@ -3384,6 +3384,19 @@ pub async fn assert_voice_move_admissible(
 /// guests. A refusal is `Ok(false)`; a failed read is returned. A member in
 /// a channel with no mode set is not asked and takes the path it always did.
 ///
+/// THE MINTED MODE (final audit FA-M1). `minted_mode` is the joining
+/// connection's `VOICE_MODE_ATTRIBUTE` as the join event reports it: the call
+/// mode its token was minted under, `None` for Automatic. A connection
+/// minted under another mode than the one the channel stores now is
+/// `Ok(false)`, ahead of everything else and for every channel: the mode
+/// gate reads only the seat, so a device seat an app joined while the
+/// channel was Open (or Automatic) would otherwise pass into an
+/// Encrypted-only call, and the app level the join checked was checked
+/// against the mode the token was minted under. A value this build does not
+/// mint matches nothing. The attribute is set only at the mint and no grant
+/// lets a client change it after joining (join-time override: see
+/// `VOICE_MODE_ATTRIBUTE`).
+///
 /// Residual, accepted: once the key has expired, a later full livekit
 /// reconnect of the moved connection is re-checked like any other join, and
 /// evicted while Connect is still denied.
@@ -3392,6 +3405,7 @@ pub async fn voice_connect_still_allowed(
     channel_id: &str,
     user_id: &str,
     identity: &str,
+    minted_mode: Option<&str>,
 ) -> Result<bool> {
     let user = match db.fetch_user(user_id).await {
         Ok(user) => user,
@@ -3407,6 +3421,13 @@ pub async fn voice_connect_still_allowed(
         }
         Err(error) => return Err(error),
     };
+
+    // The mode the token was minted under against the mode stored now
+    // (final audit FA-M1), first: a token minted before the mode changed is
+    // refused whatever seat it names. Pure, so it runs for every channel.
+    if !minted_mode_matches(minted_mode, channel.voice_mode()) {
+        return Ok(false);
+    }
 
     // The call mode and the guest rules, ahead of both admissions below.
     if (channel.voice_mode() != VoiceE2eeMode::Automatic || user.is_guest())
@@ -8918,6 +8939,16 @@ mod permission_tests {
         assert_eq!(recheck.matches(MODE).count(), 1, "{recheck}");
         assert_eq!(recheck.matches("voice_mode_gate(").count(), 1, "{recheck}");
         let mode = first(&recheck, MODE);
+        // FA-M1: the minted mode is compared right after the reads, before
+        // the mode gate and so before both admissions.
+        const MINTED: &str = "if !minted_mode_matches(minted_mode, channel.voice_mode()) \u{7b} \
+             return Ok(false); \u{7d}";
+        assert_eq!(recheck.matches(MINTED).count(), 1, "{recheck}");
+        let minted = first(&recheck, MINTED);
+        assert!(
+            first(&recheck, "db.fetch_channel(channel_id)") < minted && minted < mode,
+            "the reads, then the minted mode, then the mode gate: {recheck}"
+        );
         for admission in [
             "calculate_channel_permissions(",
             "return Ok(true);",
@@ -8962,12 +8993,12 @@ mod permission_tests {
     /// The order ending a call works in, and that it assumes neither a
     /// roster nor a node: the roster read, the Call group closed, then ONE
     /// listing deciding whether there is a room to delete, then the state,
-    /// then the leaves no webhook will announce. A second listing runs only
-    /// when the delete failed, and its answer goes through
-    /// `room_gone_after_failed_delete` (wave B r5). The leaves go through
-    /// `leaves_to_announce`, fed the users whose own connection the listing
-    /// named (wave B r1). And the guest removal lists the room once and
-    /// removes guests only.
+    /// then the leaves. A second listing runs only when the delete failed,
+    /// and its answer goes through `room_gone_after_failed_delete` (wave B
+    /// r5). The leaves are every recorded user's, unfiltered by the listing
+    /// (final audit m5, reverting wave B r1; pinned in
+    /// `ending_a_call_announces_every_recorded_user`). And the guest removal
+    /// lists the room once and removes guests only.
     #[test]
     fn ending_a_call_closes_the_group_before_it_asks_the_sfu() {
         let shipping = own_shipping_text();
@@ -8978,13 +9009,7 @@ mod permission_tests {
              let relisted = voice_client \
              .list_participants_if_present(&node, &channel.id) .await; \
              room_gone_after_failed_delete(error, relisted)?; \u{7d}";
-        const IN_ROOM: &str = "let primaries: BTreeSet<String> = participants .iter() \
-             .filter(|participant| !is_screen_leg(&participant.identity)) \
-             .map(|participant| \u{7b} \
-             user_id_from_participant_identity(&participant.identity).to_string() \u{7d}) \
-             .collect(); in_room = Some(primaries);";
-        const LEAVES: &str = "for user_id in leaves_to_announce(recorded, in_room.as_ref()) \
-             \u{7b} EventV1::VoiceChannelLeave \u{7b}";
+        const LEAVES: &str = "for user_id in recorded \u{7b} EventV1::VoiceChannelLeave \u{7b}";
         let order = [
             "get_voice_channel_members(channel)",
             "fetch_open_mls_group_for_channel(&channel.id, crate::MlsGroupKind::Call)",
@@ -8992,7 +9017,6 @@ mod permission_tests {
             "release_remote_control_for_channel(",
             "get_channel_node(&channel.id).await?",
             ".list_participants_if_present(&node, &channel.id)",
-            IN_ROOM,
             RELIST,
             "delete_channel_voice_state(channel, &users).await?;",
             LEAVES,
@@ -9008,9 +9032,10 @@ mod permission_tests {
         for (once, count) in [
             (".list_participants_if_present(", 2),
             (RELIST, 1),
-            (IN_ROOM, 1),
             (LEAVES, 1),
-            ("in_room =", 1),
+            ("in_room", 0),
+            ("leaves_to_announce(", 0),
+            ("is_screen_leg(", 0),
             ("EventV1::", 1),
             (".delete_room(", 1),
             ("close_mls_group(", 1),
@@ -9063,40 +9088,45 @@ mod permission_tests {
         }
     }
 
-    /// Who ending a call announces as having left (wave B r1): every
-    /// recorded user when no room was deleted; else only the recorded users
-    /// whose own connection the room's listing did not name, since the
-    /// others get their leave from voice-ingress, once, when the deleted
-    /// room's `participant_left` webhooks land. Nobody the roster does not
-    /// name is announced here.
+    /// Who ending a call announces as having left (final audit m5,
+    /// reverting wave B r1): every user the roster recorded, whether or not
+    /// the deleted room's `participant_left` webhooks announce them again. A
+    /// lost webhook must not leave a ghost on every roster, and a second
+    /// leave is a no-op on the client. Nobody only the listing names is
+    /// announced here (such a connection was never announced as joined).
+    /// Mutations this catches: the roster filtered before the loop (by the
+    /// listing, as wave B r1 did, or otherwise), the loop fed the listing or
+    /// the seated set, and a second announcing loop.
     #[test]
-    fn ending_a_call_announces_only_the_leaves_no_webhook_will() {
-        use super::leaves_to_announce as announced;
-        use std::collections::BTreeSet;
+    fn ending_a_call_announces_every_recorded_user() {
+        let shipping = own_shipping_text();
+        let end = flat_fn_body(&shipping, "pub async fn end_voice_channel_call(");
 
-        let recorded = || vec!["A".to_string(), "B".to_string(), "C".to_string()];
-        let listed = |users: &[&str]| -> BTreeSet<String> {
-            users.iter().map(|user| user.to_string()).collect()
-        };
+        assert!(
+            end.starts_with(
+                "let recorded = get_voice_channel_members(channel) .await? .unwrap_or_default();"
+            ),
+            "{end}"
+        );
+        assert_eq!(
+            end.matches("recorded").count(),
+            3,
+            "the read, the seated set and the loop, nothing else: {end}"
+        );
+        once_in(&end, "let mut seated: BTreeSet<String> = recorded.iter().cloned().collect();");
+        assert_eq!(end.matches("for user_id in ").count(), 1, "{end}");
+        assert!(
+            end.ends_with(
+                "for user_id in recorded \u{7b} EventV1::VoiceChannelLeave \u{7b} \
+                 id: channel.id.clone(), user: user_id, \u{7d} .p(channel.id.clone()) .await; \u{7d} \
+                 Ok(())"
+            ),
+            "{end}"
+        );
 
-        assert_eq!(
-            announced(recorded(), None),
-            recorded(),
-            "no room was deleted"
-        );
-        assert_eq!(
-            announced(recorded(), Some(&listed(&["A", "C", "X"]))),
-            vec!["B".to_string()],
-            "only the one the room did not list"
-        );
-        let everyone_listed = announced(recorded(), Some(&listed(&["A", "B", "C"])));
-        assert!(everyone_listed.is_empty(), "{everyone_listed:?}");
-        assert_eq!(
-            announced(recorded(), Some(&listed(&[]))),
-            recorded(),
-            "a room listing nobody"
-        );
-        assert!(announced(Vec::new(), Some(&listed(&["A"]))).is_empty());
+        fn once_in(body: &str, needle: &str) {
+            assert_eq!(body.matches(needle).count(), 1, "`{needle}`: {body}");
+        }
     }
 
     /// Merge slice P2A-4 / P2A-5: the admission key the voice-ingress D-3
@@ -15617,25 +15647,6 @@ fn room_gone_after_failed_delete<T>(
     }
 }
 
-/// The recorded users whose leave [`end_voice_channel_call`] announces
-/// itself (wave B r1). Deleting a room makes the SFU send
-/// `participant_left` for each connection in it, and voice-ingress
-/// announces each as a last leave (the state is cleared by then), as it
-/// does after [`delete_voice_channel`]. Announced here too, every one of
-/// them would get two. So only the recorded users no such webhook covers
-/// are announced here: every one when no room was deleted (`in_room` is
-/// `None`), else those whose own connection the room's listing did not
-/// name. Pure.
-fn leaves_to_announce(recorded: Vec<String>, in_room: Option<&BTreeSet<String>>) -> Vec<String> {
-    match in_room {
-        None => recorded,
-        Some(in_room) => recorded
-            .into_iter()
-            .filter(|user_id| !in_room.contains(user_id))
-            .collect(),
-    }
-}
-
 /// Ends the call in a channel: closes the open Call group, deletes the room
 /// when the SFU still has it, clears the channel's voice state. Safe to run
 /// again; a room already gone is success, also when it goes between the
@@ -15644,6 +15655,9 @@ fn leaves_to_announce(recorded: Vec<String>, in_room: Option<&BTreeSet<String>>)
 /// Unlike [`delete_voice_channel`] it does not depend on a recorded roster
 /// (a room with a node and nobody recorded is deleted too), never assumes a
 /// node, and closes the Call group itself.
+///
+/// It announces the leave of every user the roster recorded, also those the
+/// deleted room's leave webhooks announce again (final audit m5).
 ///
 /// The Call group is closed HERE, first, and not left to the SFU's
 /// `room_finished` webhook: that webhook is asynchronous and can be lost,
@@ -15689,7 +15703,6 @@ pub async fn end_voice_channel_call(
     // everyone in it, recorded or not. Only a failed delete lists the room
     // again, to tell a room that went on its own from one still up.
     let mut seated: BTreeSet<String> = recorded.iter().cloned().collect();
-    let mut in_room: Option<BTreeSet<String>> = None;
     if let Some(node) = get_channel_node(&channel.id).await? {
         if let Some(participants) = voice_client
             .list_participants_if_present(&node, &channel.id)
@@ -15698,17 +15711,6 @@ pub async fn end_voice_channel_call(
             seated.extend(participants.iter().map(|participant| {
                 user_id_from_participant_identity(&participant.identity).to_string()
             }));
-            // The users with a connection of their own in the room: each
-            // such connection gets a `participant_left` once the room is
-            // deleted. A screen leg's leave announces nothing.
-            let primaries: BTreeSet<String> = participants
-                .iter()
-                .filter(|participant| !is_screen_leg(&participant.identity))
-                .map(|participant| {
-                    user_id_from_participant_identity(&participant.identity).to_string()
-                })
-                .collect();
-            in_room = Some(primaries);
             if let Err(error) = voice_client.delete_room(&node, &channel.id).await {
                 let relisted = voice_client
                     .list_participants_if_present(&node, &channel.id)
@@ -15721,13 +15723,13 @@ pub async fn end_voice_channel_call(
     let users: Vec<String> = seated.into_iter().collect();
     delete_channel_voice_state(channel, &users).await?;
 
-    // The state is gone before the deleted room's leave webhooks land, so
-    // voice-ingress reads each of them as a last leave and announces it, as
-    // it does after `delete_voice_channel` (wave B r1: the B4 note that no
-    // webhook would announce them was wrong, and announcing everybody here
-    // sent the room's users two leaves each). Announced here: the recorded
-    // users no webhook covers, all of them when no room was deleted.
-    for user_id in leaves_to_announce(recorded, in_room.as_ref()) {
+    // Every recorded user's leave is announced here (final audit m5,
+    // reverting wave B r1). The deleted room's leave webhooks land after the
+    // state is gone and voice-ingress announces each of them as a last leave
+    // too, so a user in the room may get two: a second leave is a no-op on
+    // the client. Announcing only the users no webhook covers left a ghost
+    // on every roster whenever one of those webhooks was lost.
+    for user_id in recorded {
         EventV1::VoiceChannelLeave {
             id: channel.id.clone(),
             user: user_id,
@@ -18327,7 +18329,7 @@ mod tests {
         // No move admission exists for any of these, so the joining identity
         // (the bare seat) changes nothing: the calculus alone answers.
         async fn allowed(db: &Database, channel_id: &str, user_id: &str) -> bool {
-            voice_connect_still_allowed(db, channel_id, user_id, user_id)
+            voice_connect_still_allowed(db, channel_id, user_id, user_id, None)
                 .await
                 .expect("the re-check reads")
         }
@@ -21152,8 +21154,9 @@ mod tests {
             .await
             .unwrap();
         let (dest, user) = (case.destination.id(), case.target.id.as_str());
-        let minted = voice_connect_still_allowed(&case.db, dest, user, user).await;
-        let other = voice_connect_still_allowed(&case.db, dest, user, &format!("{user}:D9")).await;
+        let minted = voice_connect_still_allowed(&case.db, dest, user, user, None).await;
+        let other =
+            voice_connect_still_allowed(&case.db, dest, user, &format!("{user}:D9"), None).await;
         case.cleanup().await;
 
         assert!(matches!(result, Ok(VoiceMoveOutcome::Moved { .. })), "{result:?}");
@@ -21189,7 +21192,7 @@ mod tests {
             .expect("`User`");
 
         async fn allowed(db: &Database, channel: &str, user: &str, identity: &str) -> bool {
-            voice_connect_still_allowed(db, channel, user, identity)
+            voice_connect_still_allowed(db, channel, user, identity, None)
                 .await
                 .expect("the re-check reads")
         }
@@ -22179,7 +22182,7 @@ mod tests {
         let identity = format!("{user}:D1");
 
         async fn allowed(db: &Database, channel: &str, user: &str, identity: &str) -> bool {
-            voice_connect_still_allowed(db, channel, user, identity)
+            voice_connect_still_allowed(db, channel, user, identity, None)
                 .await
                 .expect("the re-check reads")
         }
@@ -22834,6 +22837,12 @@ mod tests {
     /// the bare identity admits it into a channel with no mode, and no
     /// longer once the channel is Encrypted-only, where a key naming the
     /// device identity still admits that one.
+    ///
+    /// Every connection here carries the mode attribute a token minted for
+    /// the channel as it is in hand would carry, so the seat alone decides;
+    /// a token minted under another mode is
+    /// `a_connection_minted_under_another_mode_is_refused`. (A channel that
+    /// stores a mode this build does not know refuses every attribute too.)
     #[test]
     fn the_connect_recheck_holds_a_connection_to_the_call_mode() {
         rt().block_on(the_connect_recheck_holds_a_connection_to_the_call_mode_case())
@@ -22874,7 +22883,8 @@ mod tests {
         let odd = format!("{user}:D1:x");
 
         async fn allowed(db: &Database, channel: &Channel, user: &str, identity: &str) -> bool {
-            voice_connect_still_allowed(db, channel.id(), user, identity)
+            let minted = super::voice_client::voice_mode_attribute(channel.voice_mode());
+            voice_connect_still_allowed(db, channel.id(), user, identity, minted)
                 .await
                 .expect("the re-check reads")
         }
@@ -22949,6 +22959,125 @@ mod tests {
             device_by_key_encrypted,
             "a key naming a device identity still admits it there"
         );
+    }
+
+    /// FA-M1: the connect re-check holds a connection to the call mode its
+    /// token was minted under, on the database `TEST_DB` names. Tokens are
+    /// minted by the real `create_token`, and their `mode` attribute read
+    /// back as voice-ingress reads it off the join. The same member and the
+    /// same device identity throughout: a token minted while the channel had
+    /// no mode is refused once the channel stores Encrypted-only, and a
+    /// token minted after the switch is admitted (the control: that device
+    /// seat is welcome there). No attribute is admitted on a channel with no
+    /// mode and refused on an Open one; a value this build does not mint is
+    /// refused everywhere, `Unknown` and a spelled-out `Automatic` included.
+    /// Mutations this catches: the comparison dropped or put behind the
+    /// no-mode shortcut of the mode gate (the stale token is then admitted,
+    /// a device seat passing the gate), a missing attribute read as a match
+    /// for any mode, and an unknown value read as one.
+    #[test]
+    fn a_connection_minted_under_another_mode_is_refused() {
+        rt().block_on(async {
+            database_test!(|db| async move { a_connection_minted_under_another_mode_case(db).await });
+        })
+    }
+
+    async fn a_connection_minted_under_another_mode_case(db: Database) {
+        let (mut server, _owner, member) = mode_server(&db, "Minted").await;
+        let mut switched = mode_voice_channel(&db, &mut server, "Switched", None, None).await;
+        let automatic = mode_voice_channel(&db, &mut server, "Automatic", None, None).await;
+        let open = mode_voice_channel(&db, &mut server, "Open", Some(VoiceE2eeMode::Open), None)
+            .await;
+        let unknown = mode_voice_channel(
+            &db,
+            &mut server,
+            "Unknown",
+            Some(VoiceE2eeMode::Unknown),
+            None,
+        )
+        .await;
+
+        let voice = stub::voice_client("http://127.0.0.1:1");
+        let user = member.id.clone();
+        let device = format!("{user}:D1");
+
+        // A real mint for the device seat on `channel` as it is in hand, and
+        // the `mode` attribute the join event would carry for it.
+        async fn mint_mode(
+            voice: &VoiceClient,
+            db: &Database,
+            user: &User,
+            channel: &Channel,
+        ) -> Option<String> {
+            let permissions = PermissionValue::from_raw(
+                ChannelPermission::Connect as u64
+                    | ChannelPermission::Speak as u64
+                    | ChannelPermission::Listen as u64,
+            );
+            let token = voice
+                .create_token(stub::NODE, db, user, permissions, channel, Some("D1"))
+                .await
+                .expect("create_token");
+            livekit_api::access_token::Claims::from_unverified(&token)
+                .expect("decode token")
+                .attributes
+                .get(VOICE_MODE_ATTRIBUTE)
+                .cloned()
+        }
+
+        async fn allowed(
+            db: &Database,
+            channel: &Channel,
+            user: &str,
+            identity: &str,
+            minted: Option<&str>,
+        ) -> bool {
+            voice_connect_still_allowed(db, channel.id(), user, identity, minted)
+                .await
+                .expect("the re-check reads")
+        }
+
+        let before = mint_mode(&voice, &db, &member, &switched).await;
+        let before_admitted = allowed(&db, &switched, &user, &device, before.as_deref()).await;
+        set_call_settings(&db, &mut switched, Some(VoiceE2eeMode::EncryptedOnly), None).await;
+        let stale = allowed(&db, &switched, &user, &device, before.as_deref()).await;
+        let after = mint_mode(&voice, &db, &member, &switched).await;
+        let fresh = allowed(&db, &switched, &user, &device, after.as_deref()).await;
+        let open_minted = mint_mode(&voice, &db, &member, &open).await;
+
+        let rows = [
+            ("no attribute, no mode", &automatic, None, true),
+            ("minted under Open, no mode", &automatic, Some("Open"), false),
+            ("no attribute, Open", &open, None, false),
+            ("minted under Open, Open", &open, open_minted.as_deref(), true),
+            ("minted under Open, Encrypted-only", &switched, Some("Open"), false),
+            ("an unknown value, no mode", &automatic, Some("SomethingNewer"), false),
+            ("an unknown value, Open", &open, Some("SomethingNewer"), false),
+            ("an unknown value, Encrypted-only", &switched, Some("SomethingNewer"), false),
+            ("Automatic spelled out, no mode", &automatic, Some("Automatic"), false),
+            ("Unknown, a stored unknown mode", &unknown, Some("Unknown"), false),
+            ("no attribute, a stored unknown mode", &unknown, None, false),
+        ];
+        let mut answers = Vec::new();
+        for (name, channel, minted, expected) in rows {
+            answers.push((name, allowed(&db, channel, &user, &device, minted).await, expected));
+        }
+
+        assert_eq!(before, None, "a channel with no mode mints no `mode` attribute");
+        assert_eq!(after.as_deref(), Some("EncryptedOnly"));
+        assert_eq!(open_minted.as_deref(), Some("Open"));
+        assert!(before_admitted, "control: the token is admitted before the switch");
+        assert!(
+            !stale,
+            "minted under Automatic, stored Encrypted-only, same device identity: refused"
+        );
+        assert!(
+            fresh,
+            "control: minted under Encrypted-only, same device identity: admitted"
+        );
+        for (name, answer, expected) in answers {
+            assert_eq!(answer, expected, "{name}");
+        }
     }
 
     /// The move, end to end on the SFU stub, across call modes. The event

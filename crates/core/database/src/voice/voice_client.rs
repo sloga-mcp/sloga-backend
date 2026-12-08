@@ -1,7 +1,7 @@
 use crate::{
     models::{Channel, User},
     voice::RoomMetadata,
-    Database,
+    Database, VoiceE2eeMode,
 };
 use livekit_api::{
     access_token::{AccessToken, VideoGrants},
@@ -104,6 +104,66 @@ fn sfu_deadline_error(msg: &str) -> ServiceError {
 /// the client's `isDeviceQualified`), and a third segment would turn every
 /// primary into something those parsers read as a screen leg.
 pub const CONN_NONCE_ATTRIBUTE: &str = "conn";
+
+/// Token attribute carrying the call encryption mode of the channel a token
+/// was minted for (final audit FA-M1): `Open` or `EncryptedOnly`, spelled as
+/// `VoiceE2eeMode` serializes ([`voice_mode_attribute`]). ABSENT for
+/// `Automatic`, so a token for a channel with no stored mode is exactly what
+/// it was before this attribute existed.
+///
+/// Set only here, server-side, by [`VoiceClient::create_token`] and
+/// [`VoiceClient::create_screen_leg_token`], from the same channel the grant
+/// is built for. voice-ingress reads it back off the `participant_joined`
+/// webhook and evicts a connection minted under another mode than the one
+/// the channel stores by then ([`minted_mode_matches`]): an app told a
+/// channel was Open must not publish into it once it is Encrypted-only.
+/// After joining, a client cannot rewrite it: no token grants
+/// `can_update_own_metadata` and no permission push grants
+/// `can_update_metadata`. NOT verified here: whether the media server lets a
+/// client override token attributes at join time through
+/// `JoinRequest.participant_attributes`. The stock SDK never sends that
+/// field, and a client that forged it would gain only what claiming level 2
+/// already gives: the seat and guest rules come from the identity. Check on
+/// the pinned server before any channel stores a mode.
+///
+/// Like `conn`, it is broadcast to every co-participant. The mode is no
+/// secret: every member of the channel reads it off the channel.
+pub const VOICE_MODE_ATTRIBUTE: &str = "mode";
+
+/// The [`VOICE_MODE_ATTRIBUTE`] value a token minted under `mode` carries:
+/// `None` (no attribute) for `Automatic`. `Unknown` is never minted (the mode
+/// gate refuses every seat before a mint); were it ever, its value reads
+/// back as `Unknown` and matches nothing.
+pub fn voice_mode_attribute(mode: VoiceE2eeMode) -> Option<&'static str> {
+    match mode {
+        VoiceE2eeMode::Automatic => None,
+        VoiceE2eeMode::Open => Some("Open"),
+        VoiceE2eeMode::EncryptedOnly => Some("EncryptedOnly"),
+        VoiceE2eeMode::Unknown => Some("Unknown"),
+    }
+}
+
+/// The mode a connection's token was minted under, from its
+/// [`VOICE_MODE_ATTRIBUTE`] value: no attribute is `Automatic`, and any value
+/// this build does not mint (a spelled-out `Automatic` among them) is
+/// `Unknown`. Pure.
+pub fn minted_voice_mode(value: Option<&str>) -> VoiceE2eeMode {
+    match value {
+        None => VoiceE2eeMode::Automatic,
+        Some("Open") => VoiceE2eeMode::Open,
+        Some("EncryptedOnly") => VoiceE2eeMode::EncryptedOnly,
+        Some(_) => VoiceE2eeMode::Unknown,
+    }
+}
+
+/// Whether a connection whose token carries the [`VOICE_MODE_ATTRIBUTE`]
+/// value `minted` may sit in a channel that stores `stored` now: the mode it
+/// was minted under is that mode, and is not `Unknown` (which never equals a
+/// mode, a stored `Unknown` included). Pure.
+pub fn minted_mode_matches(minted: Option<&str>, stored: VoiceE2eeMode) -> bool {
+    let minted = minted_voice_mode(minted);
+    minted != VoiceE2eeMode::Unknown && minted == stored
+}
 
 /// Whether a LiveKit service error is the SFU's structured "not found" reply
 /// (for `RemoveParticipant`: that identity is not in the room).
@@ -360,6 +420,15 @@ impl VoiceClient {
         // identity.
         let conn_nonce = nanoid::nanoid!();
 
+        // The call mode this token is minted under, read off the same channel
+        // the grant is built for: `VOICE_MODE_ATTRIBUTE`, none for Automatic.
+        // voice-ingress evicts the connection when the channel stores another
+        // mode by the time it joins (final audit FA-M1).
+        let mut attributes = vec![(CONN_NONCE_ATTRIBUTE, conn_nonce.as_str())];
+        attributes.extend(
+            voice_mode_attribute(channel.voice_mode()).map(|mode| (VOICE_MODE_ATTRIBUTE, mode)),
+        );
+
         AccessToken::with_api_key(&room.node.key, &room.node.secret)
             .with_name(&format!("{}#{}", user.username, user.discriminator))
             .with_identity(&identity)
@@ -368,8 +437,8 @@ impl VoiceClient {
             )
             // `with_attributes` REPLACES the whole attribute map, so this must
             // stay the ONLY call on this builder; any future attribute joins
-            // this array rather than getting a second call.
-            .with_attributes([(CONN_NONCE_ATTRIBUTE, conn_nonce.as_str())])
+            // `attributes` above rather than getting a second call.
+            .with_attributes(attributes)
             .with_ttl(MOVE_TOKEN_TTL)
             .with_grants(VideoGrants {
                 room_join: true,
@@ -440,17 +509,27 @@ impl VoiceClient {
 
         let room = self.get_node(node)?;
 
+        // `leg` and `platform` let a viewer tell a phone leg from a desktop
+        // share without parsing identities (the RC "Request control" button
+        // is hidden on one). Accepted metadata: these reveal "user X is
+        // sharing from a phone" to everyone in the call (plan §5.4). `mode`
+        // is the call mode the leg is minted under, as on the primary's
+        // token (`VOICE_MODE_ATTRIBUTE`, none for Automatic): the leg's own
+        // join is held to it (final audit FA-M1).
+        let mut attributes = vec![("leg", "screen"), ("platform", "android")];
+        attributes.extend(
+            voice_mode_attribute(channel.voice_mode()).map(|mode| (VOICE_MODE_ATTRIBUTE, mode)),
+        );
+
         AccessToken::with_api_key(&room.node.key, &room.node.secret)
             .with_name(&format!("{}#{}", user.username, user.discriminator))
             .with_identity(identity)
             .with_metadata(
                 &serde_json::to_string(&user.clone().into(db, None).await).to_internal_error()?,
             )
-            // Lets a viewer tell a phone leg from a desktop share without
-            // parsing identities (the RC "Request control" button is hidden
-            // on one). Accepted metadata: these reveal "user X is sharing
-            // from a phone" to everyone in the call (plan §5.4).
-            .with_attributes([("leg", "screen"), ("platform", "android")])
+            // `with_attributes` REPLACES the whole attribute map: one map,
+            // one call.
+            .with_attributes(attributes)
             // Same 10 s as the primary. The plugin mints BETWEEN the
             // MediaProjection consent dialog and connect (plan §4.2), so a
             // user-paced dialog never eats the TTL.
@@ -1698,6 +1777,11 @@ mod conn_nonce_and_removal_tests {
     /// the identity keeps at most two `:` segments and is exactly what it was
     /// before the nonce existed.
     ///
+    /// The channel here has no call mode (a saved-messages channel reads as
+    /// Automatic), so the token carries no `mode` attribute: a token minted
+    /// under Automatic is unchanged by that attribute. The Open and
+    /// Encrypted-only mints are `mode_attribute_tests`.
+    ///
     /// The attribute is read by the string LITERAL `"conn"`, not through
     /// `CONN_NONCE_ATTRIBUTE`, so drifting the constant reddens here instead
     /// of silently moving both sides together (the client matches `"conn"`).
@@ -1757,6 +1841,8 @@ mod conn_nonce_and_removal_tests {
 
     /// The screen-leg token is untouched by the nonce: its attributes are
     /// exactly `{leg: screen, platform: android}` — no `conn`, nothing else.
+    /// The channel has no call mode (Automatic), so no `mode` either; the
+    /// Open and Encrypted-only legs are `mode_attribute_tests`.
     #[tokio::test]
     async fn screen_leg_token_attributes_are_exactly_leg_and_platform() {
         let (db, user, channel) = fixture();
@@ -3757,5 +3843,227 @@ mod sfu_s3_tests {
             (ttl..=ttl + 1).contains(&lifetime),
             "token lives {lifetime}s, SCREEN_LEG_TOKEN_TTL is {ttl}s"
         );
+    }
+}
+
+/// The call mode a token is minted under (final audit FA-M1): the spelling
+/// and the reading rule of `VOICE_MODE_ATTRIBUTE`, and the attribute on the
+/// tokens the real `create_token` and `create_screen_leg_token` mint for a
+/// server voice channel with no mode, an Open one and an Encrypted-only one.
+///
+/// The minted attributes are read by the string LITERAL `"mode"`, as
+/// `conn_nonce_and_removal_tests` reads `"conn"`, so drifting the constant
+/// reddens here. No SFU is contacted (minting is local); the fixture's server
+/// write publishes events, which reach Redis when one is up, so the mint runs
+/// on the shared Redis-test runtime as `afk_mint_tests` does.
+#[cfg(test)]
+mod mode_attribute_tests {
+    use super::{
+        minted_mode_matches, minted_voice_mode, voice_mode_attribute, VoiceClient,
+        VOICE_MODE_ATTRIBUTE,
+    };
+    use crate::{Channel, Database, Server, User, VoiceE2eeMode};
+    use livekit_api::access_token::Claims;
+    use revolt_config::LiveKitNode;
+    use revolt_models::v0::{DataCreateServer, DataCreateServerChannel, LegacyServerChannelType};
+    use revolt_permissions::{ChannelPermission, PermissionValue};
+    use std::collections::{BTreeMap, HashMap};
+
+    const NODE: &str = "mode-mint-node";
+
+    /// The attribute spells each mode it carries exactly as the mode
+    /// serializes, reads back as that mode, and is absent for Automatic.
+    /// Anything else reads as Unknown. Mutations this catches: a value
+    /// respelled on one side only, a missing attribute read as anything but
+    /// Automatic, and a stray value read as a known mode.
+    #[test]
+    fn the_mode_attribute_is_spelled_as_the_mode_serializes() {
+        assert_eq!(VOICE_MODE_ATTRIBUTE, "mode");
+        for mode in [VoiceE2eeMode::Open, VoiceE2eeMode::EncryptedOnly] {
+            let spelled = voice_mode_attribute(mode).expect("a mode other than Automatic");
+            assert_eq!(
+                serde_json::to_value(mode).expect("a mode serializes"),
+                serde_json::Value::from(spelled),
+                "the attribute spells {mode:?} as the mode serializes"
+            );
+            assert_eq!(minted_voice_mode(Some(spelled)), mode, "{mode:?} reads back");
+        }
+        assert_eq!(voice_mode_attribute(VoiceE2eeMode::Automatic), None);
+        assert_eq!(minted_voice_mode(None), VoiceE2eeMode::Automatic);
+        assert_eq!(
+            minted_voice_mode(voice_mode_attribute(VoiceE2eeMode::Unknown)),
+            VoiceE2eeMode::Unknown
+        );
+        for value in ["Automatic", "Unknown", "SomethingNewer", "", "open", "encryptedonly"] {
+            assert_eq!(
+                minted_voice_mode(Some(value)),
+                VoiceE2eeMode::Unknown,
+                "`{value}`"
+            );
+        }
+    }
+
+    /// Only the mode a token was minted under matches the stored one, and an
+    /// unknown value matches nothing, a stored unknown mode included.
+    #[test]
+    fn only_the_mode_a_token_was_minted_under_matches() {
+        use crate::VoiceE2eeMode::{Automatic, EncryptedOnly, Open, Unknown};
+
+        let rows = [
+            (None, Automatic, true),
+            (None, Open, false),
+            (None, EncryptedOnly, false),
+            (None, Unknown, false),
+            (Some("Open"), Open, true),
+            (Some("Open"), Automatic, false),
+            (Some("Open"), EncryptedOnly, false),
+            (Some("EncryptedOnly"), EncryptedOnly, true),
+            (Some("EncryptedOnly"), Automatic, false),
+            (Some("EncryptedOnly"), Open, false),
+            (Some("Automatic"), Automatic, false),
+            (Some("Unknown"), Unknown, false),
+            (Some("SomethingNewer"), Unknown, false),
+            (Some("SomethingNewer"), Automatic, false),
+            (Some(""), Automatic, false),
+        ];
+        for (minted, stored, expected) in rows {
+            assert_eq!(
+                minted_mode_matches(minted, stored),
+                expected,
+                "minted {minted:?}, stored {stored:?}"
+            );
+        }
+    }
+
+    /// The real mints, for the same server voice channel under each mode:
+    /// with no mode the primary carries exactly `conn` and the leg exactly
+    /// `leg` and `platform` (Automatic is unchanged); with Open or
+    /// Encrypted-only each carries `mode` as well, spelled as the mode
+    /// serializes, and nothing else. Read back as voice-ingress reads it, a
+    /// token matches the channel it was minted for. Mutations this catches:
+    /// the attribute dropped from either mint, minted for Automatic, or a
+    /// second `with_attributes` call replacing the first map.
+    #[test]
+    fn tokens_carry_the_mode_they_were_minted_under() {
+        crate::voice::tests::rt().block_on(tokens_carry_the_mode_they_were_minted_under_case())
+    }
+
+    async fn tokens_carry_the_mode_they_were_minted_under_case() {
+        let db = Database::Reference(Default::default());
+        let owner = User::create(&db, "ModeMintOwner".to_string(), None, None)
+            .await
+            .expect("`User`");
+        let mut server = Server::create(
+            &db,
+            DataCreateServer {
+                name: "ModeMintServer".to_string(),
+                description: None,
+                nsfw: None,
+            },
+            &owner,
+            false,
+        )
+        .await
+        .expect("`Server`")
+        .0;
+        let channel = Channel::create_server_channel(
+            &db,
+            &mut server,
+            DataCreateServerChannel {
+                channel_type: LegacyServerChannelType::Voice,
+                name: "Mode".to_string(),
+                ..Default::default()
+            },
+            true,
+        )
+        .await
+        .expect("`Channel`");
+
+        let voice = VoiceClient::new(HashMap::from([(
+            NODE.to_string(),
+            LiveKitNode {
+                url: "http://127.0.0.1:1".to_string(),
+                lat: 0.0,
+                lon: 0.0,
+                key: "modemintkey".to_string(),
+                secret: "modemintsecret-modemintsecret-mode".to_string(),
+                private: true,
+                remote: false,
+            },
+        )]));
+        let permissions = PermissionValue::from_raw(
+            ChannelPermission::Connect as u64
+                | ChannelPermission::Speak as u64
+                | ChannelPermission::Video as u64
+                | ChannelPermission::Listen as u64,
+        );
+        let leg_identity = crate::voice::screen_leg_identity(&format!("{}:D1", owner.id));
+
+        for (stored, minted) in [
+            (None, None),
+            (Some(VoiceE2eeMode::Open), Some("Open")),
+            (Some(VoiceE2eeMode::EncryptedOnly), Some("EncryptedOnly")),
+        ] {
+            // The mint reads the channel in hand, so the mode is set on it
+            // alone; nothing is stored.
+            let mut channel = channel.clone();
+            match &mut channel {
+                Channel::TextChannel { voice: settings, .. } => {
+                    *settings = Some(crate::VoiceInformation {
+                        e2ee_mode: stored,
+                        ..Default::default()
+                    })
+                }
+                other => panic!("a server voice channel: {other:?}"),
+            }
+            assert_eq!(channel.voice_mode(), stored.unwrap_or_default(), "the fixture");
+
+            let token = voice
+                .create_token(NODE, &db, &owner, permissions, &channel, Some("D1"))
+                .await
+                .expect("create_token");
+            let claims = Claims::from_unverified(&token).expect("decode token");
+            let mut keys: Vec<&str> = claims.attributes.keys().map(String::as_str).collect();
+            keys.sort_unstable();
+            let expected_keys = if minted.is_some() {
+                vec!["conn", "mode"]
+            } else {
+                vec!["conn"]
+            };
+            assert_eq!(keys, expected_keys, "{stored:?}: the primary's attributes");
+            assert_eq!(
+                claims.attributes.get("mode").map(String::as_str),
+                minted,
+                "{stored:?}: the primary's mode"
+            );
+            assert!(
+                minted_mode_matches(
+                    claims.attributes.get(VOICE_MODE_ATTRIBUTE).map(String::as_str),
+                    channel.voice_mode()
+                ),
+                "{stored:?}: the primary matches its own channel"
+            );
+
+            let leg = voice
+                .create_screen_leg_token(NODE, &db, &owner, &leg_identity, &channel)
+                .await
+                .expect("create_screen_leg_token");
+            let claims = Claims::from_unverified(&leg).expect("decode token");
+            let attributes: BTreeMap<&str, &str> = claims
+                .attributes
+                .iter()
+                .map(|(key, value)| (key.as_str(), value.as_str()))
+                .collect();
+            let mut expected = BTreeMap::from([("leg", "screen"), ("platform", "android")]);
+            expected.extend(minted.map(|mode| ("mode", mode)));
+            assert_eq!(attributes, expected, "{stored:?}: the leg's attributes");
+            assert!(
+                minted_mode_matches(
+                    claims.attributes.get(VOICE_MODE_ATTRIBUTE).map(String::as_str),
+                    channel.voice_mode()
+                ),
+                "{stored:?}: the leg matches its own channel"
+            );
+        }
     }
 }

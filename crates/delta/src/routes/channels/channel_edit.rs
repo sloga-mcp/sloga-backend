@@ -687,11 +687,11 @@ pub async fn edit(
     };
 
     // After every edit: guests out of a channel that no longer takes them,
-    // and the call ended when the edit asked for that (see
-    // `follow_up_voice_edit` for when each runs, and why sending the same
-    // edit again repairs a run that failed here). The result is kept like
-    // the one above: the voice steps below always run, then a failure is
-    // answered with the edit in place.
+    // and the call ended when the edit asked for that or changed the mode
+    // with a call live after the write (see `follow_up_voice_edit` for
+    // when each runs, and how a run that failed here is repaired). The
+    // result is kept like the one above: the voice steps below always run,
+    // then a failure is answered with the edit in place.
     let voice_followed_up = follow_up_voice_edit(
         db,
         voice_client,
@@ -767,6 +767,8 @@ struct VoiceEdit {
     /// writes `voice`.
     write: Option<VoiceInformation>,
     /// Whether the channel's call encryption mode differs after the edit.
+    /// Without `ends_call`, the follow-up checks the call again after the
+    /// write and ends a live one (`follow_up_voice_edit`).
     mode_changes: bool,
     /// Whether the request names the call encryption mode or the guest
     /// setting in its `voice` body, or removes `voice` (server channels
@@ -960,6 +962,8 @@ async fn check_voice_edit(
 /// - a mode change while a call is live is refused with `VoiceCallActive`
 ///   unless the request carries `end_call: true`. Removing `voice` from a
 ///   channel that has a mode is such a change. A failed read refuses too.
+///   A call that goes live after this check and before the write is ended
+///   by `follow_up_voice_edit`, which checks again.
 async fn check_voice_edit_with(
     db: &Database,
     voice_client: &VoiceClient,
@@ -1007,22 +1011,42 @@ async fn check_voice_edit_with(
 ///   the call. Both halves at once run it once.
 /// - The request asked for the call to be ended (`VoiceEdit::ends_call`):
 ///   it is ended, whether or not the mode changed this time.
+/// - The mode changed and the request did not ask for the call to be
+///   ended: the call is checked again (`voice_channel_call_live`) and, if
+///   it is live, ended as above. The check before the write
+///   (`check_voice_edit_with`) refused a live call, but a join can complete
+///   between that check and the write, admitted under the old mode
+///   (FA-M1 (c)). It runs after the guest step, as the asked-for end does.
 ///
 /// An edit of a channel that took no guest calls, naming neither key
 /// (every body an app from before the mode sends, on an ordinary voice
 /// channel), asks nothing of the call: no roster read and no question to
 /// the media server, so a failing media server cannot fail that edit.
 ///
-/// Both steps are safe to run again. A request that names the key runs the
+/// Every step is safe to run again. A request that names the key runs the
 /// guest step whatever is stored, so sending a guest toggle-off, a mode
 /// change or a removed `voice` again repairs a run that failed, although
 /// the channel no longer took guest calls before the second send (F1). A
 /// change that names neither key (going mature) runs it on the transition
 /// only; after a failed run, an edit naming `allow_guests: false` repairs
 /// it, and a disabled or removed `voice` is torn down whole by the route.
-/// Every step runs; the first error is answered, except a failed guest step
-/// after an edit that asks for the stored settings
-/// (`VoiceEdit::asks_for_stored`), which is logged: that edit never fails.
+///
+/// Every step runs; the first error is answered, with the edit stored,
+/// except a failed guest step on a channel that took no guest calls before
+/// this edit, which is logged (MINOR-1). There the step is only a repair
+/// (of a run that failed earlier, or of nothing): answering it would fail
+/// an edit, such as `remove: ["Voice"]` on a channel with a stale node key
+/// and nobody in the call, that answered 200 before the guest step existed.
+/// An edit that asks for the stored settings (`VoiceEdit::asks_for_stored`,
+/// F17) is one of these, as settings with no mode take no guests, and is
+/// named as well so that it never fails whatever the guest rule becomes.
+///
+/// A failed end after a mode change that did not ask for it is not
+/// re-driven by sending the same edit again: the mode no longer changes,
+/// so neither the check before the write nor the one after it runs. The
+/// same edit with `end_call: true` re-drives it (`VoiceEdit::ends_call`
+/// ends the call whether or not the mode changes this time), as it does a
+/// failed asked-for end.
 ///
 /// The notice describes a change, so it is posted only when this edit made
 /// calls less protected, into the channel's own chat. A failed send does
@@ -1052,15 +1076,19 @@ async fn follow_up_voice_edit(
         let cleared = Server::clear_guest_voice_channel_if_pointing_at(db, server, id).await;
         let removed = remove_guests_from_voice_channel(db, voice_client, &call).await;
         let guests_out = cleared.and(removed);
-        if edit.asks_for_stored {
-            // `e2ee_mode: "Automatic"` over no mode does nothing and gives no
-            // error, flag on or off (the steward's F17 rule). The step still
-            // runs, so sending this body again repairs a run that failed
-            // (F1), but its own failure (a stale node key, a media server
-            // that is down) is logged and not answered.
+        if edit.asks_for_stored || !channel_takes_guest_calls(before) {
+            // The channel took no guest calls before this edit, so the step
+            // is a repair (MINOR-1). `e2ee_mode: "Automatic"` over no mode
+            // is one such edit: it does nothing and gives no error, flag on
+            // or off (the steward's F17 rule). The step still runs, so
+            // sending the edit again repairs a run that failed (F1), but
+            // its own failure (a stale node key, a media server that is
+            // down) is logged and not answered. On a channel that took
+            // guest calls the failure is answered: guests may still be in
+            // the call.
             if let Err(error) = guests_out {
                 log::warn!(
-                    "guest step after an edit that changed nothing in channel {}: {:?}",
+                    "guest repair after an edit of channel {} failed: {:?}",
                     id,
                     error
                 );
@@ -1072,6 +1100,19 @@ async fn follow_up_voice_edit(
 
     if edit.ends_call {
         let ended = end_voice_channel_call(db, voice_client, &call).await;
+        outcome = outcome.and(ended);
+    } else if edit.mode_changes {
+        // FA-M1 (c): a join can complete between the live check before the
+        // write and the write itself, under the old mode. The new mode is
+        // stored now, so the call is checked again and a live one is ended
+        // as an asked-for end is. A failed check or end is answered like a
+        // failed asked-for end, with the edit stored; the same edit with
+        // `end_call: true` re-drives it (see the doc above).
+        let ended = match voice_channel_call_live(db, voice_client, &call).await {
+            Ok(true) => end_voice_channel_call(db, voice_client, &call).await,
+            Ok(false) => Ok(()),
+            Err(error) => Err(error),
+        };
         outcome = outcome.and(ended);
     }
 
@@ -5329,17 +5370,20 @@ mod tests {
             .join(" ")
     }
 
-    /// R1/R2-M1 and M2 on the text. The follow-up's guest step, and only
-    /// it, clears the guest voice channel and removes guests; it runs when
-    /// the channel takes no guest calls after the edit and the request
-    /// named the key or the channel took guest calls before it, never on a
-    /// `voice` body alone. Its failure is answered, except after an edit
-    /// that asks for the stored settings, where it is logged (F17: that
-    /// edit never fails). The route skips its write only for an edit that
-    /// asks for the stored settings and nothing else. Mutations: the rule
-    /// before this fix (`edit.touches_voice && ...`); the `before` half
-    /// dropped; the failure answered whatever was asked; the write run
-    /// whatever is asked (the F17 route tests go red too).
+    /// R1/R2-M1, M2 and MINOR-1 on the text. The follow-up's guest step,
+    /// and only it, clears the guest voice channel and removes guests; it
+    /// runs when the channel takes no guest calls after the edit and the
+    /// request named the key or the channel took guest calls before it,
+    /// never on a `voice` body alone. Its failure is answered only when the
+    /// channel took guest calls before the edit; otherwise the step is a
+    /// repair and its failure is logged, which covers an edit that asks for
+    /// the stored settings (F17: that edit never fails). The route skips
+    /// its write only for an edit that asks for the stored settings and
+    /// nothing else. Mutations: the rule before this fix
+    /// (`edit.touches_voice && ...`); the `before` half dropped; the
+    /// failure answered whatever was asked (the MINOR-1 route test goes red
+    /// too); the write run whatever is asked (the F17 route tests go red
+    /// too).
     #[test]
     fn the_guest_step_follows_a_named_key_or_a_lost_guest_channel() {
         const GUARD: &str = "if !channel_takes_guest_calls(after) && \
@@ -5347,7 +5391,8 @@ mod tests {
         const STEP: &str = "let cleared = Server::clear_guest_voice_channel_if_pointing_at(db, \
              server, id).await; let removed = remove_guests_from_voice_channel(db, \
              voice_client, &call).await; let guests_out = cleared.and(removed); \
-             if edit.asks_for_stored { if let Err(error) = guests_out { log::warn!(";
+             if edit.asks_for_stored || !channel_takes_guest_calls(before) { if let Err(error) \
+             = guests_out { log::warn!(";
         const ANSWERED: &str = "} else { outcome = outcome.and(guests_out); } }";
         const NOTHING: &str = "let stores_nothing = voice_edit.asks_for_stored && \
              partial == PartialChannel::default() && data.remove.is_empty();";
@@ -5376,6 +5421,66 @@ mod tests {
         assert!(
             route.find(NOTHING) < route.find(SKIP),
             "the decision precedes the write: {}",
+            route
+        );
+    }
+
+    /// FA-M1 (c) on the text. In the follow-up, after the guest step and
+    /// before the notice: an asked-for end ends the call; otherwise a mode
+    /// change checks the call again and ends a live one, a failed check or
+    /// end answered as a failed asked-for end is. In the route the
+    /// follow-up runs after the write and is answered before the reply.
+    /// Mutations: the recheck deleted; keyed on `names_guest_or_mode`
+    /// instead of `mode_changes`; its result dropped (`let _ =`); a failed
+    /// check read as no call (`Err(_) => Ok(())`); the recheck moved above
+    /// the guest step.
+    #[test]
+    fn a_mode_change_checks_the_call_again_after_the_write() {
+        const GUEST_STEP: &str = "if !channel_takes_guest_calls(after) && \
+             (edit.names_guest_or_mode || channel_takes_guest_calls(before))";
+        const END: &str = "if edit.ends_call { let ended = end_voice_channel_call(db, \
+             voice_client, &call).await; outcome = outcome.and(ended); } else if \
+             edit.mode_changes { let ended = match voice_channel_call_live(db, voice_client, \
+             &call).await { Ok(true) => end_voice_channel_call(db, voice_client, &call).await, \
+             Ok(false) => Ok(()), Err(error) => Err(error), }; outcome = outcome.and(ended); }";
+        const NOTICE: &str = "if let Some(content) = weakening_notice(";
+        const FOLLOW: &str = "let voice_followed_up = follow_up_voice_edit(";
+        const ANSWERED: &str = "voice_followed_up?;";
+
+        let body = fn_body("async fn follow_up_voice_edit(");
+        let at = |needle: &str| {
+            assert_eq!(body.matches(needle).count(), 1, "`{}` in {}", needle, body);
+            body.find(needle).expect("counted above")
+        };
+        assert!(at(GUEST_STEP) < at(END), "after the guest step: {}", body);
+        assert!(at(END) < at(NOTICE), "before the notice: {}", body);
+        assert_eq!(
+            body.matches("end_voice_channel_call(").count(),
+            2,
+            "{}",
+            body
+        );
+        assert_eq!(
+            body.matches("voice_channel_call_live(").count(),
+            1,
+            "{}",
+            body
+        );
+
+        let route = route_body();
+        let at = |needle: &str| {
+            assert_eq!(
+                route.matches(needle).count(),
+                1,
+                "`{}` in {}",
+                needle,
+                route
+            );
+            route.find(needle).expect("counted above")
+        };
+        assert!(
+            at("channel .update(") < at(FOLLOW) && at(FOLLOW) < at(ANSWERED),
+            "after the write, answered before the reply: {}",
             route
         );
     }
@@ -6725,6 +6830,233 @@ mod tests {
         assert_eq!(status, Status::Ok, "{reply}");
         assert_eq!(stored_voice(&harness, other.id()).await, None);
         assert!(!call_group_is_open(&harness, other.id()).await);
+    }
+
+    #[test]
+    fn a_call_that_went_live_before_the_write_is_ended_after_it() {
+        crate::util::test::rt()
+            .block_on(a_call_that_went_live_before_the_write_is_ended_after_it_case())
+    }
+
+    /// FA-M1 (c), staged at the follow-up, which runs once the edit is
+    /// stored: a call went live after the check before the write (an open
+    /// call group and a seat in the roster, written straight to the
+    /// database and Redis, so no media server is asked). A mode change
+    /// that did not ask for the end (a mode set, or `voice` removed with
+    /// its mode) ends that call: the group is closed, the seat is gone, and
+    /// the follow-up answers Ok. An edit that changes no mode (the stored
+    /// mode named again, a shipped-app limit body) leaves the call alone.
+    /// Controls: the recheck deleted (the first two rows keep the call);
+    /// keyed on `names_guest_or_mode` (the third row ends it).
+    async fn a_call_that_went_live_before_the_write_is_ended_after_it_case() {
+        use revolt_database::voice::{
+            create_voice_state, delete_channel_voice_state, get_voice_channel_members,
+            UserVoiceChannel, VoiceClient,
+        };
+
+        let harness = TestHarness::new().await;
+        let voice_client = harness
+            .client
+            .rocket()
+            .state::<VoiceClient>()
+            .expect("`VoiceClient`");
+        let (_, _, owner) = harness.new_user().await;
+        let (server, _) = harness.new_server(&owner).await;
+        let locked = settings(None, false, Some(VoiceE2eeMode::EncryptedOnly), None);
+
+        for (stored, body, ends) in [
+            (
+                None,
+                json!({ "voice": { "e2ee_mode": "EncryptedOnly" } }),
+                true,
+            ),
+            (Some(locked.clone()), json!({ "remove": ["Voice"] }), true),
+            (
+                Some(locked.clone()),
+                json!({ "voice": { "e2ee_mode": "EncryptedOnly" } }),
+                false,
+            ),
+            (
+                Some(locked.clone()),
+                json!({ "voice": { "max_users": 4 } }),
+                false,
+            ),
+        ] {
+            let channel = new_listed_voice_channel(&harness, &server.id, "Lounge").await;
+            if let Some(stored) = &stored {
+                seed_voice(&harness, channel.id(), stored.clone()).await;
+            }
+            let before = harness
+                .db
+                .fetch_channel(channel.id())
+                .await
+                .expect("before");
+            let edit = planned(&before, body.clone(), true).expect("the plan");
+            assert!(!edit.ends_call, "{}", body);
+            assert_eq!(edit.mode_changes, ends, "{}", body);
+
+            // The channel as the route holds it after the write.
+            let mut after = before.clone();
+            if let revolt_database::Channel::TextChannel { voice, .. } = &mut after {
+                if body.get("remove").is_some() {
+                    *voice = None;
+                } else if let Some(written) = &edit.write {
+                    *voice = Some(written.clone());
+                }
+            }
+
+            // The call that went live between the check and the write.
+            let call = UserVoiceChannel::from_channel(&before);
+            open_call_group(&harness, channel.id(), &owner.id).await;
+            create_voice_state(&call, &owner.id, iso8601_timestamp::Timestamp::now_utc())
+                .await
+                .expect("a seat");
+
+            let outcome = super::follow_up_voice_edit(
+                &harness.db,
+                voice_client,
+                &harness.amqp,
+                &owner,
+                &before,
+                &after,
+                &edit,
+            )
+            .await;
+            let group_open = call_group_is_open(&harness, channel.id()).await;
+            let seated = get_voice_channel_members(&call)
+                .await
+                .expect("the roster")
+                .unwrap_or_default()
+                .contains(&owner.id);
+            delete_channel_voice_state(&call, &[owner.id.clone()])
+                .await
+                .expect("cleanup");
+
+            assert!(outcome.is_ok(), "{}: {:?}", body, outcome);
+            assert_eq!(group_open, !ends, "{}: the call group", body);
+            assert_eq!(seated, !ends, "{}: the seat", body);
+        }
+    }
+
+    #[test]
+    fn a_mode_change_with_no_call_live_is_stored() {
+        crate::util::test::rt().block_on(a_mode_change_with_no_call_live_is_stored_case())
+    }
+
+    /// FA-M1 (c) through the route, the feature off as shipped. Nobody is
+    /// seated, no call group is open and no media server node is recorded
+    /// for the channel, so the check after the write finds no call without
+    /// asking a media server. Clearing EncryptedOnly, and removing `voice`
+    /// with its mode, without `end_call`, answer 200 and are stored. (A
+    /// node key naming a node the config lacks cannot stand in for the
+    /// media server here: the check before the write reads a media server
+    /// that does not answer as a live call and refuses with
+    /// `VoiceCallActive`.) Control: the recheck answering an error when it
+    /// finds no call (both rows answer that error after the write).
+    async fn a_mode_change_with_no_call_live_is_stored_case() {
+        let harness = TestHarness::new().await;
+        assert!(
+            !revolt_config::config()
+                .await
+                .features
+                .voice_e2ee_mode
+                .enabled
+        );
+        let (_, session, owner) = harness.new_user().await;
+        let (server, _) = harness.new_server(&owner).await;
+        let locked = settings(Some(9), false, Some(VoiceE2eeMode::EncryptedOnly), None);
+
+        for (body, want) in [
+            (
+                json!({ "voice": { "e2ee_mode": "Automatic" } }),
+                Some(settings(Some(9), false, None, None)),
+            ),
+            (json!({ "remove": ["Voice"] }), None),
+        ] {
+            let channel = new_listed_voice_channel(&harness, &server.id, "Lounge").await;
+            seed_voice(&harness, channel.id(), locked.clone()).await;
+            let (status, reply) = patched(&harness, &session, channel.id(), body.clone()).await;
+            assert_eq!(status, Status::Ok, "{body}: {reply}");
+            assert_eq!(stored_voice(&harness, channel.id()).await, want, "{}", body);
+            assert!(
+                !call_group_is_open(&harness, channel.id()).await,
+                "{}",
+                body
+            );
+        }
+    }
+
+    #[test]
+    fn a_failed_guest_repair_does_not_fail_the_edit() {
+        crate::util::test::rt().block_on(a_failed_guest_repair_does_not_fail_the_edit_case())
+    }
+
+    /// MINOR-1, the feature off as shipped. Both calls are pinned to a
+    /// media server node the test config does not have, so the guest
+    /// step's listing fails (`UnknownNode`), and nobody is in either
+    /// roster. On a channel that took no guest calls, `remove: ["Voice"]`
+    /// answers 200 and is stored, as before the guest step existed: the
+    /// step is a repair and its failure is logged. On a channel that took
+    /// guest calls (Open, guests on), turning guests off answers the
+    /// failure with the edit stored; the same edit again answers 200, as
+    /// the channel no longer took guest calls. Control: the failure
+    /// answered whatever the channel took before (the first row answers
+    /// 400 `UnknownNode`).
+    async fn a_failed_guest_repair_does_not_fail_the_edit_case() {
+        use revolt_database::voice::{delete_channel_node, set_channel_node};
+
+        let harness = TestHarness::new().await;
+        assert!(
+            !revolt_config::config()
+                .await
+                .features
+                .voice_e2ee_mode
+                .enabled
+        );
+        let (_, session, owner) = harness.new_user().await;
+        let (server, _) = harness.new_server(&owner).await;
+        let plain = new_listed_voice_channel(&harness, &server.id, "Lounge").await;
+        let lobby = new_listed_voice_channel(&harness, &server.id, "Lobby").await;
+        seed_voice(
+            &harness,
+            lobby.id(),
+            settings(None, false, Some(VoiceE2eeMode::Open), Some(true)),
+        )
+        .await;
+        for channel in [&plain, &lobby] {
+            set_channel_node(channel.id(), "test-node-with-no-sfu")
+                .await
+                .expect("the node key");
+        }
+
+        let removed = patched(
+            &harness,
+            &session,
+            plain.id(),
+            json!({ "remove": ["Voice"] }),
+        )
+        .await;
+        let guests_off = json!({ "voice": { "allow_guests": false } });
+        let first = patched(&harness, &session, lobby.id(), guests_off.clone()).await;
+        let stored_after_first = stored_voice(&harness, lobby.id()).await;
+        let again = patched(&harness, &session, lobby.id(), guests_off).await;
+        for channel in [&plain, &lobby] {
+            delete_channel_node(channel.id()).await.expect("cleanup");
+        }
+
+        let (status, reply) = removed;
+        assert_eq!(status, Status::Ok, "{reply}");
+        assert_eq!(stored_voice(&harness, plain.id()).await, None);
+
+        let turned_off = Some(settings(None, false, Some(VoiceE2eeMode::Open), None));
+        let (status, reply) = first;
+        assert_eq!(status, Status::BadRequest, "{reply}");
+        assert_eq!(reply, json!({ "type": "UnknownNode" }));
+        assert_eq!(stored_after_first, turned_off, "the edit is stored");
+
+        let (status, reply) = again;
+        assert_eq!(status, Status::Ok, "{reply}");
+        assert_eq!(stored_voice(&harness, lobby.id()).await, turned_off);
     }
 
     /// Whether a voice edit that names no mode is refused on a channel
