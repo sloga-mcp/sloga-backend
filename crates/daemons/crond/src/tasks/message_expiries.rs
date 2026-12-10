@@ -24,7 +24,13 @@
 //!    expiry) is only marked deleted, so the deletion task takes it.
 //!    Skipping a held row's files would leave its media URL answering
 //!    after the message is gone, which tells the sender their message was
-//!    reported. Marking or hiding twice is harmless.
+//!    reported. Marking or hiding twice is harmless. If the holders cannot
+//!    be read, the row is left for the reclaim; once it is
+//!    `MESSAGE_EXPIRY_RECLAIM_AFTER` past its deadline, the read is tried
+//!    once more in the run, and if that fails too every file is hidden as
+//!    evidence instead and the run goes on, so one unreadable
+//!    report or takedown row never stops the expiry of every reported
+//!    message.
 //! 5. The message's unread mentions are removed, before the message, as
 //!    `history_wipes` does: a crash between the two leaves a message the
 //!    next run deletes, never a mention of a message that is gone.
@@ -54,6 +60,7 @@ use iso8601_timestamp::{Duration, Timestamp};
 use log::{error, info, warn};
 use revolt_database::{
     fetch_held_file_ids, Database, Message, MessageExpiry, MessageExpiryState, AMQP,
+    MESSAGE_EXPIRY_RECLAIM_AFTER,
 };
 use revolt_result::{create_error, ErrorType, Result};
 use tokio::time::sleep;
@@ -92,7 +99,8 @@ pub enum Files {
     Released,
     /// The row was held (`keep_files`): each file a report or Take It Down
     /// request still holds is hidden (`deleted` and `reported` both set),
-    /// every other one only marked deleted
+    /// every other one only marked deleted; or, when the holders could not
+    /// be read after the retry, every file hidden
     Hidden,
 }
 
@@ -227,7 +235,7 @@ pub async fn expire_one(db: &Database, row: &MessageExpiry, now: Timestamp) -> R
         return Ok(Outcome::ClaimLost(Step::Confirm));
     }
 
-    delete_under_claim(db, row, fence, message).await
+    delete_under_claim(db, row, fence, message, now).await
 }
 
 /// Whether `message` is the timed message `row` was written for: timed, in
@@ -240,14 +248,16 @@ fn is_timed_message_of(message: &Message, row: &MessageExpiry) -> bool {
             .is_some_and(|ephemeral| ephemeral.expires_at == row.expires_at)
 }
 
-/// Steps 4 to 7, for a row whose claim under `fence` was just confirmed
+/// Steps 4 to 7 at `now`, for a row whose claim under `fence` was just
+/// confirmed
 pub async fn delete_under_claim(
     db: &Database,
     row: &MessageExpiry,
     fence: Timestamp,
     message: Message,
+    now: Timestamp,
 ) -> Result<Outcome> {
-    delete_under_claim_with(db, row, fence, message, || fetch_held_file_ids(db)).await
+    delete_under_claim_with(db, row, fence, message, now, || fetch_held_file_ids(db)).await
 }
 
 /// [`delete_under_claim`] with the holder read given, so a test can make it
@@ -257,6 +267,7 @@ async fn delete_under_claim_with<F, Fut>(
     row: &MessageExpiry,
     fence: Timestamp,
     message: Message,
+    now: Timestamp,
     read_holders: F,
 ) -> Result<Outcome>
 where
@@ -277,7 +288,11 @@ where
     if !ids.is_empty() {
         match files {
             Files::Released => db.mark_attachments_as_deleted(&ids).await?,
-            Files::Hidden => settle_held_files(db, ids, read_holders).await?,
+            Files::Hidden => {
+                if !settle_held_files(db, row, fence, now, ids, read_holders).await? {
+                    return Ok(Outcome::ClaimLost(Step::Confirm));
+                }
+            }
         }
     }
 
@@ -321,20 +336,64 @@ fn attachment_ids(message: &Message) -> Vec<String> {
 ///    read and the hide, and that close's release ran before the hide set
 ///    `reported` again.
 ///
-/// A failed read returns its error before anything else is written (the
-/// first: nothing changed; the second: hidden files stay hidden and
-/// reported), so nothing is ever released on a partial answer; the row is
-/// left for the reclaim, which runs the file step again.
+/// Nothing is ever released on a partial answer. A failed second read
+/// returns its error with the hidden files still hidden and reported; the
+/// row is left for the reclaim, which runs the file step again. A failed
+/// first read returns its error with nothing changed while the row is
+/// younger than [`holder_fallback_due`]: a passing database error gets
+/// the reclaim as its retry. Once it is due, the read is tried once more
+/// after [`HOLDER_RETRY_PAUSE`] (a row first claimed that late has had no
+/// other retry); if that fails too, the read may never succeed
+/// (one row the read cannot decode fails it for every held expiry), so
+/// every file is hidden as evidence, as if every one were held, no file is
+/// released, and the run goes on to delete the message on time. The claim
+/// is confirmed again first, because a read that hung past the reclaim may
+/// belong to a run another replica already finished. The hidden ids are
+/// logged under `MESSAGE_EXPIRY_HOLDERS_UNREADABLE` so they can be
+/// released by hand once the holders read again.
+///
+/// Returns false when that confirm finds the claim voided (nothing
+/// written).
 async fn settle_held_files<F, Fut>(
     db: &Database,
+    row: &MessageExpiry,
+    fence: Timestamp,
+    now: Timestamp,
     ids: Vec<String>,
     mut read_holders: F,
-) -> Result<()>
+) -> Result<bool>
 where
     F: FnMut() -> Fut,
     Fut: Future<Output = Result<HashSet<String>>>,
 {
-    let held = read_holders().await?;
+    let first = match read_holders().await {
+        Err(_) if holder_fallback_due(row, now) => {
+            sleep(HOLDER_RETRY_PAUSE).await;
+            read_holders().await
+        }
+        first => first,
+    };
+    let held = match first {
+        Ok(held) => held,
+        Err(error) if !holder_fallback_due(row, now) => return Err(error),
+        Err(error) => {
+            if !db.confirm_message_expiry_claim(&row.id, fence).await? {
+                return Ok(false);
+            }
+            db.hide_attachments(&ids).await?;
+            // The type and location only: a decode error may quote a
+            // stored report
+            error!(
+                "MESSAGE_EXPIRY_HOLDERS_UNREADABLE id={} files={}: every file hidden as \
+                 evidence: {:?} at {}",
+                row.id,
+                ids.join(","),
+                error.error_type,
+                error.location
+            );
+            return Ok(true);
+        }
+    };
     let (hide, delete): (Vec<String>, Vec<String>) =
         ids.into_iter().partition(|id| held.contains(id));
 
@@ -351,7 +410,22 @@ where
         db.release_attachment_hold(&release).await?;
     }
 
-    Ok(())
+    Ok(true)
+}
+
+/// Pause before a due row's holders are read a second time in one run
+const HOLDER_RETRY_PAUSE: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// Whether a held row whose holders cannot be read falls back to hiding
+/// every file: it is at least [`MESSAGE_EXPIRY_RECLAIM_AFTER`] past its
+/// deadline. A row claimed on time has then already failed once and been
+/// reclaimed; a row first claimed that late (a backlog after downtime, or
+/// a hold placed after the window) gets its retry inside the run instead
+/// (`settle_held_files`). A deadline at the end of time never is.
+fn holder_fallback_due(row: &MessageExpiry, now: Timestamp) -> bool {
+    row.expires_at
+        .checked_add(MESSAGE_EXPIRY_RECLAIM_AFTER)
+        .is_some_and(|edge| now >= edge)
 }
 
 #[cfg(test)]
@@ -361,7 +435,7 @@ mod tests {
     //! reach the configured database). Published events are read off Redis
     //! on the channel's topic, up to a sentinel published after the tick.
 
-    use std::collections::VecDeque;
+    use std::collections::{HashMap, VecDeque};
 
     use futures::StreamExt;
     use revolt_database::{
@@ -729,7 +803,17 @@ mod tests {
 
     /// Claim and confirm the one due row: the row, its fence, its message
     async fn claim_confirmed(db: &Database, timed: &Timed) -> (MessageExpiry, Timestamp, Message) {
-        let mut claimed = db.claim_due_message_expiries(t0(), 10).await.unwrap();
+        claim_confirmed_at(db, timed, t0()).await
+    }
+
+    /// [`claim_confirmed`] at `now` (a reclaim when the row was claimed
+    /// [`MESSAGE_EXPIRY_RECLAIM_AFTER`] before)
+    async fn claim_confirmed_at(
+        db: &Database,
+        timed: &Timed,
+        now: Timestamp,
+    ) -> (MessageExpiry, Timestamp, Message) {
+        let mut claimed = db.claim_due_message_expiries(now, 10).await.unwrap();
         assert_eq!(claimed.len(), 1);
         let row = claimed.remove(0);
         let fence = row.claimed_at.expect("a fence");
@@ -1048,7 +1132,7 @@ mod tests {
 
         assert!(db.hold_message_expiry(&timed.id).await.unwrap());
         assert_eq!(
-            delete_under_claim(&db, &claimed[0], fence, message)
+            delete_under_claim(&db, &claimed[0], fence, message, t0())
                 .await
                 .unwrap(),
             Outcome::ClaimLost(Step::FileRelease)
@@ -1297,7 +1381,7 @@ mod tests {
             Ok(ids(&[&timed.own_file])),
         ]);
         assert_eq!(
-            delete_under_claim_with(&db, &row_claimed, fence, message, read)
+            delete_under_claim_with(&db, &row_claimed, fence, message, t0(), read)
                 .await
                 .unwrap(),
             Outcome::Expired {
@@ -1311,14 +1395,20 @@ mod tests {
         assert_eq!(row(&db, &timed.id).await, None);
     }
 
-    /// 13. The first holder read fails: the run returns the error before
-    /// writing anything. The message, its mention and its files are as they
-    /// were and the row stays claimed for the reclaim.
+    /// 13. The first holder read fails at the deadline: the run returns the
+    /// error before writing anything (a passing database error gets the
+    /// reclaim as its retry). When it fails on the reclaim and once more in
+    /// that run, every file is hidden as evidence, no third read is made,
+    /// and the message goes.
     ///
-    /// Control: a failed read taken as "no holders" -> the files are
-    /// marked deleted and the message goes.
+    /// Controls: a failed read taken as "no holders" -> the files are only
+    /// marked deleted and swept; the fallback at the first failure -> the
+    /// first run changes things; the fallback removed -> the reclaim fails
+    /// too and the message stays; the fallback marks deleted only -> not
+    /// reported; it skips the forwarded copy -> that copy is swept; it reads
+    /// the holders again -> the scripted read panics.
     #[tokio::test]
-    async fn a_failed_first_holder_read_changes_nothing() {
+    async fn a_failed_first_holder_read_is_retried_then_hides_every_file() {
         let (db, _guard) = test_db().await;
         let timed = timed(&db, t0() - Duration::seconds(1)).await;
         report_holding(&db, &timed).await;
@@ -1326,7 +1416,7 @@ mod tests {
 
         let read = scripted(vec![Err(create_error!(InternalError))]);
         assert!(
-            delete_under_claim_with(&db, &row_claimed, fence, message, read)
+            delete_under_claim_with(&db, &row_claimed, fence, message, t0(), read)
                 .await
                 .is_err()
         );
@@ -1339,9 +1429,173 @@ mod tests {
         assert_eq!(stored.state, MessageExpiryState::Claimed);
         assert_eq!(stored.claimed_at, Some(fence));
         assert!(stored.keep_files);
+
+        let later = t0() + MESSAGE_EXPIRY_RECLAIM_AFTER;
+        let (row_claimed, fence, message) = claim_confirmed_at(&db, &timed, later).await;
+        let read = scripted(vec![
+            Err(create_error!(InternalError)),
+            Err(create_error!(InternalError)),
+        ]);
+        assert_eq!(
+            delete_under_claim_with(&db, &row_claimed, fence, message, later, read)
+                .await
+                .unwrap(),
+            Outcome::Expired {
+                files: Files::Hidden
+            }
+        );
+
+        assert!(!exists(&db, &timed.id).await, "the message is gone");
+        assert!(mentions(&db, &timed.channel).await.is_empty());
+        assert_hidden_as_evidence(&db, &timed).await;
+        assert_eq!(row(&db, &timed.id).await, None, "the row is finished");
     }
 
-    /// 14. The second holder read fails after the hide: the run returns the
+    /// 16. The holders cannot be read after the report was closed: the
+    /// fallback hides both files again (reported), the accepted cost of
+    /// not knowing; they are not served and the deletion task keeps them.
+    ///
+    /// Control: the fallback only marks the files deleted.
+    #[tokio::test]
+    async fn an_unreadable_holder_read_hides_even_a_file_whose_report_closed() {
+        let (db, _guard) = test_db().await;
+        let timed = timed(&db, t0() - Duration::seconds(1)).await;
+        let report = report_holding(&db, &timed).await;
+        close_report(&db, &report).await;
+        assert_eq!(reported(&db, &timed).await, [false, false], "released");
+
+        let later = t0() + MESSAGE_EXPIRY_RECLAIM_AFTER;
+        let (row_claimed, fence, message) = claim_confirmed_at(&db, &timed, later).await;
+        let read = scripted(vec![
+            Err(create_error!(InternalError)),
+            Err(create_error!(InternalError)),
+        ]);
+        assert_eq!(
+            delete_under_claim_with(&db, &row_claimed, fence, message, later, read)
+                .await
+                .unwrap(),
+            Outcome::Expired {
+                files: Files::Hidden
+            }
+        );
+
+        assert!(!exists(&db, &timed.id).await);
+        assert_hidden_as_evidence(&db, &timed).await;
+        assert_eq!(row(&db, &timed.id).await, None);
+    }
+
+    /// 17. A run whose holder read failed after another replica reclaimed
+    /// and finished the row writes nothing: the claim is confirmed again
+    /// before the fallback hide.
+    ///
+    /// Control: the confirm before the fallback removed -> both files are
+    /// hidden by the stale run.
+    #[tokio::test]
+    async fn a_stale_run_does_not_fall_back_after_a_reclaim() {
+        let (db, _guard) = test_db().await;
+        let timed = timed(&db, t0() - Duration::seconds(1)).await;
+        assert!(db.hold_message_expiry(&timed.id).await.unwrap());
+        let (row_claimed, fence, message) = claim_confirmed(&db, &timed).await;
+
+        let later = t0() + MESSAGE_EXPIRY_RECLAIM_AFTER;
+        let reclaimed = db.claim_due_message_expiries(later, 10).await.unwrap();
+        assert_eq!(reclaimed.len(), 1, "another replica reclaims the row");
+
+        let read = scripted(vec![
+            Err(create_error!(InternalError)),
+            Err(create_error!(InternalError)),
+        ]);
+        assert_eq!(
+            delete_under_claim_with(&db, &row_claimed, fence, message, later, read)
+                .await
+                .unwrap(),
+            Outcome::ClaimLost(Step::Confirm)
+        );
+
+        assert!(exists(&db, &timed.id).await, "the message is intact");
+        assert_eq!(marked(&db, &timed).await, [false, false], "files intact");
+        assert_eq!(reported(&db, &timed).await, [false, false], "files intact");
+    }
+
+    /// 18. A row first claimed long after its deadline (a backlog after
+    /// downtime) has had no reclaim: a failed first read is tried again in
+    /// the run, and when that answers, the files are settled from the real
+    /// holders. The report closed before the expiry, so both files are only
+    /// marked deleted, never kept by the fallback.
+    ///
+    /// Control: no read again in the run -> both files hidden as evidence.
+    #[tokio::test]
+    async fn a_late_first_claim_reads_the_holders_again_before_falling_back() {
+        let (db, _guard) = test_db().await;
+        let timed = timed(&db, t0() - Duration::seconds(1)).await;
+        let report = report_holding(&db, &timed).await;
+        close_report(&db, &report).await;
+
+        let late = t0() + MESSAGE_EXPIRY_RECLAIM_AFTER + Duration::minutes(1);
+        let (row_claimed, fence, message) = claim_confirmed_at(&db, &timed, late).await;
+        let read = scripted(vec![
+            Err(create_error!(InternalError)),
+            Ok(HashSet::new()),
+            Ok(HashSet::new()),
+        ]);
+        assert_eq!(
+            delete_under_claim_with(&db, &row_claimed, fence, message, late, read)
+                .await
+                .unwrap(),
+            Outcome::Expired {
+                files: Files::Hidden
+            }
+        );
+
+        assert!(!exists(&db, &timed.id).await);
+        assert_eq!(marked(&db, &timed).await, [true, true]);
+        assert_eq!(reported(&db, &timed).await, [false, false], "not kept");
+        assert_eq!(row(&db, &timed.id).await, None);
+    }
+
+    /// 19. The fallback starts exactly `MESSAGE_EXPIRY_RECLAIM_AFTER` past
+    /// the deadline: a millisecond earlier a failed read changes nothing,
+    /// at the edge the run hides every file and finishes.
+    ///
+    /// Control: a shorter window -> the earlier run already falls back.
+    #[tokio::test]
+    async fn the_fallback_starts_exactly_at_the_reclaim_edge() {
+        let (db, _guard) = test_db().await;
+        let timed = timed(&db, t0() - Duration::seconds(1)).await;
+        report_holding(&db, &timed).await;
+        let (row_claimed, fence, message) = claim_confirmed(&db, &timed).await;
+        let edge = row_claimed.expires_at + MESSAGE_EXPIRY_RECLAIM_AFTER;
+
+        let early = edge - Duration::milliseconds(1);
+        let read = scripted(vec![Err(create_error!(InternalError))]);
+        assert!(
+            delete_under_claim_with(&db, &row_claimed, fence, message, early, read)
+                .await
+                .is_err()
+        );
+        assert!(exists(&db, &timed.id).await, "the message is intact");
+        assert_eq!(marked(&db, &timed).await, [false, false]);
+        assert_eq!(reported(&db, &timed).await, [true, false], "as filed");
+
+        // The same claim, still current: only `now` moves
+        let message = db.fetch_message(&timed.id).await.unwrap();
+        let read = scripted(vec![
+            Err(create_error!(InternalError)),
+            Err(create_error!(InternalError)),
+        ]);
+        assert_eq!(
+            delete_under_claim_with(&db, &row_claimed, fence, message, edge, read)
+                .await
+                .unwrap(),
+            Outcome::Expired {
+                files: Files::Hidden
+            }
+        );
+        assert!(!exists(&db, &timed.id).await);
+        assert_hidden_as_evidence(&db, &timed).await;
+    }
+
+    /// 14.The second holder read fails after the hide: the run returns the
     /// error, nothing is released (both files stay hidden and reported) and
     /// the message and row stay. The reclaim then runs the file step again
     /// with the real holders and finishes.
@@ -1360,7 +1614,7 @@ mod tests {
             Err(create_error!(InternalError)),
         ]);
         assert!(
-            delete_under_claim_with(&db, &row_claimed, fence, message, read)
+            delete_under_claim_with(&db, &row_claimed, fence, message, t0(), read)
                 .await
                 .is_err()
         );
@@ -1387,21 +1641,28 @@ mod tests {
     }
 
     /// 15. MongoDB only: a report row the holder read cannot decode (a
-    /// non-string `_id`) fails the real `fetch_held_file_ids`, and the real
-    /// tick leaves the row with nothing changed. The Reference driver
-    /// stores typed rows and has no such failure; tests 13 and 14 cover the
+    /// non-string `_id`) fails the real `fetch_held_file_ids`. The real
+    /// tick at the deadline leaves both reported messages with nothing
+    /// changed (an unreported one still expires: it reads no holders); the
+    /// reclaim tick hides every file of both and deletes both messages, so
+    /// the one bad row stops none of them. The Reference driver stores
+    /// typed rows and has no such failure; tests 13, 16 and 17 cover the
     /// path on both drivers.
     ///
-    /// Control: as for 13.
+    /// Control: the fallback removed -> both reported messages stay for
+    /// good.
     #[tokio::test]
-    async fn a_holder_read_error_from_the_database_leaves_the_row() {
+    async fn an_unreadable_report_row_does_not_stop_the_expiries() {
         let (db, _guard) = test_db().await;
         let Database::MongoDb(mongo) = &db else {
             eprintln!("NOTE: MongoDB only, skipped on the Reference driver");
             return;
         };
-        let timed = timed(&db, t0() - Duration::seconds(1)).await;
-        report_holding(&db, &timed).await;
+        let first = timed(&db, t0() - Duration::seconds(1)).await;
+        report_holding(&db, &first).await;
+        let second = timed(&db, t0() - Duration::seconds(1)).await;
+        report_holding(&db, &second).await;
+        let plain = timed(&db, t0() - Duration::seconds(1)).await;
         mongo
             .col::<revolt_database::mongodb::bson::Document>("safety_reports")
             .insert_one(revolt_database::mongodb::bson::doc! {
@@ -1412,16 +1673,60 @@ mod tests {
             .expect("an unreadable report row");
         assert!(fetch_held_file_ids(&db).await.is_err());
 
-        let ran = run_once(&db, t0()).await;
-        assert_eq!(ran.len(), 1);
-        assert_eq!(ran[0].0, timed.id);
-        assert!(ran[0].1.is_err(), "{:?}", ran[0].1);
+        let ran: HashMap<String, Result<Outcome>> = run_once(&db, t0()).await.into_iter().collect();
+        assert_eq!(ran.len(), 3);
+        assert_eq!(
+            ran[&plain.id].as_ref().ok(),
+            Some(&Outcome::Expired {
+                files: Files::Released
+            })
+        );
+        for held in [&first, &second] {
+            assert!(ran[&held.id].is_err(), "{:?}", ran[&held.id]);
+            assert!(exists(&db, &held.id).await, "the message is intact");
+            assert_eq!(marked(&db, held).await, [false, false]);
+            assert_eq!(reported(&db, held).await, [true, false], "as filed");
+            let stored = row(&db, &held.id).await.expect("the row stays");
+            assert_eq!(stored.state, MessageExpiryState::Claimed);
+        }
 
-        assert!(exists(&db, &timed.id).await, "the message is intact");
-        assert_eq!(marked(&db, &timed).await, [false, false]);
-        assert_eq!(reported(&db, &timed).await, [true, false], "as filed");
-        let stored = row(&db, &timed.id).await.expect("the row stays");
-        assert_eq!(stored.state, MessageExpiryState::Claimed);
+        let later = t0() + MESSAGE_EXPIRY_RECLAIM_AFTER;
+        let ran: HashMap<String, Outcome> =
+            outcomes(run_once(&db, later).await).into_iter().collect();
+        assert_eq!(ran.len(), 2);
+        for held in [&first, &second] {
+            assert_eq!(
+                ran[&held.id],
+                Outcome::Expired {
+                    files: Files::Hidden
+                }
+            );
+            assert!(!exists(&db, &held.id).await, "the message is gone");
+            assert_hidden_as_evidence(&db, held).await;
+            assert_eq!(row(&db, &held.id).await, None);
+        }
+    }
+
+    /// The fallback's log line names the hidden files and the error's type
+    /// and location, never the error itself (a decode error may quote a
+    /// stored report).
+    ///
+    /// Control: the tag renamed or the line formatting `{error:?}`.
+    #[test]
+    fn the_fallback_logs_its_files_and_never_the_error_text() {
+        let tag = "\"MESSAGE_EXPIRY_HOLDERS_UNREADABLE id=";
+        assert_eq!(shipped().matches(tag).count(), 1);
+        let at = shipped().find(tag).unwrap();
+        let line = &shipped()[at..at + shipped()[at..].find(");").unwrap()];
+        assert!(line.contains("files={}"), "{line}");
+        // Exactly these arguments: the error's type and location, never
+        // the error itself
+        let format_end = line.find("\",").expect("the format string") + 2;
+        let args: String = line[format_end..].split_whitespace().collect();
+        assert_eq!(
+            args, "row.id,ids.join(\",\"),error.error_type,error.location",
+            "{line}"
+        );
     }
 
     /// The shipped part of this file

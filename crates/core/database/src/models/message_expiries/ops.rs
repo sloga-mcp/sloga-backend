@@ -43,9 +43,13 @@ mod reference;
 ///    is only marked deleted, which leaves `reported` as it is (a report
 ///    closed before the expiry has already released it); then the holders
 ///    are read again and a hidden file no longer held is released
-///    (`release_attachment_hold`). A failed holder read stops the run and
-///    leaves the row, with nothing released. If `begin_file_release`
-///    answers false: stop and leave the row.
+///    (`release_attachment_hold`). Nothing is ever released on a failed
+///    read. A failed second read stops the run and leaves the row. A failed
+///    first read stops the run with nothing changed until the row is
+///    `MESSAGE_EXPIRY_RECLAIM_AFTER` past its deadline; after that it is
+///    read once more, and if that fails too every file is hidden as
+///    evidence and the run goes on. If `begin_file_release` answers false:
+///    stop and leave the row.
 /// 5. Remove the message's mentions and unreads, in the order
 ///    `crond/src/tasks/history_wipes.rs` uses.
 /// 6. `Message::delete_keeping_files` (the files were handled in 4).
