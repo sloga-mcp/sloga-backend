@@ -1,4 +1,4 @@
-use crate::{Channel, FieldsChannel, PartialChannel, revolt_result::Result, util::ChunkedDatabaseGenerator};
+use crate::{Channel, FieldsChannel, PartialChannel, revolt_result::Result, util::ChunkedDatabaseGenerator, VoiceExpectation};
 use iso8601_timestamp::Timestamp;
 use revolt_permissions::OverrideField;
 
@@ -61,6 +61,27 @@ pub trait AbstractChannels: Sync + Send {
         channel_id: &PartialChannel,
         remove: Vec<FieldsChannel>,
     ) -> Result<()>;
+
+    /// `update_channel` in one atomic step that also returns the channel as
+    /// stored immediately before the write. With
+    /// [`VoiceExpectation::Stored`] it writes only while the channel's
+    /// STORED `voice` is still the expected settings
+    /// ([`crate::stored_voice_matches`]: user limit, switch, call encryption
+    /// mode, guest setting; `None` = no voice settings).
+    ///
+    /// For an edit that writes `voice` whole from a copy it read earlier: a
+    /// concurrent edit in between would otherwise be overwritten, its mode
+    /// included. Stored `voice` differs: 400 `FailedValidation`
+    /// ([`crate::VOICE_SETTINGS_CHANGED`]), nothing written. The protected
+    /// rule of `update_channel` applies too (`ChannelProtected`); a missing
+    /// channel is `NotFound`.
+    async fn update_channel_if_voice(
+        &self,
+        id: &str,
+        channel: &PartialChannel,
+        remove: Vec<FieldsChannel>,
+        expected: VoiceExpectation<'_>,
+    ) -> Result<Channel>;
 
     /// Set `last_message_id` to `message_id` only if the stored id is missing or strictly older
     /// (ULIDs sort by time as plain strings). When `reopen_dm` is set, the same write also sets

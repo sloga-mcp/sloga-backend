@@ -3,7 +3,10 @@ use std::collections::hash_map::Entry;
 use super::AbstractChannels;
 use crate::ReferenceDb;
 use crate::util::ChunkedDatabaseGenerator;
-use crate::{Channel, FieldsChannel, HistoryWipe, PartialChannel};
+use crate::{
+    stored_voice_matches, Channel, FieldsChannel, HistoryWipe, PartialChannel, VoiceExpectation,
+    VOICE_SETTINGS_CHANGED,
+};
 use iso8601_timestamp::Timestamp;
 use revolt_permissions::OverrideField;
 use revolt_result::Result;
@@ -220,6 +223,44 @@ impl AbstractChannels for ReferenceDb {
         } else {
             Err(create_error!(NotFound))
         }
+    }
+
+    /// The comparison and the write happen under the one lock, so they are
+    /// atomic on this driver (the MongoDB driver filters the write instead).
+    async fn update_channel_if_voice(
+        &self,
+        id: &str,
+        channel: &PartialChannel,
+        remove: Vec<FieldsChannel>,
+        expected: VoiceExpectation<'_>,
+    ) -> Result<Channel> {
+        let mut channels = self.channels.lock().await;
+        let Some(channel_data) = channels.get_mut(id) else {
+            return Err(create_error!(NotFound));
+        };
+
+        if channel.sets_field_refused_on_protected() && channel_data.is_protected() {
+            return Err(create_error!(ChannelProtected));
+        }
+
+        if let VoiceExpectation::Stored(expected) = expected {
+            let stored = match &*channel_data {
+                Channel::TextChannel { voice, .. } | Channel::Group { voice, .. } => {
+                    voice.as_ref()
+                }
+                _ => None,
+            };
+            if !stored_voice_matches(stored, expected) {
+                return Err(create_error!(FailedValidation {
+                    error: VOICE_SETTINGS_CHANGED.to_string()
+                }));
+            }
+        }
+
+        let before = channel_data.clone();
+        channel_data.apply_options(channel.to_owned());
+        channel_data.remove_fields(remove);
+        Ok(before)
     }
 
     /// Compare-and-set under the mutex, so the check and the write are atomic on this driver.

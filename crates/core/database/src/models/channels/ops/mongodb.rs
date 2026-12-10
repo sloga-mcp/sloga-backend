@@ -1,9 +1,9 @@
 use super::AbstractChannels;
-use crate::{AbstractServers, Channel, FieldsChannel, IntoDocumentPath, MongoDb, PartialChannel, util::ChunkedDatabaseGenerator};
+use crate::{AbstractServers, Channel, FieldsChannel, IntoDocumentPath, MongoDb, PartialChannel, util::ChunkedDatabaseGenerator, VoiceE2eeMode, VoiceExpectation, VoiceInformation, VOICE_SETTINGS_CHANGED};
 use bson::{Bson, Document};
 use futures::{StreamExt, TryStreamExt};
 use iso8601_timestamp::Timestamp;
-use mongodb::options::ReadConcern;
+use mongodb::options::{ReadConcern, ReturnDocument};
 use revolt_permissions::OverrideField;
 use revolt_result::Result;
 
@@ -297,6 +297,71 @@ impl AbstractChannels for MongoDb {
             None
         )
         .map(|_| ())
+    }
+
+    /// One `find_one_and_update` whose filter also matches the stored
+    /// `voice` against an expected one ([`stored_voice_filter`]), so the
+    /// check and the write are one atomic step; the document it returns is
+    /// the one stored before the write. The update is the one
+    /// `update_channel` builds (`$set` the partial, `$unset` the removed
+    /// paths), and the protected condition is kept.
+    ///
+    /// Only an empty answer means nothing was written. A failed call may
+    /// have been applied before it failed, so it is a database error (500),
+    /// never `VOICE_SETTINGS_CHANGED`.
+    async fn update_channel_if_voice(
+        &self,
+        id: &str,
+        channel: &PartialChannel,
+        remove: Vec<FieldsChannel>,
+        expected: VoiceExpectation<'_>,
+    ) -> Result<Channel> {
+        let refused_on_protected = channel.sets_field_refused_on_protected();
+
+        let mut filter = doc! { "_id": id };
+        if let VoiceExpectation::Stored(expected) = expected {
+            for (key, value) in stored_voice_filter(expected) {
+                filter.insert(key, value);
+            }
+        }
+        if refused_on_protected {
+            filter.insert("protected", doc! { "$ne": true });
+        }
+
+        let mut unset = Document::new();
+        for field in &remove {
+            if let Some(path) = field.as_path() {
+                unset.insert(path, 1_i32);
+            }
+        }
+        let set = bson::to_document(channel)
+            .map_err(|_| create_database_error!("to_document", COL))?;
+
+        let before = self
+            .col::<Channel>(COL)
+            .find_one_and_update(filter, doc! { "$set": set, "$unset": unset })
+            .return_document(ReturnDocument::Before)
+            .await
+            .map_err(|error| {
+                revolt_config::capture_internal_error!(error);
+                create_database_error!("find_one_and_update", COL)
+            })?;
+
+        if let Some(before) = before {
+            return Ok(before);
+        }
+
+        // Nothing matched and nothing was written. Read the channel back to
+        // tell a missing (NotFound) or protected channel from voice settings
+        // that changed since the caller read them.
+        let stored = self.fetch_channel(id).await?;
+        if refused_on_protected && stored.is_protected() {
+            return Err(create_error!(ChannelProtected));
+        }
+
+        Err(create_error!(FailedValidation {
+            error: VOICE_SETTINGS_CHANGED.to_string()
+        }))
     }
 
     /// Set last_message_id only if newer; see the trait for semantics.
@@ -642,12 +707,157 @@ impl MongoDb {
     }
 }
 
+/// The filter that matches a channel document whose stored `voice` is
+/// `expected`, as `update_channel_if_voice` compares it: the user limit,
+/// the switch, the call encryption mode and the guest setting, each as it is
+/// stored (absent keys, `disabled: false` and `allow_guests: false` are
+/// stored as absent). `None` matches a channel with no voice settings.
+///
+/// - The mode: Automatic is stored as absent (a literal `"Automatic"` reads
+///   as Automatic too, so it matches as well); a mode this build does not
+///   know (`Unknown`) matches any other string, never one of the known ones.
+/// - `voice.<key>: null` matches the key absent as well as null.
+///
+/// Pure.
+fn stored_voice_filter(expected: Option<&VoiceInformation>) -> Document {
+    let Some(voice) = expected else {
+        return doc! { "voice": Bson::Null };
+    };
+
+    let mut filter = doc! { "voice": { "$type": "object" } };
+    filter.insert(
+        "voice.max_users",
+        match voice.max_users.map(i64::try_from) {
+            Some(Ok(max_users)) => Bson::Int64(max_users),
+            // No stored number is that large: match nothing, so the write
+            // is refused rather than compared with a wrapped value.
+            Some(Err(_)) => Bson::Document(doc! { "$in": [] }),
+            None => Bson::Null,
+        },
+    );
+    filter.insert(
+        "voice.disabled",
+        if voice.disabled {
+            Bson::Boolean(true)
+        } else {
+            Bson::Document(doc! { "$ne": true })
+        },
+    );
+    filter.insert(
+        "voice.e2ee_mode",
+        match voice.e2ee_mode {
+            None | Some(VoiceE2eeMode::Automatic) => {
+                Bson::Document(doc! { "$in": [Bson::Null, "Automatic"] })
+            }
+            Some(VoiceE2eeMode::Open) => Bson::String("Open".to_string()),
+            Some(VoiceE2eeMode::EncryptedOnly) => Bson::String("EncryptedOnly".to_string()),
+            Some(VoiceE2eeMode::Unknown) => Bson::Document(
+                doc! { "$nin": [Bson::Null, "Automatic", "Open", "EncryptedOnly"] },
+            ),
+        },
+    );
+    filter.insert(
+        "voice.allow_guests",
+        if voice.allow_guests == Some(true) {
+            Bson::Boolean(true)
+        } else {
+            Bson::Document(doc! { "$ne": true })
+        },
+    );
+    filter
+}
+
+/// `update_channel_if_voice`: the voice settings filter, by value. The
+/// strings must be what the mode serializes to.
+#[cfg(test)]
+mod stored_voice_filter_tests {
+    use super::stored_voice_filter;
+    use crate::{VoiceE2eeMode, VoiceInformation};
+    use bson::{doc, Bson};
+
+    #[test]
+    fn the_filter_names_every_stored_voice_key() {
+        assert_eq!(stored_voice_filter(None), doc! { "voice": Bson::Null });
+
+        let filter = stored_voice_filter(Some(&VoiceInformation {
+            max_users: Some(5),
+            disabled: true,
+            e2ee_mode: Some(VoiceE2eeMode::EncryptedOnly),
+            allow_guests: None,
+        }));
+        assert_eq!(
+            filter,
+            doc! {
+                "voice": { "$type": "object" },
+                "voice.max_users": 5_i64,
+                "voice.disabled": true,
+                "voice.e2ee_mode": "EncryptedOnly",
+                "voice.allow_guests": { "$ne": true },
+            }
+        );
+
+        let filter = stored_voice_filter(Some(&VoiceInformation {
+            max_users: None,
+            disabled: false,
+            e2ee_mode: Some(VoiceE2eeMode::Open),
+            allow_guests: Some(true),
+        }));
+        assert_eq!(
+            filter,
+            doc! {
+                "voice": { "$type": "object" },
+                "voice.max_users": Bson::Null,
+                "voice.disabled": { "$ne": true },
+                "voice.e2ee_mode": "Open",
+                "voice.allow_guests": true,
+            }
+        );
+
+        for automatic in [None, Some(VoiceE2eeMode::Automatic)] {
+            let filter = stored_voice_filter(Some(&VoiceInformation {
+                e2ee_mode: automatic,
+                ..Default::default()
+            }));
+            assert_eq!(
+                filter.get("voice.e2ee_mode"),
+                Some(&Bson::Document(doc! { "$in": [Bson::Null, "Automatic"] }))
+            );
+        }
+
+        let filter = stored_voice_filter(Some(&VoiceInformation {
+            e2ee_mode: Some(VoiceE2eeMode::Unknown),
+            ..Default::default()
+        }));
+        assert_eq!(
+            filter.get("voice.e2ee_mode"),
+            Some(&Bson::Document(
+                doc! { "$nin": [Bson::Null, "Automatic", "Open", "EncryptedOnly"] }
+            ))
+        );
+    }
+
+    /// The literals above are what the stored mode serializes to.
+    #[test]
+    fn the_mode_literals_are_the_serialized_modes() {
+        for (mode, literal) in [
+            (VoiceE2eeMode::Automatic, "Automatic"),
+            (VoiceE2eeMode::Open, "Open"),
+            (VoiceE2eeMode::EncryptedOnly, "EncryptedOnly"),
+        ] {
+            assert_eq!(
+                bson::to_bson(&mode).expect("serialize"),
+                Bson::String(literal.to_string())
+            );
+        }
+    }
+}
+
 /// `update_channel` with a partial a protected channel refuses (design 7.4).
 /// The conditional write above is Mongo's, but the outcomes must match the
 /// Reference driver, so these run on whichever driver `TEST_DB` names.
 #[cfg(test)]
 mod tests {
-    use crate::{Channel, PartialChannel, VoiceInformation};
+    use crate::{Channel, PartialChannel, VoiceExpectation, VoiceInformation};
     use revolt_result::ErrorType;
 
     fn text_channel(id: &str, protected: bool) -> Channel {
@@ -766,6 +976,439 @@ mod tests {
             };
             assert!(voice.is_some(), "voice was not written: {stored:?}");
             assert_eq!(announcement, &Some(true), "announcement was not written");
+        });
+    }
+
+    // ---- update_channel_if_voice (F3: voice is written only over the voice
+    // settings the edit read) ------------------------------------------------
+
+    fn voice_of(channel: &Channel) -> Option<VoiceInformation> {
+        match channel {
+            Channel::TextChannel { voice, .. } => voice.clone(),
+            other => panic!("not a text channel: {other:?}"),
+        }
+    }
+
+    fn voice_channel(id: &str, voice: Option<VoiceInformation>) -> Channel {
+        let mut channel = text_channel(id, false);
+        if let Channel::TextChannel { voice: stored, .. } = &mut channel {
+            *stored = voice;
+        }
+        channel
+    }
+
+    fn stored_settings() -> VoiceInformation {
+        VoiceInformation {
+            max_users: Some(5),
+            disabled: false,
+            e2ee_mode: Some(crate::VoiceE2eeMode::EncryptedOnly),
+            allow_guests: None,
+        }
+    }
+
+    fn is_settings_changed(result: &revolt_result::Result<Channel>) -> bool {
+        matches!(
+            result,
+            Err(error) if matches!(
+                &error.error_type,
+                ErrorType::FailedValidation { error } if error == crate::VOICE_SETTINGS_CHANGED
+            )
+        )
+    }
+
+    /// Over the voice settings it read, the write applies and the channel as
+    /// it was stored before the write comes back; a removed `voice` too.
+    #[tokio::test]
+    async fn voice_write_over_the_settings_read_applies() {
+        database_test!(|db| async move {
+            db.insert_channel(&voice_channel("V", Some(stored_settings())))
+                .await
+                .expect("insert");
+
+            let written = VoiceInformation {
+                max_users: Some(7),
+                ..stored_settings()
+            };
+            let before = db
+                .update_channel_if_voice(
+                    "V",
+                    &PartialChannel {
+                        voice: Some(written.clone()),
+                        name: Some("renamed".to_string()),
+                        ..Default::default()
+                    },
+                    vec![],
+                    VoiceExpectation::Stored(Some(&stored_settings())),
+                )
+                .await
+                .expect("the write");
+            assert_eq!(voice_of(&before), Some(stored_settings()), "pre-image");
+            let Channel::TextChannel { name, .. } = &before else {
+                unreachable!()
+            };
+            assert_eq!(name, "text", "pre-image name");
+
+            let stored = db.fetch_channel("V").await.expect("fetch");
+            assert_eq!(voice_of(&stored), Some(written.clone()));
+
+            let before = db
+                .update_channel_if_voice(
+                    "V",
+                    &PartialChannel::default(),
+                    vec![crate::FieldsChannel::Voice],
+                    VoiceExpectation::Stored(Some(&written)),
+                )
+                .await
+                .expect("the removal");
+            assert_eq!(voice_of(&before), Some(written));
+            assert_eq!(voice_of(&db.fetch_channel("V").await.expect("fetch")), None);
+
+            // No voice settings read, none stored: a legacy body making a
+            // text channel a voice channel.
+            let before = db
+                .update_channel_if_voice(
+                    "V",
+                    &PartialChannel {
+                        voice: Some(VoiceInformation::default()),
+                        ..Default::default()
+                    },
+                    vec![],
+                    VoiceExpectation::Stored(None),
+                )
+                .await
+                .expect("the first voice settings");
+            assert_eq!(voice_of(&before), None);
+            assert_eq!(
+                voice_of(&db.fetch_channel("V").await.expect("fetch")),
+                Some(VoiceInformation::default())
+            );
+        });
+    }
+
+    /// The race F3 closes: voice settings read before a concurrent edit
+    /// changed any one of their keys (or added or removed them) write
+    /// nothing, and the edit is refused with `VOICE_SETTINGS_CHANGED`. The
+    /// first row is the downgrade: a legacy write carrying the mode it read
+    /// (Automatic) over an Encrypted-only channel.
+    ///
+    /// Control: the voice filter dropped from the MongoDB write, or the
+    /// comparison dropped from the Reference one, turns every row red.
+    #[tokio::test]
+    async fn voice_write_over_stale_settings_writes_nothing() {
+        database_test!(|db| async move {
+            let stored = stored_settings();
+            let stale_reads: Vec<(&str, Option<VoiceInformation>)> = vec![
+                (
+                    "mode read as Automatic",
+                    Some(VoiceInformation {
+                        e2ee_mode: None,
+                        ..stored.clone()
+                    }),
+                ),
+                (
+                    "mode read as Open",
+                    Some(VoiceInformation {
+                        e2ee_mode: Some(crate::VoiceE2eeMode::Open),
+                        ..stored.clone()
+                    }),
+                ),
+                (
+                    "guests read as on",
+                    Some(VoiceInformation {
+                        allow_guests: Some(true),
+                        ..stored.clone()
+                    }),
+                ),
+                (
+                    "limit read as none",
+                    Some(VoiceInformation {
+                        max_users: None,
+                        ..stored.clone()
+                    }),
+                ),
+                (
+                    "limit read as another",
+                    Some(VoiceInformation {
+                        max_users: Some(6),
+                        ..stored.clone()
+                    }),
+                ),
+                (
+                    "switch read as off",
+                    Some(VoiceInformation {
+                        disabled: true,
+                        ..stored.clone()
+                    }),
+                ),
+                ("no voice read", None),
+            ];
+
+            db.insert_channel(&voice_channel("V", Some(stored.clone())))
+                .await
+                .expect("insert");
+
+            for (row, read) in stale_reads {
+                for (partial, remove) in [
+                    (
+                        PartialChannel {
+                            voice: Some(VoiceInformation {
+                                disabled: false,
+                                max_users: None,
+                                ..read.clone().unwrap_or_default()
+                            }),
+                            ..Default::default()
+                        },
+                        vec![],
+                    ),
+                    (PartialChannel::default(), vec![crate::FieldsChannel::Voice]),
+                ] {
+                    let result = db
+                        .update_channel_if_voice("V", &partial, remove.clone(), VoiceExpectation::Stored(read.as_ref()))
+                        .await;
+                    assert!(
+                        is_settings_changed(&result),
+                        "{row} ({remove:?}): {result:?}"
+                    );
+                    assert_eq!(
+                        voice_of(&db.fetch_channel("V").await.expect("fetch")),
+                        Some(stored.clone()),
+                        "{row} ({remove:?}) wrote"
+                    );
+                }
+            }
+
+            // Voice settings that appeared since a read that found none.
+            db.insert_channel(&voice_channel("N", None))
+                .await
+                .expect("insert");
+            db.update_channel(
+                "N",
+                &PartialChannel {
+                    voice: Some(stored.clone()),
+                    ..Default::default()
+                },
+                vec![],
+            )
+            .await
+            .expect("the concurrent edit");
+            let result = db
+                .update_channel_if_voice(
+                    "N",
+                    &PartialChannel {
+                        voice: Some(VoiceInformation::default()),
+                        ..Default::default()
+                    },
+                    vec![],
+                    VoiceExpectation::Stored(None),
+                )
+                .await;
+            assert!(is_settings_changed(&result), "{result:?}");
+            assert_eq!(
+                voice_of(&db.fetch_channel("N").await.expect("fetch")),
+                Some(stored)
+            );
+        });
+    }
+
+    /// A stored mode this build does not know matches only a read of it.
+    #[tokio::test]
+    async fn voice_write_over_an_unknown_mode_matches_only_unknown() {
+        database_test!(|db| async move {
+            let unknown = VoiceInformation {
+                e2ee_mode: Some(crate::VoiceE2eeMode::Unknown),
+                ..Default::default()
+            };
+            db.insert_channel(&voice_channel("U", Some(unknown.clone())))
+                .await
+                .expect("insert");
+
+            for mode in [
+                None,
+                Some(crate::VoiceE2eeMode::Open),
+                Some(crate::VoiceE2eeMode::EncryptedOnly),
+            ] {
+                let read = VoiceInformation {
+                    e2ee_mode: mode,
+                    ..Default::default()
+                };
+                let result = db
+                    .update_channel_if_voice(
+                        "U",
+                        &PartialChannel {
+                            voice: Some(VoiceInformation::default()),
+                            ..Default::default()
+                        },
+                        vec![],
+                        VoiceExpectation::Stored(Some(&read)),
+                    )
+                    .await;
+                assert!(is_settings_changed(&result), "{mode:?}: {result:?}");
+            }
+
+            db.update_channel_if_voice(
+                "U",
+                &PartialChannel {
+                    voice: Some(VoiceInformation::default()),
+                    ..Default::default()
+                },
+                vec![],
+                VoiceExpectation::Stored(Some(&unknown)),
+            )
+            .await
+            .expect("clearing the unknown mode it read");
+            assert_eq!(
+                voice_of(&db.fetch_channel("U").await.expect("fetch")),
+                Some(VoiceInformation::default())
+            );
+        });
+    }
+
+    /// The other answers: a missing channel is `NotFound`; a protected
+    /// channel still refuses a `voice` partial (`ChannelProtected`), even
+    /// over the settings it read, and nothing is written.
+    #[tokio::test]
+    async fn voice_write_keeps_the_missing_and_protected_answers() {
+        database_test!(|db| async move {
+            let partial = PartialChannel {
+                voice: Some(VoiceInformation::default()),
+                ..Default::default()
+            };
+            let result = db
+                .update_channel_if_voice("missing", &partial, vec![], VoiceExpectation::Stored(None))
+                .await;
+            assert!(
+                matches!(&result, Err(error) if matches!(error.error_type, ErrorType::NotFound)),
+                "{result:?}"
+            );
+
+            db.insert_channel(&text_channel("P", true))
+                .await
+                .expect("insert");
+            let result = db
+                .update_channel_if_voice("P", &partial, vec![], VoiceExpectation::Stored(None))
+                .await;
+            assert!(
+                matches!(
+                    &result,
+                    Err(error) if matches!(error.error_type, ErrorType::ChannelProtected)
+                ),
+                "{result:?}"
+            );
+            assert_eq!(voice_of(&db.fetch_channel("P").await.expect("fetch")), None);
+        });
+    }
+
+    /// An edit that writes no voice settings (`VoiceExpectation::Any`)
+    /// writes over whatever is stored and returns the channel as it was
+    /// stored, so the route takes its "before" from that, never from a stale
+    /// read. Control: `Any` treated as `Stored(None)` refuses the write.
+    #[tokio::test]
+    async fn any_voice_writes_over_what_is_stored_and_returns_it() {
+        database_test!(|db| async move {
+            db.insert_channel(&voice_channel("A", Some(stored_settings())))
+                .await
+                .expect("insert");
+
+            let before = db
+                .update_channel_if_voice(
+                    "A",
+                    &PartialChannel {
+                        name: Some("renamed".to_string()),
+                        ..Default::default()
+                    },
+                    vec![],
+                    VoiceExpectation::Any,
+                )
+                .await
+                .expect("the write");
+            assert_eq!(voice_of(&before), Some(stored_settings()), "pre-image");
+
+            let stored = db.fetch_channel("A").await.expect("fetch");
+            let Channel::TextChannel { name, .. } = &stored else {
+                unreachable!()
+            };
+            assert_eq!(name, "renamed");
+            assert_eq!(voice_of(&stored), Some(stored_settings()), "voice kept");
+        });
+    }
+
+    /// MongoDB only (a no-op under REFERENCE): voice settings as older
+    /// builds and hand edits may have stored them. Each matches a read of
+    /// itself (the edit applies) and refuses a stale one. Controls: a strict
+    /// `voice.e2ee_mode: null` (the literal "Automatic" row is refused
+    /// forever); `voice.disabled: false` instead of `$ne: true` (the absent
+    /// row is refused); an Int32/Int64 mismatch would fail the Int32 row.
+    #[tokio::test]
+    async fn stored_voice_shapes_match_a_read_of_themselves() {
+        database_test!(|db| async move {
+            let crate::Database::MongoDb(mongo) = &db else {
+                return;
+            };
+            use bson::{doc, Bson, Document};
+
+            let shapes: Vec<(&str, Bson)> = vec![
+                ("empty object", Bson::Document(doc! {})),
+                ("null", Bson::Null),
+                ("Int32 limit", Bson::Document(doc! { "max_users": 5_i32 })),
+                (
+                    "explicit false flags",
+                    Bson::Document(doc! { "disabled": false, "allow_guests": false }),
+                ),
+                (
+                    "written-out Automatic",
+                    Bson::Document(doc! { "e2ee_mode": "Automatic" }),
+                ),
+                (
+                    "unknown mode",
+                    Bson::Document(doc! { "e2ee_mode": "SomethingNew" }),
+                ),
+            ];
+            let stale = VoiceInformation {
+                e2ee_mode: Some(crate::VoiceE2eeMode::EncryptedOnly),
+                ..Default::default()
+            };
+
+            db.insert_channel(&voice_channel("R", None))
+                .await
+                .expect("insert");
+            let raw = mongo.col::<Document>("channels");
+            for (row, shape) in shapes {
+                raw.update_one(doc! { "_id": "R" }, doc! { "$set": { "voice": shape.clone() } })
+                    .await
+                    .expect("raw write");
+                let read = voice_of(&db.fetch_channel("R").await.expect("fetch"));
+
+                let result = db
+                    .update_channel_if_voice(
+                        "R",
+                        &PartialChannel {
+                            name: Some(format!("stale {row}")),
+                            ..Default::default()
+                        },
+                        vec![],
+                        VoiceExpectation::Stored(Some(&stale)),
+                    )
+                    .await;
+                assert!(is_settings_changed(&result), "{row} stale: {result:?}");
+
+                db.update_channel_if_voice(
+                    "R",
+                    &PartialChannel {
+                        name: Some(row.to_string()),
+                        ..Default::default()
+                    },
+                    vec![],
+                    VoiceExpectation::Stored(read.as_ref()),
+                )
+                .await
+                .unwrap_or_else(|error| panic!("{row} over a read of itself: {error:?}"));
+                let Channel::TextChannel { name, .. } =
+                    db.fetch_channel("R").await.expect("fetch")
+                else {
+                    unreachable!()
+                };
+                assert_eq!(name, row);
+            }
         });
     }
 }

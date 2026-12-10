@@ -24,6 +24,46 @@ pub const VOICE_MODE_APP_TOO_OLD: &str = "voice channel requires a newer app";
 /// `StoredModeUnknown`
 pub const VOICE_MODE_CLEAR_FIRST: &str = "clear the channel's encryption mode first";
 
+/// Error text of the 400 `FailedValidation` answered when an edit that
+/// writes a channel's `voice` finds it changed since the edit read it
+/// (`update_channel_if_voice`): nothing was written
+pub const VOICE_SETTINGS_CHANGED: &str =
+    "the channel's voice settings changed during this edit; load them again";
+
+/// What `update_channel_if_voice` requires of a channel's STORED `voice`
+/// before it writes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VoiceExpectation<'a> {
+    /// Whatever is stored: the edit writes no voice settings and only needs
+    /// the channel as it was stored before the write (its audit "before",
+    /// and the guest and call steps after it).
+    Any,
+    /// Exactly these settings (`None` = no voice settings), compared as
+    /// [`stored_voice_matches`] does: the edit writes `voice` from a copy it
+    /// read, and a concurrent edit in between must not be written over.
+    Stored(Option<&'a VoiceInformation>),
+}
+
+/// Whether `stored` voice settings are `expected`, key by key: the user
+/// limit, the switch, the call encryption mode (absent and a written-out
+/// Automatic are the same mode) and the guest setting (absent and `false`
+/// are the same). The rule both database drivers apply. Pure.
+pub fn stored_voice_matches(
+    stored: Option<&VoiceInformation>,
+    expected: Option<&VoiceInformation>,
+) -> bool {
+    match (stored, expected) {
+        (None, None) => true,
+        (Some(stored), Some(expected)) => {
+            stored.max_users == expected.max_users
+                && stored.disabled == expected.disabled
+                && stored.e2ee_mode.unwrap_or_default() == expected.e2ee_mode.unwrap_or_default()
+                && (stored.allow_guests == Some(true)) == (expected.allow_guests == Some(true))
+        }
+        _ => false,
+    }
+}
+
 /// Lowest `voice_mode_level` an app must report to join a channel that
 /// requires a device
 pub const VOICE_MODE_MIN_CLIENT_LEVEL: u32 = 2;
@@ -493,7 +533,58 @@ mod tests {
         assert_ne!(VOICE_MODE_DEVICE_REQUIRED, VOICE_MODE_APP_TOO_OLD);
         assert_ne!(VOICE_MODE_CLEAR_FIRST, VOICE_MODE_DEVICE_REQUIRED);
         assert_ne!(VOICE_MODE_CLEAR_FIRST, VOICE_MODE_APP_TOO_OLD);
+        assert_eq!(
+            VOICE_SETTINGS_CHANGED,
+            "the channel's voice settings changed during this edit; load them again"
+        );
+        for other in [
+            VOICE_MODE_DEVICE_REQUIRED,
+            VOICE_MODE_APP_TOO_OLD,
+            VOICE_MODE_CLEAR_FIRST,
+        ] {
+            assert_ne!(VOICE_SETTINGS_CHANGED, other);
+        }
         assert_eq!(VOICE_MODE_MIN_CLIENT_LEVEL, 2);
+    }
+
+    /// The F3 comparison: each key matters, and only the two spellings of
+    /// one stored value (an absent mode and a written-out Automatic; absent
+    /// and `false` guests) compare equal. Controls: a strict `==` fails the
+    /// spelling rows; any key dropped from the comparison fails its row.
+    #[test]
+    fn stored_voice_matches_compares_every_key() {
+        let base = VoiceInformation {
+            max_users: Some(5),
+            disabled: false,
+            e2ee_mode: Some(VoiceE2eeMode::EncryptedOnly),
+            allow_guests: None,
+        };
+        assert!(stored_voice_matches(None, None));
+        assert!(stored_voice_matches(Some(&base), Some(&base)));
+        assert!(!stored_voice_matches(Some(&base), None));
+        assert!(!stored_voice_matches(None, Some(&base)));
+
+        for other in [
+            VoiceInformation { max_users: None, ..base.clone() },
+            VoiceInformation { max_users: Some(6), ..base.clone() },
+            VoiceInformation { disabled: true, ..base.clone() },
+            VoiceInformation { e2ee_mode: None, ..base.clone() },
+            VoiceInformation { e2ee_mode: Some(VoiceE2eeMode::Open), ..base.clone() },
+            VoiceInformation { e2ee_mode: Some(VoiceE2eeMode::Unknown), ..base.clone() },
+            VoiceInformation { allow_guests: Some(true), ..base.clone() },
+        ] {
+            assert!(!stored_voice_matches(Some(&base), Some(&other)), "{other:?}");
+            assert!(!stored_voice_matches(Some(&other), Some(&base)), "{other:?}");
+        }
+
+        let automatic = |mode| VoiceInformation { e2ee_mode: mode, ..Default::default() };
+        assert!(stored_voice_matches(
+            Some(&automatic(None)),
+            Some(&automatic(Some(VoiceE2eeMode::Automatic)))
+        ));
+        let guests = |allow| VoiceInformation { allow_guests: allow, ..Default::default() };
+        assert!(stored_voice_matches(Some(&guests(None)), Some(&guests(Some(false)))));
+        assert!(!stored_voice_matches(Some(&guests(None)), Some(&guests(Some(true)))));
     }
 
     #[test]

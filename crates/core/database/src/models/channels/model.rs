@@ -14,7 +14,7 @@ use crate::{
     events::client::EventV1,
     util::e2ee_only::{self, E2EE_GROUP_MAX, SIDE_MEMBER, SIDE_RECIPIENT, SIDE_SENDER},
     Database, E2EEIdentity, File, Message, PartialMessage, PartialServer, Server, SystemMessage,
-    User, AMQP,
+    User, VoiceExpectation, AMQP,
 };
 
 #[cfg(feature = "mongodb")]
@@ -1569,6 +1569,67 @@ impl Channel {
         .await;
 
         Ok(())
+    }
+
+    /// [`Channel::update`] that also returns the channel as it was stored
+    /// immediately before the write. For an edit that writes `voice` (or
+    /// removes it) from the voice settings it read, pass them as
+    /// [`VoiceExpectation::Stored`]: the write lands only while the stored
+    /// `voice` still matches them (`update_channel_if_voice`), so a
+    /// concurrent edit is never written over, its call encryption mode
+    /// included. Otherwise 400 `FailedValidation`
+    /// ([`crate::VOICE_SETTINGS_CHANGED`]): nothing is written or announced.
+    /// Any other edit passes [`VoiceExpectation::Any`].
+    ///
+    /// Leaves `self` as the returned channel with this edit applied: what is
+    /// stored now, including fields another edit changed since `self` was
+    /// read.
+    ///
+    /// A `voice` partial beside a removed `Voice` stores the partial
+    /// (`update` removes, then sets), so the removal is dropped here: MongoDB
+    /// refuses one update that both sets and unsets `voice`.
+    pub async fn update_if_voice(
+        &mut self,
+        db: &Database,
+        partial: PartialChannel,
+        mut remove: Vec<FieldsChannel>,
+        expected: VoiceExpectation<'_>,
+    ) -> Result<Channel> {
+        // Same refusals as `update`, before anything is written.
+        if remove.contains(&FieldsChannel::VoiceMaxUsers) {
+            return Err(create_error!(InvalidOperation));
+        }
+        let partial = self.guard_protected_partial(partial)?;
+        if partial.voice.is_some() {
+            remove.retain(|field| !matches!(field, FieldsChannel::Voice));
+        }
+
+        let id = self.id().to_string();
+        let before = db
+            .update_channel_if_voice(&id, &partial, remove.clone(), expected)
+            .await?;
+
+        let mut after = before.clone();
+        for field in &remove {
+            after.remove_field(field);
+        }
+        after.apply_options(partial.clone());
+        *self = after;
+
+        EventV1::ChannelUpdate {
+            id: id.clone(),
+            data: partial.into(),
+            clear: remove.into_iter().map(|v| v.into()).collect(),
+        }
+        .p(match self {
+            Self::TextChannel { server, .. }
+            | Self::Thread { server, .. }
+            | Self::Forum { server, .. } => server.clone(),
+            _ => id,
+        })
+        .await;
+
+        Ok(before)
     }
 
     /// Remove a field from Channel object

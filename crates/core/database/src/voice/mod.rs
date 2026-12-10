@@ -15789,6 +15789,186 @@ pub async fn remove_guests_from_voice_channel(
     member_sync_result(outcomes)
 }
 
+/// The identities of the connections in `participants` whose token was
+/// minted under another call mode than `mode`: the rule voice-ingress
+/// applies to every join ([`minted_mode_matches`] on the
+/// [`VOICE_MODE_ATTRIBUTE`]). Screen legs carry their own attribute and are
+/// judged on it. Pure.
+pub fn mode_mismatched_identities(participants: &[ParticipantInfo], mode: VoiceE2eeMode) -> Vec<&str> {
+    participants
+        .iter()
+        .filter(|participant| {
+            let minted = participant
+                .attributes
+                .get(VOICE_MODE_ATTRIBUTE)
+                .map(String::as_str);
+            !minted_mode_matches(minted, mode)
+        })
+        .map(|participant| participant.identity.as_str())
+        .collect()
+}
+
+/// Whether this channel's call still holds a connection minted under another
+/// call mode than `mode`, the mode the channel stores now
+/// ([`mode_mismatched_identities`]). One SFU listing; a room the SFU no
+/// longer has is `false`. A failed listing is an error.
+///
+/// No node key leaves no room to list. Then a recorded roster or an open Call
+/// group means a call this cannot check, and that is `true`: ending it is
+/// safe (`end_voice_channel_call` needs no node), and leaving it could keep
+/// old-mode connections in. Neither is `false`.
+///
+/// A connection voice-ingress is still removing (its join raced an earlier
+/// mode change) can be listed too and ends the call: fails closed.
+///
+/// The check behind the repair for a mode change whose call end failed: the
+/// change was stored, the call stayed up, and the connections already in it
+/// still run under the old mode. voice-ingress refuses such a connection
+/// only when it JOINS, so these stay until they leave. The caller ends the
+/// WHOLE call when this is `true` (owner decision 24), never only the
+/// mismatched connections: a failed end may already have closed the call's
+/// MLS group, and then the members left in the room can no longer commit
+/// the removed devices out, so those devices would keep the media keys.
+/// Ending the call also takes every screen leg with it.
+///
+/// A connection of a non-standard kind (an ingress, an egress, a SIP caller,
+/// an agent) carries no mode and counts as a mismatch under Open and
+/// Encrypted-only. voice-ingress removes every such join, so one in the room
+/// is already a fault, and ending the call is the safe answer.
+pub async fn voice_call_runs_another_mode(
+    db: &Database,
+    voice_client: &VoiceClient,
+    channel: &UserVoiceChannel,
+    mode: VoiceE2eeMode,
+) -> Result<bool> {
+    let Some(node) = get_channel_node(&channel.id).await? else {
+        if get_voice_channel_members(channel).await?.is_some() {
+            return Ok(true);
+        }
+        return Ok(db
+            .fetch_open_mls_group_for_channel(&channel.id, crate::MlsGroupKind::Call)
+            .await?
+            .is_some());
+    };
+
+    let Some(participants) = voice_client
+        .list_participants_reported(&node, &channel.id)
+        .await?
+    else {
+        return Ok(false);
+    };
+
+    Ok(!mode_mismatched_identities(&participants, mode).is_empty())
+}
+
+/// `mode_mismatched_identities`: which connections a stored mode removes.
+#[cfg(test)]
+mod mode_mismatch_tests {
+    use super::{mode_mismatched_identities, VOICE_MODE_ATTRIBUTE};
+    use crate::VoiceE2eeMode;
+    use livekit_protocol::ParticipantInfo;
+
+    fn connection(identity: &str, minted: Option<&str>) -> ParticipantInfo {
+        let mut participant = ParticipantInfo {
+            identity: identity.to_string(),
+            ..Default::default()
+        };
+        participant
+            .attributes
+            .insert("conn".to_string(), "n1".to_string());
+        if let Some(minted) = minted {
+            participant
+                .attributes
+                .insert(VOICE_MODE_ATTRIBUTE.to_string(), minted.to_string());
+        }
+        participant
+    }
+
+    /// Each stored mode keeps exactly the connections minted under it. No
+    /// attribute was minted under Automatic; a spelled-out "Automatic" or
+    /// any value this build does not mint matches no mode. Screen legs are
+    /// judged on their own attribute.
+    ///
+    /// Control: the filter inverted (keep the mismatched) turns every row red.
+    #[test]
+    fn a_stored_mode_removes_every_connection_minted_under_another() {
+        let room = vec![
+            connection("auto:dev", None),
+            connection("open:", Some("Open")),
+            connection("enc:dev", Some("EncryptedOnly")),
+            connection("enc:dev:screen", Some("EncryptedOnly")),
+            connection("auto:dev:screen", None),
+            connection("odd:dev", Some("Automatic")),
+            connection("future:dev", Some("SomethingNew")),
+        ];
+
+        assert_eq!(
+            mode_mismatched_identities(&room, VoiceE2eeMode::EncryptedOnly),
+            vec!["auto:dev", "open:", "auto:dev:screen", "odd:dev", "future:dev"]
+        );
+        assert_eq!(
+            mode_mismatched_identities(&room, VoiceE2eeMode::Open),
+            vec![
+                "auto:dev",
+                "enc:dev",
+                "enc:dev:screen",
+                "auto:dev:screen",
+                "odd:dev",
+                "future:dev"
+            ]
+        );
+        assert_eq!(
+            mode_mismatched_identities(&room, VoiceE2eeMode::Automatic),
+            vec!["open:", "enc:dev", "enc:dev:screen", "odd:dev", "future:dev"]
+        );
+        assert_eq!(mode_mismatched_identities(&[], VoiceE2eeMode::Open), Vec::<&str>::new());
+    }
+
+    /// Bare and empty identities and every non-standard kind are judged on
+    /// the attribute alone. A non-standard kind (an ingress, an egress, a SIP
+    /// caller, an agent, a connector) never carries one, so under Open and
+    /// Encrypted-only it is a mismatch and the caller ends the call: it
+    /// cannot run MLS, and voice-ingress removes such joins, so one in the
+    /// room is already a fault.
+    ///
+    /// Control: a filter on `kind` like voice-ingress's join check (the
+    /// kind rows leave the Encrypted-only answer).
+    #[test]
+    fn kinds_and_odd_identities_are_judged_on_the_attribute_alone() {
+        use livekit_protocol::participant_info::Kind;
+
+        let mut room = vec![
+            connection("u1", Some("EncryptedOnly")),
+            connection("u2", None),
+            connection("", None),
+        ];
+        for (kind, identity) in [
+            (Kind::Ingress, "ingress"),
+            (Kind::Egress, "egress"),
+            (Kind::Sip, "sip"),
+            (Kind::Agent, "agent"),
+            (Kind::Connector, "connector"),
+        ] {
+            let mut participant = connection(identity, None);
+            participant.kind = kind as i32;
+            room.push(participant);
+        }
+
+        assert_eq!(
+            mode_mismatched_identities(&room, VoiceE2eeMode::EncryptedOnly),
+            vec!["u2", "", "ingress", "egress", "sip", "agent", "connector"]
+        );
+        assert_eq!(
+            mode_mismatched_identities(&room, VoiceE2eeMode::Open),
+            vec!["u1", "u2", "", "ingress", "egress", "sip", "agent", "connector"]
+        );
+        assert_eq!(
+            mode_mismatched_identities(&room, VoiceE2eeMode::Automatic),
+            vec!["u1"]
+        );
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RoomMetadata {
     pub server: Option<String>,

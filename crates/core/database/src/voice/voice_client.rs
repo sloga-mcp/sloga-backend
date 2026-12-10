@@ -119,12 +119,14 @@ pub const CONN_NONCE_ATTRIBUTE: &str = "conn";
 /// channel was Open must not publish into it once it is Encrypted-only.
 /// After joining, a client cannot rewrite it: no token grants
 /// `can_update_own_metadata` and no permission push grants
-/// `can_update_metadata`. NOT verified here: whether the media server lets a
-/// client override token attributes at join time through
-/// `JoinRequest.participant_attributes`. The stock SDK never sends that
-/// field, and a client that forged it would gain only what claiming level 2
-/// already gives: the seat and guest rules come from the identity. Check on
-/// the pinned server before any channel stores a mode.
+/// `can_update_metadata`. Nor at join time: on the pinned livekit-server
+/// (ghcr.io/stoatchat/livekit-server:v1.9.13, checked on an isolated rig
+/// 2026-12-10) a join that carries attributes, through the `attributes`
+/// query parameter or `JoinRequest.participant_attributes`, is refused 401
+/// unless the token grants `can_update_own_metadata`; the same requests
+/// with that grant do override (the control). The `participant_joined`
+/// webhook and a full join with the server's refresh token both carry the
+/// minted attribute.
 ///
 /// Like `conn`, it is broadcast to every co-participant. The mode is no
 /// secret: every member of the channel reads it off the channel.

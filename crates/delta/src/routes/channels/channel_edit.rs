@@ -6,12 +6,12 @@ use revolt_database::{
     },
     voice::{
         delete_voice_channel, end_voice_channel_call, remove_guests_from_voice_channel,
-        voice_channel_call_live, UserVoiceChannel, VoiceClient,
+        voice_call_runs_another_mode, voice_channel_call_live, UserVoiceChannel, VoiceClient,
     },
     voice_edit_needs_mode_feature, voice_edit_weakens, AuditLogAction, AuditLogChange,
     AuditLogDraft, AuditLogEntry, AuditValue, Channel, Database, File, PartialChannel, Server,
-    SystemMessage, User, VoiceE2eeMode, VoiceEditRefusal, VoiceInformation, AMQP,
-    VOICE_MODE_CLEAR_FIRST,
+    SystemMessage, User, VoiceE2eeMode, VoiceEditRefusal, VoiceExpectation, VoiceInformation,
+    AMQP, VOICE_MODE_CLEAR_FIRST,
 };
 use revolt_models::v0;
 use revolt_permissions::{calculate_channel_permissions, ChannelPermission};
@@ -49,8 +49,10 @@ pub async fn edit(
     let mut channel = target.as_channel(db).await?;
     // The audit log's "before" values. Every arm below writes into `channel`
     // in place, and `update` applies the whole partial to it, so this is
-    // taken straight after the load.
-    let channel_before_edit = channel.clone();
+    // taken straight after the load. A server text channel's write replaces
+    // it with the channel as stored right before the write (F3, see the
+    // write below).
+    let mut channel_before_edit = channel.clone();
 
     // Threads delegate their permission calculus to the parent text channel;
     // resolve it BEFORE constructing the query. A thread's creator may edit
@@ -468,11 +470,9 @@ pub async fn edit(
                 partial.spoiler = Some(new_spoiler);
             }
 
-            // `voice` is stored whole, so this writes back the settings as
-            // merged onto the copy loaded above, and two edits at once can
-            // lose one writer's key. Not closed here: the write has to
-            // become conditional on the mode that was read before the mode
-            // feature is turned on.
+            // `voice` is stored whole, as merged onto the copy loaded above.
+            // The write below lands only while the stored `voice` is still
+            // that copy (F3), so a concurrent edit is never written over.
             if let Some(new_voice) = voice_edit.write.take() {
                 *voice = Some(new_voice.clone());
                 partial.voice = Some(new_voice);
@@ -649,20 +649,43 @@ pub async fn edit(
     // `voice` written above, so that field goes no further: the model
     // refuses it, and apps and services from before it existed cannot read
     // it in an update's `clear`.
+    //
+    // A server text channel is written in one step that returns it as it
+    // was stored right before the write (F3), and that becomes the
+    // "before" of the audit entry and of `follow_up_voice_edit`: an edit
+    // that raced this one is what the guest and call steps compare with,
+    // never this request's stale read. An edit that writes `voice` (a body,
+    // a cleared limit, or a removed `voice`) lands only over the settings
+    // loaded above, taken before any arm changed them; a concurrent edit
+    // of them refuses it (400 `VOICE_SETTINGS_CHANGED`, nothing written),
+    // so a body built from a stale read, an app from before the mode
+    // included, never writes over a mode stored in between. Any other edit
+    // writes whatever `voice` is stored.
     let is_group = matches!(channel, Channel::Group { .. });
+    let writes_voice = partial.voice.is_some()
+        || data.voice.is_some()
+        || data.remove.contains(&v0::FieldsChannel::Voice);
+    let voice_read = channel_before_edit.stored_voice().cloned();
     if !stores_nothing {
-        channel
-            .update(
-                db,
-                partial,
-                data.remove
-                    .into_iter()
-                    .filter(|field| !(is_group && matches!(field, v0::FieldsChannel::Voice)))
-                    .filter(|field| !matches!(field, v0::FieldsChannel::VoiceMaxUsers))
-                    .map(|f| f.into())
-                    .collect(),
-            )
-            .await?;
+        let remove = data
+            .remove
+            .into_iter()
+            .filter(|field| !(is_group && matches!(field, v0::FieldsChannel::Voice)))
+            .filter(|field| !matches!(field, v0::FieldsChannel::VoiceMaxUsers))
+            .map(|f| f.into())
+            .collect();
+        if matches!(channel, Channel::TextChannel { .. }) {
+            let expected = if writes_voice {
+                VoiceExpectation::Stored(voice_read.as_ref())
+            } else {
+                VoiceExpectation::Any
+            };
+            channel_before_edit = channel
+                .update_if_voice(db, partial, remove, expected)
+                .await?;
+        } else {
+            channel.update(db, partial, remove).await?;
+        }
     }
 
     // Written only once the edit is persisted, and before the de-voice block
@@ -774,6 +797,11 @@ struct VoiceEdit {
     /// setting in its `voice` body, or removes `voice` (server channels
     /// only). No body an app from before the mode sends names either key.
     names_guest_or_mode: bool,
+    /// Whether the request names the call encryption mode in its `voice`
+    /// body (server channels only). With no end asked for and no change, a
+    /// named Open or Encrypted-only mode has `follow_up_voice_edit` end a
+    /// call that still runs another mode.
+    names_mode: bool,
     /// Whether the request asks for the call to be ended: `end_call`
     /// together with a named mode or a removed `voice` (server channels
     /// only).
@@ -890,6 +918,7 @@ fn plan_voice_edit(
             write: None,
             mode_changes: removes_voice && stored_mode != VoiceE2eeMode::Automatic,
             names_guest_or_mode: removes_voice,
+            names_mode: false,
             ends_call: wants_call_ended && removes_voice,
             asks_for_stored: false,
         });
@@ -931,6 +960,7 @@ fn plan_voice_edit(
         mode_changes: merged.mode() != stored_mode,
         write: if asks_for_stored { None } else { Some(merged) },
         names_guest_or_mode: has_new_key || removes_voice,
+        names_mode,
         ends_call: wants_call_ended && (names_mode || removes_voice),
         asks_for_stored,
     })
@@ -1017,6 +1047,22 @@ async fn check_voice_edit_with(
 ///   (`check_voice_edit_with`) refused a live call, but a join can complete
 ///   between that check and the write, admitted under the old mode
 ///   (FA-M1 (c)). It runs after the guest step, as the asked-for end does.
+/// - Neither, the stored mode is Open or Encrypted-only, and the request
+///   names that mode (`VoiceEdit::names_mode`) or this edit let guests in
+///   (the channel takes guest calls now and did not before): the call is
+///   ended if a connection in it was minted under another mode
+///   (`voice_call_runs_another_mode`). That repairs a mode change whose end
+///   failed when the mode is sent again (shipped apps send it only with a
+///   change, or with `end_call` on their retry, which the first arm takes),
+///   and it keeps guests out of a call that still holds Encrypted-only
+///   devices. A call that runs the stored mode is not touched.
+///
+///   Automatic is not checked: the check would ask the media server on every
+///   `e2ee_mode: "Automatic"` body (F17). So an Encrypted-only to Automatic
+///   change whose end failed is repaired only by `end_call: true`; until then
+///   Encrypted-only devices sit beside Automatic joiners, and that mixed room
+///   is what the media MAJOR-4 check (an Encrypted-only app never shows green
+///   and never publishes plaintext there) has to hold for.
 ///
 /// An edit of a channel that took no guest calls, naming neither key
 /// (every body an app from before the mode sends, on an ordinary voice
@@ -1041,12 +1087,15 @@ async fn check_voice_edit_with(
 /// F17) is one of these, as settings with no mode take no guests, and is
 /// named as well so that it never fails whatever the guest rule becomes.
 ///
-/// A failed end after a mode change that did not ask for it is not
-/// re-driven by sending the same edit again: the mode no longer changes,
-/// so neither the check before the write nor the one after it runs. The
-/// same edit with `end_call: true` re-drives it (`VoiceEdit::ends_call`
+/// A failed end after a mode change that did not ask for it is re-driven
+/// by sending the same edit again only through the mode check above (Open
+/// and Encrypted-only): the mode no longer changes, so neither the check
+/// before the write nor the one after it runs. The same edit with
+/// `end_call: true` re-drives it for every mode (`VoiceEdit::ends_call`
 /// ends the call whether or not the mode changes this time), as it does a
-/// failed asked-for end.
+/// failed asked-for end. A stale settings screen that sends the stored
+/// mode again now asks the media server, and a failure there answers the
+/// edit with an error, the edit stored.
 ///
 /// The notice describes a change, so it is posted only when this edit made
 /// calls less protected, into the channel's own chat. A failed send does
@@ -1109,6 +1158,27 @@ async fn follow_up_voice_edit(
         // failed asked-for end, with the edit stored; the same edit with
         // `end_call: true` re-drives it (see the doc above).
         let ended = match voice_channel_call_live(db, voice_client, &call).await {
+            Ok(true) => end_voice_channel_call(db, voice_client, &call).await,
+            Ok(false) => Ok(()),
+            Err(error) => Err(error),
+        };
+        outcome = outcome.and(ended);
+    } else if (edit.names_mode
+        || (channel_takes_guest_calls(after) && !channel_takes_guest_calls(before)))
+        && matches!(
+            after.voice_mode(),
+            VoiceE2eeMode::Open | VoiceE2eeMode::EncryptedOnly
+        )
+    {
+        // (iv): the request names the mode it finds stored, or lets guests
+        // in. A call whose end failed after an earlier mode change is still
+        // up, its connections minted under the old mode; sending the mode
+        // again, or turning guests on, ends it. Ended whole, never only the
+        // mismatched connections (see `voice_call_runs_another_mode`). A
+        // call that runs the stored mode is left alone. A failed check or
+        // end is answered as above.
+        let mode = after.voice_mode();
+        let ended = match voice_call_runs_another_mode(db, voice_client, &call, mode).await {
             Ok(true) => end_voice_channel_call(db, voice_client, &call).await,
             Ok(false) => Ok(()),
             Err(error) => Err(error),
@@ -1667,7 +1737,7 @@ mod tests {
     /// - the entry is written after the update and before the de-voice block,
     ///   whose `?`s must not lose the record of an edit that has landed.
     ///
-    /// Control: the record call moved above `channel .update(`.
+    /// Control: the record call moved above `channel .update_if_voice(`.
     #[test]
     fn the_route_audits_from_a_snapshot_taken_before_any_write() {
         let body = route_body();
@@ -1675,7 +1745,7 @@ mod tests {
         assert_eq!(
             body.matches(
                 "let mut channel = target.as_channel(db).await?; \
-                 let channel_before_edit = channel.clone();"
+                 let mut channel_before_edit = channel.clone();"
             )
             .count(),
             1,
@@ -1688,7 +1758,7 @@ mod tests {
             "let mut channel = target.as_channel(db).await?;",
             "permissions.throw_if_lacking_channel_permission(ChannelPermission::ManageChannel)?;",
             "let mut partial",
-            "channel .update(",
+            "channel .update_if_voice(",
             "record_channel_update(db, &user, &channel_before_edit, &channel, reason).await;",
             "if channel.voice().is_none()",
         ] {
@@ -3030,7 +3100,7 @@ mod tests {
             "db.mark_attachment_as_deleted(",
             "File::use_channel_icon(",
             "SystemMessage::",
-            "channel .update(",
+            "channel .update_if_voice(",
         ] {
             let at = body
                 .find(needle)
@@ -3870,7 +3940,7 @@ mod tests {
             "db.mark_attachment_as_deleted(",
             "File::use_channel_icon(",
             "SystemMessage::",
-            "channel .update(",
+            "channel .update_if_voice(",
         ] {
             let at = body
                 .find(needle)
@@ -3919,7 +3989,7 @@ mod tests {
         );
         assert_eq!(body.matches(GUARD).count(), 1, "{}", body);
         let guard = body.find(GUARD).expect("counted above");
-        let update = body.find("channel .update(").expect("the write");
+        let update = body.find("channel .update_if_voice(").expect("the write");
         assert!(
             update < guard,
             "the re-sync must follow the write: {}",
@@ -4247,7 +4317,7 @@ mod tests {
             "db.mark_attachment_as_deleted(",
             "File::use_channel_icon(",
             "SystemMessage::",
-            "channel .update(",
+            "channel .update_if_voice(",
         ] {
             let at = body
                 .find(needle)
@@ -4783,7 +4853,7 @@ mod tests {
             "db.mark_attachment_as_deleted(",
             "File::use_channel_icon(",
             "SystemMessage::",
-            "channel .update(",
+            "channel .update_if_voice(",
         ] {
             let first = body.find(needle).expect("the route has it");
             assert!(check < first, "the check must precede `{}`: {}", needle, body);
@@ -4801,10 +4871,10 @@ mod tests {
         );
         assert!(!body.contains("= data.voice"), "{}", body);
 
-        let update = body.find("channel .update(").expect("the write");
+        let update = body.find("channel .update_if_voice(").expect("the write");
         let strip = at(STRIP);
         let record = at(RECORD);
-        assert!(update < strip && strip < record, "{}", body);
+        assert!(strip < update && update < record, "{}", body);
 
         let follow = at(FOLLOW);
         assert!(
@@ -4852,6 +4922,7 @@ mod tests {
                             write: Some(settings(max_users, disabled, mode, guests)),
                             mode_changes: false,
                             names_guest_or_mode: false,
+                            names_mode: false,
                             ends_call: false,
                             asks_for_stored: false,
                         },
@@ -5291,6 +5362,7 @@ mod tests {
             write: None,
             mode_changes: false,
             names_guest_or_mode: true,
+            names_mode: true,
             ends_call,
             asks_for_stored: true,
         };
@@ -5396,7 +5468,7 @@ mod tests {
         const ANSWERED: &str = "} else { outcome = outcome.and(guests_out); } }";
         const NOTHING: &str = "let stores_nothing = voice_edit.asks_for_stored && \
              partial == PartialChannel::default() && data.remove.is_empty();";
-        const SKIP: &str = "if !stores_nothing { channel .update(";
+        const SKIP: &str = "if !stores_nothing { let remove = data .remove .into_iter()";
 
         let body = fn_body("async fn follow_up_voice_edit(");
         assert_eq!(body.matches(GUARD).count(), 1, "{}", body);
@@ -5417,7 +5489,20 @@ mod tests {
         let route = route_body();
         assert_eq!(route.matches(NOTHING).count(), 1, "{}", route);
         assert_eq!(route.matches(SKIP).count(), 1, "{}", route);
-        assert_eq!(route.matches("channel .update(").count(), 1, "{}", route);
+        assert_eq!(
+            route.matches("channel .update_if_voice(").count(),
+            1,
+            "{}",
+            route
+        );
+        assert_eq!(
+            route
+                .matches("channel.update(db, partial, remove).await?;")
+                .count(),
+            1,
+            "{}",
+            route
+        );
         assert!(
             route.find(NOTHING) < route.find(SKIP),
             "the decision precedes the write: {}",
@@ -5456,7 +5541,7 @@ mod tests {
         assert!(at(END) < at(NOTICE), "before the notice: {}", body);
         assert_eq!(
             body.matches("end_voice_channel_call(").count(),
-            2,
+            3,
             "{}",
             body
         );
@@ -5479,9 +5564,290 @@ mod tests {
             route.find(needle).expect("counted above")
         };
         assert!(
-            at("channel .update(") < at(FOLLOW) && at(FOLLOW) < at(ANSWERED),
+            at("channel .update_if_voice(") < at(FOLLOW) && at(FOLLOW) < at(ANSWERED),
             "after the write, answered before the reply: {}",
             route
+        );
+    }
+
+    /// `VoiceEdit::names_mode`: set by an `e2ee_mode` key in the body and by
+    /// nothing else (a guest key, a removed `voice`, a body from before the
+    /// mode, a rename). Control: `names_mode` set from `has_new_key` (the
+    /// guest row goes red) or from `names_guest_or_mode` (the remove row).
+    #[test]
+    fn only_an_e2ee_mode_key_names_the_mode() {
+        use revolt_database::VoiceE2eeMode::{EncryptedOnly, Open};
+
+        let locked = settings(Some(9), false, Some(EncryptedOnly), None);
+        let lobby = settings(None, false, Some(Open), Some(true));
+        for (stored, body, want) in [
+            (&locked, json!({ "voice": { "e2ee_mode": "EncryptedOnly" } }), true),
+            (&locked, json!({ "voice": { "e2ee_mode": "Automatic" } }), true),
+            (&lobby, json!({ "voice": { "e2ee_mode": "Open", "allow_guests": false } }), true),
+            (&lobby, json!({ "voice": { "allow_guests": false } }), false),
+            (&locked, json!({ "remove": ["Voice"] }), false),
+            (&locked, json!({ "voice": { "max_users": 2 } }), false),
+            (&locked, json!({ "remove": ["VoiceMaxUsers"] }), false),
+            (&locked, json!({ "name": "renamed" }), false),
+        ] {
+            let channel = text_channel(false, false, None, Some(stored.clone()));
+            for enabled in [false, true] {
+                let edit = planned(&channel, body.clone(), enabled)
+                    .unwrap_or_else(|error| panic!("{} refused: {}", body, error));
+                assert_eq!(edit.names_mode, want, "{body} over {stored:?}, feature {enabled}");
+            }
+        }
+    }
+
+    /// F3 on the route's text. A server text channel is written through
+    /// `update_if_voice`; an edit that writes `voice` compares the settings
+    /// in the snapshot taken right after the load (before any arm changed
+    /// `channel`), every other edit compares nothing; the returned pre-image
+    /// becomes `channel_before_edit`, which the audit entry and the
+    /// follow-up then read. Every other channel keeps `update`.
+    ///
+    /// Known-bad controls: the expectation taken from `channel` (the merged
+    /// write, so it never conflicts); `writes_voice` from
+    /// `voice_edit.write` (taken by the arm above, so always `Any`); the
+    /// `data.voice` half dropped (a `voice` body that asks for what is stored
+    /// rides along with a rename as `Any` and loses to a concurrent mode); the
+    /// rebinding dropped (a stale "before"); every channel through `update`.
+    #[test]
+    fn a_server_channel_write_compares_the_loaded_voice_and_keeps_the_pre_image() {
+        const SNAPSHOT: &str = "let mut channel_before_edit = channel.clone();";
+        const WRITES: &str = "let writes_voice = partial.voice.is_some() || \
+             data.voice.is_some() || data.remove.contains(&v0::FieldsChannel::Voice);";
+        const READ: &str = "let voice_read = channel_before_edit.stored_voice().cloned();";
+        const PICK: &str = "let expected = if writes_voice { \
+             VoiceExpectation::Stored(voice_read.as_ref()) } else { VoiceExpectation::Any };";
+        const REBIND: &str = "channel_before_edit = channel \
+             .update_if_voice(db, partial, remove, expected) .await?;";
+        const TEXT_ONLY: &str = "if matches!(channel, Channel::TextChannel { .. }) {";
+        const OTHERS: &str = "} else { channel.update(db, partial, remove).await?; }";
+        const RECORD: &str =
+            "record_channel_update(db, &user, &channel_before_edit, &channel, reason).await;";
+        const FOLLOW: &str = "let voice_followed_up = follow_up_voice_edit(";
+
+        let body = route_body();
+        let at = |needle: &str| {
+            assert_eq!(body.matches(needle).count(), 1, "`{}` in {}", needle, body);
+            body.find(needle).expect("counted above")
+        };
+        assert!(at(SNAPSHOT) < at(WRITES), "{}", body);
+        assert!(at(WRITES) < at(READ) && at(READ) < at(TEXT_ONLY), "{}", body);
+        assert!(at(TEXT_ONLY) < at(PICK) && at(PICK) < at(REBIND), "{}", body);
+        assert!(at(REBIND) < at(OTHERS) && at(OTHERS) < at(RECORD), "{}", body);
+        assert!(at(RECORD) < at(FOLLOW), "{}", body);
+        assert_eq!(body.matches("channel_before_edit =").count(), 2, "{body}");
+        assert_eq!(body.matches("partial.voice =").count(), 3, "{body}");
+    }
+
+    /// (iv) on the follow-up's text: the third arm comes after the asked-for
+    /// end and the mode-change recheck, before the notice; it is keyed on a
+    /// named mode or guests newly let in, runs only for a stored Open or
+    /// Encrypted-only mode, ends the call whole on a mismatch, and answers a
+    /// failed check or end. Mutations: keyed on `names_guest_or_mode`; the
+    /// guests-on half dropped; Automatic let in; the subset removal instead of
+    /// the whole end; `Err(_) => Ok(())`.
+    #[test]
+    fn a_named_mode_ends_a_call_that_still_runs_another() {
+        const RECHECK_END: &str = "Err(error) => Err(error), }; outcome = outcome.and(ended); }";
+        const ARM: &str = "else if (edit.names_mode || (channel_takes_guest_calls(after) \
+             && !channel_takes_guest_calls(before))) && matches!( after.voice_mode(), \
+             VoiceE2eeMode::Open | VoiceE2eeMode::EncryptedOnly ) { let mode = after.voice_mode(); \
+             let ended = match voice_call_runs_another_mode(db, voice_client, &call, mode).await { \
+             Ok(true) => end_voice_channel_call(db, voice_client, &call).await, \
+             Ok(false) => Ok(()), Err(error) => Err(error), }; outcome = outcome.and(ended); }";
+        const NOTICE: &str = "if let Some(content) = weakening_notice(";
+
+        let body = fn_body("async fn follow_up_voice_edit(");
+        assert_eq!(body.matches(ARM).count(), 1, "{body}");
+        let arm = body.find(ARM).expect("counted above");
+        assert!(body[..arm].ends_with(&format!("{RECHECK_END} ")), "{}", body);
+        assert!(arm < body.find(NOTICE).expect("the notice"), "{}", body);
+        assert_eq!(body.matches("voice_call_runs_another_mode(").count(), 1, "{body}");
+        assert!(!body.contains("remove_identity_if_present("), "{}", body);
+    }
+
+    #[test]
+    fn a_named_mode_asks_the_media_server_only_for_open_and_encrypted_only() {
+        crate::util::test::rt()
+            .block_on(a_named_mode_asks_the_media_server_only_for_open_and_encrypted_only_case())
+    }
+
+    /// (iv) through the route, the feature off as shipped (sending a stored
+    /// mode again is allowed), the call pinned to a node the test config
+    /// does not have (`UnknownNode`). A body that names the stored Open or
+    /// Encrypted-only mode asks the media server whether the call runs
+    /// another mode, so it answers that failure, the edit stored. A body
+    /// from before the mode over Encrypted-only, and a named Automatic,
+    /// still ask it nothing (200). Control: the arm deleted (the first two
+    /// rows answer 200).
+    async fn a_named_mode_asks_the_media_server_only_for_open_and_encrypted_only_case() {
+        use revolt_database::voice::{delete_channel_node, set_channel_node};
+
+        let harness = TestHarness::new().await;
+        assert!(!revolt_config::config().await.features.voice_e2ee_mode.enabled);
+        let (_, session, owner) = harness.new_user().await;
+        let (server, _) = harness.new_server(&owner).await;
+
+        let locked = settings(Some(4), false, Some(VoiceE2eeMode::EncryptedOnly), None);
+        let open = settings(None, false, Some(VoiceE2eeMode::Open), None);
+        let limited = settings(Some(4), false, None, None);
+        let rows = [
+            (&locked, json!({ "voice": { "e2ee_mode": "EncryptedOnly" } }), false, locked.clone()),
+            (&open, json!({ "voice": { "e2ee_mode": "Open" } }), false, open.clone()),
+            (
+                &locked,
+                json!({ "voice": { "max_users": 6 } }),
+                true,
+                settings(Some(6), false, Some(VoiceE2eeMode::EncryptedOnly), None),
+            ),
+            (&limited, json!({ "voice": { "e2ee_mode": "Automatic" } }), true, limited.clone()),
+        ];
+
+        let mut answers = Vec::new();
+        for (seeded, body, _, _) in &rows {
+            let channel = new_listed_voice_channel(&harness, &server.id, "Lounge").await;
+            seed_voice(&harness, channel.id(), (*seeded).clone()).await;
+            set_channel_node(channel.id(), "test-node-with-no-sfu")
+                .await
+                .expect("the node key");
+            let answer = patched(&harness, &session, channel.id(), body.clone()).await;
+            delete_channel_node(channel.id()).await.expect("cleanup");
+            answers.push((answer, stored_voice(&harness, channel.id()).await));
+        }
+
+        for ((_, body, ok, want), ((status, reply), stored)) in rows.iter().zip(answers) {
+            if *ok {
+                assert_eq!(status, Status::Ok, "{body}: {reply}");
+            } else {
+                assert_eq!(status, Status::BadRequest, "{body}: {reply}");
+                assert_eq!(reply, json!({ "type": "UnknownNode" }), "{body}");
+            }
+            assert_eq!(stored, Some(want.clone()), "{body}: the edit is stored");
+        }
+    }
+
+    #[test]
+    fn a_stale_voice_write_is_refused_and_any_write_returns_what_raced_it() {
+        crate::util::test::rt()
+            .block_on(a_stale_voice_write_is_refused_and_any_write_returns_what_raced_it_case())
+    }
+
+    /// F3 made deterministic one level below the route, on the model call
+    /// the route makes: the channel is read, a concurrent edit stores
+    /// Encrypted-only, then the read copy writes. A `voice` write from the
+    /// read copy (a legacy limit body, and a removed `voice`) is refused
+    /// with `VOICE_SETTINGS_CHANGED` and nothing is stored or announced; a
+    /// write that names no voice settings lands and returns the channel as
+    /// the concurrent edit left it, which is the "before" the route then
+    /// hands the guest and call steps (code audit M2). Controls: the read
+    /// copy's own voice passed as `Any` (the downgrade is stored); the
+    /// returned pre-image ignored (the "before" still says Automatic).
+    async fn a_stale_voice_write_is_refused_and_any_write_returns_what_raced_it_case() {
+        let harness = TestHarness::new().await;
+        let (_, _, owner) = harness.new_user().await;
+        let (server, _) = harness.new_server(&owner).await;
+        let channel = new_listed_voice_channel(&harness, &server.id, "Lounge").await;
+        let limited = settings(Some(4), false, None, None);
+        let locked = settings(Some(4), false, Some(VoiceE2eeMode::EncryptedOnly), None);
+        seed_voice(&harness, channel.id(), limited.clone()).await;
+
+        let read = harness
+            .db
+            .fetch_channel(channel.id())
+            .await
+            .expect("the read");
+        seed_voice(&harness, channel.id(), locked.clone()).await;
+
+        for (partial, remove) in [
+            (
+                revolt_database::PartialChannel {
+                    voice: Some(settings(Some(6), false, None, None)),
+                    ..Default::default()
+                },
+                vec![],
+            ),
+            (
+                revolt_database::PartialChannel::default(),
+                vec![revolt_database::FieldsChannel::Voice],
+            ),
+        ] {
+            let mut stale = read.clone();
+            let error = stale
+                .update_if_voice(
+                    &harness.db,
+                    partial,
+                    remove.clone(),
+                    revolt_database::VoiceExpectation::Stored(read.stored_voice()),
+                )
+                .await
+                .expect_err("a write over settings that changed");
+            assert!(
+                matches!(
+                    &error.error_type,
+                    revolt_result::ErrorType::FailedValidation { error }
+                        if error == revolt_database::VOICE_SETTINGS_CHANGED
+                ),
+                "{:?}: {:?}",
+                remove,
+                error
+            );
+            assert_eq!(
+                stored_voice(&harness, channel.id()).await,
+                Some(locked.clone()),
+                "{remove:?}"
+            );
+        }
+
+        let mut stale = read.clone();
+        let before = stale
+            .update_if_voice(
+                &harness.db,
+                revolt_database::PartialChannel {
+                    nsfw: Some(true),
+                    ..Default::default()
+                },
+                vec![],
+                revolt_database::VoiceExpectation::Any,
+            )
+            .await
+            .expect("a write that names no voice settings");
+        assert_eq!(before.stored_voice(), Some(&locked), "the pre-image");
+        assert_eq!(stale.stored_voice(), Some(&locked), "self is what is stored");
+        assert_eq!(stored_voice(&harness, channel.id()).await, Some(locked));
+    }
+
+    #[test]
+    fn a_voice_body_beside_a_removed_voice_stores_the_body() {
+        crate::util::test::rt().block_on(a_voice_body_beside_a_removed_voice_stores_the_body_case())
+    }
+
+    /// Code audit m2: `{voice: <legacy body>, remove: ["Voice"]}` is taken by
+    /// the planner (the body is merged onto nothing) and stores the body, as
+    /// `update` (remove, then set) always did. On MongoDB the removal must not
+    /// reach the write beside the `$set` of `voice`: one update that sets and
+    /// unsets one path is refused (a 500). Control: the `retain` in
+    /// `Channel::update_if_voice` deleted (MongoDB answers 500).
+    async fn a_voice_body_beside_a_removed_voice_stores_the_body_case() {
+        let harness = TestHarness::new().await;
+        let (_, session, owner) = harness.new_user().await;
+        let (server, _) = harness.new_server(&owner).await;
+        let channel = new_listed_voice_channel(&harness, &server.id, "Lounge").await;
+        seed_voice(&harness, channel.id(), settings(Some(9), true, None, None)).await;
+
+        let (status, reply) = patched(
+            &harness,
+            &session,
+            channel.id(),
+            json!({ "voice": { "max_users": 5 }, "remove": ["Voice"] }),
+        )
+        .await;
+        assert_eq!(status, Status::Ok, "{}", reply);
+        assert_eq!(
+            stored_voice(&harness, channel.id()).await,
+            Some(settings(Some(5), false, None, None))
         );
     }
 
@@ -6844,10 +7210,14 @@ mod tests {
     /// database and Redis, so no media server is asked). A mode change
     /// that did not ask for the end (a mode set, or `voice` removed with
     /// its mode) ends that call: the group is closed, the seat is gone, and
-    /// the follow-up answers Ok. An edit that changes no mode (the stored
-    /// mode named again, a shipped-app limit body) leaves the call alone.
+    /// the follow-up answers Ok. An edit that changes no mode leaves the call
+    /// alone (a shipped-app limit body; a guests key that lets no guest in),
+    /// except the stored mode named again: no media server node is recorded,
+    /// so its connections cannot be listed, and a recorded roster then ends
+    /// the call (`voice_call_runs_another_mode` fails closed).
     /// Controls: the recheck deleted (the first two rows keep the call);
-    /// keyed on `names_guest_or_mode` (the third row ends it).
+    /// keyed on `names_guest_or_mode` (the guests row ends it); the
+    /// no-node answer `false` (the third row keeps it).
     async fn a_call_that_went_live_before_the_write_is_ended_after_it_case() {
         use revolt_database::voice::{
             create_voice_state, delete_channel_voice_state, get_voice_channel_members,
@@ -6864,21 +7234,36 @@ mod tests {
         let (server, _) = harness.new_server(&owner).await;
         let locked = settings(None, false, Some(VoiceE2eeMode::EncryptedOnly), None);
 
-        for (stored, body, ends) in [
+        // (stored, body, the mode changes, the call is ended)
+        for (stored, body, changes, ends) in [
             (
                 None,
                 json!({ "voice": { "e2ee_mode": "EncryptedOnly" } }),
                 true,
+                true,
             ),
-            (Some(locked.clone()), json!({ "remove": ["Voice"] }), true),
+            (
+                Some(locked.clone()),
+                json!({ "remove": ["Voice"] }),
+                true,
+                true,
+            ),
             (
                 Some(locked.clone()),
                 json!({ "voice": { "e2ee_mode": "EncryptedOnly" } }),
                 false,
+                true,
             ),
             (
                 Some(locked.clone()),
                 json!({ "voice": { "max_users": 4 } }),
+                false,
+                false,
+            ),
+            (
+                Some(locked.clone()),
+                json!({ "voice": { "allow_guests": false } }),
+                false,
                 false,
             ),
         ] {
@@ -6893,7 +7278,7 @@ mod tests {
                 .expect("before");
             let edit = planned(&before, body.clone(), true).expect("the plan");
             assert!(!edit.ends_call, "{}", body);
-            assert_eq!(edit.mode_changes, ends, "{}", body);
+            assert_eq!(edit.mode_changes, changes, "{}", body);
 
             // The channel as the route holds it after the write.
             let mut after = before.clone();

@@ -6033,3 +6033,54 @@ mod tests {
         assert_eq!(call_ended_signal(&video, RING_CHANNEL).video, None);
     }
 }
+
+/// (i) with a REAL webhook body.
+#[cfg(test)]
+mod real_webhook_tests {
+    use super::{is_user_participant, minted_mode_matches, minted_mode_of};
+    use revolt_database::VoiceE2eeMode;
+
+    /// The `participant_joined` body livekit-server (ghcr.io/stoatchat/livekit-server:v1.9.13)
+    /// sent for a token shaped like the one `VoiceClient` mints (`conn` and
+    /// `mode` attributes, no `canUpdateOwnMetadata`), minted under
+    /// Encrypted-only, on an isolated rig on 2026-12-10: rig key, room and
+    /// identities, no Sloga data; only the room's TURN password is cut out.
+    /// The participant carries no `kind` (protojson leaves out the default),
+    /// which reads as a standard connection.
+    const REAL_JOIN: &str = r#"{"event":"participant_joined","room":{"sid":"RM_PqdmQpVifhWD","name":"vmode-webhook-1796874320146","emptyTimeout":300,"departureTimeout":20,"creationTime":"1796874320","creationTimeMs":"1796874320437","enabledCodecs":[{"mime":"audio/PCMU"},{"mime":"audio/PCMA"},{"mime":"audio/opus"},{"mime":"audio/red"},{"mime":"video/VP8"},{"mime":"video/H264"},{"mime":"video/VP9"},{"mime":"video/AV1"},{"mime":"video/H265"},{"mime":"video/rtx"}]},"participant":{"sid":"PA_D2Qx4uGAP7Es","identity":"u1:dev1","state":"ACTIVE","metadata":"{\"id\":\"u1:dev1\"}","joinedAt":"1796874322","joinedAtMs":"1796874322113","version":2,"permission":{"canSubscribe":true,"canPublish":true,"canPublishSources":["MICROPHONE"]},"attributes":{"conn":"n1","mode":"EncryptedOnly"}},"id":"EV_wgSDkNDrUoGD","createdAt":"1796874322"}"#;
+    const ATTRIBUTES: &str = r#","attributes":{"conn":"n1","mode":"EncryptedOnly"}"#;
+
+    fn minted(body: &str) -> Option<String> {
+        // What `WebhookReceiver::receive` returns once the signature checks.
+        let event: livekit_protocol::WebhookEvent =
+            serde_json::from_str(body).expect("the webhook body parses");
+        assert_eq!(event.event, "participant_joined");
+        let participant = event.participant.expect("a participant");
+        assert!(is_user_participant(participant.kind), "{:?}", participant);
+        minted_mode_of(&participant).map(str::to_string)
+    }
+
+    /// The join reads as a user's connection minted under Encrypted-only, so
+    /// the connect re-check admits it into an Encrypted-only channel and
+    /// refuses it everywhere else. Controls: the same body without the
+    /// attribute reads as Automatic (refused by Encrypted-only), and with
+    /// `Open` in it reads as Open.
+    #[test]
+    fn a_real_participant_joined_webhook_carries_the_minted_mode() {
+        assert_eq!(REAL_JOIN.matches(ATTRIBUTES).count(), 1);
+        let mode = minted(REAL_JOIN);
+        assert_eq!(mode.as_deref(), Some("EncryptedOnly"));
+        assert!(minted_mode_matches(mode.as_deref(), VoiceE2eeMode::EncryptedOnly));
+        assert!(!minted_mode_matches(mode.as_deref(), VoiceE2eeMode::Open));
+        assert!(!minted_mode_matches(mode.as_deref(), VoiceE2eeMode::Automatic));
+
+        let stripped = minted(&REAL_JOIN.replace(ATTRIBUTES, ""));
+        assert_eq!(stripped, None);
+        assert!(!minted_mode_matches(stripped.as_deref(), VoiceE2eeMode::EncryptedOnly));
+        assert!(minted_mode_matches(stripped.as_deref(), VoiceE2eeMode::Automatic));
+
+        let open = minted(&REAL_JOIN.replace("\"mode\":\"EncryptedOnly\"", "\"mode\":\"Open\""));
+        assert_eq!(open.as_deref(), Some("Open"));
+        assert!(!minted_mode_matches(open.as_deref(), VoiceE2eeMode::EncryptedOnly));
+    }
+}
