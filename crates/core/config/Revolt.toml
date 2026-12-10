@@ -996,7 +996,10 @@ gifbox = ""
 # delta, bonfire, autumn, gifbox, crond, pushd AND voice-ingress: config is
 # frozen into each process at first access. A config without a key keeps the
 # value shown here. What a guest account may do is the guest limits table
-# below.
+# below. While enabled = false, crond also removes guests still seated in a
+# call within about a minute; it deletes no account, and each guest still
+# expires as before. It is a backstop: delta and voice-ingress are what keep
+# guests out, so restart them with the flag off as well.
 enabled = false
 lifetime_days = 7          # days a guest account lives before it is removed
 require_captcha = true     # creating a guest needs a solved captcha

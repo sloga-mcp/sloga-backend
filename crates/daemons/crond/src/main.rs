@@ -142,6 +142,7 @@ async fn main() {
         cron_task_wrapper(prune_protected_blobs::task, db.clone(), amqp.clone()),
         cron_task_wrapper(takedown::task, db.clone(), amqp.clone()),
         cron_task_wrapper(purge_guests::task, db.clone(), amqp.clone()),
+        cron_task_wrapper(guests_off_voice_sweep::task, db.clone(), amqp.clone()),
     );
 }
 
@@ -245,5 +246,12 @@ mod tests {
     #[test]
     fn purge_guests_is_registered_once() {
         assert_registered_once("purge_guests");
+    }
+
+    /// While guest access is off, guests still seated in calls are removed
+    /// from them (owner decision, 2026-12-10)
+    #[test]
+    fn guests_off_voice_sweep_is_registered_once() {
+        assert_registered_once("guests_off_voice_sweep");
     }
 }
