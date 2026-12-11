@@ -45,9 +45,10 @@ use crate::{
 
 use super::{
     check_egress, check_quota, check_reservable, check_share_pct, claim_ids, egress_fits,
-    egress_fits_after, is_corrupt, log_recount_healed, mark_page, recount_window, release_charges,
-    release_expires_at, releases, single_delete_verdict, timestamp_millis, uploader_list,
-    AbstractProtectedChannelBlobs, ProtectedRecount, Release, UploaderSum, RECOUNT_ATTEMPTS,
+    egress_fits_after, extends_past_now, is_corrupt, log_recount_healed, mark_page, recount_window,
+    release_charges, release_expires_at, releases, single_delete_verdict, timestamp_millis,
+    uploader_list, AbstractProtectedChannelBlobs, ProtectedRecount, Release, UploaderSum,
+    RECOUNT_ATTEMPTS,
 };
 
 static BLOBS: &str = "protected_channel_blobs";
@@ -1904,6 +1905,9 @@ impl AbstractProtectedChannelBlobs for MongoDb {
         now: Timestamp,
         until: Timestamp,
     ) -> Result<bool> {
+        if !extends_past_now(&now, &until) {
+            return Ok(false);
+        }
         let result = self
             .col::<Document>(BLOBS)
             .update_one(

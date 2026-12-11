@@ -204,6 +204,14 @@ impl ProtectedChannelEgress {
     }
 }
 
+/// The UTC day of `now` as `yyyymmdd` (2026-11-28 is `20261128`): the `day`
+/// every release counter and daily cap is keyed by. The one shared helper;
+/// callers never compute the day themselves (contract §7)
+pub fn release_day(now: &Timestamp) -> i32 {
+    // `Timestamp` is UTC, so its calendar date is the UTC day
+    now.year() * 10_000 + i32::from(u8::from(now.month())) * 100 + i32::from(now.day())
+}
+
 impl ProtectedUploadRelease {
     /// The id of `user_id`'s release counter in `channel_id` on `day`.
     /// Both ids carry their length, as in `ProtectedChannelEgress::user_key`,

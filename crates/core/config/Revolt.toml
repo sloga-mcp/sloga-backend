@@ -721,9 +721,10 @@ dm_mark = false
 # service: the block loads as invalid, the feature stays off, and autumn's
 # startup log names the fault (developer ids are counted, never logged). Set it
 # in Revolt.overrides.toml under an explicit [features.e2ee_attachments]
-# header, identical on delta and autumn, or with
+# header, identical on delta, autumn and crond, or with
 # REVOLT__FEATURES__E2EE_ATTACHMENTS__<KEY> (double underscores; the ids as one
-# comma-separated string), then RESTART delta AND autumn.
+# comma-separated string). delta, autumn AND crond read this block, so after
+# any change RESTART all three. Every hour setting is at most 8760 (a year).
 # A session TTL plus complete_grace_secs must end before the store aborts
 # incomplete multipart uploads. Production R2's whole-bucket rule is 7 days
 # (168 h). The dev MinIO aborts stale multipart uploads at 72 h, so a dev

@@ -374,7 +374,9 @@ pub trait AbstractProtectedChannelBlobs: Sync + Send {
     /// `reserved_until = until`. `false` when it is not (the idle pass took
     /// it, it was released or uploaded, or it is unknown); nothing changes
     /// then. Exactly one of this and `mark_idle_protected_reservation` wins
-    /// a race over one row.
+    /// a race over one row. `until <= now` (whole milliseconds) is `false`
+    /// with nothing read or changed: an extension never shortens a row to
+    /// a deadline already past.
     async fn extend_protected_blob_reservation(
         &self,
         id: &str,
@@ -495,6 +497,13 @@ pub(super) fn is_extendable_at(blob: &ProtectedChannelBlob, now: &Timestamp) -> 
             .reserved_until
             .as_ref()
             .is_some_and(|until| timestamp_millis(until) >= timestamp_millis(now))
+}
+
+/// Whether an extension to `until` moves the deadline past `now` at all
+/// (whole milliseconds). One that does not would only shorten a live
+/// reservation, so both drivers refuse it with `false` before any read
+pub(super) fn extends_past_now(now: &Timestamp, until: &Timestamp) -> bool {
+    timestamp_millis(until) > timestamp_millis(now)
 }
 
 /// Refuse a release-counter day that is not a `yyyymmdd`, and return when

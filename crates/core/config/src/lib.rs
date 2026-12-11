@@ -2425,6 +2425,14 @@ pub const E2EE_STREAMED_PLAINTEXT_CEILING: u64 = 256_000_000_000;
 /// (the m1 floor)
 pub const E2EE_ONE_SHOT_PLAINTEXT_BOUNDARY: u64 = 90_000_000;
 
+/// Largest value of any hour setting in `[features.e2ee_attachments]`
+/// (one year): the store expiry, both session TTLs and both retentions.
+/// Keeps every derived deadline far inside the timestamp range
+pub const E2EE_ATTACHMENTS_MAX_HOURS: u32 = 8760;
+
+/// The config path every `E2eeAttachmentFeatures` fault starts with
+const E2EE_ATTACHMENTS_BLOCK: &str = "features.e2ee_attachments";
+
 const E2EE_AE2A_HEADER_SIZE: u64 = 12;
 const E2EE_AE2A_CHUNK_SIZE: u64 = 1024 * 1024;
 const E2EE_AE2A_TAG_SIZE: u64 = 16;
@@ -2463,8 +2471,8 @@ pub const fn ae2a_ciphertext_len(plaintext_len: u64) -> u64 {
 ///
 /// Callers read the tier through `tier_for` only after `is_enabled()`; crond
 /// reads `effective_complete_grace_secs()` and no tier field (§4.1.1 M4).
-/// Config sources are frozen into each process at first access: a change
-/// needs a restart of delta AND autumn (and crond for the grace).
+/// Config sources are frozen into each process at first access: delta,
+/// autumn AND crond read this block, so a change needs a restart of all three.
 #[derive(Clone)]
 pub struct E2eeAttachmentFeatures {
     /// Master switch. Off (or invalid), every new upload route answers
@@ -2850,12 +2858,24 @@ impl E2eeAttachmentFeatures {
     }
 
     /// Every fault in the block: the load faults first, then each m1 rule
-    /// that fails. A fault never quotes a developer id, only its position.
-    /// Never panics, whatever the values
+    /// that fails. Each fault starts with `features.e2ee_attachments.<key>`
+    /// and names, in the same full form, every key it compares against (a
+    /// load fault about the whole block names the block). A fault never
+    /// quotes a developer id, only its position. Never panics, whatever the
+    /// values
     pub fn validate(&self) -> Result<(), Vec<String>> {
+        let key = |name: &str| format!("{E2EE_ATTACHMENTS_BLOCK}.{name}");
         let mut faults = self.load_faults.clone();
         let store_expiry_secs = u64::from(self.store_multipart_expiry_hours) * 3600;
         let grace_secs = u64::from(self.complete_grace_secs);
+
+        if self.store_multipart_expiry_hours > E2EE_ATTACHMENTS_MAX_HOURS {
+            faults.push(format!(
+                "{} {} is above {E2EE_ATTACHMENTS_MAX_HOURS} hours",
+                key("store_multipart_expiry_hours"),
+                self.store_multipart_expiry_hours
+            ));
+        }
 
         for tier in [self.tier(false), self.tier(true)] {
             let name = if tier.developer {
@@ -2863,93 +2883,129 @@ impl E2eeAttachmentFeatures {
             } else {
                 "default"
             };
+            let max_key = key(&format!("{name}_max_bytes"));
+            let ttl_key = key(&format!("{name}_session_ttl_hours"));
+            let fanout_key = key(&format!("{name}_fanout_bytes"));
+            let retention_key = key(&format!("{name}_retention_hours"));
             let ttl_secs = u64::from(tier.session_ttl_hours) * 3600;
 
             if tier.max_bytes > E2EE_STREAMED_PLAINTEXT_CEILING {
                 faults.push(format!(
-                    "{name}_max_bytes {} is above the ceiling {E2EE_STREAMED_PLAINTEXT_CEILING}",
+                    "{max_key} {} is above the ceiling {E2EE_STREAMED_PLAINTEXT_CEILING}",
                     tier.max_bytes
                 ));
             }
-            if tier.max_bytes < E2EE_ONE_SHOT_PLAINTEXT_BOUNDARY {
+            // Strictly above: at the boundary itself the tier's ciphertext
+            // equals the m1 floor, so no chunked upload could be declared
+            if tier.max_bytes <= E2EE_ONE_SHOT_PLAINTEXT_BOUNDARY {
                 faults.push(format!(
-                    "{name}_max_bytes {} is below the one-shot boundary {E2EE_ONE_SHOT_PLAINTEXT_BOUNDARY}",
+                    "{max_key} {} must be above the one-shot boundary {E2EE_ONE_SHOT_PLAINTEXT_BOUNDARY}",
                     tier.max_bytes
                 ));
             }
             let budget_floor = tier.max_ciphertext.saturating_mul(2);
             if tier.budget_bytes < budget_floor {
                 faults.push(format!(
-                    "{name}_budget_bytes {} is below 2 x ciphertext({name}_max_bytes) = {budget_floor}",
+                    "{} {} is below 2 x ciphertext({max_key}) = {budget_floor}",
+                    key(&format!("{name}_budget_bytes")),
                     tier.budget_bytes
                 ));
             }
             if tier.session_ttl_hours < 1 {
-                faults.push(format!("{name}_session_ttl_hours must be at least 1"));
+                faults.push(format!("{ttl_key} must be at least 1"));
             }
-            if ttl_secs.saturating_add(grace_secs) >= store_expiry_secs {
+            // An over-cap TTL is one fault and is not compared further
+            if tier.session_ttl_hours > E2EE_ATTACHMENTS_MAX_HOURS {
                 faults.push(format!(
-                    "{name}_session_ttl_hours {} plus complete_grace_secs {grace_secs} must end before store_multipart_expiry_hours {}",
-                    tier.session_ttl_hours, self.store_multipart_expiry_hours
+                    "{ttl_key} {} is above {E2EE_ATTACHMENTS_MAX_HOURS} hours",
+                    tier.session_ttl_hours
+                ));
+            } else if ttl_secs.saturating_add(grace_secs) >= store_expiry_secs {
+                faults.push(format!(
+                    "{ttl_key} {} plus {} {grace_secs} must end before {} {}",
+                    tier.session_ttl_hours,
+                    key("complete_grace_secs"),
+                    key("store_multipart_expiry_hours"),
+                    self.store_multipart_expiry_hours
                 ));
             }
             if self.min_upload_rate_bps > 0 && ttl_secs < tier.max_bytes / self.min_upload_rate_bps
             {
                 faults.push(format!(
-                    "{name}_session_ttl_hours {} cannot fit {name}_max_bytes at min_upload_rate_bps {}",
-                    tier.session_ttl_hours, self.min_upload_rate_bps
+                    "{ttl_key} {} cannot fit {max_key} at {} {}",
+                    tier.session_ttl_hours,
+                    key("min_upload_rate_bps"),
+                    self.min_upload_rate_bps
                 ));
             }
             if tier.fanout_bytes < tier.max_ciphertext {
                 faults.push(format!(
-                    "{name}_fanout_bytes {} is below one file at {name}_max_bytes ({})",
+                    "{fanout_key} {} is below one file at {max_key} ({})",
                     tier.fanout_bytes, tier.max_ciphertext
                 ));
             }
             if tier.sender_egress_bytes_per_day < tier.fanout_bytes {
                 faults.push(format!(
-                    "{name}_sender_egress_bytes_per_day {} is below {name}_fanout_bytes {}",
-                    tier.sender_egress_bytes_per_day, tier.fanout_bytes
+                    "{} {} is below {fanout_key} {}",
+                    key(&format!("{name}_sender_egress_bytes_per_day")),
+                    tier.sender_egress_bytes_per_day,
+                    tier.fanout_bytes
                 ));
             }
             if tier.retention_hours < 1 {
-                faults.push(format!("{name}_retention_hours must be at least 1"));
+                faults.push(format!("{retention_key} must be at least 1"));
+            }
+            if tier.retention_hours > E2EE_ATTACHMENTS_MAX_HOURS {
+                faults.push(format!(
+                    "{retention_key} {} is above {E2EE_ATTACHMENTS_MAX_HOURS} hours",
+                    tier.retention_hours
+                ));
             }
         }
 
         if self.default_max_bytes > self.developer_max_bytes {
             faults.push(format!(
-                "default_max_bytes {} is above developer_max_bytes {}",
-                self.default_max_bytes, self.developer_max_bytes
+                "{} {} is above {} {}",
+                key("default_max_bytes"),
+                self.default_max_bytes,
+                key("developer_max_bytes"),
+                self.developer_max_bytes
             ));
         }
         if self.min_upload_rate_bps < 1 {
-            faults.push("min_upload_rate_bps must be at least 1".to_owned());
+            faults.push(format!("{} must be at least 1", key("min_upload_rate_bps")));
         }
         if self.complete_budget_secs < 1 {
-            faults.push("complete_budget_secs must be above 0".to_owned());
+            faults.push(format!("{} must be above 0", key("complete_budget_secs")));
         }
         if self.complete_grace_secs < self.complete_budget_secs {
             faults.push(format!(
-                "complete_grace_secs {} is below complete_budget_secs {}",
-                self.complete_grace_secs, self.complete_budget_secs
+                "{} {} is below {} {}",
+                key("complete_grace_secs"),
+                self.complete_grace_secs,
+                key("complete_budget_secs"),
+                self.complete_budget_secs
             ));
         }
         if self.idle_window_secs <= self.complete_budget_secs {
             faults.push(format!(
-                "idle_window_secs {} must be above complete_budget_secs {}",
-                self.idle_window_secs, self.complete_budget_secs
+                "{} {} must be above {} {}",
+                key("idle_window_secs"),
+                self.idle_window_secs,
+                key("complete_budget_secs"),
+                self.complete_budget_secs
             ));
         }
 
+        let ids_key = key("developer_user_ids");
         let mut seen = std::collections::HashSet::new();
         for (at, id) in self.developer_user_ids.iter().enumerate() {
             if !e2ee_attachments_is_ulid(id) {
                 faults.push(format!(
-                    "developer_user_ids[{at}] is not a 26-character upper-case ULID"
+                    "{ids_key}[{at}] is not a 26-character upper-case ULID"
                 ));
             } else if !seen.insert(id.as_str()) {
-                faults.push(format!("developer_user_ids[{at}] repeats an earlier entry"));
+                faults.push(format!("{ids_key}[{at}] repeats an earlier entry"));
             }
         }
 
@@ -9305,37 +9361,42 @@ mod e2ee_attachments_config_tests {
                     b.developer_max_bytes = 256_000_000_001;
                     b.developer_budget_bytes = u64::MAX;
                 },
-                "developer_max_bytes 256000000001 is above the ceiling",
+                "features.e2ee_attachments.developer_max_bytes 256000000001 is above the ceiling",
             ),
             (
-                "every max at or over the one-shot boundary",
+                "every max strictly above the one-shot boundary",
+                |b| b.default_max_bytes = E2EE_ONE_SHOT_PLAINTEXT_BOUNDARY,
+                "features.e2ee_attachments.default_max_bytes 90000000 must be above the one-shot boundary",
+            ),
+            (
+                "a max under the one-shot boundary",
                 |b| b.default_max_bytes = 89_999_999,
-                "default_max_bytes 89999999 is below the one-shot boundary",
+                "features.e2ee_attachments.default_max_bytes 89999999 must be above the one-shot boundary",
             ),
             (
                 "default at or under developer",
                 |b| b.developer_max_bytes = 4_999_999_999,
-                "default_max_bytes 5000000000 is above developer_max_bytes",
+                "features.e2ee_attachments.default_max_bytes 5000000000 is above features.e2ee_attachments.developer_max_bytes",
             ),
             (
                 "default budget at least 2 x ciphertext(max)",
                 |b| b.default_budget_bytes = 10_000_152_631,
-                "default_budget_bytes 10000152631 is below 2 x ciphertext",
+                "features.e2ee_attachments.default_budget_bytes 10000152631 is below 2 x ciphertext(features.e2ee_attachments.default_max_bytes)",
             ),
             (
                 "developer budget at least 2 x ciphertext(max)",
                 |b| b.developer_budget_bytes = 200_003_051_799,
-                "developer_budget_bytes 200003051799 is below 2 x ciphertext",
+                "features.e2ee_attachments.developer_budget_bytes 200003051799 is below 2 x ciphertext(features.e2ee_attachments.developer_max_bytes)",
             ),
             (
                 "default ttl plus grace before the store expiry",
                 |b| b.default_session_ttl_hours = 167,
-                "default_session_ttl_hours 167 plus complete_grace_secs 3600 must end before",
+                "features.e2ee_attachments.default_session_ttl_hours 167 plus features.e2ee_attachments.complete_grace_secs 3600 must end before",
             ),
             (
                 "developer ttl plus grace before the dev MinIO expiry",
                 |b| b.store_multipart_expiry_hours = 72,
-                "developer_session_ttl_hours 144 plus complete_grace_secs 3600 must end before store_multipart_expiry_hours 72",
+                "features.e2ee_attachments.developer_session_ttl_hours 144 plus features.e2ee_attachments.complete_grace_secs 3600 must end before features.e2ee_attachments.store_multipart_expiry_hours 72",
             ),
             (
                 "71 h is one hour too many under the dev MinIO",
@@ -9343,32 +9404,53 @@ mod e2ee_attachments_config_tests {
                     b.store_multipart_expiry_hours = 72;
                     b.developer_session_ttl_hours = 71;
                 },
-                "developer_session_ttl_hours 71 plus complete_grace_secs",
+                "features.e2ee_attachments.developer_session_ttl_hours 71 plus features.e2ee_attachments.complete_grace_secs",
             ),
             (
                 "the grace counts against the store expiry",
                 |b| b.complete_grace_secs = 86_400,
-                "developer_session_ttl_hours 144 plus complete_grace_secs 86400",
+                "features.e2ee_attachments.developer_session_ttl_hours 144 plus features.e2ee_attachments.complete_grace_secs 86400",
+            ),
+            (
+                "store expiry at most a year",
+                |b| b.store_multipart_expiry_hours = 8761,
+                "features.e2ee_attachments.store_multipart_expiry_hours 8761 is above 8760 hours",
+            ),
+            (
+                "default ttl at most a year",
+                |b| {
+                    b.store_multipart_expiry_hours = 8760;
+                    b.default_session_ttl_hours = 8761;
+                },
+                "features.e2ee_attachments.default_session_ttl_hours 8761 is above 8760 hours",
+            ),
+            (
+                "developer ttl at most a year",
+                |b| {
+                    b.store_multipart_expiry_hours = 8760;
+                    b.developer_session_ttl_hours = u32::MAX;
+                },
+                "features.e2ee_attachments.developer_session_ttl_hours 4294967295 is above 8760 hours",
             ),
             (
                 "default ttl fits max at the minimum rate",
                 |b| b.default_session_ttl_hours = 1,
-                "default_session_ttl_hours 1 cannot fit default_max_bytes",
+                "features.e2ee_attachments.default_session_ttl_hours 1 cannot fit features.e2ee_attachments.default_max_bytes at features.e2ee_attachments.min_upload_rate_bps",
             ),
             (
                 "developer ttl fits max at the minimum rate",
                 |b| b.developer_session_ttl_hours = 27,
-                "developer_session_ttl_hours 27 cannot fit developer_max_bytes",
+                "features.e2ee_attachments.developer_session_ttl_hours 27 cannot fit features.e2ee_attachments.developer_max_bytes",
             ),
             (
                 "a slower minimum rate needs a longer ttl",
                 |b| b.min_upload_rate_bps = 100_000,
-                "developer_session_ttl_hours 144 cannot fit developer_max_bytes",
+                "features.e2ee_attachments.developer_session_ttl_hours 144 cannot fit features.e2ee_attachments.developer_max_bytes",
             ),
             (
                 "a minimum rate of 0 is no rate",
                 |b| b.min_upload_rate_bps = 0,
-                "min_upload_rate_bps must be at least 1",
+                "features.e2ee_attachments.min_upload_rate_bps must be at least 1",
             ),
             (
                 "a session ttl of 0",
@@ -9376,62 +9458,62 @@ mod e2ee_attachments_config_tests {
                     b.default_session_ttl_hours = 0;
                     b.min_upload_rate_bps = u64::MAX;
                 },
-                "default_session_ttl_hours must be at least 1",
+                "features.e2ee_attachments.default_session_ttl_hours must be at least 1",
             ),
             (
                 "grace at least the complete budget",
                 |b| b.complete_grace_secs = 899,
-                "complete_grace_secs 899 is below complete_budget_secs 900",
+                "features.e2ee_attachments.complete_grace_secs 899 is below features.e2ee_attachments.complete_budget_secs 900",
             ),
             (
                 "a complete budget above 0",
                 |b| b.complete_budget_secs = 0,
-                "complete_budget_secs must be above 0",
+                "features.e2ee_attachments.complete_budget_secs must be above 0",
             ),
             (
                 "idle window above the complete budget",
                 |b| b.idle_window_secs = 900,
-                "idle_window_secs 900 must be above complete_budget_secs 900",
+                "features.e2ee_attachments.idle_window_secs 900 must be above features.e2ee_attachments.complete_budget_secs 900",
             ),
             (
                 "default fan-out at least one file",
                 |b| b.default_fanout_bytes = 5_000_076_315,
-                "default_fanout_bytes 5000076315 is below one file",
+                "features.e2ee_attachments.default_fanout_bytes 5000076315 is below one file at features.e2ee_attachments.default_max_bytes",
             ),
             (
                 "developer fan-out at least one file",
                 |b| b.developer_fanout_bytes = 100_001_525_899,
-                "developer_fanout_bytes 100001525899 is below one file",
+                "features.e2ee_attachments.developer_fanout_bytes 100001525899 is below one file",
             ),
             (
                 "default sender egress at least the fan-out",
                 |b| b.default_sender_egress_bytes_per_day = 199_999_999_999,
-                "default_sender_egress_bytes_per_day 199999999999 is below default_fanout_bytes",
+                "features.e2ee_attachments.default_sender_egress_bytes_per_day 199999999999 is below features.e2ee_attachments.default_fanout_bytes",
             ),
             (
                 "developer sender egress at least the fan-out",
                 |b| b.developer_sender_egress_bytes_per_day = 1_999_999_999_999,
-                "developer_sender_egress_bytes_per_day 1999999999999 is below developer_fanout_bytes",
+                "features.e2ee_attachments.developer_sender_egress_bytes_per_day 1999999999999 is below features.e2ee_attachments.developer_fanout_bytes",
             ),
             (
                 "developer id of 25 characters",
                 |b| b.developer_user_ids = vec![DEV_A[..25].to_owned()],
-                "developer_user_ids[0] is not a 26-character upper-case ULID",
+                "features.e2ee_attachments.developer_user_ids[0] is not a 26-character upper-case ULID",
             ),
             (
                 "developer id in lower case",
                 |b| b.developer_user_ids = vec![DEV_A.to_lowercase()],
-                "developer_user_ids[0] is not a 26-character upper-case ULID",
+                "features.e2ee_attachments.developer_user_ids[0] is not a 26-character upper-case ULID",
             ),
             (
                 "developer id outside Crockford base32",
                 |b| b.developer_user_ids = vec![DEV_B.to_owned(), format!("{}U", &DEV_A[..25])],
-                "developer_user_ids[1] is not a 26-character upper-case ULID",
+                "features.e2ee_attachments.developer_user_ids[1] is not a 26-character upper-case ULID",
             ),
             (
                 "developer id above 128 bits",
                 |b| b.developer_user_ids = vec![format!("8{}", &DEV_A[1..])],
-                "developer_user_ids[0] is not a 26-character upper-case ULID",
+                "features.e2ee_attachments.developer_user_ids[0] is not a 26-character upper-case ULID",
             ),
             (
                 "developer ids unique",
@@ -9439,17 +9521,27 @@ mod e2ee_attachments_config_tests {
                     b.developer_user_ids =
                         vec![DEV_A.to_owned(), DEV_B.to_owned(), DEV_A.to_owned()]
                 },
-                "developer_user_ids[2] repeats an earlier entry",
+                "features.e2ee_attachments.developer_user_ids[2] repeats an earlier entry",
             ),
             (
                 "default retention at least 1",
                 |b| b.default_retention_hours = 0,
-                "default_retention_hours must be at least 1",
+                "features.e2ee_attachments.default_retention_hours must be at least 1",
             ),
             (
                 "developer retention at least 1",
                 |b| b.developer_retention_hours = 0,
-                "developer_retention_hours must be at least 1",
+                "features.e2ee_attachments.developer_retention_hours must be at least 1",
+            ),
+            (
+                "default retention at most a year",
+                |b| b.default_retention_hours = 8761,
+                "features.e2ee_attachments.default_retention_hours 8761 is above 8760 hours",
+            ),
+            (
+                "developer retention at most a year",
+                |b| b.developer_retention_hours = 8761,
+                "features.e2ee_attachments.developer_retention_hours 8761 is above 8760 hours",
             ),
         ];
 
@@ -9460,6 +9552,11 @@ mod e2ee_attachments_config_tests {
 
             let faults = block.validate().expect_err(rule);
             assert_eq!(faults.len(), 1, "{rule}: exactly one fault, got {faults:?}");
+            assert!(
+                faults[0].starts_with("features.e2ee_attachments."),
+                "{rule}: a fault starts with the full key, got {:?}",
+                faults[0]
+            );
             assert!(
                 faults[0].contains(expected),
                 "{rule}: expected {expected:?}, got {:?}",
@@ -9478,8 +9575,19 @@ mod e2ee_attachments_config_tests {
                 b.developer_max_bytes = E2EE_STREAMED_PLAINTEXT_CEILING;
                 b.developer_budget_bytes = 2 * ae2a_ciphertext_len(E2EE_STREAMED_PLAINTEXT_CEILING);
             }),
-            ("default at the one-shot boundary", |b| {
-                b.default_max_bytes = E2EE_ONE_SHOT_PLAINTEXT_BOUNDARY
+            ("default one byte above the one-shot boundary", |b| {
+                b.default_max_bytes = E2EE_ONE_SHOT_PLAINTEXT_BOUNDARY + 1
+            }),
+            ("a store expiry of a year", |b| {
+                b.store_multipart_expiry_hours = 8760
+            }),
+            ("both retentions at a year", |b| {
+                b.default_retention_hours = 8760;
+                b.developer_retention_hours = 8760;
+            }),
+            ("the longest ttl under a year-long store expiry", |b| {
+                b.store_multipart_expiry_hours = 8760;
+                b.developer_session_ttl_hours = 8758;
             }),
             ("default equal to developer", |b| {
                 b.developer_max_bytes = 5_000_000_000;
@@ -9693,6 +9801,15 @@ mod e2ee_attachments_config_tests {
                 "default_max_bytes",
             ),
             ("[features.e2ee_attachments]\nenable = true\n", "enable"),
+            // A validator fault (not a load fault) names its key the same way
+            (
+                "[features.e2ee_attachments]\nenabled = true\ndefault_budget_bytes = 10000000000\n",
+                "default_budget_bytes",
+            ),
+            (
+                "[features.e2ee_attachments]\nenabled = true\ndeveloper_retention_hours = 9000\n",
+                "developer_retention_hours",
+            ),
         ] {
             let settings = build(&[EMBEDDED, toml], &[]);
             let block = &settings.features.e2ee_attachments;
@@ -9703,6 +9820,13 @@ mod e2ee_attachments_config_tests {
             assert!(
                 report.contains(&format!("features.e2ee_attachments.{key}")),
                 "{report}"
+            );
+            let faults = block.validate().expect_err(toml);
+            assert!(
+                faults
+                    .iter()
+                    .all(|fault| fault.starts_with(&format!("features.e2ee_attachments.{key}"))),
+                "{faults:?}"
             );
         }
 

@@ -4270,19 +4270,26 @@ async fn extend_refused_after_idle() {
         let stored = state_of(&db, CHANNEL, &row.id).await;
         assert_eq!(stored.state, ProtectedBlobState::Reserved);
         assert_eq!(until_ms(&stored), Some(millis(&moved)));
+        // (Extended past `now`: an extension to `now` itself is refused,
+        // `extend_refuses_a_deadline_not_after_now`)
+        let last = plus_ms(moved, window);
         assert!(db
-            .extend_protected_blob_reservation(&row.id, at_us(10_000 + window, 999), moved)
+            .extend_protected_blob_reservation(&row.id, at_us(10_000 + window, 999), last)
             .await
             .unwrap());
+        assert_eq!(
+            until_ms(&state_of(&db, CHANNEL, &row.id).await),
+            Some(millis(&last))
+        );
         assert_eq!(reserved_bytes(&db, CHANNEL).await, 10);
 
         // Once the idle pass took it, nothing extends it
         assert!(db
-            .mark_idle_protected_reservation(&row.id, plus_ms(moved, 1), DAY)
+            .mark_idle_protected_reservation(&row.id, plus_ms(last, 1), DAY)
             .await
             .unwrap());
         assert!(!db
-            .extend_protected_blob_reservation(&row.id, t, plus_ms(moved, window))
+            .extend_protected_blob_reservation(&row.id, t, plus_ms(last, window))
             .await
             .unwrap());
         let gone = state_of(&db, CHANNEL, &row.id).await;
@@ -4291,7 +4298,7 @@ async fn extend_refused_after_idle() {
             gone.deleted_reason,
             Some(ProtectedBlobDeletedReason::Orphan)
         );
-        assert_eq!(until_ms(&gone), Some(millis(&moved)));
+        assert_eq!(until_ms(&gone), Some(millis(&last)));
 
         let done = reserve_chunked(&db, 10, later(7_200)).await;
         db.mark_protected_blob_uploaded(&done.id).await.unwrap();
@@ -4315,6 +4322,46 @@ async fn extend_refused_after_idle() {
             until_ms(&state_of(&db, CHANNEL, &held.id).await),
             until_ms(&held)
         );
+    });
+}
+
+/// An extension to a deadline at or before `now` (whole milliseconds) is
+/// `false` and changes nothing, even on a live row that a later deadline
+/// extends
+#[tokio::test]
+async fn extend_refuses_a_deadline_not_after_now() {
+    database_test!(|db| async move {
+        let t = at_ms(10_000);
+        let window = 7_200_000;
+        let row = reserve_chunked(&db, 10, plus_ms(t, window)).await;
+
+        for until in [t, plus_ms(t, -1), at_us(10_000, 999), at_ms(0)] {
+            assert!(
+                !db.extend_protected_blob_reservation(&row.id, t, until)
+                    .await
+                    .unwrap(),
+                "{until:?}"
+            );
+            let stored = state_of(&db, CHANNEL, &row.id).await;
+            assert_eq!(stored.state, ProtectedBlobState::Reserved);
+            assert_eq!(until_ms(&stored), Some(millis(&plus_ms(t, window))));
+        }
+        // Below the stored precision `now` is the same millisecond as `t`
+        assert!(!db
+            .extend_protected_blob_reservation(&row.id, at_us(10_000, 999), t)
+            .await
+            .unwrap());
+
+        // Control: one millisecond later is a real deadline and is taken
+        assert!(db
+            .extend_protected_blob_reservation(&row.id, t, plus_ms(t, 1))
+            .await
+            .unwrap());
+        assert_eq!(
+            until_ms(&state_of(&db, CHANNEL, &row.id).await),
+            Some(millis(&plus_ms(t, 1)))
+        );
+        assert_eq!(reserved_bytes(&db, CHANNEL).await, 10);
     });
 }
 
@@ -5050,6 +5097,52 @@ fn release_key_is_length_prefixed_and_expiry_is_day_end_plus_two() {
     for day in [0, 2026_13_01, 2026_11_00, 2026_11_32] {
         assert!(release_expires_at(day).is_err(), "{day}");
     }
+}
+
+/// The shared UTC day: the last millisecond before a UTC midnight is the
+/// old day and the midnight itself the new one, across a month, a year
+/// and a leap day, and every day it gives is one the counters accept
+#[test]
+fn release_day_is_the_utc_day_across_midnight() {
+    use super::ops::release_expires_at;
+    use crate::release_day;
+
+    let at = |ms: i64| {
+        Timestamp::UNIX_EPOCH
+            .checked_add(Duration::milliseconds(ms))
+            .unwrap()
+    };
+    const DAY_MS: i64 = 86_400_000;
+
+    // (UTC midnight in unix ms, the day before it, the day from it)
+    for (midnight, before, from) in [
+        (0_i64, None, 1970_01_01),
+        (1_795_824_000_000, Some(2026_11_27), 2026_11_28),
+        (1_796_083_200_000, Some(2026_11_30), 2026_12_01),
+        (1_767_225_600_000, Some(2025_12_31), 2026_01_01),
+        (1_709_164_800_000, Some(2024_02_28), 2024_02_29),
+        (1_709_251_200_000, Some(2024_02_29), 2024_03_01),
+    ] {
+        if let Some(before) = before {
+            assert_eq!(release_day(&at(midnight - 1)), before, "{midnight} - 1");
+        }
+        assert_eq!(release_day(&at(midnight)), from, "{midnight}");
+        assert_eq!(release_day(&at(midnight + DAY_MS - 1)), from, "{midnight}");
+
+        // The counter of that day expires three midnights on
+        assert_eq!(
+            millis(&release_expires_at(from).unwrap()),
+            midnight + 3 * DAY_MS,
+            "{from}"
+        );
+    }
+
+    // Sub-millisecond time before a midnight is still the old day
+    let just_before = at(1_795_824_000_000 - 1)
+        .checked_add(Duration::microseconds(999))
+        .unwrap();
+    assert_eq!(release_day(&just_before), 2026_11_27);
+    assert!(release_day(&Timestamp::now_utc()) >= 2026_01_01);
 }
 
 /// Mongo explain: the idle listing, first page and later ones, is served in

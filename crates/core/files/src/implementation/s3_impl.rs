@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::io::Write;
 
 use anyhow::Context;
@@ -55,14 +56,16 @@ type UploadMarker = (Option<String>, Option<String>);
 /// truncated page and only fills `NextUploadIdMarker` (seen 2026-12-11), so
 /// the key marker then falls back to the last key listed, which is what S3
 /// defines `NextKeyMarker` to be. Fails on a truncated page with no marker,
-/// or a marker equal to the one just sent.
+/// or a marker already in `seen` (every marker this listing has followed,
+/// so a cycle of any length fails, not only an immediate repeat). A marker
+/// it returns is added to `seen`.
 fn next_upload_marker(
     bucket_id: &str,
     is_truncated: Option<bool>,
     next_key_marker: Option<&str>,
     next_upload_id_marker: Option<&str>,
     last_listed_key: Option<&str>,
-    sent_marker: Option<&UploadMarker>,
+    seen: &mut HashSet<UploadMarker>,
 ) -> anyhow::Result<Option<UploadMarker>> {
     let present = |value: Option<&str>| value.filter(|value| !value.is_empty()).map(str::to_owned);
 
@@ -83,10 +86,12 @@ fn next_upload_marker(
         (Some(true), None) => anyhow::bail!(
             "failed to list multipart uploads in {bucket_id}: truncated page with no marker"
         ),
-        (_, Some(next)) if sent_marker == Some(&next) => {
-            anyhow::bail!("failed to list multipart uploads in {bucket_id}: marker repeated")
+        (_, Some(next)) => {
+            if !seen.insert(next.clone()) {
+                anyhow::bail!("failed to list multipart uploads in {bucket_id}: marker repeated")
+            }
+            Ok(Some(next))
         }
-        (_, Some(next)) => Ok(Some(next)),
     }
 }
 
@@ -375,7 +380,9 @@ impl<ER: EncryptionRepository> S3Storage<ER> {
     ///
     /// Fails rather than loops when an endpoint repeats a marker or exceeds
     /// [`MAX_LIST_PAGES`], and fails if the store hands back an upload whose
-    /// key is not under `prefix`. An empty `prefix` lists the whole bucket.
+    /// key is not under `prefix`. Refuses, before any request, a `prefix`
+    /// that does not start with [`crate::MULTIPART_LISTING_PREFIX`] (an
+    /// empty one included).
     ///
     /// MinIO matches `prefix` against whole keys only (seen 2026-12-11 on the
     /// dev store): a directory-style prefix lists nothing there, while R2 and
@@ -397,12 +404,18 @@ impl<ER: EncryptionRepository> S3Storage<ER> {
         prefix: &str,
         page_size: Option<i32>,
     ) -> anyhow::Result<Vec<crate::S3MultipartUpload>> {
+        anyhow::ensure!(
+            crate::multipart_listing_prefix_allowed(prefix),
+            "refused to list multipart uploads in {bucket_id}: {prefix:?} is not under {}",
+            crate::MULTIPART_LISTING_PREFIX
+        );
+
         let mut uploads = Vec::new();
         let mut marker: Option<UploadMarker> = None;
+        let mut seen: HashSet<UploadMarker> = HashSet::new();
 
         for _ in 0..MAX_LIST_PAGES {
-            let sent_marker = marker.take();
-            let (key_marker, upload_id_marker) = sent_marker.clone().unwrap_or_default();
+            let (key_marker, upload_id_marker) = marker.take().unwrap_or_default();
             let page = self
                 .client
                 .list_multipart_uploads()
@@ -441,7 +454,7 @@ impl<ER: EncryptionRepository> S3Storage<ER> {
                 page.next_key_marker(),
                 page.next_upload_id_marker(),
                 last_key,
-                sent_marker.as_ref(),
+                &mut seen,
             )? {
                 None => return Ok(uploads),
                 Some(next) => marker = Some(next),
@@ -681,48 +694,75 @@ mod tests {
         (Some(key.to_owned()), Some(upload_id.to_owned()))
     }
 
+    fn none_seen() -> HashSet<UploadMarker> {
+        HashSet::new()
+    }
+
     #[test]
     fn untruncated_page_ends_the_listing() {
-        let next = next_upload_marker("b", Some(false), Some("k"), Some("u"), Some("k"), None);
+        let next = next_upload_marker(
+            "b",
+            Some(false),
+            Some("k"),
+            Some("u"),
+            Some("k"),
+            &mut none_seen(),
+        );
         assert_eq!(next.unwrap(), None);
 
-        let next = next_upload_marker("b", None, None, None, Some("k"), None);
+        let next = next_upload_marker("b", None, None, None, Some("k"), &mut none_seen());
         assert_eq!(next.unwrap(), None);
     }
 
     #[test]
     fn truncated_page_follows_both_markers() {
-        let next = next_upload_marker("b", Some(true), Some("k"), Some("u"), Some("j"), None);
+        let mut seen = none_seen();
+        let next = next_upload_marker("b", Some(true), Some("k"), Some("u"), Some("j"), &mut seen);
         assert_eq!(next.unwrap(), Some(marker("k", "u")));
+        assert_eq!(seen, HashSet::from([marker("k", "u")]));
     }
 
     #[test]
     fn empty_next_key_marker_falls_back_to_the_last_key() {
         // MinIO's truncated page: NextKeyMarker empty, NextUploadIdMarker set
-        let next = next_upload_marker("b", Some(true), Some(""), Some("u"), Some("k"), None);
+        let next = next_upload_marker(
+            "b",
+            Some(true),
+            Some(""),
+            Some("u"),
+            Some("k"),
+            &mut none_seen(),
+        );
         assert_eq!(next.unwrap(), Some(marker("k", "u")));
     }
 
     #[test]
     fn truncated_page_with_no_marker_fails() {
-        let next = next_upload_marker("b", Some(true), Some(""), Some(""), Some("k"), None);
+        let next = next_upload_marker(
+            "b",
+            Some(true),
+            Some(""),
+            Some(""),
+            Some("k"),
+            &mut none_seen(),
+        );
         assert!(next.is_err());
 
-        let next = next_upload_marker("b", Some(true), None, None, None, None);
+        let next = next_upload_marker("b", Some(true), None, None, None, &mut none_seen());
         assert!(next.is_err());
     }
 
     #[test]
     fn repeated_marker_fails() {
-        let sent = marker("k", "u");
-        let after = |is_truncated, upload_id| {
+        let mut seen = HashSet::from([marker("k", "u")]);
+        let mut after = |is_truncated, upload_id| {
             next_upload_marker(
                 "b",
                 Some(is_truncated),
                 Some("k"),
                 Some(upload_id),
                 Some("k"),
-                Some(&sent),
+                &mut seen,
             )
         };
 
@@ -733,5 +773,26 @@ mod tests {
 
         // A moved upload id marker is progress
         assert_eq!(after(true, "v").unwrap(), Some(marker("k", "v")));
+    }
+
+    /// A store that cycles A, B, A never repeats the marker it was just
+    /// sent, so only a set of every marker followed catches it
+    #[test]
+    fn marker_cycle_fails() {
+        let mut seen = none_seen();
+        let mut page = |upload_id| {
+            next_upload_marker(
+                "b",
+                Some(true),
+                Some("k"),
+                Some(upload_id),
+                Some("k"),
+                &mut seen,
+            )
+        };
+
+        assert_eq!(page("a").unwrap(), Some(marker("k", "a")));
+        assert_eq!(page("b").unwrap(), Some(marker("k", "b")));
+        assert!(page("a").is_err(), "A, B, A is a loop");
     }
 }

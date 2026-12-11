@@ -100,6 +100,13 @@ pub async fn seat_holder_lacks_access(
 /// `Ok(false)`, as `live_access` answers `NotFound` for it. Any other read
 /// error is `Err`: the caller keeps the reservation and tries again on its
 /// next pass.
+///
+/// Every read here is one of the explicit ones below. The permission step
+/// ([`seat_holder_lacks_access`], which returns a bare `bool` and so could
+/// not report a read error) is handed the user, membership, channel and
+/// server it needs, matched to each other, so it reads nothing from the
+/// store: a failed read can never surface there as "lacks access" and
+/// release a live upload (pinned by `keeps_access_permission_step_reads_nothing`).
 pub async fn chunked_uploader_keeps_access(
     db: &Database,
     blob: &ProtectedChannelBlob,
@@ -1451,6 +1458,51 @@ mod tests {
             assert!(
                 !keeps(CHANNEL, USER_A, device_of(USER_A)).await,
                 "no membership"
+            );
+        });
+    }
+
+    /// The access arm's permission step runs on the rows
+    /// `chunked_uploader_keeps_access` already read and reads nothing more:
+    /// on an EMPTY store, where any read would answer `NotFound` (which the
+    /// permission query takes as "no membership" or "no server", so "lacks
+    /// access"), a member who may view the channel keeps access. So a read
+    /// failure can only come from the function's own reads, which are `Err`
+    /// (keep), never from this `bool`. No driver has a seam that fails a
+    /// read on demand, so the empty store stands in for one.
+    #[tokio::test]
+    async fn keeps_access_permission_step_reads_nothing() {
+        database_test!(|db| async move {
+            let (server, open, hidden) = (
+                server(),
+                channel(CHANNEL_2, SERVER, false),
+                channel(CHANNEL, SERVER, true),
+            );
+            for (who, member, of) in [
+                ("a plain member", member(SERVER, USER_C, &[]), &open),
+                (
+                    "a plain member, hidden channel",
+                    member(SERVER, USER_C, &[]),
+                    &hidden,
+                ),
+                (
+                    "the owner, denied View",
+                    member(SERVER, USER_A, &[ROLE_BLIND]),
+                    &open,
+                ),
+            ] {
+                let user = user(&member.id.user);
+                assert!(
+                    !seat_holder_lacks_access(&db, Some(&user), Some(&member), of, &server).await,
+                    "{who}"
+                );
+            }
+
+            // Control: the same step on a row it does deny still denies
+            let blind = member(SERVER, USER_D, &[ROLE_BLIND]);
+            assert!(
+                seat_holder_lacks_access(&db, Some(&user(USER_D)), Some(&blind), &open, &server)
+                    .await
             );
         });
     }

@@ -8641,6 +8641,38 @@ mod tests {
         }
     }
 
+    /// The same parity, proven on a real database: a fresh database built by
+    /// init.rs (`create_database`, which never runs the migrations) carries
+    /// the schema revision 88 builds, so a drift in what init.rs calls, or
+    /// in a helper's spec, fails here and not only in the source.
+    #[tokio::test]
+    async fn init_creates_the_revision_88_schema() {
+        // Named by hand for the same 63-character reason as above.
+        let db = crate::DatabaseInfo::Test("migration_init_rev88_chunked".to_string())
+            .connect()
+            .await
+            .expect("Database connection failed.");
+        db.drop_database().await;
+        let guard = crate::test_teardown::TestDatabaseGuard::arm(&db).await;
+
+        {
+            #[allow(irrefutable_let_patterns)]
+            let Database::MongoDb(mongo) = db.clone() else {
+                // Indexes exist only on MongoDB.
+                db.drop_database().await;
+                guard.disarm();
+                return;
+            };
+
+            super::super::init::create_database(&mongo).await;
+            assert_has_the_revision_88_schema(&mongo).await;
+            assert_has_the_s3_schema(&mongo).await;
+        }
+
+        db.drop_database().await;
+        guard.disarm();
+    }
+
     /// A same-named blob index with another spec makes revision 83 panic
     /// from its index step, so the revision is never advanced over an index
     /// that is not the S3 one.

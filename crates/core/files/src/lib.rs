@@ -139,7 +139,21 @@ pub struct S3MultipartUpload {
     pub initiated_unix: Option<i64>,
 }
 
+/// Every prefix a multipart listing may take starts with this: the E2EE
+/// keys (`e2ee_chunked/`, `e2ee_pc/`). An empty prefix (the whole bucket)
+/// and the plaintext `chunked/` prefix are refused, so no caller can list
+/// (and then sweep) the live plaintext uploads
+pub const MULTIPART_LISTING_PREFIX: &str = "e2ee_";
+
+/// Whether a multipart listing may run under `prefix`
+pub fn multipart_listing_prefix_allowed(prefix: &str) -> bool {
+    prefix.starts_with(MULTIPART_LISTING_PREFIX)
+}
+
 /// List every in-progress multipart upload under a key prefix
+///
+/// Refuses, with `InvalidOperation` and before any request, a prefix that
+/// does not start with [`MULTIPART_LISTING_PREFIX`] (an empty one too).
 ///
 /// MinIO matches `prefix` against whole keys only, so on the dev store a
 /// directory-style prefix such as `e2ee_chunked/` lists nothing. R2 and S3
@@ -148,6 +162,9 @@ pub async fn list_multipart_uploads_in_s3(
     bucket_id: &str,
     prefix: &str,
 ) -> Result<Vec<S3MultipartUpload>> {
+    if !multipart_listing_prefix_allowed(prefix) {
+        return Err(create_error!(InvalidOperation));
+    }
     report_internal_error!(
         storage()
             .await
@@ -1101,7 +1118,8 @@ mod multipart_listing_tests {
         ensure_bucket().await;
 
         let opened = Opened::default();
-        let root = format!("files-tests/{}", uuid::Uuid::new_v4());
+        // Under `e2ee_`, so the listings go through the public guard
+        let root = format!("e2ee_files-tests/{}", uuid::Uuid::new_v4());
         let outcome = tokio::spawn(test(opened.clone(), root)).await;
 
         let all = opened.all();
@@ -1136,6 +1154,39 @@ mod multipart_listing_tests {
             .duration_since(UNIX_EPOCH)
             .expect("clock")
             .as_secs() as i64
+    }
+
+    /// No store needed: the guard answers before any request. The bucket
+    /// is one the store would never list, so a guard that let a prefix
+    /// through would fail here on the request instead of passing
+    #[test]
+    fn listing_refuses_any_prefix_outside_e2ee() {
+        for refused in [
+            "",
+            "chunked/",
+            "chunked/e2ee_x",
+            "e2ee",
+            "E2EE_chunked/",
+            "/e2ee_pc/",
+        ] {
+            assert!(!multipart_listing_prefix_allowed(refused), "{refused:?}");
+            let listed = futures::executor::block_on(list_multipart_uploads_in_s3(
+                "no-such-bucket-guard-test",
+                refused,
+            ));
+            let error = listed.expect_err(refused);
+            assert!(
+                matches!(error.error_type, revolt_result::ErrorType::InvalidOperation),
+                "{refused:?}: {error:?}"
+            );
+        }
+        for allowed in [
+            "e2ee_chunked/",
+            "e2ee_pc/",
+            "e2ee_chunked/01ARZ3NDEKTSV4RRFFQ69G5FAV",
+        ] {
+            assert!(multipart_listing_prefix_allowed(allowed), "{allowed:?}");
+        }
     }
 
     #[tokio::test]

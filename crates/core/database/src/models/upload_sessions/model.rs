@@ -222,6 +222,16 @@ impl UploadSession {
     /// `s3_upload_id` is empty until the caller has created the multipart
     /// upload at that path and sets it, before the insert. `ttl` is the
     /// uploader's tier TTL.
+    ///
+    /// Never panics on the clock: `expires_at` is a checked add, and a TTL
+    /// that would overflow the timestamp range (or is negative) yields a
+    /// session that is already expired, so every route refuses it and the
+    /// reaper collects it (fail closed). The config caps every TTL at 8760
+    /// hours, so a live caller never reaches that branch.
+    ///
+    /// # Panics
+    /// On `UploadSessionKind::Attachment`, in every build: a plaintext
+    /// session opened here would skip the server-side encryption
     pub fn new_e2ee(
         uploader_id: String,
         kind: UploadSessionKind,
@@ -230,13 +240,20 @@ impl UploadSession {
         bucket_id: String,
         ttl: Duration,
     ) -> UploadSession {
-        debug_assert!(kind != UploadSessionKind::Attachment);
+        assert!(
+            kind != UploadSessionKind::Attachment,
+            "new_e2ee never opens an Attachment session"
+        );
         let id = ulid::Ulid::new().to_string();
         let tag = match kind {
             UploadSessionKind::ProtectedChannel { .. } => "protected",
             _ => "e2ee",
         };
         let now = Timestamp::now_utc();
+        let expires_at = match now.checked_add(ttl) {
+            Some(expires_at) if expires_at >= now => expires_at,
+            _ => now,
+        };
         UploadSession {
             path: Self::path_for(&kind, &id),
             id,
@@ -258,7 +275,7 @@ impl UploadSession {
             composite_hash: None,
             file_id: None,
             created_at: now,
-            expires_at: now + ttl,
+            expires_at,
         }
     }
 
@@ -373,5 +390,57 @@ impl UploadSession {
             self.state,
             UploadSessionState::Pending | UploadSessionState::Completing
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use iso8601_timestamp::Duration;
+
+    use super::{UploadSession, UploadSessionKind, UploadSessionState};
+
+    fn dm_kind() -> UploadSessionKind {
+        UploadSessionKind::E2ee {
+            sender_device_id: "device".to_owned(),
+            recipients: Vec::new(),
+        }
+    }
+
+    fn open(ttl: Duration) -> UploadSession {
+        UploadSession::new_e2ee(
+            "user".to_owned(),
+            dm_kind(),
+            100_000_000,
+            33_554_432,
+            "attachments".to_owned(),
+            ttl,
+        )
+    }
+
+    #[test]
+    fn new_e2ee_ttl_overflow_is_expired_not_a_panic() {
+        // A normal TTL lands exactly ttl after creation
+        let session = open(Duration::hours(48));
+        assert_eq!(session.expires_at, session.created_at + Duration::hours(48));
+        assert_eq!(session.state, UploadSessionState::Pending);
+
+        // Past the timestamp range, or negative: already expired, no panic
+        for ttl in [Duration::MAX, Duration::MIN, Duration::hours(-1)] {
+            let session = open(ttl);
+            assert_eq!(session.expires_at, session.created_at, "{ttl:?}");
+        }
+    }
+
+    #[test]
+    #[should_panic(expected = "new_e2ee never opens an Attachment session")]
+    fn new_e2ee_refuses_attachment_kind_in_every_build() {
+        UploadSession::new_e2ee(
+            "user".to_owned(),
+            UploadSessionKind::Attachment,
+            100_000_000,
+            33_554_432,
+            "attachments".to_owned(),
+            Duration::hours(48),
+        );
     }
 }

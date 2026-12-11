@@ -18,8 +18,8 @@ use crate::{
 
 use super::{
     check_egress, check_quota, check_reservable, check_share_pct, claim_ids, egress_fits,
-    egress_fits_after, is_chunked_reservation, is_claimable, is_corrupt, is_extendable_at,
-    is_idle_at, live_totals, log_recount_healed, recount_window, release_charges,
+    egress_fits_after, extends_past_now, is_chunked_reservation, is_claimable, is_corrupt,
+    is_extendable_at, is_idle_at, live_totals, log_recount_healed, recount_window, release_charges,
     release_expires_at, releases, single_delete_verdict, timestamp_millis, uploader_list,
     AbstractProtectedChannelBlobs, ProtectedRecount, Release, UploaderSum, RECOUNT_ATTEMPTS,
 };
@@ -716,6 +716,9 @@ impl AbstractProtectedChannelBlobs for ReferenceDb {
         now: Timestamp,
         until: Timestamp,
     ) -> Result<bool> {
+        if !extends_past_now(&now, &until) {
+            return Ok(false);
+        }
         // Every chunked release holds this lock for its whole run, so the
         // check and the write cannot straddle one
         let mut blobs = self.protected_channel_blobs.lock().await;
