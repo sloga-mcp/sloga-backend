@@ -355,15 +355,31 @@ auto_derived!(
         pub uploader_user_id: String,
         /// Uploading device (the session's device-bound identity)
         pub uploader_device_id: String,
-        /// Ciphertext size in bytes
-        pub size: isize,
+        /// Ciphertext size in bytes. Stored as a BSON Int64; a row written
+        /// while this was an `isize` reads back unchanged on 64-bit hosts.
+        pub size: i64,
         /// S3 bucket holding the ciphertext
         pub bucket_id: String,
-        /// At-rest encryption nonce from the S3 upload layer
+        /// At-rest encryption nonce from the S3 upload layer. Empty for a
+        /// chunked blob, which is stored raw; never branch on it, branch
+        /// on `chunked`.
         pub iv: String,
         /// Id of the server file key the at-rest layer used; absent = "legacy"
         #[serde(skip_serializing_if = "Option::is_none", default)]
         pub key_id: Option<String>,
+        /// Object key, frozen when the blob is minted. Absent on one-shot
+        /// blobs, which live at `s3_path(id)`. Every storage access goes
+        /// through `object_path()`.
+        #[serde(skip_serializing_if = "Option::is_none", default)]
+        pub path: Option<String>,
+        /// Assembled from a chunked upload session (Phase 4). Its id is the
+        /// session id and its `path` the session's.
+        #[serde(default)]
+        pub chunked: bool,
+        /// When a chunked blob expires, stamped at complete. Absent on
+        /// one-shot blobs, which keep the size-tiered sweep.
+        #[serde(skip_serializing_if = "Option::is_none", default)]
+        pub expires_at: Option<Timestamp>,
         /// Devices that may fetch this blob, with per-device fetch tracking
         pub recipients: Vec<E2EEBlobRecipient>,
     }
@@ -371,9 +387,16 @@ auto_derived!(
 
 impl E2EEBlob {
     /// S3 object path for a blob id (prefixed so blob objects can never
-    /// collide with content-hash file paths in the same bucket)
+    /// collide with content-hash file paths in the same bucket). Only the
+    /// one-shot upload and the `object_path` fallback use it.
     pub fn s3_path(id: &str) -> String {
         format!("e2ee_{id}")
+    }
+
+    /// Where this blob's object is stored: the stored `path`, else the
+    /// legacy `e2ee_{id}`
+    pub fn object_path(&self) -> String {
+        self.path.clone().unwrap_or_else(|| Self::s3_path(&self.id))
     }
 
     /// Whether every declared recipient device has fetched this blob

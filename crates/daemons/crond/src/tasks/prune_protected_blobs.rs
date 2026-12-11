@@ -1380,6 +1380,7 @@ mod tests {
             message_id: None,
             deleted_reason,
             held: false,
+            reserved_until: None,
             created_at: minutes_ago(age),
             updated_at: minutes_ago(age),
         }

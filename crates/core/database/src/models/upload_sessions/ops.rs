@@ -20,7 +20,15 @@ pub trait AbstractUploadSessions: Sync + Send {
     /// Fetch a session by id, NotFound if it is gone.
     async fn fetch_upload_session(&self, id: &str) -> Result<UploadSession>;
 
-    /// How many non-terminal (`Pending`/`Completing`) sessions a user holds.
+    /// The session whose frozen `path` is exactly `path` (any kind, any
+    /// state), `None` if there is none. For the orphan-multipart sweep,
+    /// which owns an in-progress upload only through its session. Served
+    /// on Mongo by `upload_sessions_path` (the `<= 87` migration block).
+    async fn fetch_upload_session_by_path(&self, path: &str) -> Result<Option<UploadSession>>;
+
+    /// How many non-terminal (`Pending`/`Completing`) sessions a user holds,
+    /// of every kind: the per-user cap is one budget for the plaintext and
+    /// both E2EE kinds.
     async fn count_active_upload_sessions_for_user(&self, uploader_id: &str) -> Result<u64>;
 
     /// ATOMICALLY claim a part index for one in-flight PUT.
@@ -96,7 +104,10 @@ pub trait AbstractUploadSessions: Sync + Send {
 #[cfg(test)]
 mod tests {
     use super::AbstractUploadSessions;
-    use crate::{UploadPartRecord, UploadSession, UploadSessionState};
+    use crate::{
+        Database, E2EEBlobRecipient, UploadPartRecord, UploadSession, UploadSessionKind,
+        UploadSessionState,
+    };
     use iso8601_timestamp::{Duration, Timestamp};
 
     fn session(uploader_id: &str) -> UploadSession {
@@ -336,6 +347,379 @@ mod tests {
                 db.fetch_upload_session(&one.id).await,
                 Err(err) if matches!(err.error_type, revolt_result::ErrorType::NotFound)
             ));
+        });
+    }
+
+    // -----------------------------------------------------------------------
+    // Phase 4 slice 2: session kinds
+    // -----------------------------------------------------------------------
+
+    const CHANNEL: &str = "01PROTCHANNEL000000000000A";
+    const BLOB: &str = "01PROTBLOB0000000000000000";
+    const DEVICE: &str = "00000000000000000000000000000001";
+
+    fn e2ee_kind() -> UploadSessionKind {
+        UploadSessionKind::E2ee {
+            sender_device_id: DEVICE.to_string(),
+            recipients: vec![E2EEBlobRecipient {
+                user_id: "01BOB0000000000000000000000".to_string(),
+                device_id: "00000000000000000000000000000002".to_string(),
+                fetched: false,
+            }],
+        }
+    }
+
+    fn protected_kind() -> UploadSessionKind {
+        UploadSessionKind::ProtectedChannel {
+            channel_id: CHANNEL.to_string(),
+            server_id: "01PROTSERVER0000000000000A".to_string(),
+            blob_id: BLOB.to_string(),
+            sender_device_id: DEVICE.to_string(),
+        }
+    }
+
+    fn e2ee_session(uploader_id: &str, kind: UploadSessionKind) -> UploadSession {
+        let mut row = UploadSession::new_e2ee(
+            uploader_id.to_string(),
+            kind,
+            100,
+            40,
+            "revolt-uploads".to_string(),
+            Duration::hours(48),
+        );
+        row.s3_upload_id = format!("mpu-{}", row.id);
+        row
+    }
+
+    /// Store `row` as a build from before `kind` existed wrote it
+    async fn put_without_kind(db: &Database, row: &UploadSession) {
+        let mut value = serde_json::to_value(row).unwrap();
+        value.as_object_mut().unwrap().remove("kind");
+        match db {
+            Database::Reference(reference) => {
+                let old: UploadSession = serde_json::from_value(value).unwrap();
+                reference
+                    .upload_sessions
+                    .lock()
+                    .await
+                    .insert(old.id.clone(), old);
+            }
+            // The typed insert (Int64 timestamps, as every write stores
+            // them), then the field taken off the stored document
+            #[cfg(feature = "mongodb")]
+            Database::MongoDb(mongo) => {
+                mongo
+                    .col::<UploadSession>("upload_sessions")
+                    .insert_one(row)
+                    .await
+                    .unwrap();
+                let result = mongo
+                    .col::<bson::Document>("upload_sessions")
+                    .update_one(
+                        bson::doc! { "_id": &row.id },
+                        bson::doc! { "$unset": { "kind": "" } },
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(result.modified_count, 1);
+            }
+        }
+    }
+
+    /// A row written before `kind` existed reads as `Attachment` through
+    /// every read, and the sweep still sees it
+    #[tokio::test]
+    async fn kind_defaults_to_attachment_on_old_rows() {
+        database_test!(|db| async move {
+            let mut old = session("01USER000000000000000000000");
+            old.expires_at = Timestamp::UNIX_EPOCH;
+            put_without_kind(&db, &old).await;
+
+            let fetched = db.fetch_upload_session(&old.id).await.unwrap();
+            assert_eq!(fetched.kind, UploadSessionKind::Attachment);
+            assert_eq!(fetched.path, format!("chunked/{}", old.id));
+            assert!(!fetched.is_owned_by_device("01USER000000000000000000000", DEVICE));
+
+            let by_path = db
+                .fetch_upload_session_by_path(&old.path)
+                .await
+                .unwrap()
+                .expect("the old row by its path");
+            assert_eq!(by_path.kind, UploadSessionKind::Attachment);
+
+            let expired = db
+                .fetch_expired_upload_sessions(Timestamp::now_utc())
+                .await
+                .unwrap();
+            assert_eq!(expired.len(), 1);
+            assert_eq!(expired[0].kind, UploadSessionKind::Attachment);
+
+            // Serde names are the bare variant names
+            assert_eq!(UploadSessionKind::default(), UploadSessionKind::Attachment);
+            assert_eq!(
+                serde_json::to_value(UploadSessionKind::Attachment).unwrap(),
+                "Attachment"
+            );
+        });
+    }
+
+    /// All three kinds round-trip, in the stored shape the Mongo filters
+    /// assume: `Attachment` a string, the others a one-key document named
+    /// `as_variant_str()`
+    #[tokio::test]
+    async fn kind_round_trips_all_three() {
+        database_test!(|db| async move {
+            let user = "01USER000000000000000000000";
+            let rows = [
+                session(user),
+                e2ee_session(user, e2ee_kind()),
+                e2ee_session(user, protected_kind()),
+            ];
+            for row in &rows {
+                db.insert_upload_session(row).await.unwrap();
+            }
+            for row in &rows {
+                // Timestamps come back at stored precision; the rest exactly
+                let fetched = db.fetch_upload_session(&row.id).await.unwrap();
+                assert_eq!(fetched.kind, row.kind);
+                assert_eq!(fetched.path, row.path);
+                assert_eq!(fetched.tag, row.tag);
+                assert_eq!(fetched.s3_upload_id, row.s3_upload_id);
+                assert_eq!(fetched.uploader_id, row.uploader_id);
+
+                let value = serde_json::to_value(&row.kind).unwrap();
+                match &row.kind {
+                    UploadSessionKind::Attachment => {
+                        assert_eq!(value, row.kind.as_variant_str())
+                    }
+                    _ => {
+                        let object = value.as_object().unwrap();
+                        assert_eq!(object.len(), 1);
+                        assert!(object.contains_key(row.kind.as_variant_str()));
+                    }
+                }
+
+                #[cfg(feature = "mongodb")]
+                if let Database::MongoDb(mongo) = &db {
+                    let stored = mongo
+                        .col::<bson::Document>("upload_sessions")
+                        .find_one(bson::doc! { "_id": &row.id })
+                        .await
+                        .unwrap()
+                        .unwrap();
+                    match &row.kind {
+                        UploadSessionKind::Attachment => {
+                            assert_eq!(stored.get_str("kind").unwrap(), "Attachment")
+                        }
+                        kind => assert!(stored
+                            .get_document("kind")
+                            .unwrap()
+                            .contains_key(kind.as_variant_str())),
+                    }
+                    // The documented plaintext filter selects exactly the
+                    // Attachment row
+                    let plaintext = mongo
+                        .col::<bson::Document>("upload_sessions")
+                        .count_documents(bson::doc! {
+                            "_id": &row.id,
+                            "$or": [
+                                { "kind": { "$exists": false } },
+                                { "kind": "Attachment" }
+                            ]
+                        })
+                        .await
+                        .unwrap();
+                    assert_eq!(
+                        plaintext == 1,
+                        row.kind == UploadSessionKind::Attachment,
+                        "{:?}",
+                        row.kind
+                    );
+                }
+            }
+        });
+    }
+
+    /// `new_e2ee` freezes the path its kind names, takes the tier TTL and
+    /// carries none of the plaintext pipeline's fields; ownership needs the
+    /// uploader AND the kind's device
+    #[tokio::test]
+    async fn new_e2ee_freezes_path_per_kind() {
+        database_test!(|db| async move {
+            let user = "01USER000000000000000000000";
+            let dm = UploadSession::new_e2ee(
+                user.to_string(),
+                e2ee_kind(),
+                5_000_076_316,
+                33_554_432,
+                "revolt-uploads".to_string(),
+                Duration::hours(144),
+            );
+            assert_eq!(dm.path, format!("e2ee_chunked/{}", dm.id));
+            assert!(dm.path.starts_with(crate::E2EE_CHUNKED_PREFIX));
+            assert_eq!(dm.path, UploadSession::path_for(&dm.kind, &dm.id));
+            assert_eq!(dm.tag, "e2ee");
+            assert_eq!(
+                dm.expires_at.duration_since(dm.created_at),
+                Duration::hours(144)
+            );
+
+            let pc = UploadSession::new_e2ee(
+                user.to_string(),
+                protected_kind(),
+                5_000_076_316,
+                33_554_432,
+                "revolt-uploads".to_string(),
+                Duration::hours(48),
+            );
+            assert_eq!(pc.path, format!("e2ee_pc/{CHANNEL}/{BLOB}"));
+            assert_eq!(
+                pc.path,
+                crate::ProtectedChannelBlob::object_path(CHANNEL, BLOB)
+            );
+            assert_eq!(pc.tag, "protected");
+            assert_eq!(
+                pc.expires_at.duration_since(pc.created_at),
+                Duration::hours(48)
+            );
+
+            assert_eq!(
+                UploadSession::path_for(&UploadSessionKind::Attachment, "X"),
+                "chunked/X"
+            );
+
+            for row in [&dm, &pc] {
+                assert_eq!(row.state, UploadSessionState::Pending);
+                assert_eq!(row.filename, "");
+                assert_eq!(row.declared_content_type, "");
+                assert_eq!(row.nonce_prefix, "");
+                assert_eq!(row.head_b64, "");
+                assert_eq!(row.key_id, None);
+                assert_eq!(row.s3_upload_id, "");
+                assert_eq!(row.total_parts(), 150);
+
+                assert!(row.is_owned_by_device(user, DEVICE));
+                assert!(!row.is_owned_by_device(user, "00000000000000000000000000000002"));
+                assert!(!row.is_owned_by_device("01OTHER00000000000000000000", DEVICE));
+            }
+
+            // The path is stored as frozen and never re-derived on read
+            let mut stored = pc.clone();
+            stored.s3_upload_id = "mpu".to_string();
+            db.insert_upload_session(&stored).await.unwrap();
+            let fetched = db.fetch_upload_session(&stored.id).await.unwrap();
+            assert_eq!(fetched.path, pc.path);
+            assert_eq!(fetched.kind, pc.kind);
+
+            // The plaintext constructor is unchanged
+            let plain = session(user);
+            assert_eq!(plain.kind, UploadSessionKind::Attachment);
+            assert_eq!(plain.path, format!("chunked/{}", plain.id));
+            assert_eq!(plain.tag, "attachments");
+            assert!(!plain.is_owned_by_device(user, DEVICE));
+        });
+    }
+
+    /// The open-session cap counts every kind together
+    #[tokio::test]
+    async fn active_count_shared_across_kinds() {
+        database_test!(|db| async move {
+            let user = "01USER000000000000000000000";
+            let plain = session(user);
+            let dm = e2ee_session(user, e2ee_kind());
+            let pc = e2ee_session(user, protected_kind());
+            for row in [&plain, &dm, &pc] {
+                db.insert_upload_session(row).await.unwrap();
+            }
+            db.insert_upload_session(&e2ee_session("01OTHER00000000000000000000", e2ee_kind()))
+                .await
+                .unwrap();
+            assert_eq!(
+                db.count_active_upload_sessions_for_user(user)
+                    .await
+                    .unwrap(),
+                3
+            );
+
+            // Completing still counts; terminal states of any kind do not
+            db.begin_upload_session_complete(&dm.id, &dm.id)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                db.count_active_upload_sessions_for_user(user)
+                    .await
+                    .unwrap(),
+                3
+            );
+            assert!(db.set_upload_session_aborted(&pc.id).await.unwrap());
+            db.set_upload_session_completed(&dm.id, &dm.id)
+                .await
+                .unwrap();
+            assert_eq!(
+                db.count_active_upload_sessions_for_user(user)
+                    .await
+                    .unwrap(),
+                1
+            );
+        });
+    }
+
+    /// The lookup by path is an exact match: no prefix, no extension, no
+    /// other kind's path for the same id
+    #[tokio::test]
+    async fn fetch_by_path_exact_only() {
+        database_test!(|db| async move {
+            let user = "01USER000000000000000000000";
+            let plain = session(user);
+            let dm = e2ee_session(user, e2ee_kind());
+            let pc = e2ee_session(user, protected_kind());
+            for row in [&plain, &dm, &pc] {
+                db.insert_upload_session(row).await.unwrap();
+            }
+
+            for row in [&plain, &dm, &pc] {
+                let found = db
+                    .fetch_upload_session_by_path(&row.path)
+                    .await
+                    .unwrap()
+                    .expect("the session at its path");
+                assert_eq!(found.id, row.id);
+                assert_eq!(found.s3_upload_id, row.s3_upload_id);
+            }
+
+            for miss in [
+                String::new(),
+                "e2ee_chunked/".to_string(),
+                "e2ee_pc/".to_string(),
+                "chunked/".to_string(),
+                dm.path[..dm.path.len() - 1].to_string(),
+                format!("{}X", dm.path),
+                format!("{}/", pc.path),
+                format!("chunked/{}", dm.id),
+                format!("e2ee_chunked/{}", plain.id),
+                dm.path.to_lowercase(),
+                dm.id.clone(),
+                ".*".to_string(),
+            ] {
+                assert!(
+                    db.fetch_upload_session_by_path(&miss)
+                        .await
+                        .unwrap()
+                        .is_none(),
+                    "{miss:?}"
+                );
+            }
+
+            // Any state: an aborted session still owns its path
+            assert!(db.set_upload_session_aborted(&dm.id).await.unwrap());
+            assert_eq!(
+                db.fetch_upload_session_by_path(&dm.path)
+                    .await
+                    .unwrap()
+                    .map(|row| row.state),
+                Some(UploadSessionState::Aborted)
+            );
         });
     }
 }

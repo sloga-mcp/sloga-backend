@@ -240,10 +240,13 @@ pub async fn upload_blob(
         id: id.clone(),
         uploader_user_id: user.id,
         uploader_device_id,
-        size: buf.len() as isize,
+        size: buf.len() as i64,
         bucket_id,
         iv,
         key_id,
+        path: None,
+        chunked: false,
+        expires_at: None,
         recipients: recipients
             .into_iter()
             .map(|recipient| E2EEBlobRecipient {
@@ -609,10 +612,13 @@ mod tests {
             id: ulid::Ulid::new().to_string(),
             uploader_user_id: ALICE.to_string(),
             uploader_device_id: device(1),
-            size: CIPHERTEXT.len() as isize,
+            size: CIPHERTEXT.len() as i64,
             bucket_id: bucket_id.to_string(),
             iv: String::new(),
             key_id: None,
+            path: None,
+            chunked: false,
+            expires_at: None,
             recipients: recipients
                 .iter()
                 .map(|(user_id, n)| E2EEBlobRecipient {

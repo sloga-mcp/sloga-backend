@@ -715,6 +715,44 @@ only_enforced = true
 # delta AND crond.
 dm_mark = false
 
+# Chunked E2EE attachments (phase 4 slice 2): DM and Protected channel files
+# above the one-shot cap, uploaded in parts. Ships OFF: there is no live table
+# here, and every key below shows its code default. A bad value never stops a
+# service: the block loads as invalid, the feature stays off, and autumn's
+# startup log names the fault (developer ids are counted, never logged). Set it
+# in Revolt.overrides.toml under an explicit [features.e2ee_attachments]
+# header, identical on delta and autumn, or with
+# REVOLT__FEATURES__E2EE_ATTACHMENTS__<KEY> (double underscores; the ids as one
+# comma-separated string), then RESTART delta AND autumn.
+# A session TTL plus complete_grace_secs must end before the store aborts
+# incomplete multipart uploads. Production R2's whole-bucket rule is 7 days
+# (168 h). The dev MinIO aborts stale multipart uploads at 72 h, so a dev
+# override sets store_multipart_expiry_hours = 72 and
+# developer_session_ttl_hours = 70 or less; otherwise the validator turns the
+# feature off.
+# [features.e2ee_attachments]
+# enabled = false
+# default_max_bytes = 5_000_000_000
+# developer_max_bytes = 100_000_000_000
+# developer_user_ids = []
+# default_session_ttl_hours = 48
+# developer_session_ttl_hours = 144
+# default_retention_hours = 48
+# developer_retention_hours = 144
+# default_fanout_bytes = 200_000_000_000
+# developer_fanout_bytes = 2_000_000_000_000
+# default_budget_bytes = 10_000_152_632
+# developer_budget_bytes = 200_003_051_800
+# default_sender_egress_bytes_per_day = 200_000_000_000
+# developer_sender_egress_bytes_per_day = 2_000_000_000_000
+# recipient_egress_bytes_per_day = 50_000_000_000
+# e2ee_egress_bytes_per_day = 1_000_000_000_000
+# complete_budget_secs = 900
+# complete_grace_secs = 3600
+# idle_window_secs = 7200
+# min_upload_rate_bps = 1_000_000
+# store_multipart_expiry_hours = 168
+
 [features.passkeys]
 # Passkeys. Everything ships OFF, and a config without a key keeps that part
 # off. Prod sets these in Revolt.overrides.toml under an explicit

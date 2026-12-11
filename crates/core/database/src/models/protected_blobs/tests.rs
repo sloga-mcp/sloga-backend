@@ -86,6 +86,7 @@ fn blob_at(
         message_id: None,
         deleted_reason: None,
         held: false,
+        reserved_until: None,
         created_at: at,
         updated_at: at,
     }
@@ -4075,5 +4076,1047 @@ async fn the_egress_fit_check_answers_as_the_add_and_writes_nothing() {
             600
         );
         assert_eq!(egress_row(&db, CHANNEL, DAY).await.unwrap().0, 600);
+    });
+}
+
+// ---------------------------------------------------------------------------
+// Chunked reservations (Phase 4 slice 2). Times are whole milliseconds
+// (`at_ms`), the precision both drivers compare at.
+// ---------------------------------------------------------------------------
+
+const THIRD_CHANNEL: &str = "01PROTCHANNEL000000000000C";
+
+/// The ciphertext of a 5 GB upload, the default tier's largest
+const CIPHERTEXT_5GB: i64 = 5_000_076_316;
+
+/// A chunked reservation of `channel_id` by `user_id` on `DEVICE_1`, live
+/// until `until`
+fn chunked(channel_id: &str, user_id: &str, size: i64, until: Timestamp) -> ProtectedChannelBlob {
+    ProtectedChannelBlob {
+        chunked: true,
+        reserved_until: Some(until),
+        ..blob(channel_id, user_id, DEVICE_1, size)
+    }
+}
+
+/// Reserve a chunked row of `CHANNEL` by `USER_A`, live until `until`
+async fn reserve_chunked(db: &Database, size: i64, until: Timestamp) -> ProtectedChannelBlob {
+    let row = chunked(CHANNEL, USER_A, size, until);
+    db.insert_protected_blob_reserved(&row, LOTS, 100)
+        .await
+        .unwrap();
+    row
+}
+
+/// `at` moved by `ms` milliseconds
+fn plus_ms(at: Timestamp, ms: i64) -> Timestamp {
+    at.checked_add(Duration::milliseconds(ms)).unwrap()
+}
+
+fn chunked_ids(rows: &[ProtectedChannelBlob]) -> Vec<String> {
+    rows.iter().map(|row| row.id.clone()).collect()
+}
+
+async fn reserved_bytes(db: &Database, channel_id: &str) -> i64 {
+    db.fetch_protected_storage(channel_id)
+        .await
+        .unwrap()
+        .reserved
+}
+
+async fn released_on(db: &Database, channel_id: &str, user_id: &str, day: i32) -> i64 {
+    db.fetch_protected_upload_released_bytes(channel_id, user_id, day)
+        .await
+        .unwrap()
+}
+
+fn until_ms(row: &ProtectedChannelBlob) -> Option<i64> {
+    row.reserved_until.as_ref().map(millis)
+}
+
+/// A one-shot row stores no `reserved_until` and an old row reads `None`;
+/// such a row is never extended, idle or listed as a chunked reservation,
+/// and the 6 h listing keeps it
+#[tokio::test]
+async fn reserved_until_absent_on_old_rows() {
+    database_test!(|db| async move {
+        let old = blob(CHANNEL, USER_A, DEVICE_1, 10);
+        let mut value = serde_json::to_value(&old).unwrap();
+        assert!(value.get("reserved_until").is_none());
+        value.as_object_mut().unwrap().remove("reserved_until");
+        let read: ProtectedChannelBlob = serde_json::from_value(value).unwrap();
+        assert_eq!(read.reserved_until, None);
+
+        let id = reserved(&db, old).await;
+        assert_eq!(state_of(&db, CHANNEL, &id).await.reserved_until, None);
+
+        let far = later(86_400);
+        assert!(!db
+            .extend_protected_blob_reservation(&id, ago(60), far)
+            .await
+            .unwrap());
+        assert!(!db
+            .mark_idle_protected_reservation(&id, far, DAY)
+            .await
+            .unwrap());
+        assert!(!db
+            .release_chunked_protected_reservation(&id, ProtectedBlobDeletedReason::Aborted, DAY)
+            .await
+            .unwrap());
+        assert!(db
+            .fetch_idle_chunked_reservations(far, None, 10)
+            .await
+            .unwrap()
+            .is_empty());
+        assert!(db
+            .fetch_chunked_reservations_page(None, 10)
+            .await
+            .unwrap()
+            .is_empty());
+        let stale = db.fetch_stale_protected_blobs(far, None, 10).await.unwrap();
+        assert_eq!(chunked_ids(&stale), vec![id.clone()]);
+        assert_eq!(
+            state_of(&db, CHANNEL, &id).await.state,
+            ProtectedBlobState::Reserved
+        );
+
+        // Mongo: no field on the one-shot row, Int64 milliseconds on a
+        // chunked one (what the hand-built filters compare against)
+        #[cfg(feature = "mongodb")]
+        if let Database::MongoDb(mongo) = &db {
+            let until = at_ms(5_000);
+            let live = reserve_chunked(&db, 10, until).await;
+            let stored = stored_documents(mongo, "protected_channel_blobs").await;
+            assert_eq!(stored.len(), 2);
+            for row in &stored {
+                let stored_id = row.get_str("_id").unwrap();
+                if stored_id == id {
+                    assert!(!row.contains_key("reserved_until"), "{row:?}");
+                } else {
+                    assert_eq!(stored_id, live.id);
+                    assert_eq!(
+                        row.get("reserved_until"),
+                        Some(&bson::Bson::Int64(millis(&until)))
+                    );
+                }
+            }
+        }
+    });
+}
+
+/// A chunked row must carry `reserved_until` and a one-shot row must not;
+/// a refusal writes nothing
+#[tokio::test]
+async fn reservable_requires_reserved_until_iff_chunked() {
+    database_test!(|db| async move {
+        let until = later(7_200);
+        let mut expected = 0;
+        for (is_chunked, reserved_until, accepted) in [
+            (false, None, true),
+            (false, Some(until), false),
+            (true, None, false),
+            (true, Some(until), true),
+        ] {
+            let row = ProtectedChannelBlob {
+                chunked: is_chunked,
+                reserved_until,
+                ..blob(CHANNEL, USER_A, DEVICE_1, 10)
+            };
+            let result = db.insert_protected_blob_reserved(&row, LOTS, 100).await;
+            if accepted {
+                result.unwrap();
+                expected += 10;
+                assert_eq!(state_of(&db, CHANNEL, &row.id).await.chunked, is_chunked);
+            } else {
+                let error = result.unwrap_err();
+                assert!(
+                    matches!(error.error_type, ErrorType::InvalidOperation),
+                    "{is_chunked} {error:?}"
+                );
+                assert!(db.fetch_protected_blob(CHANNEL, &row.id).await.is_err());
+            }
+            assert_eq!(reserved_bytes(&db, CHANNEL).await, expected);
+        }
+    });
+}
+
+/// A part or a complete extends a live reservation (`reserved_until >=
+/// now`, the boundary included) and never an idle one, a released one, an
+/// uploaded, one-shot, held or unknown one
+#[tokio::test]
+async fn extend_refused_after_idle() {
+    database_test!(|db| async move {
+        let t = at_ms(10_000);
+        let row = reserve_chunked(&db, 10, t).await;
+        let window = 7_200_000;
+
+        // One millisecond past `reserved_until` the row is idle
+        assert!(!db
+            .extend_protected_blob_reservation(&row.id, plus_ms(t, 1), plus_ms(t, window))
+            .await
+            .unwrap());
+        assert_eq!(
+            until_ms(&state_of(&db, CHANNEL, &row.id).await),
+            Some(millis(&t))
+        );
+
+        // At `reserved_until` itself it is live, and below the stored
+        // precision too
+        let moved = plus_ms(t, window);
+        assert!(db
+            .extend_protected_blob_reservation(&row.id, t, moved)
+            .await
+            .unwrap());
+        let stored = state_of(&db, CHANNEL, &row.id).await;
+        assert_eq!(stored.state, ProtectedBlobState::Reserved);
+        assert_eq!(until_ms(&stored), Some(millis(&moved)));
+        assert!(db
+            .extend_protected_blob_reservation(&row.id, at_us(10_000 + window, 999), moved)
+            .await
+            .unwrap());
+        assert_eq!(reserved_bytes(&db, CHANNEL).await, 10);
+
+        // Once the idle pass took it, nothing extends it
+        assert!(db
+            .mark_idle_protected_reservation(&row.id, plus_ms(moved, 1), DAY)
+            .await
+            .unwrap());
+        assert!(!db
+            .extend_protected_blob_reservation(&row.id, t, plus_ms(moved, window))
+            .await
+            .unwrap());
+        let gone = state_of(&db, CHANNEL, &row.id).await;
+        assert_eq!(gone.state, ProtectedBlobState::Deleted);
+        assert_eq!(
+            gone.deleted_reason,
+            Some(ProtectedBlobDeletedReason::Orphan)
+        );
+        assert_eq!(until_ms(&gone), Some(millis(&moved)));
+
+        let done = reserve_chunked(&db, 10, later(7_200)).await;
+        db.mark_protected_blob_uploaded(&done.id).await.unwrap();
+        let one_shot = reserved(&db, blob(CHANNEL, USER_A, DEVICE_1, 10)).await;
+        let held = reserve_chunked(&db, 10, later(7_200)).await;
+        set_held(&db, &held.id).await;
+        for id in [
+            done.id.as_str(),
+            one_shot.as_str(),
+            held.id.as_str(),
+            "01NOSUCHBLOB00000000000000",
+        ] {
+            assert!(
+                !db.extend_protected_blob_reservation(id, ago(60), later(86_400))
+                    .await
+                    .unwrap(),
+                "{id}"
+            );
+        }
+        assert_eq!(
+            until_ms(&state_of(&db, CHANNEL, &held.id).await),
+            until_ms(&held)
+        );
+    });
+}
+
+/// The idle mark takes a row only strictly past `reserved_until` (at
+/// stored precision), once, and never a held or one-shot row; a bad day
+/// is refused before anything changes
+#[tokio::test]
+async fn idle_mark_refused_before_reserved_until() {
+    database_test!(|db| async move {
+        let t = at_ms(10_000);
+        let row = reserve_chunked(&db, 70, t).await;
+        for now in [plus_ms(t, -1), t, at_us(10_000, 999)] {
+            assert!(!db
+                .mark_idle_protected_reservation(&row.id, now, DAY)
+                .await
+                .unwrap());
+            assert_eq!(
+                state_of(&db, CHANNEL, &row.id).await.state,
+                ProtectedBlobState::Reserved
+            );
+            assert_eq!(reserved_bytes(&db, CHANNEL).await, 70);
+            assert_eq!(released_on(&db, CHANNEL, USER_A, DAY).await, 0);
+        }
+
+        assert!(db
+            .mark_idle_protected_reservation(&row.id, plus_ms(t, 1), DAY)
+            .await
+            .unwrap());
+        let stored = state_of(&db, CHANNEL, &row.id).await;
+        assert_eq!(stored.state, ProtectedBlobState::Deleted);
+        assert_eq!(
+            stored.deleted_reason,
+            Some(ProtectedBlobDeletedReason::Orphan)
+        );
+        assert_eq!(reserved_bytes(&db, CHANNEL).await, 0);
+        assert_eq!(released_on(&db, CHANNEL, USER_A, DAY).await, 70);
+
+        // A second mark finds nothing and charges nothing
+        assert!(!db
+            .mark_idle_protected_reservation(&row.id, plus_ms(t, 2), DAY)
+            .await
+            .unwrap());
+        assert_eq!(released_on(&db, CHANNEL, USER_A, DAY).await, 70);
+
+        let held = reserve_chunked(&db, 5, t).await;
+        set_held(&db, &held.id).await;
+        let one_shot = reserved(&db, blob(CHANNEL, USER_A, DEVICE_1, 5)).await;
+        for id in [
+            held.id.as_str(),
+            one_shot.as_str(),
+            "01NOSUCHBLOB00000000000000",
+        ] {
+            assert!(
+                !db.mark_idle_protected_reservation(id, later(86_400), DAY)
+                    .await
+                    .unwrap(),
+                "{id}"
+            );
+        }
+        assert_eq!(reserved_bytes(&db, CHANNEL).await, 10);
+        assert_eq!(released_on(&db, CHANNEL, USER_A, DAY).await, 70);
+
+        let live = reserve_chunked(&db, 5, t).await;
+        for day in [0, -1, 2026_13_01, 2026_11_32, 1_000_000_000] {
+            let error = db
+                .mark_idle_protected_reservation(&live.id, later(86_400), day)
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(error.error_type, ErrorType::InvalidOperation),
+                "{day}"
+            );
+        }
+        assert_eq!(
+            state_of(&db, CHANNEL, &live.id).await.state,
+            ProtectedBlobState::Reserved
+        );
+        assert_eq!(reserved_bytes(&db, CHANNEL).await, 15);
+    });
+}
+
+/// N3: a part's (or complete's) extension and the idle mark race over one
+/// row whose `reserved_until` each alone would accept. Exactly one wins,
+/// every round, and the counters follow the winner.
+#[tokio::test]
+async fn extend_vs_idle_mark_exactly_one_wins() {
+    database_test!(|db| async move {
+        let (mut extended, mut idled) = (0_u32, 0_u32);
+        let (mut live_bytes, mut released) = (0_i64, 0_i64);
+        for round in 0..200_i64 {
+            let t = at_ms(round * 10);
+            let size = round + 1;
+            let row = reserve_chunked(&db, size, t).await;
+            let until = plus_ms(t, 7_200_000);
+
+            let extend = db.extend_protected_blob_reservation(&row.id, t, until);
+            let idle = db.mark_idle_protected_reservation(&row.id, plus_ms(t, 1), DAY);
+            // Who is polled first alternates
+            let (extend_won, idle_won) = if round % 2 == 0 {
+                let (extend, idle) = futures::future::join(extend, idle).await;
+                (extend.unwrap(), idle.unwrap())
+            } else {
+                let (idle, extend) = futures::future::join(idle, extend).await;
+                (extend.unwrap(), idle.unwrap())
+            };
+            assert!(
+                extend_won != idle_won,
+                "round {round}: extend {extend_won}, idle mark {idle_won}"
+            );
+
+            let stored = state_of(&db, CHANNEL, &row.id).await;
+            if extend_won {
+                extended += 1;
+                live_bytes += size;
+                assert_eq!(stored.state, ProtectedBlobState::Reserved, "round {round}");
+                assert_eq!(until_ms(&stored), Some(millis(&until)), "round {round}");
+            } else {
+                idled += 1;
+                released += size;
+                assert_eq!(stored.state, ProtectedBlobState::Deleted, "round {round}");
+                assert_eq!(
+                    stored.deleted_reason,
+                    Some(ProtectedBlobDeletedReason::Orphan),
+                    "round {round}"
+                );
+                assert_eq!(until_ms(&stored), Some(millis(&t)), "round {round}");
+            }
+            assert_eq!(
+                reserved_bytes(&db, CHANNEL).await,
+                live_bytes,
+                "round {round}"
+            );
+            assert_eq!(
+                released_on(&db, CHANNEL, USER_A, DAY).await,
+                released,
+                "round {round}"
+            );
+        }
+        eprintln!("extend_vs_idle_mark_exactly_one_wins: extend {extended}, idle mark {idled}");
+        assert_eq!(extended + idled, 200);
+        // The Reference driver finishes whichever is polled first, so both
+        // outcomes must have happened there
+        match &db {
+            Database::Reference(_) => assert!(extended > 0 && idled > 0),
+            #[cfg(feature = "mongodb")]
+            Database::MongoDb(_) => {}
+        }
+    });
+}
+
+/// The 6 h listing never lists a chunked `Reserved` row, live or idle;
+/// chunked `Uploaded` rows and one-shot rows stay in it
+#[tokio::test]
+async fn stale_listing_excludes_live_chunked_reserved() {
+    database_test!(|db| async move {
+        let old = at_ms(0);
+        let one_shot_reserved = row_at(1, ProtectedBlobState::Reserved, old);
+        let one_shot_uploaded = row_at(2, ProtectedBlobState::Uploaded, old);
+        let chunked_live = ProtectedChannelBlob {
+            chunked: true,
+            reserved_until: Some(later(86_400)),
+            ..row_at(3, ProtectedBlobState::Reserved, old)
+        };
+        let chunked_idle = ProtectedChannelBlob {
+            chunked: true,
+            reserved_until: Some(at_ms(1)),
+            ..row_at(4, ProtectedBlobState::Reserved, old)
+        };
+        let chunked_uploaded = ProtectedChannelBlob {
+            chunked: true,
+            reserved_until: Some(at_ms(1)),
+            ..row_at(5, ProtectedBlobState::Uploaded, old)
+        };
+        for row in [
+            &one_shot_reserved,
+            &one_shot_uploaded,
+            &chunked_live,
+            &chunked_idle,
+            &chunked_uploaded,
+        ] {
+            put_row(&db, row).await;
+        }
+
+        let listed = db
+            .fetch_stale_protected_blobs(at_ms(1_000), None, 100)
+            .await
+            .unwrap();
+        assert_eq!(
+            chunked_ids(&listed),
+            vec![
+                one_shot_reserved.id.clone(),
+                one_shot_uploaded.id.clone(),
+                chunked_uploaded.id.clone()
+            ]
+        );
+        let after = (old, one_shot_reserved.id.clone());
+        let listed = db
+            .fetch_stale_protected_blobs(at_ms(1_000), Some(after), 100)
+            .await
+            .unwrap();
+        assert_eq!(
+            chunked_ids(&listed),
+            vec![one_shot_uploaded.id.clone(), chunked_uploaded.id.clone()]
+        );
+
+        // The idle row is the idle listing's alone
+        let idle = db
+            .fetch_idle_chunked_reservations(at_ms(2), None, 100)
+            .await
+            .unwrap();
+        assert_eq!(chunked_ids(&idle), vec![chunked_idle.id.clone()]);
+    });
+}
+
+/// N2: a row created with no part after it is idle once the window has
+/// passed (and not at its end), whatever its `updated_at`, and taking it
+/// returns the pool. The listing pages by `(reserved_until, _id)` and
+/// lists only unheld chunked `Reserved` rows; the access pass's page lists
+/// every live chunked reservation by id.
+#[tokio::test]
+async fn idle_listing_finds_no_part_row_after_window() {
+    database_test!(|db| async move {
+        let created = at_ms(1_000_000);
+        let window = 7_200_000;
+        let deadline = plus_ms(created, window);
+        let row = reserve_chunked(&db, 500, deadline).await;
+
+        for now in [plus_ms(deadline, -1), deadline] {
+            assert!(db
+                .fetch_idle_chunked_reservations(now, None, 10)
+                .await
+                .unwrap()
+                .is_empty());
+        }
+        let idle = db
+            .fetch_idle_chunked_reservations(plus_ms(deadline, 1), None, 10)
+            .await
+            .unwrap();
+        assert_eq!(chunked_ids(&idle), vec![row.id.clone()]);
+        // The 6 h listing never sees it, however late
+        assert!(db
+            .fetch_stale_protected_blobs(later(86_400), None, 10)
+            .await
+            .unwrap()
+            .is_empty());
+
+        assert_eq!(reserved_bytes(&db, CHANNEL).await, 500);
+        assert!(db
+            .mark_idle_protected_reservation(&idle[0].id, plus_ms(deadline, 1), DAY)
+            .await
+            .unwrap());
+        assert_eq!(reserved_bytes(&db, CHANNEL).await, 0);
+        assert!(db
+            .fetch_idle_chunked_reservations(later(86_400), None, 10)
+            .await
+            .unwrap()
+            .is_empty());
+
+        // Pairs share a `reserved_until`: the id breaks the tie
+        let mut rows = Vec::new();
+        for n in 0..6_usize {
+            let row = ProtectedChannelBlob {
+                chunked: true,
+                reserved_until: Some(at_ms(100 + n as i64 / 2)),
+                ..row_at(10 + n, ProtectedBlobState::Reserved, at_ms(0))
+            };
+            put_row(&db, &row).await;
+            rows.push(row);
+        }
+        let held = ProtectedChannelBlob {
+            held: true,
+            chunked: true,
+            reserved_until: Some(at_ms(100)),
+            ..row_at(20, ProtectedBlobState::Reserved, at_ms(0))
+        };
+        let uploaded_row = ProtectedChannelBlob {
+            chunked: true,
+            reserved_until: Some(at_ms(100)),
+            ..row_at(21, ProtectedBlobState::Uploaded, at_ms(0))
+        };
+        let one_shot = row_at(22, ProtectedBlobState::Reserved, at_ms(0));
+        let live = ProtectedChannelBlob {
+            chunked: true,
+            reserved_until: Some(later(86_400)),
+            ..row_at(23, ProtectedBlobState::Reserved, at_ms(0))
+        };
+        for row in [&held, &uploaded_row, &one_shot, &live] {
+            put_row(&db, row).await;
+        }
+
+        let now = at_ms(1_000);
+        let first = db
+            .fetch_idle_chunked_reservations(now, None, 4)
+            .await
+            .unwrap();
+        assert_eq!(chunked_ids(&first), chunked_ids(&rows[..4]));
+        let last = first.last().unwrap();
+        let cursor = (last.reserved_until.unwrap(), last.id.clone());
+        let second = db
+            .fetch_idle_chunked_reservations(now, Some(cursor), 4)
+            .await
+            .unwrap();
+        assert_eq!(chunked_ids(&second), chunked_ids(&rows[4..]));
+        assert!(db
+            .fetch_idle_chunked_reservations(now, None, 0)
+            .await
+            .unwrap()
+            .is_empty());
+
+        let mut every: Vec<String> = chunked_ids(&rows);
+        every.push(live.id.clone());
+        let page = db.fetch_chunked_reservations_page(None, 100).await.unwrap();
+        assert_eq!(chunked_ids(&page), every);
+        let page = db
+            .fetch_chunked_reservations_page(Some(rows[2].id.clone()), 2)
+            .await
+            .unwrap();
+        assert_eq!(chunked_ids(&page), chunked_ids(&rows[3..5]));
+    });
+}
+
+/// Racing chunked reservations, 5 GB ones included, never pass the pool
+/// or an uploader's share: the declared size is reserved in full at create
+#[tokio::test]
+async fn racing_chunked_reservations_never_exceed_pool_or_share() {
+    database_test!(|db| async move {
+        let until = later(7_200);
+
+        // 12 users race for room for 5
+        let rows: Vec<ProtectedChannelBlob> = (0..12)
+            .map(|n| chunked(CHANNEL, &format!("01RACEUSER{n:016}"), 100, until))
+            .collect();
+        let results = futures::future::join_all(
+            rows.iter()
+                .map(|row| db.insert_protected_blob_reserved(row, 500, 100)),
+        )
+        .await;
+        for result in &results {
+            if let Err(error) = result {
+                assert!(
+                    matches!(error.error_type, ErrorType::ProtectedStorageFull { .. }),
+                    "{error:?}"
+                );
+            }
+        }
+        assert_eq!(results.iter().filter(|result| result.is_ok()).count(), 5);
+        assert_eq!(reserved_bytes(&db, CHANNEL).await, 500);
+
+        // One uploader racing 8 against a share of 3 (30% of 1000)
+        let rows: Vec<ProtectedChannelBlob> = (0..8)
+            .map(|_| chunked(OTHER_CHANNEL, USER_A, 100, until))
+            .collect();
+        let results = futures::future::join_all(
+            rows.iter()
+                .map(|row| db.insert_protected_blob_reserved(row, 1_000, 30)),
+        )
+        .await;
+        assert!(results.iter().all(|result| match result {
+            Ok(()) => true,
+            Err(error) => is_share_full(error, 300, 300),
+        }));
+        assert_eq!(results.iter().filter(|result| result.is_ok()).count(), 3);
+        assert_eq!(reserved_bytes(&db, OTHER_CHANNEL).await, 300);
+
+        // Design 4.2.4: two 5 GB slots at a 50% share allow 5_000_000_000,
+        // below one 5 GB upload's ciphertext; 4 GB uploads fit one at a time
+        let pool = 2 * 5_000_000_000_i64;
+        let rows: Vec<ProtectedChannelBlob> = (0..4)
+            .map(|_| chunked(THIRD_CHANNEL, USER_B, CIPHERTEXT_5GB, until))
+            .collect();
+        let results = futures::future::join_all(
+            rows.iter()
+                .map(|row| db.insert_protected_blob_reserved(row, pool, 50)),
+        )
+        .await;
+        for result in &results {
+            let error = result.as_ref().unwrap_err();
+            assert!(is_share_full(error, 0, 5_000_000_000), "{error:?}");
+        }
+        assert_eq!(reserved_bytes(&db, THIRD_CHANNEL).await, 0);
+
+        let rows: Vec<ProtectedChannelBlob> = (0..4)
+            .map(|_| chunked(THIRD_CHANNEL, USER_B, 4_000_000_000, until))
+            .collect();
+        let results = futures::future::join_all(
+            rows.iter()
+                .map(|row| db.insert_protected_blob_reserved(row, pool, 50)),
+        )
+        .await;
+        assert!(results.iter().all(|result| match result {
+            Ok(()) => true,
+            Err(error) => is_share_full(error, 4_000_000_000, 5_000_000_000),
+        }));
+        assert_eq!(results.iter().filter(|result| result.is_ok()).count(), 1);
+        assert_eq!(reserved_bytes(&db, THIRD_CHANNEL).await, 4_000_000_000);
+    });
+}
+
+/// The idle, single and owner releases each charge the uploader's counter
+/// for (channel, user, day); a self-abort (`mark_protected_blob_deleted`)
+/// does not. The counter document expires at the end of the day plus two
+/// days (a BSON date on Mongo).
+#[tokio::test]
+async fn releases_charge_daily_counter() {
+    database_test!(|db| async move {
+        let t = at_ms(10_000);
+
+        let idle = reserve_chunked(&db, 100, t).await;
+        assert!(db
+            .mark_idle_protected_reservation(&idle.id, plus_ms(t, 1), DAY)
+            .await
+            .unwrap());
+        assert_eq!(released_on(&db, CHANNEL, USER_A, DAY).await, 100);
+
+        let expired = reserve_chunked(&db, 20, later(7_200)).await;
+        assert!(db
+            .release_chunked_protected_reservation(
+                &expired.id,
+                ProtectedBlobDeletedReason::Aborted,
+                DAY
+            )
+            .await
+            .unwrap());
+        let stored = state_of(&db, CHANNEL, &expired.id).await;
+        assert_eq!(stored.state, ProtectedBlobState::Deleted);
+        assert_eq!(
+            stored.deleted_reason,
+            Some(ProtectedBlobDeletedReason::Aborted)
+        );
+        assert_eq!(released_on(&db, CHANNEL, USER_A, DAY).await, 120);
+        // Released once
+        assert!(!db
+            .release_chunked_protected_reservation(
+                &expired.id,
+                ProtectedBlobDeletedReason::Aborted,
+                DAY
+            )
+            .await
+            .unwrap());
+
+        // Nothing else is a chunked reservation to release
+        let done = reserve_chunked(&db, 1, later(7_200)).await;
+        db.mark_protected_blob_uploaded(&done.id).await.unwrap();
+        let sent = reserve_chunked(&db, 2, later(7_200)).await;
+        db.mark_protected_blob_uploaded(&sent.id).await.unwrap();
+        db.claim_protected_blobs(
+            CHANNEL,
+            USER_A,
+            DEVICE_1,
+            "01MESSAGE1",
+            std::slice::from_ref(&sent.id),
+        )
+        .await
+        .unwrap();
+        let one_shot = reserved(&db, blob(CHANNEL, USER_A, DEVICE_1, 4)).await;
+        for id in [
+            done.id.as_str(),
+            sent.id.as_str(),
+            one_shot.as_str(),
+            "01NOSUCHBLOB00000000000000",
+        ] {
+            assert!(
+                !db.release_chunked_protected_reservation(
+                    id,
+                    ProtectedBlobDeletedReason::Aborted,
+                    DAY
+                )
+                .await
+                .unwrap(),
+                "{id}"
+            );
+        }
+        assert_eq!(released_on(&db, CHANNEL, USER_A, DAY).await, 120);
+
+        reserve_chunked(&db, 3, later(7_200)).await;
+        assert_eq!(
+            db.release_chunked_protected_reservations_for_channel(CHANNEL, DAY)
+                .await
+                .unwrap(),
+            1
+        );
+        assert_eq!(released_on(&db, CHANNEL, USER_A, DAY).await, 123);
+
+        // A self-abort releases the bytes and is not charged (OQ-5)
+        let mine = reserve_chunked(&db, 1_000, later(7_200)).await;
+        db.mark_protected_blob_deleted(&mine.id, ProtectedBlobDeletedReason::Aborted)
+            .await
+            .unwrap();
+        assert_eq!(released_on(&db, CHANNEL, USER_A, DAY).await, 123);
+        assert_eq!(reserved_bytes(&db, CHANNEL).await, 4);
+
+        // One counter per uploader, channel and day
+        let theirs = chunked(CHANNEL, USER_B, 7, later(7_200));
+        db.insert_protected_blob_reserved(&theirs, LOTS, 100)
+            .await
+            .unwrap();
+        assert!(db
+            .release_chunked_protected_reservation(
+                &theirs.id,
+                ProtectedBlobDeletedReason::Aborted,
+                NEXT_DAY
+            )
+            .await
+            .unwrap());
+        assert_eq!(released_on(&db, CHANNEL, USER_B, NEXT_DAY).await, 7);
+        assert_eq!(released_on(&db, CHANNEL, USER_B, DAY).await, 0);
+        assert_eq!(released_on(&db, CHANNEL, USER_A, NEXT_DAY).await, 0);
+        assert_eq!(released_on(&db, OTHER_CHANNEL, USER_A, DAY).await, 0);
+
+        // A day that is not a yyyymmdd
+        for day in [0, 2026_00_01] {
+            let error = db
+                .fetch_protected_upload_released_bytes(CHANNEL, USER_A, day)
+                .await
+                .unwrap_err();
+            assert!(matches!(error.error_type, ErrorType::InvalidOperation));
+            let live = reserve_chunked(&db, 1, later(7_200)).await;
+            let error = db
+                .release_chunked_protected_reservation(
+                    &live.id,
+                    ProtectedBlobDeletedReason::Aborted,
+                    day,
+                )
+                .await
+                .unwrap_err();
+            assert!(matches!(error.error_type, ErrorType::InvalidOperation));
+            assert_eq!(
+                state_of(&db, CHANNEL, &live.id).await.state,
+                ProtectedBlobState::Reserved
+            );
+        }
+
+        // The stored counter: 2026-11-28 expires at 2026-12-01T00:00:00Z
+        let key = crate::ProtectedUploadRelease::key(CHANNEL, USER_A, DAY);
+        let expires_ms = 1_796_083_200_000_i64;
+        match &db {
+            Database::Reference(reference) => {
+                let counters = reference.protected_upload_releases.lock().await;
+                let counter = counters.get(&key).unwrap();
+                assert_eq!(counter.id, key);
+                assert_eq!(counter.channel_id, CHANNEL);
+                assert_eq!(counter.user_id, USER_A);
+                assert_eq!(counter.day, DAY);
+                assert_eq!(counter.bytes, 123);
+                assert_eq!(millis(&counter.expires_at), expires_ms);
+            }
+            #[cfg(feature = "mongodb")]
+            Database::MongoDb(mongo) => {
+                let row = mongo
+                    .col::<bson::Document>("protected_upload_releases")
+                    .find_one(doc! { "_id": &key })
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(row.get_str("channel_id").unwrap(), CHANNEL);
+                assert_eq!(row.get_str("user_id").unwrap(), USER_A);
+                assert_eq!(row.get_i32("day").unwrap(), DAY);
+                assert_eq!(row.get("bytes"), Some(&bson::Bson::Int64(123)));
+                match row.get("expires_at") {
+                    Some(bson::Bson::DateTime(at)) => {
+                        assert_eq!(at.timestamp_millis(), expires_ms)
+                    }
+                    other => panic!("expires_at must be a BSON date for the TTL index: {other:?}"),
+                }
+            }
+        }
+    });
+}
+
+/// The owner's release moves exactly the unheld chunked `Reserved` rows of
+/// its channel, in pages, releases their bytes and charges each uploader;
+/// a second call moves nothing
+#[tokio::test]
+async fn owner_bulk_release_only_chunked_reserved_unheld() {
+    database_test!(|db| async move {
+        let until = later(7_200);
+        let a1 = chunked(CHANNEL, USER_A, 10, until);
+        let a2 = chunked(CHANNEL, USER_A, 20, until);
+        let b1 = chunked(CHANNEL, USER_B, 40, until);
+        for row in [&a1, &a2, &b1] {
+            db.insert_protected_blob_reserved(row, LOTS, 100)
+                .await
+                .unwrap();
+        }
+        let held = reserve_chunked(&db, 1, until).await;
+        set_held(&db, &held.id).await;
+        let done = reserve_chunked(&db, 2, until).await;
+        db.mark_protected_blob_uploaded(&done.id).await.unwrap();
+        let sent = reserve_chunked(&db, 4, until).await;
+        db.mark_protected_blob_uploaded(&sent.id).await.unwrap();
+        db.claim_protected_blobs(
+            CHANNEL,
+            USER_A,
+            DEVICE_1,
+            "01MESSAGE1",
+            std::slice::from_ref(&sent.id),
+        )
+        .await
+        .unwrap();
+        let one_shot = reserved(&db, blob(CHANNEL, USER_A, DEVICE_1, 8)).await;
+        let elsewhere = chunked(OTHER_CHANNEL, USER_A, 16, until);
+        db.insert_protected_blob_reserved(&elsewhere, LOTS, 100)
+            .await
+            .unwrap();
+
+        let before = db.fetch_protected_storage(CHANNEL).await.unwrap();
+        let moved = with_mark_page(
+            2,
+            db.release_chunked_protected_reservations_for_channel(CHANNEL, DAY),
+        )
+        .await
+        .unwrap();
+        assert_eq!(moved, 3);
+
+        for row in [&a1, &a2, &b1] {
+            let stored = state_of(&db, CHANNEL, &row.id).await;
+            assert_eq!(stored.state, ProtectedBlobState::Deleted);
+            assert_eq!(
+                stored.deleted_reason,
+                Some(ProtectedBlobDeletedReason::Aborted)
+            );
+        }
+        for (id, channel_id, state) in [
+            (&held.id, CHANNEL, ProtectedBlobState::Reserved),
+            (&done.id, CHANNEL, ProtectedBlobState::Uploaded),
+            (&sent.id, CHANNEL, ProtectedBlobState::Attached),
+            (&one_shot, CHANNEL, ProtectedBlobState::Reserved),
+            (&elsewhere.id, OTHER_CHANNEL, ProtectedBlobState::Reserved),
+        ] {
+            assert_eq!(state_of(&db, channel_id, id).await.state, state, "{id}");
+        }
+
+        let after = db.fetch_protected_storage(CHANNEL).await.unwrap();
+        assert_eq!(after.reserved, before.reserved - 70);
+        assert_eq!(after.used, before.used);
+        assert_eq!(reserved_bytes(&db, OTHER_CHANNEL).await, 16);
+        assert_eq!(released_on(&db, CHANNEL, USER_A, DAY).await, 30);
+        assert_eq!(released_on(&db, CHANNEL, USER_B, DAY).await, 40);
+        assert_eq!(released_on(&db, OTHER_CHANNEL, USER_A, DAY).await, 0);
+
+        assert_eq!(
+            db.release_chunked_protected_reservations_for_channel(CHANNEL, DAY)
+                .await
+                .unwrap(),
+            0
+        );
+        assert_eq!(released_on(&db, CHANNEL, USER_A, DAY).await, 30);
+        assert_eq!(reserved_bytes(&db, CHANNEL).await, after.reserved);
+    });
+}
+
+/// A held chunked reservation past its time is never extended, marked
+/// idle, released one by one or in bulk, or listed
+#[tokio::test]
+async fn held_chunked_row_never_released() {
+    database_test!(|db| async move {
+        let t = at_ms(10_000);
+        let row = reserve_chunked(&db, 50, t).await;
+        set_held(&db, &row.id).await;
+        let late = later(86_400);
+
+        assert!(!db
+            .extend_protected_blob_reservation(&row.id, t, late)
+            .await
+            .unwrap());
+        assert!(!db
+            .mark_idle_protected_reservation(&row.id, late, DAY)
+            .await
+            .unwrap());
+        assert!(!db
+            .release_chunked_protected_reservation(
+                &row.id,
+                ProtectedBlobDeletedReason::Aborted,
+                DAY
+            )
+            .await
+            .unwrap());
+        assert_eq!(
+            db.release_chunked_protected_reservations_for_channel(CHANNEL, DAY)
+                .await
+                .unwrap(),
+            0
+        );
+        assert!(db
+            .fetch_idle_chunked_reservations(late, None, 10)
+            .await
+            .unwrap()
+            .is_empty());
+        assert!(db
+            .fetch_chunked_reservations_page(None, 10)
+            .await
+            .unwrap()
+            .is_empty());
+
+        let stored = state_of(&db, CHANNEL, &row.id).await;
+        assert_eq!(stored.state, ProtectedBlobState::Reserved);
+        assert!(stored.held);
+        assert_eq!(stored.deleted_reason, None);
+        assert_eq!(until_ms(&stored), Some(millis(&t)));
+        assert_eq!(reserved_bytes(&db, CHANNEL).await, 50);
+        assert_eq!(released_on(&db, CHANNEL, USER_A, DAY).await, 0);
+    });
+}
+
+#[test]
+fn release_key_is_length_prefixed_and_expiry_is_day_end_plus_two() {
+    use super::ops::release_expires_at;
+    use crate::ProtectedUploadRelease as Release;
+
+    assert_eq!(Release::key("C1", "U1", DAY), "r:2:C1:2:U1:20261128");
+    let keys = [
+        Release::key("A:1", "B", DAY),
+        Release::key("A", "1:B", DAY),
+        Release::key("A", "B", DAY),
+        Release::key("B", "A", DAY),
+        Release::key("A", "B", NEXT_DAY),
+    ];
+    let distinct: std::collections::BTreeSet<&String> = keys.iter().collect();
+    assert_eq!(distinct.len(), keys.len(), "{keys:?}");
+
+    // The day's midnight plus three days: 2026-11-28, a leap day, the epoch
+    for (day, expected_ms) in [
+        (2026_11_28, 1_796_083_200_000_i64),
+        (2024_02_29, 1_709_424_000_000_i64),
+        (1970_01_01, 259_200_000_i64),
+    ] {
+        assert_eq!(
+            millis(&release_expires_at(day).unwrap()),
+            expected_ms,
+            "{day}"
+        );
+    }
+    for day in [0, 2026_13_01, 2026_11_00, 2026_11_32] {
+        assert!(release_expires_at(day).is_err(), "{day}");
+    }
+}
+
+/// Mongo explain: the idle listing, first page and later ones, is served in
+/// order by the partial chunked reservation index alone: no collection scan,
+/// no other index and no blocking sort
+#[cfg(feature = "mongodb")]
+#[tokio::test]
+async fn idle_listing_is_served_by_the_chunked_index() {
+    use super::ops::mongodb::{idle_filter, idle_sort};
+
+    database_test!(|db| async move {
+        db.migrate_database().await.expect("schema");
+        let Database::MongoDb(mongo) = &db else {
+            eprintln!("NOTE idle_listing_is_served_by_the_chunked_index: Mongo only");
+            return;
+        };
+        let mut rows = Vec::new();
+        for n in 0..200_usize {
+            let at = at_ms(n as i64 / 5);
+            rows.push(row_at(n, ProtectedBlobState::Deleted, at));
+            rows.push(row_at(1_000 + n, ProtectedBlobState::Reserved, at));
+            rows.push(ProtectedChannelBlob {
+                chunked: true,
+                reserved_until: Some(at),
+                ..row_at(2_000 + n, ProtectedBlobState::Reserved, at)
+            });
+        }
+        mongo
+            .col::<ProtectedChannelBlob>("protected_channel_blobs")
+            .insert_many(&rows)
+            .await
+            .unwrap();
+
+        let now = at_ms(30);
+        let cursor = (at_ms(10), format!("01BLOB{:020}", 2_052));
+        for after in [None, Some(&cursor)] {
+            let explained = mongo
+                .db()
+                .run_command(doc! {
+                    "explain": {
+                        "find": "protected_channel_blobs",
+                        "filter": idle_filter(&now, after).unwrap(),
+                        "sort": idle_sort(),
+                        "batchSize": 10_i32,
+                    },
+                    "verbosity": "queryPlanner",
+                })
+                .await
+                .expect("explain");
+            let mut scans = Vec::new();
+            winning_scans(&bson::Bson::Document(explained.clone()), false, &mut scans);
+            eprintln!("explain idle {after:?}: {scans:?}");
+            assert!(
+                !scans.is_empty(),
+                "no scan in the winning plan: {explained}"
+            );
+            assert!(
+                scans
+                    .iter()
+                    .all(|scan| scan == "IXSCAN:protected_channel_blobs_chunked_reserved_until"),
+                "{scans:?}"
+            );
+            let winning = explained
+                .get_document("queryPlanner")
+                .and_then(|planner| planner.get_document("winningPlan"))
+                .expect("winningPlan");
+            assert!(!format!("{winning}").contains("\"SORT\""), "{winning}");
+        }
     });
 }

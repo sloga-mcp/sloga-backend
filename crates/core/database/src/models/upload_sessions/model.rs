@@ -2,6 +2,12 @@ use std::collections::HashMap;
 
 use iso8601_timestamp::{Duration, Timestamp};
 
+use crate::{E2EEBlobRecipient, ProtectedChannelBlob};
+
+/// Object key prefix of a chunked DM (E2EE) upload. The orphan-multipart
+/// sweep lists exactly this prefix and `e2ee_pc/`, never `chunked/`.
+pub const E2EE_CHUNKED_PREFIX: &str = "e2ee_chunked/";
+
 /// How long a session (and therefore its S3 multipart upload) may live.
 ///
 /// The primary reaper is the crond sweep over `expires_at`; MinIO's
@@ -34,6 +40,34 @@ auto_derived!(
         Aborted,
     }
 
+    /// What a chunked session uploads (Phase 4 slice 2, OD-R5-1). Stored
+    /// externally tagged: `Attachment` is the string `"Attachment"`, the
+    /// others a one-key document (`{ "E2ee": { .. } }`). A row written
+    /// before the field existed reads `Attachment`, so the Mongo filter for
+    /// the plaintext kind is `{"$or":[{"kind":{"$exists":false}},
+    /// {"kind":"Attachment"}]}`.
+    #[derive(Default)]
+    pub enum UploadSessionKind {
+        /// A plaintext attachment, encrypted at rest by the server
+        #[default]
+        Attachment,
+        /// An E2EE DM attachment: ciphertext stored raw, minted as an
+        /// `E2EEBlob` whose id is the session id. `recipients` are copied
+        /// into the blob (each `fetched: false`).
+        E2ee {
+            sender_device_id: String,
+            recipients: Vec<E2EEBlobRecipient>,
+        },
+        /// A protected-channel file: ciphertext stored raw at the reserved
+        /// row's path, which complete marks `Uploaded`
+        ProtectedChannel {
+            channel_id: String,
+            server_id: String,
+            blob_id: String,
+            sender_device_id: String,
+        },
+    }
+
     /// One recorded part of a chunked upload.
     pub struct UploadPartRecord {
         /// Plaintext size of the part as uploaded
@@ -63,8 +97,12 @@ auto_derived!(
         pub id: String,
         /// User who opened the session; every route checks this
         pub uploader_id: String,
-        /// Target tag — `attachments` only (other tags need the image
-        /// pipeline that chunked uploads deliberately skip)
+        /// What the session uploads; every surface serves only its own kind
+        #[serde(default)]
+        pub kind: UploadSessionKind,
+        /// Target tag — `attachments` for the plaintext kind (other tags
+        /// need the image pipeline that chunked uploads deliberately skip),
+        /// `e2ee` / `protected` for the E2EE kinds
         pub tag: String,
         /// Client-declared filename, carried into the minted `File`
         pub filename: String,
@@ -79,8 +117,10 @@ auto_derived!(
         pub chunk_size: i64,
         /// Bucket the object is assembled in
         pub bucket_id: String,
-        /// Final object key (`chunked/{id}`) — the object is assembled in
-        /// place; nothing is ever renamed
+        /// Final object key, frozen at create (`UploadSession::path_for`):
+        /// `chunked/{id}`, `e2ee_chunked/{id}` or the protected row's
+        /// `e2ee_pc/{channel}/{blob}` — the object is assembled in place;
+        /// nothing is ever renamed
         pub path: String,
         /// S3 multipart upload id — the heart of the feature
         pub s3_upload_id: String,
@@ -135,7 +175,100 @@ impl UploadSessionState {
     }
 }
 
+impl UploadSessionKind {
+    /// The serde variant name, as stored: the whole `kind` value of an
+    /// `Attachment` row, the one key of the others' document
+    pub fn as_variant_str(&self) -> &'static str {
+        match self {
+            UploadSessionKind::Attachment => "Attachment",
+            UploadSessionKind::E2ee { .. } => "E2ee",
+            UploadSessionKind::ProtectedChannel { .. } => "ProtectedChannel",
+        }
+    }
+
+    /// The uploading device an E2EE kind is bound to; `None` for
+    /// `Attachment`
+    pub fn sender_device_id(&self) -> Option<&str> {
+        match self {
+            UploadSessionKind::Attachment => None,
+            UploadSessionKind::E2ee {
+                sender_device_id, ..
+            }
+            | UploadSessionKind::ProtectedChannel {
+                sender_device_id, ..
+            } => Some(sender_device_id),
+        }
+    }
+}
+
 impl UploadSession {
+    /// The frozen object key of a session of `kind` with id `id`
+    pub fn path_for(kind: &UploadSessionKind, id: &str) -> String {
+        match kind {
+            UploadSessionKind::Attachment => format!("chunked/{id}"),
+            UploadSessionKind::E2ee { .. } => format!("{E2EE_CHUNKED_PREFIX}{id}"),
+            UploadSessionKind::ProtectedChannel {
+                channel_id,
+                blob_id,
+                ..
+            } => ProtectedChannelBlob::object_path(channel_id, blob_id),
+        }
+    }
+
+    /// Open a `Pending` session of an E2EE kind. The parts are stored raw
+    /// (the client already encrypted them), so `filename`,
+    /// `declared_content_type`, `nonce_prefix` and `head_b64` are empty and
+    /// `key_id` is `None`. The path comes from `path_for` and is frozen;
+    /// `s3_upload_id` is empty until the caller has created the multipart
+    /// upload at that path and sets it, before the insert. `ttl` is the
+    /// uploader's tier TTL.
+    pub fn new_e2ee(
+        uploader_id: String,
+        kind: UploadSessionKind,
+        total_size: i64,
+        chunk_size: i64,
+        bucket_id: String,
+        ttl: Duration,
+    ) -> UploadSession {
+        debug_assert!(kind != UploadSessionKind::Attachment);
+        let id = ulid::Ulid::new().to_string();
+        let tag = match kind {
+            UploadSessionKind::ProtectedChannel { .. } => "protected",
+            _ => "e2ee",
+        };
+        let now = Timestamp::now_utc();
+        UploadSession {
+            path: Self::path_for(&kind, &id),
+            id,
+            uploader_id,
+            kind,
+            tag: tag.to_string(),
+            filename: String::new(),
+            declared_content_type: String::new(),
+            total_size,
+            chunk_size,
+            bucket_id,
+            s3_upload_id: String::new(),
+            nonce_prefix: String::new(),
+            key_id: None,
+            parts: HashMap::new(),
+            in_flight: HashMap::new(),
+            head_b64: String::new(),
+            state: UploadSessionState::Pending,
+            composite_hash: None,
+            file_id: None,
+            created_at: now,
+            expires_at: now + ttl,
+        }
+    }
+
+    /// Whether `user_id` on `device_id` owns this session: its uploader
+    /// AND the device its kind is bound to. Always false for `Attachment`,
+    /// which no device owns (the plaintext routes check the uploader).
+    pub fn is_owned_by_device(&self, user_id: &str, device_id: &str) -> bool {
+        self.uploader_id == user_id && self.kind.sender_device_id() == Some(device_id)
+    }
+
     /// Open a `Pending` session with `key_id: None` ("legacy"); callers that
     /// encrypt under a named file key set `session.key_id` after construction,
     /// before the session is inserted.
@@ -153,9 +286,10 @@ impl UploadSession {
     ) -> UploadSession {
         let id = ulid::Ulid::new().to_string();
         UploadSession {
-            path: format!("chunked/{id}"),
+            path: Self::path_for(&UploadSessionKind::Attachment, &id),
             id,
             uploader_id,
+            kind: UploadSessionKind::Attachment,
             tag,
             filename,
             declared_content_type,

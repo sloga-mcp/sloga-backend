@@ -26,7 +26,7 @@ struct MigrationInfo {
     revision: i32,
 }
 
-pub const LATEST_REVISION: i32 = 87; // MUST BE +1 to last migration
+pub const LATEST_REVISION: i32 = 88; // MUST BE +1 to last migration
 
 pub async fn migrate_database(db: &MongoDb) {
     let migrations = db.col::<Document>("migrations");
@@ -3374,6 +3374,52 @@ pub async fn run_migrations(db: &MongoDb, revision: i32) -> i32 {
             .expect("Failed to create guest indexes.");
     }
 
+    // E2EE attachments phase 4 slice 2 (chunked uploads) = 87/88, after
+    // guest accounts' 86/87. The number lives in this guard,
+    // LATEST_REVISION, the latest-revision pin, the 87 count in the
+    // guard-count pin of `afk_backfill_tests` and the `revision_88_*` test
+    // in `tests`.
+    if revision <= 87 {
+        info!("Running migration [revision 87 / 11-12-2026]: Create protected_upload_releases with its TTL index, the chunked reservation index on protected_channel_blobs and the path index on upload_sessions (phase 4 slice 2)");
+
+        // Collections and indexes only: no existing document changes. The
+        // release counters are written inside the blob transactions, so
+        // their collection is created up front; an earlier run may have
+        // created it, so only NamespaceExists is tolerated. The indexes come
+        // from shared helpers (the blob one is the S3 helper, which init.rs
+        // also calls); a re-run is a no-op, and a same-named index with
+        // another spec fails createIndexes and panics, so the revision is
+        // not advanced without them.
+        if let Err(error) = db
+            .db()
+            .create_collection(PROTECTED_UPLOAD_RELEASES_COLLECTION)
+            .await
+        {
+            // 48 = NamespaceExists.
+            let exists = matches!(
+                *error.kind,
+                crate::mongodb::error::ErrorKind::Command(ref command) if command.code == 48
+            );
+            if !exists {
+                panic!(
+                    "Failed to create {PROTECTED_UPLOAD_RELEASES_COLLECTION} collection: {error}"
+                );
+            }
+        }
+
+        create_protected_blob_indexes(&db.db())
+            .await
+            .expect("Failed to create the chunked reservation index.");
+
+        create_protected_upload_release_indexes(&db.db())
+            .await
+            .expect("Failed to create protected upload release indexes.");
+
+        create_upload_session_indexes(&db.db())
+            .await
+            .expect("Failed to create upload session indexes.");
+    }
+
     // Reminder to update LATEST_REVISION when adding new migrations.
     LATEST_REVISION.max(revision)
 }
@@ -3415,6 +3461,9 @@ pub const PROTECTED_BLOB_COLLECTIONS: [&str; 3] = [
     "protected_channel_storage",
     "protected_channel_egress",
 ];
+
+/// The daily release counters of chunked protected uploads (revision 87)
+pub const PROTECTED_UPLOAD_RELEASES_COLLECTION: &str = "protected_upload_releases";
 
 /// Revision 76: the Prot indexes, shared by the migration and `init.rs` (same shape as
 /// create_payment_indexes). Re-running is a no-op.
@@ -3797,7 +3846,8 @@ pub async fn create_prot_store_indexes(
 }
 
 /// Revision 83: the protected channel file indexes, shared by the migration and `init.rs` (same
-/// shape as create_prot_store_indexes). Re-running is a no-op.
+/// shape as create_prot_store_indexes). Re-running is a no-op. Revision 87 added the chunked
+/// reservation index and runs this helper again, so a database past 83 gets it too.
 ///
 /// `protected_channel_storage` needs nothing beyond `_id`: each document is keyed by its channel
 /// id, and only ever read and written by it or paged in its order.
@@ -3843,6 +3893,70 @@ pub async fn create_protected_blob_indexes(
                     "state": 1_i32
                 },
                 "name": "protected_channel_blobs_channel_uploader_state"
+            },
+            // Revision 87: serves the idle pass over chunked reservations,
+            // `Reserved` rows by `reserved_until`, then by id (the cursor's
+            // tie-break). Partial: only a chunked row carries
+            // `reserved_until`.
+            {
+                "key": {
+                    "state": 1_i32,
+                    "reserved_until": 1_i32,
+                    "_id": 1_i32
+                },
+                "name": "protected_channel_blobs_chunked_reserved_until",
+                "partialFilterExpression": {
+                    "chunked": true
+                }
+            }
+        ]
+    })
+    .await?;
+
+    Ok(())
+}
+
+/// Revision 87: the TTL index of `protected_upload_releases`. Re-running is a no-op.
+///
+/// Each document is one uploader's released chunked-upload bytes in one channel for one UTC day,
+/// keyed by `ProtectedUploadRelease::key` and read and written only by that id. As for the egress
+/// counters, the TTL index removes a day once its `expires_at` (the end of the day plus two days)
+/// has passed, which MongoDB only does for a BSON date.
+pub async fn create_protected_upload_release_indexes(
+    db: &crate::mongodb::Database,
+) -> Result<(), crate::mongodb::error::Error> {
+    db.run_command(doc! {
+        "createIndexes": PROTECTED_UPLOAD_RELEASES_COLLECTION,
+        "indexes": [
+            {
+                "key": {
+                    "expires_at": 1_i32
+                },
+                "name": "protected_upload_releases_expires",
+                "expireAfterSeconds": 0_i32
+            }
+        ]
+    })
+    .await?;
+
+    Ok(())
+}
+
+/// Revision 87: the `upload_sessions` path index. Re-running is a no-op.
+///
+/// Serves `fetch_upload_session_by_path`: the sweep of unfinished multipart uploads finds the
+/// session of an object key by it. Not unique: every path embeds its session id already.
+pub async fn create_upload_session_indexes(
+    db: &crate::mongodb::Database,
+) -> Result<(), crate::mongodb::error::Error> {
+    db.run_command(doc! {
+        "createIndexes": "upload_sessions",
+        "indexes": [
+            {
+                "key": {
+                    "path": 1_i32
+                },
+                "name": "upload_sessions_path"
             }
         ]
     })
@@ -4467,8 +4581,8 @@ mod afk_backfill_tests {
     #[test]
     fn latest_revision_is_pinned() {
         assert_eq!(
-            LATEST_REVISION, 87,
-            "the AFK backfill is revision 72, the ViewAuditLog backfill 73, the payments collections 74, protected channels 75, the Prot collections 76, E2EE removal tombstones 77, protected channels S2 78, the Prot tanks (S5b) 79, protected channels S4 80, the Prot store (S6) 81, passkeys 82, protected channels S3 83, message_expiries 84, e2ee_dm_marks 85, guest accounts 86"
+            LATEST_REVISION, 88,
+            "the AFK backfill is revision 72, the ViewAuditLog backfill 73, the payments collections 74, protected channels 75, the Prot collections 76, E2EE removal tombstones 77, protected channels S2 78, the Prot tanks (S5b) 79, protected channels S4 80, the Prot store (S6) 81, passkeys 82, protected channels S3 83, message_expiries 84, e2ee_dm_marks 85, guest accounts 86, phase 4 slice 2 chunked uploads 87"
         );
     }
 
@@ -4521,12 +4635,12 @@ mod afk_backfill_tests {
 
     /// The AFK backfill was the last migration when it landed; so were
     /// revision 81 (the Prot store, S6), the passkeys block (82),
-    /// protected channels S3 (83), message_expiries (84) and
-    /// e2ee_dm_marks (85), and guest accounts (86) now is. The 72 to 86
-    /// guards are pinned to exactly one block each, and the last guard to
-    /// `LATEST_REVISION - 1`.
+    /// protected channels S3 (83), message_expiries (84),
+    /// e2ee_dm_marks (85) and guest accounts (86), and phase 4 slice 2
+    /// chunked uploads (87) now is. The 72 to 87 guards are pinned to
+    /// exactly one block each, and the last guard to `LATEST_REVISION - 1`.
     #[test]
-    fn backfill_is_guarded_by_revision_72_and_revision_86_is_the_last_migration() {
+    fn backfill_is_guarded_by_revision_72_and_revision_87_is_the_last_migration() {
         let guards: Vec<i32> = shipping()
             .match_indices("if revision <= ")
             .map(|(at, needle)| {
@@ -4611,6 +4725,11 @@ mod afk_backfill_tests {
             guards.iter().filter(|guard| **guard == 85).count(),
             1,
             "exactly one `if revision <= 85` block"
+        );
+        assert_eq!(
+            guards.iter().filter(|guard| **guard == 87).count(),
+            1,
+            "exactly one `if revision <= 87` block"
         );
         assert_eq!(
             guards.iter().max(),
@@ -8144,12 +8263,14 @@ mod tests {
     }
 
     /// The S3 schema: `protected_channel_blobs` carrying exactly `_id_` and
-    /// the four pinned indexes, `protected_channel_storage` keyed by `_id`
+    /// the five pinned indexes (the chunked reservation one since revision
+    /// 87, from the same helper), `protected_channel_storage` keyed by `_id`
     /// only, and `protected_channel_egress` carrying `_id_` and the TTL
     /// index. Spelled out here rather than read from
     /// `create_protected_blob_indexes()` / `create_protected_egress_indexes()`,
-    /// so a drift in a shared spec fails. Only `{ message_id: 1 }` (sparse)
-    /// and `{ expires_at: 1 }` (expireAfterSeconds 0) carry an option.
+    /// so a drift in a shared spec fails. Only `{ message_id: 1 }` (sparse),
+    /// the chunked reservation index (partial on `chunked: true`) and
+    /// `{ expires_at: 1 }` (expireAfterSeconds 0) carry an option.
     async fn assert_has_the_s3_schema(mongo: &crate::MongoDb) {
         let collections = collection_names(mongo).await;
         for name in [
@@ -8187,6 +8308,11 @@ mod tests {
                     doc! {}
                 ),
                 spec(
+                    "protected_channel_blobs_chunked_reserved_until",
+                    &["state", "reserved_until", "_id"],
+                    doc! { "partialFilterExpression": { "chunked": true } }
+                ),
+                spec(
                     "protected_channel_blobs_message",
                     &["message_id"],
                     doc! { "sparse": true }
@@ -8219,7 +8345,7 @@ mod tests {
     }
 
     /// A fresh database (init.rs) carries the three S3 collections, the
-    /// four blob indexes and the egress TTL index.
+    /// five blob indexes and the egress TTL index.
     #[tokio::test]
     async fn init_creates_the_s3_collections_and_indexes() {
         // Named by hand for the same 63-character reason as above.
@@ -8248,7 +8374,7 @@ mod tests {
     }
 
     /// Revision 83 on a database stored at 82 (no S3 collection present)
-    /// creates the three collections, the four blob indexes and the egress
+    /// creates the three collections, the five blob indexes and the egress
     /// TTL index and returns LATEST_REVISION. A second run (the stored
     /// revision unadvanced after a crash) is a no-op over them and their
     /// rows, and a database at LATEST_REVISION does not run the block: a
@@ -8336,6 +8462,183 @@ mod tests {
 
         db.drop_database().await;
         guard.disarm();
+    }
+
+    /// The revision 88 schema (the `<= 87` block): `protected_upload_releases`
+    /// carrying exactly `_id_` and the TTL index, `upload_sessions` exactly
+    /// `_id_` and the path index, and the chunked reservation index among the
+    /// blob indexes (all of which `assert_has_the_s3_schema` pins). Spelled
+    /// out here so a drift in a shared spec fails.
+    async fn assert_has_the_revision_88_schema(mongo: &crate::MongoDb) {
+        let collections = collection_names(mongo).await;
+        assert!(
+            collections
+                .iter()
+                .any(|collection| collection == "protected_upload_releases"),
+            "protected_upload_releases missing from {collections:?}"
+        );
+
+        let spec = |name: &str, key: &[&str], options: Document| -> IndexSpec {
+            (
+                name.to_string(),
+                key.iter()
+                    .map(|field| (field.to_string(), Bson::Int32(1)))
+                    .collect(),
+                options,
+            )
+        };
+        assert_eq!(
+            index_specs(mongo, "protected_upload_releases").await,
+            vec![
+                spec("_id_", &["_id"], doc! {}),
+                spec(
+                    "protected_upload_releases_expires",
+                    &["expires_at"],
+                    doc! { "expireAfterSeconds": 0_i32 }
+                ),
+            ],
+            "protected_upload_releases indexes"
+        );
+        assert_eq!(
+            index_specs(mongo, "upload_sessions").await,
+            vec![
+                spec("_id_", &["_id"], doc! {}),
+                spec("upload_sessions_path", &["path"], doc! {}),
+            ],
+            "upload_sessions indexes"
+        );
+        let chunked = spec(
+            "protected_channel_blobs_chunked_reserved_until",
+            &["state", "reserved_until", "_id"],
+            doc! { "partialFilterExpression": { "chunked": true } },
+        );
+        let blobs = index_specs(mongo, "protected_channel_blobs").await;
+        assert!(blobs.contains(&chunked), "{blobs:?}");
+    }
+
+    /// Revision 88 (the `<= 87` block) on a database stored at 87 creates
+    /// the release counters' collection and TTL index, the chunked
+    /// reservation index and the session path index, and returns
+    /// LATEST_REVISION. A second run (the stored revision unadvanced after a
+    /// crash) is a no-op over them and their rows; from 82 the S3 block and
+    /// this one agree on the blob indexes; and a database at LATEST_REVISION
+    /// does not run the block: dropped indexes stay gone.
+    #[tokio::test]
+    async fn revision_88_indexes_and_ttl() {
+        // Named by hand for the same 63-character reason as above.
+        let db = crate::DatabaseInfo::Test("migration_rev88_chunked".to_string())
+            .connect()
+            .await
+            .expect("Database connection failed.");
+        db.drop_database().await;
+        let guard = crate::test_teardown::TestDatabaseGuard::arm(&db).await;
+
+        {
+            #[allow(irrefutable_let_patterns)]
+            let Database::MongoDb(mongo) = db.clone() else {
+                // The migration scripts are MongoDB-only.
+                db.drop_database().await;
+                guard.disarm();
+                return;
+            };
+
+            assert_eq!(
+                super::run_migrations(&mongo, 87).await,
+                super::LATEST_REVISION
+            );
+            assert_has_the_revision_88_schema(&mongo).await;
+
+            // Expires in 2100, so the TTL monitor leaves it alone.
+            let releases = mongo.col::<Document>("protected_upload_releases");
+            releases
+                .insert_one(doc! {
+                    "_id": "r:2:C1:2:U1:20261128",
+                    "channel_id": "C1",
+                    "user_id": "U1",
+                    "day": 20261128_i32,
+                    "bytes": 1_i64,
+                    "expires_at": crate::mongodb::bson::DateTime::from_millis(4_102_444_800_000)
+                })
+                .await
+                .expect("a release row");
+            let sessions = mongo.col::<Document>("upload_sessions");
+            sessions
+                .insert_one(doc! { "_id": "S1", "path": "e2ee_chunked/S1" })
+                .await
+                .expect("a session row");
+
+            // Re-running over populated collections changes nothing.
+            assert_eq!(
+                super::run_migrations(&mongo, 87).await,
+                super::LATEST_REVISION,
+                "a re-run"
+            );
+            assert_has_the_revision_88_schema(&mongo).await;
+            assert_eq!(releases.count_documents(doc! {}).await.expect("count"), 1);
+            assert_eq!(sessions.count_documents(doc! {}).await.expect("count"), 1);
+
+            // From 82, block 83 and this block build one set of blob indexes.
+            assert_eq!(
+                super::run_migrations(&mongo, 82).await,
+                super::LATEST_REVISION
+            );
+            assert_has_the_s3_schema(&mongo).await;
+            assert_has_the_revision_88_schema(&mongo).await;
+
+            // At LATEST_REVISION the block does not run.
+            let dropped = [
+                (
+                    "protected_upload_releases",
+                    "protected_upload_releases_expires",
+                ),
+                ("upload_sessions", "upload_sessions_path"),
+                (
+                    "protected_channel_blobs",
+                    "protected_channel_blobs_chunked_reserved_until",
+                ),
+            ];
+            for (collection, index) in dropped {
+                mongo
+                    .db()
+                    .run_command(doc! { "dropIndexes": collection, "index": index })
+                    .await
+                    .expect("drop an index");
+            }
+            assert_eq!(
+                super::run_migrations(&mongo, super::LATEST_REVISION).await,
+                super::LATEST_REVISION
+            );
+            for (collection, index) in dropped {
+                assert!(
+                    !index_specs(&mongo, collection)
+                        .await
+                        .iter()
+                        .any(|(name, _, _)| name == index),
+                    "{collection} {index}"
+                );
+            }
+        }
+
+        db.drop_database().await;
+        guard.disarm();
+    }
+
+    /// Fresh databases skip the migrations, so init.rs must build the
+    /// revision 88 schema too. The chunked reservation index comes with the
+    /// S3 blob helper init.rs already calls; the release counters'
+    /// collection and TTL index and the session path index need their own
+    /// calls there.
+    #[test]
+    fn init_builds_the_revision_88_schema() {
+        let init = include_str!("init.rs");
+        for needle in [
+            "PROTECTED_UPLOAD_RELEASES_COLLECTION",
+            "create_protected_blob_indexes(&db)",
+            "create_protected_upload_release_indexes(&db)",
+            "create_upload_session_indexes(&db)",
+        ] {
+            assert!(init.contains(needle), "init.rs must contain {needle}");
+        }
     }
 
     /// A same-named blob index with another spec makes revision 83 panic

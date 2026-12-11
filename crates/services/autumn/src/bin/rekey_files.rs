@@ -5386,6 +5386,7 @@ mod tests {
             message_id: Some("01JE0A7YF3PG8S1D4M6KQ2ZT5Y".to_string()),
             deleted_reason: None,
             held: false,
+            reserved_until: None,
             created_at: now,
             updated_at: now,
         }

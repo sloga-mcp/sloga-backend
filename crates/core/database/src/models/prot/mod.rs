@@ -10,7 +10,7 @@
 //!  prot_goals -> prot_tanks -> prot_runtime -> prot_notices ->
 //!  prot_contributor_prefs -> prot_store_intents -> prot_store_purchases ->
 //!  prot_store_cursors -> protected_channel_blobs -> protected_channel_storage ->
-//!  protected_channel_egress`
+//!  protected_channel_egress -> protected_upload_releases`
 //!
 //! S1's documented order (`protected_channels/ops/reference.rs`) comes
 //! first, then S5a's (`cipher_memberships -> prot_ledger -> prot_accounts`,

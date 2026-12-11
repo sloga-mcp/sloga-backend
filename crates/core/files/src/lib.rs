@@ -127,6 +127,35 @@ pub async fn list_objects_in_s3(
     report_internal_error!(storage().await.list_objects(bucket_id, prefix).await)
 }
 
+/// One in-progress multipart upload in a bucket listing
+#[derive(Debug, Clone)]
+pub struct S3MultipartUpload {
+    /// Key the upload assembles into
+    pub key: String,
+    /// S3 upload id
+    pub upload_id: String,
+    /// When the upload was initiated, in whole seconds since the epoch, None
+    /// if the store omitted it
+    pub initiated_unix: Option<i64>,
+}
+
+/// List every in-progress multipart upload under a key prefix
+///
+/// MinIO matches `prefix` against whole keys only, so on the dev store a
+/// directory-style prefix such as `e2ee_chunked/` lists nothing. R2 and S3
+/// treat it as a true prefix.
+pub async fn list_multipart_uploads_in_s3(
+    bucket_id: &str,
+    prefix: &str,
+) -> Result<Vec<S3MultipartUpload>> {
+    report_internal_error!(
+        storage()
+            .await
+            .list_multipart_uploads(bucket_id, prefix)
+            .await
+    )
+}
+
 /// Stream an object's raw (still-encrypted) bytes
 pub async fn fetch_stream_from_s3(
     bucket_id: &str,
@@ -999,5 +1028,198 @@ mod raw_stream_tests {
         assert_nothing_left(&target);
         let state = target.state.lock().unwrap();
         assert_eq!((state.aborts, state.deletes), (1, 1));
+    }
+}
+
+/// Against the dev compose MinIO. MinIO matches a ListMultipartUploads prefix
+/// against whole keys only, so every listing here names an exact key.
+#[cfg(test)]
+mod multipart_listing_tests {
+    use std::collections::BTreeSet;
+    use std::future::Future;
+    use std::sync::{Arc, Mutex};
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    use super::*;
+
+    /// The scratch bucket the S3-backed tests use; never the prod one
+    const TEST_BUCKET: &str = "autumn-upload-tests";
+
+    /// The dev store's key (`compose.yml`)
+    const DEV_KEY_ID: &str = "minioautumn";
+
+    /// Refuse to run against anything but the local dev store
+    async fn check_store() {
+        let s3 = revolt_config::config().await.files.s3;
+        let local = ["http://127.0.0.1:", "http://localhost:", "http://[::1]:"]
+            .iter()
+            .any(|origin| s3.endpoint.starts_with(origin));
+        assert!(local, "endpoint {:?} is not local", s3.endpoint);
+        assert_eq!(
+            s3.access_key_id, DEV_KEY_ID,
+            "the store key is not the dev one"
+        );
+    }
+
+    async fn ensure_bucket() {
+        // Already-exists is fine
+        let _ = storage().await.create_bucket(TEST_BUCKET).await;
+    }
+
+    /// The uploads a test opened
+    #[derive(Clone, Default)]
+    struct Opened(Arc<Mutex<Vec<(String, String)>>>);
+
+    impl Opened {
+        async fn open(&self, key: &str) -> String {
+            let upload_id = create_multipart_in_s3(TEST_BUCKET, key)
+                .await
+                .expect("create multipart upload");
+            self.0
+                .lock()
+                .unwrap()
+                .push((key.to_owned(), upload_id.clone()));
+            upload_id
+        }
+
+        fn all(&self) -> Vec<(String, String)> {
+            self.0
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .clone()
+        }
+    }
+
+    /// Run a test body with a fresh key root, then abort every upload it
+    /// opened, even if the body panicked, and prove none is left
+    async fn with_uploads<F, Fut>(test: F)
+    where
+        F: FnOnce(Opened, String) -> Fut,
+        Fut: Future<Output = ()> + Send + 'static,
+    {
+        check_store().await;
+        ensure_bucket().await;
+
+        let opened = Opened::default();
+        let root = format!("files-tests/{}", uuid::Uuid::new_v4());
+        let outcome = tokio::spawn(test(opened.clone(), root)).await;
+
+        let all = opened.all();
+        for (key, upload_id) in &all {
+            abort_multipart_in_s3(TEST_BUCKET, key, upload_id)
+                .await
+                .expect("abort a test upload");
+        }
+
+        if let Err(error) = outcome {
+            std::panic::resume_unwind(error.into_panic());
+        }
+
+        let keys: BTreeSet<&str> = all.iter().map(|(key, _)| key.as_str()).collect();
+        for key in keys {
+            let left = list_multipart_uploads_in_s3(TEST_BUCKET, key)
+                .await
+                .expect("list after cleanup");
+            assert!(left.is_empty(), "uploads left at {key}: {left:?}");
+        }
+    }
+
+    fn ids(uploads: &[S3MultipartUpload]) -> BTreeSet<String> {
+        uploads
+            .iter()
+            .map(|upload| upload.upload_id.clone())
+            .collect()
+    }
+
+    fn now_unix() -> i64 {
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("clock")
+            .as_secs() as i64
+    }
+
+    #[tokio::test]
+    async fn lists_only_under_prefix() {
+        with_uploads(|opened, root| async move {
+            let key = format!("{root}/e2ee_chunked/x");
+            let mut expected = BTreeSet::new();
+            for _ in 0..3 {
+                expected.insert(opened.open(&key).await);
+            }
+            // A sibling key and the same name under another prefix
+            opened.open(&format!("{root}/e2ee_chunked/y")).await;
+            opened.open(&format!("{root}/chunked/x")).await;
+
+            let listed = list_multipart_uploads_in_s3(TEST_BUCKET, &key)
+                .await
+                .expect("list");
+            assert_eq!(ids(&listed), expected);
+            assert_eq!(listed.len(), expected.len(), "an upload was listed twice");
+            assert!(listed.iter().all(|upload| upload.key == key));
+
+            // One upload per page: three pages, each started from the
+            // markers the last one returned
+            let paged = storage()
+                .await
+                .list_multipart_uploads_paged(TEST_BUCKET, &key, Some(1))
+                .await
+                .expect("paged list");
+            assert_eq!(ids(&paged), expected);
+            assert_eq!(paged.len(), expected.len(), "an upload was listed twice");
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn reports_initiated_time() {
+        with_uploads(|opened, root| async move {
+            let key = format!("{root}/e2ee_chunked/x");
+            let before = now_unix();
+            let upload_id = opened.open(&key).await;
+            let after = now_unix();
+
+            let listed = list_multipart_uploads_in_s3(TEST_BUCKET, &key)
+                .await
+                .expect("list");
+            let upload = listed
+                .iter()
+                .find(|upload| upload.upload_id == upload_id)
+                .expect("the upload is listed");
+
+            let initiated = upload.initiated_unix.expect("an initiated time");
+            // A minute of slack for the store's clock
+            assert!(
+                (before - 60..=after + 60).contains(&initiated),
+                "initiated {initiated} is outside {before}..={after}"
+            );
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn aborted_upload_disappears() {
+        with_uploads(|opened, root| async move {
+            let key = format!("{root}/e2ee_chunked/x");
+            let aborted = opened.open(&key).await;
+            let kept = opened.open(&key).await;
+
+            let listed = list_multipart_uploads_in_s3(TEST_BUCKET, &key)
+                .await
+                .expect("list");
+            assert_eq!(
+                ids(&listed),
+                BTreeSet::from([aborted.clone(), kept.clone()])
+            );
+
+            abort_multipart_in_s3(TEST_BUCKET, &key, &aborted)
+                .await
+                .expect("abort");
+
+            let listed = list_multipart_uploads_in_s3(TEST_BUCKET, &key)
+                .await
+                .expect("list");
+            assert_eq!(ids(&listed), BTreeSet::from([kept]));
+        })
+        .await;
     }
 }

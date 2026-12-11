@@ -19,6 +19,11 @@ impl AbstractUploadSessions for ReferenceDb {
         rows.get(id).cloned().ok_or_else(|| create_error!(NotFound))
     }
 
+    async fn fetch_upload_session_by_path(&self, path: &str) -> Result<Option<UploadSession>> {
+        let rows = self.upload_sessions.lock().await;
+        Ok(rows.values().find(|row| row.path == path).cloned())
+    }
+
     async fn count_active_upload_sessions_for_user(&self, uploader_id: &str) -> Result<u64> {
         let rows = self.upload_sessions.lock().await;
         Ok(rows

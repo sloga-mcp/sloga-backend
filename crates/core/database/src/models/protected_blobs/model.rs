@@ -71,6 +71,13 @@ auto_derived!(
         /// method skips held rows.
         #[serde(default)]
         pub held: bool,
+        /// Chunked rows only: until when the reservation counts as live.
+        /// Set at create, moved forward by every part and by complete; a
+        /// `Reserved` chunked row past it is idle and released by the
+        /// reconciler's idle pass. Always set on a chunked row and never
+        /// on a one-shot one; old rows read `None`.
+        #[serde(skip_serializing_if = "Option::is_none", default)]
+        pub reserved_until: Option<Timestamp>,
         /// When the row was created
         pub created_at: Timestamp,
         /// Last state change
@@ -124,6 +131,30 @@ auto_derived!(
         /// and the document would never expire).
         pub expires_at: Timestamp,
     }
+
+    /// Ciphertext bytes of one uploader's chunked reservations in one
+    /// channel released on one UTC day (`protected_upload_releases`): by
+    /// the idle pass, the session reaper, the access pass and the owner's
+    /// release. Read by the chunked create, which refuses an uploader who
+    /// released a whole tier's worth today (OD-R5-12). A self-abort is not
+    /// charged.
+    pub struct ProtectedUploadRelease {
+        /// `ProtectedUploadRelease::key(channel_id, user_id, day)`
+        #[serde(rename = "_id")]
+        pub id: String,
+        /// Channel id
+        pub channel_id: String,
+        /// Uploader
+        pub user_id: String,
+        /// UTC day as `yyyymmdd`
+        pub day: i32,
+        /// Bytes released that day
+        pub bytes: i64,
+        /// End of the day plus two days. As for the egress counters, the
+        /// Mongo driver stores a BSON date (the TTL index reads it) and
+        /// never writes this struct with a typed insert.
+        pub expires_at: Timestamp,
+    }
 );
 
 impl ProtectedBlobState {
@@ -167,6 +198,19 @@ impl ProtectedChannelEgress {
     pub fn user_key(channel_id: &str, user_id: &str, day: i32) -> String {
         format!(
             "u:{}:{channel_id}:{}:{user_id}:{day}#",
+            channel_id.len(),
+            user_id.len()
+        )
+    }
+}
+
+impl ProtectedUploadRelease {
+    /// The id of `user_id`'s release counter in `channel_id` on `day`.
+    /// Both ids carry their length, as in `ProtectedChannelEgress::user_key`,
+    /// so two different (channel, user, day) never share one.
+    pub fn key(channel_id: &str, user_id: &str, day: i32) -> String {
+        format!(
+            "r:{}:{channel_id}:{}:{user_id}:{day}",
             channel_id.len(),
             user_id.len()
         )

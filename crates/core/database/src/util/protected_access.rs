@@ -43,7 +43,7 @@ use revolt_result::{Error, ErrorType, Result};
 use crate::{
     events::client::EventV1, seat_list_channel_server, util::permissions::perms, AuditLogAction,
     AuditLogChange, AuditLogDraft, AuditLogEntry, AuditValue, Channel, Database, Member,
-    SeatReleaseCause, Server, User, PROTECTED_SCOPE_SEATS,
+    MlsGroupKind, ProtectedChannelBlob, SeatReleaseCause, Server, User, PROTECTED_SCOPE_SEATS,
 };
 
 /// Whether the holder of an active seat in `channel` lacks access to it
@@ -87,6 +87,61 @@ pub async fn seat_holder_lacks_access(
     !calculate_channel_permissions(&mut query)
         .await
         .has_channel_permission(ChannelPermission::ViewChannel)
+}
+
+/// Whether the uploader of the chunked reservation `blob` still passes
+/// steps 3 to 5 of the protected file routes (autumn's `live_access`) with
+/// the row's user and device: the channel is a protected server text
+/// channel, the user keeps access to it ([`seat_holder_lacks_access`]) and
+/// holds an active seat, and the device is a member of the channel's open
+/// Text group.
+///
+/// A row that is not found (channel, server, user or membership) is
+/// `Ok(false)`, as `live_access` answers `NotFound` for it. Any other read
+/// error is `Err`: the caller keeps the reservation and tries again on its
+/// next pass.
+pub async fn chunked_uploader_keeps_access(
+    db: &Database,
+    blob: &ProtectedChannelBlob,
+) -> Result<bool> {
+    // 3. A protected server text channel
+    let Some(channel) = found(db.fetch_channel(&blob.channel_id).await)? else {
+        return Ok(false);
+    };
+    if !channel.is_protected() {
+        return Ok(false);
+    }
+    let Some(server_id) = channel.server() else {
+        return Ok(false);
+    };
+    let Some(server) = found(db.fetch_server(server_id).await)? else {
+        return Ok(false);
+    };
+
+    // 4. Access (ViewChannel, not a bot, not staff) and an active seat
+    let Some(user) = found(db.fetch_user(&blob.uploader_user_id).await)? else {
+        return Ok(false);
+    };
+    let Some(member) = found(db.fetch_member(&server.id, &user.id).await)? else {
+        return Ok(false);
+    };
+    if seat_holder_lacks_access(db, Some(&user), Some(&member), &channel, &server).await {
+        return Ok(false);
+    }
+    let seated = db
+        .fetch_channel_seats_for_user(&user.id)
+        .await?
+        .iter()
+        .any(|seat| seat.channel_id == channel.id() && seat.user_id == user.id && seat.is_active());
+    if !seated {
+        return Ok(false);
+    }
+
+    // 5. The device is in the open Text group
+    Ok(db
+        .fetch_open_mls_group_for_channel(channel.id(), MlsGroupKind::Text)
+        .await?
+        .is_some_and(|group| group.has_member(&user.id, &blob.uploader_device_id)))
 }
 
 /// Release every active seat of `channel_id` whose holder lacks access
@@ -416,13 +471,15 @@ mod tests {
     use revolt_permissions::{ChannelPermission, OverrideField, DEFAULT_PERMISSION_SERVER};
 
     use super::{
-        apply_release_plan, plan_channel, reconcile_channel_at, reconcile_member_in_server_at,
-        reconcile_server_at, seat_holder_lacks_access, seat_release_cause_name, Changed,
+        apply_release_plan, chunked_uploader_keeps_access, plan_channel, reconcile_channel_at,
+        reconcile_member_in_server_at, reconcile_server_at, seat_holder_lacks_access,
+        seat_release_cause_name, Changed,
     };
     use crate::{
         AuditLogAction, AuditLogChange, AuditValue, BotInformation, Channel, ChannelEntitlement,
         ChannelEntitlementSource, ChannelEntitlementState, ChannelSeat, Database, Member,
-        MemberCompositeKey, PartialMember, PartialUser, Role, SeatListBody, SeatListSubmission,
+        MemberCompositeKey, MlsGroup, MlsGroupKind, MlsMemberDevice, PartialMember, PartialUser,
+        ProtectedBlobState, ProtectedChannelBlob, Role, SeatListBody, SeatListSubmission,
         SeatReleaseCause, Server, User, SEAT_COOLDOWN_DAYS,
     };
 
@@ -1247,5 +1304,154 @@ mod tests {
                 seat_release_cause_name(cause)
             );
         }
+    }
+
+    /// Every device is in the open Text group of `CHANNEL`; `CHANNEL_2`
+    /// has a Call group only
+    async fn groups(db: &Database) {
+        let device = |user_id: &str| MlsMemberDevice {
+            user_id: user_id.to_string(),
+            device_id: device_of(user_id),
+        };
+        let group = |id_byte: u8, channel_id: &str, kind: MlsGroupKind| MlsGroup {
+            id: format!("{id_byte:02x}").repeat(32),
+            channel_id: channel_id.to_string(),
+            open: true,
+            created_by: device(USER_A),
+            created_at: at(0),
+            current_epoch: 0,
+            members: [USER_A, USER_B, USER_C, USER_D, USER_E]
+                .iter()
+                .map(|user_id| device(user_id))
+                .collect(),
+            closed_at: None,
+            superseded_by: None,
+            kind,
+            generation: matches!(kind, MlsGroupKind::Text).then_some(1),
+            seat_list_ad_sha256: None,
+            pending_removals: vec![],
+            member_added: vec![],
+            pending_device_removals: vec![],
+            signer_lost: None,
+            rejoin_readd: vec![],
+            history_visible_at_create: None,
+        };
+        for group in [
+            group(0xa1, CHANNEL, MlsGroupKind::Text),
+            group(0xa2, CHANNEL_2, MlsGroupKind::Call),
+        ] {
+            match db {
+                Database::Reference(reference) => {
+                    reference
+                        .mls_groups
+                        .lock()
+                        .await
+                        .insert(group.id.clone(), group);
+                }
+                #[cfg(feature = "mongodb")]
+                Database::MongoDb(mongo) => {
+                    mongo
+                        .col::<MlsGroup>("mls_groups")
+                        .insert_one(&group)
+                        .await
+                        .unwrap();
+                }
+            }
+        }
+    }
+
+    /// The device of `user_id` in `groups`
+    fn device_of(user_id: &str) -> String {
+        format!("{:0>32}", &user_id[20..]).to_lowercase()
+    }
+
+    /// A chunked reservation of `channel_id` by `user_id` on `device_id`
+    fn reservation(channel_id: &str, user_id: &str, device_id: &str) -> ProtectedChannelBlob {
+        let id = ulid::Ulid::new().to_string();
+        ProtectedChannelBlob {
+            path: ProtectedChannelBlob::object_path(channel_id, &id),
+            id,
+            channel_id: channel_id.to_string(),
+            server_id: SERVER.to_string(),
+            uploader_user_id: user_id.to_string(),
+            uploader_device_id: device_id.to_string(),
+            size: 1,
+            bucket_id: "attachments".to_string(),
+            chunked: true,
+            state: ProtectedBlobState::Reserved,
+            message_id: None,
+            deleted_reason: None,
+            held: false,
+            reserved_until: Some(at(1)),
+            created_at: at(0),
+            updated_at: at(0),
+        }
+    }
+
+    /// The idle pass's access arm answers as autumn's `live_access` (steps
+    /// 3 to 5) for the row's user and device: true only for a seated user
+    /// with View whose device is in the channel's open Text group
+    #[tokio::test]
+    async fn keeps_access_matches_live_access_fixtures() {
+        database_test!(|db| async move {
+            world(&db, &[USER_A, USER_B, USER_C, USER_E]).await;
+            groups(&db).await;
+            let keeps = |channel_id: &str, user_id: &str, device_id: String| {
+                let db = db.clone();
+                let blob = reservation(channel_id, user_id, &device_id);
+                async move { chunked_uploader_keeps_access(&db, &blob).await.unwrap() }
+            };
+
+            assert!(keeps(CHANNEL, USER_A, device_of(USER_A)).await, "the owner");
+            assert!(
+                keeps(CHANNEL, USER_C, device_of(USER_C)).await,
+                "a plain member"
+            );
+
+            for (channel_id, user_id, device_id, why) in [
+                (
+                    CHANNEL,
+                    USER_C,
+                    device_of(USER_A),
+                    "a device not in the group",
+                ),
+                (CHANNEL, USER_C, DEVICE_A.to_string(), "another device"),
+                (CHANNEL, USER_B, device_of(USER_B), "no View on the channel"),
+                (CHANNEL, USER_D, device_of(USER_D), "no seat, no View"),
+                (CHANNEL, USER_E, device_of(USER_E), "no user row"),
+                (CHANNEL_2, USER_C, device_of(USER_C), "a Call group only"),
+                (UNPROTECTED, USER_C, device_of(USER_C), "not protected"),
+                (
+                    "01J9Z3K4M5N6P7Q8R9S0T1V2W9",
+                    USER_C,
+                    device_of(USER_C),
+                    "no channel row",
+                ),
+            ] {
+                assert!(!keeps(channel_id, user_id, device_id).await, "{why}");
+            }
+
+            // A released seat loses it; another user's seat is no seat
+            db.release_channel_seats_for_user(USER_C, Some(SERVER), at(1))
+                .await
+                .unwrap();
+            assert!(
+                !keeps(CHANNEL, USER_C, device_of(USER_C)).await,
+                "a released seat"
+            );
+            assert!(keeps(CHANNEL, USER_A, device_of(USER_A)).await);
+
+            // A departed member
+            db.soft_delete_member(&MemberCompositeKey {
+                server: SERVER.to_string(),
+                user: USER_A.to_string(),
+            })
+            .await
+            .unwrap();
+            assert!(
+                !keeps(CHANNEL, USER_A, device_of(USER_A)).await,
+                "no membership"
+            );
+        });
     }
 }

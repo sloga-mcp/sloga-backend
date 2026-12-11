@@ -2414,6 +2414,597 @@ impl ProtectedChannelFeatures {
     }
 }
 
+/// Largest plaintext a chunked E2EE file may claim (phase 4 §4.1 item 1).
+/// It bounds what a tier may be set to; it is not a send limit. Going
+/// higher is a release of every shell, never a config edit
+pub const E2EE_STREAMED_PLAINTEXT_CEILING: u64 = 256_000_000_000;
+
+/// Largest plaintext of a one-shot E2EE file (`MAX_RENDER_PLAINTEXT`).
+/// Every tier allows at least this much, and a chunked upload must declare
+/// more than its ciphertext, `ae2a_ciphertext_len` of this = 90_001_388
+/// (the m1 floor)
+pub const E2EE_ONE_SHOT_PLAINTEXT_BOUNDARY: u64 = 90_000_000;
+
+const E2EE_AE2A_HEADER_SIZE: u64 = 12;
+const E2EE_AE2A_CHUNK_SIZE: u64 = 1024 * 1024;
+const E2EE_AE2A_TAG_SIZE: u64 = 16;
+
+/// Ciphertext length of an AE2A stream over `plaintext_len` bytes: a 12-byte
+/// header, then 1 MiB chunks, each followed by a 16-byte tag; an empty
+/// plaintext is one empty chunk. The formula of autumn's
+/// `protected_blobs::ae2a_ciphertext_len` and the native
+/// `expected_ciphertext_len`, except that it saturates at `u64::MAX` instead
+/// of overflowing, so the validator can feed it any configured value
+pub const fn ae2a_ciphertext_len(plaintext_len: u64) -> u64 {
+    let chunks = plaintext_len.div_ceil(E2EE_AE2A_CHUNK_SIZE);
+    let chunks = if chunks == 0 { 1 } else { chunks };
+    E2EE_AE2A_HEADER_SIZE
+        .saturating_add(plaintext_len)
+        .saturating_add(chunks.saturating_mul(E2EE_AE2A_TAG_SIZE))
+}
+
+/// Chunked E2EE attachments: DM sessions and Protected channel sessions
+/// (phase 4 §4.1, §4.1.1 m1, slice 2).
+///
+/// Ships OFF: the serde default leaves `enabled = false`, and the embedded
+/// `Revolt.toml` carries the block only as a commented example.
+///
+/// A bad block never stops a service. `config_no_cache()` unwraps the whole
+/// `Settings`, so a type error here would panic delta, autumn, crond and
+/// every other service at once. This block therefore has a hand-written
+/// `Deserialize`: it captures the raw `config::Value` and reads each key with
+/// config-rs's own coercions (`into_bool`, `into_uint`, the ones a derived
+/// field gets), so `REVOLT__FEATURES__E2EE_ATTACHMENTS__ENABLED=true` still
+/// works although it arrives as a string. A key that cannot be read, a key
+/// the block does not know, or a block that is not a table is recorded as a
+/// load fault; the block then reads `is_enabled() == false`, and
+/// `startup_report()` names the fault. `developer_user_ids` also takes one
+/// comma-separated string, the only form an environment variable can carry.
+///
+/// Callers read the tier through `tier_for` only after `is_enabled()`; crond
+/// reads `effective_complete_grace_secs()` and no tier field (§4.1.1 M4).
+/// Config sources are frozen into each process at first access: a change
+/// needs a restart of delta AND autumn (and crond for the grace).
+#[derive(Clone)]
+pub struct E2eeAttachmentFeatures {
+    /// Master switch. Off (or invalid), every new upload route answers
+    /// 404 and the limits route answers 20_000_000 (contract OQ-3)
+    pub enabled: bool,
+    /// Largest plaintext of one file, default tier
+    pub default_max_bytes: u64,
+    /// Largest plaintext of one file, developer tier
+    pub developer_max_bytes: u64,
+    /// User ids (26-character ULIDs, never names) on the developer tier.
+    /// Never logged: `Debug` and `startup_report` print the count only
+    pub developer_user_ids: Vec<String>,
+    /// Upload session lifetime in hours, default tier
+    pub default_session_ttl_hours: u32,
+    /// Upload session lifetime in hours, developer tier
+    pub developer_session_ttl_hours: u32,
+    /// Chunked DM blob retention in hours, default tier
+    pub default_retention_hours: u32,
+    /// Chunked DM blob retention in hours, developer tier
+    pub developer_retention_hours: u32,
+    /// Cap on recipient devices times declared size, refused at create
+    /// (M5), default tier
+    pub default_fanout_bytes: u64,
+    /// Fan-out cap, developer tier
+    pub developer_fanout_bytes: u64,
+    /// Per-user byte budget, open sessions plus unacked chunked blobs
+    /// (OD4; enforced in slice 3), default tier
+    pub default_budget_bytes: u64,
+    /// Per-user byte budget, developer tier
+    pub developer_budget_bytes: u64,
+    /// Served bytes per sender per UTC day, default tier
+    pub default_sender_egress_bytes_per_day: u64,
+    /// Served bytes per sender per UTC day, developer tier
+    pub developer_sender_egress_bytes_per_day: u64,
+    /// Served bytes per recipient per UTC day (slice 3)
+    pub recipient_egress_bytes_per_day: u64,
+    /// Total chunked E2EE bytes served per UTC day (OD-R5-13; enforced in
+    /// slice 3; the number is owed by the owner)
+    pub e2ee_egress_bytes_per_day: u64,
+    /// Longest a `complete` may take; part and complete are refused within
+    /// this many seconds of the session's expiry (M4)
+    pub complete_budget_secs: u32,
+    /// Grace after a session's expiry before the reaper may take a
+    /// `Completing` session
+    pub complete_grace_secs: u32,
+    /// A chunked Protected reservation with no part for this long is idle
+    /// and released (N2)
+    pub idle_window_secs: u32,
+    /// Slowest upload a session TTL must still fit, in bytes per second
+    pub min_upload_rate_bps: u64,
+    /// The object store's incomplete-multipart expiry: R2's whole-bucket
+    /// rule is 7 days (168); the dev MinIO aborts at 72 h, so a dev
+    /// override sets 72 and keeps every session TTL at 70 h or less
+    pub store_multipart_expiry_hours: u32,
+    /// Keys that could not be read. Never holds a configured value
+    load_faults: Vec<String>,
+}
+
+/// The limits one user gets, resolved by `E2eeAttachmentFeatures::tier_for`
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct E2eeAttachmentTier {
+    pub developer: bool,
+    /// Largest plaintext of one file
+    pub max_bytes: u64,
+    /// `ae2a_ciphertext_len(max_bytes)`: the largest declared upload
+    pub max_ciphertext: u64,
+    pub session_ttl_hours: u32,
+    pub retention_hours: u32,
+    pub fanout_bytes: u64,
+    pub budget_bytes: u64,
+    pub sender_egress_bytes_per_day: u64,
+}
+
+impl Default for E2eeAttachmentFeatures {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            default_max_bytes: 5_000_000_000,
+            developer_max_bytes: 100_000_000_000,
+            developer_user_ids: Vec::new(),
+            default_session_ttl_hours: 48,
+            developer_session_ttl_hours: 144,
+            default_retention_hours: 48,
+            developer_retention_hours: 144,
+            default_fanout_bytes: 200_000_000_000,
+            developer_fanout_bytes: 2_000_000_000_000,
+            // Exactly 2 x ciphertext(max) per tier (contract §7, OQ-1)
+            default_budget_bytes: 10_000_152_632,
+            developer_budget_bytes: 200_003_051_800,
+            default_sender_egress_bytes_per_day: 200_000_000_000,
+            developer_sender_egress_bytes_per_day: 2_000_000_000_000,
+            recipient_egress_bytes_per_day: 50_000_000_000,
+            e2ee_egress_bytes_per_day: 1_000_000_000_000,
+            complete_budget_secs: 900,
+            complete_grace_secs: 3600,
+            idle_window_secs: 7200,
+            min_upload_rate_bps: 1_000_000,
+            store_multipart_expiry_hours: 168,
+            load_faults: Vec::new(),
+        }
+    }
+}
+
+/// Prints the developer id COUNT, never the ids: `init()` prints the whole
+/// `Settings` with `{:?}`
+impl std::fmt::Debug for E2eeAttachmentFeatures {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("E2eeAttachmentFeatures")
+            .field("enabled", &self.enabled)
+            .field("default_max_bytes", &self.default_max_bytes)
+            .field("developer_max_bytes", &self.developer_max_bytes)
+            .field(
+                "developer_user_ids",
+                &format_args!("<{} ids>", self.developer_user_ids.len()),
+            )
+            .field("default_session_ttl_hours", &self.default_session_ttl_hours)
+            .field(
+                "developer_session_ttl_hours",
+                &self.developer_session_ttl_hours,
+            )
+            .field("default_retention_hours", &self.default_retention_hours)
+            .field("developer_retention_hours", &self.developer_retention_hours)
+            .field("default_fanout_bytes", &self.default_fanout_bytes)
+            .field("developer_fanout_bytes", &self.developer_fanout_bytes)
+            .field("default_budget_bytes", &self.default_budget_bytes)
+            .field("developer_budget_bytes", &self.developer_budget_bytes)
+            .field(
+                "default_sender_egress_bytes_per_day",
+                &self.default_sender_egress_bytes_per_day,
+            )
+            .field(
+                "developer_sender_egress_bytes_per_day",
+                &self.developer_sender_egress_bytes_per_day,
+            )
+            .field(
+                "recipient_egress_bytes_per_day",
+                &self.recipient_egress_bytes_per_day,
+            )
+            .field("e2ee_egress_bytes_per_day", &self.e2ee_egress_bytes_per_day)
+            .field("complete_budget_secs", &self.complete_budget_secs)
+            .field("complete_grace_secs", &self.complete_grace_secs)
+            .field("idle_window_secs", &self.idle_window_secs)
+            .field("min_upload_rate_bps", &self.min_upload_rate_bps)
+            .field(
+                "store_multipart_expiry_hours",
+                &self.store_multipart_expiry_hours,
+            )
+            .field("load_faults", &self.load_faults)
+            .finish()
+    }
+}
+
+/// Never fails: whatever the block holds, it loads, and a bad block loads
+/// as invalid (see the type docs)
+impl<'de> Deserialize<'de> for E2eeAttachmentFeatures {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        Ok(match config::Value::deserialize(deserializer) {
+            Ok(raw) => Self::from_raw(raw),
+            // The error text is dropped: it may quote a configured value
+            Err(_) => Self::unreadable("features.e2ee_attachments could not be read"),
+        })
+    }
+}
+
+fn e2ee_attachments_read_bool(value: config::Value, out: &mut bool) -> bool {
+    match value.into_bool() {
+        Ok(read) => {
+            *out = read;
+            true
+        }
+        Err(_) => false,
+    }
+}
+
+fn e2ee_attachments_read_u64(value: config::Value, out: &mut u64) -> bool {
+    match value.into_uint() {
+        Ok(read) => {
+            *out = read;
+            true
+        }
+        Err(_) => false,
+    }
+}
+
+fn e2ee_attachments_read_u32(value: config::Value, out: &mut u32) -> bool {
+    match value
+        .into_uint()
+        .ok()
+        .and_then(|read| u32::try_from(read).ok())
+    {
+        Some(read) => {
+            *out = read;
+            true
+        }
+        None => false,
+    }
+}
+
+/// An array of strings, or one comma-separated string (the environment
+/// form). Anything else is a fault; a non-string element is never coerced
+fn e2ee_attachments_read_ids(value: config::Value, out: &mut Vec<String>) -> bool {
+    let ids = match value.kind {
+        config::ValueKind::Array(items) => {
+            let mut ids = Vec::with_capacity(items.len());
+            for item in items {
+                match item.kind {
+                    config::ValueKind::String(id) => ids.push(id),
+                    _ => return false,
+                }
+            }
+            ids
+        }
+        config::ValueKind::String(list) => list
+            .split(',')
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
+            .map(str::to_owned)
+            .collect(),
+        _ => return false,
+    };
+    *out = ids;
+    true
+}
+
+/// A 26-character Crockford base32 ULID in upper case, as user ids are
+/// stored (the first character is at most `7`: 128 bits)
+fn e2ee_attachments_is_ulid(id: &str) -> bool {
+    id.len() == 26
+        && id.bytes().enumerate().all(|(at, byte)| {
+            let crockford = matches!(
+                byte,
+                b'0'..=b'9' | b'A'..=b'H' | b'J' | b'K' | b'M' | b'N' | b'P'..=b'T' | b'V'..=b'Z'
+            );
+            crockford && (at != 0 || byte <= b'7')
+        })
+}
+
+impl E2eeAttachmentFeatures {
+    /// The defaults plus one load fault: `is_enabled()` is false
+    fn unreadable(fault: &str) -> Self {
+        let mut block = Self::default();
+        block.load_faults.push(fault.to_owned());
+        block
+    }
+
+    /// Reads each key on its own, so one bad key never hides another, and
+    /// records a fault instead of failing. A key that fails keeps its
+    /// default
+    fn from_raw(raw: config::Value) -> Self {
+        let table = match raw.kind {
+            config::ValueKind::Table(table) => table,
+            _ => return Self::unreadable("features.e2ee_attachments must be a table"),
+        };
+
+        let mut block = Self::default();
+        let mut entries: Vec<(String, config::Value)> = table.into_iter().collect();
+        entries.sort_by(|a, b| a.0.cmp(&b.0));
+
+        for (key, value) in entries {
+            let read = match key.as_str() {
+                "enabled" => e2ee_attachments_read_bool(value, &mut block.enabled),
+                "default_max_bytes" => {
+                    e2ee_attachments_read_u64(value, &mut block.default_max_bytes)
+                }
+                "developer_max_bytes" => {
+                    e2ee_attachments_read_u64(value, &mut block.developer_max_bytes)
+                }
+                "developer_user_ids" => {
+                    e2ee_attachments_read_ids(value, &mut block.developer_user_ids)
+                }
+                "default_session_ttl_hours" => {
+                    e2ee_attachments_read_u32(value, &mut block.default_session_ttl_hours)
+                }
+                "developer_session_ttl_hours" => {
+                    e2ee_attachments_read_u32(value, &mut block.developer_session_ttl_hours)
+                }
+                "default_retention_hours" => {
+                    e2ee_attachments_read_u32(value, &mut block.default_retention_hours)
+                }
+                "developer_retention_hours" => {
+                    e2ee_attachments_read_u32(value, &mut block.developer_retention_hours)
+                }
+                "default_fanout_bytes" => {
+                    e2ee_attachments_read_u64(value, &mut block.default_fanout_bytes)
+                }
+                "developer_fanout_bytes" => {
+                    e2ee_attachments_read_u64(value, &mut block.developer_fanout_bytes)
+                }
+                "default_budget_bytes" => {
+                    e2ee_attachments_read_u64(value, &mut block.default_budget_bytes)
+                }
+                "developer_budget_bytes" => {
+                    e2ee_attachments_read_u64(value, &mut block.developer_budget_bytes)
+                }
+                "default_sender_egress_bytes_per_day" => {
+                    e2ee_attachments_read_u64(value, &mut block.default_sender_egress_bytes_per_day)
+                }
+                "developer_sender_egress_bytes_per_day" => e2ee_attachments_read_u64(
+                    value,
+                    &mut block.developer_sender_egress_bytes_per_day,
+                ),
+                "recipient_egress_bytes_per_day" => {
+                    e2ee_attachments_read_u64(value, &mut block.recipient_egress_bytes_per_day)
+                }
+                "e2ee_egress_bytes_per_day" => {
+                    e2ee_attachments_read_u64(value, &mut block.e2ee_egress_bytes_per_day)
+                }
+                "complete_budget_secs" => {
+                    e2ee_attachments_read_u32(value, &mut block.complete_budget_secs)
+                }
+                "complete_grace_secs" => {
+                    e2ee_attachments_read_u32(value, &mut block.complete_grace_secs)
+                }
+                "idle_window_secs" => e2ee_attachments_read_u32(value, &mut block.idle_window_secs),
+                "min_upload_rate_bps" => {
+                    e2ee_attachments_read_u64(value, &mut block.min_upload_rate_bps)
+                }
+                "store_multipart_expiry_hours" => {
+                    e2ee_attachments_read_u32(value, &mut block.store_multipart_expiry_hours)
+                }
+                _ => {
+                    block.load_faults.push(format!(
+                        "features.e2ee_attachments.{key} is not a known setting"
+                    ));
+                    continue;
+                }
+            };
+
+            if !read {
+                block.load_faults.push(format!(
+                    "features.e2ee_attachments.{key} has the wrong type or is out of range"
+                ));
+            }
+        }
+
+        block
+    }
+
+    fn tier(&self, developer: bool) -> E2eeAttachmentTier {
+        let (max_bytes, session_ttl_hours, retention_hours) = if developer {
+            (
+                self.developer_max_bytes,
+                self.developer_session_ttl_hours,
+                self.developer_retention_hours,
+            )
+        } else {
+            (
+                self.default_max_bytes,
+                self.default_session_ttl_hours,
+                self.default_retention_hours,
+            )
+        };
+        let (fanout_bytes, budget_bytes, sender_egress_bytes_per_day) = if developer {
+            (
+                self.developer_fanout_bytes,
+                self.developer_budget_bytes,
+                self.developer_sender_egress_bytes_per_day,
+            )
+        } else {
+            (
+                self.default_fanout_bytes,
+                self.default_budget_bytes,
+                self.default_sender_egress_bytes_per_day,
+            )
+        };
+
+        E2eeAttachmentTier {
+            developer,
+            max_bytes,
+            max_ciphertext: ae2a_ciphertext_len(max_bytes),
+            session_ttl_hours,
+            retention_hours,
+            fanout_bytes,
+            budget_bytes,
+            sender_egress_bytes_per_day,
+        }
+    }
+
+    /// The tier of `user_id`: developer iff the id is listed (exact match).
+    /// Read it only after `is_enabled()`
+    pub fn tier_for(&self, user_id: &str) -> E2eeAttachmentTier {
+        self.tier(self.developer_user_ids.iter().any(|id| id == user_id))
+    }
+
+    /// Every fault in the block: the load faults first, then each m1 rule
+    /// that fails. A fault never quotes a developer id, only its position.
+    /// Never panics, whatever the values
+    pub fn validate(&self) -> Result<(), Vec<String>> {
+        let mut faults = self.load_faults.clone();
+        let store_expiry_secs = u64::from(self.store_multipart_expiry_hours) * 3600;
+        let grace_secs = u64::from(self.complete_grace_secs);
+
+        for tier in [self.tier(false), self.tier(true)] {
+            let name = if tier.developer {
+                "developer"
+            } else {
+                "default"
+            };
+            let ttl_secs = u64::from(tier.session_ttl_hours) * 3600;
+
+            if tier.max_bytes > E2EE_STREAMED_PLAINTEXT_CEILING {
+                faults.push(format!(
+                    "{name}_max_bytes {} is above the ceiling {E2EE_STREAMED_PLAINTEXT_CEILING}",
+                    tier.max_bytes
+                ));
+            }
+            if tier.max_bytes < E2EE_ONE_SHOT_PLAINTEXT_BOUNDARY {
+                faults.push(format!(
+                    "{name}_max_bytes {} is below the one-shot boundary {E2EE_ONE_SHOT_PLAINTEXT_BOUNDARY}",
+                    tier.max_bytes
+                ));
+            }
+            let budget_floor = tier.max_ciphertext.saturating_mul(2);
+            if tier.budget_bytes < budget_floor {
+                faults.push(format!(
+                    "{name}_budget_bytes {} is below 2 x ciphertext({name}_max_bytes) = {budget_floor}",
+                    tier.budget_bytes
+                ));
+            }
+            if tier.session_ttl_hours < 1 {
+                faults.push(format!("{name}_session_ttl_hours must be at least 1"));
+            }
+            if ttl_secs.saturating_add(grace_secs) >= store_expiry_secs {
+                faults.push(format!(
+                    "{name}_session_ttl_hours {} plus complete_grace_secs {grace_secs} must end before store_multipart_expiry_hours {}",
+                    tier.session_ttl_hours, self.store_multipart_expiry_hours
+                ));
+            }
+            if self.min_upload_rate_bps > 0 && ttl_secs < tier.max_bytes / self.min_upload_rate_bps
+            {
+                faults.push(format!(
+                    "{name}_session_ttl_hours {} cannot fit {name}_max_bytes at min_upload_rate_bps {}",
+                    tier.session_ttl_hours, self.min_upload_rate_bps
+                ));
+            }
+            if tier.fanout_bytes < tier.max_ciphertext {
+                faults.push(format!(
+                    "{name}_fanout_bytes {} is below one file at {name}_max_bytes ({})",
+                    tier.fanout_bytes, tier.max_ciphertext
+                ));
+            }
+            if tier.sender_egress_bytes_per_day < tier.fanout_bytes {
+                faults.push(format!(
+                    "{name}_sender_egress_bytes_per_day {} is below {name}_fanout_bytes {}",
+                    tier.sender_egress_bytes_per_day, tier.fanout_bytes
+                ));
+            }
+            if tier.retention_hours < 1 {
+                faults.push(format!("{name}_retention_hours must be at least 1"));
+            }
+        }
+
+        if self.default_max_bytes > self.developer_max_bytes {
+            faults.push(format!(
+                "default_max_bytes {} is above developer_max_bytes {}",
+                self.default_max_bytes, self.developer_max_bytes
+            ));
+        }
+        if self.min_upload_rate_bps < 1 {
+            faults.push("min_upload_rate_bps must be at least 1".to_owned());
+        }
+        if self.complete_budget_secs < 1 {
+            faults.push("complete_budget_secs must be above 0".to_owned());
+        }
+        if self.complete_grace_secs < self.complete_budget_secs {
+            faults.push(format!(
+                "complete_grace_secs {} is below complete_budget_secs {}",
+                self.complete_grace_secs, self.complete_budget_secs
+            ));
+        }
+        if self.idle_window_secs <= self.complete_budget_secs {
+            faults.push(format!(
+                "idle_window_secs {} must be above complete_budget_secs {}",
+                self.idle_window_secs, self.complete_budget_secs
+            ));
+        }
+
+        let mut seen = std::collections::HashSet::new();
+        for (at, id) in self.developer_user_ids.iter().enumerate() {
+            if !e2ee_attachments_is_ulid(id) {
+                faults.push(format!(
+                    "developer_user_ids[{at}] is not a 26-character upper-case ULID"
+                ));
+            } else if !seen.insert(id.as_str()) {
+                faults.push(format!("developer_user_ids[{at}] repeats an earlier entry"));
+            }
+        }
+
+        if faults.is_empty() {
+            Ok(())
+        } else {
+            Err(faults)
+        }
+    }
+
+    /// On only when switched on, loaded without a fault, and valid
+    pub fn is_enabled(&self) -> bool {
+        self.enabled && self.load_faults.is_empty() && self.validate().is_ok()
+    }
+
+    /// `complete_grace_secs` from a valid block, else the default (3600).
+    /// crond's only read of this block, whatever `enabled` says: sessions
+    /// can outlive a flag flip
+    pub fn effective_complete_grace_secs(&self) -> u32 {
+        if self.validate().is_ok() {
+            self.complete_grace_secs
+        } else {
+            Self::default().complete_grace_secs
+        }
+    }
+
+    /// One line for the service log at startup:
+    /// `e2ee_attachments: enabled=<effective>, developers=<COUNT>, faults=[...]`.
+    /// Never names a developer id
+    pub fn startup_report(&self) -> String {
+        let faults = self.validate().err().unwrap_or_default();
+        if faults.is_empty() {
+            return format!(
+                "e2ee_attachments: enabled={}, developers={}, faults=[]",
+                self.is_enabled(),
+                self.developer_user_ids.len()
+            );
+        }
+        format!(
+            "e2ee_attachments: FEATURE OFF because the config block is invalid \
+             (enabled setting={}, developers={}), faults=[{}]",
+            self.enabled,
+            self.developer_user_ids.len(),
+            faults.join("; ")
+        )
+    }
+
+    /// True when the block has any load or validation fault. Services log
+    /// `startup_report()` at ERROR (and capture it) when this is true, so a typo
+    /// can never switch the feature off silently
+    pub fn has_faults(&self) -> bool {
+        !self.load_faults.is_empty() || self.validate().is_err()
+    }
+}
+
 /// Serde default for `Features::ios_call_e2ee` and its advert on `GET /`: a
 /// missing value reads ON
 pub fn default_ios_call_e2ee() -> bool {
@@ -3193,6 +3784,12 @@ pub struct Features {
     /// the flip-requires-restart caveat and flag-off semantics)
     #[serde(default)]
     pub protected_channels: ProtectedChannelFeatures,
+
+    /// Chunked E2EE attachments (ships off; see E2eeAttachmentFeatures
+    /// docs). A missing table keeps every default; a bad table loads as
+    /// invalid and turns the feature off, and never stops a service
+    #[serde(default)]
+    pub e2ee_attachments: E2eeAttachmentFeatures,
 
     /// E2EE switches (see E2EEFeatures docs); a missing table keeps every
     /// default
@@ -8532,5 +9129,721 @@ mod voice_e2ee_mode_config_tests {
         let settings = build(&[EMBEDDED, "[features.voice_e2ee_mode]\nenabled = true\n"], &[]);
         assert!(settings.features.voice_e2ee_mode.enabled);
         assert!(!settings.features.guests.enabled);
+    }
+}
+
+// Chunked E2EE attachments (phase 4 slice 2, lane B). Built from in-process
+// sources only, the way CONFIG_BUILDER layers them, so no local override file
+// or environment variable can skew the result; every load goes through
+// `try_deserialize::<Settings>().unwrap()`, as `config_no_cache` does.
+#[cfg(test)]
+mod e2ee_attachments_config_tests {
+    use config::{Config, Environment, File, FileFormat};
+
+    use super::{
+        ae2a_ciphertext_len, E2eeAttachmentFeatures, E2eeAttachmentTier, Settings,
+        E2EE_ONE_SHOT_PLAINTEXT_BOUNDARY, E2EE_STREAMED_PLAINTEXT_CEILING,
+    };
+
+    const EMBEDDED: &str = include_str!("../Revolt.toml");
+    const EXAMPLE_HEADER: &str = "# [features.e2ee_attachments]";
+    const DEV_A: &str = "01ARZ3NDEKTSV4RRFFQ69G5FAV";
+    const DEV_B: &str = "01BX5ZZKBKACTAV9WEVGEMMVRZ";
+
+    fn builder(toml: &[&str], env: &[(&str, &str)]) -> Config {
+        let mut builder = Config::builder();
+        for source in toml {
+            builder = builder.add_source(File::from_str(source, FileFormat::Toml));
+        }
+        builder
+            .add_source(
+                Environment::with_prefix("REVOLT")
+                    .separator("__")
+                    .source(Some(
+                        env.iter()
+                            .map(|(key, value)| (key.to_string(), value.to_string()))
+                            .collect(),
+                    )),
+            )
+            .build()
+            .expect("the config builds")
+    }
+
+    /// Exactly what `config_no_cache` does with the built config
+    fn load(built: Config) -> Settings {
+        built.try_deserialize::<Settings>().unwrap()
+    }
+
+    fn build(toml: &[&str], env: &[(&str, &str)]) -> Settings {
+        load(builder(toml, env))
+    }
+
+    fn switched_on() -> E2eeAttachmentFeatures {
+        E2eeAttachmentFeatures {
+            enabled: true,
+            ..Default::default()
+        }
+    }
+
+    /// The commented example in the embedded Revolt.toml, uncommented
+    fn uncommented_example() -> String {
+        let lines: Vec<&str> = EMBEDDED
+            .lines()
+            .skip_while(|line| *line != EXAMPLE_HEADER)
+            .take_while(|line| line.starts_with("# "))
+            .map(|line| &line[2..])
+            .collect();
+        assert!(
+            !lines.is_empty(),
+            "the commented example is in the embedded config"
+        );
+        lines.join("\n") + "\n"
+    }
+
+    fn default_tier() -> E2eeAttachmentTier {
+        E2eeAttachmentTier {
+            developer: false,
+            max_bytes: 5_000_000_000,
+            max_ciphertext: 5_000_076_316,
+            session_ttl_hours: 48,
+            retention_hours: 48,
+            fanout_bytes: 200_000_000_000,
+            budget_bytes: 10_000_152_632,
+            sender_egress_bytes_per_day: 200_000_000_000,
+        }
+    }
+
+    #[test]
+    fn defaults_ship_disabled_and_valid() {
+        let block = E2eeAttachmentFeatures::default();
+        assert!(!block.enabled);
+        assert!(!block.is_enabled());
+        assert_eq!(block.validate(), Ok(()));
+        assert_eq!(
+            block.startup_report(),
+            "e2ee_attachments: enabled=false, developers=0, faults=[]"
+        );
+
+        assert_eq!(block.default_max_bytes, 5_000_000_000);
+        assert_eq!(block.developer_max_bytes, 100_000_000_000);
+        assert!(block.developer_user_ids.is_empty());
+        assert_eq!(block.default_session_ttl_hours, 48);
+        assert_eq!(block.developer_session_ttl_hours, 144);
+        assert_eq!(block.default_retention_hours, 48);
+        assert_eq!(block.developer_retention_hours, 144);
+        assert_eq!(block.default_fanout_bytes, 200_000_000_000);
+        assert_eq!(block.developer_fanout_bytes, 2_000_000_000_000);
+        assert_eq!(block.default_budget_bytes, 10_000_152_632);
+        assert_eq!(block.developer_budget_bytes, 200_003_051_800);
+        assert_eq!(
+            block.default_budget_bytes,
+            2 * ae2a_ciphertext_len(block.default_max_bytes)
+        );
+        assert_eq!(
+            block.developer_budget_bytes,
+            2 * ae2a_ciphertext_len(block.developer_max_bytes)
+        );
+        assert_eq!(block.default_sender_egress_bytes_per_day, 200_000_000_000);
+        assert_eq!(
+            block.developer_sender_egress_bytes_per_day,
+            2_000_000_000_000
+        );
+        assert_eq!(block.recipient_egress_bytes_per_day, 50_000_000_000);
+        assert_eq!(block.e2ee_egress_bytes_per_day, 1_000_000_000_000);
+        assert_eq!(block.complete_budget_secs, 900);
+        assert_eq!(block.complete_grace_secs, 3600);
+        assert_eq!(block.idle_window_secs, 7200);
+        assert_eq!(block.min_upload_rate_bps, 1_000_000);
+        assert_eq!(block.store_multipart_expiry_hours, 168);
+        assert_eq!(block.effective_complete_grace_secs(), 3600);
+
+        // The defaults are valid as they stand: switching on is the only step
+        assert!(switched_on().is_enabled());
+
+        // The embedded config carries the block only as a commented example,
+        // so the shipped block is the code default
+        let built = builder(&[EMBEDDED], &[]);
+        assert!(
+            built.get_table("features.e2ee_attachments").is_err(),
+            "the embedded block must stay a commented example"
+        );
+        let shipped = load(built).features.e2ee_attachments;
+        assert!(!shipped.is_enabled());
+        assert_eq!(shipped.validate(), Ok(()));
+        assert_eq!(format!("{shipped:?}"), format!("{block:?}"));
+
+        // Uncommented, the example names every key (an unknown one would be
+        // a fault) at its default, and ships off
+        let example = uncommented_example();
+        assert_eq!(
+            example.lines().filter(|line| line.contains(" = ")).count(),
+            21
+        );
+        let uncommented = build(&[EMBEDDED, example.as_str()], &[])
+            .features
+            .e2ee_attachments;
+        assert_eq!(uncommented.validate(), Ok(()));
+        assert!(!uncommented.is_enabled());
+        assert_eq!(format!("{uncommented:?}"), format!("{block:?}"));
+
+        // And switched on, it is on: the example is a real starting point
+        let switched = example.replace("enabled = false", "enabled = true");
+        assert!(build(&[EMBEDDED, switched.as_str()], &[])
+            .features
+            .e2ee_attachments
+            .is_enabled());
+    }
+
+    /// One rule per row, each mutation chosen so that exactly that rule fails
+    #[test]
+    fn each_validator_rule_disables() {
+        type Row = (&'static str, fn(&mut E2eeAttachmentFeatures), &'static str);
+        let rows: &[Row] = &[
+            (
+                "every max at or under the ceiling",
+                |b| {
+                    b.developer_max_bytes = 256_000_000_001;
+                    b.developer_budget_bytes = u64::MAX;
+                },
+                "developer_max_bytes 256000000001 is above the ceiling",
+            ),
+            (
+                "every max at or over the one-shot boundary",
+                |b| b.default_max_bytes = 89_999_999,
+                "default_max_bytes 89999999 is below the one-shot boundary",
+            ),
+            (
+                "default at or under developer",
+                |b| b.developer_max_bytes = 4_999_999_999,
+                "default_max_bytes 5000000000 is above developer_max_bytes",
+            ),
+            (
+                "default budget at least 2 x ciphertext(max)",
+                |b| b.default_budget_bytes = 10_000_152_631,
+                "default_budget_bytes 10000152631 is below 2 x ciphertext",
+            ),
+            (
+                "developer budget at least 2 x ciphertext(max)",
+                |b| b.developer_budget_bytes = 200_003_051_799,
+                "developer_budget_bytes 200003051799 is below 2 x ciphertext",
+            ),
+            (
+                "default ttl plus grace before the store expiry",
+                |b| b.default_session_ttl_hours = 167,
+                "default_session_ttl_hours 167 plus complete_grace_secs 3600 must end before",
+            ),
+            (
+                "developer ttl plus grace before the dev MinIO expiry",
+                |b| b.store_multipart_expiry_hours = 72,
+                "developer_session_ttl_hours 144 plus complete_grace_secs 3600 must end before store_multipart_expiry_hours 72",
+            ),
+            (
+                "71 h is one hour too many under the dev MinIO",
+                |b| {
+                    b.store_multipart_expiry_hours = 72;
+                    b.developer_session_ttl_hours = 71;
+                },
+                "developer_session_ttl_hours 71 plus complete_grace_secs",
+            ),
+            (
+                "the grace counts against the store expiry",
+                |b| b.complete_grace_secs = 86_400,
+                "developer_session_ttl_hours 144 plus complete_grace_secs 86400",
+            ),
+            (
+                "default ttl fits max at the minimum rate",
+                |b| b.default_session_ttl_hours = 1,
+                "default_session_ttl_hours 1 cannot fit default_max_bytes",
+            ),
+            (
+                "developer ttl fits max at the minimum rate",
+                |b| b.developer_session_ttl_hours = 27,
+                "developer_session_ttl_hours 27 cannot fit developer_max_bytes",
+            ),
+            (
+                "a slower minimum rate needs a longer ttl",
+                |b| b.min_upload_rate_bps = 100_000,
+                "developer_session_ttl_hours 144 cannot fit developer_max_bytes",
+            ),
+            (
+                "a minimum rate of 0 is no rate",
+                |b| b.min_upload_rate_bps = 0,
+                "min_upload_rate_bps must be at least 1",
+            ),
+            (
+                "a session ttl of 0",
+                |b| {
+                    b.default_session_ttl_hours = 0;
+                    b.min_upload_rate_bps = u64::MAX;
+                },
+                "default_session_ttl_hours must be at least 1",
+            ),
+            (
+                "grace at least the complete budget",
+                |b| b.complete_grace_secs = 899,
+                "complete_grace_secs 899 is below complete_budget_secs 900",
+            ),
+            (
+                "a complete budget above 0",
+                |b| b.complete_budget_secs = 0,
+                "complete_budget_secs must be above 0",
+            ),
+            (
+                "idle window above the complete budget",
+                |b| b.idle_window_secs = 900,
+                "idle_window_secs 900 must be above complete_budget_secs 900",
+            ),
+            (
+                "default fan-out at least one file",
+                |b| b.default_fanout_bytes = 5_000_076_315,
+                "default_fanout_bytes 5000076315 is below one file",
+            ),
+            (
+                "developer fan-out at least one file",
+                |b| b.developer_fanout_bytes = 100_001_525_899,
+                "developer_fanout_bytes 100001525899 is below one file",
+            ),
+            (
+                "default sender egress at least the fan-out",
+                |b| b.default_sender_egress_bytes_per_day = 199_999_999_999,
+                "default_sender_egress_bytes_per_day 199999999999 is below default_fanout_bytes",
+            ),
+            (
+                "developer sender egress at least the fan-out",
+                |b| b.developer_sender_egress_bytes_per_day = 1_999_999_999_999,
+                "developer_sender_egress_bytes_per_day 1999999999999 is below developer_fanout_bytes",
+            ),
+            (
+                "developer id of 25 characters",
+                |b| b.developer_user_ids = vec![DEV_A[..25].to_owned()],
+                "developer_user_ids[0] is not a 26-character upper-case ULID",
+            ),
+            (
+                "developer id in lower case",
+                |b| b.developer_user_ids = vec![DEV_A.to_lowercase()],
+                "developer_user_ids[0] is not a 26-character upper-case ULID",
+            ),
+            (
+                "developer id outside Crockford base32",
+                |b| b.developer_user_ids = vec![DEV_B.to_owned(), format!("{}U", &DEV_A[..25])],
+                "developer_user_ids[1] is not a 26-character upper-case ULID",
+            ),
+            (
+                "developer id above 128 bits",
+                |b| b.developer_user_ids = vec![format!("8{}", &DEV_A[1..])],
+                "developer_user_ids[0] is not a 26-character upper-case ULID",
+            ),
+            (
+                "developer ids unique",
+                |b| {
+                    b.developer_user_ids =
+                        vec![DEV_A.to_owned(), DEV_B.to_owned(), DEV_A.to_owned()]
+                },
+                "developer_user_ids[2] repeats an earlier entry",
+            ),
+            (
+                "default retention at least 1",
+                |b| b.default_retention_hours = 0,
+                "default_retention_hours must be at least 1",
+            ),
+            (
+                "developer retention at least 1",
+                |b| b.developer_retention_hours = 0,
+                "developer_retention_hours must be at least 1",
+            ),
+        ];
+
+        for (rule, mutate, expected) in rows {
+            let mut block = switched_on();
+            assert!(block.is_enabled(), "{rule}: the base must be on");
+            mutate(&mut block);
+
+            let faults = block.validate().expect_err(rule);
+            assert_eq!(faults.len(), 1, "{rule}: exactly one fault, got {faults:?}");
+            assert!(
+                faults[0].contains(expected),
+                "{rule}: expected {expected:?}, got {:?}",
+                faults[0]
+            );
+            assert!(!block.is_enabled(), "{rule}: the fault must turn it off");
+            assert!(block
+                .startup_report()
+                .starts_with("e2ee_attachments: FEATURE OFF"));
+            assert_eq!(block.effective_complete_grace_secs(), 3600, "{rule}");
+        }
+
+        // The edges themselves are valid
+        let edges: &[(&str, fn(&mut E2eeAttachmentFeatures))] = &[
+            ("developer at the ceiling", |b| {
+                b.developer_max_bytes = E2EE_STREAMED_PLAINTEXT_CEILING;
+                b.developer_budget_bytes = 2 * ae2a_ciphertext_len(E2EE_STREAMED_PLAINTEXT_CEILING);
+            }),
+            ("default at the one-shot boundary", |b| {
+                b.default_max_bytes = E2EE_ONE_SHOT_PLAINTEXT_BOUNDARY
+            }),
+            ("default equal to developer", |b| {
+                b.developer_max_bytes = 5_000_000_000;
+                b.developer_fanout_bytes = 200_000_000_000;
+            }),
+            ("the dev MinIO override", |b| {
+                b.store_multipart_expiry_hours = 72;
+                b.developer_session_ttl_hours = 70;
+            }),
+            ("grace equal to the complete budget", |b| {
+                b.complete_grace_secs = 900
+            }),
+            ("idle window one second above the budget", |b| {
+                b.idle_window_secs = 901
+            }),
+            ("fan-out of exactly one file", |b| {
+                b.default_fanout_bytes = 5_000_076_316
+            }),
+            ("two developers", |b| {
+                b.developer_user_ids = vec![DEV_A.to_owned(), DEV_B.to_owned()]
+            }),
+        ];
+        for (edge, mutate) in edges {
+            let mut block = switched_on();
+            mutate(&mut block);
+            assert_eq!(block.validate(), Ok(()), "{edge}");
+            assert!(block.is_enabled(), "{edge}");
+        }
+        let mut grace = switched_on();
+        grace.complete_grace_secs = 1800;
+        assert_eq!(grace.effective_complete_grace_secs(), 1800);
+    }
+
+    /// A wrong type anywhere in the block must not panic the load (every
+    /// service unwraps it); the block loads as invalid, and the rest of the
+    /// config is untouched
+    #[test]
+    fn bad_type_in_block_loads_and_disables() {
+        let cases: &[(&str, &[(&str, &str)], &str)] = &[
+            (
+                "[features.e2ee_attachments]\nenabled = \"maybe\"\n",
+                &[],
+                "features.e2ee_attachments.enabled has the wrong type",
+            ),
+            (
+                "[features.e2ee_attachments]\nenabled = true\ndefault_max_bytes = \"lots\"\n",
+                &[],
+                "features.e2ee_attachments.default_max_bytes has the wrong type",
+            ),
+            (
+                "[features.e2ee_attachments]\nenabled = true\ndeveloper_max_bytes = -1\n",
+                &[],
+                "features.e2ee_attachments.developer_max_bytes has the wrong type",
+            ),
+            (
+                "[features.e2ee_attachments]\nenabled = true\ndefault_session_ttl_hours = 5_000_000_000\n",
+                &[],
+                "features.e2ee_attachments.default_session_ttl_hours has the wrong type",
+            ),
+            (
+                "[features.e2ee_attachments]\nenabled = true\ncomplete_grace_secs = { minutes = 60 }\n",
+                &[],
+                "features.e2ee_attachments.complete_grace_secs has the wrong type",
+            ),
+            (
+                "[features.e2ee_attachments]\nenabled = true\nidle_window_secs = [7200]\n",
+                &[],
+                "features.e2ee_attachments.idle_window_secs has the wrong type",
+            ),
+            (
+                "[features.e2ee_attachments]\nenabled = true\ndeveloper_user_ids = 5\n",
+                &[],
+                "features.e2ee_attachments.developer_user_ids has the wrong type",
+            ),
+            (
+                "[features.e2ee_attachments]\nenabled = true\ndeveloper_user_ids = [1]\n",
+                &[],
+                "features.e2ee_attachments.developer_user_ids has the wrong type",
+            ),
+            (
+                "[features.e2ee_attachments]\nenable = true\n",
+                &[],
+                "features.e2ee_attachments.enable is not a known setting",
+            ),
+            (
+                "[features]\ne2ee_attachments = 5\n",
+                &[],
+                "features.e2ee_attachments must be a table",
+            ),
+            (
+                "[features]\ne2ee_attachments = \"on\"\n",
+                &[],
+                "features.e2ee_attachments must be a table",
+            ),
+            (
+                "",
+                &[
+                    ("REVOLT__FEATURES__E2EE_ATTACHMENTS__ENABLED", "true"),
+                    ("REVOLT__FEATURES__E2EE_ATTACHMENTS__COMPLETE_GRACE_SECS", "an hour"),
+                ],
+                "features.e2ee_attachments.complete_grace_secs has the wrong type",
+            ),
+        ];
+
+        for (toml, env, expected) in cases {
+            let settings = build(&[EMBEDDED, *toml], env);
+            let block = &settings.features.e2ee_attachments;
+
+            assert!(!block.is_enabled(), "{toml:?} {env:?}: must load disabled");
+            let faults = block.validate().expect_err(expected);
+            assert!(
+                faults.iter().any(|fault| fault.contains(expected)),
+                "{toml:?} {env:?}: expected {expected:?}, got {faults:?}"
+            );
+            assert!(block
+                .startup_report()
+                .starts_with("e2ee_attachments: FEATURE OFF"));
+            assert_eq!(block.effective_complete_grace_secs(), 3600);
+
+            // Everything else loaded as the embedded config says
+            assert!(settings.features.e2ee_enabled);
+            assert!(settings.features.afk_auto_move);
+            assert!(settings.features.ios_call_e2ee);
+        }
+
+        // Control: the same harness with good values turns it on, so a red
+        // above is the bad value and not the harness
+        let settings = build(
+            &[
+                EMBEDDED,
+                "[features.e2ee_attachments]\nenabled = true\ndefault_max_bytes = 4_000_000_000\n",
+            ],
+            &[],
+        );
+        assert!(settings.features.e2ee_attachments.is_enabled());
+        assert_eq!(
+            settings.features.e2ee_attachments.default_max_bytes,
+            4_000_000_000
+        );
+    }
+
+    /// The documented env form arrives as strings, and config-rs's own
+    /// coercion still turns them into a bool, numbers and (as one
+    /// comma-separated string) the id list
+    #[test]
+    fn env_string_enables_block() {
+        let ids = format!("{DEV_A}, {DEV_B}");
+        let built = builder(
+            &[EMBEDDED],
+            &[
+                ("REVOLT__FEATURES__E2EE_ATTACHMENTS__ENABLED", "true"),
+                (
+                    "REVOLT__FEATURES__E2EE_ATTACHMENTS__DEFAULT_MAX_BYTES",
+                    "4000000000",
+                ),
+                (
+                    "REVOLT__FEATURES__E2EE_ATTACHMENTS__DEVELOPER_USER_IDS",
+                    ids.as_str(),
+                ),
+                (
+                    "REVOLT__FEATURES__E2EE_ATTACHMENTS__DEVELOPER_SESSION_TTL_HOURS",
+                    "70",
+                ),
+                (
+                    "REVOLT__FEATURES__E2EE_ATTACHMENTS__STORE_MULTIPART_EXPIRY_HOURS",
+                    "72",
+                ),
+            ],
+        );
+
+        // The value really is a string at the source, or this proves nothing
+        let raw = built
+            .get::<config::Value>("features.e2ee_attachments.enabled")
+            .expect("the env key reached the table");
+        assert!(matches!(raw.kind, config::ValueKind::String(_)));
+
+        let block = load(built).features.e2ee_attachments;
+        assert_eq!(block.validate(), Ok(()));
+        assert!(block.is_enabled());
+        assert_eq!(block.default_max_bytes, 4_000_000_000);
+        assert_eq!(block.developer_session_ttl_hours, 70);
+        assert_eq!(block.store_multipart_expiry_hours, 72);
+        assert_eq!(block.developer_user_ids, vec![DEV_A, DEV_B]);
+        assert!(block.tier_for(DEV_B).developer);
+        assert_eq!(
+            block.tier_for("01HZZZZZZZZZZZZZZZZZZZZZZZ").max_bytes,
+            4_000_000_000
+        );
+
+        // The same string form turns it off again over a file that turned it on
+        let block = build(
+            &[EMBEDDED, "[features.e2ee_attachments]\nenabled = true\n"],
+            &[("REVOLT__FEATURES__E2EE_ATTACHMENTS__ENABLED", "false")],
+        )
+        .features
+        .e2ee_attachments;
+        assert_eq!(block.validate(), Ok(()));
+        assert!(!block.enabled);
+        assert!(!block.is_enabled());
+    }
+
+    #[test]
+    fn bad_key_report_says_feature_off_and_names_the_key() {
+        for (toml, key) in [
+            (
+                "[features.e2ee_attachments]\nenabled = true\ndefualt_max_bytes = 6000000000\n",
+                "defualt_max_bytes",
+            ),
+            (
+                "[features.e2ee_attachments]\nenabled = true\ndefault_max_bytes = \"lots\"\n",
+                "default_max_bytes",
+            ),
+            ("[features.e2ee_attachments]\nenable = true\n", "enable"),
+        ] {
+            let settings = build(&[EMBEDDED, toml], &[]);
+            let block = &settings.features.e2ee_attachments;
+            assert!(block.has_faults(), "{toml}");
+            assert!(!block.is_enabled(), "{toml}");
+            let report = block.startup_report();
+            assert!(report.contains("FEATURE OFF"), "{report}");
+            assert!(
+                report.contains(&format!("features.e2ee_attachments.{key}")),
+                "{report}"
+            );
+        }
+
+        // A clean block reports no faults and is not flagged
+        let clean = switched_on();
+        assert!(!clean.has_faults());
+        assert!(!clean.startup_report().contains("FEATURE OFF"));
+    }
+
+    #[test]
+    fn developer_ids_never_logged() {
+        let lower_b = DEV_B.to_lowercase();
+        let ids = [DEV_A, DEV_B, lower_b.as_str()];
+        let assert_no_id = |what: &str, text: &str| {
+            for id in ids {
+                assert!(!text.contains(id), "{what} names a developer id: {text}");
+            }
+        };
+
+        let mut block = switched_on();
+        block.developer_user_ids = vec![DEV_A.to_owned(), DEV_B.to_owned()];
+        let report = block.startup_report();
+        assert_eq!(
+            report,
+            "e2ee_attachments: enabled=true, developers=2, faults=[]"
+        );
+        assert_no_id("the report", &report);
+        assert_no_id("Debug", &format!("{block:?}"));
+
+        // Faults about ids name the position only
+        block.developer_user_ids = vec![
+            DEV_A.to_owned(),
+            DEV_A.to_owned(),
+            lower_b.clone(),
+            DEV_B[..25].to_owned(),
+        ];
+        let faults = block.validate().expect_err("bad ids are faults");
+        assert_eq!(faults.len(), 3, "{faults:?}");
+        assert_no_id("the faults", &faults.join("; "));
+        assert_no_id("the faulty report", &block.startup_report());
+        assert!(!block.startup_report().contains(&DEV_B[..25]));
+        assert!(block.startup_report().contains("developers=4"));
+
+        // Through the loader: the whole Settings Debug (`init()` prints it),
+        // a list of the wrong shape, and the env string with a bad id
+        let sources: &[(&str, &[(&str, &str)])] = &[
+            (
+                "[features.e2ee_attachments]\nenabled = true\ndeveloper_user_ids = [\"01ARZ3NDEKTSV4RRFFQ69G5FAV\", \"01BX5ZZKBKACTAV9WEVGEMMVRZ\"]\n",
+                &[],
+            ),
+            (
+                "[features.e2ee_attachments]\nenabled = true\ndeveloper_user_ids = [[\"01ARZ3NDEKTSV4RRFFQ69G5FAV\"]]\n",
+                &[],
+            ),
+            (
+                "",
+                &[(
+                    "REVOLT__FEATURES__E2EE_ATTACHMENTS__DEVELOPER_USER_IDS",
+                    "01ARZ3NDEKTSV4RRFFQ69G5FAV,01bx5zzkbkactav9wevgemmvrz",
+                )],
+            ),
+        ];
+        for (toml, env) in sources {
+            let settings = build(&[EMBEDDED, *toml], env);
+            let block = &settings.features.e2ee_attachments;
+            assert_no_id("the loaded report", &block.startup_report());
+            assert_no_id("the Settings Debug", &format!("{settings:?}"));
+        }
+    }
+
+    #[test]
+    fn tier_for_developer_and_default() {
+        let mut block = switched_on();
+        block.developer_user_ids = vec![DEV_A.to_owned()];
+
+        assert_eq!(
+            block.tier_for(DEV_A),
+            E2eeAttachmentTier {
+                developer: true,
+                max_bytes: 100_000_000_000,
+                max_ciphertext: 100_001_525_900,
+                session_ttl_hours: 144,
+                retention_hours: 144,
+                fanout_bytes: 2_000_000_000_000,
+                budget_bytes: 200_003_051_800,
+                sender_egress_bytes_per_day: 2_000_000_000_000,
+            }
+        );
+        assert_eq!(block.tier_for(DEV_B), default_tier());
+        // Exact match only: an id in another case is not the listed user
+        assert_eq!(block.tier_for(&DEV_A.to_lowercase()), default_tier());
+        assert_eq!(block.tier_for(""), default_tier());
+
+        // Fan-out at the default tier: 39 recipient devices of a full file
+        let tier = default_tier();
+        assert_eq!(tier.fanout_bytes / tier.max_ciphertext, 39);
+
+        // Taking the id off the list drops the user to the default tier
+        block.developer_user_ids.clear();
+        assert_eq!(block.tier_for(DEV_A), default_tier());
+
+        // A raised default tier follows the config
+        block.default_max_bytes = 10_000_000_000;
+        block.default_budget_bytes = 2 * ae2a_ciphertext_len(10_000_000_000);
+        assert!(block.is_enabled());
+        let raised = block.tier_for(DEV_B);
+        assert!(!raised.developer);
+        assert_eq!(raised.max_bytes, 10_000_000_000);
+        assert_eq!(raised.max_ciphertext, 10_000_152_604);
+    }
+
+    #[test]
+    fn ae2a_literals_256g_100g_5g_90m_20mib() {
+        const PART: u64 = 33_554_432;
+
+        assert_eq!(E2EE_STREAMED_PLAINTEXT_CEILING, 256_000_000_000);
+        assert_eq!(E2EE_ONE_SHOT_PLAINTEXT_BOUNDARY, 90_000_000);
+
+        assert_eq!(ae2a_ciphertext_len(256_000_000_000), 256_003_906_268);
+        assert_eq!(ae2a_ciphertext_len(256_000_000_000).div_ceil(PART), 7_630);
+        assert_eq!(ae2a_ciphertext_len(100_000_000_000), 100_001_525_900);
+        assert_eq!(ae2a_ciphertext_len(100_000_000_000).div_ceil(PART), 2_981);
+        assert_eq!(ae2a_ciphertext_len(5_000_000_000), 5_000_076_316);
+        assert_eq!(ae2a_ciphertext_len(90_000_000), 90_001_388);
+        assert_eq!(ae2a_ciphertext_len(20 * 1024 * 1024), 20_971_852);
+
+        // The chunk edges: an empty plaintext is one empty chunk
+        assert_eq!(ae2a_ciphertext_len(0), 28);
+        assert_eq!(ae2a_ciphertext_len(1), 29);
+        assert_eq!(ae2a_ciphertext_len(1024 * 1024), 1_048_604);
+        assert_eq!(ae2a_ciphertext_len(1024 * 1024 + 1), 1_048_621);
+
+        // Saturates instead of overflowing, so the validator never panics
+        assert_eq!(ae2a_ciphertext_len(u64::MAX), u64::MAX);
+        let mut huge = switched_on();
+        huge.default_max_bytes = u64::MAX;
+        huge.developer_max_bytes = u64::MAX;
+        assert!(huge.validate().is_err());
+
+        // Usable in a const context, as autumn's caps are
+        const FLOOR: u64 = ae2a_ciphertext_len(E2EE_ONE_SHOT_PLAINTEXT_BOUNDARY);
+        assert_eq!(FLOOR, 90_001_388);
     }
 }

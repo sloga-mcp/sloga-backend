@@ -502,6 +502,7 @@ mod tests {
                 message_id: None,
                 deleted_reason: None,
                 held: false,
+                reserved_until: None,
                 created_at: now,
                 updated_at: now,
             }

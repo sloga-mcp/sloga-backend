@@ -751,12 +751,199 @@ fn make_blob(at: SystemTime, size: isize, recipients: Vec<E2EEBlobRecipient>) ->
         id: Ulid::from_datetime(at).to_string(),
         uploader_user_id: "alice".to_string(),
         uploader_device_id: "dev_alice".to_string(),
-        size,
+        size: size as i64,
         bucket_id: "bucket".to_string(),
         iv: "iv".to_string(),
         key_id: None,
+        path: None,
+        chunked: false,
+        expires_at: None,
         recipients,
     }
+}
+
+/// A chunked blob as complete mints it: the session id as its id, the
+/// session's frozen path, raw storage (empty `iv`) and an expiry
+fn chunked_blob(size: i64) -> E2EEBlob {
+    let id = Ulid::new().to_string();
+    E2EEBlob {
+        path: Some(format!("e2ee_chunked/{id}")),
+        id,
+        uploader_user_id: "alice".to_string(),
+        uploader_device_id: "dev_alice".to_string(),
+        size,
+        bucket_id: "bucket".to_string(),
+        iv: String::new(),
+        key_id: None,
+        chunked: true,
+        expires_at: Some(whole_millis(Timestamp::now_utc())),
+        recipients: vec![recipient("bob", "dev_b")],
+    }
+}
+
+/// `at` cut to the whole milliseconds Mongo stores
+fn whole_millis(at: Timestamp) -> Timestamp {
+    let ms = at
+        .duration_since(Timestamp::UNIX_EPOCH)
+        .whole_milliseconds() as i64;
+    Timestamp::UNIX_EPOCH
+        .checked_add(iso8601_timestamp::Duration::milliseconds(ms))
+        .unwrap()
+}
+
+/// A blob id threshold a minute from now: every blob minted so far sorts
+/// below it (`Ulid::new()` is not monotonic inside one millisecond)
+fn later_ulid() -> String {
+    Ulid::from_datetime(SystemTime::now() + Duration::from_secs(60)).to_string()
+}
+
+/// Store `row` exactly as given, bypassing the typed insert: an "old row"
+/// written before a field existed
+async fn put_raw_blob(db: &Database, row: serde_json::Value) {
+    match db {
+        Database::Reference(reference) => {
+            let blob: E2EEBlob = serde_json::from_value(row).expect("an old row decodes");
+            reference
+                .e2ee_blobs
+                .lock()
+                .await
+                .insert(blob.id.clone(), blob);
+        }
+        #[cfg(feature = "mongodb")]
+        Database::MongoDb(mongo) => {
+            let document = bson::to_document(&row).unwrap();
+            mongo
+                .col::<bson::Document>("e2ee_blobs")
+                .insert_one(document)
+                .await
+                .unwrap();
+        }
+    }
+}
+
+/// A blob row written before Phase 4 (no `path`, `chunked` or
+/// `expires_at`) decodes with the defaults and keeps its legacy object path
+#[tokio::test]
+async fn e2ee_blob_old_row_decodes_defaults() {
+    database_test!(|db| async move {
+        let id = Ulid::new().to_string();
+        put_raw_blob(
+            &db,
+            serde_json::json!({
+                "_id": id,
+                "uploader_user_id": "alice",
+                "uploader_device_id": "dev_alice",
+                "size": 1000,
+                "bucket_id": "bucket",
+                "iv": "iv",
+                "recipients": [
+                    { "user_id": "bob", "device_id": "dev_b", "fetched": false }
+                ]
+            }),
+        )
+        .await;
+
+        let fetched = db.fetch_e2ee_blob(&id).await.unwrap();
+        assert_eq!(fetched.size, 1000);
+        assert_eq!(fetched.path, None);
+        assert!(!fetched.chunked);
+        assert_eq!(fetched.expires_at, None);
+        assert_eq!(fetched.key_id, None);
+        assert_eq!(fetched.object_path(), format!("e2ee_{id}"));
+
+        // The old row still takes part in the sweep and the fetch marks
+        let swept = db.fetch_expired_e2ee_blobs(&later_ulid(), 0).await.unwrap();
+        assert_eq!(
+            swept
+                .iter()
+                .map(|blob| blob.id.as_str())
+                .collect::<Vec<_>>(),
+            vec![id.as_str()]
+        );
+        assert!(db
+            .mark_e2ee_blob_fetched(&id, "bob", "dev_b")
+            .await
+            .unwrap()
+            .fully_fetched());
+
+        // A one-shot blob written now stores none of the new optional fields
+        let fresh = make_blob(SystemTime::now(), 10, vec![recipient("bob", "dev_b")]);
+        let value = serde_json::to_value(&fresh).unwrap();
+        assert!(value.get("path").is_none());
+        assert!(value.get("expires_at").is_none());
+        assert_eq!(value["chunked"], false);
+    });
+}
+
+/// Sizes past 4 GiB (a 5 GB tier file, the 256 GB ceiling's ciphertext)
+/// round-trip exactly, and Mongo stores them as Int64
+#[tokio::test]
+async fn e2ee_blob_size_i64_round_trips_5gb_256gb() {
+    database_test!(|db| async move {
+        for size in [5_000_076_316_i64, 256_003_906_268_i64, i64::MAX] {
+            let blob = chunked_blob(size);
+            db.insert_e2ee_blob(&blob).await.unwrap();
+            let fetched = db.fetch_e2ee_blob(&blob.id).await.unwrap();
+            assert_eq!(fetched.size, size);
+            assert_eq!(fetched, blob);
+
+            #[cfg(feature = "mongodb")]
+            if let Database::MongoDb(mongo) = &db {
+                let stored = mongo
+                    .col::<bson::Document>("e2ee_blobs")
+                    .find_one(bson::doc! { "_id": &blob.id })
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(stored.get("size"), Some(&bson::Bson::Int64(size)));
+            }
+        }
+
+        // The one-shot sweep's size floor still compares on the wider type
+        let expired = db
+            .fetch_expired_e2ee_blobs(&later_ulid(), E2EE_LARGE_BLOB_SIZE)
+            .await
+            .unwrap();
+        assert_eq!(expired.len(), 3);
+    });
+}
+
+/// `object_path` is the stored path when there is one, the legacy
+/// `e2ee_{id}` otherwise; a chunked blob round-trips its path, flag and
+/// expiry
+#[tokio::test]
+async fn object_path_prefers_stored_path() {
+    database_test!(|db| async move {
+        let chunked = chunked_blob(100_001_525_900);
+        db.insert_e2ee_blob(&chunked).await.unwrap();
+        let fetched = db.fetch_e2ee_blob(&chunked.id).await.unwrap();
+        assert!(fetched.chunked);
+        assert_eq!(fetched.iv, "");
+        assert_eq!(fetched.expires_at, chunked.expires_at);
+        assert_eq!(
+            fetched.object_path(),
+            format!("e2ee_chunked/{}", chunked.id)
+        );
+        assert_ne!(fetched.object_path(), E2EEBlob::s3_path(&chunked.id));
+
+        // A stored path wins even where it is not under the chunked prefix
+        let mut elsewhere = make_blob(SystemTime::now(), 10, vec![recipient("bob", "dev_b")]);
+        elsewhere.path = Some("e2ee_chunked/SOMEOTHERSESSION".to_string());
+        db.insert_e2ee_blob(&elsewhere).await.unwrap();
+        assert_eq!(
+            db.fetch_e2ee_blob(&elsewhere.id)
+                .await
+                .unwrap()
+                .object_path(),
+            "e2ee_chunked/SOMEOTHERSESSION"
+        );
+
+        let legacy = make_blob(SystemTime::now(), 10, vec![recipient("bob", "dev_b")]);
+        db.insert_e2ee_blob(&legacy).await.unwrap();
+        let fetched = db.fetch_e2ee_blob(&legacy.id).await.unwrap();
+        assert_eq!(fetched.object_path(), format!("e2ee_{}", legacy.id));
+        assert_eq!(fetched.object_path(), E2EEBlob::s3_path(&legacy.id));
+    });
 }
 
 fn recipient(user_id: &str, device_id: &str) -> E2EEBlobRecipient {

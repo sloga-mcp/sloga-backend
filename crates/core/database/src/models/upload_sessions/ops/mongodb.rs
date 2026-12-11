@@ -48,6 +48,14 @@ impl AbstractUploadSessions for MongoDb {
         query!(self, find_one_by_id, COL, id)?.ok_or_else(|| create_error!(NotFound))
     }
 
+    async fn fetch_upload_session_by_path(&self, path: &str) -> Result<Option<UploadSession>> {
+        // An equality match on a string: no prefix or pattern semantics
+        self.col::<UploadSession>(COL)
+            .find_one(doc! { "path": path })
+            .await
+            .map_err(|_| create_database_error!("find_one", COL))
+    }
+
     async fn count_active_upload_sessions_for_user(&self, uploader_id: &str) -> Result<u64> {
         self.col::<UploadSession>(COL)
             .count_documents(doc! {

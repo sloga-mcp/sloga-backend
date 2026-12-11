@@ -9665,6 +9665,7 @@ fn channel_blob(channel_id: &str, size: i64) -> crate::ProtectedChannelBlob {
         message_id: None,
         deleted_reason: None,
         held: false,
+        reserved_until: None,
         created_at: at(0),
         updated_at: at(0),
     }

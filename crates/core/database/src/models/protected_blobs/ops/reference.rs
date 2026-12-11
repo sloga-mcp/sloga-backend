@@ -1,7 +1,8 @@
 //! Reference driver for protected-channel files. Every write holds
 //! `protected_channel_blobs` then `protected_channel_storage` for its whole
 //! duration (the lock order in `models/protected_blobs/mod.rs`). The
-//! egress counters take `protected_channel_egress` alone.
+//! egress counters take `protected_channel_egress` alone. A chunked
+//! release also takes `protected_upload_releases`, last.
 
 use std::collections::{HashMap, HashSet};
 
@@ -11,16 +12,72 @@ use revolt_result::Result;
 use crate::{
     AbstractChannels, AbstractMessages, AbstractProtectedChannels, AbstractServerLegalHolds,
     Channel, ChannelEntitlement, Message, ProtectedBlobDeletedReason, ProtectedBlobState,
-    ProtectedChannelBlob, ProtectedChannelEgress, ProtectedChannelStorage, ReferenceDb,
-    ServerLegalHold,
+    ProtectedChannelBlob, ProtectedChannelEgress, ProtectedChannelStorage, ProtectedUploadRelease,
+    ReferenceDb, ServerLegalHold,
 };
 
 use super::{
     check_egress, check_quota, check_reservable, check_share_pct, claim_ids, egress_fits,
-    egress_fits_after, is_claimable, is_corrupt, live_totals, log_recount_healed, recount_window,
-    releases, single_delete_verdict, timestamp_millis, uploader_list,
+    egress_fits_after, is_chunked_reservation, is_claimable, is_corrupt, is_extendable_at,
+    is_idle_at, live_totals, log_recount_healed, recount_window, release_charges,
+    release_expires_at, releases, single_delete_verdict, timestamp_millis, uploader_list,
     AbstractProtectedChannelBlobs, ProtectedRecount, Release, UploaderSum, RECOUNT_ATTEMPTS,
 };
+
+/// Release the live chunked reservations matching `select` (on top of
+/// `is_chunked_reservation`) to `Deleted { reason }`, release their bytes
+/// and charge them to each uploader's counter for `day`. Returns how many
+/// moved. The caller holds the blob, storage and release locks.
+fn release_chunked_locked(
+    blobs: &mut HashMap<String, ProtectedChannelBlob>,
+    storage: &mut HashMap<String, ProtectedChannelStorage>,
+    counters: &mut HashMap<String, ProtectedUploadRelease>,
+    select: impl Fn(&ProtectedChannelBlob) -> bool,
+    reason: &ProtectedBlobDeletedReason,
+    day: i32,
+    expires_at: Timestamp,
+) -> u64 {
+    let moving: Vec<ProtectedChannelBlob> = blobs
+        .values()
+        .filter(|blob| is_chunked_reservation(blob) && select(blob))
+        .cloned()
+        .collect();
+    if moving.is_empty() {
+        return 0;
+    }
+
+    let ids: HashSet<&str> = moving.iter().map(|row| row.id.as_str()).collect();
+    let moved = mark_deleted_locked(
+        blobs,
+        storage,
+        |blob| ids.contains(blob.id.as_str()),
+        &[ProtectedBlobState::Reserved],
+        reason,
+    );
+
+    let charges = release_charges(moving.iter().map(|row| {
+        (
+            row.channel_id.as_str(),
+            row.uploader_user_id.as_str(),
+            row.size,
+        )
+    }));
+    for ((channel_id, user_id), bytes) in charges {
+        let id = ProtectedUploadRelease::key(&channel_id, &user_id, day);
+        let counter = counters
+            .entry(id.clone())
+            .or_insert_with(|| ProtectedUploadRelease {
+                id,
+                channel_id,
+                user_id,
+                day,
+                bytes: 0,
+                expires_at,
+            });
+        counter.bytes = counter.bytes.saturating_add(bytes);
+    }
+    moved
+}
 
 /// Move bytes in a channel's counters and bump its version; a missing
 /// document is created (the recount heals whatever the deltas left)
@@ -392,7 +449,8 @@ impl AbstractProtectedChannelBlobs for ReferenceDb {
                 is_listable(
                     blob,
                     &[ProtectedBlobState::Reserved, ProtectedBlobState::Uploaded],
-                ) && is_before(blob, &older_than)
+                ) && !(blob.chunked && blob.state == ProtectedBlobState::Reserved)
+                    && is_before(blob, &older_than)
                     && is_after(blob, after.as_ref())
             },
             update_order,
@@ -650,5 +708,142 @@ impl AbstractProtectedChannelBlobs for ReferenceDb {
         server_id: &str,
     ) -> Result<Option<ServerLegalHold>> {
         self.fetch_server_legal_hold(server_id).await
+    }
+
+    async fn extend_protected_blob_reservation(
+        &self,
+        id: &str,
+        now: Timestamp,
+        until: Timestamp,
+    ) -> Result<bool> {
+        // Every chunked release holds this lock for its whole run, so the
+        // check and the write cannot straddle one
+        let mut blobs = self.protected_channel_blobs.lock().await;
+        match blobs.get_mut(id) {
+            Some(blob) if is_extendable_at(blob, &now) => {
+                blob.reserved_until = Some(until);
+                Ok(true)
+            }
+            _ => Ok(false),
+        }
+    }
+
+    async fn mark_idle_protected_reservation(
+        &self,
+        id: &str,
+        now: Timestamp,
+        day: i32,
+    ) -> Result<bool> {
+        let expires_at = release_expires_at(day)?;
+        let mut blobs = self.protected_channel_blobs.lock().await;
+        let mut storage = self.protected_channel_storage.lock().await;
+        let mut counters = self.protected_upload_releases.lock().await;
+        let moved = release_chunked_locked(
+            &mut blobs,
+            &mut storage,
+            &mut counters,
+            |blob| blob.id == id && is_idle_at(blob, &now),
+            &ProtectedBlobDeletedReason::Orphan,
+            day,
+            expires_at,
+        );
+        Ok(moved == 1)
+    }
+
+    async fn release_chunked_protected_reservation(
+        &self,
+        id: &str,
+        reason: ProtectedBlobDeletedReason,
+        day: i32,
+    ) -> Result<bool> {
+        let expires_at = release_expires_at(day)?;
+        let mut blobs = self.protected_channel_blobs.lock().await;
+        let mut storage = self.protected_channel_storage.lock().await;
+        let mut counters = self.protected_upload_releases.lock().await;
+        let moved = release_chunked_locked(
+            &mut blobs,
+            &mut storage,
+            &mut counters,
+            |blob| blob.id == id,
+            &reason,
+            day,
+            expires_at,
+        );
+        Ok(moved == 1)
+    }
+
+    async fn release_chunked_protected_reservations_for_channel(
+        &self,
+        channel_id: &str,
+        day: i32,
+    ) -> Result<u64> {
+        let expires_at = release_expires_at(day)?;
+        let mut blobs = self.protected_channel_blobs.lock().await;
+        let mut storage = self.protected_channel_storage.lock().await;
+        let mut counters = self.protected_upload_releases.lock().await;
+        Ok(release_chunked_locked(
+            &mut blobs,
+            &mut storage,
+            &mut counters,
+            |blob| blob.channel_id == channel_id,
+            &ProtectedBlobDeletedReason::Aborted,
+            day,
+            expires_at,
+        ))
+    }
+
+    async fn fetch_idle_chunked_reservations(
+        &self,
+        now: Timestamp,
+        after: Option<(Timestamp, String)>,
+        limit: i64,
+    ) -> Result<Vec<ProtectedChannelBlob>> {
+        // The order and the cursor at stored precision, as on Mongo
+        let order = |blob: &ProtectedChannelBlob| {
+            (
+                blob.reserved_until.as_ref().map_or(0, timestamp_millis),
+                blob.id.clone(),
+            )
+        };
+        let after = after.map(|(at, id)| (timestamp_millis(&at), id));
+        let blobs = self.protected_channel_blobs.lock().await;
+        Ok(page(
+            &blobs,
+            |blob| {
+                is_idle_at(blob, &now) && after.as_ref().is_none_or(|after| order(blob) > *after)
+            },
+            order,
+            limit,
+        ))
+    }
+
+    async fn fetch_chunked_reservations_page(
+        &self,
+        after_id: Option<String>,
+        limit: i64,
+    ) -> Result<Vec<ProtectedChannelBlob>> {
+        let blobs = self.protected_channel_blobs.lock().await;
+        Ok(page(
+            &blobs,
+            |blob| {
+                is_chunked_reservation(blob)
+                    && after_id.as_ref().is_none_or(|after| blob.id > *after)
+            },
+            |blob| blob.id.clone(),
+            limit,
+        ))
+    }
+
+    async fn fetch_protected_upload_released_bytes(
+        &self,
+        channel_id: &str,
+        user_id: &str,
+        day: i32,
+    ) -> Result<i64> {
+        release_expires_at(day)?;
+        let counters = self.protected_upload_releases.lock().await;
+        Ok(counters
+            .get(&ProtectedUploadRelease::key(channel_id, user_id, day))
+            .map_or(0, |counter| counter.bytes))
     }
 }

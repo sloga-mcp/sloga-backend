@@ -1,8 +1,10 @@
 use super::scripts::{
     create_guest_indexes, create_payment_indexes, create_prot_indexes, create_prot_store_indexes,
     create_prot_tank_indexes, create_protected_blob_indexes, create_protected_egress_indexes,
+    create_protected_upload_release_indexes, create_upload_session_indexes,
     seed_cipher_numbers_table, LATEST_REVISION, PAYMENT_COLLECTIONS, PROTECTED_BLOB_COLLECTIONS,
-    PROT_COLLECTIONS, PROT_STORE_COLLECTIONS, PROT_TANK_COLLECTIONS,
+    PROTECTED_UPLOAD_RELEASES_COLLECTION, PROT_COLLECTIONS, PROT_STORE_COLLECTIONS,
+    PROT_TANK_COLLECTIONS,
 };
 
 use crate::mongodb::bson::doc;
@@ -483,6 +485,10 @@ pub async fn create_database(db: &MongoDb) {
             .await
             .unwrap_or_else(|error| panic!("Failed to create {collection} collection: {error}"));
     }
+    // Chunked protected upload release counters (revision 88).
+    db.create_collection(PROTECTED_UPLOAD_RELEASES_COLLECTION)
+        .await
+        .expect("Failed to create protected_upload_releases collection.");
 
     db.run_command(doc! {
         "createIndexes": "users",
@@ -1675,6 +1681,16 @@ pub async fn create_database(db: &MongoDb) {
     create_protected_egress_indexes(&db)
         .await
         .expect("Failed to create protected channel egress indexes.");
+
+    // Chunked upload sessions (revision 88): the release counters with their
+    // TTL index, and the session path index the multipart sweep reads.
+    create_protected_upload_release_indexes(&db)
+        .await
+        .expect("Failed to create protected upload release indexes.");
+
+    create_upload_session_indexes(&db)
+        .await
+        .expect("Failed to create upload session indexes.");
 
     // Guest accounts. The same helper revision 86 runs: two sparse indexes
     // on `users`, beside the ones created above.

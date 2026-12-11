@@ -196,6 +196,10 @@ pub trait AbstractProtectedChannelBlobs: Sync + Send {
     /// stale: without it such rows would fill every page. With one
     /// `older_than` for the whole walk it ends: a row that changes while it
     /// runs gets a newer `updated_at` than the cutoff and leaves the listing.
+    ///
+    /// A chunked `Reserved` row is never listed, whatever its age: a live
+    /// chunked upload runs for days, and only its `reserved_until` says
+    /// whether it is idle (`fetch_idle_chunked_reservations`).
     async fn fetch_stale_protected_blobs(
         &self,
         older_than: Timestamp,
@@ -354,6 +358,92 @@ pub trait AbstractProtectedChannelBlobs: Sync + Send {
         &self,
         server_id: &str,
     ) -> Result<Option<ServerLegalHold>>;
+
+    // -----------------------------------------------------------------------
+    // Chunked reservations (Phase 4 slice 2). A chunked row is reserved for
+    // its whole declared size at create and lives while `reserved_until` is
+    // not past. Times compare at whole milliseconds in both drivers. Every
+    // release below is ONE Mongo transaction (or holds the blob, storage and
+    // release-counter locks), releases the row's bytes from `reserved`, and
+    // charges them to the uploader's daily release counter for `day`
+    // (`yyyymmdd`; anything else is `InvalidOperation` before any write).
+    // -----------------------------------------------------------------------
+
+    /// The compare-and-set a part and a complete run: while the row `id` is
+    /// `Reserved`, chunked, unheld and `reserved_until >= now`, set
+    /// `reserved_until = until`. `false` when it is not (the idle pass took
+    /// it, it was released or uploaded, or it is unknown); nothing changes
+    /// then. Exactly one of this and `mark_idle_protected_reservation` wins
+    /// a race over one row.
+    async fn extend_protected_blob_reservation(
+        &self,
+        id: &str,
+        now: Timestamp,
+        until: Timestamp,
+    ) -> Result<bool>;
+
+    /// The idle pass's compare-and-set: while the row `id` is `Reserved`,
+    /// chunked, unheld and `reserved_until < now`, mark it `Deleted {
+    /// Orphan }`, release its bytes and charge the counter. `false` with
+    /// nothing changed otherwise.
+    async fn mark_idle_protected_reservation(
+        &self,
+        id: &str,
+        now: Timestamp,
+        day: i32,
+    ) -> Result<bool>;
+
+    /// Release ONE chunked reservation (the session reaper, the access
+    /// pass): a `Reserved`, chunked, unheld row goes to `Deleted { reason
+    /// }`, its bytes are released and charged. `false` with nothing changed
+    /// for anything else: an unknown id, a row already `Deleted`, one that
+    /// is `Uploaded` or `Attached`, a held one, or a one-shot row.
+    async fn release_chunked_protected_reservation(
+        &self,
+        id: &str,
+        reason: ProtectedBlobDeletedReason,
+        day: i32,
+    ) -> Result<bool>;
+
+    /// The owner's release: every `Reserved`, chunked, unheld row of
+    /// `channel_id` goes to `Deleted { Aborted }`, released and charged to
+    /// its uploader. Returns how many moved. Paged like the bulk marks (at
+    /// most `MARK_PAGE` rows per Mongo transaction); a reservation made
+    /// while it runs may be missed.
+    async fn release_chunked_protected_reservations_for_channel(
+        &self,
+        channel_id: &str,
+        day: i32,
+    ) -> Result<u64>;
+
+    /// Up to `limit` idle chunked reservations: `Reserved`, chunked,
+    /// unheld, `reserved_until < now`, in `(reserved_until, _id)` order,
+    /// strictly after `after` (the last row of the previous page). Served
+    /// on Mongo by the partial `protected_channel_blobs_chunked_reserved_until`
+    /// index (the `<= 87` migration block; LATEST_REVISION 88).
+    async fn fetch_idle_chunked_reservations(
+        &self,
+        now: Timestamp,
+        after: Option<(Timestamp, String)>,
+        limit: i64,
+    ) -> Result<Vec<ProtectedChannelBlob>>;
+
+    /// One page of live chunked reservations (`Reserved`, chunked, unheld)
+    /// by ascending id after `after_id`, for the access pass
+    async fn fetch_chunked_reservations_page(
+        &self,
+        after_id: Option<String>,
+        limit: i64,
+    ) -> Result<Vec<ProtectedChannelBlob>>;
+
+    /// The bytes `user_id`'s chunked reservations in `channel_id` released
+    /// on `day`; none stored is 0
+    async fn fetch_protected_upload_released_bytes(
+        &self,
+        channel_id: &str,
+        user_id: &str,
+        day: i32,
+    ) -> Result<i64>;
 }
 
 /// A timestamp at the precision the rows are stored with. Both drivers
@@ -363,7 +453,8 @@ pub(super) fn timestamp_millis(at: &Timestamp) -> i64 {
         .whole_milliseconds() as i64
 }
 
-/// Refuse a row that is not a fresh reservation
+/// Refuse a row that is not a fresh reservation. A chunked row carries
+/// `reserved_until` and a one-shot row never does.
 pub(super) fn check_reservable(blob: &ProtectedChannelBlob) -> Result<()> {
     if blob.state != ProtectedBlobState::Reserved
         || blob.message_id.is_some()
@@ -372,10 +463,84 @@ pub(super) fn check_reservable(blob: &ProtectedChannelBlob) -> Result<()> {
         || blob.size <= 0
         || blob.server_id.is_empty()
         || blob.path != ProtectedChannelBlob::object_path(&blob.channel_id, &blob.id)
+        || blob.chunked != blob.reserved_until.is_some()
     {
         return Err(create_error!(InvalidOperation));
     }
     Ok(())
+}
+
+/// Whether `blob` is a live chunked reservation: `Reserved`, chunked and
+/// unheld. The only rows the chunked releases and listings touch.
+pub(super) fn is_chunked_reservation(blob: &ProtectedChannelBlob) -> bool {
+    blob.state == ProtectedBlobState::Reserved && blob.chunked && !blob.held
+}
+
+/// Whether a chunked reservation is idle at `now`: `reserved_until < now`.
+/// A chunked row without `reserved_until` is neither idle nor extendable.
+pub(super) fn is_idle_at(blob: &ProtectedChannelBlob, now: &Timestamp) -> bool {
+    is_chunked_reservation(blob)
+        && blob
+            .reserved_until
+            .as_ref()
+            .is_some_and(|until| timestamp_millis(until) < timestamp_millis(now))
+}
+
+/// Whether a chunked reservation may be extended at `now`:
+/// `reserved_until >= now`, the exact complement of `is_idle_at` on a
+/// chunked reservation that has one
+pub(super) fn is_extendable_at(blob: &ProtectedChannelBlob, now: &Timestamp) -> bool {
+    is_chunked_reservation(blob)
+        && blob
+            .reserved_until
+            .as_ref()
+            .is_some_and(|until| timestamp_millis(until) >= timestamp_millis(now))
+}
+
+/// Refuse a release-counter day that is not a `yyyymmdd`, and return when
+/// its counter expires: the end of that UTC day plus two days, as for the
+/// egress counters
+pub(super) fn release_expires_at(day: i32) -> Result<Timestamp> {
+    check_egress(day, 1)?;
+    let (year, month, day_of_month) = (
+        i64::from(day / 10_000),
+        i64::from((day / 100) % 100),
+        i64::from(day % 100),
+    );
+    let days = days_from_civil(year, month, day_of_month);
+    Timestamp::UNIX_EPOCH
+        .checked_add(iso8601_timestamp::Duration::seconds((days + 3) * 86_400))
+        .ok_or_else(|| create_error!(InvalidOperation))
+}
+
+/// Days since 1970-01-01 of a proleptic Gregorian date (a day of month past
+/// the month's end rolls into the next month)
+fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
+    let year = if month <= 2 { year - 1 } else { year };
+    let era = year.div_euclid(400);
+    let year_of_era = year - era * 400;
+    let month_index = (month + 9) % 12;
+    let day_of_year = (153 * month_index + 2) / 5 + day - 1;
+    let day_of_era = year_of_era * 365 + year_of_era / 4 - year_of_era / 100 + day_of_year;
+    era * 146_097 + day_of_era - 719_468
+}
+
+/// What a set of chunked releases charges: bytes per (channel, uploader),
+/// from rows that each name both; a size `<= 0` charges nothing
+pub(super) fn release_charges<'a>(
+    rows: impl IntoIterator<Item = (&'a str, &'a str, i64)>,
+) -> BTreeMap<(String, String), i64> {
+    let mut charges: BTreeMap<(String, String), i64> = BTreeMap::new();
+    for (channel_id, user_id, size) in rows {
+        if size <= 0 {
+            continue;
+        }
+        let entry = charges
+            .entry((channel_id.to_string(), user_id.to_string()))
+            .or_default();
+        *entry = entry.saturating_add(size);
+    }
+    charges
 }
 
 /// Whether the cached counters cannot be true: no release ever takes them

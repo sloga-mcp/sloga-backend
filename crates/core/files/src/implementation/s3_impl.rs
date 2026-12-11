@@ -44,6 +44,52 @@ const MULTIPART_CONCURRENCY: usize = 4;
 /// is an endpoint that keeps handing back continuation tokens.
 const MAX_LIST_PAGES: usize = 100_000;
 
+/// Where the next ListMultipartUploads page starts: `(key-marker, upload-id-marker)`
+type UploadMarker = (Option<String>, Option<String>);
+
+/// The marker for the next ListMultipartUploads page, or `None` once the
+/// listing is complete
+///
+/// An explicit `IsTruncated` of `false` is authoritative; otherwise a marker
+/// means there is another page. MinIO leaves `NextKeyMarker` empty on a
+/// truncated page and only fills `NextUploadIdMarker` (seen 2026-12-11), so
+/// the key marker then falls back to the last key listed, which is what S3
+/// defines `NextKeyMarker` to be. Fails on a truncated page with no marker,
+/// or a marker equal to the one just sent.
+fn next_upload_marker(
+    bucket_id: &str,
+    is_truncated: Option<bool>,
+    next_key_marker: Option<&str>,
+    next_upload_id_marker: Option<&str>,
+    last_listed_key: Option<&str>,
+    sent_marker: Option<&UploadMarker>,
+) -> anyhow::Result<Option<UploadMarker>> {
+    let present = |value: Option<&str>| value.filter(|value| !value.is_empty()).map(str::to_owned);
+
+    let upload_id_marker = present(next_upload_id_marker);
+    let key_marker = present(next_key_marker).or_else(|| {
+        upload_id_marker
+            .as_ref()
+            .and_then(|_| present(last_listed_key))
+    });
+
+    let next = match (key_marker, upload_id_marker) {
+        (None, None) => None,
+        marker => Some(marker),
+    };
+
+    match (is_truncated, next) {
+        (Some(false), _) | (None, None) => Ok(None),
+        (Some(true), None) => anyhow::bail!(
+            "failed to list multipart uploads in {bucket_id}: truncated page with no marker"
+        ),
+        (_, Some(next)) if sent_marker == Some(&next) => {
+            anyhow::bail!("failed to list multipart uploads in {bucket_id}: marker repeated")
+        }
+        (_, Some(next)) => Ok(Some(next)),
+    }
+}
+
 pub struct S3Storage<ER: EncryptionRepository> {
     client: Client,
     encryption: ER,
@@ -324,6 +370,89 @@ impl<ER: EncryptionRepository> S3Storage<ER> {
         anyhow::bail!("failed to list objects in {bucket_id}: exceeded {MAX_LIST_PAGES} pages")
     }
 
+    /// List every in-progress multipart upload under a key prefix,
+    /// following key and upload id markers
+    ///
+    /// Fails rather than loops when an endpoint repeats a marker or exceeds
+    /// [`MAX_LIST_PAGES`], and fails if the store hands back an upload whose
+    /// key is not under `prefix`. An empty `prefix` lists the whole bucket.
+    ///
+    /// MinIO matches `prefix` against whole keys only (seen 2026-12-11 on the
+    /// dev store): a directory-style prefix lists nothing there, while R2 and
+    /// S3 treat it as a true prefix.
+    pub async fn list_multipart_uploads(
+        &self,
+        bucket_id: &str,
+        prefix: &str,
+    ) -> anyhow::Result<Vec<crate::S3MultipartUpload>> {
+        self.list_multipart_uploads_paged(bucket_id, prefix, None)
+            .await
+    }
+
+    /// [`Self::list_multipart_uploads`] with an explicit page size, so tests
+    /// can make the store page
+    pub(crate) async fn list_multipart_uploads_paged(
+        &self,
+        bucket_id: &str,
+        prefix: &str,
+        page_size: Option<i32>,
+    ) -> anyhow::Result<Vec<crate::S3MultipartUpload>> {
+        let mut uploads = Vec::new();
+        let mut marker: Option<UploadMarker> = None;
+
+        for _ in 0..MAX_LIST_PAGES {
+            let sent_marker = marker.take();
+            let (key_marker, upload_id_marker) = sent_marker.clone().unwrap_or_default();
+            let page = self
+                .client
+                .list_multipart_uploads()
+                .bucket(bucket_id)
+                .prefix(prefix)
+                .set_key_marker(key_marker)
+                .set_upload_id_marker(upload_id_marker)
+                .set_max_uploads(page_size)
+                .send()
+                .await
+                .with_context(|| format!("failed to list multipart uploads in {bucket_id}"))?;
+
+            for upload in page.uploads() {
+                let key = upload.key().with_context(|| {
+                    format!("S3 listed a multipart upload with no key in {bucket_id}")
+                })?;
+                anyhow::ensure!(
+                    key.starts_with(prefix),
+                    "failed to list multipart uploads in {bucket_id}: {key} is not under {prefix}"
+                );
+                let upload_id = upload.upload_id().with_context(|| {
+                    format!("S3 listed a multipart upload with no id at {key} in {bucket_id}")
+                })?;
+
+                uploads.push(crate::S3MultipartUpload {
+                    key: key.to_owned(),
+                    upload_id: upload_id.to_owned(),
+                    initiated_unix: upload.initiated().map(|time| time.secs()),
+                });
+            }
+
+            let last_key = page.uploads().last().and_then(|upload| upload.key());
+            match next_upload_marker(
+                bucket_id,
+                page.is_truncated(),
+                page.next_key_marker(),
+                page.next_upload_id_marker(),
+                last_key,
+                sent_marker.as_ref(),
+            )? {
+                None => return Ok(uploads),
+                Some(next) => marker = Some(next),
+            }
+        }
+
+        anyhow::bail!(
+            "failed to list multipart uploads in {bucket_id}: exceeded {MAX_LIST_PAGES} pages"
+        )
+    }
+
     /// Idempotently ensure incomplete multipart uploads get reaped
     /// server-side after [`LIFECYCLE_ABORT_DAYS`]
     ///
@@ -541,5 +670,68 @@ impl<ER: EncryptionRepository> FileStorageRepository for S3Storage<ER> {
             .with_context(|| format!("failed to delete object at {path} in {bucket_id}"))?;
 
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn marker(key: &str, upload_id: &str) -> UploadMarker {
+        (Some(key.to_owned()), Some(upload_id.to_owned()))
+    }
+
+    #[test]
+    fn untruncated_page_ends_the_listing() {
+        let next = next_upload_marker("b", Some(false), Some("k"), Some("u"), Some("k"), None);
+        assert_eq!(next.unwrap(), None);
+
+        let next = next_upload_marker("b", None, None, None, Some("k"), None);
+        assert_eq!(next.unwrap(), None);
+    }
+
+    #[test]
+    fn truncated_page_follows_both_markers() {
+        let next = next_upload_marker("b", Some(true), Some("k"), Some("u"), Some("j"), None);
+        assert_eq!(next.unwrap(), Some(marker("k", "u")));
+    }
+
+    #[test]
+    fn empty_next_key_marker_falls_back_to_the_last_key() {
+        // MinIO's truncated page: NextKeyMarker empty, NextUploadIdMarker set
+        let next = next_upload_marker("b", Some(true), Some(""), Some("u"), Some("k"), None);
+        assert_eq!(next.unwrap(), Some(marker("k", "u")));
+    }
+
+    #[test]
+    fn truncated_page_with_no_marker_fails() {
+        let next = next_upload_marker("b", Some(true), Some(""), Some(""), Some("k"), None);
+        assert!(next.is_err());
+
+        let next = next_upload_marker("b", Some(true), None, None, None, None);
+        assert!(next.is_err());
+    }
+
+    #[test]
+    fn repeated_marker_fails() {
+        let sent = marker("k", "u");
+        let after = |is_truncated, upload_id| {
+            next_upload_marker(
+                "b",
+                Some(is_truncated),
+                Some("k"),
+                Some(upload_id),
+                Some("k"),
+                Some(&sent),
+            )
+        };
+
+        assert!(after(true, "u").is_err());
+
+        // An untruncated page ends the listing whatever it repeats
+        assert_eq!(after(false, "u").unwrap(), None);
+
+        // A moved upload id marker is progress
+        assert_eq!(after(true, "v").unwrap(), Some(marker("k", "v")));
     }
 }

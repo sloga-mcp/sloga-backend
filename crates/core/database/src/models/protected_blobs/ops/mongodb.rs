@@ -24,6 +24,8 @@
 //! The reads the reconciler destroys on (`*_majority`) go to the primary
 //! with read concern `majority` (`find_one_majority`).
 
+use std::collections::BTreeMap;
+
 use bson::{Bson, Document};
 use iso8601_timestamp::Timestamp;
 use mongodb::error::{TRANSIENT_TRANSACTION_ERROR, UNKNOWN_TRANSACTION_COMMIT_RESULT};
@@ -37,19 +39,21 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     Channel, ChannelEntitlement, Message, MongoDb, ProtectedBlobDeletedReason, ProtectedBlobState,
-    ProtectedChannelBlob, ProtectedChannelEgress, ProtectedChannelStorage, ServerLegalHold,
+    ProtectedChannelBlob, ProtectedChannelEgress, ProtectedChannelStorage, ProtectedUploadRelease,
+    ServerLegalHold,
 };
 
 use super::{
     check_egress, check_quota, check_reservable, check_share_pct, claim_ids, egress_fits,
-    egress_fits_after, is_corrupt, log_recount_healed, mark_page, recount_window, releases,
-    single_delete_verdict, timestamp_millis, uploader_list, AbstractProtectedChannelBlobs,
-    ProtectedRecount, Release, UploaderSum, RECOUNT_ATTEMPTS,
+    egress_fits_after, is_corrupt, log_recount_healed, mark_page, recount_window, release_charges,
+    release_expires_at, releases, single_delete_verdict, timestamp_millis, uploader_list,
+    AbstractProtectedChannelBlobs, ProtectedRecount, Release, UploaderSum, RECOUNT_ATTEMPTS,
 };
 
 static BLOBS: &str = "protected_channel_blobs";
 static STORAGE: &str = "protected_channel_storage";
 static EGRESS: &str = "protected_channel_egress";
+static RELEASES: &str = "protected_upload_releases";
 
 // The collections the reconciler's reads name; each is its model's own
 static MESSAGES: &str = "messages";
@@ -777,6 +781,216 @@ async fn mark_deleted_paged(
     }
 }
 
+/// What a chunked release needs of a row, read field by field as
+/// `live_row` does
+struct ChunkedRow {
+    /// As stored, whatever its type: the release selects the row by it
+    id: Bson,
+    channel_id: Option<String>,
+    uploader_user_id: Option<String>,
+    /// `None` when the size is not an integer `>= 0`
+    size: Option<i64>,
+}
+
+/// Move at most `limit` of the live chunked reservations (`Reserved`,
+/// `chunked: true`, unheld) matching `filter` to `Deleted { reason }`
+/// inside `session`. Their bytes leave `reserved`, and each uploader's
+/// release counter for `day` is charged their sizes (created with
+/// `expires_at` as a BSON date). Returns how many moved: every row it
+/// selected, or the attempt is retried.
+///
+/// The final update repeats the whole filter, so the conditions of the
+/// compare-and-set (state, `reserved_until`, held) are those the write
+/// sees. A row whose channel or size cannot be read moves and releases
+/// nothing (`PROTECTED_BLOB_MARKED_UNREAD`, the recount corrects the
+/// counters), like `mark_deleted_in_session`; one whose uploader cannot be
+/// read is not charged.
+async fn release_chunked_in_session(
+    db: &MongoDb,
+    session: &mut ClientSession,
+    mut filter: Document,
+    reason: &ProtectedBlobDeletedReason,
+    day: i32,
+    expires_at: &Timestamp,
+    limit: u32,
+) -> Attempt<u64> {
+    // To Mongo a limit of 0 is no limit
+    if limit == 0 {
+        return Ok(0);
+    }
+    filter.insert("state", enum_bson(&ProtectedBlobState::Reserved)?);
+    filter.insert("chunked", true);
+    filter.insert("held", doc! { "$ne": true });
+
+    let mut cursor = db
+        .col::<Document>(BLOBS)
+        .find(filter.clone())
+        .projection(doc! { "channel_id": 1_i32, "uploader_user_id": 1_i32, "size": 1_i32 })
+        .limit(i64::from(limit))
+        .session(&mut *session)
+        .await
+        .map_err(db_err("find", BLOBS))?;
+    let mut rows = Vec::new();
+    while let Some(row) = cursor.next(&mut *session).await {
+        let row = row.map_err(db_err("find", BLOBS))?;
+        rows.push(ChunkedRow {
+            id: row.get("_id").cloned().unwrap_or(Bson::Null),
+            channel_id: row.get_str("channel_id").ok().map(str::to_string),
+            uploader_user_id: row.get_str("uploader_user_id").ok().map(str::to_string),
+            size: bson_integer(row.get("size")).filter(|size| *size >= 0),
+        });
+    }
+    if rows.is_empty() {
+        return Ok(0);
+    }
+
+    let ids: Vec<Bson> = rows.iter().map(|row| row.id.clone()).collect();
+    filter.insert("_id", doc! { "$in": ids });
+    let result = db
+        .col::<Document>(BLOBS)
+        .update_many(
+            filter,
+            doc! {
+                "$set": {
+                    "state": enum_bson(&ProtectedBlobState::Deleted)?,
+                    "deleted_reason": enum_bson(reason)?,
+                    "updated_at": timestamp_bson(&Timestamp::now_utc())
+                }
+            },
+        )
+        .session(&mut *session)
+        .await
+        .map_err(db_err("update_many", BLOBS))?;
+    if result.modified_count != rows.len() as u64 {
+        return Err(TxnFail::Retry {
+            operation: "update_many",
+            collection: BLOBS,
+        });
+    }
+
+    let mut released: BTreeMap<String, i64> = BTreeMap::new();
+    for row in &rows {
+        match (&row.channel_id, row.size) {
+            (Some(channel_id), Some(size)) => {
+                let entry = released.entry(channel_id.clone()).or_default();
+                *entry = entry.saturating_add(size);
+            }
+            (channel_id, _) => {
+                log::error!(
+                    "PROTECTED_BLOB_MARKED_UNREAD id={} channel={}: marked without a release, \
+                     the recount corrects the counters",
+                    row.id,
+                    channel_id.as_deref().unwrap_or("(not a string)")
+                );
+                if let Some(channel_id) = channel_id {
+                    released.entry(channel_id.clone()).or_default();
+                }
+            }
+        }
+    }
+    for (channel_id, bytes) in released {
+        adjust_storage(db, session, &channel_id, 0, bytes.saturating_neg()).await?;
+    }
+
+    let charges = release_charges(rows.iter().filter_map(|row| {
+        Some((
+            row.channel_id.as_deref()?,
+            row.uploader_user_id.as_deref()?,
+            row.size?,
+        ))
+    }));
+    for ((channel_id, user_id), bytes) in charges {
+        db.col::<Document>(RELEASES)
+            .update_one(
+                doc! { "_id": ProtectedUploadRelease::key(&channel_id, &user_id, day) },
+                doc! {
+                    "$inc": { "bytes": bytes },
+                    "$setOnInsert": {
+                        "channel_id": &channel_id,
+                        "user_id": &user_id,
+                        "day": day,
+                        "expires_at": date_bson(expires_at)
+                    }
+                },
+            )
+            .upsert(true)
+            .session(&mut *session)
+            .await
+            .map_err(dup_or_db_err("update_one", RELEASES))?;
+    }
+    Ok(rows.len() as u64)
+}
+
+/// `release_chunked_in_session` over every match of `filter`, at most
+/// `mark_page()` rows per transaction, as `mark_deleted_paged` does (and it
+/// ends for the same reason: a moved row is `Deleted`, which no page
+/// selects). Returns how many moved.
+async fn release_chunked_paged(
+    db: &MongoDb,
+    filter: Document,
+    reason: &ProtectedBlobDeletedReason,
+    day: i32,
+    expires_at: &Timestamp,
+) -> Result<u64> {
+    let page = mark_page();
+    let mut total: u64 = 0;
+    loop {
+        let moved: u64 = run_transaction!(db, |session| async {
+            release_chunked_in_session(
+                db,
+                &mut session,
+                filter.clone(),
+                reason,
+                day,
+                expires_at,
+                page,
+            )
+            .await
+        })?;
+        total += moved;
+        if moved < u64::from(page) {
+            return Ok(total);
+        }
+    }
+}
+
+/// The idle chunked reservations at `now` (`Reserved`, `chunked: true`,
+/// unheld, `reserved_until < now`), strictly after `after` in
+/// `idle_sort` order. `chunked: true` makes the partial
+/// `protected_channel_blobs_chunked_reserved_until` index eligible, and with
+/// `state` an equality it gives the sort. Crate-visible for the explain
+/// check in the tests (`idle_listing_is_served_by_the_chunked_index`).
+pub(crate) fn idle_filter(
+    now: &Timestamp,
+    after: Option<&(Timestamp, String)>,
+) -> Result<Document> {
+    let mut filter = doc! {
+        "state": enum_bson(&ProtectedBlobState::Reserved)?,
+        "chunked": true,
+        "held": { "$ne": true }
+    };
+    let mut until = doc! { "$lt": timestamp_bson(now) };
+    if let Some((at, id)) = after {
+        let at = timestamp_bson(at);
+        // The `$or` already says it; this bounds the index scan
+        until.insert("$gte", at.clone());
+        filter.insert(
+            "$or",
+            vec![
+                doc! { "reserved_until": { "$gt": at.clone() } },
+                doc! { "reserved_until": at, "_id": { "$gt": id } },
+            ],
+        );
+    }
+    filter.insert("reserved_until", until);
+    Ok(filter)
+}
+
+/// The order of the idle listing; `_id` breaks ties
+pub(crate) fn idle_sort() -> Document {
+    doc! { "reserved_until": 1_i32, "_id": 1_i32 }
+}
+
 /// The claim CAS inside `session` (also the shape a send's `insert_message`
 /// transaction needs): every id `Uploaded`, unattached, in the channel and
 /// the caller's (user and device), or `ProtectedBlobInvalid`. The caller
@@ -1157,6 +1371,13 @@ fn decode_blob(cursor: &Cursor<ProtectedChannelBlob>) -> Option<ProtectedChannel
     cursor.deserialize_current().ok()
 }
 
+/// A listed idle row: `reserved_until` must be the stored Int64 as well,
+/// for the same reason as `updated_at` in `decode_blob`
+fn decode_idle(cursor: &Cursor<ProtectedChannelBlob>) -> Option<ProtectedChannelBlob> {
+    cursor.current().get_i64("reserved_until").ok()?;
+    decode_blob(cursor)
+}
+
 /// `find_listing` of blob rows
 async fn find_page(
     db: &MongoDb,
@@ -1431,10 +1652,19 @@ impl AbstractProtectedChannelBlobs for MongoDb {
         limit: i64,
     ) -> Result<Vec<ProtectedChannelBlob>> {
         let states = states_bson(&[ProtectedBlobState::Reserved, ProtectedBlobState::Uploaded])?;
-        let filter = listing_filter(
+        let mut filter = listing_filter(
             Bson::Document(doc! { "$in": states }),
             Some(&older_than),
             after.as_ref(),
+        );
+        // A live chunked upload is never stale by age: only its
+        // `reserved_until` says it is idle (the idle listing)
+        filter.insert(
+            "$nor",
+            vec![doc! {
+                "state": enum_bson(&ProtectedBlobState::Reserved)?,
+                "chunked": true
+            }],
         );
         let options = FindOptions::builder().sort(update_sort()).build();
         find_page(self, filter, options, limit).await
@@ -1661,5 +1891,145 @@ impl AbstractProtectedChannelBlobs for MongoDb {
         server_id: &str,
     ) -> Result<Option<ServerLegalHold>> {
         find_one_majority(self, LEGAL_HOLDS, doc! { "_id": server_id }).await
+    }
+
+    /// One filtered update, atomic on the one document. It moves no bytes,
+    /// so it needs no transaction: an idle mark that read the row first
+    /// fails its write with a write conflict and is retried (then refused by
+    /// the new `reserved_until`), and one that wrote first makes this
+    /// filter miss.
+    async fn extend_protected_blob_reservation(
+        &self,
+        id: &str,
+        now: Timestamp,
+        until: Timestamp,
+    ) -> Result<bool> {
+        let result = self
+            .col::<Document>(BLOBS)
+            .update_one(
+                doc! {
+                    "_id": id,
+                    "state": enum_bson(&ProtectedBlobState::Reserved)?,
+                    "chunked": true,
+                    "held": { "$ne": true },
+                    "reserved_until": { "$gte": timestamp_bson(&now) }
+                },
+                doc! { "$set": { "reserved_until": timestamp_bson(&until) } },
+            )
+            .await
+            .map_err(|_| create_database_error!("update_one", BLOBS))?;
+        Ok(result.matched_count == 1)
+    }
+
+    async fn mark_idle_protected_reservation(
+        &self,
+        id: &str,
+        now: Timestamp,
+        day: i32,
+    ) -> Result<bool> {
+        let expires_at = release_expires_at(day)?;
+        let reason = ProtectedBlobDeletedReason::Orphan;
+        let filter = doc! {
+            "_id": id,
+            "reserved_until": { "$lt": timestamp_bson(&now) }
+        };
+
+        let moved: u64 = run_transaction!(self, |session| async {
+            release_chunked_in_session(
+                self,
+                &mut session,
+                filter.clone(),
+                &reason,
+                day,
+                &expires_at,
+                1,
+            )
+            .await
+        })?;
+        Ok(moved == 1)
+    }
+
+    async fn release_chunked_protected_reservation(
+        &self,
+        id: &str,
+        reason: ProtectedBlobDeletedReason,
+        day: i32,
+    ) -> Result<bool> {
+        let expires_at = release_expires_at(day)?;
+        let moved: u64 = run_transaction!(self, |session| async {
+            release_chunked_in_session(
+                self,
+                &mut session,
+                doc! { "_id": id },
+                &reason,
+                day,
+                &expires_at,
+                1,
+            )
+            .await
+        })?;
+        Ok(moved == 1)
+    }
+
+    async fn release_chunked_protected_reservations_for_channel(
+        &self,
+        channel_id: &str,
+        day: i32,
+    ) -> Result<u64> {
+        let expires_at = release_expires_at(day)?;
+        release_chunked_paged(
+            self,
+            doc! { "channel_id": channel_id },
+            &ProtectedBlobDeletedReason::Aborted,
+            day,
+            &expires_at,
+        )
+        .await
+    }
+
+    async fn fetch_idle_chunked_reservations(
+        &self,
+        now: Timestamp,
+        after: Option<(Timestamp, String)>,
+        limit: i64,
+    ) -> Result<Vec<ProtectedChannelBlob>> {
+        let filter = idle_filter(&now, after.as_ref())?;
+        let options = FindOptions::builder().sort(idle_sort()).build();
+        find_listing(self, BLOBS, filter, options, limit, decode_idle).await
+    }
+
+    async fn fetch_chunked_reservations_page(
+        &self,
+        after_id: Option<String>,
+        limit: i64,
+    ) -> Result<Vec<ProtectedChannelBlob>> {
+        let mut filter = doc! {
+            "state": enum_bson(&ProtectedBlobState::Reserved)?,
+            "chunked": true,
+            "held": { "$ne": true }
+        };
+        if let Some(after_id) = after_id {
+            filter.insert("_id", doc! { "$gt": after_id });
+        }
+        let options = FindOptions::builder().sort(doc! { "_id": 1_i32 }).build();
+        find_page(self, filter, options, limit).await
+    }
+
+    async fn fetch_protected_upload_released_bytes(
+        &self,
+        channel_id: &str,
+        user_id: &str,
+        day: i32,
+    ) -> Result<i64> {
+        release_expires_at(day)?;
+        // A plain document: the stored `expires_at` is a BSON date, which
+        // the typed struct does not decode
+        let row = self
+            .col::<Document>(RELEASES)
+            .find_one(doc! { "_id": ProtectedUploadRelease::key(channel_id, user_id, day) })
+            .projection(doc! { "bytes": 1_i32 })
+            .await
+            .map_err(|_| create_database_error!("find_one", RELEASES))?;
+        Ok(row.map_or(0, |row| bson_i64(row.get("bytes"))))
     }
 }

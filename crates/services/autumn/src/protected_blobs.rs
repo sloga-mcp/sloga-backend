@@ -478,6 +478,7 @@ async fn upload(
         message_id: None,
         deleted_reason: None,
         held: false,
+        reserved_until: None,
         created_at: now,
         updated_at: now,
     };
@@ -1731,6 +1732,7 @@ pub(crate) mod tests {
             message_id: None,
             deleted_reason: None,
             held: false,
+            reserved_until: None,
             created_at: Timestamp::now_utc(),
             updated_at: Timestamp::now_utc(),
         }

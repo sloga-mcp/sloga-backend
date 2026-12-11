@@ -329,7 +329,7 @@ impl AbstractE2EE for ReferenceDb {
         let blobs = self.e2ee_blobs.lock().await;
         let mut expired: Vec<E2EEBlob> = blobs
             .values()
-            .filter(|blob| blob.id.as_str() < threshold_id && blob.size > min_size)
+            .filter(|blob| blob.id.as_str() < threshold_id && blob.size > min_size as i64)
             .cloned()
             .collect();
         expired.sort_by(|a, b| a.id.cmp(&b.id));

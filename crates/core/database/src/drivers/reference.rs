@@ -24,7 +24,9 @@ use crate::{
     ProtGoal, ProtLedgerEntry, ProtNotice, ProtPledge, ProtRuntime, ProtTank,
 };
 use crate::{ProtStoreCursor, ProtStoreIntent, ProtStorePurchase};
-use crate::{ProtectedChannelBlob, ProtectedChannelEgress, ProtectedChannelStorage};
+use crate::{
+    ProtectedChannelBlob, ProtectedChannelEgress, ProtectedChannelStorage, ProtectedUploadRelease,
+};
 use crate::{StaffAuditEntry, TakedownRequest, UploadHashBlock};
 use crate::E2EEDmMark;
 
@@ -91,6 +93,9 @@ database_derived!(
         /// `protected_channel_storage` (no TTL here: the reference store
         /// keeps every day)
         pub protected_channel_egress: Arc<Mutex<HashMap<String, ProtectedChannelEgress>>>,
+        /// Keyed by `ProtectedUploadRelease::key`; locked after
+        /// `protected_channel_egress` (no TTL here either)
+        pub protected_upload_releases: Arc<Mutex<HashMap<String, ProtectedUploadRelease>>>,
         pub server_members: Arc<Mutex<HashMap<MemberCompositeKey, Member>>>,
         pub servers: Arc<Mutex<HashMap<String, Server>>>,
         pub safety_reports: Arc<Mutex<HashMap<String, Report>>>,
