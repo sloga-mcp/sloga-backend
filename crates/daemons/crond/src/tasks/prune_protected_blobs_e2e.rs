@@ -32,15 +32,18 @@ use revolt_database::{
     Channel, ChannelEntitlement, ChannelEntitlementSource, ChannelEntitlementState, Database,
     DatabaseInfo, EncryptedPayload, Message, ProtAccount, ProtTank, ProtTankTarget,
     ProtectedBlobDeletedReason, ProtectedBlobState, ProtectedChannelBlob, Server, ServerLegalHold,
+    UploadSession, UploadSessionKind, UploadSessionState,
 };
 use revolt_files::{
-    delete_from_s3, fetch_stream_from_s3, list_objects_in_s3, upload_raw_stream_to_s3,
-    EncryptionKey, FileStorageRepository, S3Storage,
+    abort_multipart_in_s3, create_multipart_in_s3, delete_from_s3, fetch_stream_from_s3,
+    list_multipart_uploads_in_s3, list_objects_in_s3, upload_raw_stream_to_s3, EncryptionKey,
+    FileStorageRepository, S3Storage,
 };
 use revolt_models::v0;
 use revolt_payments::engine;
 
 use super::prune_protected_blobs::{tick, Cursors, Live, Report, LIMITS};
+use super::prune_upload_sessions;
 
 /// The scratch bucket of the S3-backed tests; never the prod one. Rows carry
 /// their bucket, so no config override is needed.
@@ -63,8 +66,9 @@ const A_DAY: i64 = 25 * 60;
 /// Minutes past the orphan age (6 hours)
 const ORPHAN: i64 = 7 * 60;
 
-/// Whether the configured store is the dev one
-fn check_store(s3: &FilesS3) -> Result<(), String> {
+/// Whether the configured store is the dev one. The crond tests of the
+/// other E2EE sweeps that reach the store go through it as well.
+pub(super) fn check_store(s3: &FilesS3) -> Result<(), String> {
     let url = reqwest::Url::parse(&s3.endpoint)
         .map_err(|error| format!("endpoint {:?}: {error}", s3.endpoint))?;
     let local = matches!(url.host_str(), Some("127.0.0.1" | "localhost" | "[::1]"));
@@ -283,6 +287,16 @@ impl World {
     /// Reserve the row and store the object, as an upload does up to its
     /// last write
     async fn reserved(&mut self, place: &Place, size: usize) -> File {
+        self.reserve(place, size, false).await
+    }
+
+    /// A chunked upload that has assembled its object and not yet marked
+    /// its row: the row is still the live reservation
+    async fn assembled(&mut self, place: &Place, size: usize) -> File {
+        self.reserve(place, size, true).await
+    }
+
+    async fn reserve(&mut self, place: &Place, size: usize, chunked: bool) -> File {
         let id = new_id();
         let now = Timestamp::now_utc();
         let row = ProtectedChannelBlob {
@@ -293,12 +307,13 @@ impl World {
             uploader_device_id: DEVICE.to_string(),
             size: size as i64,
             bucket_id: TEST_BUCKET.to_string(),
-            chunked: false,
+            chunked,
             state: ProtectedBlobState::Reserved,
             message_id: None,
             deleted_reason: None,
             held: false,
-            reserved_until: None,
+            reserved_until: chunked
+                .then(|| now.checked_add(Duration::hours(2)).expect("timestamp")),
             created_at: now,
             updated_at: now,
             id,
@@ -425,6 +440,8 @@ impl World {
         .await;
         for counts in [
             &report.orphans,
+            &report.idle,
+            &report.access,
             &report.attached,
             &report.sweep,
             &report.recount,
@@ -1192,6 +1209,101 @@ async fn a_server_under_legal_hold_keeps_its_objects() {
     let report = world.tick().await;
     assert_eq!((report.sweep.done, report.sweep.held), (2, 0));
     world.assert_no_rows(&kept).await;
+    world.assert_objects(&[], "hold cleared").await;
+
+    world.finish().await;
+}
+
+/// M5: a chunked upload that assembled its object and never marked its row
+/// is reaped unowned. Its upload is aborted, its row marked `Aborted` and
+/// its bytes released, and its object stays: the session reaper never
+/// deletes an `e2ee_pc/` object. The reconciler's sweep does, and keeps it
+/// while the server is under legal hold.
+#[tokio::test]
+async fn m5_pc_unowned_under_server_hold_object_stays() {
+    let mut world = world().await;
+    let place = world.place().await;
+    let file = world.assembled(&place, 1_000).await;
+    world.assert_counters(&[], &[&file], "reserved").await;
+
+    let mut session = UploadSession::new_e2ee(
+        place.author.clone(),
+        UploadSessionKind::ProtectedChannel {
+            channel_id: place.channel.clone(),
+            server_id: place.server.clone(),
+            blob_id: file.id().to_string(),
+            sender_device_id: DEVICE.to_string(),
+        },
+        file.row.size,
+        file.row.size,
+        TEST_BUCKET.to_string(),
+        Duration::hours(48),
+    );
+    assert_eq!(session.path, file.row.path);
+    session.state = UploadSessionState::Completing;
+    session.expires_at = minutes_before(&Timestamp::now_utc(), 2 * 60);
+    session.s3_upload_id = create_multipart_in_s3(TEST_BUCKET, &session.path)
+        .await
+        .expect("open an upload");
+    world
+        .db
+        .insert_upload_session(&session)
+        .await
+        .expect("session");
+
+    world
+        .db
+        .set_server_legal_hold(&ServerLegalHold {
+            id: place.server.clone(),
+            set_at: Timestamp::now_utc(),
+            set_by: ADMIN.to_string(),
+            note: None,
+        })
+        .await
+        .expect("hold");
+
+    let reaped = prune_upload_sessions::reap(
+        &prune_upload_sessions::Live { db: &world.db },
+        &session,
+        Timestamp::now_utc(),
+        Duration::hours(1),
+    )
+    .await;
+    // The upload goes whatever the assertions find
+    let left = list_multipart_uploads_in_s3(TEST_BUCKET, &session.path)
+        .await
+        .expect("list by exact key");
+    for upload in &left {
+        let _ = abort_multipart_in_s3(TEST_BUCKET, &upload.key, &upload.upload_id).await;
+    }
+    assert_eq!(
+        reaped.expect("reap"),
+        prune_upload_sessions::Reaped::Removed
+    );
+    assert!(left.is_empty(), "the upload was not aborted: {left:?}");
+    assert!(world.db.fetch_upload_session(&session.id).await.is_err());
+    world
+        .assert_marked(&[&file], &ProtectedBlobDeletedReason::Aborted)
+        .await;
+    world.assert_objects(&[&file], "reaped").await;
+    world.assert_bytes(&[&file]).await;
+    world.assert_counters(&[], &[], "released").await;
+
+    world.pass(SHORTLY).await;
+    for _ in 0..2 {
+        let report = world.tick().await;
+        assert_eq!((report.sweep.done, report.sweep.held), (0, 1));
+        world.assert_objects(&[&file], "held").await;
+    }
+
+    world
+        .db
+        .clear_server_legal_hold(&place.server)
+        .await
+        .expect("clear");
+    let report = world.tick().await;
+    assert_eq!((report.sweep.done, report.sweep.held), (1, 0));
+    world.assert_no_rows(&[&file]).await;
     world.assert_objects(&[], "hold cleared").await;
 
     world.finish().await;

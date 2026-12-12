@@ -39,6 +39,8 @@ services:
       MINIO_ROOT_USER: minioautumn
       MINIO_ROOT_PASSWORD: minioautumn
       MINIO_REGION: minio
+      # Dev only: abort stale multipart uploads after 72 h; R2 uses a 7-day whole-bucket rule
+      MINIO_API_STALE_UPLOADS_EXPIRY: 72h
     volumes:
       - ./.data/minio:/data
     ports:

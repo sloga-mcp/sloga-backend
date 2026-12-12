@@ -10,7 +10,19 @@
 //!   first wins. Autumn reads an upload's body for at most 10 minutes; that
 //!   bounds the body only, and the store call after it can end later. The
 //!   limit is at least an hour, and a row marked here still waits
-//!   `SWEEP_MIN_AGE` before its object goes.
+//!   `SWEEP_MIN_AGE` before its object goes. A chunked `Reserved` row (a
+//!   live chunked upload, Phase 4 slice 2) is never in that listing,
+//!   whatever its age: a second pass lists the chunked reservations whose
+//!   `reserved_until` has passed (N2, M3) and takes each only through the
+//!   idle compare-and-set (`mark_idle_protected_reservation`, N3), which
+//!   loses to a part or a complete that extended the row first. It becomes
+//!   `Deleted { Orphan }`, its bytes are released and charged to the
+//!   uploader's daily release counter.
+//! - (a2) access: every chunked reservation whose uploader no longer
+//!   passes steps 3 to 5 of the file routes (`chunked_uploader_keeps_access`,
+//!   asked twice) is released `Deleted { Aborted }` and charged. A read
+//!   that fails keeps the reservation. The session reaper
+//!   (`prune_upload_sessions`) aborts the upload of a released row.
 //! - (b) anti-join: an `Attached` row older than
 //!   `blob_reconcile_grace_minutes` whose message, channel or entitlement is
 //!   gone (`Cause`) is marked `Deleted { Reconciled }` through its message
@@ -73,9 +85,9 @@ use iso8601_timestamp::{Duration, Timestamp};
 use log::{debug, error, info, warn};
 use revolt_config::ProtectedChannelFeatures;
 use revolt_database::{
-    Channel, ChannelEntitlement, ChannelEntitlementState, Database, Message,
-    ProtectedBlobDeletedReason, ProtectedBlobState, ProtectedChannelBlob, ProtectedRecount,
-    ServerLegalHold, AMQP,
+    release_day, util::protected_access::chunked_uploader_keeps_access, Channel,
+    ChannelEntitlement, ChannelEntitlementState, Database, Message, ProtectedBlobDeletedReason,
+    ProtectedBlobState, ProtectedChannelBlob, ProtectedRecount, ServerLegalHold, AMQP,
 };
 use revolt_files::delete_from_s3;
 use revolt_result::{create_error, Error, ErrorType, Result};
@@ -164,6 +176,9 @@ impl Limits {
 #[derive(Default)]
 pub(super) struct Cursors {
     orphans: Option<(Timestamp, String)>,
+    /// `(reserved_until, id)` of the idle pass
+    idle: Option<(Timestamp, String)>,
+    access: Option<String>,
     attached: Option<String>,
     sweep: Option<(Timestamp, String)>,
     recount: Option<String>,
@@ -233,6 +248,10 @@ impl Counts {
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub(super) struct Report {
     pub(super) orphans: Counts,
+    /// Arm (a), its pass over idle chunked reservations
+    pub(super) idle: Counts,
+    /// Arm (a2)
+    pub(super) access: Counts,
     pub(super) attached: Counts,
     pub(super) sweep: Counts,
     pub(super) recount: Counts,
@@ -351,6 +370,50 @@ pub(super) trait Backend {
             .await
     }
 
+    async fn idle_page(
+        &self,
+        now: Timestamp,
+        after: Option<(Timestamp, String)>,
+        limit: i64,
+    ) -> Result<Vec<ProtectedChannelBlob>> {
+        self.db()
+            .fetch_idle_chunked_reservations(now, after, limit)
+            .await
+    }
+
+    /// The idle compare-and-set: `false` when a part or a complete extended
+    /// the row first, or it is no idle reservation any more
+    async fn mark_idle(&self, id: &str, now: Timestamp, day: i32) -> Result<bool> {
+        self.db()
+            .mark_idle_protected_reservation(id, now, day)
+            .await
+    }
+
+    async fn chunked_page(
+        &self,
+        after_id: Option<String>,
+        limit: i64,
+    ) -> Result<Vec<ProtectedChannelBlob>> {
+        self.db()
+            .fetch_chunked_reservations_page(after_id, limit)
+            .await
+    }
+
+    async fn keeps_access(&self, row: &ProtectedChannelBlob) -> Result<bool> {
+        chunked_uploader_keeps_access(self.db(), row).await
+    }
+
+    async fn release_chunked(
+        &self,
+        id: &str,
+        reason: ProtectedBlobDeletedReason,
+        day: i32,
+    ) -> Result<bool> {
+        self.db()
+            .release_chunked_protected_reservation(id, reason, day)
+            .await
+    }
+
     async fn mark(
         &self,
         message_ids: &[String],
@@ -450,6 +513,8 @@ pub(super) async fn tick<B: Backend>(
     if let Some(older_than) = now.checked_sub(orphan_age) {
         report.orphans = reap_orphans(backend, older_than, limits, &mut cursors.orphans).await;
     }
+    report.idle = reap_idle(backend, now, limits, &mut cursors.idle).await;
+    report.access = check_access(backend, now, limits, &mut cursors.access).await;
     if let Some(older_than) = now.checked_sub(grace) {
         let turn = cursors.turn;
         report.attached = anti_join(backend, older_than, limits, &mut cursors.attached, turn).await;
@@ -467,6 +532,8 @@ pub(super) async fn tick<B: Backend>(
     .await;
 
     report.orphans.log("orphans");
+    report.idle.log("idle");
+    report.access.log("access");
     report.attached.log("anti-join");
     report.sweep.log("sweep");
     report.recount.log("recount");
@@ -534,6 +601,172 @@ async fn reap_orphans<B: Backend>(
     }
 
     run.counts
+}
+
+/// Arm (a), its second pass: the chunked reservations idle at `now`, each
+/// taken only through the idle compare-and-set, never `mark_orphan`. A row
+/// a part or a complete extended since it was listed is lost to it and
+/// stays (N3).
+async fn reap_idle<B: Backend>(
+    backend: &B,
+    now: Timestamp,
+    limits: &Limits,
+    cursor: &mut Option<(Timestamp, String)>,
+) -> Counts {
+    let mut run = Run::default();
+    let day = release_day(&now);
+
+    while let Some(limit) = limits.next(run.counts.seen) {
+        let page = match backend.idle_page(now, cursor.clone(), limit).await {
+            Ok(page) => page,
+            Err(error) => {
+                error!("PROTECTED_BLOB_IDLE_PAGE_FAILED: {error:?}");
+                run.read_failed(&error);
+                *cursor = None;
+                return run.counts;
+            }
+        };
+        run.reads.ok();
+        let last_page = (page.len() as i64) < limit;
+
+        for row in page {
+            run.counts.seen += 1;
+            match backend.mark_idle(&row.id, now, day).await {
+                Ok(true) => {
+                    run.counts.done += 1;
+                    run.writes.ok();
+                }
+                // Extended, uploaded, released or held since it was listed
+                Ok(false) => {
+                    debug!("protected blob {} is no idle reservation any more", row.id);
+                    run.writes.ok();
+                }
+                Err(error) => {
+                    error!(
+                        "PROTECTED_BLOB_IDLE_FAILED blob={}, retrying next tick: {error:?}",
+                        row.id
+                    );
+                    run.write_failed(&error);
+                }
+            }
+            match row.reserved_until {
+                Some(until) => *cursor = Some((until, row.id)),
+                // The listing only returns rows that have one
+                None => run.counts.corrupt += 1,
+            }
+
+            if run.writes.open() {
+                log_stopped("idle");
+                return run.counts;
+            }
+        }
+
+        if last_page {
+            *cursor = None;
+            break;
+        }
+    }
+
+    run.counts
+}
+
+/// Arm (a2): release the chunked reservations whose uploader lost access.
+/// Asked twice, the second time right before the release; an error is never
+/// "lost access".
+async fn check_access<B: Backend>(
+    backend: &B,
+    now: Timestamp,
+    limits: &Limits,
+    cursor: &mut Option<String>,
+) -> Counts {
+    let mut run = Run::default();
+    let day = release_day(&now);
+
+    while let Some(limit) = limits.next(run.counts.seen) {
+        let page = match backend.chunked_page(cursor.clone(), limit).await {
+            Ok(page) => page,
+            Err(error) => {
+                error!("PROTECTED_BLOB_ACCESS_PAGE_FAILED: {error:?}");
+                run.read_failed(&error);
+                *cursor = None;
+                return run.counts;
+            }
+        };
+        run.reads.ok();
+        let last_page = (page.len() as i64) < limit;
+
+        for row in page {
+            run.counts.seen += 1;
+            if !lost_access(backend, &row, &mut run).await {
+                *cursor = Some(row.id);
+                if run.reads.open() {
+                    log_stopped("access");
+                    return run.counts;
+                }
+                continue;
+            }
+
+            match backend
+                .release_chunked(&row.id, ProtectedBlobDeletedReason::Aborted, day)
+                .await
+            {
+                Ok(true) => {
+                    info!(
+                        "PROTECTED_BLOB_ACCESS_RELEASED blob={} channel={}: the uploader lost \
+                         access",
+                        row.id, row.channel_id
+                    );
+                    run.counts.done += 1;
+                    run.writes.ok();
+                }
+                // Uploaded, released or held since it was listed
+                Ok(false) => run.writes.ok(),
+                Err(error) => {
+                    error!(
+                        "PROTECTED_BLOB_ACCESS_RELEASE_FAILED blob={}, retrying next tick: \
+                         {error:?}",
+                        row.id
+                    );
+                    run.write_failed(&error);
+                }
+            }
+            *cursor = Some(row.id);
+
+            if run.writes.open() {
+                log_stopped("access");
+                return run.counts;
+            }
+        }
+
+        if last_page {
+            *cursor = None;
+            break;
+        }
+    }
+
+    run.counts
+}
+
+/// Whether the uploader of `row` lost access, on two reads that agree
+async fn lost_access<B: Backend>(backend: &B, row: &ProtectedChannelBlob, run: &mut Run) -> bool {
+    for _ in 0..2 {
+        match backend.keeps_access(row).await {
+            Ok(true) => {
+                run.reads.ok();
+                return false;
+            }
+            Ok(false) => run.reads.ok(),
+            Err(error) => {
+                error!(
+                    "PROTECTED_BLOB_ACCESS_UNREADABLE blob={}, kept: {error:?}",
+                    row.id
+                );
+                run.read_failed(&error);
+                return false;
+            }
+        }
+    }
+    true
 }
 
 /// Why an `Attached` row is gone (#358). The row's reason is `Reconciled`
@@ -1641,6 +1874,13 @@ mod tests {
         hold_listed: Option<String>,
         /// Channels whose recount gives up
         busy: RefCell<HashSet<String>>,
+        /// Extend this chunked row to this deadline once the idle pass has
+        /// listed it, as a complete does (N3)
+        extend_listed: Option<(String, Timestamp)>,
+        /// The access answer for every chunked row; `None` asks the store
+        keeps: Cell<Option<bool>>,
+        /// The access answer for single rows, before `keeps`
+        access: RefCell<HashMap<String, bool>>,
     }
 
     impl<'a> Fake<'a> {
@@ -1663,6 +1903,9 @@ mod tests {
                 remove_listed: None,
                 hold_listed: None,
                 busy: Default::default(),
+                extend_listed: None,
+                keeps: Cell::new(None),
+                access: Default::default(),
             }
         }
 
@@ -1778,6 +2021,62 @@ mod tests {
         async fn mark_orphan(&self, id: &str) -> Result<()> {
             self.check(format!("orphan:{id}"))?;
             self.live.mark_orphan(id).await
+        }
+
+        async fn idle_page(
+            &self,
+            now: Timestamp,
+            after: Option<(Timestamp, String)>,
+            limit: i64,
+        ) -> Result<Vec<ProtectedChannelBlob>> {
+            self.check("page:idle".to_string())?;
+            let page = self.live.idle_page(now, after, limit).await?;
+            if let Some((id, until)) = &self.extend_listed {
+                if page.iter().any(|listed| &listed.id == id) {
+                    let extended = self
+                        .db()
+                        .extend_protected_blob_reservation(id, Timestamp::now_utc(), *until)
+                        .await
+                        .expect("extend");
+                    assert!(extended, "the extension lost");
+                }
+            }
+            Ok(page)
+        }
+
+        async fn mark_idle(&self, id: &str, now: Timestamp, day: i32) -> Result<bool> {
+            self.check(format!("idle:{id}"))?;
+            self.live.mark_idle(id, now, day).await
+        }
+
+        async fn chunked_page(
+            &self,
+            after_id: Option<String>,
+            limit: i64,
+        ) -> Result<Vec<ProtectedChannelBlob>> {
+            self.check("page:access".to_string())?;
+            self.live.chunked_page(after_id, limit).await
+        }
+
+        async fn keeps_access(&self, row: &ProtectedChannelBlob) -> Result<bool> {
+            self.check(format!("access:{}", row.id))?;
+            if let Some(keeps) = self.access.borrow().get(&row.id) {
+                return Ok(*keeps);
+            }
+            if let Some(keeps) = self.keeps.get() {
+                return Ok(keeps);
+            }
+            self.live.keeps_access(row).await
+        }
+
+        async fn release_chunked(
+            &self,
+            id: &str,
+            reason: ProtectedBlobDeletedReason,
+            day: i32,
+        ) -> Result<bool> {
+            self.check(format!("release:{id}"))?;
+            self.live.release_chunked(id, reason, day).await
         }
 
         /// Fails whole when one of its messages is bad, as the driver does
@@ -3471,5 +3770,252 @@ mod tests {
         assert_eq!((report.attached.done, report.attached.failed), (1, 6));
         let good = state(&db, &rows[7]).await;
         assert_eq!(good, Some(ProtectedBlobState::Deleted));
+    }
+
+    // -----------------------------------------------------------------
+    // Chunked reservations (Phase 4 slice 2): the idle pass and arm (a2)
+    // -----------------------------------------------------------------
+
+    /// The owner of `SERVER` in the access test, and a second uploader
+    const OTHER_USER: &str = "01PCBUSER00000000000000001";
+
+    /// `minutes` from now
+    fn in_minutes(minutes: i64) -> Timestamp {
+        Timestamp::now_utc()
+            .checked_add(Duration::minutes(minutes))
+            .expect("timestamp")
+    }
+
+    /// A chunked `Reserved` row of `CHANNEL`, last changed `age` minutes
+    /// ago, live until `until`
+    fn chunked(age: i64, until: Timestamp) -> ProtectedChannelBlob {
+        ProtectedChannelBlob {
+            chunked: true,
+            reserved_until: Some(until),
+            ..blob(CHANNEL, ProtectedBlobState::Reserved, age)
+        }
+    }
+
+    /// Reserve `row` through the driver, so the counters hold it
+    async fn reserve(db: &Database, row: &ProtectedChannelBlob) {
+        db.insert_protected_blob_reserved(row, 1_000_000, 100)
+            .await
+            .expect("reserve");
+    }
+
+    async fn released_today(db: &Database, user_id: &str, now: Timestamp) -> i64 {
+        db.fetch_protected_upload_released_bytes(CHANNEL, user_id, release_day(&now))
+            .await
+            .expect("released")
+    }
+
+    /// A Fake on which every uploader keeps access and the sweep never runs
+    fn idle_fake(db: &Database) -> Fake<'_> {
+        let fake = Fake::new(db);
+        fake.keeps.set(Some(true));
+        fake.fail("page:sweep");
+        fake
+    }
+
+    /// Mutation 4: a live chunked upload is older than the orphan age long
+    /// before it ends. The stale listing never offers it, while a one-shot
+    /// reservation as old goes.
+    #[tokio::test]
+    async fn arm_a_leaves_7h_old_live_chunked_reserved_row() {
+        let (db, _guard) = test_db().await;
+        live_channel(&db).await;
+        let live = chunked(7 * 60, in_minutes(60));
+        let one_shot = blob(CHANNEL, ProtectedBlobState::Reserved, 7 * 60);
+        put(&db, &live).await;
+        put(&db, &one_shot).await;
+
+        let fake = idle_fake(&db);
+        for _ in 0..3 {
+            let report = fake.tick().await;
+            assert_eq!(report.idle.done, 0);
+            assert_eq!(state(&db, &live).await, Some(ProtectedBlobState::Reserved));
+        }
+        assert_eq!(
+            reason(&db, &one_shot).await,
+            Some(ProtectedBlobDeletedReason::Orphan)
+        );
+    }
+
+    /// N2: a reservation no part ever moved is taken two hours after its
+    /// create, not at the six-hour orphan age; its bytes go back to the
+    /// pool and are charged to the uploader's day
+    #[tokio::test]
+    async fn n2_no_part_row_reaped_at_2h_pool_returns() {
+        let (db, _guard) = test_db().await;
+        live_channel(&db).await;
+        let row = chunked(0, in_minutes(120));
+        reserve(&db, &row).await;
+        assert_eq!(counters(&db, CHANNEL).await, (0, row.size));
+
+        let fake = idle_fake(&db);
+        fake.later(Duration::minutes(119));
+        let report = fake.tick().await;
+        assert_eq!((report.idle.done, report.orphans.done), (0, 0));
+        assert_eq!(state(&db, &row).await, Some(ProtectedBlobState::Reserved));
+
+        fake.later(Duration::minutes(121));
+        let report = fake.tick().await;
+        assert_eq!((report.idle.seen, report.idle.done), (1, 1));
+        assert_eq!(report.idle.failed, 0);
+        assert_eq!(
+            reason(&db, &row).await,
+            Some(ProtectedBlobDeletedReason::Orphan)
+        );
+        assert_eq!(counters(&db, CHANNEL).await, (0, 0));
+        assert_eq!(released_today(&db, USER, fake.now()).await, row.size);
+    }
+
+    /// M3: a part moves the deadline on; the row lives past its first
+    /// deadline and is taken once it idles past the moved one
+    #[tokio::test]
+    async fn m3_row_idle_past_2h_reaped() {
+        let (db, _guard) = test_db().await;
+        live_channel(&db).await;
+        let row = chunked(0, in_minutes(10));
+        reserve(&db, &row).await;
+        let moved = db
+            .extend_protected_blob_reservation(&row.id, Timestamp::now_utc(), in_minutes(120))
+            .await
+            .expect("extend");
+        assert!(moved);
+
+        let fake = idle_fake(&db);
+        fake.later(Duration::minutes(60));
+        assert_eq!(fake.tick().await.idle.done, 0);
+        assert_eq!(state(&db, &row).await, Some(ProtectedBlobState::Reserved));
+
+        fake.later(Duration::minutes(121));
+        assert_eq!(fake.tick().await.idle.done, 1);
+        assert_eq!(
+            reason(&db, &row).await,
+            Some(ProtectedBlobDeletedReason::Orphan)
+        );
+        assert_eq!(counters(&db, CHANNEL).await, (0, 0));
+    }
+
+    /// N3, mutation 3: a complete that extends a listed row past the pass's
+    /// time wins; the idle pass takes the rows through its own
+    /// compare-and-set only, so the extended row stays and the other goes
+    #[tokio::test]
+    async fn n3_arm_a_cannot_take_row_after_complete_extension() {
+        let (db, _guard) = test_db().await;
+        live_channel(&db).await;
+        let extended = chunked(0, in_minutes(1));
+        let idle = chunked(0, in_minutes(1));
+        reserve(&db, &extended).await;
+        reserve(&db, &idle).await;
+
+        // Three hours on, both are listed as idle; the complete then moves
+        // one past the pass's own time, before the mark
+        let mut fake = idle_fake(&db);
+        fake.extend_listed = Some((extended.id.clone(), in_minutes(180 + 75)));
+        fake.later(Duration::minutes(180));
+        let report = fake.tick().await;
+
+        assert_eq!((report.idle.seen, report.idle.done), (2, 1));
+        assert_eq!(report.idle.failed, 0);
+        assert_eq!(
+            state(&db, &extended).await,
+            Some(ProtectedBlobState::Reserved)
+        );
+        assert_eq!(reason(&db, &extended).await, None);
+        assert_eq!(
+            reason(&db, &idle).await,
+            Some(ProtectedBlobDeletedReason::Orphan)
+        );
+        assert_eq!(counters(&db, CHANNEL).await, (0, extended.size));
+    }
+
+    /// M3: the reservation of an uploader who left the server is released
+    /// `Aborted` and charged; one whose uploader keeps access stays
+    #[tokio::test]
+    async fn m3_removed_member_reservation_released() {
+        let (db, _guard) = test_db().await;
+        live_channel(&db).await;
+        let server: revolt_database::Server = serde_json::from_value(serde_json::json!({
+            "_id": SERVER,
+            "owner": OTHER_USER,
+            "name": "files",
+            "channels": [CHANNEL],
+            "default_permissions": 0,
+        }))
+        .expect("server");
+        db.insert_server(&server).await.expect("server");
+        // The uploader's account is there; its membership is not
+        db.insert_user(&revolt_database::User {
+            id: USER.to_string(),
+            username: "uploader".to_string(),
+            discriminator: "0001".to_string(),
+            ..Default::default()
+        })
+        .await
+        .expect("user");
+
+        let removed = chunked(0, in_minutes(120));
+        let kept = ProtectedChannelBlob {
+            uploader_user_id: OTHER_USER.to_string(),
+            ..chunked(0, in_minutes(120))
+        };
+        reserve(&db, &removed).await;
+        reserve(&db, &kept).await;
+        // The store's own answer, not the Fake's
+        let keeps = chunked_uploader_keeps_access(&db, &removed).await;
+        assert!(!keeps.expect("read"));
+
+        let fake = Fake::new(&db);
+        fake.fail("page:sweep");
+        fake.access.borrow_mut().insert(kept.id.clone(), true);
+        let report = fake.tick().await;
+
+        assert_eq!(
+            (report.access.seen, report.access.done, report.access.failed),
+            (2, 1, 0)
+        );
+        assert_eq!(
+            reason(&db, &removed).await,
+            Some(ProtectedBlobDeletedReason::Aborted)
+        );
+        assert_eq!(state(&db, &kept).await, Some(ProtectedBlobState::Reserved));
+        assert_eq!(counters(&db, CHANNEL).await, (0, kept.size));
+        assert_eq!(released_today(&db, USER, fake.now()).await, removed.size);
+        assert_eq!(released_today(&db, OTHER_USER, fake.now()).await, 0);
+    }
+
+    /// A failed access read is never "lost access": the reservation stays
+    /// and the failure is counted. Once the reads answer, it is judged on
+    /// them.
+    #[tokio::test]
+    async fn access_arm_keeps_on_read_error() {
+        let (db, _guard) = test_db().await;
+        live_channel(&db).await;
+        let row = chunked(0, in_minutes(120));
+        reserve(&db, &row).await;
+
+        let fake = Fake::new(&db);
+        fake.fail("page:sweep");
+        fake.fail(format!("access:{}", row.id));
+        let report = fake.tick().await;
+        assert_eq!(
+            (report.access.seen, report.access.done, report.access.failed),
+            (1, 0, 1)
+        );
+        assert_eq!(state(&db, &row).await, Some(ProtectedBlobState::Reserved));
+        assert_eq!(counters(&db, CHANNEL).await, (0, row.size));
+
+        // Healed, the reads answer: no server, no seat, released
+        fake.heal();
+        fake.fail("page:sweep");
+        let report = fake.tick().await;
+        assert_eq!((report.access.done, report.access.failed), (1, 0));
+        assert_eq!(
+            reason(&db, &row).await,
+            Some(ProtectedBlobDeletedReason::Aborted)
+        );
+        assert_eq!(counters(&db, CHANNEL).await, (0, 0));
     }
 }

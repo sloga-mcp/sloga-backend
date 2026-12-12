@@ -96,6 +96,13 @@ async fn main() {
     configure!(crond);
     init_file_keyring().await;
 
+    // The upload-session reaper reads `complete_grace_secs` of this block: a
+    // fault falls back to the default, never silently
+    let e2ee_attachments = revolt_config::config().await.features.e2ee_attachments;
+    if e2ee_attachments.has_faults() {
+        log::error!("{}", e2ee_attachments.startup_report());
+    }
+
     let db = DatabaseInfo::Auto.connect().await.expect("database");
     let amqp = AMQP::new_auto().await;
     start_side_effect_workers(&db, &amqp);

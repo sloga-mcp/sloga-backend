@@ -58,7 +58,9 @@ use std::time::Duration;
 use base64::{prelude::BASE64_STANDARD, Engine};
 use revolt_database::mongodb::bson::{doc, Bson, DateTime, Document};
 use revolt_database::mongodb::error::{Error as MongoError, ErrorKind, WriteFailure};
-use revolt_database::{Database, DatabaseInfo, FileHash, MongoDb, UploadSessionState};
+use revolt_database::{
+    Database, DatabaseInfo, FileHash, MongoDb, UploadSessionKind, UploadSessionState,
+};
 use revolt_files::{
     abort_multipart_in_s3, complete_multipart_in_s3, create_multipart_in_s3, delete_from_s3,
     fetch_from_s3, fetch_range_from_s3, fetch_stream_from_s3, list_objects_in_s3,
@@ -79,7 +81,9 @@ const HASHES: &str = "attachment_hashes";
 const BLOBS: &str = "e2ee_blobs";
 const SESSIONS: &str = "upload_sessions";
 
-/// Object key prefix of e2ee blobs (`E2EEBlob::s3_path`); never swept
+/// Object key prefix of every E2EE object: one-shot DM blobs
+/// (`E2EEBlob::s3_path`), chunked DM blobs (`e2ee_chunked/`) and
+/// protected-channel files. Never swept, never purged.
 const E2EE_PREFIX: &str = "e2ee_";
 
 const STATUS_PENDING: &str = "pending";
@@ -497,9 +501,46 @@ fn named_row_filter() -> Document {
     doc! { "key_id": { "$ne": Bson::Null } }
 }
 
-/// Upload sessions that are still Pending or Completing
+/// Upload sessions of the plaintext `Attachment` kind; a row written before
+/// `kind` existed has no field. The E2EE kinds store their parts raw (no file
+/// key, no iv), so the tool never selects one for work.
+fn attachment_kind_clause() -> Bson {
+    let attachment = UploadSessionKind::Attachment.as_variant_str();
+    Bson::Array(vec![
+        Bson::Document(doc! { "kind": { "$exists": false } }),
+        Bson::Document(doc! { "kind": attachment }),
+    ])
+}
+
+/// Plaintext upload sessions that are still Pending or Completing
 fn live_session_filter() -> Document {
-    doc! { "state": { "$in": active_session_states() } }
+    doc! {
+        "state": { "$in": active_session_states() },
+        "$or": attachment_kind_clause(),
+    }
+}
+
+/// Live plaintext sessions under the legacy key (no `key_id`)
+fn legacy_session_filter() -> Document {
+    let mut filter = live_session_filter();
+    filter.insert("key_id", Bson::Null);
+    filter
+}
+
+/// Every upload session, in any state and of any kind: an object at one of
+/// their paths is never an orphan (w2 pin 6). Kind-blind on purpose, so the
+/// object of a live E2EE session stays protected from the sweeps too.
+fn session_paths_filter() -> Document {
+    doc! {}
+}
+
+/// `named_row_filter` narrowed by `base`
+fn named_filter(base: &Document) -> Document {
+    let mut filter = named_row_filter();
+    for (key, value) in base.clone() {
+        filter.insert(key, value);
+    }
+    filter
 }
 
 /// Migrated journal entries whose old object has not been purged
@@ -1432,7 +1473,13 @@ async fn needed_key_ids(mongo: &MongoDb) -> Result<BTreeSet<String>, String> {
         ),
         (
             "upload_sessions",
-            doc! { "key_id": Bson::Null, "state": { "$in": active_session_states() } },
+            // Only plaintext sessions use the legacy key: E2EE and protected
+            // sessions carry no key_id and store their parts raw
+            doc! {
+                "key_id": Bson::Null,
+                "state": { "$in": active_session_states() },
+                "$or": [{ "kind": { "$exists": false } }, { "kind": "Attachment" }],
+            },
         ),
     ];
     for (collection, filter) in legacy {
@@ -1785,10 +1832,7 @@ async fn named_counts(
     collection: &str,
     base: Document,
 ) -> Result<Vec<(String, u64)>, String> {
-    let mut filter = named_row_filter();
-    for (key, value) in base.clone() {
-        filter.insert(key, value);
-    }
+    let filter = named_filter(&base);
     let ids = mongo
         .col::<Document>(collection)
         .distinct("key_id", filter)
@@ -2033,13 +2077,11 @@ async fn plan(mongo: &MongoDb) -> i32 {
     );
     show_named(&mut ok, mongo, BLOBS, doc! {}).await;
 
-    println!("upload_sessions (Pending/Completing):");
-    let mut legacy_sessions_filter = live_session_filter();
-    legacy_sessions_filter.insert("key_id", Bson::Null);
+    println!("upload_sessions (Attachment kind, Pending/Completing):");
     let legacy_sessions = show(
         &mut ok,
         "legacy {key_id: null}",
-        count_docs(mongo, SESSIONS, legacy_sessions_filter).await,
+        count_docs(mongo, SESSIONS, legacy_session_filter()).await,
     );
     show_named(&mut ok, mongo, SESSIONS, live_session_filter()).await;
 
@@ -2332,7 +2374,7 @@ async fn sweep_buckets(mongo: &MongoDb) -> Result<Vec<String>, String> {
 async fn load_exclusions(mongo: &MongoDb, bucket: &str) -> Result<OrphanExclusions, String> {
     Ok(OrphanExclusions {
         referenced: string_field_set(mongo, HASHES, doc! { "bucket_id": bucket }, "path").await?,
-        session_paths: string_field_set(mongo, SESSIONS, doc! {}, "path").await?,
+        session_paths: string_field_set(mongo, SESSIONS, session_paths_filter(), "path").await?,
         pending_new_paths: string_field_set(
             mongo,
             JOURNAL,
@@ -4205,7 +4247,7 @@ async fn build_purge_plan(mongo: &MongoDb, lease: &Lease) -> Result<PurgePlan, S
             break;
         }
         let label = short(&entry.id);
-        if entry.old_path == entry.new_path || entry.old_path.starts_with(E2EE_PREFIX) {
+        if purge_skips_old_path(&entry.old_path, &entry.new_path) {
             eprintln!("hash {label}: unexpected journaled old path; kept");
             plan.kept += 1;
             continue;
@@ -4224,6 +4266,12 @@ async fn build_purge_plan(mongo: &MongoDb, lease: &Lease) -> Result<PurgePlan, S
     }
     plan.scans = scan_all_buckets(mongo).await?;
     Ok(plan)
+}
+
+/// A journaled old path purge-old never deletes: the new path itself, or
+/// anything under the E2EE prefix
+fn purge_skips_old_path(old_path: &str, new_path: &str) -> bool {
+    old_path == new_path || old_path.starts_with(E2EE_PREFIX)
 }
 
 /// Whether anything still points at a journaled old object
@@ -4421,9 +4469,12 @@ mod tests {
     use std::collections::{BTreeSet, HashMap, HashSet};
 
     use base64::{prelude::BASE64_STANDARD, Engine};
-    use revolt_database::iso8601_timestamp::Timestamp;
+    use revolt_database::iso8601_timestamp::{Duration as TtlDuration, Timestamp};
     use revolt_database::mongodb::bson::{doc, to_document, Bson};
-    use revolt_database::{ProtectedBlobState, ProtectedChannelBlob};
+    use revolt_database::{
+        E2EEBlob, E2EEBlobRecipient, ProtectedBlobState, ProtectedChannelBlob, UploadSession,
+        E2EE_CHUNKED_PREFIX,
+    };
     use revolt_files::{FileKeyring, SegmentedStreamCipher, CHUNK_SIZE};
 
     use super::*;
@@ -5142,9 +5193,14 @@ mod tests {
             doc! { "key_id": Bson::Null, "iv": { "$ne": "" } }
         );
         assert_eq!(named_row_filter(), doc! { "key_id": { "$ne": Bson::Null } });
+        // The guard's live-session predicate is the state clause alone; the
+        // tool's selection also keeps to the Attachment kind (Phase 4 slice 2)
         assert_eq!(
             live_session_filter(),
-            doc! { "state": { "$in": ["Pending", "Completing"] } }
+            doc! {
+                "state": { "$in": ["Pending", "Completing"] },
+                "$or": [{ "kind": { "$exists": false } }, { "kind": "Attachment" }],
+            }
         );
     }
 
@@ -5493,6 +5549,366 @@ mod tests {
         for collection in [HASHES, BLOBS, SESSIONS, JOURNAL] {
             assert!(tool.contains(&format!("\"{collection}\"")), "{collection}");
         }
+    }
+
+    // ---- Phase 4 slice 2: E2EE session kinds and chunked DM blobs ----
+
+    /// The subset of MongoDB query semantics the tool's selection filters
+    /// use: equality (null = absent or null), `$ne`, `$in`, `$exists` and a
+    /// top-level `$or`. Anything else panics, so a filter this model does not
+    /// understand can never pass a test by accident.
+    fn mongo_matches(filter: &Document, row: &Document) -> bool {
+        filter.iter().all(|(key, expected)| {
+            if key == "$or" {
+                let Bson::Array(branches) = expected else {
+                    panic!("$or takes an array, got {expected:?}");
+                };
+                return branches.iter().any(|branch| match branch {
+                    Bson::Document(branch) => mongo_matches(branch, row),
+                    other => panic!("$or branch {other:?}"),
+                });
+            }
+            assert!(
+                !key.starts_with('$') && !key.contains('.'),
+                "unmodelled key {key}"
+            );
+            let actual = row.get(key);
+            match expected {
+                Bson::Document(ops) if ops.keys().next().is_some_and(|op| op.starts_with('$')) => {
+                    ops.iter()
+                        .all(|(op, operand)| match (op.as_str(), operand) {
+                            ("$ne", operand) => !mongo_equals(actual, operand),
+                            ("$in", Bson::Array(values)) => {
+                                values.iter().any(|value| mongo_equals(actual, value))
+                            }
+                            ("$exists", Bson::Boolean(exists)) => actual.is_some() == *exists,
+                            (op, operand) => panic!("unmodelled operator {op}: {operand:?}"),
+                        })
+                }
+                _ => mongo_equals(actual, expected),
+            }
+        })
+    }
+
+    fn mongo_equals(actual: Option<&Bson>, expected: &Bson) -> bool {
+        assert!(
+            !matches!(actual, Some(Bson::Array(_))),
+            "array fields are not modelled"
+        );
+        match expected {
+            Bson::Null => matches!(actual, None | Some(Bson::Null)),
+            _ => actual == Some(expected),
+        }
+    }
+
+    #[test]
+    fn the_filter_model_answers_like_mongo() {
+        let row = doc! { "state": "Pending", "iv": "x", "kind": "Attachment" };
+        assert!(mongo_matches(&doc! { "key_id": Bson::Null }, &row));
+        assert!(!mongo_matches(
+            &doc! { "key_id": { "$ne": Bson::Null } },
+            &row
+        ));
+        assert!(mongo_matches(&doc! { "key_id": { "$ne": "" } }, &row));
+        assert!(!mongo_matches(&doc! { "iv": { "$ne": "x" } }, &row));
+        assert!(mongo_matches(
+            &doc! { "state": { "$in": ["Completing", "Pending"] } },
+            &row
+        ));
+        assert!(!mongo_matches(
+            &doc! { "state": { "$in": ["Completed"] } },
+            &row
+        ));
+        assert!(mongo_matches(&doc! { "kind": { "$exists": true } }, &row));
+        assert!(!mongo_matches(&doc! { "kind": { "$exists": false } }, &row));
+        // A struct variant is stored as a document, never equal to a name
+        let e2ee = doc! { "state": "Pending", "kind": { "E2ee": { "sender_device_id": "D" } } };
+        assert!(!mongo_matches(&doc! { "kind": "E2ee" }, &e2ee));
+        assert!(!mongo_matches(
+            &doc! { "kind": { "$exists": false } },
+            &e2ee
+        ));
+        let either = doc! { "$or": [{ "kind": "Attachment" }, { "key_id": Bson::Null }] };
+        assert!(mongo_matches(&either, &row));
+        assert!(mongo_matches(&either, &e2ee));
+        assert!(!mongo_matches(&doc! { "$or": [{ "kind": "E2ee" }] }, &e2ee));
+    }
+
+    const SESSION_USER: &str = "01JDZ3K8Q4W7XN5T2B9V6RHCM1";
+    const SESSION_DEVICE: &str = "01JDZ3K8Q4W7XN5T2B9V6RHCM2";
+    /// 64 MiB in two 32 MiB parts
+    const SESSION_SIZE: i64 = 64 << 20;
+    const SESSION_CHUNK: i64 = 32 << 20;
+
+    fn blob_recipients() -> Vec<E2EEBlobRecipient> {
+        vec![E2EEBlobRecipient {
+            user_id: "01JDZ3K8Q4W7XN5T2B9V6RHCM3".to_string(),
+            device_id: "01JDZ3K8Q4W7XN5T2B9V6RHCM4".to_string(),
+            fetched: false,
+        }]
+    }
+
+    /// One session of each kind, opened as autumn opens them
+    fn sessions_of_each_kind() -> [UploadSession; 3] {
+        let attachment = UploadSession::new(
+            SESSION_USER.to_string(),
+            "attachments".to_string(),
+            "a.bin".to_string(),
+            "application/octet-stream".to_string(),
+            SESSION_SIZE,
+            SESSION_CHUNK,
+            "attachments".to_string(),
+            "upload-id".to_string(),
+            BASE64_STANDARD.encode([7u8; 7]),
+        );
+        let e2ee = UploadSession::new_e2ee(
+            SESSION_USER.to_string(),
+            UploadSessionKind::E2ee {
+                sender_device_id: SESSION_DEVICE.to_string(),
+                recipients: blob_recipients(),
+            },
+            SESSION_SIZE,
+            SESSION_CHUNK,
+            "attachments".to_string(),
+            TtlDuration::hours(48),
+        );
+        let protected = UploadSession::new_e2ee(
+            SESSION_USER.to_string(),
+            UploadSessionKind::ProtectedChannel {
+                channel_id: PC_CHANNEL.to_string(),
+                server_id: "01JDZ3K8Q4W7XN5T2B9V6RHCM0".to_string(),
+                blob_id: PC_BLOB.to_string(),
+                sender_device_id: SESSION_DEVICE.to_string(),
+            },
+            SESSION_SIZE,
+            SESSION_CHUNK,
+            "attachments".to_string(),
+            TtlDuration::hours(144),
+        );
+        [attachment, e2ee, protected]
+    }
+
+    /// `session` as stored in `state`, under `key_id`
+    fn session_row(
+        session: &UploadSession,
+        state: &UploadSessionState,
+        key_id: Option<&str>,
+    ) -> Document {
+        let mut session = session.clone();
+        session.state = state.clone();
+        session.key_id = key_id.map(str::to_string);
+        to_document(&session).expect("a session serializes")
+    }
+
+    #[test]
+    fn m3_skips_e2ee_and_protected_sessions() {
+        let [attachment, e2ee, protected] = sessions_of_each_kind();
+        let live = [UploadSessionState::Pending, UploadSessionState::Completing];
+
+        // The stored shapes the kind clause relies on: the plaintext kind is
+        // the bare name, a struct variant a one-key document
+        let row = session_row(&attachment, &live[0], None);
+        assert_eq!(row.get_str("kind"), Ok("Attachment"));
+        for (session, variant) in [(&e2ee, "E2ee"), (&protected, "ProtectedChannel")] {
+            let row = session_row(session, &live[0], None);
+            let kind = row
+                .get_document("kind")
+                .expect("a struct variant is a document");
+            assert_eq!(kind.len(), 1);
+            assert!(kind.contains_key(variant), "{variant}");
+            assert_eq!(session.kind.as_variant_str(), variant);
+        }
+
+        for state in &live {
+            for key_id in [None, Some("k1")] {
+                // The plaintext kind, as stored now and as stored before
+                // `kind` existed, is selected exactly as before
+                let current = session_row(&attachment, state, key_id);
+                let mut old = current.clone();
+                assert!(old.remove("kind").is_some());
+                for row in [&current, &old] {
+                    assert!(mongo_matches(&live_session_filter(), row));
+                    assert_eq!(
+                        mongo_matches(&legacy_session_filter(), row),
+                        key_id.is_none()
+                    );
+                    assert_eq!(
+                        mongo_matches(&named_filter(&live_session_filter()), row),
+                        key_id.is_some()
+                    );
+                }
+
+                // The E2EE kinds are never selected, even under a key id
+                for session in [&e2ee, &protected] {
+                    let row = session_row(session, state, key_id);
+                    let label = session.kind.as_variant_str();
+                    assert!(!mongo_matches(&live_session_filter(), &row), "{label}");
+                    assert!(!mongo_matches(&legacy_session_filter(), &row), "{label}");
+                    assert!(
+                        !mongo_matches(&named_filter(&live_session_filter()), &row),
+                        "{label}"
+                    );
+                    // Control: the kind clause alone keeps it out
+                    let mut blind_live = live_session_filter();
+                    assert!(blind_live.remove("$or").is_some());
+                    assert!(mongo_matches(&blind_live, &row), "{label}");
+                    let mut blind_legacy = legacy_session_filter();
+                    assert!(blind_legacy.remove("$or").is_some());
+                    assert_eq!(
+                        mongo_matches(&blind_legacy, &row),
+                        key_id.is_none(),
+                        "{label}"
+                    );
+                    // Its path still protects its object from the sweeps
+                    assert!(mongo_matches(&session_paths_filter(), &row), "{label}");
+                }
+            }
+        }
+
+        // Terminal sessions are never live, of any kind; their paths are
+        // kept all the same
+        for state in [UploadSessionState::Completed, UploadSessionState::Aborted] {
+            for session in [&attachment, &e2ee, &protected] {
+                let row = session_row(session, &state, None);
+                assert!(!mongo_matches(&live_session_filter(), &row));
+                assert!(mongo_matches(&session_paths_filter(), &row));
+            }
+        }
+    }
+
+    /// A chunked DM blob as autumn mints it at complete: the session's id
+    /// and path, stored raw (no iv, no file key)
+    fn chunked_blob_row(session: &UploadSession) -> E2EEBlob {
+        E2EEBlob {
+            id: session.id.clone(),
+            uploader_user_id: SESSION_USER.to_string(),
+            uploader_device_id: SESSION_DEVICE.to_string(),
+            size: 5_000_076_316,
+            bucket_id: session.bucket_id.clone(),
+            iv: String::new(),
+            key_id: None,
+            path: Some(session.path.clone()),
+            chunked: true,
+            expires_at: Some(session.expires_at),
+            recipients: blob_recipients(),
+        }
+    }
+
+    #[test]
+    fn m3_chunked_e2ee_blob_rows_never_selected() {
+        let [_, e2ee, _] = sessions_of_each_kind();
+        let blob = chunked_blob_row(&e2ee);
+        assert!(blob.object_path().starts_with(E2EE_CHUNKED_PREFIX));
+        let row = to_document(&blob).expect("a blob row serializes");
+        assert_eq!(row.get_str("iv"), Ok(""));
+        assert!(!row.contains_key("key_id"));
+        assert_eq!(row.get_bool("chunked"), Ok(true));
+
+        // Neither the legacy nor the named predicate (plan counts, key
+        // guard) takes it, and migrate could not read it as a hash row
+        assert!(!mongo_matches(&legacy_row_filter(), &row));
+        assert!(!mongo_matches(&named_row_filter(), &row));
+        assert!(HashRow::from_doc(&row).is_err());
+        // Control: a one-shot blob encrypted at rest under the legacy key is
+        // counted as legacy by the same predicate
+        let mut one_shot = blob.clone();
+        one_shot.path = None;
+        one_shot.chunked = false;
+        one_shot.expires_at = None;
+        one_shot.iv = BASE64_STANDARD.encode([3u8; 12]);
+        assert_eq!(one_shot.object_path(), format!("e2ee_{}", one_shot.id));
+        let one_shot_row = to_document(&one_shot).expect("a blob row serializes");
+        assert!(mongo_matches(&legacy_row_filter(), &one_shot_row));
+
+        // What keeps every blob row out of migrate, rollback and the sweeps
+        // is that the tool only ever counts that collection
+        let (tool, _tests) = include_str!("rekey_files.rs")
+            .split_once("#[cfg(test)]\nmod tests {")
+            .expect("the test module follows the tool");
+        let allowed = [
+            "const BLOBS: &str = \"e2ee_blobs\";",
+            "count_docs(mongo, BLOBS, ",
+            "show_named(&mut ok, mongo, BLOBS, ",
+            "(\"e2ee_blobs\", named),",
+            "\"e2ee_blobs\",",
+        ];
+        let mut seen = 0;
+        for line in tool.lines().map(str::trim) {
+            if line.contains("BLOBS") || line.contains("\"e2ee_blobs\"") {
+                assert!(
+                    allowed.iter().any(|prefix| line.starts_with(prefix)),
+                    "the tool reads e2ee_blobs outside a count: {line}"
+                );
+                seen += 1;
+            }
+        }
+        // Control: the scan sees the constant, the three plan counts and the
+        // key guard's two reads
+        assert_eq!(seen, 6);
+    }
+
+    #[test]
+    fn keeps_e2ee_chunked_and_e2ee_pc_objects() {
+        // Both slice-2 prefixes sit under the one the sweep and purge keep
+        assert!(E2EE_CHUNKED_PREFIX.starts_with(E2EE_PREFIX));
+        let [_, e2ee, protected] = sessions_of_each_kind();
+        assert_eq!(e2ee.path, format!("{E2EE_CHUNKED_PREFIX}{}", e2ee.id));
+        assert_eq!(
+            protected.path,
+            ProtectedChannelBlob::object_path(PC_CHANNEL, PC_BLOB)
+        );
+        let blob = chunked_blob_row(&e2ee);
+        let keys = [
+            e2ee.path.clone(),
+            blob.object_path(),
+            protected.path.clone(),
+            format!("e2ee_chunked/{PC_BLOB}"),
+            format!("e2ee_pc/{PC_CHANNEL}/{PC_BLOB}"),
+        ];
+
+        let none = OrphanExclusions::default();
+        let full = exclusions();
+        for key in &keys {
+            for (age, min_age, ex) in [
+                (OLD, DAY, &none),
+                (OLD, 0, &none),
+                (None, DAY, &none),
+                (OLD, DAY, &full),
+            ] {
+                assert_eq!(
+                    orphan_verdict(key, age, NOW, min_age, ex),
+                    OrphanVerdict::Keep(KeepReason::E2eeBlob),
+                    "{key}"
+                );
+            }
+            // A session row naming it changes nothing
+            let mut sessions = OrphanExclusions::default();
+            sessions.session_paths.insert(key.clone());
+            assert_eq!(
+                orphan_verdict(key, OLD, NOW, DAY, &sessions),
+                OrphanVerdict::Keep(KeepReason::E2eeBlob),
+                "{key}"
+            );
+            // purge-old never deletes one as a journaled old path
+            assert!(purge_skips_old_path(key, "rk/k1/NEW"), "{key}");
+        }
+
+        // Control: the same ids outside the prefix are swept and purged
+        let swept = [
+            (format!("chunked/{}", e2ee.id), OrphanClass::Chunked),
+            (format!("e2ee-chunked/{}", e2ee.id), OrphanClass::Other),
+            (format!("e2eechunked/{}", e2ee.id), OrphanClass::Other),
+            (format!("rk/k1/{}", e2ee.path), OrphanClass::Rk),
+        ];
+        for (key, class) in swept {
+            assert_eq!(
+                orphan_verdict(&key, OLD, NOW, DAY, &none),
+                OrphanVerdict::Delete(class),
+                "{key}"
+            );
+            assert!(!purge_skips_old_path(&key, "rk/k1/NEW"), "{key}");
+        }
+        assert!(purge_skips_old_path("rk/k1/SAME", "rk/k1/SAME"));
     }
 
     // ---- guard and probe (mirroring autumn main.rs) ----

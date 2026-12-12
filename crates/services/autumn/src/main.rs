@@ -298,7 +298,13 @@ async fn needed_key_ids(mongo: &MongoDb) -> Result<BTreeSet<String>, String> {
         ),
         (
             "upload_sessions",
-            doc! { "key_id": Bson::Null, "state": { "$in": active_session_states() } },
+            // Only plaintext sessions use the legacy key: E2EE and protected
+            // sessions carry no key_id and store their parts raw
+            doc! {
+                "key_id": Bson::Null,
+                "state": { "$in": active_session_states() },
+                "$or": [{ "kind": { "$exists": false } }, { "kind": "Attachment" }],
+            },
         ),
     ];
     for (collection, filter) in legacy {

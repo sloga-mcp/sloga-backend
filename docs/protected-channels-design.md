@@ -125,6 +125,13 @@ list's read has a time limit; new tests for a staff owner and a second session; 
 checklist gains the same flags on delta and autumn (#382; 7.7.15, 7.7.16). Text it changes is
 marked "B5-FR". Nothing of S3 is deployed or enabled.
 
+**S3c, Phase 4 slice 2 (2026-12-11, #384).** Chunked uploads of channel files, built on top of
+`232644c3`: the `ProtectedChannel` session kind, `reserved_until`, the daily release cap and the
+owner's release of uploads under way, all in 7.7.17 (new). It closes the `upload_sessions`
+question of 7.7.10 (OD-R5-1). Text it changes is marked "Phase 4 slice 2"; the amendments are in
+7.7.1, 7.7.3, 7.7.5, 7.7.9, 7.7.10, 7.7.13, 7.7.14 and 7.7.16. `[features.e2ee_attachments]`
+ships with `enabled = false`.
+
 How to read it:
 
 - **MUST / MUST NOT / SHOULD** are normative.
@@ -7483,6 +7490,7 @@ existence or permission oracle (every pre-entitlement refusal of 7.7.3 is the sa
 | `size` | i64 | ciphertext bytes |
 | `bucket_id`, `path` | String | `path = ProtectedChannelBlob::object_path(channel_id, blob_id)` = `format!("e2ee_pc/{channel_id}/{blob_id}")`; stored on the row, and EVERY S3 access (write, read, delete, the S3c reaper) uses the stored `path`, never a recomputed one (Phase 4 F2) |
 | `chunked` | bool | serde default `false`; `true` only for S3c sessions |
+| `reserved_until` | `Option<Timestamp>` | Phase 4 slice 2: set on chunked rows only; `None` on one-shot rows and on old rows. A reservation whose `chunked` and `reserved_until.is_some()` differ is refused. Create, part and complete move it; the idle pass reads it (7.7.17) |
 | `state` | `ProtectedBlobState` | `Reserved`, `Uploaded`, `Attached`, `Deleted` |
 | `message_id` | `Option<String>` | set by the claim; skip if `None` |
 | `deleted_reason` | `Option<ProtectedBlobDeletedReason>` | `Orphan`, `MessageGone`, `ChannelDeleted`, `Purged`, `StorageLimit`, `Aborted`, `Reconciled` (BE-FR4, #372); skip if `None` |
@@ -7490,7 +7498,9 @@ existence or permission oracle (every pre-entitlement refusal of 7.7.3 is the sa
 | `created_at`, `updated_at` | Timestamp | `updated_at` moves on every state change |
 
 Indexes (2.7 "S3 migration block"): `{channel_id, state}`, `{message_id}` sparse,
-`{state, updated_at, _id}`, `{channel_id, uploader_user_id, state}`.
+`{state, updated_at, _id}`, `{channel_id, uploader_user_id, state}`. Revision 88 (Phase 4
+slice 2) adds `protected_channel_blobs_chunked_reserved_until`, `{state, reserved_until, _id}`,
+partial on `chunked: true`, for the idle pass (7.7.17).
 
 **B4 (#366): the third one, `protected_channel_blobs_state_updated_id`, ends in `_id`.** The
 sweep and the orphan listing read it in `(updated_at, _id)` order. A bulk mark gives many rows
@@ -7512,7 +7522,10 @@ to `Deleted` (`Aborted`, `Orphan`, `ChannelDeleted`, `Purged`). Live states are
 
 **Deleted reasons.** `Aborted`: the upload route failed after the reservation (stream error,
 length mismatch, a wrong field, a body that stalled or ran past its deadline; 7.7.3).
-`Orphan`: reconciler arm (a). `MessageGone`: a message delete fast path.
+`Orphan`: reconciler arm (a). Phase 4 slice 2 (7.7.17): a chunked upload writes `Aborted`
+when it is given up, refused mid-way, expired, cut off by lost access or released by the
+owner, and `Orphan` when it sits idle past `reserved_until`. `MessageGone`: a message delete
+fast path.
 `ChannelDeleted`: the channel and server delete, after its cascade (7.7.5).
 `Purged`: the S5 purge,
 Terminated included. `StorageLimit`: reserved for the spec's prune-on-quota, which D-2
@@ -7602,6 +7615,11 @@ field, WOULD match that filter. Channel blobs are safe only because the tool nev
 store a protected row in a collection the re-key tool reads.** Two tests pin it
 (`protected_channel_blobs_are_kept`, `raw_protected_rows_are_never_selected_for_rekeying`;
 the second also scans the tool's source for the collection name).
+**Amended by OD-R5-1 (Phase 4 slice 2; 7.7.10).** A `ProtectedChannel` upload SESSION lives in
+`upload_sessions`, which the tool reads. The rule is now: a protected row may sit in a
+collection the tool reads only when every selection of the tool filters it out by kind, and a
+test pins that. The tool selects work from `Attachment` sessions only. A session holds ids,
+sizes and part hashes, never a key. Blob rows stay in `protected_channel_blobs`.
 
 #### 7.7.2 Threat model (plan 2.1)
 
@@ -7763,7 +7781,8 @@ kill switch for the file plane, and turning it off deletes nothing), then:
   per 10 s, for the `POST`; bucket `protected_fetch`, 100 requests per 10 s, for `GET` and
   `HEAD`. Both are per user, mirror `e2ee_upload` and `e2ee_fetch`, and share no accounting
   with them; each arm pins the literal segments and the exact segment count. Each S3c route
-  of 4 or 6 segments needs its own arm.
+  of 4 or 6 segments needs its own arm. **Built in Phase 4 slice 2:** the chunked routes have
+  arms of their own that resolve to the plaintext chunked buckets (7.7.17).
   **BE-FR2 replaces "a per-user fetch-bytes budget per hour" (B0) "in the autumn rate
   limiter" (BE-FR1).** It was never built: the limiter counts requests, not bytes. What
   bounds one member's bytes is that member's share of the channel's daily egress budget,
@@ -7881,7 +7900,10 @@ every path. **DECISION (S3-B0), #332.**
     (a claim or a hold landed first) and `NotFound` are skipped quietly. An upload's body
     takes at most 10 minutes (7.7.3); that bounds the body only, and the store call behind it
     can end later. The limit is an hour at least, and a row marked here waits 15 minutes more
-    before its object goes (BE-FR4, #372).
+    before its object goes (BE-FR4, #372). **Phase 4 slice 2:** the listing leaves out
+    `Reserved` chunked rows, which a live upload holds for days. A second pass takes the ones
+    idle past `reserved_until`, only through `mark_idle_protected_reservation`, never through
+    `mark_protected_blob_deleted` (7.7.17).
   - (b) **anti-join:** `Attached` rows with `updated_at` older than
     `blob_reconcile_grace_minutes`. A row is judged in this order, and the first answer
     stands:
@@ -8172,14 +8194,18 @@ The S4 legal-hold stub (2.9, `server_legal_holds`) pauses the blob sweep the way
 - **S3c (chunked) reads server-config tiers**, shared with DMs, in `[features.e2ee_attachments]`:
   `default_max_bytes` (5 GB at launch; raisable by config up to 100 GB),
   `developer_max_bytes` (100 GB) and `developer_user_ids` (a config list of ids; NOT the
-  `privileged` flag and NOT the Developer badge). Start-up refuses a tier above the compiled
-  ceiling and `default_max_bytes > developer_max_bytes`.
+  `privileged` flag and NOT the Developer badge). **Phase 4 slice 2 replaces "start-up refuses a
+  tier above the compiled ceiling and `default_max_bytes > developer_max_bytes`": start-up
+  refuses nothing.** Those two and every other fault of the block turn the feature off, and
+  autumn logs it at ERROR (7.7.17).
 - **Ceiling:** apps carry `MAX_STREAMED_PLAINTEXT_CEILING = 256_000_000_000` (256 GB, chunked
   files only; the most 32 MiB parts allow under the 10,000-part limit). Every app must carry
   it before any account is allowed past 5 GB. The 90 MB render cap does not move.
 - **Autumn enforces the caller's tier** on the declared ciphertext length at chunked-session
   create and again on the real length at complete; clients learn their limit from an
-  authenticated `GET /e2ee/upload/limits` -> `{ max_bytes }` (never naming the tier).
+  authenticated `GET /e2ee/upload/limits` -> `{ max_bytes }` (never naming the tier). **As built
+  (Phase 4 slice 2):** the tier is read again at create, at every part and at complete (m2).
+  The assembled length is the declared one, because every part has an exact size.
 - A channel file of any tier still needs room in the pool and the share (7.7.7). Channel blobs
   have no TTL; the per-tier session TTL and in-flight budget are Phase 4's.
 
@@ -8210,10 +8236,14 @@ The S4 legal-hold stub (2.9, `server_legal_holds`) pauses the blob sweep the way
   `ProtectedChannelBlob` row own this object" probe. Production storage is Cloudflare R2, so
   the reaper must not rely on a lifecycle backstop (Cloudflare R2 rejects autumn's
   abort-incomplete-multipart call; gates still run on local MinIO).
-  **Open for S3c (B2, #349).** Chunked sessions live in `upload_sessions`, a collection
-  `rekey_files` reads. That collides with the rule of 7.7.1 "Stored raw". S3c must settle
-  it before it ships: keep `ProtectedChannel` sessions out of that collection, or make the
-  tool skip the kind and pin that in its tests. Not decided here.
+  **Closed by OD-R5-1 (Phase 4 slice 2; owner-approved 2026-12-11; was open from B2, #349).**
+  Both E2EE session kinds stay in `upload_sessions`: one session store, one reaper, one
+  5-session cap. `rekey_files` selects work only from `Attachment` sessions (`kind` absent or
+  `"Attachment"`), keeps every `e2ee_` path (`e2ee_chunked/` and `e2ee_pc/` included) and never
+  selects a chunked `E2EEBlob` row. Its tests pin each kind
+  (`m3_skips_e2ee_and_protected_sessions`, `m3_chunked_e2ee_blob_rows_never_selected`,
+  `keeps_e2ee_chunked_and_e2ee_pc_objects`). The rule of 7.7.1 "Stored raw" is amended to
+  match. As built: 7.7.17.
 
 #### 7.7.11 Verification obligations (S3)
 
@@ -8514,6 +8544,13 @@ Known and accepted in this round, not fixed. Each names what would close it.
   on and covers `e2ee_pc/` must be confirmed before the flag goes on (7.7.15). Until the
   store expires them the parts cost storage and nothing else: they are no object, count
   toward no allowance and nobody can fetch them.
+  **Phase 4 slice 2 adds an app-side sweep for two prefixes (amends #367).** Crond's
+  upload-session task aborts a multipart upload under `e2ee_chunked/` or `e2ee_pc/` that began
+  more than 2 h ago and that no session names (7.7.17). That covers a one-shot upload left by
+  a restart too; the 2 h age keeps clear of one in flight (10 minutes at most). It never lists
+  `chunked/`. No test store proves the prefix listing (dev MinIO lists by exact key only), so
+  an operator check on R2 is owed before Phase 4 slice 6. R2's own expiry (7.7.15 item 3)
+  stays the backstop.
 - **Response timing can tell a non-member that an id is a protected channel (B2 audit
   NIT).** The refusals of steps 3 to 5 have identical bodies (7.7.3) but not identical
   work: an unknown id ends after one read, a protected channel goes on to the server, the
@@ -8626,6 +8663,19 @@ whose `retry_after` is in milliseconds; `InSlowmode` is in seconds (4.9).
 | both file routes | `e2ee_enabled` or `attachments` off | 400 | `FeatureDisabled { feature }` | hide the file plane (7.1 "S3") |
 | both file routes | a bot, or a session bound to no E2EE device | 401 | `NotAuthenticated` | |
 | both file routes | a store or server failure | 500 | `InternalError` | retry later; an upload re-sends the same bytes |
+| chunked (7.7.17), every route but abort | `[features.e2ee_attachments]` off or invalid (step 1c) | 404 | `NotFound` | use the one-shot route (up to 90 MB) |
+| chunked create | declared length at or under 90001388 (the ciphertext of 90 MB), or negative | 422 | `FileTooSmall` | use the one-shot route |
+| chunked create, part, complete | declared length over the caller's tier. At part and complete the tier was lowered mid-upload: the session is aborted and the row released | 422 | `FileTooLarge { max }` | do not retry; `max` is the tier's CIPHERTEXT cap (5000076316 at the default 5 GB), not a plaintext size |
+| chunked create | the caller's chunked uploads released in this channel today reached the daily cap (OD-R5-12) | 409 | `ProtectedStorageShareFull { used, max_share }` | `used` is the bytes released today, `max_share` the cap; wait for the next UTC day |
+| chunked create | five upload sessions open, of any kind | 429 | `TooManyUploadSessions { max: 5 }` | finish or abort one |
+| chunked part, status, complete, abort | no such session, or one of another user, device, kind or channel | 404 | `NotFound` | the same 404 as an access miss |
+| chunked part, complete | the session is aborted or expired, not open for parts, inside the last `complete_budget` before expiry, or lost its reservation (idle 2 h, lost access, the owner's release) | 404 | `NotFound` | start again with a new create and the SAME encrypted file; never encrypt it again |
+| chunked part | a part number or a size the session cannot hold | 400 | `InvalidOperation` | a client bug |
+| chunked part | other bytes for a recorded part, or another PUT of that part in flight | 409 | `UploadSessionConflict` | other bytes are never accepted (one key, one artifact); re-send the identical part after the other PUT ends |
+| chunked complete | a part is missing | 400 | `UploadIncomplete` | read the status and upload the missing parts |
+| chunked complete | a part is still in flight | 409 | `UploadSessionConflict` | retry when the PUTs end |
+| chunked abort | the session is completing or complete | 409 | `UploadSessionConflict` | nothing to abort; a complete file that is never sent is an orphan (arm (a)) |
+| owner release (delta, 7.7.17) | not the owner, or any access miss | 404 | `NotFound` | |
 
 - A plaintext fallback is never a client rule: a refused upload is never sent as an Autumn
   upload (7.7).
@@ -8725,6 +8775,9 @@ B5-FR (#382) adds:
 #### 7.7.16 Storage reads (S3 B5, #379, #380; B5-FR, #382; plan 2.7)
 
 Two delta routes (`routes/channels/protected_storage.rs`) for the storage meter. Both only read.
+**Phase 4 slice 2:** the same file holds a third route that writes, the owner's
+`POST /channels/:id/protected_storage/release_pending`. It releases the channel's chunked
+uploads under way (7.7.17).
 
 | Route | Caller | Answer |
 |---|---|---|
@@ -8793,6 +8846,239 @@ Two delta routes (`routes/channels/protected_storage.rs`) for the storage meter.
   refused (`NotAuthenticated`) without a device of its own and gets the 404 with one outside the
   Text group. A session never borrows the device another session of the same user is bound to.
 - **Rate arm:** `protected_storage`, 10 per 10 s per session and channel, shared by the two.
+  The release route has its own, `protected_storage_release`, checked first (7.7.17).
+
+#### 7.7.17 S3c chunked sessions (Phase 4 slice 2, #384; OD-R5-1, OD-R5-12)
+
+A channel file over the one-shot cap goes up as an upload session of the `ProtectedChannel`
+kind in `upload_sessions` (OD-R5-1, 7.7.10). Create reserves the full declared ciphertext. The
+parts are stored raw (no server key, no sniff, no dedupe) at the reserved row's `path`,
+`e2ee_pc/{channel_id}/{blob_id}`. Complete assembles them there and marks the row `Uploaded`.
+From then on the row is an ordinary channel blob: the claim (7.7.4), the fetch (7.7.3), every
+delete path and the sweep treat it as they treat a one-shot one. The server learns the
+ciphertext and its length, nothing else. Code: autumn `protected_upload.rs`, `e2ee_upload.rs`,
+`ratelimits.rs`, `api.rs`; delta `routes/channels/protected_storage.rs`; database
+`models/protected_blobs/`, `models/upload_sessions/`.
+
+**Routes.** Autumn unless marked. Every route is always registered: the flag decides the
+answer, never the router.
+
+| Method | Path | Body limit | Bucket, requests per 10 s |
+|---|---|---|---|
+| POST | `/protected/{channel_id}/uploads` (create) | 64 KiB, JSON `{ total_size }` | `upload_create`, 5 |
+| GET, HEAD, DELETE | `/protected/{channel_id}/uploads/{session_id}` (status, abort) | no body | `upload_session`, 20 |
+| PUT | `/protected/{channel_id}/uploads/{session_id}/part/{n}` | `PART_BODY_LIMIT` (32 MiB + 64 KiB), raw bytes | `upload_part`, 30 |
+| POST | `/protected/{channel_id}/uploads/{session_id}/complete` | no body | `upload_session`, 20 |
+| POST | `/e2ee/upload/create` (DM kind) | 64 KiB, JSON `{ total_size, recipients }` | `upload_create`, 5 |
+| GET | `/e2ee/upload/limits` | no body | `upload_session`, 20 |
+| GET, HEAD, DELETE | `/e2ee/upload/{session_id}` | no body | `upload_session`, 20 |
+| PUT | `/e2ee/upload/{session_id}/part/{n}` | `PART_BODY_LIMIT` | `upload_part`, 30 |
+| POST | `/e2ee/upload/{session_id}/complete` | no body | `upload_session`, 20 |
+| POST (delta) | `/channels/{id}/protected_storage/release_pending` | no body | `protected_storage_release`, 2, keyed by the channel |
+
+- **The buckets are the plaintext chunked ones, on purpose:** one per-user upload budget across
+  all three kinds, as the 5-session cap is one. The protected arms pin the method, the literal
+  segments and the segment count, and sit above the generic `[_, "upload", ..]` arms, which the
+  `/e2ee/upload/...` routes match.
+- **HEAD is metered with GET.** axum's `get` answers HEAD with the whole GET handler, so every
+  GET arm takes HEAD too, and a HEAD runs every check of the GET.
+- **The delta arm** matches every method on that path and is checked before the meter's
+  `protected_storage` arm, so a release never spends the meter's budget.
+- **Answers.** Create: `200` with `{ session_id, chunk_size, total_parts, expires_at }`. Part:
+  `200`. Complete: `200 { id }` (the one-shot upload answers `201`), and the same `{ id }` again
+  after a lost answer. Abort: `204`. Status: `{ state, chunk_size, total_size, total_parts,
+  parts, expires_at, blob_id }`, `blob_id` once `state` is `Completed`; that is the id for
+  `blob_ids`. Create carries no name, no type and no key.
+
+**Check order, protected kind.** "404" is the one `NotFound` of 7.7.3.
+
+| Step | Check | Refusal |
+|---|---|---|
+| 1, 1b | as 7.7.3 | `FeatureDisabled { feature: "e2ee" }`, then `FeatureDisabled { feature: "protected_attachments" }` |
+| 1c | `[features.e2ee_attachments]` on, loaded and valid (`is_enabled()`) | 404 (not `FeatureDisabled`; the exit gate's "every new route 404") |
+| 2 | as 7.7.3 | `NotAuthenticated` |
+| 3 to 5 | as 7.7.3 | 404 |
+| 5b, 6, 6b | as 7.7.3 | `MissingPermission` (403), `ProtTankFrozen` (403), `ProtectedChannelResecuring` (409) |
+| 7 | `total_size` above the floor, 90,001,388 (the ciphertext of 90 MB, the largest one-shot file; m1), then at most the caller's tier `max_ciphertext` | `FileTooSmall` (422; a negative length too), then `FileTooLarge { max }` (422) |
+| 7a | the bytes of this caller's chunked uploads released in this channel today are below the daily cap (below) | `ProtectedStorageShareFull { used, max_share }` (409): `used` = released today, `max_share` = the cap |
+| 7b | fewer than 5 open upload sessions, of every kind | `TooManyUploadSessions { max: 5 }` (429) |
+| 8 | reserve the row: `Reserved`, `chunked: true`, `size = total_size`, `path` from `object_path`, `reserved_until` (below). Pool and share atomically, as 7.7.7 | `ProtectedStorageFull` or `ProtectedStorageShareFull` (409); a driver `InvalidOperation` is `InternalError` |
+| 9 | open the multipart upload at the row's `path`, then insert the session with the tier's TTL (48 h; developer 144 h) | any failure releases the row `Deleted { Aborted }` and aborts the multipart upload |
+
+Steps 8 and 9 run in a task of their own, as the one-shot route's (7.7.3).
+
+Part, status, complete and abort run steps 1, 1b, 1c, 2 and 3 to 5 on the path's channel BEFORE
+the session is read. Abort skips 1c (m7). Then the lookup: a session of the calling user AND
+its bound device, of the `ProtectedChannel` kind, bound to the path's channel (M2). Every miss
+is the 404: no session, another user's or device's, a DM or plaintext session (I9), another
+channel's.
+
+**Part**, then:
+
+1. The session is `Pending` and `now <= expires_at - complete_budget` (M4). Else 404.
+2. The part number and its exact size, else `InvalidOperation` (400). Checked before the
+   reservation moves: a PUT the session can never hold is not activity.
+3. Extend `reserved_until` (M3). Lost (the idle pass, the access pass or the owner took the row
+   first): the session goes `Aborted`, its multipart upload is aborted, 404.
+4. The tier again (m2). Over it: the session `Aborted`, the multipart upload aborted, the row
+   `Deleted { Aborted }` (m4), `FileTooLarge`.
+5. Store raw. The same bytes for a recorded part: 200. Other bytes: `UploadSessionConflict`
+   (409), never stored. Another PUT of that part in flight: 409. The session aborted under the
+   PUT (the store answers NoSuchUpload): 404.
+
+**Status** moves nothing: a read is not activity.
+
+**Complete**, then:
+
+1. 5b, 6 and 6b again: a complete is part of a send with files.
+2. The state. `Completed`: `{ id }`. `Aborted`: 404. `Completing`: re-entry (below).
+3. M4: `now <= expires_at - complete_budget`, else 404.
+4. Every part recorded, else `UploadIncomplete` (400).
+5. The tier again (m2; m4 on refusal, as at part). The row's `size` equals `total_size`, else
+   `InternalError`.
+6. **N3: extend `reserved_until` to `now + complete_budget + grace` BEFORE anything is
+   assembled.** Lost: the session `Aborted`, the multipart upload aborted, 404, nothing
+   assembled.
+7. The session's compare-and-set `Pending -> Completing`, its composite slot holding the blob
+   id. Lost to a part still in flight: `UploadSessionConflict` (409). Lost to a racing
+   complete: it is joined.
+8. Assemble once (an object already at the path is a retry after a crash, and is kept), then
+   `mark_protected_blob_uploaded`, then the session `Completed`. The owner's release and the
+   access pass do not read `reserved_until`, so they can still take the row between 6 and 8.
+   The mark then misses: 404, and the assembled object is the sweep's (arm (c)).
+
+**Re-entry of a `Completing` session** (a crash, a lost answer, the loser of a race): the row
+decides. `Uploaded` or `Attached`: the session is finished, `{ id }`. `Deleted`: the multipart
+upload is aborted, 404, and the session stays `Completing` for the reaper. `Reserved`: step 6,
+then 8. If step 6 fails, the row is read again: `Uploaded` or `Attached` (a racing complete
+committed) is `{ id }`; anything else is the multipart abort and the 404.
+
+**Abort:** steps 1, 1b, 2, 3 to 5 and the lookup, never 1c (m7: an upload started while the
+block was on can always be given up). The session goes `Aborted`; its multipart upload is
+aborted now, best effort (the sweeps finish it); the row, while still `Reserved` and unheld,
+goes `Deleted { Aborted }`. `204`, also for a session already `Aborted`: the steps run again,
+so an abort cut short is finished. `Completing` or `Completed`: `UploadSessionConflict` (409).
+It runs in a task of its own. A caller who lost access gets the 404 and cannot abort; the
+access pass releases that row. Unlike the plaintext abort (a flip; the store waits for
+expiry), both E2EE kinds abort the multipart upload at once.
+
+**The DM kind** (Phase 4 design 5.1 to 5.4). Create checks `e2ee_enabled`, 1c (404), no bot
+(`IsBot`), a bound device, the recipients (1 to 128, well-formed, unique; `FailedValidation`),
+`SendMessage` to every other recipient user, the floor, the tier, the fan-out
+(`recipients x total_size <= fanout_bytes`, else `FileTooLarge { max: fanout_bytes /
+recipients }`), at most 10,000 parts, then the 5-session cap. No reservation. Complete checks
+`SendMessage` again and mints an `E2EEBlob` whose id is the session id, at
+`e2ee_chunked/{session_id}`, `chunked: true`, `expires_at` from the tier's retention. A
+`Completing` re-entry past `expires_at + grace / 2` is a 404, clear of the reaper.
+`GET /e2ee/{blob_id}` serves a chunked blob in strict ranges and never marks it fetched (F13).
+`limits` answers `{ max_bytes }` (plaintext bytes, the caller's tier) with `Cache-Control:
+private, no-store`, or 20,000,000 while the block is off or invalid. The DM one-shot cap
+follows the block: 91,000,000 bytes on, 20,971,852 off (M1).
+
+**Errors.** Only existing `ErrorType`s, so the client needs no new cast. The client rules are
+in the 7.7.14 table. `FileTooLarge.max` is always a CIPHERTEXT length, in the units
+`total_size` declares: the tier's `max_ciphertext` (5,000,076,316 at the default 5 GB;
+100,001,525,900 for developers), on the DM kind also the fan-out share per device or the part
+ceiling. It is never the plaintext `max_bytes` that `limits` answers.
+
+**`reserved_until`** (7.7.1):
+
+- Create and every well-formed part set it to `min(now + idle_window, expires_at + grace)`:
+  2 h of idle time (`idle_window_secs` 7200), never past the session's expiry plus
+  `complete_grace_secs` (3600). An upload that sends no more parts gives its reservation back
+  2 h after its last part, or 2 h after create if it never sent one (N2).
+- Complete sets it to `now + complete_budget + grace` (900 s + 3600 s) before it assembles
+  (N3). That is never past `expires_at + grace`, because a fresh complete is refused after
+  `expires_at - complete_budget` (M4).
+- **Extend before uploaded (N3).** The extend is a compare-and-set: `Reserved`, chunked, unheld
+  and `reserved_until >= now`; a target at or before `now` is refused. The idle pass takes a row
+  only through its own compare-and-set on the same field (`reserved_until < now`;
+  `mark_idle_protected_reservation`, `Deleted { Orphan }`). Exactly one of the two wins (test
+  `extend_vs_idle_mark_exactly_one_wins`). So the idle pass never takes a row a part or a
+  complete has just extended, and a part or complete that lost the row assembles nothing.
+- Arm (a)'s 6 h listing leaves out `Reserved` chunked rows (7.7.5). Once `Uploaded`, a chunked
+  row is an ordinary row, and `blob_orphan_hours` apply.
+- **Accepted limitation (N3).** The session row has no compare-and-set of its own on this
+  path. A `Completing` re-entry that comes after `reserved_until` lapsed (more than
+  `complete_budget + grace` after the first attempt) cannot extend: it aborts the multipart
+  upload and answers 404, and the idle pass may take the row. If the first attempt had already
+  assembled the object, arm (c) deletes it at the row's `path`, so nothing is orphaned. The
+  client starts again with a new create and the same encrypted file.
+
+**The reaper (crond, hourly; `prune_upload_sessions`).** Store work first, the row second.
+
+- A `Pending` or `Aborted` protected session: its multipart upload is aborted, then its row is
+  released `Aborted` (`release_chunked_protected_reservation`, charged). A `Completing` one is
+  taken only after `expires_at + grace`; it is owned if its row is `Uploaded` or `Attached` or
+  held, else it is aborted and released. The reaper never deletes an `e2ee_pc/` object (M5);
+  arm (c) does that. A session whose row is already `Deleted` (the owner, the access pass, the
+  idle pass) is taken at once, not at expiry (wave-2 audit MINOR 2 and 4).
+- The multipart sweep: under `e2ee_chunked/` and `e2ee_pc/` only, an upload that began more
+  than 2 h ago (a constant, never config) and that no session names is aborted (7.7.13).
+- The access pass (arm (a2) of `prune_protected_blobs`): a chunked reservation whose uploader
+  fails steps 3 to 5 (`chunked_uploader_keeps_access`) is released `Aborted`, charged. A read
+  error keeps the row.
+
+**The release counter and the daily cap (OD-R5-12).**
+
+- `protected_upload_releases` holds one document per (channel, uploader, UTC day): the bytes
+  released, and `expires_at`, the end of that day plus two days (a TTL index, revision 88). The
+  day is `release_day(now)` (`yyyymmdd`), the one shared helper.
+- **Charged** with the row's `size`, in the same transaction (Mongo) or under the same lock
+  (Reference) as the release: the idle pass (`Orphan`); the reaper on an expired or unowned
+  session (`Aborted`); the access pass (`Aborted`); the owner's release (`Aborted`).
+- **Not charged:** the uploader's own abort, a tier refusal (m4), and a create that failed after
+  its reservation. These use `mark_protected_blob_deleted(Aborted)`, as the one-shot route
+  does.
+- **The cap.** Create step 7a refuses while the bytes released today reach the caller's tier
+  `max_ciphertext`. One released max-size upload therefore stops that member's chunked creates
+  in that channel until the next UTC midnight. Other channels and the one-shot route are not
+  affected.
+- **Open: the hold loop.** Self-abort is not charged, so create, hold just under 2 h, abort and
+  create again keeps a member's reservation in the pool for as long as they repeat it (two
+  members at the default 50 % share: the whole pool). The cap also does not stop a member who
+  trickles parts until the TTL; the owner's release is the remedy there. Slice 2 does not
+  close the loop. Phase 4 makes it a slice-3 exit gate (HOLD-LOOP, both kinds), and the 5 GB
+  switch, `[features.e2ee_attachments] enabled`, waits for it.
+
+**The owner's release of uploads under way (delta).**
+
+- `POST /channels/{id}/protected_storage/release_pending` answers `200 { released }`, a count.
+  It names no member, upload or size.
+- **Owner only.** Checks 1 and 1b (`FeatureDisabled`), 2 (`NotAuthenticated`), then 3 to 5 and
+  the owner's hard id check, all the one 404, as `members` (7.7.16): the owner must be seated
+  with a device in the Text group, and staff get the 404.
+- **It skips 1c:** it works with `[features.e2ee_attachments]` off, so what was reserved while
+  it was on can be released after. **It skips step 6:** it works on a Frozen, Settling, Deleted
+  or Terminated channel and on one with no entitlement, because a release only gives bytes
+  back.
+- It moves every `Reserved`, chunked, unheld row of the channel to `Deleted { Aborted }`,
+  releases `reserved` and charges each uploader's counter, in transactions of `mark_page()`
+  rows. One-shot reservations and `Uploaded`, `Attached` and held rows are not touched. Logged
+  at info as `PROTECTED_STORAGE_RELEASE_PENDING channel=<id> released=<n>`.
+- It does not touch sessions. A released session's next part or complete answers 404 and
+  aborts its multipart upload; the reaper takes the rest at once (above).
+- Rate arm `protected_storage_release`, 2 per 10 s, keyed by the channel.
+
+**Deploy floor.** Autumn, crond and `rekey_files` deploy together, from the slice-2 merge or
+later, with migration revision 88. `[features.e2ee_attachments] enabled` stays false until all
+three run that build. Never roll any of the three below the slice-2 merge while an `E2ee` or
+`ProtectedChannel` session, or a chunked row, exists. Why: an older crond's reaper is
+kind-blind and deletes the `e2ee_pc/` object of an expired `Completing` protected session
+(M5); an older arm (a) takes a live chunked reservation at 6 h; an older `rekey_files` does not
+skip the E2EE kinds. Rollback is `enabled = false` and a restart, never a downgrade. The floors
+of 7.7.15 still hold.
+
+**A bad config block turns the feature off, loudly.** A type error or any validator fault in
+`[features.e2ee_attachments]` does not stop a service from starting. The block loads as
+invalid and `is_enabled()` is false: FEATURE OFF, exactly as with `enabled = false` (every
+chunked route but abort answers 404, `limits` answers 20,000,000, the DM one-shot cap stays
+20,971,852). Autumn logs `startup_report()` at ERROR and sends it to Sentry:
+`e2ee_attachments: FEATURE OFF because the config block is invalid (enabled setting=…,
+developers=N), faults=[…]`. It names every bad key and never a developer id. A valid block is
+logged at info. Crond reads only `complete_grace_secs`, through the validated accessor (the
+default when the block is invalid), and logs the same report once at start. Delta does not read
+the block.
 
 ---
 
@@ -12201,6 +12487,16 @@ S3 is landed or enabled.
      storage document that does not decode, and a channel that gives up twice in a row
      alerts. Left as built, for the owner: the quota is released at the mark (7.7.1, 7.7.3,
      7.7.5, 7.7.7, 7.7.11 to 7.7.15).
+384. S3c as built in Phase 4 slice 2 (OD-R5-1, OD-R5-12; amends #349, #350, #367): the
+     `ProtectedChannel` session kind in `upload_sessions`, which `rekey_files` skips by kind;
+     the chunked check order with 1c (`[features.e2ee_attachments]`, the one 404, skipped by
+     abort) and 7a (the daily release cap); `reserved_until` with the 2 h idle window and the
+     extend before assembly (N3); a release counter charged by every release but the uploader's
+     own; the owner's `release_pending` on delta, which skips 1c and step 6; a multipart sweep
+     over `e2ee_chunked/` and `e2ee_pc/`; autumn, crond and `rekey_files` deploy together and
+     the flag stays off until they do; a bad block turns the feature off with an ERROR and a
+     Sentry event. Open: the hold loop, a slice-3 exit gate (7.7.1, 7.7.3, 7.7.5, 7.7.9,
+     7.7.10, 7.7.13, 7.7.14, 7.7.16, 7.7.17).
 
 ---
 
