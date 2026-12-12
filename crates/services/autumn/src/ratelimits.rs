@@ -32,6 +32,18 @@ impl RatelimitResolver<Parts> for AutumnRatelimits {
             (&Method::GET | &Method::HEAD, &["protected", _, "blobs", _]) => {
                 ("protected_fetch", None)
             }
+            // Chunked protected channel uploads share the chunked buckets
+            // below (one 5-session cap across every kind). Each arm pins the
+            // literals, the method and the segment count. The chunked DM
+            // routes (`/e2ee/upload/...`) already match the generic arms.
+            (&Method::POST, &["protected", _, "uploads"]) => ("upload_create", None),
+            (&Method::GET | &Method::DELETE, &["protected", _, "uploads", _]) => {
+                ("upload_session", None)
+            }
+            (&Method::PUT, &["protected", _, "uploads", _, "part", _]) => ("upload_part", None),
+            (&Method::POST, &["protected", _, "uploads", _, "complete"]) => {
+                ("upload_session", None)
+            }
             // Chunked uploads: session creation is scarce (each open session
             // can park gigabytes of parts); part PUTs must flow fast enough
             // for 150 parts at 3-way client concurrency plus retries;
@@ -284,6 +296,126 @@ mod tests {
         assert_eq!(
             bucket(Method::DELETE, "/attachments/upload/01SESSION"),
             ("upload_session".to_string(), 20)
+        );
+    }
+
+    /// The chunked DM routes land in the chunked upload buckets through the
+    /// generic arms, `limits` included (m3); the one-shot blob routes keep
+    /// theirs
+    #[test]
+    fn chunked_e2ee_routes_reuse_upload_buckets() {
+        let session = ("upload_session".to_string(), 20);
+        assert_eq!(
+            bucket(Method::POST, "/e2ee/upload/create"),
+            ("upload_create".to_string(), 5)
+        );
+        assert_eq!(bucket(Method::GET, "/e2ee/upload/limits"), session);
+        assert_eq!(bucket(Method::GET, "/e2ee/upload/01SESSION"), session);
+        assert_eq!(bucket(Method::DELETE, "/e2ee/upload/01SESSION"), session);
+        assert_eq!(
+            bucket(Method::POST, "/e2ee/upload/01SESSION/complete"),
+            session
+        );
+        assert_eq!(
+            bucket(Method::PUT, "/e2ee/upload/01SESSION/part/3"),
+            ("upload_part".to_string(), 30)
+        );
+
+        assert_eq!(
+            bucket(Method::GET, "/e2ee/01BLOB"),
+            ("e2ee_fetch".to_string(), 100)
+        );
+        assert_eq!(
+            bucket(Method::DELETE, "/e2ee/01BLOB"),
+            ("e2ee_delete".to_string(), 100)
+        );
+        assert_eq!(
+            bucket(Method::POST, "/e2ee"),
+            ("e2ee_upload".to_string(), 10)
+        );
+    }
+
+    /// The four protected upload arms: right method and shape only; anything
+    /// near them resolves as it did before the arms existed
+    #[test]
+    fn protected_upload_arms_pin_shape() {
+        let session = ("upload_session".to_string(), 20);
+        assert_eq!(
+            bucket(Method::POST, "/protected/01CHN/uploads"),
+            ("upload_create".to_string(), 5)
+        );
+        assert_eq!(
+            bucket(Method::GET, "/protected/01CHN/uploads/01SES"),
+            session
+        );
+        assert_eq!(
+            bucket(Method::DELETE, "/protected/01CHN/uploads/01SES"),
+            session
+        );
+        assert_eq!(
+            bucket(Method::PUT, "/protected/01CHN/uploads/01SES/part/7"),
+            ("upload_part".to_string(), 30)
+        );
+        assert_eq!(
+            bucket(Method::POST, "/protected/01CHN/uploads/01SES/complete"),
+            session
+        );
+
+        // Right path, wrong method
+        for (method, uri) in [
+            (Method::GET, "/protected/01CHN/uploads"),
+            (Method::PUT, "/protected/01CHN/uploads"),
+            (Method::DELETE, "/protected/01CHN/uploads"),
+            (Method::POST, "/protected/01CHN/uploads/01SES"),
+            (Method::PUT, "/protected/01CHN/uploads/01SES"),
+            (Method::HEAD, "/protected/01CHN/uploads/01SES"),
+            (Method::POST, "/protected/01CHN/uploads/01SES/part/7"),
+            (Method::GET, "/protected/01CHN/uploads/01SES/part/7"),
+            (Method::GET, "/protected/01CHN/uploads/01SES/complete"),
+            (Method::OPTIONS, "/protected/01CHN/uploads/01SES/complete"),
+        ] {
+            assert_bucket(method, uri, ("any", None));
+        }
+
+        // Wrong literal segment
+        for (method, uri) in [
+            (Method::POST, "/other/01CHN/uploads"),
+            (Method::POST, "/protected/01CHN/upload"),
+            (Method::POST, "/Protected/01CHN/uploads"),
+            (Method::GET, "/protected/01CHN/Uploads/01SES"),
+            (Method::PUT, "/protected/01CHN/uploads/01SES/parts/7"),
+            (Method::POST, "/protected/01CHN/uploads/01SES/finish"),
+        ] {
+            assert_bucket(method, uri, ("any", None));
+        }
+
+        // Wrong segment count
+        for (method, uri) in [
+            (Method::POST, "/protected/uploads"),
+            (Method::POST, "/prefix/protected/01CHN/uploads"),
+            (Method::GET, "/protected/01CHN/uploads/01SES/extra"),
+            (Method::PUT, "/protected/01CHN/uploads/01SES/part"),
+            (Method::PUT, "/protected/01CHN/uploads/01SES/part/7/8"),
+            (Method::POST, "/protected/01CHN/uploads/01SES/complete/x"),
+        ] {
+            assert_bucket(method, uri, ("any", None));
+        }
+
+        // The blob arms beside them are unchanged
+        assert_bucket(
+            Method::POST,
+            "/protected/01CHN/blobs",
+            ("protected_upload", None),
+        );
+        assert_bucket(
+            Method::GET,
+            "/protected/01CHN/blobs/01BLOB",
+            ("protected_fetch", None),
+        );
+        assert_bucket(
+            Method::POST,
+            "/protected/upload/create",
+            ("upload_create", None),
         );
     }
 }

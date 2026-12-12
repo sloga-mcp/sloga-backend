@@ -99,22 +99,22 @@ pub struct ProtectedBlobUploadPayload {
 #[derive(Serialize, Debug, ToSchema)]
 pub struct ProtectedBlobUploadResponse {
     /// Blob id to list in the message's `blob_ids`
-    id: String,
+    pub(crate) id: String,
 }
 
 /// What the routes read from the config
-struct Settings {
-    e2ee_enabled: bool,
-    attachments: bool,
-    bucket_id: String,
-    storage_per_slot_bytes: i64,
-    storage_max_share_pct: u8,
-    egress_bytes_per_day: i64,
-    egress_user_share_pct: u8,
+pub(crate) struct Settings {
+    pub(crate) e2ee_enabled: bool,
+    pub(crate) attachments: bool,
+    pub(crate) bucket_id: String,
+    pub(crate) storage_per_slot_bytes: i64,
+    pub(crate) storage_max_share_pct: u8,
+    pub(crate) egress_bytes_per_day: i64,
+    pub(crate) egress_user_share_pct: u8,
 }
 
 impl Settings {
-    async fn load() -> Settings {
+    pub(crate) async fn load() -> Settings {
         #[cfg(test)]
         if let Some(settings) = tests::settings_override() {
             return settings;
@@ -135,12 +135,12 @@ impl Settings {
 }
 
 /// The one answer of every access miss (steps 3 to 5 and the row lookup)
-fn not_found() -> Error {
+pub(crate) fn not_found() -> Error {
     create_error!(NotFound)
 }
 
 /// A read that found nothing is an access miss like any other
-fn or_miss<T>(result: Result<T>) -> Result<T> {
+pub(crate) fn or_miss<T>(result: Result<T>) -> Result<T> {
     result.map_err(|error| match error.error_type {
         ErrorType::NotFound => not_found(),
         _ => error,
@@ -148,7 +148,7 @@ fn or_miss<T>(result: Result<T>) -> Result<T> {
 }
 
 /// Steps 1 and 1b: the text plane's kill switch, then the files flag
-fn flag_gate(e2ee_enabled: bool, attachments: bool) -> Result<()> {
+pub(crate) fn flag_gate(e2ee_enabled: bool, attachments: bool) -> Result<()> {
     if !e2ee_enabled {
         return Err(create_error!(FeatureDisabled {
             feature: "e2ee".to_string()
@@ -164,7 +164,11 @@ fn flag_gate(e2ee_enabled: bool, attachments: bool) -> Result<()> {
 }
 
 /// Step 2: the E2EE device this session is bound to. A bot has none.
-async fn bound_device_id(db: &Database, user: &User, session: &Session) -> Result<String> {
+pub(crate) async fn bound_device_id(
+    db: &Database,
+    user: &User,
+    session: &Session,
+) -> Result<String> {
     if user.bot.is_some() || session.user_id != user.id {
         return Err(create_error!(NotAuthenticated));
     }
@@ -179,20 +183,20 @@ async fn bound_device_id(db: &Database, user: &User, session: &Session) -> Resul
 }
 
 /// A caller that passed steps 3 to 5
-struct LiveAccess {
+pub(crate) struct LiveAccess {
     /// The protected channel, as loaded at step 3
-    channel: Channel,
+    pub(crate) channel: Channel,
     /// Its server
-    server_id: String,
+    pub(crate) server_id: String,
     /// Its open Text group, with the caller's device in it
-    group: MlsGroup,
+    pub(crate) group: MlsGroup,
 }
 
 /// Steps 3 to 5, every miss the same `NotFound`: the channel is a protected
 /// server text channel, the caller keeps access to it (the predicate of the
 /// seat reconciler; the send gate does not call it), holds an active seat,
 /// and the calling device is a member of the channel's open Text group.
-async fn live_access(
+pub(crate) async fn live_access(
     db: &Database,
     user: &User,
     device_id: &str,
@@ -237,7 +241,7 @@ async fn live_access(
 }
 
 /// Steps 2 to 5. Returns the calling device with the access.
-async fn authorize(
+pub(crate) async fn authorize(
     db: &Database,
     user: &User,
     session: &Session,
@@ -252,7 +256,11 @@ async fn authorize(
 /// caller needs `SendMessage` and `UploadFiles`, computed as the send route
 /// computes them and refused in its order. It runs after steps 3 to 5, so a
 /// caller without access still gets the 404.
-async fn require_send_with_files(db: &Database, user: &User, channel: &Channel) -> Result<()> {
+pub(crate) async fn require_send_with_files(
+    db: &Database,
+    user: &User,
+    channel: &Channel,
+) -> Result<()> {
     let mut query = DatabasePermissionQuery::new(db, user).channel(channel);
     let permissions = calculate_channel_permissions(&mut query).await;
     permissions.throw_if_lacking_channel_permission(ChannelPermission::SendMessage)?;
@@ -261,7 +269,7 @@ async fn require_send_with_files(db: &Database, user: &User, channel: &Channel) 
 
 /// Step 6: files need an entitlement that allows text traffic (Active or
 /// Grace). A missing entitlement refuses.
-fn entitlement_allows_files(
+pub(crate) fn entitlement_allows_files(
     entitlement: Option<&ChannelEntitlement>,
 ) -> Result<&ChannelEntitlement> {
     match entitlement {
@@ -273,7 +281,7 @@ fn entitlement_allows_files(
 /// Step 6b (upload only): a send is refused while the list signer's device
 /// is lost or a removal is pending, so its files are too. In the send
 /// gate's order: the lost signer answers first.
-fn refuse_if_resecuring(group: &MlsGroup) -> Result<()> {
+pub(crate) fn refuse_if_resecuring(group: &MlsGroup) -> Result<()> {
     if group.signer_lost.is_some() {
         return Err(create_error!(ProtectedChannelResecuring {
             reason: "owner_device_lost".to_string()
@@ -310,7 +318,7 @@ fn declared_blob_len(header: Option<&str>) -> Result<u64> {
 
 /// The quota refusals go to the client as they are; a row the driver calls
 /// invalid is a server bug
-fn reservation_refusal(error: Error) -> Error {
+pub(crate) fn reservation_refusal(error: Error) -> Error {
     match error.error_type {
         ErrorType::InvalidOperation => create_error!(InternalError),
         _ => error,
@@ -369,7 +377,7 @@ where
 
 /// Mark a blob of THIS request `Deleted { Aborted }`, releasing its bytes.
 /// Only ever called with the id this request minted.
-async fn release_reservation(db: &Database, blob_id: &str) -> Result<()> {
+pub(crate) async fn release_reservation(db: &Database, blob_id: &str) -> Result<()> {
     let released = db
         .mark_protected_blob_deleted(blob_id, ProtectedBlobDeletedReason::Aborted)
         .await;
@@ -623,7 +631,7 @@ async fn visible_blob(
 
 /// Outcome of a `Range` header against a blob's size
 #[derive(Debug, PartialEq, Eq)]
-enum BlobRange {
+pub(crate) enum BlobRange {
     /// No `Range` header: the whole blob with a 200
     Full,
     /// Inclusive byte range to serve with a 206
@@ -635,7 +643,7 @@ enum BlobRange {
 /// Parse a single `bytes=` range. Stricter than the plain download route:
 /// the served bytes are charged to the channel, so a header that does not
 /// parse is refused and never falls back to the whole blob.
-fn parse_blob_range(header: Option<&str>, size: u64) -> BlobRange {
+pub(crate) fn parse_blob_range(header: Option<&str>, size: u64) -> BlobRange {
     let Some(header) = header else {
         return BlobRange::Full;
     };
@@ -680,13 +688,13 @@ fn parse_blob_range(header: Option<&str>, size: u64) -> BlobRange {
 
 /// The egress day of one clock read
 #[derive(Debug, PartialEq, Eq)]
-struct EgressWindow {
+pub(crate) struct EgressWindow {
     /// UTC date as `yyyymmdd`
-    day: i32,
+    pub(crate) day: i32,
     /// Seconds until the next UTC midnight
-    retry_after: u64,
+    pub(crate) retry_after: u64,
     /// End of the day plus two days, in unix seconds
-    expires_at_secs: i64,
+    pub(crate) expires_at_secs: i64,
 }
 
 /// `(year, month, day)` of a day count since 1970-01-01 (proleptic
@@ -712,7 +720,7 @@ fn civil_from_days(days: i64) -> (i64, i64, i64) {
 
 /// The egress window of `now_secs` (unix seconds, UTC); `None` outside the
 /// years a `yyyymmdd` day can hold
-fn egress_window(now_secs: i64) -> Option<EgressWindow> {
+pub(crate) fn egress_window(now_secs: i64) -> Option<EgressWindow> {
     if now_secs < 0 {
         return None;
     }
@@ -733,7 +741,7 @@ fn egress_window(now_secs: i64) -> Option<EgressWindow> {
 
 /// What a fetch answers for the outcome of the egress add: over the budget
 /// is a 429 until the next UTC midnight; a rejected add is a server bug
-fn egress_verdict(charged: Result<bool>, retry_after: u64) -> Result<()> {
+pub(crate) fn egress_verdict(charged: Result<bool>, retry_after: u64) -> Result<()> {
     match charged {
         Ok(true) => Ok(()),
         Ok(false) => Err(create_error!(InSlowmode { retry_after })),
@@ -748,7 +756,7 @@ fn egress_verdict(charged: Result<bool>, retry_after: u64) -> Result<()> {
 /// percent of it, rounded down. No minimum is applied: a budget of a few
 /// bytes rounds to a share of 0, and such a channel serves no file. A
 /// budget or a percentage the config refuses at load is a server bug.
-fn user_egress_budget(channel_budget: i64, share_pct: u8) -> Result<i64> {
+pub(crate) fn user_egress_budget(channel_budget: i64, share_pct: u8) -> Result<i64> {
     if channel_budget <= 0 || !(1..=100).contains(&share_pct) {
         return Err(create_error!(InternalError));
     }
@@ -758,7 +766,7 @@ fn user_egress_budget(channel_budget: i64, share_pct: u8) -> Result<i64> {
 }
 
 /// What one fetch asks of the egress counters
-struct EgressTerms {
+pub(crate) struct EgressTerms {
     window: EgressWindow,
     bytes: i64,
     user_budget: i64,
@@ -767,7 +775,7 @@ struct EgressTerms {
 
 /// The terms of a fetch of `bytes` at `now_secs`, the same for the check
 /// and for the charge
-fn egress_terms(
+pub(crate) fn egress_terms(
     bytes: u64,
     now_secs: i64,
     budget: i64,
@@ -792,7 +800,7 @@ fn egress_terms(
 /// share and under the channel's budget. Asked before the store, so a
 /// caller over either costs no store call. It counts nothing and its answer
 /// can be old; `charge_channel_egress` decides. The refusal is the charge's.
-async fn check_channel_egress(
+pub(crate) async fn check_channel_egress(
     db: &Database,
     channel_id: &str,
     user_id: &str,
@@ -820,7 +828,7 @@ async fn check_channel_egress(
 /// Fetch step 7b: count `bytes` against the caller's share of the channel's
 /// daily budget, then against the budget itself. Both refusals are the
 /// same 429, and a refused caller leaves the channel's counter as it was.
-async fn charge_channel_egress(
+pub(crate) async fn charge_channel_egress(
     db: &Database,
     channel_id: &str,
     user_id: &str,
@@ -846,7 +854,7 @@ async fn charge_channel_egress(
     )
 }
 
-fn blob_response() -> axum::http::response::Builder {
+pub(crate) fn blob_response() -> axum::http::response::Builder {
     Response::builder()
         .header(header::CONTENT_TYPE, "application/octet-stream")
         .header(header::CONTENT_DISPOSITION, "attachment")
@@ -1039,27 +1047,35 @@ pub(crate) mod tests {
     /// Rows carry their bucket, so no config override is needed.
     pub(crate) const TEST_BUCKET: &str = "autumn-upload-tests";
 
-    const SERVER: &str = "01HZXSERVERSERVERSERVERSER";
+    pub(crate) const SERVER: &str = "01HZXSERVERSERVERSERVERSER";
     pub(crate) const CHANNEL: &str = "01J9Z3K4M5N6P7Q8R9S0T1V2W3";
-    const OTHER_CHANNEL: &str = "01J9Z3K4M5N6P7Q8R9S0T1V2W4";
+    /// A second protected channel of `SERVER`; `seed_other_channel` seats
+    /// `MEMBER` and `SECOND` in it
+    pub(crate) const OTHER_CHANNEL: &str = "01J9Z3K4M5N6P7Q8R9S0T1V2W4";
     pub(crate) const UNKNOWN_CHANNEL: &str = "01J9Z3K4M5N6P7Q8R9S0T1V2ZZ";
-    const OWNER: &str = "01HZXAAAAAAAAAAAAAAAAAAAAA";
+    pub(crate) const OWNER: &str = "01HZXAAAAAAAAAAAAAAAAAAAAA";
     /// The caller: a plain member, seated, device in the group
     pub(crate) const MEMBER: &str = "01HZXBBBBBBBBBBBBBBBBBBBBB";
     pub(crate) const DEVICE: &str = "00112233445566778899aabbccddeeff";
-    const OTHER_DEVICE: &str = "ffeeddccbbaa99887766554433221100";
+    pub(crate) const OTHER_DEVICE: &str = "ffeeddccbbaa99887766554433221100";
     /// A second member, seated by `World::seat_second`
-    const SECOND: &str = "01HZXCCCCCCCCCCCCCCCCCCCCC";
-    const SECOND_DEVICE: &str = "0123456789abcdef0123456789abcdef";
+    pub(crate) const SECOND: &str = "01HZXCCCCCCCCCCCCCCCCCCCCC";
+    pub(crate) const SECOND_DEVICE: &str = "0123456789abcdef0123456789abcdef";
     pub(crate) const SECOND_SESSION: &str = "01HZXSECONDSESS10NSECONDSE";
     pub(crate) const SESSION: &str = "01HZXSESS10NSESS10NSESS10N";
-    const WEB_SESSION: &str = "01HZXWEBSESS10NWEBSESS10NW";
+    pub(crate) const WEB_SESSION: &str = "01HZXWEBSESS10NWEBSESS10NW";
     /// A user with a bound device who is neither a member nor seated; only
     /// `seed` inserts it
-    const OUTSIDER: &str = "01HZXDDDDDDDDDDDDDDDDDDDDD";
+    pub(crate) const OUTSIDER: &str = "01HZXDDDDDDDDDDDDDDDDDDDDD";
     const OUTSIDER_DEVICE: &str = "fedcba9876543210fedcba9876543210";
     pub(crate) const OUTSIDER_SESSION: &str = "01HZXOUTS1DERSESS10N0UTS1D";
-    const GROUP: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    pub(crate) const GROUP: &str =
+        "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    /// The open Text group of `OTHER_CHANNEL`
+    pub(crate) const OTHER_GROUP: &str =
+        "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+    const ENTITLEMENT: &str = "01HZXENT1TLEMENTENT1TLEMEN";
+    const OTHER_ENTITLEMENT: &str = "01HZXENT1TLEMENTENT1TLEM0T";
     /// 2026-11-29T15:04:05Z
     const NOW_SECS: i64 = 1_795_964_645;
     const TODAY: i32 = 2026_11_29;
@@ -1203,7 +1219,7 @@ pub(crate) mod tests {
         }
     }
 
-    fn user(id: &str) -> User {
+    pub(crate) fn user(id: &str) -> User {
         User {
             id: id.to_string(),
             username: format!("user{}", &id[20..]),
@@ -1217,7 +1233,7 @@ pub(crate) mod tests {
         format!("token-{id}")
     }
 
-    fn session(id: &str, user_id: &str) -> Session {
+    pub(crate) fn session(id: &str, user_id: &str) -> Session {
         Session {
             id: id.to_string(),
             user_id: user_id.to_string(),
@@ -1230,7 +1246,11 @@ pub(crate) mod tests {
         }
     }
 
-    fn channel(id: &str, protected: bool, default_permissions: Option<OverrideField>) -> Channel {
+    pub(crate) fn channel(
+        id: &str,
+        protected: bool,
+        default_permissions: Option<OverrideField>,
+    ) -> Channel {
         Channel::TextChannel {
             id: id.to_string(),
             server: SERVER.to_string(),
@@ -1250,10 +1270,19 @@ pub(crate) mod tests {
         }
     }
 
-    fn entitlement(state: ChannelEntitlementState) -> ChannelEntitlement {
+    pub(crate) fn entitlement(state: ChannelEntitlementState) -> ChannelEntitlement {
+        entitlement_in(ENTITLEMENT, CHANNEL, state)
+    }
+
+    /// An entitlement `id` of `channel_id` with 10 slots
+    pub(crate) fn entitlement_in(
+        id: &str,
+        channel_id: &str,
+        state: ChannelEntitlementState,
+    ) -> ChannelEntitlement {
         ChannelEntitlement {
-            id: "01HZXENT1TLEMENTENT1TLEMEN".to_string(),
-            channel_id: CHANNEL.to_string(),
+            id: id.to_string(),
+            channel_id: channel_id.to_string(),
             server_id: SERVER.to_string(),
             source: ChannelEntitlementSource::AdminGrant,
             slot_cap: 10,
@@ -1288,11 +1317,17 @@ pub(crate) mod tests {
     }
 
     /// An open Text group of `CHANNEL` with `members` as (user, device)
-    fn group(members: &[(&str, &str)]) -> MlsGroup {
+    pub(crate) fn group(members: &[(&str, &str)]) -> MlsGroup {
+        group_in(GROUP, CHANNEL, members)
+    }
+
+    /// An open Text group `id` of `channel_id` with `members` as (user,
+    /// device)
+    pub(crate) fn group_in(id: &str, channel_id: &str, members: &[(&str, &str)]) -> MlsGroup {
         let now = serde_json::to_value(Timestamp::now_utc()).unwrap();
         serde_json::from_value(serde_json::json!({
-            "_id": GROUP,
-            "channel_id": CHANNEL,
+            "_id": id,
+            "channel_id": channel_id,
             "open": true,
             "created_by": { "user_id": OWNER, "device_id": OTHER_DEVICE },
             "created_at": now,
@@ -1309,14 +1344,14 @@ pub(crate) mod tests {
     }
 
     /// One pending removal, as the group stores it
-    fn pending_removal() -> serde_json::Value {
+    pub(crate) fn pending_removal() -> serde_json::Value {
         serde_json::json!([
             { "user_id": OWNER, "created_at": serde_json::to_value(Timestamp::now_utc()).unwrap() }
         ])
     }
 
     /// A lost list signer, as the group stores it
-    fn signer_lost() -> serde_json::Value {
+    pub(crate) fn signer_lost() -> serde_json::Value {
         serde_json::json!({
             "user_id": OWNER,
             "device_id": OTHER_DEVICE,
@@ -1410,6 +1445,73 @@ pub(crate) mod tests {
                     .lock()
                     .await
                     .insert(GROUP.to_string(), text_group);
+            }
+            Database::MongoDb(mongo) => {
+                mongo
+                    .insert_one("channel_entitlements", granted)
+                    .await
+                    .unwrap();
+                for seat in seats {
+                    mongo.insert_one("channel_seats", seat).await.unwrap();
+                }
+                mongo.insert_one("mls_groups", text_group).await.unwrap();
+            }
+        }
+    }
+
+    /// A second protected channel of `SERVER`, on either driver, after
+    /// `seed`: `OTHER_CHANNEL`, with its own Active entitlement (10 slots),
+    /// `MEMBER` and `SECOND` seated in it and their devices in its open Text
+    /// group `OTHER_GROUP`. A caller with access to both channels can only be
+    /// told apart by the channel a row or a session is bound to.
+    pub(crate) async fn seed_other_channel(db: &Database) {
+        db.insert_channel(&channel(OTHER_CHANNEL, true, None))
+            .await
+            .unwrap();
+
+        let granted = entitlement_in(
+            OTHER_ENTITLEMENT,
+            OTHER_CHANNEL,
+            ChannelEntitlementState::Active,
+        );
+        let text_group = group_in(
+            OTHER_GROUP,
+            OTHER_CHANNEL,
+            &[(MEMBER, DEVICE), (SECOND, SECOND_DEVICE)],
+        );
+        let seats: Vec<ChannelSeat> = [MEMBER, SECOND]
+            .into_iter()
+            .map(|user_id| ChannelSeat {
+                id: ChannelSeat::composite_id(OTHER_CHANNEL, user_id),
+                channel_id: OTHER_CHANNEL.to_string(),
+                user_id: user_id.to_string(),
+                seated_at: Timestamp::now_utc(),
+                released_at: None,
+                cooldown_until: None,
+                release_cause: None,
+                keys_received_at: None,
+            })
+            .collect();
+
+        match db {
+            Database::Reference(reference) => {
+                reference
+                    .channel_entitlements
+                    .lock()
+                    .await
+                    .insert(granted.id.clone(), granted);
+                for seat in seats {
+                    reference
+                        .channel_seats
+                        .lock()
+                        .await
+                        .insert(seat.id.clone(), seat);
+                }
+                reference
+                    .mls_groups
+                    .lock()
+                    .await
+                    .insert(OTHER_GROUP.to_string(), text_group);
             }
             Database::MongoDb(mongo) => {
                 mongo
@@ -1738,14 +1840,14 @@ pub(crate) mod tests {
         }
     }
 
-    fn kind<T>(result: Result<T>) -> ErrorType {
+    pub(crate) fn kind<T>(result: Result<T>) -> ErrorType {
         match result {
             Ok(_) => panic!("expected a refusal"),
             Err(error) => error.error_type,
         }
     }
 
-    fn refused<T>(result: Result<T>) -> Error {
+    pub(crate) fn refused<T>(result: Result<T>) -> Error {
         match result {
             Ok(_) => panic!("expected a refusal"),
             Err(error) => error,
@@ -1753,7 +1855,7 @@ pub(crate) mod tests {
     }
 
     /// Status and JSON body of an error, as a client receives it
-    async fn wire(error: Error) -> (u16, serde_json::Value) {
+    pub(crate) async fn wire(error: Error) -> (u16, serde_json::Value) {
         let response = error.into_response();
         let status = response.status().as_u16();
         let body = axum::body::to_bytes(response.into_body(), usize::MAX)

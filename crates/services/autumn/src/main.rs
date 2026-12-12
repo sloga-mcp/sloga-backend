@@ -5,6 +5,7 @@ use std::sync::Arc;
 use axum::{middleware::from_fn_with_state, Router};
 
 use axum_macros::FromRef;
+use revolt_config::E2eeAttachmentFeatures;
 use revolt_database::mongodb::bson::{doc, Bson, Document};
 use revolt_database::{Database, DatabaseInfo, MongoDb, UploadSessionState};
 use revolt_files::{FileKeyring, COMMITTED_DEFAULT_KEY_FP, LEGACY_KEY_ID};
@@ -21,10 +22,12 @@ mod api;
 pub mod clamav;
 mod download;
 mod e2ee;
+mod e2ee_upload;
 pub mod exif;
 pub mod metadata;
 pub mod mime_type;
 mod protected_blobs;
+mod protected_upload;
 mod ratelimits;
 mod upload;
 mod utils;
@@ -36,10 +39,108 @@ struct AppState {
     ratelimit_storage: ratelimiter::RatelimitStorage,
 }
 
+// API schema (module level, so a test can read what it documents)
+#[derive(OpenApi)]
+#[openapi(
+    modifiers(&SecurityAddon),
+    paths(
+        api::root,
+        api::upload_file,
+        api::fetch_preview,
+        api::fetch_file,
+        upload::create_upload,
+        upload::upload_part,
+        upload::get_upload_session,
+        upload::complete_upload,
+        upload::abort_upload,
+        e2ee::upload_blob,
+        e2ee::fetch_blob,
+        e2ee::delete_blob,
+        e2ee_upload::create_e2ee_upload,
+        e2ee_upload::e2ee_upload_limits,
+        e2ee_upload::get_e2ee_upload,
+        e2ee_upload::upload_e2ee_part,
+        e2ee_upload::complete_e2ee_upload,
+        e2ee_upload::abort_e2ee_upload,
+        protected_blobs::upload_protected_blob,
+        protected_blobs::fetch_protected_blob,
+        protected_upload::create_protected_upload,
+        protected_upload::get_protected_upload,
+        protected_upload::upload_protected_part,
+        protected_upload::complete_protected_upload,
+        protected_upload::abort_protected_upload
+    ),
+    components(
+        schemas(
+            revolt_result::Error,
+            revolt_result::ErrorType,
+            api::RootResponse,
+            api::Tag,
+            api::UploadPayload,
+            api::UploadResponse,
+            upload::CreateUploadPayload,
+            upload::CreateUploadResponse,
+            upload::UploadSessionStatus,
+            e2ee::BlobUploadPayload,
+            e2ee::BlobUploadResponse,
+            e2ee_upload::E2eeCreateUploadPayload,
+            e2ee_upload::E2eeRecipient,
+            e2ee_upload::E2eeUploadSessionStatus,
+            e2ee_upload::E2eeUploadLimits,
+            protected_blobs::ProtectedBlobUploadPayload,
+            protected_blobs::ProtectedBlobUploadResponse,
+            protected_upload::ProtectedCreateUploadPayload,
+            protected_upload::ProtectedUploadSessionStatus
+        )
+    ),
+    tags(
+        // (name = "Files", description = "File uploads API")
+    )
+)]
+struct ApiDoc;
+
+struct SecurityAddon;
+
+impl Modify for SecurityAddon {
+    fn modify(&self, openapi: &mut utoipa::openapi::OpenApi) {
+        if let Some(components) = openapi.components.as_mut() {
+            components.add_security_scheme(
+                "bot_token",
+                SecurityScheme::ApiKey(ApiKey::Header(ApiKeyValue::new("X-Bot-Token"))),
+            );
+            components.add_security_scheme(
+                "session_token",
+                SecurityScheme::ApiKey(ApiKey::Header(ApiKeyValue::new("X-Session-Token"))),
+            );
+        }
+    }
+}
+
+/// Log the `[features.e2ee_attachments]` block once at startup. A block
+/// with any fault switches the feature off, so it is logged at ERROR and
+/// handed to `capture` (Sentry in production): a typo must never switch
+/// 5 GB DMs off silently. A valid block is logged at INFO.
+fn report_e2ee_attachments_block(block: &E2eeAttachmentFeatures, capture: impl FnOnce(&str)) {
+    let report = block.startup_report();
+    if block.has_faults() {
+        tracing::error!("{report}");
+        capture(&report);
+    } else {
+        tracing::info!("{report}");
+    }
+}
+
 #[tokio::main]
 async fn main() -> Result<(), std::io::Error> {
     // Configure logging and environment
     revolt_config::configure!(files);
+
+    report_e2ee_attachments_block(
+        &revolt_config::config().await.features.e2ee_attachments,
+        |report| {
+            revolt_config::capture_message(report, revolt_config::Level::Error);
+        },
+    );
 
     // Build the file keyring before anything serves, so a bad [files] key
     // config stops the process here instead of panicking inside a request
@@ -47,66 +148,6 @@ async fn main() -> Result<(), std::io::Error> {
 
     // Wait for ClamAV
     clamav::init().await;
-
-    // Configure API schema
-    #[derive(OpenApi)]
-    #[openapi(
-        modifiers(&SecurityAddon),
-        paths(
-            api::root,
-            api::upload_file,
-            api::fetch_preview,
-            api::fetch_file,
-            upload::create_upload,
-            upload::upload_part,
-            upload::get_upload_session,
-            upload::complete_upload,
-            upload::abort_upload,
-            e2ee::upload_blob,
-            e2ee::fetch_blob,
-            e2ee::delete_blob,
-            protected_blobs::upload_protected_blob,
-            protected_blobs::fetch_protected_blob
-        ),
-        components(
-            schemas(
-                revolt_result::Error,
-                revolt_result::ErrorType,
-                api::RootResponse,
-                api::Tag,
-                api::UploadPayload,
-                api::UploadResponse,
-                upload::CreateUploadPayload,
-                upload::CreateUploadResponse,
-                upload::UploadSessionStatus,
-                e2ee::BlobUploadPayload,
-                e2ee::BlobUploadResponse,
-                protected_blobs::ProtectedBlobUploadPayload,
-                protected_blobs::ProtectedBlobUploadResponse
-            )
-        ),
-        tags(
-            // (name = "Files", description = "File uploads API")
-        )
-    )]
-    struct ApiDoc;
-
-    struct SecurityAddon;
-
-    impl Modify for SecurityAddon {
-        fn modify(&self, openapi: &mut utoipa::openapi::OpenApi) {
-            if let Some(components) = openapi.components.as_mut() {
-                components.add_security_scheme(
-                    "bot_token",
-                    SecurityScheme::ApiKey(ApiKey::Header(ApiKeyValue::new("X-Bot-Token"))),
-                );
-                components.add_security_scheme(
-                    "session_token",
-                    SecurityScheme::ApiKey(ApiKey::Header(ApiKeyValue::new("X-Session-Token"))),
-                );
-            }
-        }
-    }
 
     // Connect to the database
     let db = DatabaseInfo::Auto.connect().await.unwrap();
@@ -587,8 +628,10 @@ async fn guard_file_keys(db: &Database, keyring: &FileKeyring) {
 #[cfg(test)]
 mod tests {
     use std::collections::{BTreeSet, HashMap};
+    use std::sync::{Arc, Mutex};
 
     use base64::{prelude::BASE64_STANDARD, Engine};
+    use revolt_config::E2eeAttachmentFeatures;
     use revolt_database::mongodb::bson::{doc, Bson};
     use revolt_files::FileKeyring;
 
@@ -741,5 +784,143 @@ mod tests {
         assert_eq!(capped_exclusion(at_cap).map(|ids| ids.len()), Some(10_000));
         let over_cap = vec![Bson::Null; MAX_QUARANTINE_EXCLUSION + 1];
         assert!(capped_exclusion(over_cap).is_none());
+    }
+
+    /// Every chunked route is in the published schema, with its methods
+    #[test]
+    fn openapi_lists_chunked_routes() {
+        use utoipa::openapi::PathItemType::{Delete, Get, Post, Put};
+        use utoipa::OpenApi;
+
+        let doc = super::ApiDoc::openapi();
+        for (path, methods) in [
+            ("/e2ee/upload/create", &[Post][..]),
+            ("/e2ee/upload/limits", &[Get]),
+            ("/e2ee/upload/{session_id}", &[Get, Delete]),
+            ("/e2ee/upload/{session_id}/part/{part_number}", &[Put]),
+            ("/e2ee/upload/{session_id}/complete", &[Post]),
+            ("/protected/{channel_id}/uploads", &[Post]),
+            (
+                "/protected/{channel_id}/uploads/{session_id}",
+                &[Get, Delete],
+            ),
+            (
+                "/protected/{channel_id}/uploads/{session_id}/part/{part_number}",
+                &[Put],
+            ),
+            (
+                "/protected/{channel_id}/uploads/{session_id}/complete",
+                &[Post],
+            ),
+            ("/e2ee/{blob_id}", &[Get, Delete]),
+        ] {
+            let item = doc
+                .paths
+                .paths
+                .get(path)
+                .unwrap_or_else(|| panic!("{path} is not in the schema"));
+            for method in methods {
+                assert!(item.operations.contains_key(method), "{path} is missing a method");
+            }
+            assert_eq!(item.operations.len(), methods.len(), "{path}");
+        }
+
+        let schemas = &doc.components.as_ref().expect("components").schemas;
+        for name in [
+            "E2eeCreateUploadPayload",
+            "E2eeRecipient",
+            "E2eeUploadSessionStatus",
+            "E2eeUploadLimits",
+            "ProtectedCreateUploadPayload",
+            "ProtectedUploadSessionStatus",
+            "CreateUploadResponse",
+            "BlobUploadResponse",
+        ] {
+            assert!(schemas.contains_key(name), "{name} is not in the schema");
+        }
+    }
+
+    /// Log lines written while `report` runs, and what it captured
+    fn logged(block: &E2eeAttachmentFeatures) -> (String, Vec<String>) {
+        #[derive(Clone, Default)]
+        struct Buffer(Arc<Mutex<Vec<u8>>>);
+
+        impl std::io::Write for Buffer {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(bytes);
+                Ok(bytes.len())
+            }
+
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let buffer = Buffer::default();
+        let writer = buffer.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(move || writer.clone())
+            .with_ansi(false)
+            .with_max_level(tracing::Level::TRACE)
+            .finish();
+
+        let mut captured = Vec::new();
+        tracing::subscriber::with_default(subscriber, || {
+            super::report_e2ee_attachments_block(block, |report| captured.push(report.to_string()));
+        });
+
+        let log = String::from_utf8(buffer.0.lock().unwrap().clone()).unwrap();
+        (log, captured)
+    }
+
+    /// A bad `[features.e2ee_attachments]` block is an ERROR naming the key,
+    /// captured for Sentry; a valid one is an INFO line and no capture
+    #[test]
+    fn autumn_logs_error_when_block_faulty() {
+        // A value of the wrong type: loads, reads off, names its key
+        let unreadable: E2eeAttachmentFeatures =
+            serde_json::from_value(serde_json::json!({ "enabled": "maybe" })).unwrap();
+        assert!(unreadable.has_faults() && !unreadable.is_enabled());
+
+        // A value that breaks a rule
+        let mut broken = E2eeAttachmentFeatures::default();
+        broken.enabled = true;
+        broken.default_budget_bytes = 1;
+        assert!(broken.has_faults() && !broken.is_enabled());
+
+        for (block, key) in [
+            (&unreadable, "features.e2ee_attachments.enabled"),
+            (&broken, "features.e2ee_attachments.default_budget_bytes"),
+        ] {
+            let (log, captured) = logged(block);
+            let line = log
+                .lines()
+                .find(|line| line.contains("e2ee_attachments:"))
+                .unwrap_or_else(|| panic!("no report line in {log:?}"));
+            assert!(line.contains("ERROR"), "{line}");
+            assert!(line.contains("FEATURE OFF"), "{line}");
+            assert!(line.contains(key), "{line}");
+            assert_eq!(captured, vec![block.startup_report()]);
+            assert!(captured[0].contains("FEATURE OFF") && captured[0].contains(key));
+        }
+
+        // Valid, off and on: INFO, nothing captured
+        let mut on = E2eeAttachmentFeatures::default();
+        on.enabled = true;
+        on.developer_user_ids = vec!["01DDDDDDDDDDDDDDDDDDDDDDDD".to_string()];
+        for block in [E2eeAttachmentFeatures::default(), on] {
+            assert!(!block.has_faults());
+            let (log, captured) = logged(&block);
+            let line = log
+                .lines()
+                .find(|line| line.contains("e2ee_attachments:"))
+                .unwrap_or_else(|| panic!("no report line in {log:?}"));
+            assert!(line.contains("INFO"), "{line}");
+            assert!(
+                !line.contains("ERROR") && !line.contains("FEATURE OFF"),
+                "{line}"
+            );
+            assert!(captured.is_empty(), "{captured:?}");
+        }
     }
 }

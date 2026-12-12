@@ -115,6 +115,37 @@ pub async fn router() -> Router<AppState> {
                 .delete(crate::e2ee::delete_blob)
                 .options(options),
         )
+        // Chunked E2EE DM uploads. The literal `upload` segment wins over
+        // `/e2ee/:blob_id`, and `create` and `limits` over `:session_id`
+        // (session ids are ULIDs, never either word).
+        .route(
+            "/e2ee/upload/create",
+            post(crate::e2ee_upload::create_e2ee_upload)
+                .options(options)
+                .layer(DefaultBodyLimit::max(
+                    crate::upload::SESSION_CREATE_BODY_LIMIT,
+                )),
+        )
+        .route(
+            "/e2ee/upload/limits",
+            get(crate::e2ee_upload::e2ee_upload_limits).options(options),
+        )
+        .route(
+            "/e2ee/upload/:session_id",
+            get(crate::e2ee_upload::get_e2ee_upload)
+                .delete(crate::e2ee_upload::abort_e2ee_upload)
+                .options(options),
+        )
+        .route(
+            "/e2ee/upload/:session_id/part/:part_number",
+            axum::routing::put(crate::e2ee_upload::upload_e2ee_part)
+                .options(options)
+                .layer(DefaultBodyLimit::max(crate::upload::PART_BODY_LIMIT)),
+        )
+        .route(
+            "/e2ee/upload/:session_id/complete",
+            post(crate::e2ee_upload::complete_e2ee_upload).options(options),
+        )
         // Protected channel blobs: the literal `protected` and `blobs`
         // segments win over the tag routes below. The upload carries its own
         // body limit, one blob plus multipart slack.
@@ -129,6 +160,31 @@ pub async fn router() -> Router<AppState> {
         .route(
             "/protected/:channel_id/blobs/:blob_id",
             get(crate::protected_blobs::fetch_protected_blob),
+        )
+        // Chunked protected channel uploads (lane E's handlers)
+        .route(
+            "/protected/:channel_id/uploads",
+            post(crate::protected_upload::create_protected_upload)
+                .options(options)
+                .layer(DefaultBodyLimit::max(
+                    crate::upload::SESSION_CREATE_BODY_LIMIT,
+                )),
+        )
+        .route(
+            "/protected/:channel_id/uploads/:session_id",
+            get(crate::protected_upload::get_protected_upload)
+                .delete(crate::protected_upload::abort_protected_upload)
+                .options(options),
+        )
+        .route(
+            "/protected/:channel_id/uploads/:session_id/part/:part_number",
+            axum::routing::put(crate::protected_upload::upload_protected_part)
+                .options(options)
+                .layer(DefaultBodyLimit::max(crate::upload::PART_BODY_LIMIT)),
+        )
+        .route(
+            "/protected/:channel_id/uploads/:session_id/complete",
+            post(crate::protected_upload::complete_protected_upload).options(options),
         )
         // Take It Down evidence, reviewers only; static segments win over
         // the tag routes below

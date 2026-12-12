@@ -24,25 +24,29 @@ use base64::{prelude::BASE64_STANDARD, Engine};
 use revolt_config::{config, report_internal_error};
 use revolt_database::{
     iso8601_timestamp::{Duration, Timestamp},
-    Database, FileHash, Metadata, UploadPartRecord, UploadSession, UploadSessionState, User,
-    UPLOAD_PART_CLAIM_TTL_MINUTES,
+    Database, FileHash, Metadata, UploadPartRecord, UploadSession, UploadSessionKind,
+    UploadSessionState, User, UPLOAD_PART_CLAIM_TTL_MINUTES,
 };
-use revolt_result::{create_error, Result};
+use revolt_result::{create_error, ErrorType, Result};
 use serde::{Deserialize, Serialize};
 use sha2::Digest;
 use utoipa::ToSchema;
 
 use crate::api::{upload_blocked, Tag, UploadResponse};
 
-/// Per-user cap on concurrently open (`Pending`/`Completing`) sessions — a
-/// resource guard against parking unbounded un-completed parts in S3
-const MAX_ACTIVE_SESSIONS_PER_USER: u64 = 5;
+/// Per-user cap on concurrently open (`Pending`/`Completing`) sessions of
+/// every kind — a resource guard against parking unbounded un-completed
+/// parts in S3
+pub(crate) const MAX_ACTIVE_SESSIONS_PER_USER: u64 = 5;
 
 /// Bytes of part 1 kept for the magic-byte mime sniff at `complete`
 const HEAD_SNIFF_SIZE: usize = 8 * 1024;
 
 /// Slack over the chunk size for the part route's body limit
 pub const PART_BODY_LIMIT: usize = revolt_files::CHUNK_SIZE + 64 * 1024;
+
+/// Body limit of every session `create` route: a JSON payload, never a file
+pub const SESSION_CREATE_BODY_LIMIT: usize = 64 * 1024;
 
 /// Request body for `create`
 #[derive(Deserialize, Debug, ToSchema)]
@@ -95,15 +99,67 @@ fn assert_attachments_tag(tag: &Tag) -> Result<()> {
     }
 }
 
-/// Fetch a session and check the caller owns it. NotFound for both a missing
-/// row and someone else's row — existence of other users' sessions is not
-/// disclosed.
+/// Fetch a plaintext session and check the caller owns it. NotFound for a
+/// missing row, someone else's row and a session of another kind alike —
+/// existence of other users' sessions is not disclosed, and an E2EE or
+/// protected session is never driven through the plaintext machinery
+/// (I9: it would seal ciphertext under a server key and mint a `File`).
 async fn fetch_owned_session(db: &Database, id: &str, user: &User) -> Result<UploadSession> {
     let session = db.fetch_upload_session(id).await?;
-    if session.uploader_id != user.id {
+    if session.uploader_id != user.id || session.kind != UploadSessionKind::Attachment {
         return Err(create_error!(NotFound));
     }
     Ok(session)
+}
+
+/// Fetch a session the caller's DEVICE owns: its uploader, created from the
+/// device bound to this session. NotFound for every miss, including the
+/// owner's other devices (F14) and any `Attachment` session. The caller
+/// asserts the kind it serves.
+pub(crate) async fn fetch_device_owned_session(
+    db: &Database,
+    id: &str,
+    user_id: &str,
+    device_id: &str,
+) -> Result<UploadSession> {
+    let session = db.fetch_upload_session(id).await?;
+    if !session.is_owned_by_device(user_id, device_id) {
+        return Err(create_error!(NotFound));
+    }
+    Ok(session)
+}
+
+/// M4: whether a part or a fresh complete may still start, i.e. `now` is
+/// at least `budget_secs` before the session expires. A `Completing`
+/// re-entry is not subject to it.
+pub(crate) fn complete_budget_open(
+    session: &UploadSession,
+    now: Timestamp,
+    budget_secs: u32,
+) -> bool {
+    match session
+        .expires_at
+        .checked_sub(Duration::seconds(i64::from(budget_secs)))
+    {
+        Some(deadline) => now <= deadline,
+        None => false,
+    }
+}
+
+/// Assemble a session's multipart upload in place, unless an earlier
+/// attempt already did (a crash between the S3 complete and the DB writes):
+/// a completed MPU is never driven again
+pub(crate) async fn assemble_once(session: &UploadSession) -> Result<()> {
+    if !revolt_files::object_exists_in_s3(&session.bucket_id, &session.path).await? {
+        revolt_files::complete_multipart_in_s3(
+            &session.bucket_id,
+            &session.path,
+            &session.s3_upload_id,
+            &session.completed_part_list(),
+        )
+        .await?;
+    }
+    Ok(())
 }
 
 /// Begin a chunked upload
@@ -239,6 +295,64 @@ pub async fn upload_part(
         return Err(create_error!(UploadSessionConflict));
     }
 
+    put_part(&db, &session, part_number, &body, PartStore::Sealed).await
+}
+
+/// Store one part of an E2EE-kind session (DM or protected channel) RAW:
+/// the body is a byte slice of the client's ciphertext and is never sealed,
+/// sniffed or kept (no head is recorded). Idempotent for identical bytes;
+/// different bytes for a recorded part are a 409 (I7). A session aborted
+/// underneath the PUT, by the owner or the sweep, answers 404 like any
+/// other aborted session.
+///
+/// The caller has found the session by owner, device and kind, and applied
+/// its own gates (flag, M4, tier); this checks the state again.
+pub(crate) async fn store_raw_part(
+    db: &Database,
+    session: &UploadSession,
+    part_number: i32,
+    body: &Bytes,
+) -> Result<()> {
+    // Never store a plaintext session's bytes unsealed
+    if session.kind == UploadSessionKind::Attachment {
+        return Err(create_error!(InternalError));
+    }
+
+    match session.state {
+        UploadSessionState::Pending => {}
+        UploadSessionState::Aborted => return Err(create_error!(NotFound)),
+        _ => return Err(create_error!(UploadSessionConflict)),
+    }
+
+    put_part(db, session, part_number, body, PartStore::Raw).await
+}
+
+/// How a part's bytes reach the store
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PartStore {
+    /// Plaintext, sealed under the session's frozen server key
+    Sealed,
+    /// Client ciphertext, stored exactly as sent
+    Raw,
+}
+
+/// Whether the session went away under a PUT: aborted, or already reaped
+async fn aborted_underneath(db: &Database, id: &str) -> bool {
+    match db.fetch_upload_session(id).await {
+        Ok(session) => session.state == UploadSessionState::Aborted,
+        Err(error) => matches!(error.error_type, ErrorType::NotFound),
+    }
+}
+
+/// The part mechanics both stores share: the size rule, the hash rule for
+/// a recorded part, the per-index claim, then the store and the record
+async fn put_part(
+    db: &Database,
+    session: &UploadSession,
+    part_number: i32,
+    body: &Bytes,
+    store: PartStore,
+) -> Result<()> {
     let Some(expected_size) = session.expected_part_size(part_number) else {
         return Err(create_error!(InvalidOperation));
     };
@@ -248,15 +362,15 @@ pub async fn upload_part(
 
     let sha256 = {
         let mut hasher = sha2::Sha256::new();
-        hasher.update(&body);
+        hasher.update(body);
         format!("{:02x}", hasher.finalize())
     };
 
     let part_key = UploadSession::part_key(part_number);
 
     // Fast path for retries of an already-recorded part: identical bytes are
-    // success (deterministic encryption produced the identical S3 part);
-    // divergent bytes are nonce reuse and can NEVER be accepted
+    // success (the identical S3 part is already there); divergent bytes are
+    // nonce reuse and can NEVER be accepted
     if let Some(recorded) = session.parts.get(&part_key) {
         return if recorded.sha256 == sha256 {
             Ok(())
@@ -270,21 +384,25 @@ pub async fn upload_part(
     let now = Timestamp::now_utc();
     let claimed = db
         .try_claim_upload_part(
-            &session_id,
+            &session.id,
             &part_key,
             now,
             now - Duration::minutes(UPLOAD_PART_CLAIM_TTL_MINUTES),
         )
         .await?;
-    let Some(session) = claimed else {
+    let Some(claimed) = claimed else {
+        // An E2EE client reads 404 as "start over", 409 as "retry"
+        if store == PartStore::Raw && aborted_underneath(db, &session.id).await {
+            return Err(create_error!(NotFound));
+        }
         return Err(create_error!(UploadSessionConflict));
     };
 
     // Re-check the record under the claim (a racing PUT may have recorded
     // between our fetch and the claim)
-    if let Some(recorded) = session.parts.get(&part_key) {
+    if let Some(recorded) = claimed.parts.get(&part_key) {
         let identical = recorded.sha256 == sha256;
-        db.release_upload_part_claim(&session_id, &part_key).await?;
+        db.release_upload_part_claim(&claimed.id, &part_key).await?;
         return if identical {
             Ok(())
         } else {
@@ -292,22 +410,75 @@ pub async fn upload_part(
         };
     }
 
-    let keyring = revolt_files::FileKeyring::global().await;
-    let result = store_part(
-        &db,
-        &session,
-        part_number,
-        &part_key,
-        &sha256,
-        &body,
-        &keyring,
-    )
-    .await;
-    if result.is_err() {
+    let result = match store {
+        PartStore::Sealed => {
+            let keyring = revolt_files::FileKeyring::global().await;
+            store_part(
+                db,
+                &claimed,
+                part_number,
+                &part_key,
+                &sha256,
+                body,
+                &keyring,
+            )
+            .await
+        }
+        PartStore::Raw => store_raw(db, &claimed, part_number, &part_key, &sha256, body).await,
+    };
+
+    if let Err(error) = result {
         // Best-effort: a leaked claim ages out via the TTL anyway
-        let _ = db.release_upload_part_claim(&session_id, &part_key).await;
+        let _ = db.release_upload_part_claim(&claimed.id, &part_key).await;
+
+        // An abort that raced this PUT dropped the multipart upload, so the
+        // store answered NoSuchUpload (contract §7): that is the abort's 404
+        if store == PartStore::Raw && aborted_underneath(db, &claimed.id).await {
+            return Err(create_error!(NotFound));
+        }
+        return Err(error);
     }
-    result
+
+    Ok(())
+}
+
+/// Store one claimed raw part and record it
+async fn store_raw(
+    db: &Database,
+    session: &UploadSession,
+    part_number: i32,
+    part_key: &str,
+    sha256: &str,
+    body: &Bytes,
+) -> Result<()> {
+    let etag = revolt_files::upload_part_to_s3(
+        &session.bucket_id,
+        &session.path,
+        &session.s3_upload_id,
+        part_number,
+        body.to_vec(),
+    )
+    .await?;
+
+    let recorded = db
+        .record_upload_part(
+            &session.id,
+            part_key,
+            &UploadPartRecord {
+                size: body.len() as i64,
+                etag,
+                sha256: sha256.to_owned(),
+            },
+            None,
+        )
+        .await?;
+
+    // The session left `Pending` while we were writing to S3
+    if !recorded {
+        return Err(create_error!(UploadSessionConflict));
+    }
+
+    Ok(())
 }
 
 /// Encrypt, store to S3 and record one claimed part
@@ -564,15 +735,7 @@ async fn resolve_completing(
 
     // Assemble in S3 unless a previous attempt already did (crash between
     // S3-complete and the DB writes) — never re-drive a completed MPU
-    if !revolt_files::object_exists_in_s3(&session.bucket_id, &session.path).await? {
-        revolt_files::complete_multipart_in_s3(
-            &session.bucket_id,
-            &session.path,
-            &session.s3_upload_id,
-            &session.completed_part_list(),
-        )
-        .await?;
-    }
+    assemble_once(&session).await?;
 
     // Sniff the mime from part 1's magic bytes; opaque store, no pipeline
     let mime_type = sniff_mime(&session);

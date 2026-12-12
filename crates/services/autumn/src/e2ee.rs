@@ -12,19 +12,27 @@
 //! deleted once every declared recipient device has fetched it or given it
 //! up, or as soon as its uploader deletes it, with a size-tiered TTL backstop
 //! swept by crond (`prune_e2ee_blobs`).
+//!
+//! A chunked blob (phase 4, `e2ee_upload.rs`) is stored raw at its own path
+//! and fetched in strict ranges. A GET never marks it (F13): a recipient
+//! releases it with DELETE once the whole ciphertext is verified.
 
 use axum::{
+    body::Body,
     extract::{Path, State},
-    http::{header, StatusCode},
+    http::{header, HeaderMap, StatusCode},
     response::{IntoResponse, Response},
     Json,
 };
 use axum_typed_multipart::{FieldData, TryFromMultipart, TypedMultipart};
-use revolt_config::config;
+use revolt_config::{config, report_internal_error};
 use revolt_database::{
     Database, E2EEBlob, E2EEBlobRecipient, Session, User, E2EE_MAX_BLOB_RECIPIENTS,
 };
-use revolt_files::{delete_from_s3, fetch_from_s3, upload_to_s3, FileKeyring};
+use revolt_files::{
+    delete_from_s3, fetch_from_s3, fetch_range_from_s3, fetch_stream_from_s3, object_exists_in_s3,
+    upload_to_s3, FileKeyring,
+};
 use revolt_permissions::{calculate_user_permissions, UserPermission};
 use revolt_result::{create_error, Result};
 use serde::{Deserialize, Serialize};
@@ -34,6 +42,8 @@ use tempfile::NamedTempFile;
 use utoipa::ToSchema;
 
 use revolt_database::util::permissions::DatabasePermissionQuery;
+
+use crate::protected_blobs::{blob_response, parse_blob_range, BlobRange};
 
 /// Maximum ciphertext size per blob: 90 MB of plaintext plus headroom for
 /// the streaming-AEAD header and per-chunk authentication tags.
@@ -55,6 +65,38 @@ pub const MAX_E2EE_BLOB_SIZE: usize = 91_000_000;
 
 /// Body limit for the upload route (multipart overhead on top of the blob)
 pub const E2EE_BLOB_BODY_LIMIT: usize = MAX_E2EE_BLOB_SIZE + 64 * 1024;
+
+/// The one-shot cap while `[features.e2ee_attachments]` is off: the AE2A
+/// length of 20 MiB, the largest DM file any client sends until the joint
+/// raise (OD-R5-8, audit M1)
+pub const E2EE_ONE_SHOT_CAP_OFF: usize =
+    revolt_config::ae2a_ciphertext_len(20 * 1024 * 1024) as usize;
+
+/// The one-shot route's ciphertext cap. It follows the chunked block, so a
+/// build that can prepare 90 MB never sends it before DMs light together
+/// (M1): `MAX_E2EE_BLOB_SIZE` when the block is on, 20 MiB of AE2A when it
+/// is off or invalid. The body limit stays at `MAX_E2EE_BLOB_SIZE`.
+pub(crate) fn e2ee_one_shot_cap(enabled: bool) -> usize {
+    if enabled {
+        MAX_E2EE_BLOB_SIZE
+    } else {
+        E2EE_ONE_SHOT_CAP_OFF
+    }
+}
+
+/// The one-shot size rule: not empty, and no more than the cap
+fn check_one_shot_size(len: usize, enabled: bool) -> Result<()> {
+    if len == 0 {
+        return Err(create_error!(FileTooSmall));
+    }
+
+    let cap = e2ee_one_shot_cap(enabled);
+    if len > cap {
+        return Err(create_error!(FileTooLarge { max: cap }));
+    }
+
+    Ok(())
+}
 
 /// A recipient device declared at upload
 #[derive(Deserialize, Debug)]
@@ -79,7 +121,7 @@ pub struct BlobUploadPayload {
 #[derive(Serialize, Debug, ToSchema)]
 pub struct BlobUploadResponse {
     /// Blob id to embed (with key + digest) inside the message envelope
-    id: String,
+    pub id: String,
 }
 
 /// Resolve the caller's device-bound E2EE device id: the device whose
@@ -87,7 +129,11 @@ pub struct BlobUploadResponse {
 /// tokens have no bound device and are refused). This is the same binding
 /// rule as `E2EEIdentity::require_device_bound_session`, but it returns the
 /// device id because blob fetch tracking is per recipient device.
-async fn require_bound_device_id(db: &Database, user: &User, session: &Session) -> Result<String> {
+pub(crate) async fn require_bound_device_id(
+    db: &Database,
+    user: &User,
+    session: &Session,
+) -> Result<String> {
     for identity in db.fetch_e2ee_identities(&user.id).await? {
         if identity.last_session_id == session.id {
             return Ok(identity.device_id);
@@ -97,8 +143,7 @@ async fn require_bound_device_id(db: &Database, user: &User, session: &Session) 
     Err(create_error!(NotAuthenticated))
 }
 
-/// Parse + validate a declared recipient set: well-formed ids only, no
-/// duplicates, between 1 and the fan-out cap.
+/// Parse + validate a declared recipient set (see `validate_recipients`)
 fn parse_recipients(raw: &str) -> Result<Vec<BlobRecipient>> {
     let recipients: Vec<BlobRecipient> = serde_json::from_str(raw).map_err(|_| {
         create_error!(FailedValidation {
@@ -106,6 +151,14 @@ fn parse_recipients(raw: &str) -> Result<Vec<BlobRecipient>> {
         })
     })?;
 
+    validate_recipients(&recipients)?;
+    Ok(recipients)
+}
+
+/// Validate a declared recipient set: well-formed ids only, no duplicates,
+/// between 1 and the fan-out cap. The one-shot and the chunked DM uploads
+/// share it.
+pub(crate) fn validate_recipients(recipients: &[BlobRecipient]) -> Result<()> {
     if recipients.is_empty() || recipients.len() > E2EE_MAX_BLOB_RECIPIENTS {
         return Err(create_error!(FailedValidation {
             error: format!("between 1 and {E2EE_MAX_BLOB_RECIPIENTS} recipients per blob")
@@ -113,7 +166,7 @@ fn parse_recipients(raw: &str) -> Result<Vec<BlobRecipient>> {
     }
 
     let mut seen = HashSet::new();
-    for recipient in &recipients {
+    for recipient in recipients {
         if !revolt_database::is_valid_device_id(&recipient.device_id)
             || recipient.user_id.len() != 26
         {
@@ -129,12 +182,37 @@ fn parse_recipients(raw: &str) -> Result<Vec<BlobRecipient>> {
         }
     }
 
-    Ok(recipients)
+    Ok(())
+}
+
+/// Every distinct recipient user other than the caller must be DM-eligible
+/// (mirrors the envelope relay: a blocked sender can neither deliver nor
+/// probe); the caller's own devices are always permitted
+pub(crate) async fn require_recipients_sendable<'a>(
+    db: &Database,
+    user: &User,
+    recipient_user_ids: impl IntoIterator<Item = &'a str>,
+) -> Result<()> {
+    let others: HashSet<&str> = recipient_user_ids
+        .into_iter()
+        .filter(|id| *id != user.id.as_str())
+        .collect();
+
+    for recipient_id in others {
+        let recipient = db.fetch_user(recipient_id).await?;
+
+        let mut query = DatabasePermissionQuery::new(db, user).user(&recipient);
+        calculate_user_permissions(&mut query)
+            .await
+            .throw_if_lacking_user_permission(UserPermission::SendMessage)?;
+    }
+
+    Ok(())
 }
 
 /// All blob routes sit behind the operator feature flag (parity with the
 /// delta E2EE routes)
-async fn require_e2ee_enabled() -> Result<()> {
+pub(crate) async fn require_e2ee_enabled() -> Result<()> {
     if !config().await.features.e2ee_enabled {
         return Err(create_error!(FeatureDisabled {
             feature: "e2ee".to_string()
@@ -168,49 +246,50 @@ pub async fn upload_blob(
         recipients,
     }): TypedMultipart<BlobUploadPayload>,
 ) -> Result<Json<BlobUploadResponse>> {
+    let enabled = crate::e2ee_upload::e2ee_attachments().await.is_enabled();
+    store_one_shot(&db, user, &session, &recipients, enabled, move || {
+        let mut buf = Vec::<u8>::new();
+        file.contents
+            .read_to_end(&mut buf)
+            .map_err(|_| create_error!(InternalError))?;
+        Ok(buf)
+    })
+    .await
+    .map(Json)
+}
+
+/// The one-shot upload behind its multipart extractor. `read` yields the
+/// ciphertext once every caller check has passed; `enabled` is the chunked
+/// block's state, which picks the size cap.
+async fn store_one_shot(
+    db: &Database,
+    user: User,
+    session: &Session,
+    recipients: &str,
+    enabled: bool,
+    read: impl FnOnce() -> Result<Vec<u8>>,
+) -> Result<BlobUploadResponse> {
     require_e2ee_enabled().await?;
 
     if user.bot.is_some() {
         return Err(create_error!(IsBot));
     }
 
-    let uploader_device_id = require_bound_device_id(&db, &user, &session).await?;
+    let uploader_device_id = require_bound_device_id(db, &user, session).await?;
 
-    let recipients = parse_recipients(&recipients)?;
-
-    // Every distinct recipient user must be DM-eligible (mirrors the
-    // envelope relay: a blocked sender can neither deliver nor probe);
-    // the sender's own devices are always permitted
-    let recipient_user_ids: HashSet<&String> = recipients
-        .iter()
-        .map(|recipient| &recipient.user_id)
-        .filter(|id| **id != user.id)
-        .collect();
-
-    for recipient_id in recipient_user_ids {
-        let recipient = db.fetch_user(recipient_id).await?;
-
-        let mut query = DatabasePermissionQuery::new(&db, &user).user(&recipient);
-        calculate_user_permissions(&mut query)
-            .await
-            .throw_if_lacking_user_permission(UserPermission::SendMessage)?;
-    }
+    let recipients = parse_recipients(recipients)?;
+    require_recipients_sendable(
+        db,
+        &user,
+        recipients
+            .iter()
+            .map(|recipient| recipient.user_id.as_str()),
+    )
+    .await?;
 
     // Read the ciphertext; size caps are the ONLY content inspection
-    let mut buf = Vec::<u8>::new();
-    file.contents
-        .read_to_end(&mut buf)
-        .map_err(|_| create_error!(InternalError))?;
-
-    if buf.is_empty() {
-        return Err(create_error!(FileTooSmall));
-    }
-
-    if buf.len() > MAX_E2EE_BLOB_SIZE {
-        return Err(create_error!(FileTooLarge {
-            max: MAX_E2EE_BLOB_SIZE
-        }));
-    }
+    let buf = read()?;
+    check_one_shot_size(buf.len(), enabled)?;
 
     let id = ulid::Ulid::new().to_string();
     let bucket_id = config().await.files.s3.default_bucket;
@@ -258,7 +337,7 @@ pub async fn upload_blob(
     })
     .await?;
 
-    Ok(Json(BlobUploadResponse { id }))
+    Ok(BlobUploadResponse { id })
 }
 
 /// Remove a blob's S3 object, then its record; returns whether both are gone.
@@ -267,7 +346,8 @@ pub async fn upload_blob(
 /// object would be orphaned with nothing left to point the TTL sweep at it.
 /// On S3 failure the record stays and the sweep retries both.
 async fn remove_blob(db: &Database, blob: &E2EEBlob) -> Result<bool> {
-    match delete_from_s3(&blob.bucket_id, &E2EEBlob::s3_path(&blob.id)).await {
+    // The row's own path: a chunked blob does not live at the legacy key
+    match delete_from_s3(&blob.bucket_id, &blob.object_path()).await {
         Ok(()) => {
             db.delete_e2ee_blob(&blob.id).await?;
             Ok(true)
@@ -309,11 +389,17 @@ async fn mark_fetched(
 /// fetched it. A missing/expired blob is a 404 — clients surface it as
 /// "attachment expired before delivery" (honesty about loss), never a
 /// silent gap.
+///
+/// A chunked blob is served raw, whole (200) or as one strict `bytes=`
+/// range (206; anything else is a 416), and a GET never marks it: the
+/// recipient releases it with DELETE once the whole ciphertext verified.
 #[utoipa::path(
     get,
     path = "/e2ee/{blob_id}",
     responses(
-        (status = 200, description = "Blob ciphertext", body = Vec<u8>)
+        (status = 200, description = "Blob ciphertext", body = Vec<u8>),
+        (status = 206, description = "A range of a chunked blob", body = Vec<u8>),
+        (status = 416, description = "Range not satisfiable (chunked blobs)")
     ),
     params(
         ("blob_id" = String, Path, description = "Blob identifier")
@@ -325,6 +411,7 @@ pub async fn fetch_blob(
     user: User,
     session: Session,
     Path(blob_id): Path<String>,
+    headers: HeaderMap,
 ) -> Result<Response> {
     require_e2ee_enabled().await?;
 
@@ -338,12 +425,21 @@ pub async fn fetch_blob(
         return Err(create_error!(NotFound));
     }
 
+    // F13: a chunked GET never marks. A recipient pulls it over many ranged
+    // requests and may resume; only its DELETE says it is done.
+    if blob.chunked {
+        let range = headers
+            .get(header::RANGE)
+            .map(|value| value.to_str().unwrap_or(""));
+        return serve_chunked(&blob, range).await;
+    }
+
     // No shared in-memory cache for blobs: each is fetched approximately
     // once per device and deleted afterwards; caching ciphertext would only
     // extend its lifetime in RAM
     let data = fetch_from_s3(
         &blob.bucket_id,
-        &E2EEBlob::s3_path(&blob.id),
+        &blob.object_path(),
         &blob.iv,
         blob.key_id.as_deref(),
     )
@@ -363,6 +459,51 @@ pub async fn fetch_blob(
         data,
     )
         .into_response())
+}
+
+/// Serve a chunked blob: raw at the row's path, whole or as one strict
+/// range, streamed and never buffered. It marks nothing (F13).
+async fn serve_chunked(blob: &E2EEBlob, range: Option<&str>) -> Result<Response> {
+    let size = u64::try_from(blob.size)
+        .ok()
+        .filter(|size| *size > 0)
+        .ok_or_else(|| create_error!(InternalError))?;
+
+    let (status, start, end) = match parse_blob_range(range, size) {
+        BlobRange::Full => (StatusCode::OK, 0, size - 1),
+        BlobRange::Partial(start, end) => (StatusCode::PARTIAL_CONTENT, start, end),
+        BlobRange::Unsatisfiable => {
+            return report_internal_error!(blob_response()
+                .status(StatusCode::RANGE_NOT_SATISFIABLE)
+                .header(header::CONTENT_RANGE, format!("bytes */{size}"))
+                .body(Body::empty()));
+        }
+    };
+    let length = end - start + 1;
+
+    let mut builder = blob_response()
+        .status(status)
+        .header(header::CONTENT_LENGTH, length);
+    if status == StatusCode::PARTIAL_CONTENT {
+        builder = builder.header(header::CONTENT_RANGE, format!("bytes {start}-{end}/{size}"));
+    }
+
+    // A row without its object is a miss like any other
+    let path = blob.object_path();
+    if !object_exists_in_s3(&blob.bucket_id, &path).await? {
+        return Err(create_error!(NotFound));
+    }
+    let object = if status == StatusCode::PARTIAL_CONTENT {
+        fetch_range_from_s3(&blob.bucket_id, &path, start, end).await?
+    } else {
+        fetch_stream_from_s3(&blob.bucket_id, &path).await?
+    };
+
+    let stream = futures::stream::unfold(object, |mut object| async move {
+        object.next().await.map(|chunk| (chunk, object))
+    });
+
+    report_internal_error!(builder.body(Body::from_stream(stream)))
 }
 
 /// What a delete call does to a blob, by who is calling
@@ -440,7 +581,7 @@ pub async fn delete_blob(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::{ratelimits::AutumnRatelimits, AppState};
     use axum::middleware::from_fn_with_state;
@@ -513,30 +654,33 @@ mod tests {
     }
 
     /// The scratch bucket autumn's S3-backed tests use; never the prod one
-    const TEST_BUCKET: &str = "autumn-upload-tests";
+    pub(crate) const TEST_BUCKET: &str = "autumn-upload-tests";
 
     /// A bucket nobody creates: every delete in it fails
     const MISSING_BUCKET: &str = "autumn-e2ee-no-such-bucket";
 
-    const ALICE: &str = "01AAAAAAAAAAAAAAAAAAAAAAAA";
-    const BOB: &str = "01BBBBBBBBBBBBBBBBBBBBBBBB";
-    const CAROL: &str = "01CCCCCCCCCCCCCCCCCCCCCCCC";
-    const MALLORY: &str = "01MMMMMMMMMMMMMMMMMMMMMMMM";
+    pub(crate) const ALICE: &str = "01AAAAAAAAAAAAAAAAAAAAAAAA";
+    pub(crate) const BOB: &str = "01BBBBBBBBBBBBBBBBBBBBBBBB";
+    pub(crate) const CAROL: &str = "01CCCCCCCCCCCCCCCCCCCCCCCC";
+    pub(crate) const MALLORY: &str = "01MMMMMMMMMMMMMMMMMMMMMMMM";
 
     const CIPHERTEXT: &[u8] = b"opaque ciphertext";
 
     /// Run a test body on the driver `TEST_DB` names, in a throwaway database
     /// dropped afterwards even if the body panics. `DatabaseInfo::Test`
     /// refuses to connect at all when `TEST_DB` is unset.
-    async fn with_db<F, Fut>(e2ee_enabled: bool, test: F)
+    pub(crate) async fn with_db<F, Fut>(e2ee_enabled: bool, test: F)
     where
         F: FnOnce(Database) -> Fut,
         Fut: Future<Output = ()> + Send + 'static,
     {
         // The config is built once per process, so this holds under nextest
-        // (one process per test); prove the override reached it
+        // (one process per test); prove the overrides reached it. Sessions
+        // take the default bucket, so it must be the scratch one.
         std::env::set_var("REVOLT__FEATURES__E2EE_ENABLED", e2ee_enabled.to_string());
+        std::env::set_var("REVOLT__FILES__S3__DEFAULT_BUCKET", TEST_BUCKET);
         assert_eq!(config().await.features.e2ee_enabled, e2ee_enabled);
+        assert_eq!(config().await.files.s3.default_bucket, TEST_BUCKET);
 
         let db = DatabaseInfo::Test(format!("revolt_test_{}", ulid::Ulid::new().0))
             .connect()
@@ -556,11 +700,11 @@ mod tests {
     }
 
     /// A device id in the shape the server accepts
-    fn device(n: u32) -> String {
+    pub(crate) fn device(n: u32) -> String {
         format!("{n:032x}")
     }
 
-    fn user(id: &str) -> User {
+    pub(crate) fn user(id: &str) -> User {
         User {
             id: id.to_string(),
             username: id.to_string(),
@@ -569,7 +713,7 @@ mod tests {
         }
     }
 
-    fn session(user_id: &str, id: &str) -> Session {
+    pub(crate) fn session(user_id: &str, id: &str) -> Session {
         Session {
             id: id.to_string(),
             user_id: user_id.to_string(),
@@ -583,7 +727,7 @@ mod tests {
     }
 
     /// A signed-in device: an identity bound to its own session
-    async fn sign_in(db: &Database, user_id: &str, device_id: &str) -> (User, Session) {
+    pub(crate) async fn sign_in(db: &Database, user_id: &str, device_id: &str) -> (User, Session) {
         let session = session(user_id, &format!("{user_id}-{device_id}"));
         let now = Timestamp::now_utc();
 
@@ -630,12 +774,59 @@ mod tests {
         }
     }
 
-    /// A blob uploaded by Alice's device 1: the S3 object, then the record
-    async fn stored_blob(db: &Database, recipients: &[(&str, u32)]) -> E2EEBlob {
+    /// Create the scratch bucket on the dev store if it is not there yet
+    pub(crate) async fn ensure_bucket() {
         use revolt_files::{EncryptionKey, FileStorageRepository, S3Storage};
         let storage = S3Storage::from_config(EncryptionKey::from_config().await).await;
         // Already-exists is fine
         let _ = storage.create_bucket(TEST_BUCKET).await;
+    }
+
+    /// Deterministic bytes that no two seeds share
+    pub(crate) fn pseudo_random(len: usize, seed: u64) -> Vec<u8> {
+        let mut state = seed | 1;
+        (0..len)
+            .map(|_| {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                state as u8
+            })
+            .collect()
+    }
+
+    /// Put `bytes` at `path` in the scratch bucket RAW, the way a chunked
+    /// upload's assembly leaves them: a one-part multipart upload, so no
+    /// server key touches them
+    pub(crate) async fn put_raw_object(path: &str, bytes: &[u8]) {
+        ensure_bucket().await;
+        let upload_id = revolt_files::create_multipart_in_s3(TEST_BUCKET, path)
+            .await
+            .unwrap();
+        let etag =
+            revolt_files::upload_part_to_s3(TEST_BUCKET, path, &upload_id, 1, bytes.to_vec())
+                .await
+                .unwrap();
+        revolt_files::complete_multipart_in_s3(TEST_BUCKET, path, &upload_id, &[(1, etag)])
+            .await
+            .unwrap();
+        assert!(object_exists_in_s3(TEST_BUCKET, path).await.unwrap());
+    }
+
+    /// A chunked blob of Alice's device 1, raw at `e2ee_chunked/{id}`
+    async fn chunked_blob(db: &Database, bytes: &[u8], recipients: &[(&str, u32)]) -> E2EEBlob {
+        let mut blob = blob(TEST_BUCKET, recipients);
+        blob.size = bytes.len() as i64;
+        blob.path = Some(format!("e2ee_chunked/{}", blob.id));
+        blob.chunked = true;
+        put_raw_object(&blob.object_path(), bytes).await;
+        db.insert_e2ee_blob(&blob).await.unwrap();
+        blob
+    }
+
+    /// A blob uploaded by Alice's device 1: the S3 object, then the record
+    pub(crate) async fn stored_blob(db: &Database, recipients: &[(&str, u32)]) -> E2EEBlob {
+        ensure_bucket().await;
 
         let mut blob = blob(TEST_BUCKET, recipients);
         let (iv, key_id) = upload_to_s3(TEST_BUCKET, &E2EEBlob::s3_path(&blob.id), CIPHERTEXT)
@@ -648,13 +839,14 @@ mod tests {
         blob
     }
 
-    async fn object_exists(blob: &E2EEBlob) -> bool {
-        object_exists_in_s3(&blob.bucket_id, &E2EEBlob::s3_path(&blob.id))
+    /// Whether the blob's object is in the store, at the row's own path
+    pub(crate) async fn object_exists(blob: &E2EEBlob) -> bool {
+        object_exists_in_s3(&blob.bucket_id, &blob.object_path())
             .await
             .unwrap()
     }
 
-    async fn delete(
+    pub(crate) async fn delete(
         db: &Database,
         (user, session): &(User, Session),
         blob_id: &str,
@@ -668,18 +860,33 @@ mod tests {
         .await
     }
 
-    async fn fetch(
+    /// The fetch route's response, with `range` as the `Range` header
+    pub(crate) async fn fetch_response(
         db: &Database,
         (user, session): &(User, Session),
         blob_id: &str,
-    ) -> Result<Vec<u8>> {
-        let response = fetch_blob(
+        range: Option<&str>,
+    ) -> Result<Response> {
+        let mut headers = HeaderMap::new();
+        if let Some(range) = range {
+            headers.insert(header::RANGE, range.parse().unwrap());
+        }
+        fetch_blob(
             State(db.clone()),
             user.clone(),
             session.clone(),
             Path(blob_id.to_string()),
+            headers,
         )
-        .await?;
+        .await
+    }
+
+    pub(crate) async fn fetch(
+        db: &Database,
+        caller: &(User, Session),
+        blob_id: &str,
+    ) -> Result<Vec<u8>> {
+        let response = fetch_response(db, caller, blob_id, None).await?;
         Ok(axum::body::to_bytes(response.into_body(), usize::MAX)
             .await
             .unwrap()
@@ -687,7 +894,7 @@ mod tests {
     }
 
     /// The devices a blob's record says are done with it
-    async fn fetched_by(db: &Database, blob: &E2EEBlob) -> Vec<(String, String)> {
+    pub(crate) async fn fetched_by(db: &Database, blob: &E2EEBlob) -> Vec<(String, String)> {
         db.fetch_e2ee_blob(&blob.id)
             .await
             .unwrap()
@@ -705,7 +912,7 @@ mod tests {
     }
 
     #[track_caller]
-    fn assert_not_found<T: std::fmt::Debug>(result: Result<T>) {
+    pub(crate) fn assert_not_found<T: std::fmt::Debug>(result: Result<T>) {
         match result {
             Err(error) if matches!(error.error_type, ErrorType::NotFound) => {}
             other => panic!("expected NotFound, got {other:?}"),
@@ -1031,6 +1238,287 @@ mod tests {
             assert_eq!(gone, absent);
 
             server.abort();
+        })
+        .await;
+    }
+
+    // -----------------------------------------------------------------
+    // Phase 4: the one-shot cap and chunked blobs
+    // -----------------------------------------------------------------
+
+    /// M1: the one-shot cap follows `[features.e2ee_attachments]`. Off, it
+    /// is the AE2A length of 20 MiB; on, the full one-shot size
+    #[tokio::test]
+    async fn m1_one_shot_cap_follows_enabled() {
+        assert_eq!(E2EE_ONE_SHOT_CAP_OFF, 20_971_852);
+        assert_eq!(MAX_E2EE_BLOB_SIZE, 91_000_000);
+        assert_eq!(e2ee_one_shot_cap(false), 20_971_852);
+        assert_eq!(e2ee_one_shot_cap(true), 91_000_000);
+        for enabled in [false, true] {
+            let cap = e2ee_one_shot_cap(enabled);
+            assert!(check_one_shot_size(1, enabled).is_ok());
+            assert!(check_one_shot_size(cap, enabled).is_ok());
+            assert!(matches!(
+                check_one_shot_size(cap + 1, enabled).unwrap_err().error_type,
+                ErrorType::FileTooLarge { max } if max == cap
+            ));
+            assert!(matches!(
+                check_one_shot_size(0, enabled).unwrap_err().error_type,
+                ErrorType::FileTooSmall
+            ));
+        }
+
+        with_db(true, |db| async move {
+            ensure_bucket().await;
+            let alice = sign_in(&db, ALICE, &device(1)).await;
+            let recipients = format!(r#"[{{"user_id":"{ALICE}","device_id":"{}"}}]"#, device(2));
+            let over_off = pseudo_random(E2EE_ONE_SHOT_CAP_OFF + 1, 11);
+            let upload = |enabled: bool, bytes: Vec<u8>| {
+                let (user, session) = alice.clone();
+                let db = db.clone();
+                let recipients = recipients.clone();
+                async move {
+                    store_one_shot(&db, user, &session, &recipients, enabled, move || Ok(bytes))
+                        .await
+                }
+            };
+
+            // Off: one byte over 20 MiB of AE2A is refused, nothing stored
+            let error = upload(false, over_off.clone()).await.unwrap_err();
+            assert!(
+                matches!(
+                    error.error_type,
+                    ErrorType::FileTooLarge { max: 20_971_852 }
+                ),
+                "{error:?}"
+            );
+
+            // On: the same bytes are a one-shot blob at the legacy key
+            let accepted = upload(true, over_off.clone()).await.unwrap();
+            let blob = db.fetch_e2ee_blob(&accepted.id).await.unwrap();
+            assert_eq!(blob.size, over_off.len() as i64);
+            assert!(!blob.chunked && blob.path.is_none());
+            assert!(object_exists(&blob).await);
+
+            // On: one byte over the full one-shot size is refused
+            let error = upload(true, vec![0u8; MAX_E2EE_BLOB_SIZE + 1])
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(
+                    error.error_type,
+                    ErrorType::FileTooLarge { max: 91_000_000 }
+                ),
+                "{error:?}"
+            );
+
+            assert_eq!(
+                delete(&db, &alice, &accepted.id).await.unwrap(),
+                StatusCode::NO_CONTENT
+            );
+            assert_gone(&db, &blob).await;
+        })
+        .await;
+    }
+
+    /// F13: a chunked blob survives any number of GETs, whole or ranged, by
+    /// its only recipient; the one-shot control is gone after one
+    #[tokio::test]
+    async fn chunked_get_never_marks() {
+        with_db(true, |db| async move {
+            let alice = sign_in(&db, ALICE, &device(1)).await;
+            let bob = sign_in(&db, BOB, &device(1)).await;
+            let bytes = pseudo_random(4096, 5);
+            let blob = chunked_blob(&db, &bytes, &[(BOB, 1)]).await;
+
+            for _ in 0..2 {
+                assert!(fetch(&db, &bob, &blob.id).await.unwrap() == bytes);
+                let ranged = fetch_response(&db, &bob, &blob.id, Some("bytes=0-99"))
+                    .await
+                    .unwrap();
+                assert_eq!(ranged.status(), StatusCode::PARTIAL_CONTENT);
+                assert!(fetched_by(&db, &blob).await.is_empty());
+                assert!(object_exists(&blob).await);
+            }
+
+            // Control: the same single recipient's one-shot GET releases it
+            let one_shot = stored_blob(&db, &[(BOB, 1)]).await;
+            assert_eq!(fetch(&db, &bob, &one_shot.id).await.unwrap(), CIPHERTEXT);
+            assert_gone(&db, &one_shot).await;
+
+            assert_eq!(
+                delete(&db, &alice, &blob.id).await.unwrap(),
+                StatusCode::NO_CONTENT
+            );
+            assert_gone(&db, &blob).await;
+        })
+        .await;
+    }
+
+    /// One `bytes=` range or the whole blob; everything else is a 416 that
+    /// names the size, never a silent full body
+    #[tokio::test]
+    async fn chunked_range_serve_is_strict() {
+        with_db(true, |db| async move {
+            let alice = sign_in(&db, ALICE, &device(1)).await;
+            let bob = sign_in(&db, BOB, &device(1)).await;
+            let bytes = pseudo_random(1000, 9);
+            let blob = chunked_blob(&db, &bytes, &[(BOB, 1)]).await;
+
+            let header_of = |response: &Response, name: header::HeaderName| {
+                response
+                    .headers()
+                    .get(name)
+                    .map(|value| value.to_str().unwrap().to_string())
+            };
+
+            let whole = fetch_response(&db, &bob, &blob.id, None).await.unwrap();
+            assert_eq!(whole.status(), StatusCode::OK);
+            assert_eq!(
+                header_of(&whole, header::CONTENT_LENGTH).as_deref(),
+                Some("1000")
+            );
+            assert_eq!(header_of(&whole, header::CONTENT_RANGE), None);
+            assert_eq!(
+                header_of(&whole, header::ACCEPT_RANGES).as_deref(),
+                Some("bytes")
+            );
+            assert_eq!(
+                header_of(&whole, header::CACHE_CONTROL).as_deref(),
+                Some("private, no-store")
+            );
+            assert_eq!(
+                header_of(&whole, header::CONTENT_TYPE).as_deref(),
+                Some("application/octet-stream")
+            );
+            let body = axum::body::to_bytes(whole.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            assert!(body[..] == bytes[..]);
+
+            for (range, start, end) in [
+                ("bytes=0-99", 0usize, 99usize),
+                ("bytes=990-2000", 990, 999),
+                ("bytes=-10", 990, 999),
+                ("bytes=500-", 500, 999),
+                ("bytes=7-7", 7, 7),
+            ] {
+                let response = fetch_response(&db, &bob, &blob.id, Some(range))
+                    .await
+                    .unwrap();
+                assert_eq!(response.status(), StatusCode::PARTIAL_CONTENT, "{range}");
+                assert_eq!(
+                    header_of(&response, header::CONTENT_RANGE),
+                    Some(format!("bytes {start}-{end}/1000")),
+                    "{range}"
+                );
+                assert_eq!(
+                    header_of(&response, header::CONTENT_LENGTH),
+                    Some((end - start + 1).to_string()),
+                    "{range}"
+                );
+                let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+                    .await
+                    .unwrap();
+                assert!(body[..] == bytes[start..=end], "{range}");
+            }
+
+            for range in [
+                "bytes=1000-",
+                "bytes=5-2",
+                "bytes=0-1,5-6",
+                "items=0-1",
+                "bytes=abc",
+                "bytes=-0",
+                "",
+            ] {
+                let response = fetch_response(&db, &bob, &blob.id, Some(range))
+                    .await
+                    .unwrap();
+                assert_eq!(
+                    response.status(),
+                    StatusCode::RANGE_NOT_SATISFIABLE,
+                    "{range}"
+                );
+                assert_eq!(
+                    header_of(&response, header::CONTENT_RANGE).as_deref(),
+                    Some("bytes */1000"),
+                    "{range}"
+                );
+                let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+                    .await
+                    .unwrap();
+                assert!(body.is_empty(), "{range}");
+            }
+            assert!(fetched_by(&db, &blob).await.is_empty());
+
+            // A row whose object is missing is the one 404, not a 500
+            let mut orphan = blob.clone();
+            orphan.id = ulid::Ulid::new().to_string();
+            orphan.path = Some(format!("e2ee_chunked/{}", orphan.id));
+            db.insert_e2ee_blob(&orphan).await.unwrap();
+            assert_not_found(fetch(&db, &bob, &orphan.id).await);
+            db.delete_e2ee_blob(&orphan.id).await.unwrap();
+
+            delete(&db, &alice, &blob.id).await.unwrap();
+            assert_gone(&db, &blob).await;
+        })
+        .await;
+    }
+
+    /// The uploader's DELETE removes the object at the row's own path, not
+    /// the legacy `e2ee_{id}` key it never had
+    #[tokio::test]
+    async fn chunked_uploader_delete_leaves_no_object() {
+        with_db(true, |db| async move {
+            let alice = sign_in(&db, ALICE, &device(1)).await;
+            let bob = sign_in(&db, BOB, &device(1)).await;
+            let blob = chunked_blob(&db, &pseudo_random(2048, 13), &[(BOB, 1)]).await;
+            assert_ne!(blob.object_path(), E2EEBlob::s3_path(&blob.id));
+
+            assert_eq!(
+                delete(&db, &alice, &blob.id).await.unwrap(),
+                StatusCode::NO_CONTENT
+            );
+            assert_gone(&db, &blob).await;
+            assert!(
+                !object_exists_in_s3(TEST_BUCKET, &format!("e2ee_chunked/{}", blob.id))
+                    .await
+                    .unwrap()
+            );
+            assert_not_found(fetch(&db, &bob, &blob.id).await);
+        })
+        .await;
+    }
+
+    /// A recipient's DELETE releases only its own device; the last one
+    /// takes the object with it
+    #[tokio::test]
+    async fn chunked_recipient_delete_releases_device() {
+        with_db(true, |db| async move {
+            let first = sign_in(&db, BOB, &device(1)).await;
+            let second = sign_in(&db, BOB, &device(2)).await;
+            let bytes = pseudo_random(2048, 17);
+            let blob = chunked_blob(&db, &bytes, &[(BOB, 1), (BOB, 2)]).await;
+
+            assert!(fetch(&db, &first, &blob.id).await.unwrap() == bytes);
+            assert_eq!(
+                delete(&db, &first, &blob.id).await.unwrap(),
+                StatusCode::NO_CONTENT
+            );
+            assert_eq!(
+                fetched_by(&db, &blob).await,
+                vec![(BOB.to_string(), device(1))]
+            );
+            assert!(object_exists(&blob).await);
+
+            // The other device still reads it, then releases the last claim
+            assert!(fetch(&db, &second, &blob.id).await.unwrap() == bytes);
+            assert_eq!(
+                delete(&db, &second, &blob.id).await.unwrap(),
+                StatusCode::NO_CONTENT
+            );
+            assert_gone(&db, &blob).await;
         })
         .await;
     }

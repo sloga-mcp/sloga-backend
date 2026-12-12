@@ -1,17 +1,21 @@
 //! File storage of a protected channel (S3 plan 2.7, design 7.7.16): what
-//! the storage meter shows. The files themselves are autumn's
+//! the storage meter shows, and the owner's release of the uploads under
+//! way (Phase 4 slice 2, OD-R5-12). The files themselves are autumn's
 //! (`protected_blobs.rs`); these routes answer its fetch route's refusals,
 //! in its order, so a caller who may not fetch a file learns nothing here.
 
 use revolt_config::ProtectedChannelFeatures;
 use revolt_database::{
-    protected_storage_quota,
+    iso8601_timestamp::Timestamp,
+    protected_storage_quota, release_day,
     util::{protected_access::seat_holder_lacks_access, reference::Reference},
     ChannelEntitlement, Database, MlsGroupKind, ProtectedChannelStorage, Session, User,
 };
 use revolt_models::v0;
 use revolt_result::{create_error, Error, ErrorType, Result};
 use rocket::{serde::json::Json, State};
+use schemars::JsonSchema;
+use serde::Serialize;
 
 use crate::routes::mls::{require_protected_available, require_seated};
 
@@ -86,6 +90,50 @@ pub async fn fetch_protected_storage_members(
         // A list with rows left out never passes for a complete one
         partial: (skipped > 0).then_some(true),
     }))
+}
+
+/// # Released Protected Uploads
+#[derive(Serialize, JsonSchema, Debug)]
+pub struct ResponseProtectedStorageReleased {
+    /// How many uploads under way were stopped
+    pub released: u64,
+}
+
+/// # Release Protected Uploads
+///
+/// Stop every large upload under way in a protected channel (Phase 4 slice
+/// 2, OD-R5-12) and give its reserved storage back. The bytes of each one
+/// count toward its uploader's daily release cap, so an uploader whose
+/// uploads keep being released cannot start new ones for the rest of the
+/// day. Uploads under a legal hold, small uploads and sent files are not
+/// touched. Answers how many were released and names nobody.
+///
+/// The server owner only, who must also pass the checks of the storage
+/// route. Anyone else gets its 404.
+#[openapi(tag = "E2EE")]
+#[post("/<target>/protected_storage/release_pending")]
+pub async fn release_pending_protected_uploads(
+    db: &State<Database>,
+    user: User,
+    session: Session,
+    target: Reference<'_>,
+) -> Result<Json<ResponseProtectedStorageReleased>> {
+    // Not gated on `[features.e2ee_attachments]`: what was reserved while
+    // it was on stays releasable after it is turned off
+    files_gate().await?;
+    let access = authorize(db, &user, &session, target.id, Caller::Owner).await?;
+
+    let released = db
+        .release_chunked_protected_reservations_for_channel(
+            &access.channel_id,
+            release_day(&Timestamp::now_utc()),
+        )
+        .await?;
+    log::info!(
+        "PROTECTED_STORAGE_RELEASE_PENDING channel={} released={released}",
+        access.channel_id
+    );
+    Ok(Json(ResponseProtectedStorageReleased { released }))
 }
 
 /// The one answer of every access miss
@@ -243,8 +291,9 @@ mod tests {
     //! files flag with `overwrite_config`, which works once per process.
 
     use revolt_database::{
-        iso8601_timestamp::Timestamp, protected_slot_allowance, BotInformation,
-        ChannelEntitlementState, Database, MlsGroup, MlsMemberDevice, PartialChannel, PartialUser,
+        iso8601_timestamp::{Duration, Timestamp},
+        protected_slot_allowance, release_day, BotInformation, ChannelEntitlementState, Database,
+        MlsGroup, MlsMemberDevice, PartialChannel, PartialUser, ProtectedBlobDeletedReason,
         ProtectedBlobState, ProtectedChannelBlob, ProtectedChannelStorage, Session, User,
     };
     use revolt_models::v0;
@@ -268,6 +317,9 @@ mod tests {
     /// the owner
     const MEMBER_SECOND_DEVICE_SEED: u8 = 0xc0;
     const OWNER_SECOND_DEVICE_SEED: u8 = 0xe0;
+
+    /// A protected channel the fixture never made: its rows are raw
+    const OTHER_CHANNEL: &str = "01PROTOTHERCHANNEL0000000Z";
 
     const PER_SLOT: i64 = 1_000;
     const EXTRA: i64 = 500;
@@ -338,11 +390,27 @@ mod tests {
             format!("/channels/{}/protected_storage/members", self.channel_id())
         }
 
+        fn release_path(&self) -> String {
+            release_path(self.channel_id())
+        }
+
         async fn get(&self, session: &Session, path: &str) -> (Status, String) {
             let response = self
                 .harness
                 .client
                 .get(path.to_string())
+                .header(Header::new("x-session-token", session.token.clone()))
+                .dispatch()
+                .await;
+            let status = response.status();
+            (status, response.into_string().await.unwrap_or_default())
+        }
+
+        async fn post(&self, session: &Session, path: &str) -> (Status, String) {
+            let response = self
+                .harness
+                .client
+                .post(path.to_string())
                 .header(Header::new("x-session-token", session.token.clone()))
                 .dispatch()
                 .await;
@@ -522,6 +590,61 @@ mod tests {
             Ok(blob.id)
         }
 
+        /// A chunked upload's row, live for an hour
+        fn chunked_blob(&self, uploader_user_id: &str, size: i64) -> ProtectedChannelBlob {
+            let until = Timestamp::now_utc()
+                .checked_add(Duration::hours(1))
+                .expect("an hour from now");
+            ProtectedChannelBlob {
+                chunked: true,
+                reserved_until: Some(until),
+                ..self.blob(uploader_user_id, size)
+            }
+        }
+
+        /// Reserve a chunked row as the chunked create does. Returns the
+        /// blob id.
+        async fn reserve_chunked(&self, uploader: &str, size: i64) -> String {
+            let blob = self.chunked_blob(uploader, size);
+            let allowance = protected_slot_allowance(PER_SLOT, self.protected.entitlement.slot_cap)
+                .expect("the allowance");
+            self.harness
+                .db
+                .insert_protected_blob_reserved(&blob, allowance, 100)
+                .await
+                .expect("the chunked reservation");
+            blob.id
+        }
+
+        /// The stored row `id` of `channel_id`, whatever its state
+        async fn stored_blob(&self, channel_id: &str, id: &str) -> ProtectedChannelBlob {
+            self.harness
+                .db
+                .fetch_protected_blob(channel_id, id)
+                .await
+                .expect("the row")
+        }
+
+        /// The channel's `reserved` counter
+        async fn reserved(&self) -> i64 {
+            self.harness
+                .db
+                .fetch_protected_storage(self.channel_id())
+                .await
+                .expect("the storage document")
+                .reserved
+        }
+
+        /// What `user_id`'s chunked reservations in the channel released on
+        /// `day`
+        async fn released_bytes(&self, user_id: &str, day: i32) -> i64 {
+            self.harness
+                .db
+                .fetch_protected_upload_released_bytes(self.channel_id(), user_id, day)
+                .await
+                .expect("the release counter")
+        }
+
         /// Reserve, upload and attach to a message of its own, as a send
         /// does. Returns the blob id.
         async fn attach(&self, uploader: &str, size: i64) -> String {
@@ -630,6 +753,10 @@ mod tests {
                 .await;
             session
         }
+    }
+
+    fn release_path(channel_id: &str) -> String {
+        format!("/channels/{channel_id}/protected_storage/release_pending")
     }
 
     #[track_caller]
@@ -893,6 +1020,16 @@ mod tests {
                 assert_disabled(&fixture.get(session, &path).await, feature, case);
             }
         }
+        let missing = release_path(&Ulid::new().to_string());
+        for path in [fixture.release_path(), missing] {
+            for (case, session) in [
+                ("owner release", &fixture.owner_session),
+                ("member release", &fixture.member_session),
+                ("outsider release", &outsider_session),
+            ] {
+                assert_disabled(&fixture.post(session, &path).await, feature, case);
+            }
+        }
     }
 
     #[test]
@@ -951,6 +1088,52 @@ mod tests {
             ] {
                 assert_miss(&fixture.get(session, &path).await, &case);
             }
+        }
+    }
+
+    /// Frozen, Deleted and no entitlement: the owner's release answers what
+    /// the breakdown does, and anyone else gets the 404. One fresh fixture
+    /// per state, so no session spends more than one call of the release's
+    /// 2-per-10-s bucket.
+    #[test]
+    fn a_stopped_channel_refuses_the_owners_release() {
+        crate::util::test::rt()
+            .block_on(Box::pin(a_stopped_channel_refuses_the_owners_release_case()))
+    }
+
+    async fn a_stopped_channel_refuses_the_owners_release_case() {
+        configure(true, true, 100).await;
+        for state in [
+            Some(ChannelEntitlementState::Frozen),
+            Some(ChannelEntitlementState::Deleted),
+            None,
+        ] {
+            let case = format!("{:?}", state);
+            let fixture = Box::pin(fixture()).await;
+            let (_, unseated_session) = fixture.unseated(THIRD_DEVICE_SEED).await;
+            let id = fixture.reserve_chunked(&fixture.member.id, 100).await;
+            fixture.set_entitlement(state).await;
+
+            assert_refused(
+                &fixture
+                    .post(&fixture.owner_session, &fixture.release_path())
+                    .await,
+                Status::Forbidden,
+                "ProtTankFrozen",
+                &case,
+            );
+            for session in [&unseated_session, &fixture.member_session] {
+                assert_miss(&fixture.post(session, &fixture.release_path()).await, &case);
+            }
+
+            let row = fixture.stored_blob(fixture.channel_id(), &id).await;
+            assert_eq!(
+                row.state,
+                ProtectedBlobState::Reserved,
+                "{}: {:?}",
+                case,
+                row
+            );
         }
     }
 
@@ -1303,6 +1486,222 @@ mod tests {
             .get(&fixture.owner_session, &fixture.members_path())
             .await;
         assert_eq!(members.0, Status::Ok, "{:?}", members);
+    }
+
+    /// The owner's release (OD-R5-12) moves every chunked reservation of
+    /// the channel, whoever made it, to `Deleted { Aborted }` and gives its
+    /// bytes back. A one-shot reservation, a sent file, a held chunked row
+    /// and a chunked row of another channel stay as they were. The answer is
+    /// the count and nothing else, and a second release finds nothing.
+    #[test]
+    fn owner_release_pending_marks_every_chunked_reservation() {
+        crate::util::test::rt().block_on(Box::pin(
+            owner_release_pending_marks_every_chunked_reservation_case(),
+        ))
+    }
+
+    async fn owner_release_pending_marks_every_chunked_reservation_case() {
+        configure(true, true, 100).await;
+        let fixture = Box::pin(fixture()).await;
+        let (member, owner) = (fixture.member.id.as_str(), fixture.owner.id.as_str());
+
+        let chunked = [
+            fixture.reserve_chunked(member, 100).await,
+            fixture.reserve_chunked(member, 200).await,
+            fixture.reserve_chunked(owner, 50).await,
+        ];
+        let one_shot = fixture
+            .reserve(member, 30, 100)
+            .await
+            .expect("the one-shot reservation");
+        let sent = fixture.attach(member, 40).await;
+        let mut held = fixture.chunked_blob(member, 60);
+        held.held = true;
+        fixture.put_blob(&held).await;
+        let mut elsewhere = fixture.chunked_blob(member, 70);
+        elsewhere.channel_id = OTHER_CHANNEL.to_string();
+        elsewhere.path = ProtectedChannelBlob::object_path(OTHER_CHANNEL, &elsewhere.id);
+        fixture.put_blob(&elsewhere).await;
+        assert_eq!(fixture.reserved().await, 100 + 200 + 50 + 30);
+
+        let answer = fixture
+            .post(&fixture.owner_session, &fixture.release_path())
+            .await;
+        assert_eq!(answer.0, Status::Ok, "{:?}", answer);
+        assert_eq!(body(&answer), json!({ "released": 3 }));
+
+        for id in &chunked {
+            let row = fixture.stored_blob(fixture.channel_id(), id).await;
+            assert_eq!(row.state, ProtectedBlobState::Deleted, "{:?}", row);
+            assert_eq!(
+                row.deleted_reason,
+                Some(ProtectedBlobDeletedReason::Aborted),
+                "{:?}",
+                row
+            );
+        }
+        for (case, channel_id, id, state) in [
+            (
+                "one-shot",
+                fixture.channel_id(),
+                &one_shot,
+                ProtectedBlobState::Reserved,
+            ),
+            (
+                "sent",
+                fixture.channel_id(),
+                &sent,
+                ProtectedBlobState::Attached,
+            ),
+            (
+                "held",
+                fixture.channel_id(),
+                &held.id,
+                ProtectedBlobState::Reserved,
+            ),
+            (
+                "other channel",
+                OTHER_CHANNEL,
+                &elsewhere.id,
+                ProtectedBlobState::Reserved,
+            ),
+        ] {
+            let row = fixture.stored_blob(channel_id, id).await;
+            assert_eq!(row.state, state, "{}: {:?}", case, row);
+            assert_eq!(row.deleted_reason, None, "{}: {:?}", case, row);
+        }
+        // Only the one-shot reservation is still reserved
+        assert_eq!(fixture.reserved().await, 30);
+
+        let again = fixture
+            .post(&fixture.owner_session, &fixture.release_path())
+            .await;
+        assert_eq!(again.0, Status::Ok, "{:?}", again);
+        assert_eq!(body(&again), json!({ "released": 0 }));
+    }
+
+    /// Nobody but the owner releases: a seated member, an outsider, a member
+    /// without a seat, staff, the owner as staff and the owner whose device
+    /// left the group all get the 404 of a caller with no access, as on the
+    /// breakdown, and so does the owner on a channel that is missing or not
+    /// protected. Nothing is released and nobody is charged.
+    #[test]
+    fn non_owner_gets_404() {
+        crate::util::test::rt().block_on(Box::pin(non_owner_gets_404_case()))
+    }
+
+    async fn non_owner_gets_404_case() {
+        configure(true, true, 100).await;
+        let fixture = Box::pin(fixture()).await;
+        let member = fixture.member.id.as_str();
+        let id = fixture.reserve_chunked(member, 100).await;
+        let day = release_day(&Timestamp::now_utc());
+
+        let outsider_session = fixture.outsider().await;
+        let (_, unseated_session) = fixture.unseated(THIRD_DEVICE_SEED).await;
+        let (staff, staff_session) = fixture.unseated(BOT_DEVICE_SEED).await;
+        fixture.set_privileged(&staff, true).await;
+        let unprotected = fixture.harness.new_channel(&fixture.protected.server).await;
+        let path = fixture.release_path();
+        for (case, session, path) in [
+            ("seated member", &fixture.member_session, path.clone()),
+            ("outsider", &outsider_session, path.clone()),
+            ("unseated", &unseated_session, path.clone()),
+            ("staff", &staff_session, path.clone()),
+            (
+                "missing channel",
+                &fixture.owner_session,
+                release_path(&Ulid::new().to_string()),
+            ),
+            (
+                "unprotected channel",
+                &fixture.owner_session,
+                release_path(unprotected.id()),
+            ),
+        ] {
+            assert_miss(&fixture.post(session, &path).await, case);
+        }
+
+        fixture.set_privileged(&fixture.owner, true).await;
+        assert_miss(
+            &fixture.post(&fixture.owner_session, &path).await,
+            "staff owner",
+        );
+        fixture.set_privileged(&fixture.owner, false).await;
+        fixture
+            .remove_from_group(&fixture.protected.owner_device)
+            .await;
+        assert_miss(
+            &fixture.post(&fixture.owner_session, &path).await,
+            "the owner's removed device",
+        );
+
+        let row = fixture.stored_blob(fixture.channel_id(), &id).await;
+        assert_eq!(row.state, ProtectedBlobState::Reserved, "{:?}", row);
+        assert_eq!(fixture.reserved().await, 100);
+        assert_eq!(fixture.released_bytes(member, day).await, 0);
+    }
+
+    /// The owner's release charges each released row to its uploader's
+    /// daily release counter, the one the chunked create refuses on
+    /// (OD-R5-12): each counter rises by exactly the bytes released, on
+    /// top of what it held, and a row it leaves is not charged
+    #[test]
+    fn owner_release_counts_toward_daily_cap() {
+        crate::util::test::rt().block_on(Box::pin(owner_release_counts_toward_daily_cap_case()))
+    }
+
+    async fn owner_release_counts_toward_daily_cap_case() {
+        configure(true, true, 100).await;
+        let fixture = Box::pin(fixture()).await;
+        let (member, owner) = (fixture.member.id.as_str(), fixture.owner.id.as_str());
+        let day = release_day(&Timestamp::now_utc());
+
+        // An earlier release today, as the session reaper makes one
+        let earlier = fixture.reserve_chunked(member, 40).await;
+        assert!(fixture
+            .harness
+            .db
+            .release_chunked_protected_reservation(
+                &earlier,
+                ProtectedBlobDeletedReason::Aborted,
+                day,
+            )
+            .await
+            .expect("the earlier release"));
+        assert_eq!(fixture.released_bytes(member, day).await, 40);
+        assert_eq!(fixture.released_bytes(owner, day).await, 0);
+
+        fixture.reserve_chunked(member, 100).await;
+        fixture.reserve_chunked(member, 200).await;
+        fixture.reserve_chunked(owner, 50).await;
+        // Never charged: a one-shot reservation is not the release's
+        fixture
+            .reserve(member, 30, 100)
+            .await
+            .expect("the one-shot reservation");
+
+        let answer = fixture
+            .post(&fixture.owner_session, &fixture.release_path())
+            .await;
+        assert_eq!(answer.0, Status::Ok, "{:?}", answer);
+        assert_eq!(body(&answer), json!({ "released": 3 }));
+
+        // The route charges the UTC day it ran on; across a midnight that is
+        // the next one, so the counters are summed over both
+        let after = release_day(&Timestamp::now_utc());
+        let days = if after == day {
+            vec![day]
+        } else {
+            vec![day, after]
+        };
+        for (user_id, expected) in [(member, 40 + 100 + 200), (owner, 50)] {
+            let mut charged = 0;
+            for day in &days {
+                charged += fixture.released_bytes(user_id, *day).await;
+            }
+            assert_eq!(charged, expected, "{}", user_id);
+        }
     }
 
     fn counters(used: i64, reserved: i64, extra_bytes: i64) -> ProtectedChannelStorage {

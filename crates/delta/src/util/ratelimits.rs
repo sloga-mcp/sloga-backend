@@ -192,6 +192,21 @@ impl<'a> RatelimitResolver<Request<'a>> for DeltaRatelimits {
                         return ("afk_idle", Some(id));
                     }
 
+                    // The owner's release of the uploads under way in a
+                    // protected channel (POST …/protected_storage/
+                    // release_pending): a write that stops other members'
+                    // uploads and charges their daily cap, so a tight
+                    // counter of its own, per channel. Checked BEFORE the
+                    // meter's arm below, which would take it. Every method,
+                    // so a probe of the path never spends the meter's
+                    // budget. (Segment index shifts by one under "0.8".)
+                    if extra == Some("protected_storage")
+                        && request.routed_segment(if versioned { 4 } else { 3 })
+                            == Some("release_pending")
+                    {
+                        return ("protected_storage_release", Some(id));
+                    }
+
                     // The storage meter of a protected channel: a read the
                     // client makes when the meter opens or a file is picked.
                     // Own bucket, so it neither spends nor is starved by the
@@ -680,6 +695,9 @@ impl<'a> RatelimitResolver<Request<'a>> for DeltaRatelimits {
             // Storage meter: once per opened meter or picked file, and after
             // a refusal. 10 is ample for a person.
             "protected_storage" => 10,
+            // The owner's release of the uploads under way: one click, and
+            // one retry
+            "protected_storage_release" => 2,
             // Message status, per channel: the app sends one delivered report
             // per burst (1.5 s trailing) and reads the status when the DM
             // opens, so 20 per window is several times a fast conversation.
@@ -867,6 +885,11 @@ mod tests {
         ""
     }
 
+    #[rocket::post("/<_id>/protected_storage/release_pending")]
+    fn protected_storage_release(_id: &str) -> &'static str {
+        ""
+    }
+
     /// The channel routes, on the same database-free Rocket as `client()`.
     fn channels_client() -> Client {
         let rocket = rocket::build()
@@ -879,7 +902,8 @@ mod tests {
                     afk_idle_put,
                     afk_idle_delete,
                     rc_capable_put,
-                    protected_storage_get
+                    protected_storage_get,
+                    protected_storage_release
                 ],
             );
         Client::untracked(rocket).expect("rocket builds without a database")
@@ -1123,6 +1147,63 @@ mod tests {
         assert_eq!(
             channels.headers().get_one("X-RateLimit-Remaining"),
             Some("14")
+        );
+    }
+
+    /// The owner's release has a tight counter of its own, per channel,
+    /// with and without the version prefix. It neither spends nor is
+    /// starved by the meter's reads.
+    #[test]
+    fn release_pending_has_own_bucket() {
+        use revolt_ratelimits::ratelimiter::RatelimitResolver;
+
+        let client = channels_client();
+        let release = "/channels/01CHN/protected_storage/release_pending";
+
+        for request in [
+            client.post(release),
+            client.post("/0.8/channels/01CHN/protected_storage/release_pending"),
+        ] {
+            assert_eq!(
+                DeltaRatelimits.resolve_bucket(&*request),
+                ("protected_storage_release", Some("01CHN"))
+            );
+        }
+        for request in [
+            client.get("/channels/01CHN/protected_storage"),
+            client.get("/channels/01CHN/protected_storage/members"),
+        ] {
+            assert_eq!(
+                DeltaRatelimits.resolve_bucket(&*request),
+                ("protected_storage", Some("01CHN")),
+                "the meter's reads keep their own bucket"
+            );
+        }
+
+        let first = client.post(release).dispatch();
+        assert_eq!(first.status(), Status::Ok);
+        assert_eq!(limit(&first), 2);
+        let other = client
+            .post("/channels/01OTHER/protected_storage/release_pending")
+            .dispatch();
+        assert_eq!(other.status(), Status::Ok);
+        assert_ne!(bucket(&other), bucket(&first));
+        let read = client.get("/channels/01CHN/protected_storage").dispatch();
+        assert_eq!(read.status(), Status::Ok);
+        assert_ne!(bucket(&read), bucket(&first));
+
+        // Two releases, then 429; the meter has spent only its own reads
+        assert_eq!(client.post(release).dispatch().status(), Status::Ok);
+        assert_eq!(
+            client.post(release).dispatch().status(),
+            Status::TooManyRequests
+        );
+        let read = client.get("/channels/01CHN/protected_storage").dispatch();
+        assert_eq!(read.status(), Status::Ok);
+        assert_eq!(
+            read.headers().get_one("X-RateLimit-Remaining"),
+            Some("8"),
+            "the meter has spent exactly its own two reads"
         );
     }
 

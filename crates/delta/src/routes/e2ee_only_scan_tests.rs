@@ -82,7 +82,8 @@ const EXEMPT: &[(&str, &str)] = &[
     ),
     (
         "channels/protected_storage.rs",
-        "read only: storage numbers for a protected channel, writes nothing",
+        "server channels only: storage numbers for a protected channel, and the owner's \
+         release of its uploads under way; writes no message",
     ),
     (
         "channels/seats_put.rs",

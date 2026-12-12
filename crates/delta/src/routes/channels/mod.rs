@@ -178,6 +178,7 @@ pub fn routes() -> (Vec<Route>, OpenApi) {
         seats_fetch::fetch_seats,
         protected_storage::fetch_protected_storage,
         protected_storage::fetch_protected_storage_members,
+        protected_storage::release_pending_protected_uploads,
         history_wipe::wipe_history,
     ]
 }
@@ -219,6 +220,12 @@ mod protected_openapi_completeness {
             Method::Get,
             "/{target}/protected_storage/members",
             "fetch_protected_storage_members",
+            "E2EE",
+        ),
+        (
+            Method::Post,
+            "/{target}/protected_storage/release_pending",
+            "release_pending_protected_uploads",
             "E2EE",
         ),
         (
