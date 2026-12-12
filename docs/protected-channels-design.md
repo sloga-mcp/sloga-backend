@@ -9095,6 +9095,10 @@ kind-blind and deletes the `e2ee_pc/` object of an expired `Completing` protecte
 skip the E2EE kinds. Rollback is `enabled = false` and a restart, never a downgrade. The floors
 of 7.7.15 still hold.
 
+Delta ships too: it carries the owner `release_pending` route and runs migration revision
+88 at start, so it goes first and its log must show `Currently at revision 88` before autumn
+and crond restart. A rollback of delta alone is safe while no chunked row exists.
+
 **A bad config block turns the feature off, loudly.** A type error or any validator fault in
 `[features.e2ee_attachments]` does not stop a service from starting. The block loads as
 invalid and `is_enabled()` is false: FEATURE OFF, exactly as with `enabled = false` (every
@@ -9104,7 +9108,8 @@ chunked route but abort answers 404, `limits` answers 20,000,000, the DM one-sho
 developers=N), faults=[…]`. It names every bad key and never a developer id. A valid block is
 logged at info. Crond reads only `complete_grace_secs`, through the validated accessor (the
 default when the block is invalid), and logs the same report once at start. Delta does not read
-the block.
+the block in this slice. Set it identically on delta, autumn and crond anyway (they share
+`Revolt.overrides.toml`), so a later slice that reads it on delta needs no config change.
 
 ---
 
