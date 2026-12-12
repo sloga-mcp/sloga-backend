@@ -247,6 +247,18 @@ fn active_session_states() -> Bson {
     ])
 }
 
+/// The guard's legacy predicate for upload sessions: active ones with no
+/// `key_id`, of the plaintext kind only (a row written before `kind` existed
+/// has no field). E2EE and protected sessions carry no key_id and store
+/// their parts raw.
+fn guard_legacy_session_filter() -> Document {
+    doc! {
+        "key_id": Bson::Null,
+        "state": { "$in": active_session_states() },
+        "$or": [{ "kind": { "$exists": false } }, { "kind": "Attachment" }],
+    }
+}
+
 /// Every file key id that a stored object or an active upload session still
 /// needs. "legacy" stands for rows with no `key_id`.
 ///
@@ -296,16 +308,7 @@ async fn needed_key_ids(mongo: &MongoDb) -> Result<BTreeSet<String>, String> {
             "e2ee_blobs",
             doc! { "key_id": Bson::Null, "iv": { "$ne": "" } },
         ),
-        (
-            "upload_sessions",
-            // Only plaintext sessions use the legacy key: E2EE and protected
-            // sessions carry no key_id and store their parts raw
-            doc! {
-                "key_id": Bson::Null,
-                "state": { "$in": active_session_states() },
-                "$or": [{ "kind": { "$exists": false } }, { "kind": "Attachment" }],
-            },
-        ),
+        ("upload_sessions", guard_legacy_session_filter()),
     ];
     for (collection, filter) in legacy {
         let count = mongo

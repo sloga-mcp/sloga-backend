@@ -60,6 +60,12 @@ async fn sweep(
     let mut swept = 0;
     for blob in db.fetch_expired_e2ee_blobs(&threshold, min_size).await? {
         if !takes(tier, &blob, now) {
+            if blob.chunked && blob.expires_at.is_none() {
+                log::debug!(
+                    "chunked E2EE blob {} has no expires_at; the 30-day backstop takes it",
+                    blob.id
+                );
+            }
             continue;
         }
         match delete_from_s3(&blob.bucket_id, &blob.object_path()).await {

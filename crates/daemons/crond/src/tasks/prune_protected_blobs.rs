@@ -32,8 +32,12 @@
 //! - (c) sweep: the object of a `Deleted` row is deleted FIRST, then the row.
 //!   A crash in between leaves a row whose next sweep succeeds, since
 //!   deleting a missing object is a success. A row waits `SWEEP_MIN_AGE`
-//!   after its mark, and `RECONCILED_SWEEP_AGE` when arm (b) marked it or its
-//!   reason is missing, so nothing is marked and destroyed in one tick. A row
+//!   after its mark, and `RECONCILED_SWEEP_AGE` when arm (b) marked it, its
+//!   reason is missing or it is chunked, so nothing is marked and destroyed
+//!   in one tick. A chunked row waits the day because its release can land
+//!   while a complete is between its extend and its mark: the object that
+//!   complete assembles after the release must still find its row, or
+//!   nothing would ever delete it (nothing lists `e2ee_pc/`). A row
 //!   whose reason does not decode is never listed, so never deleted. A legal
 //!   hold on the row's server, or a failed read of it, deletes nothing of
 //!   that server; it is read again for every page, and again right before an
@@ -106,7 +110,8 @@ pub(super) const SWEEP_MIN_AGE: Duration = Duration::minutes(15);
 
 /// The same for a row arm (b) marked, or whose reason is missing: nobody
 /// asked for that file to go, so somebody gets a day to notice that the
-/// database is wrong (a partial restore, a clone)
+/// database is wrong (a partial restore, a clone). A chunked row waits it
+/// too, whatever its reason (`sweep_age`).
 pub(super) const RECONCILED_SWEEP_AGE: Duration = Duration::hours(24);
 
 /// The most message ids one mark takes
@@ -1218,7 +1223,19 @@ async fn is_held<B: Backend>(
 
 /// How long a `Deleted` row waits. A reason nobody has thought about does
 /// not compile here.
+///
+/// A chunked row waits the day whatever its reason (wave-3 audit item 1).
+/// The owner's release, the access pass or the reaper can release it while
+/// a complete is between its extend and its mark; the assembly can then
+/// land after the release, and its object has no other way out than this
+/// row: arm (c) deletes it with the row, under the same hold checks.
+/// Autumn refuses a `Completing` re-entry past half the grace after the
+/// session's expiry, and the reaper aborts the upload of a released row
+/// within the hour, so a day outlasts any late assembly.
 fn sweep_age(row: &ProtectedChannelBlob) -> Duration {
+    if row.chunked {
+        return RECONCILED_SWEEP_AGE;
+    }
     match &row.deleted_reason {
         None => RECONCILED_SWEEP_AGE,
         Some(ProtectedBlobDeletedReason::Reconciled) => RECONCILED_SWEEP_AGE,
@@ -3346,6 +3363,61 @@ mod tests {
         assert_eq!(state(&db, &kept).await, None);
     }
 
+    /// Wave-3 audit item 1, mutation 1a: a chunked row waits the day
+    /// whatever its reason, where a one-shot row of the same reason and age
+    /// goes at 15 minutes. An object assembled after the release finds its
+    /// row there, and goes with it.
+    #[tokio::test]
+    async fn chunked_deleted_row_not_swept_at_15_min() {
+        let (db, _guard) = test_db().await;
+        let chunked_rows: Vec<ProtectedChannelBlob> = [
+            ProtectedBlobDeletedReason::Orphan,
+            ProtectedBlobDeletedReason::MessageGone,
+            ProtectedBlobDeletedReason::ChannelDeleted,
+            ProtectedBlobDeletedReason::Purged,
+            ProtectedBlobDeletedReason::StorageLimit,
+            ProtectedBlobDeletedReason::Aborted,
+        ]
+        .into_iter()
+        .map(|why| ProtectedChannelBlob {
+            chunked: true,
+            reserved_until: Some(minutes_ago(16)),
+            ..deleted(Some(why), 16)
+        })
+        .collect();
+        let one_shot = deleted(Some(ProtectedBlobDeletedReason::Aborted), 16);
+        for row in chunked_rows.iter().chain([&one_shot]) {
+            put(&db, row).await;
+        }
+        let waiting = chunked_rows.len() as u64;
+
+        let fake = Fake::new(&db);
+        let report = fake.tick().await;
+        assert_eq!((report.sweep.done, report.sweep.young), (1, waiting));
+        assert_eq!(fake.deleted(), [one_shot.path.clone()]);
+
+        fake.later(Duration::hours(23));
+        let report = fake.tick().await;
+        assert_eq!((report.sweep.done, report.sweep.young), (0, waiting));
+        for row in &chunked_rows {
+            assert_eq!(state(&db, row).await, Some(ProtectedBlobState::Deleted));
+        }
+
+        // A day after the mark, each goes, its object first
+        fake.later(Duration::hours(24));
+        let report = fake.tick().await;
+        assert_eq!(report.sweep.done, waiting);
+        for row in &chunked_rows {
+            assert_eq!(state(&db, row).await, None);
+        }
+        assert_eq!(fake.deleted().len(), chunked_rows.len() + 1);
+        assert!(fake
+            .objects
+            .borrow()
+            .iter()
+            .all(|(_, row_stored)| *row_stored));
+    }
+
     /// A reason that does not decode: the row is never listed, so it outlasts
     /// the day as well (Mongo only, the Reference rows are typed)
     #[tokio::test]
@@ -3984,6 +4056,13 @@ mod tests {
         assert_eq!(counters(&db, CHANNEL).await, (0, kept.size));
         assert_eq!(released_today(&db, USER, fake.now()).await, removed.size);
         assert_eq!(released_today(&db, OTHER_USER, fake.now()).await, 0);
+
+        // A second tick releases nothing more and charges nothing twice
+        let report = fake.tick().await;
+        assert_eq!((report.access.done, report.access.failed), (0, 0));
+        assert_eq!(released_today(&db, USER, fake.now()).await, removed.size);
+        assert_eq!(released_today(&db, OTHER_USER, fake.now()).await, 0);
+        assert_eq!(counters(&db, CHANNEL).await, (0, kept.size));
     }
 
     /// A failed access read is never "lost access": the reservation stays

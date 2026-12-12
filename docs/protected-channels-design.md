@@ -7971,8 +7971,11 @@ every path. **DECISION (S3-B0), #332.**
     (`SWEEP_MIN_AGE`: it outlasts a mark an election rolls back and a store call that ends after
     the mark), and for at least 24 hours when the reason is `Reconciled` or missing
     (`RECONCILED_SWEEP_AGE`: time to notice a partial restore, an operator's slip or a cloned
-    database). The age runs from the row's `updated_at`, which the mark set and nothing changes
-    after it, to the clock read at the start of the tick, so no row is destroyed in the tick
+    database). A chunked row (Phase 4 slice 2) waits the 24 hours whatever its reason: an
+    assembly that began before its release can land after the mark, and its object must still
+    find the row (7.7.17). The age runs from the row's `updated_at`, which the mark set and
+    nothing changes after it, to the clock read at the start of the tick, so no row is
+    destroyed in the tick
     that marked it, however long the tick takes; an `updated_at` in the future reads as young.
     A reason this build does not know does not decode: the row is never listed and its object is
     kept. The wait opens nothing to a reader, since a marked row is already the one 404 (7.7.3).
@@ -8616,7 +8619,10 @@ Known and accepted in this round, not fixed. Each names what would close it.
   for a day when the row is `Reconciled` and for as long as a legal hold lasts, and changes
   what `used` means for the reservation, the share cap, the recount and the meter (7.7.16)
   at once; a cap on the waiting bytes needs a new refusal and a new limit. Both are design
-  changes, not fixes. The bound today: one member, 10 uploads per 10 s of at most 20 MiB
+  changes, not fixes. A chunked row (7.7.17) waits a day whatever its reason, so a member who
+  uploads, deletes and uploads chunked files again can leave up to a day of their upload
+  bandwidth waiting in the store beyond the allowance (wave-3 audit; not closed here). The
+  bound today for one-shot files: one member, 10 uploads per 10 s of at most 20 MiB
   each, so at most some 18 GiB of deleted files waiting per member per 15 minutes, each
   upload still held to the allowance and the share when it is made.
 - **What the recount does not see (BE-FR4, #378; audit L4; looked at again, #383).** It sums
@@ -8855,7 +8861,8 @@ kind in `upload_sessions` (OD-R5-1, 7.7.10). Create reserves the full declared c
 parts are stored raw (no server key, no sniff, no dedupe) at the reserved row's `path`,
 `e2ee_pc/{channel_id}/{blob_id}`. Complete assembles them there and marks the row `Uploaded`.
 From then on the row is an ordinary channel blob: the claim (7.7.4), the fetch (7.7.3), every
-delete path and the sweep treat it as they treat a one-shot one. The server learns the
+delete path and the sweep treat it as they treat a one-shot one, except that the sweep waits a
+day for a chunked `Deleted` row whatever its reason (complete step 8). The server learns the
 ciphertext and its length, nothing else. Code: autumn `protected_upload.rs`, `e2ee_upload.rs`,
 `ratelimits.rs`, `api.rs`; delta `routes/channels/protected_storage.rs`; database
 `models/protected_blobs/`, `models/upload_sessions/`.
@@ -8936,18 +8943,26 @@ channel's.
 4. Every part recorded, else `UploadIncomplete` (400).
 5. The tier again (m2; m4 on refusal, as at part). The row's `size` equals `total_size`, else
    `InternalError`.
-6. **N3: extend `reserved_until` to `now + complete_budget + grace` BEFORE anything is
-   assembled.** Lost: the session `Aborted`, the multipart upload aborted, 404, nothing
-   assembled.
+6. **N3: extend `reserved_until` to `now + complete_budget + grace`, never past `expires_at +
+   grace`, BEFORE anything is assembled.** Lost: the session `Aborted`, the multipart upload
+   aborted, 404, nothing assembled.
 7. The session's compare-and-set `Pending -> Completing`, its composite slot holding the blob
    id. Lost to a part still in flight: `UploadSessionConflict` (409). Lost to a racing
    complete: it is joined.
 8. Assemble once (an object already at the path is a retry after a crash, and is kept), then
-   `mark_protected_blob_uploaded`, then the session `Completed`. The owner's release and the
-   access pass do not read `reserved_until`, so they can still take the row between 6 and 8.
-   The mark then misses: 404, and the assembled object is the sweep's (arm (c)).
+   `mark_protected_blob_uploaded`, then the session `Completed`. The owner's release, the
+   access pass and the reaper do not read `reserved_until`, so they can still take the row
+   between 6 and 8, and the assembly can land after the release. The mark then misses: 404,
+   logged at warn as `PROTECTED_CHUNKED_ASSEMBLED_AFTER_RELEASE blob=<id> channel=<id>` (no
+   user id). The object is the sweep's: a chunked `Deleted` row waits 24 hours
+   (`RECONCILED_SWEEP_AGE`) before arm (c) takes it, whatever its reason, so the row is still
+   there when the late object is, and arm (c) deletes the object, then the row, under the
+   legal-hold checks of 7.7.5. Nothing lists `e2ee_pc/` for objects without a row; the wait is
+   what keeps a late object from being orphaned (wave-3 audit).
 
-**Re-entry of a `Completing` session** (a crash, a lost answer, the loser of a race): the row
+**Re-entry of a `Completing` session** (a crash, a lost answer, the loser of a race): past
+`expires_at + grace / 2` it is the 404 before anything is read or moved, as on the DM kind,
+clear of the reaper (`expires_at + grace`). Before that, the row
 decides. `Uploaded` or `Attached`: the session is finished, `{ id }`. `Deleted`: the multipart
 upload is aborted, 404, and the session stays `Completing` for the reaper. `Reserved`: step 6,
 then 8. If step 6 fails, the row is read again: `Uploaded` or `Attached` (a racing complete
@@ -8987,9 +9002,10 @@ ceiling. It is never the plaintext `max_bytes` that `limits` answers.
   2 h of idle time (`idle_window_secs` 7200), never past the session's expiry plus
   `complete_grace_secs` (3600). An upload that sends no more parts gives its reservation back
   2 h after its last part, or 2 h after create if it never sent one (N2).
-- Complete sets it to `now + complete_budget + grace` (900 s + 3600 s) before it assembles
-  (N3). That is never past `expires_at + grace`, because a fresh complete is refused after
-  `expires_at - complete_budget` (M4).
+- Complete sets it to `min(now + complete_budget + grace, expires_at + grace)` (900 s +
+  3600 s) before it assembles (N3). A fresh complete never reaches the cut, because it is
+  refused after `expires_at - complete_budget` (M4); a `Completing` re-entry, open until
+  `expires_at + grace / 2`, is cut to it. A reservation never lives past `expires_at + grace`.
 - **Extend before uploaded (N3).** The extend is a compare-and-set: `Reserved`, chunked, unheld
   and `reserved_until >= now`; a target at or before `now` is refused. The idle pass takes a row
   only through its own compare-and-set on the same field (`reserved_until < now`;
@@ -9002,8 +9018,13 @@ ceiling. It is never the plaintext `max_bytes` that `limits` answers.
   path. A `Completing` re-entry that comes after `reserved_until` lapsed (more than
   `complete_budget + grace` after the first attempt) cannot extend: it aborts the multipart
   upload and answers 404, and the idle pass may take the row. If the first attempt had already
-  assembled the object, arm (c) deletes it at the row's `path`, so nothing is orphaned. The
-  client starts again with a new create and the same encrypted file.
+  assembled the object, or assembles it after the row was taken (a release between step 6 and
+  the mark), arm (c) deletes it at the row's `path` with the row. That holds because a chunked
+  `Deleted` row waits 24 hours before arm (c) takes it: the re-entry bound (`expires_at +
+  grace / 2`) and the reaper's abort of a released row's upload (at once, hourly) keep every
+  late assembly inside that day. A late assembly is logged as
+  `PROTECTED_CHUNKED_ASSEMBLED_AFTER_RELEASE`. The client starts again with a new create and
+  the same encrypted file.
 
 **The reaper (crond, hourly; `prune_upload_sessions`).** Store work first, the row second.
 
@@ -9013,6 +9034,11 @@ ceiling. It is never the plaintext `max_bytes` that `limits` answers.
   held, else it is aborted and released. The reaper never deletes an `e2ee_pc/` object (M5);
   arm (c) does that. A session whose row is already `Deleted` (the owner, the access pass, the
   idle pass) is taken at once, not at expiry (wave-2 audit MINOR 2 and 4).
+- On the plaintext and DM kinds the reaper deletes an assembled object only at the path the
+  session's kind and id give (`UploadSession::path_for`). A row whose stored path says
+  otherwise (corrupt, hand-edited) could name any object, a channel file included: it is
+  logged as `UPLOAD_SESSION_PATH_NOT_ITS_OWN session=<id> kind=<kind>` and the object is kept
+  (wave-3 audit).
 - The multipart sweep: under `e2ee_chunked/` and `e2ee_pc/` only, an upload that began more
   than 2 h ago (a constant, never config) and that no session names is aborted (7.7.13).
 - The access pass (arm (a2) of `prune_protected_blobs`): a chunked reservation whose uploader

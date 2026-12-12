@@ -25,6 +25,11 @@
 //!   rather than at its expiry (MINOR 2, MINOR 4).
 //! - `Completed`: the row is dropped at expiry.
 //!
+//! The reaper deletes an object only at the path its session's kind and id
+//! give (`UploadSession::path_for`). A stored path that says otherwise (a
+//! corrupt or hand-edited row) could name any object of the bucket, a
+//! channel file under `e2ee_pc/` included: it is logged and its object kept.
+//!
 //! The multipart sweep lists exactly `e2ee_chunked/` and `e2ee_pc/`, never
 //! `chunked/` (the plaintext uploads), and aborts an upload only when it was
 //! initiated more than `MULTIPART_SWEEP_MIN_AGE` ago AND no session owns it
@@ -250,6 +255,22 @@ fn past_grace(session: &UploadSession, now: Timestamp, grace: Duration) -> bool 
         .is_some_and(|end| end < now)
 }
 
+/// Whether the session's stored path is the one its kind and id give, the
+/// only object the reaper may delete
+fn path_is_its_own(session: &UploadSession) -> bool {
+    session.path == UploadSession::path_for(&session.kind, &session.id)
+}
+
+/// A stored path that is not the session's own: the object there is kept
+fn keep_foreign_object(session: &UploadSession) {
+    error!(
+        "UPLOAD_SESSION_PATH_NOT_ITS_OWN session={} kind={}: the stored path is not the one its \
+         kind and id give; the object there is kept",
+        session.id,
+        session.kind.as_variant_str()
+    );
+}
+
 /// Abort the session's multipart upload. A session that never stored one
 /// has nothing to abort.
 async fn abort<B: Backend>(backend: &B, session: &UploadSession) -> Result<()> {
@@ -329,7 +350,9 @@ async fn resolve_attachment<B: Backend>(backend: &B, session: &UploadSession) ->
             };
 
             if !hash_owned {
-                if backend.exists(&session.bucket_id, &session.path).await? {
+                if !path_is_its_own(session) {
+                    keep_foreign_object(session);
+                } else if backend.exists(&session.bucket_id, &session.path).await? {
                     // Assembled but never registered: nothing else can ever
                     // find or delete this object
                     backend.delete(&session.bucket_id, &session.path).await?;
@@ -376,7 +399,9 @@ async fn resolve_dm_completing<B: Backend>(backend: &B, session: &UploadSession)
         return Ok(());
     }
 
-    if backend.exists(bucket_id, path).await? {
+    if !path_is_its_own(session) {
+        keep_foreign_object(session);
+    } else if backend.exists(bucket_id, path).await? {
         // MINOR 3: a late re-entry may mint the row at any moment. Read
         // again right before the delete...
         if dm_blob_owns(backend, session).await? {
@@ -1182,9 +1207,13 @@ mod tests {
         assert!(refused.is_err(), "the pending upload was not aborted");
 
         // A completing session whose assembled object was never registered:
-        // the object is invisible to every pruner, so the sweep deletes it
-        let key = format!("chunked/{}", new_id());
+        // the object is invisible to every pruner, so the sweep deletes it.
+        // It is at the session's own path, the only one the reaper deletes.
+        let mut orphan = expired_attachment(UploadSessionState::Completing, String::new());
+        let key = orphan.path.clone();
+        assert_eq!(key, format!("chunked/{}", orphan.id));
         let upload_id = scratch.upload(&key).await;
+        orphan.s3_upload_id = upload_id.clone();
         scratch.objects.borrow_mut().push(key.clone());
         let etag = upload_part_to_s3(BUCKET, &key, &upload_id, 1, vec![7u8; 5 * 1024 * 1024])
             .await
@@ -1194,8 +1223,6 @@ mod tests {
             .unwrap();
         assert!(object_exists_in_s3(BUCKET, &key).await.unwrap());
 
-        let mut orphan = expired_attachment(UploadSessionState::Completing, upload_id);
-        orphan.path = key.clone();
         orphan.composite_hash = Some("no-such-hash-row".into());
         db.insert_upload_session(&orphan).await.unwrap();
 
@@ -1342,6 +1369,51 @@ mod tests {
         );
         assert_eq!(shape(&db, &reserved.id).await, aborted_shape());
         assert!(fake.has_object(&reserved.path));
+    }
+
+    /// Wave-3 audit item 2: the reaper deletes an object only at the path
+    /// the session's kind and id give. A corrupt DM row whose stored path
+    /// names a channel file under `e2ee_pc/`, and a plaintext row that names
+    /// another session's key, leave those objects; their uploads are still
+    /// aborted and the rows go. The control, an unowned object at its own
+    /// session's path, is deleted.
+    #[tokio::test]
+    async fn reaper_keeps_object_when_path_not_its_own() {
+        let (db, _guard) = test_db().await;
+        let fake = Fake::new(&db);
+        let channel_file = ProtectedChannelBlob::object_path(&new_id(), &new_id());
+        let other_key = format!("chunked/{}", new_id());
+
+        let mut dm = dm_session(UploadSessionState::Completing, ago(Duration::hours(2)));
+        dm.path = channel_file.clone();
+        let mut plaintext =
+            expired_attachment(UploadSessionState::Completing, "mpu-plain".to_string());
+        plaintext.path = other_key.clone();
+        let own = dm_session(UploadSessionState::Completing, ago(Duration::hours(2)));
+
+        for (session, object) in [
+            (&dm, &channel_file),
+            (&plaintext, &other_key),
+            (&own, &own.path),
+        ] {
+            fake.object(object);
+            db.insert_upload_session(session).await.unwrap();
+            let label = session.kind.as_variant_str();
+            let reaped = reap(&fake, session, Timestamp::now_utc(), GRACE).await;
+            assert_eq!(reaped.unwrap(), Reaped::Removed, "{label}");
+            assert!(session_row(&db, &session.id).await.is_none(), "{label}");
+            let abort = format!("{}#{}", session.path, session.s3_upload_id);
+            assert!(fake.calls_of("abort").contains(&abort), "{label}");
+        }
+
+        assert!(
+            fake.has_object(&channel_file),
+            "the reaper deleted an e2ee_pc/ object a corrupt row named"
+        );
+        assert!(fake.has_object(&other_key));
+        // The control: at its own path the same unowned object goes
+        assert!(!fake.has_object(&own.path));
+        assert_eq!(fake.calls_of("delete"), vec![own.path.clone()]);
     }
 
     /// MinIO, M5. An unowned protected session is aborted and its row

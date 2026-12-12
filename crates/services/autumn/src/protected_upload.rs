@@ -168,13 +168,39 @@ fn reservation_deadline(
     }
 }
 
-/// N3, M4: where complete puts `reserved_until` before it assembles. Never
-/// past the session's expiry plus the grace, because complete is refused
-/// after `expires_at - complete_budget`.
-fn completion_deadline(now: Timestamp, block: &E2eeAttachmentFeatures) -> Result<Timestamp> {
-    now.checked_add(seconds(block.complete_budget_secs))
-        .and_then(|at| at.checked_add(seconds(block.complete_grace_secs)))
-        .ok_or_else(|| create_error!(InternalError))
+/// N3, M4: where complete puts `reserved_until` before it assembles: the
+/// budget and the grace from now, cut to the session's expiry plus the
+/// grace. A fresh complete is refused after `expires_at - complete_budget`,
+/// so the cut only ever shortens a late `Completing` re-entry.
+fn completion_deadline(
+    now: Timestamp,
+    upload: &UploadSession,
+    block: &E2eeAttachmentFeatures,
+) -> Result<Timestamp> {
+    let wanted = now
+        .checked_add(seconds(block.complete_budget_secs))
+        .and_then(|at| at.checked_add(seconds(block.complete_grace_secs)));
+    let last = upload
+        .expires_at
+        .checked_add(seconds(block.complete_grace_secs));
+    match (wanted, last) {
+        (Some(wanted), Some(last)) => Ok(if wanted <= last { wanted } else { last }),
+        _ => Err(create_error!(InternalError)),
+    }
+}
+
+/// Whether a `Completing` session may still be re-entered at `now`: until
+/// half the grace past its expiry, never after, as the DM kind's. The
+/// reaper takes the session at `expires_at + grace`, and a re-entry that
+/// late could still be assembling when its row is released and swept.
+fn completing_reentry_open(upload: &UploadSession, now: Timestamp, grace_secs: u32) -> bool {
+    match upload
+        .expires_at
+        .checked_add(Duration::seconds(i64::from(grace_secs / 2)))
+    {
+        Some(deadline) => now <= deadline,
+        None => false,
+    }
 }
 
 /// A session the calling device owns, bound to the channel in the path
@@ -603,9 +629,23 @@ async fn commit(db: &Database, upload: &UploadSession, blob_id: &str) -> Result<
 
     if let Err(error) = db.mark_protected_blob_uploaded(blob_id).await {
         // The row was released meanwhile (the access pass or the owner's
-        // release). Its object is the sweep's; the session is the reaper's.
+        // release). Its object is the sweep's: a chunked `Deleted` row waits
+        // a day before arm (c) deletes the object at its path, so an object
+        // assembled after the release still finds its row there. The
+        // session is the reaper's.
         return Err(match error.error_type {
-            ErrorType::NotFound => not_found(),
+            ErrorType::NotFound => {
+                let channel_id = match &upload.kind {
+                    UploadSessionKind::ProtectedChannel { channel_id, .. } => channel_id.as_str(),
+                    _ => "",
+                };
+                tracing::warn!(
+                    "PROTECTED_CHUNKED_ASSEMBLED_AFTER_RELEASE blob={blob_id} \
+                     channel={channel_id}: the object was assembled after its row was \
+                     released; arm (c) deletes it with the row"
+                );
+                not_found()
+            }
             _ => error,
         });
     }
@@ -623,6 +663,12 @@ async fn resume(
     now: Timestamp,
     settings: &UploadSettings,
 ) -> Result<String> {
+    // Keep clear of the reaper and of arm (c); a fresh complete is always
+    // inside this (M4)
+    if !completing_reentry_open(upload, now, settings.block.effective_complete_grace_secs()) {
+        return Err(not_found());
+    }
+
     let row = or_miss(db.fetch_protected_blob(channel_id, blob_id).await)?;
     match row.state {
         // A crash after the commit: only the session is left
@@ -639,7 +685,7 @@ async fn resume(
     }
 
     // 6 (N3)
-    let until = completion_deadline(now, &settings.block)?;
+    let until = completion_deadline(now, upload, &settings.block)?;
     if !db
         .extend_protected_blob_reservation(blob_id, now, until)
         .await?
@@ -717,7 +763,7 @@ async fn complete(
     // 6 (N3): the reservation is extended BEFORE anything is assembled or
     // committed. From here the idle pass cannot take the row until
     // `until`; if it took it first, nothing is assembled.
-    let until = completion_deadline(now, &settings.block)?;
+    let until = completion_deadline(now, &upload, &settings.block)?;
     if !db
         .extend_protected_blob_reservation(&blob_id, now, until)
         .await?
@@ -1733,11 +1779,27 @@ pub(crate) mod tests {
             later(now, 1_800 + GRACE_SECS)
         );
 
-        // N3: the budget and the grace from now
+        // N3: the budget and the grace from now, cut to the session's
+        // expiry plus the grace (a re-entry ten minutes after the expiry)
+        upload.expires_at = later(now, 48 * 3_600);
         assert_eq!(
-            completion_deadline(now, &shipped).unwrap(),
+            completion_deadline(now, &upload, &shipped).unwrap(),
             later(now, BUDGET_SECS + GRACE_SECS)
         );
+        upload.expires_at = later(now, -600);
+        assert_eq!(
+            completion_deadline(now, &upload, &shipped).unwrap(),
+            later(now, -600 + GRACE_SECS)
+        );
+
+        // A re-entry is open until half the grace past the expiry
+        let bound = later(upload.expires_at, GRACE_SECS / 2);
+        assert!(completing_reentry_open(&upload, bound, GRACE_SECS as u32));
+        assert!(!completing_reentry_open(
+            &upload,
+            later_ms(bound, 1),
+            GRACE_SECS as u32
+        ));
     }
 
     // -----------------------------------------------------------------
@@ -3369,6 +3431,81 @@ pub(crate) mod tests {
 
             // Every file counted once
             assert_eq!(case.storage(CHANNEL).await, (size + 3 * SMALL, 0));
+        })
+        .await;
+    }
+
+    /// Wave-3 audit item 1: a `Completing` re-entry is open until half the
+    /// grace past the session's expiry, and no later. Past it: the one 404,
+    /// nothing assembled, the row and its deadline untouched. At the bound
+    /// it completes, and the reservation it extends ends at the session's
+    /// expiry plus the grace, not at the budget and the grace from now.
+    #[tokio::test]
+    async fn protected_completing_reentry_refused_near_grace() {
+        with_db(|db| async move {
+            let mut case = Case::new(db);
+            // An idle window longer than the session: the row lives to the
+            // session's expiry plus the grace, so only the bound refuses
+            case.settings.block.idle_window_secs = 400_000;
+            let now = now_ms();
+            let at = later(now, 60);
+            let me = member();
+            let grace = case.settings.block.effective_complete_grace_secs();
+            assert_eq!(i64::from(grace), GRACE_SECS);
+            let half_ms = GRACE_SECS / 2 * 1_000;
+
+            // Two sessions that crashed after the compare-and-set, before
+            // the store assembled
+            let mut completing = Vec::new();
+            for _ in 0..2 {
+                let upload = case.open_with_part(SMALL, now, at).await;
+                let blob_id = blob_of(&upload);
+                assert!(case
+                    .db
+                    .begin_upload_session_complete(&upload.id, &blob_id)
+                    .await
+                    .unwrap()
+                    .is_some());
+                assert_eq!(
+                    until_of(&case.row(&upload).await),
+                    millis(&upload.expires_at) + GRACE_SECS * 1_000
+                );
+                completing.push(upload);
+            }
+            let (late, last) = (&completing[0], &completing[1]);
+
+            // One millisecond past half the grace: refused, nothing moves
+            let past = later_ms(late.expires_at, half_ms + 1);
+            let until = until_of(&case.row(late).await);
+            let answer = case.complete(&me, CHANNEL, &late.id, past).await;
+            assert_not_found(answer, "past half the grace").await;
+            assert!(!object_at(late).await);
+            let row = case.row(late).await;
+            assert_eq!(row.state, ProtectedBlobState::Reserved);
+            assert_eq!(until_of(&row), until);
+            assert_eq!(
+                case.upload(&late.id).await.state,
+                UploadSessionState::Completing
+            );
+            assert_eq!(case.storage(CHANNEL).await, (0, 2 * SMALL));
+
+            // At the bound itself: completed, the deadline cut to the
+            // session's expiry plus the grace
+            let bound = later_ms(last.expires_at, half_ms);
+            let id = case.complete(&me, CHANNEL, &last.id, bound).await.unwrap();
+            assert_eq!(id, blob_of(last));
+            let row = case.row(last).await;
+            assert_eq!(row.state, ProtectedBlobState::Uploaded);
+            assert_eq!(
+                until_of(&row),
+                millis(&last.expires_at) + GRACE_SECS * 1_000
+            );
+            assert!(until_of(&row) < millis(&bound) + (BUDGET_SECS + GRACE_SECS) * 1_000);
+            assert!(object_at(last).await);
+            assert_eq!(
+                case.upload(&last.id).await.state,
+                UploadSessionState::Completed
+            );
         })
         .await;
     }

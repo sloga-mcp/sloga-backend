@@ -27,7 +27,7 @@ use iso8601_timestamp::{Duration, Timestamp};
 use revolt_config::{FilesS3, ProtectedChannelFeatures};
 use revolt_database::{
     mongodb::bson::{doc, Document},
-    now_ms, prot_tank_account, prot_tank_target_key,
+    now_ms, prot_tank_account, prot_tank_target_key, release_day,
     test_teardown::TestDatabaseGuard,
     Channel, ChannelEntitlement, ChannelEntitlementSource, ChannelEntitlementState, Database,
     DatabaseInfo, EncryptedPayload, Message, ProtAccount, ProtTank, ProtTankTarget,
@@ -297,6 +297,14 @@ impl World {
     }
 
     async fn reserve(&mut self, place: &Place, size: usize, chunked: bool) -> File {
+        let file = self.reservation(place, size, chunked).await;
+        self.store(&file).await;
+        file
+    }
+
+    /// Reserve the row and store nothing yet: a chunked upload whose object
+    /// is not assembled
+    async fn reservation(&mut self, place: &Place, size: usize, chunked: bool) -> File {
         let id = new_id();
         let now = Timestamp::now_utc();
         let row = ProtectedChannelBlob {
@@ -326,17 +334,23 @@ impl World {
             .await
             .expect("reserve");
         self.litter.paths.push(row.path.clone());
+
+        File { row, data }
+    }
+
+    /// Store the object of `file` at its row's path, as the last write of an
+    /// upload or a chunked assembly does
+    async fn store(&self, file: &File) {
+        let size = file.data.len() as u64;
         upload_raw_stream_to_s3(
-            &row.bucket_id,
-            &row.path,
-            futures::stream::iter([Ok::<_, revolt_result::Error>(data.clone())]),
-            size as u64,
-            size as u64,
+            &file.row.bucket_id,
+            &file.row.path,
+            futures::stream::iter([Ok::<_, revolt_result::Error>(file.data.clone())]),
+            size,
+            size,
         )
         .await
         .expect("store the object");
-
-        File { row, data }
     }
 
     /// A finished upload
@@ -1289,7 +1303,15 @@ async fn m5_pc_unowned_under_server_hold_object_stays() {
     world.assert_bytes(&[&file]).await;
     world.assert_counters(&[], &[], "released").await;
 
+    // A chunked row waits the day, hold or not (wave-3 audit item 1)
     world.pass(SHORTLY).await;
+    let report = world.tick().await;
+    assert_eq!((report.sweep.done, report.sweep.held), (0, 0));
+    world
+        .assert_objects(&[&file], "a chunked row waits a day")
+        .await;
+
+    world.pass(A_DAY).await;
     for _ in 0..2 {
         let report = world.tick().await;
         assert_eq!((report.sweep.done, report.sweep.held), (0, 1));
@@ -1304,6 +1326,99 @@ async fn m5_pc_unowned_under_server_hold_object_stays() {
     let report = world.tick().await;
     assert_eq!((report.sweep.done, report.sweep.held), (1, 0));
     world.assert_no_rows(&[&file]).await;
+    world.assert_objects(&[], "hold cleared").await;
+
+    world.finish().await;
+}
+
+/// Wave-3 audit item 1: a chunked upload's row is released (the owner's
+/// release, the access pass) while its complete is between the extend and
+/// the mark. The assembly lands after the release and the mark misses. The
+/// row outlasts the 15 minutes of a one-shot row, so arm (c) finds it again
+/// once the late object is there, and deletes the object, then the row. A
+/// server under legal hold keeps both until the hold is cleared.
+#[tokio::test]
+async fn late_assembly_after_release_object_reaped_by_arm_c() {
+    let mut world = world().await;
+    let place = world.place().await;
+    let held_place = world.place().await;
+    let late = world.reservation(&place, 1_000, true).await;
+    let held = world.reservation(&held_place, 2_000, true).await;
+    world
+        .assert_counters(&[], &[&late, &held], "reserved")
+        .await;
+    world
+        .db
+        .set_server_legal_hold(&ServerLegalHold {
+            id: held_place.server.clone(),
+            set_at: Timestamp::now_utc(),
+            set_by: ADMIN.to_string(),
+            note: None,
+        })
+        .await
+        .expect("hold");
+
+    // Released mid-commit: after the extend, before the assembly lands
+    let day = release_day(&Timestamp::now_utc());
+    for file in [&late, &held] {
+        let released = world
+            .db
+            .release_chunked_protected_reservation(
+                file.id(),
+                ProtectedBlobDeletedReason::Aborted,
+                day,
+            )
+            .await
+            .expect("release");
+        assert!(released, "{}", file.id());
+    }
+    world
+        .assert_marked(&[&late, &held], &ProtectedBlobDeletedReason::Aborted)
+        .await;
+    world.assert_counters(&[], &[], "released").await;
+    world.assert_objects(&[], "nothing assembled yet").await;
+
+    // Past the 15 minutes of a one-shot row: both rows stay
+    world.pass(SHORTLY).await;
+    let report = world.tick().await;
+    assert_eq!(report.sweep.done, 0);
+    world
+        .assert_marked(&[&late, &held], &ProtectedBlobDeletedReason::Aborted)
+        .await;
+
+    // The assembly lands; the mark misses
+    for file in [&late, &held] {
+        world.store(file).await;
+        let mark = world.db.mark_protected_blob_uploaded(file.id()).await;
+        assert!(mark.is_err(), "{}", file.id());
+    }
+    world
+        .assert_objects(&[&late, &held], "assembled after the release")
+        .await;
+    let report = world.tick().await;
+    assert_eq!(report.sweep.done, 0);
+    world.assert_counters(&[], &[], "assembled").await;
+
+    // A day on: the late object goes with its row; the hold keeps both
+    world.pass(A_DAY).await;
+    let report = world.tick().await;
+    assert_eq!((report.sweep.done, report.sweep.held), (1, 1));
+    world.assert_no_rows(&[&late]).await;
+    world
+        .assert_marked(&[&held], &ProtectedBlobDeletedReason::Aborted)
+        .await;
+    world.assert_objects(&[&held], "held").await;
+    world.assert_bytes(&[&held]).await;
+
+    // Nothing but the hold kept it
+    world
+        .db
+        .clear_server_legal_hold(&held_place.server)
+        .await
+        .expect("clear");
+    let report = world.tick().await;
+    assert_eq!((report.sweep.done, report.sweep.held), (1, 0));
+    world.assert_no_rows(&[&held]).await;
     world.assert_objects(&[], "hold cleared").await;
 
     world.finish().await;

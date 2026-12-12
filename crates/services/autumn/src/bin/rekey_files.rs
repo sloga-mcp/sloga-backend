@@ -1418,9 +1418,22 @@ async fn take_lease(mongo: &MongoDb, subcommand: &str) -> Result<HeldLease, i32>
 // ---------------------------------------------------------------------------
 // check-config: the autumn boot guard [A1] and known-answer probe [A9]
 //
-// needed_key_ids .. probe_file_key are duplicated verbatim from
-// crates/services/autumn/src/main.rs (logging goes to stdout/stderr here)
+// guard_legacy_session_filter .. probe_file_key are duplicated verbatim from
+// crates/services/autumn/src/main.rs (logging goes to stdout/stderr here);
+// the_key_guard_copy_matches_autumn_word_for_word compares the copies
 // ---------------------------------------------------------------------------
+
+/// The guard's legacy predicate for upload sessions: active ones with no
+/// `key_id`, of the plaintext kind only (a row written before `kind` existed
+/// has no field). E2EE and protected sessions carry no key_id and store
+/// their parts raw.
+fn guard_legacy_session_filter() -> Document {
+    doc! {
+        "key_id": Bson::Null,
+        "state": { "$in": active_session_states() },
+        "$or": [{ "kind": { "$exists": false } }, { "kind": "Attachment" }],
+    }
+}
 
 /// Every file key id that a stored object or an active upload session still
 /// needs. "legacy" stands for rows with no `key_id`.
@@ -1471,16 +1484,7 @@ async fn needed_key_ids(mongo: &MongoDb) -> Result<BTreeSet<String>, String> {
             "e2ee_blobs",
             doc! { "key_id": Bson::Null, "iv": { "$ne": "" } },
         ),
-        (
-            "upload_sessions",
-            // Only plaintext sessions use the legacy key: E2EE and protected
-            // sessions carry no key_id and store their parts raw
-            doc! {
-                "key_id": Bson::Null,
-                "state": { "$in": active_session_states() },
-                "$or": [{ "kind": { "$exists": false } }, { "kind": "Attachment" }],
-            },
-        ),
+        ("upload_sessions", guard_legacy_session_filter()),
     ];
     for (collection, filter) in legacy {
         let count = mongo
@@ -5193,11 +5197,19 @@ mod tests {
             doc! { "key_id": Bson::Null, "iv": { "$ne": "" } }
         );
         assert_eq!(named_row_filter(), doc! { "key_id": { "$ne": Bson::Null } });
-        // The guard's live-session predicate is the state clause alone; the
-        // tool's selection also keeps to the Attachment kind (Phase 4 slice 2)
+        // The tool's live-session selection and the guard's legacy-session
+        // predicate both keep to the Attachment kind (Phase 4 slice 2)
         assert_eq!(
             live_session_filter(),
             doc! {
+                "state": { "$in": ["Pending", "Completing"] },
+                "$or": [{ "kind": { "$exists": false } }, { "kind": "Attachment" }],
+            }
+        );
+        assert_eq!(
+            guard_legacy_session_filter(),
+            doc! {
+                "key_id": Bson::Null,
                 "state": { "$in": ["Pending", "Completing"] },
                 "$or": [{ "kind": { "$exists": false } }, { "kind": "Attachment" }],
             }
@@ -5728,6 +5740,11 @@ mod tests {
                 assert!(old.remove("kind").is_some());
                 for row in [&current, &old] {
                     assert!(mongo_matches(&live_session_filter(), row));
+                    // The start-up key guard counts it as legacy
+                    assert_eq!(
+                        mongo_matches(&guard_legacy_session_filter(), row),
+                        key_id.is_none()
+                    );
                     assert_eq!(
                         mongo_matches(&legacy_session_filter(), row),
                         key_id.is_none()
@@ -5759,6 +5776,19 @@ mod tests {
                         key_id.is_none(),
                         "{label}"
                     );
+                    // The start-up key guard never counts it as legacy...
+                    assert!(
+                        !mongo_matches(&guard_legacy_session_filter(), &row),
+                        "{label}"
+                    );
+                    // ...and the kind clause alone keeps it out
+                    let mut blind_guard = guard_legacy_session_filter();
+                    assert!(blind_guard.remove("$or").is_some());
+                    assert_eq!(
+                        mongo_matches(&blind_guard, &row),
+                        key_id.is_none(),
+                        "{label}"
+                    );
                     // Its path still protects its object from the sweeps
                     assert!(mongo_matches(&session_paths_filter(), &row), "{label}");
                 }
@@ -5771,9 +5801,47 @@ mod tests {
             for session in [&attachment, &e2ee, &protected] {
                 let row = session_row(session, &state, None);
                 assert!(!mongo_matches(&live_session_filter(), &row));
+                assert!(!mongo_matches(&guard_legacy_session_filter(), &row));
                 assert!(mongo_matches(&session_paths_filter(), &row));
             }
         }
+    }
+
+    /// The text of the item that begins with `head` in `source`, through the
+    /// first line that closes at column 0
+    fn item_text<'a>(source: &'a str, head: &str) -> &'a str {
+        let start = source
+            .find(head)
+            .unwrap_or_else(|| panic!("{head} not found"));
+        let rest = &source[start..];
+        let end = rest
+            .find("\n}\n")
+            .unwrap_or_else(|| panic!("{head} never closes"));
+        &rest[..end + 3]
+    }
+
+    /// `check-config` copies autumn's start-up key guard; the copies must
+    /// stay word for word the same, or the tool stops answering what autumn
+    /// answers at start (Phase 4 slice 2 added the kind clause to both)
+    #[test]
+    fn the_key_guard_copy_matches_autumn_word_for_word() {
+        let (tool, _tests) = include_str!("rekey_files.rs")
+            .split_once("#[cfg(test)]\nmod tests {")
+            .expect("the test module follows the tool");
+        let autumn = include_str!("../main.rs");
+        for head in [
+            "fn active_session_states() -> Bson {",
+            "fn guard_legacy_session_filter() -> Document {",
+            "async fn needed_key_ids(mongo: &MongoDb)",
+        ] {
+            let copy = item_text(tool, head);
+            assert_eq!(copy, item_text(autumn, head), "{head}");
+            // Control: the whole item is compared, not its first line
+            assert!(copy.lines().count() > 3, "{head}");
+        }
+        // The copy counts legacy sessions through the shared predicate
+        assert!(item_text(tool, "async fn needed_key_ids(mongo: &MongoDb)")
+            .contains("(\"upload_sessions\", guard_legacy_session_filter()),"));
     }
 
     /// A chunked DM blob as autumn mints it at complete: the session's id
