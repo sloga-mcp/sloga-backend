@@ -108,8 +108,10 @@ pub struct ResponseProtectedStorageReleased {
 /// day. Uploads under a legal hold, small uploads and sent files are not
 /// touched. Answers how many were released and names nobody.
 ///
-/// The server owner only, who must also pass the checks of the storage
-/// route. Anyone else gets its 404.
+/// The server owner only, who must also pass the access checks of the
+/// storage route. Anyone else gets its 404. Unlike the storage routes it
+/// answers on a frozen or deleted channel, or one with no entitlement:
+/// releasing only gives storage back.
 #[openapi(tag = "E2EE")]
 #[post("/<target>/protected_storage/release_pending")]
 pub async fn release_pending_protected_uploads(
@@ -121,18 +123,18 @@ pub async fn release_pending_protected_uploads(
     // Not gated on `[features.e2ee_attachments]`: what was reserved while
     // it was on stays releasable after it is turned off
     files_gate().await?;
-    let access = authorize(db, &user, &session, target.id, Caller::Owner).await?;
+    // Steps 2 to 5 and the owner check, but not step 6 (the entitlement):
+    // a release only gives bytes back, so the owner of a stopped channel
+    // can still stop the uploads that hold its storage (wave-2 audit)
+    let channel_id = authorize_access(db, &user, &session, target.id, Caller::Owner).await?;
 
     let released = db
         .release_chunked_protected_reservations_for_channel(
-            &access.channel_id,
+            &channel_id,
             release_day(&Timestamp::now_utc()),
         )
         .await?;
-    log::info!(
-        "PROTECTED_STORAGE_RELEASE_PENDING channel={} released={released}",
-        access.channel_id
-    );
+    log::info!("PROTECTED_STORAGE_RELEASE_PENDING channel={channel_id} released={released}");
     Ok(Json(ResponseProtectedStorageReleased { released }))
 }
 
@@ -193,10 +195,8 @@ struct Access {
     entitlement: ChannelEntitlement,
 }
 
-/// Steps 2 to 6 of the file routes' fetch. Steps 3 to 5, and the owner
-/// check after them, all miss with the same `NotFound`: a protected server
-/// text channel, access to it (the seat reconciler's predicate: no bot, no
-/// staff), an active seat, and the calling device in the open Text group.
+/// Steps 2 to 6 of the file routes' fetch: `authorize_access`, then the
+/// entitlement
 async fn authorize(
     db: &Database,
     user: &User,
@@ -204,6 +204,33 @@ async fn authorize(
     channel_id: &str,
     caller: Caller,
 ) -> Result<Access> {
+    let channel_id = authorize_access(db, user, session, channel_id, caller).await?;
+
+    // 6. A missing entitlement refuses, unlike the send's gate
+    let entitlement = db
+        .fetch_channel_entitlement(&channel_id)
+        .await?
+        .filter(|entitlement| entitlement.allows_text_traffic())
+        .ok_or_else(|| create_error!(ProtTankFrozen))?;
+
+    Ok(Access {
+        channel_id,
+        entitlement,
+    })
+}
+
+/// Steps 2 to 5 of the file routes' fetch, and the owner check after them;
+/// the channel's id. Steps 3 to 5 and the owner check all miss with the
+/// same `NotFound`: a protected server text channel, access to it (the seat
+/// reconciler's predicate: no bot, no staff), an active seat, and the
+/// calling device in the open Text group.
+async fn authorize_access(
+    db: &Database,
+    user: &User,
+    session: &Session,
+    channel_id: &str,
+    caller: Caller,
+) -> Result<String> {
     // 2
     let device_id = bound_device_id(db, user, session).await?;
 
@@ -244,17 +271,7 @@ async fn authorize(
         return Err(not_found());
     }
 
-    // 6. A missing entitlement refuses, unlike the send's gate
-    let entitlement = db
-        .fetch_channel_entitlement(channel.id())
-        .await?
-        .filter(|entitlement| entitlement.allows_text_traffic())
-        .ok_or_else(|| create_error!(ProtTankFrozen))?;
-
-    Ok(Access {
-        channel_id: channel.id().to_string(),
-        entitlement,
-    })
+    Ok(channel.id().to_string())
 }
 
 /// The limits of a reservation beside the counters it starts from. A value
@@ -1091,17 +1108,19 @@ mod tests {
         }
     }
 
-    /// Frozen, Deleted and no entitlement: the owner's release answers what
-    /// the breakdown does, and anyone else gets the 404. One fresh fixture
-    /// per state, so no session spends more than one call of the release's
-    /// 2-per-10-s bucket.
+    /// Frozen, Deleted and no entitlement: the owner's release still
+    /// answers and gives the reservation back (releasing only returns
+    /// bytes), while a member and a caller without a seat get the 404 and
+    /// release nothing. One fresh fixture per state, so no session spends
+    /// more than one call of the release's 2-per-10-s bucket.
     #[test]
-    fn a_stopped_channel_refuses_the_owners_release() {
-        crate::util::test::rt()
-            .block_on(Box::pin(a_stopped_channel_refuses_the_owners_release_case()))
+    fn a_stopped_channel_still_lets_the_owner_release() {
+        crate::util::test::rt().block_on(Box::pin(
+            a_stopped_channel_still_lets_the_owner_release_case(),
+        ))
     }
 
-    async fn a_stopped_channel_refuses_the_owners_release_case() {
+    async fn a_stopped_channel_still_lets_the_owner_release_case() {
         configure(true, true, 100).await;
         for state in [
             Some(ChannelEntitlementState::Frozen),
@@ -1114,18 +1133,9 @@ mod tests {
             let id = fixture.reserve_chunked(&fixture.member.id, 100).await;
             fixture.set_entitlement(state).await;
 
-            assert_refused(
-                &fixture
-                    .post(&fixture.owner_session, &fixture.release_path())
-                    .await,
-                Status::Forbidden,
-                "ProtTankFrozen",
-                &case,
-            );
             for session in [&unseated_session, &fixture.member_session] {
                 assert_miss(&fixture.post(session, &fixture.release_path()).await, &case);
             }
-
             let row = fixture.stored_blob(fixture.channel_id(), &id).await;
             assert_eq!(
                 row.state,
@@ -1134,6 +1144,28 @@ mod tests {
                 case,
                 row
             );
+
+            let answer = fixture
+                .post(&fixture.owner_session, &fixture.release_path())
+                .await;
+            assert_eq!(answer.0, Status::Ok, "{}: {:?}", case, answer);
+            assert_eq!(body(&answer), json!({ "released": 1 }), "{}", case);
+            let row = fixture.stored_blob(fixture.channel_id(), &id).await;
+            assert_eq!(
+                row.state,
+                ProtectedBlobState::Deleted,
+                "{}: {:?}",
+                case,
+                row
+            );
+            assert_eq!(
+                row.deleted_reason,
+                Some(ProtectedBlobDeletedReason::Aborted),
+                "{}: {:?}",
+                case,
+                row
+            );
+            assert_eq!(fixture.reserved().await, 0, "{}", case);
         }
     }
 

@@ -13,7 +13,8 @@
 //! ownership, kind or channel miss answers the same 404.
 //!
 //! The reservation lives while `reserved_until` is not past. Create and
-//! every part move it to `min(now + idle window, expires + grace)`; complete
+//! every well-formed part move it to `min(now + idle window, expires +
+//! grace)` (a part of the wrong index or size is not activity); complete
 //! moves it to `now + complete budget + grace` BEFORE anything is assembled
 //! or committed (N3), so the reconciler's idle pass, which takes a row only
 //! through its own compare-and-set on the same field, can never take a row
@@ -130,7 +131,9 @@ fn declared_size(total_size: i64, floor: u64, tier: &E2eeAttachmentTier) -> Resu
     Ok(total_size)
 }
 
-/// The tier refusal; `max` is the largest ciphertext the tier allows
+/// The tier refusal. `max` is the tier's CIPHERTEXT cap
+/// (`tier.max_ciphertext`, the units `total_size` declares), never the
+/// plaintext limit a client shows
 fn too_large(tier: &E2eeAttachmentTier) -> Error {
     create_error!(FileTooLarge {
         max: usize::try_from(tier.max_ciphertext).unwrap_or(usize::MAX)
@@ -545,6 +548,13 @@ async fn part(
         return Err(not_found());
     }
 
+    // The index and the exact size before anything moves: a PUT the
+    // session can never hold is not activity, so it never extends the
+    // reservation (the store checks again)
+    if upload.expected_part_size(part_number) != Some(body.len() as i64) {
+        return Err(create_error!(InvalidOperation));
+    }
+
     // M3: every part keeps the reservation alive. A row the idle pass (or
     // a release) took first is lost: the upload is given up.
     let until = reservation_deadline(now, &upload, &settings.block)?;
@@ -768,6 +778,9 @@ async fn abort(
 /// session for its parts. The caller must hold a seat in the channel, call
 /// from a device in its text group and be allowed to send files there.
 /// Nothing about the file is stored except its size.
+///
+/// A `FileTooLarge` answer's `max` is the tier's CIPHERTEXT cap, in the
+/// units `total_size` declares, not a plaintext limit.
 #[utoipa::path(
     post,
     path = "/protected/{channel_id}/uploads",
@@ -1990,7 +2003,8 @@ pub(crate) mod tests {
                 UploadSessionState::Pending
             );
 
-            // The store's own refusals: the index and the exact size
+            // The index and the exact size, refused before the
+            // reservation moves: an invalid PUT is not activity
             for (part_number, len) in [(0, SMALL), (2, SMALL), (1, SMALL - 1), (1, SMALL + 1)] {
                 let answer = case
                     .part(&me, CHANNEL, &upload.id, part_number, &bytes(len, 7), at)
@@ -1999,7 +2013,13 @@ pub(crate) mod tests {
                     matches!(error_of(answer, "the store"), ErrorType::InvalidOperation),
                     "part {part_number} of {len} bytes"
                 );
+                assert_eq!(
+                    until_of(&case.row(&upload).await),
+                    until,
+                    "part {part_number} of {len} bytes moved the reservation"
+                );
             }
+            assert!(case.upload(&upload.id).await.parts.is_empty());
 
             // Accepted while the channel is frozen; the same bytes again
             // are success, other bytes are not

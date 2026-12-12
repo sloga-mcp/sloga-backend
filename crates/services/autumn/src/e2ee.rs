@@ -92,6 +92,8 @@ fn check_one_shot_size(len: usize, enabled: bool) -> Result<()> {
 
     let cap = e2ee_one_shot_cap(enabled);
     if len > cap {
+        // `max` is the one-shot CIPHERTEXT cap (the AE2A body), not a
+        // plaintext size
         return Err(create_error!(FileTooLarge { max: cap }));
     }
 

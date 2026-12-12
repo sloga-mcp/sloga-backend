@@ -18,7 +18,9 @@ impl RatelimitResolver<Parts> for AutumnRatelimits {
             // ordinary upload bucket, and fetches are authenticated
             // per-recipient downloads rather than public CDN traffic
             (&Method::POST, &["e2ee"]) => ("e2ee_upload", None),
-            (&Method::GET, &["e2ee", _]) => ("e2ee_fetch", None),
+            // axum's `get` answers HEAD too, with the whole GET handler, so
+            // every GET arm here meters HEAD with it
+            (&Method::GET | &Method::HEAD, &["e2ee", _]) => ("e2ee_fetch", None),
             // Releases arrive in the same bursts as fetches (a device that
             // fetched a backlog releases it); the bucket is separate so that
             // neither can starve the other
@@ -37,7 +39,7 @@ impl RatelimitResolver<Parts> for AutumnRatelimits {
             // literals, the method and the segment count. The chunked DM
             // routes (`/e2ee/upload/...`) already match the generic arms.
             (&Method::POST, &["protected", _, "uploads"]) => ("upload_create", None),
-            (&Method::GET | &Method::DELETE, &["protected", _, "uploads", _]) => {
+            (&Method::GET | &Method::HEAD | &Method::DELETE, &["protected", _, "uploads", _]) => {
                 ("upload_session", None)
             }
             (&Method::PUT, &["protected", _, "uploads", _, "part", _]) => ("upload_part", None),
@@ -50,7 +52,7 @@ impl RatelimitResolver<Parts> for AutumnRatelimits {
             // status/complete/abort share a modest bucket
             (&Method::POST, &[_, "upload", "create"]) => ("upload_create", None),
             (&Method::PUT, &[_, "upload", _, "part", _]) => ("upload_part", None),
-            (&Method::GET, &[_, "upload", _])
+            (&Method::GET | &Method::HEAD, &[_, "upload", _])
             | (&Method::POST, &[_, "upload", _, "complete"])
             | (&Method::DELETE, &[_, "upload", _]) => ("upload_session", None),
             (&Method::POST, &[tag]) => ("upload", Some(tag)),
@@ -204,6 +206,7 @@ mod tests {
         // E2EE blob transit storage
         assert_bucket(Method::POST, "/e2ee", ("e2ee_upload", None));
         assert_bucket(Method::GET, "/e2ee/01BLOB", ("e2ee_fetch", None));
+        assert_bucket(Method::HEAD, "/e2ee/01BLOB", ("e2ee_fetch", None));
 
         // Plain upload and download
         assert_bucket(
@@ -230,6 +233,11 @@ mod tests {
         );
         assert_bucket(
             Method::GET,
+            "/attachments/upload/01SESSION",
+            ("upload_session", None),
+        );
+        assert_bucket(
+            Method::HEAD,
             "/attachments/upload/01SESSION",
             ("upload_session", None),
         );
@@ -311,6 +319,9 @@ mod tests {
         );
         assert_eq!(bucket(Method::GET, "/e2ee/upload/limits"), session);
         assert_eq!(bucket(Method::GET, "/e2ee/upload/01SESSION"), session);
+        // HEAD runs the GET handler, so it spends the same bucket
+        assert_eq!(bucket(Method::HEAD, "/e2ee/upload/limits"), session);
+        assert_eq!(bucket(Method::HEAD, "/e2ee/upload/01SESSION"), session);
         assert_eq!(bucket(Method::DELETE, "/e2ee/upload/01SESSION"), session);
         assert_eq!(
             bucket(Method::POST, "/e2ee/upload/01SESSION/complete"),
@@ -323,6 +334,10 @@ mod tests {
 
         assert_eq!(
             bucket(Method::GET, "/e2ee/01BLOB"),
+            ("e2ee_fetch".to_string(), 100)
+        );
+        assert_eq!(
+            bucket(Method::HEAD, "/e2ee/01BLOB"),
             ("e2ee_fetch".to_string(), 100)
         );
         assert_eq!(
@@ -348,6 +363,15 @@ mod tests {
             bucket(Method::GET, "/protected/01CHN/uploads/01SES"),
             session
         );
+        // HEAD runs the GET handler, so it spends the GET bucket
+        assert_eq!(
+            bucket(Method::HEAD, "/protected/01CHN/uploads/01SES"),
+            bucket(Method::GET, "/protected/01CHN/uploads/01SES"),
+        );
+        assert_eq!(
+            bucket(Method::HEAD, "/protected/01CHN/uploads/01SES"),
+            session
+        );
         assert_eq!(
             bucket(Method::DELETE, "/protected/01CHN/uploads/01SES"),
             session
@@ -368,7 +392,6 @@ mod tests {
             (Method::DELETE, "/protected/01CHN/uploads"),
             (Method::POST, "/protected/01CHN/uploads/01SES"),
             (Method::PUT, "/protected/01CHN/uploads/01SES"),
-            (Method::HEAD, "/protected/01CHN/uploads/01SES"),
             (Method::POST, "/protected/01CHN/uploads/01SES/part/7"),
             (Method::GET, "/protected/01CHN/uploads/01SES/part/7"),
             (Method::GET, "/protected/01CHN/uploads/01SES/complete"),
@@ -417,5 +440,31 @@ mod tests {
             "/protected/upload/create",
             ("upload_create", None),
         );
+    }
+
+    /// axum's `get` answers HEAD with the whole GET handler (a blob read
+    /// from the store included), so HEAD on every GET route lands in that
+    /// route's bucket. A GET-only arm would let HEAD through unmetered.
+    #[test]
+    fn head_is_metered_with_get_on_every_get_route() {
+        for (uri, expected) in [
+            ("/e2ee/01BLOB", "e2ee_fetch"),
+            ("/e2ee/upload/limits", "upload_session"),
+            ("/e2ee/upload/01SESSION", "upload_session"),
+            ("/attachments/upload/01SESSION", "upload_session"),
+            ("/protected/01CHN/uploads/01SES", "upload_session"),
+            ("/protected/01CHN/blobs/01BLOB", "protected_fetch"),
+            ("/attachments/01FILE", "any"),
+            ("/attachments/01FILE/name.png", "any"),
+            ("/takedown/evidence/01FILE", "any"),
+            ("/", "any"),
+        ] {
+            assert_eq!(bucket(Method::GET, uri).0, expected, "GET {uri}");
+            assert_eq!(
+                bucket(Method::HEAD, uri),
+                bucket(Method::GET, uri),
+                "HEAD {uri}"
+            );
+        }
     }
 }

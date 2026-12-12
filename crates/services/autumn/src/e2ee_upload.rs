@@ -90,7 +90,11 @@ pub(crate) async fn e2ee_attachments() -> E2eeAttachmentFeatures {
     config().await.features.e2ee_attachments.clone()
 }
 
-/// A `FileTooLarge` refusal; `usize` holds every limit on the 64-bit targets
+/// A `FileTooLarge` refusal; `usize` holds every limit on the 64-bit targets.
+/// `max` is a CIPHERTEXT length, in the units `total_size` declares: the
+/// tier's ciphertext cap (`tier.max_ciphertext`), the fan-out share per
+/// device or the part-count ceiling. Never the plaintext `max_bytes` the
+/// limits route answers.
 fn too_large(max: u64) -> revolt_result::Error {
     create_error!(FileTooLarge {
         max: usize::try_from(max).unwrap_or(usize::MAX)
@@ -238,6 +242,10 @@ async fn refuse_over_tier(
 /// while off), no bot, a device-bound session, the recipients (1 to 128,
 /// well-formed, unique), `SendMessage` to every other recipient user, the
 /// floor, the caller's tier, the fan-out cap and the open-session cap.
+///
+/// A `FileTooLarge` answer's `max` is in CIPHERTEXT bytes: the tier's
+/// ciphertext cap, or the fan-out share per recipient device. It is not the
+/// plaintext `max_bytes` that `/e2ee/upload/limits` answers.
 #[utoipa::path(
     post,
     path = "/e2ee/upload/create",
@@ -287,7 +295,8 @@ pub async fn create_e2ee_upload(
     }
     let declared = payload.total_size as u64;
 
-    // §4.1 item 3: the caller's tier, never a client claim
+    // §4.1 item 3: the caller's tier, never a client claim. `max` is the
+    // tier's CIPHERTEXT cap, as `declared` is ciphertext.
     let tier = block.tier_for(&user.id);
     if declared > tier.max_ciphertext {
         return Err(too_large(tier.max_ciphertext));
@@ -455,11 +464,26 @@ fn completed_blob(upload: &UploadSession) -> Result<BlobUploadResponse> {
         .ok_or_else(|| create_error!(InternalError))
 }
 
+/// Whether a `Completing` session may still be re-entered at `now`: until
+/// half the grace past its expiry, never after. The reaper takes it at
+/// `expires_at + grace`; a re-entry that late could still be minting the
+/// blob row when the reaper deletes the object under it.
+fn completing_reentry_open(upload: &UploadSession, now: Timestamp, grace_secs: u32) -> bool {
+    match upload
+        .expires_at
+        .checked_add(Duration::seconds(i64::from(grace_secs / 2)))
+    {
+        Some(deadline) => now <= deadline,
+        None => false,
+    }
+}
+
 /// Drive a `Completing` DM session to `Completed` from any starting point: a
 /// fresh CAS, or a retry after a crash or a lost response. Every step is
 /// safe to repeat: the store assembles once, and the blob id is the session
 /// id, so a chunked row at the session's path is the one an earlier attempt
-/// minted.
+/// minted. Past half the grace after expiry the session is the reaper's,
+/// and the answer is the 404 that sends the client back to create.
 async fn resolve_completing(
     db: &Database,
     upload: &UploadSession,
@@ -472,6 +496,15 @@ async fn resolve_completing(
     else {
         return Err(create_error!(InternalError));
     };
+
+    // Keep clear of the reaper (a fresh CAS is always inside this: M4)
+    if !completing_reentry_open(
+        upload,
+        Timestamp::now_utc(),
+        block.effective_complete_grace_secs(),
+    ) {
+        return Err(create_error!(NotFound));
+    }
 
     assemble_once(upload).await?;
 
@@ -1405,6 +1438,87 @@ pub(crate) mod tests {
                 let _ = revolt_files::delete_from_s3(TEST_BUCKET, &upload.path).await;
                 db.delete_e2ee_blob(&id).await.unwrap();
             }
+        })
+        .await;
+    }
+
+    /// A `Completing` re-entry past half the grace after expiry is the 404:
+    /// the reaper takes the session at `expires_at + grace`, and a retry
+    /// must never race it. Nothing is minted and the session is left to the
+    /// reaper. A minute inside the line, the same re-entry completes.
+    #[tokio::test]
+    async fn dm_completing_reentry_refused_near_grace() {
+        // The boundary: open at exactly half the grace past expiry
+        let mut probe = row(ALICE, dm_kind(ALICE, &device(1)), 100_000_000);
+        let expires = Timestamp::now_utc() - Duration::hours(1);
+        probe.expires_at = expires;
+        assert!(completing_reentry_open(
+            &probe,
+            expires + Duration::seconds(1_800),
+            3_600
+        ));
+        assert!(!completing_reentry_open(
+            &probe,
+            expires + Duration::seconds(1_801),
+            3_600
+        ));
+
+        with_db(true, |db| async move {
+            let block = switched_on();
+            let half_grace =
+                Duration::seconds(i64::from(block.effective_complete_grace_secs() / 2));
+            let _block = override_block(block);
+            let alice = sign_in(&db, ALICE, &device(1)).await;
+
+            let completing = |expires_at: Timestamp, len: usize| {
+                let mut upload = row(ALICE, dm_kind(ALICE, &device(1)), len as i64);
+                record_all_parts(&mut upload);
+                upload.state = UploadSessionState::Completing;
+                upload.composite_hash = Some(upload.id.clone());
+                upload.expires_at = expires_at;
+                upload
+            };
+
+            // Past the line. The crashed attempt assembled the object, so
+            // only the clock refuses.
+            let bytes = pseudo_random(64, 5);
+            let late = completing(
+                Timestamp::now_utc() - half_grace - Duration::seconds(60),
+                bytes.len(),
+            );
+            crate::e2ee::tests::put_raw_object(&late.path, &bytes).await;
+            db.insert_upload_session(&late).await.unwrap();
+
+            assert_not_found(complete(&db, &alice, &late.id).await);
+            assert_eq!(
+                db.fetch_upload_session(&late.id).await.unwrap().state,
+                UploadSessionState::Completing,
+                "left to the reaper"
+            );
+            assert!(
+                db.fetch_e2ee_blob(&late.id).await.is_err(),
+                "no blob row minted"
+            );
+
+            // Control: a minute inside the line, the re-entry completes
+            let inside = completing(
+                Timestamp::now_utc() - half_grace + Duration::seconds(60),
+                bytes.len(),
+            );
+            crate::e2ee::tests::put_raw_object(&inside.path, &bytes).await;
+            db.insert_upload_session(&inside).await.unwrap();
+
+            let id = complete(&db, &alice, &inside.id).await.unwrap();
+            assert_eq!(id, inside.id);
+            assert_eq!(
+                db.fetch_upload_session(&inside.id).await.unwrap().state,
+                UploadSessionState::Completed
+            );
+
+            for path in [&late.path, &inside.path] {
+                let _ = revolt_files::delete_from_s3(TEST_BUCKET, path).await;
+            }
+            db.delete_e2ee_blob(&id).await.unwrap();
         })
         .await;
     }
