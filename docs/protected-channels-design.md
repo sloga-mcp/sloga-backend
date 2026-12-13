@@ -9313,13 +9313,15 @@ a pool that other members share.
   the abort still answers `204`.
 - **The DM abort runs in a task of its own**, as the channel one does: the flip, the charge
   and the abort of the multipart upload. A client that disconnects cannot skip the charge or
-  leave the parts behind.
+  leave the parts behind. The same holds for every other place a DM session is ended: the
+  tier and budget refusals at part PUT and complete, and create, whose insert, budget
+  re-check and abort run in one task.
 - **Worst case, DM, at the largest size.** In a loop that always aborts, the creates per UTC
   day are 3 free + ceil(budget / size) = 5. The fourth and the fifth abort are charged, the
   charged bytes then fill the budget, and every create is refused until the next UTC midnight.
 - **Honest-user edge, DM.** The fourth cancel of a near-largest file in one UTC day is the
-  first that is charged. With nothing else held, the fifth cancel leaves no room until
-  midnight. With one largest file delivered but not yet acked, the charged cancel that fills
+  first that is charged. With nothing else held, the fifth cancel of a largest-size file
+  leaves no room until midnight (for a slightly smaller file, twice the shortfall remains). With one largest file delivered but not yet acked, the charged cancel that fills
   the rest of the budget does the same. Small files are far from this: five cancels of
   100 MiB files are not refused. The refusal is `FileTooLarge { max }` with a small `max` or
   0; that needs its own copy in slice 5.

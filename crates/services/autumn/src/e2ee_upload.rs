@@ -18,7 +18,7 @@
 //!
 //! Slice 3 (OD4, HOLD-LOOP): create and complete hold the uploader to the
 //! tier's storage budget, counted over open sessions and unacked chunked
-//! blobs, and a self-abort past the day's free one is charged to that budget
+//! blobs, and a self-abort past the day's free ones is charged to that budget
 //! for the rest of the UTC day.
 
 use axum::{
@@ -824,9 +824,10 @@ async fn complete_e2ee_upload_at(
 ///
 /// Unlike the plaintext abort, the parts are dropped at once: parking up to
 /// a tier's worth of ciphertext until the session expires buys nothing.
-/// Answers with `[features.e2ee_attachments]` off (m7). The first self-abort
-/// of a UTC day is free; each later one is charged, at the session's
-/// declared size, to the storage budget create checks until that day ends.
+/// Answers with `[features.e2ee_attachments]` off (m7). The first three
+/// self-aborts of a UTC day are free; each later one is charged, at the
+/// session's declared size, to the storage budget create checks until that
+/// day ends.
 #[utoipa::path(
     delete,
     path = "/e2ee/upload/{session_id}",
