@@ -38,7 +38,7 @@ use revolt_database::{
 };
 use revolt_files::{delete_from_s3, list_objects_in_s3, S3ObjectInfo};
 use revolt_result::{ErrorType, Result};
-use tokio::time::sleep;
+use tokio::time::{sleep, timeout};
 use ulid::Ulid;
 
 /// Time between two sweeps
@@ -69,6 +69,11 @@ const ORPHAN_PREFIX: &str = E2EE_CHUNKED_PREFIX;
 /// the guard.
 const ORPHAN_OBJECT_MIN_AGE: Duration = Duration::hours(24);
 
+/// Pass 4: how long the whole listing (every page) may take. A store that
+/// accepts the request and never answers would otherwise hold the task at
+/// this await for good, and passes 1 to 3 with it on every later tick.
+const ORPHAN_LIST_TIMEOUT: StdDuration = StdDuration::from_secs(5 * 60);
+
 /// Pass 4: ownership is read this many times, back to back, before a delete
 const OWNERSHIP_READS: usize = 2;
 
@@ -92,6 +97,11 @@ trait Backend {
 
     /// The bucket pass 4 lists: the one chunked uploads assemble in
     fn bucket(&self) -> &str;
+
+    /// How long pass 4 waits for its listing
+    fn list_timeout(&self) -> StdDuration {
+        ORPHAN_LIST_TIMEOUT
+    }
 
     async fn list(&self, bucket_id: &str, prefix: &str) -> Result<Vec<S3ObjectInfo>> {
         list_objects_in_s3(bucket_id, Some(prefix)).await
@@ -352,16 +362,26 @@ async fn judge_object<B: Backend>(backend: &B, object: &S3ObjectInfo, now: Times
 }
 
 /// Pass 4: delete the objects under `e2ee_chunked/` that nothing owns. A
-/// failed listing ends the pass; a failed read or delete keeps that object
-/// and goes on.
+/// listing that fails, or does not answer within `list_timeout`, ends the
+/// pass; a failed read or delete keeps that object and goes on.
 async fn sweep_orphans<B: Backend>(backend: &B, now: Timestamp) -> OrphanCounts {
     let mut counts = OrphanCounts::default();
     let bucket_id = backend.bucket();
 
-    let objects = match backend.list(bucket_id, ORPHAN_PREFIX).await {
-        Ok(objects) => objects,
-        Err(error) => {
+    let waits = backend.list_timeout();
+    let listing = backend.list(bucket_id, ORPHAN_PREFIX);
+    let objects = match timeout(waits, listing).await {
+        Ok(Ok(objects)) => objects,
+        Ok(Err(error)) => {
             error!("E2EE_CHUNKED_ORPHAN_LIST_FAILED prefix={ORPHAN_PREFIX}: {error:?}");
+            counts.failed += 1;
+            return counts;
+        }
+        Err(_) => {
+            error!(
+                "E2EE_CHUNKED_ORPHAN_LIST_FAILED prefix={ORPHAN_PREFIX}: timed out after {} s",
+                waits.as_secs()
+            );
             counts.failed += 1;
             return counts;
         }
@@ -539,6 +559,8 @@ mod tests {
         every_delete_fails: Cell<bool>,
         /// The store answers a listing with every object it holds
         lists_everything: Cell<bool>,
+        /// The store takes the listing request and never answers
+        list_hangs: Cell<bool>,
         /// A session stored right after the first read of its path
         late: RefCell<Option<UploadSession>>,
         /// A complete, then the reaper, right after the first ownership
@@ -557,6 +579,7 @@ mod tests {
                 bad: Default::default(),
                 every_delete_fails: Cell::new(false),
                 lists_everything: Cell::new(false),
+                list_hangs: Cell::new(false),
                 late: Default::default(),
                 handoff: Default::default(),
             }
@@ -651,10 +674,18 @@ mod tests {
             BUCKET
         }
 
+        /// Short: the listing here answers at once or never
+        fn list_timeout(&self) -> StdDuration {
+            StdDuration::from_millis(50)
+        }
+
         /// A true prefix listing, as R2 and S3 answer
         async fn list(&self, bucket_id: &str, prefix: &str) -> Result<Vec<S3ObjectInfo>> {
             assert_eq!(bucket_id, BUCKET);
             self.record("list", prefix)?;
+            if self.list_hangs.get() {
+                std::future::pending::<()>().await;
+            }
             Ok(self
                 .objects
                 .borrow()
@@ -1378,6 +1409,53 @@ mod tests {
         assert!(fake.has_object(&orphan));
 
         fake.heal();
+        let counts = fake.sweep().await;
+        assert_eq!(counts.orphans, orphans(1, 1, 0, 0, 0));
+        assert!(!fake.has_object(&orphan));
+    }
+
+    /// A store that takes the listing request and never answers: the wait
+    /// ends at `list_timeout`, as a failed listing. The row passes of that
+    /// same sweep did their work and the sweep is no error. The outer
+    /// timeout turns a sweep that hangs into a failure.
+    #[tokio::test]
+    async fn orphan_list_hang_times_out_and_never_fails_the_sweep() {
+        assert_eq!(ORPHAN_LIST_TIMEOUT, StdDuration::from_secs(5 * 60));
+        let (db, _guard) = test_db().await;
+        let live = Live {
+            db: &db,
+            bucket: BUCKET,
+        };
+        assert_eq!(live.list_timeout(), ORPHAN_LIST_TIMEOUT);
+
+        let t0 = Timestamp::now_utc();
+        let fake = Fake::new(&db, after(t0, Duration::hours(49)));
+        let one_shot = blob(t0, 50_000_000, false, None);
+        let expired = blob(t0, 200_000_000, true, Some(after(t0, Duration::hours(48))));
+        fake.store(&one_shot, t0).await;
+        fake.store(&expired, t0).await;
+        let orphan = stray_key();
+        fake.object(&orphan, Some(t0));
+        fake.list_hangs.set(true);
+
+        let swept = timeout(StdDuration::from_secs(20), sweep_all(&fake, fake.now()))
+            .await
+            .expect("the sweep hangs on the listing");
+        let counts = swept.expect("the sweep is no error");
+        assert_eq!(rows_swept(&counts), (1, 1, 0));
+        assert_eq!(fake.stored(&one_shot).await, (false, false));
+        assert_eq!(fake.stored(&expired).await, (false, false));
+        assert_eq!(counts.orphans, orphans(0, 0, 0, 0, 1));
+        assert_eq!(fake.calls_of("list"), vec![ORPHAN_PREFIX.to_string()]);
+        // Only the two rows' objects went
+        assert_eq!(
+            fake.calls_of("delete").into_iter().collect::<BTreeSet<_>>(),
+            BTreeSet::from([one_shot.object_path(), expired.object_path()])
+        );
+        assert!(fake.has_object(&orphan));
+
+        // A store that answers again
+        fake.list_hangs.set(false);
         let counts = fake.sweep().await;
         assert_eq!(counts.orphans, orphans(1, 1, 0, 0, 0));
         assert!(!fake.has_object(&orphan));
