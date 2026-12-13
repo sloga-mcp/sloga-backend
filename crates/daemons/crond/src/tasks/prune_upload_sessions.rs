@@ -6,6 +6,12 @@
 //! second: a failed store call keeps the row for the next sweep instead of
 //! orphaning parts or objects.
 //!
+//! It reads one listing (`fetch_reapable_upload_sessions`, slice 3): the
+//! expired sessions of every kind, and the live `ProtectedChannel` ones that
+//! are `Pending` or `Completing`. A live plaintext or DM session is never
+//! read. Neither is a live `Aborted` protected one: if the abort of its
+//! upload failed, the parts wait for its expiry.
+//!
 //! - `Attachment` (plaintext): as before slice 2.
 //! - `E2ee` (DM): `Pending`/`Aborted` abort the multipart upload. A
 //!   `Completing` session waits until `expires_at + grace` (autumn re-enters
@@ -75,12 +81,6 @@ pub(super) const PROTECTED_PREFIX: &str = "e2ee_pc/";
 /// m5: the prefixes the multipart sweep lists, exactly. Never `chunked/`:
 /// the store holds live plaintext uploads there.
 pub(super) const MULTIPART_SWEEP_PREFIXES: [&str; 2] = [E2EE_CHUNKED_PREFIX, PROTECTED_PREFIX];
-
-/// How far ahead the session listing reaches. The reaper reads the live
-/// `ProtectedChannel` sessions too (MINOR 2, 4); every tier TTL is capped
-/// at 8760 hours, so every session is inside this. The listing has no index
-/// on `expires_at` either way, so it scans what the expired-only one did.
-const EVERY_SESSION: Duration = Duration::days(3_660);
 
 /// `NotFound` is an answer; every other error stays an error
 fn found<T>(read: Result<T>) -> Result<Option<T>> {
@@ -175,8 +175,10 @@ pub async fn task(db: Database, _: AMQP) -> Result<()> {
         // multipart sweep had its turn
         let sessions = sessions?;
         info!(
-            "Reaped {} upload sessions ({} taken before expiry, {} inside their grace, {} failed)",
+            "Reaped {} of {} listed upload sessions ({} taken before expiry, {} inside their \
+             grace, {} failed)",
             sessions.removed + sessions.released,
+            sessions.listed,
             sessions.released,
             sessions.waiting,
             sessions.failed
@@ -204,23 +206,30 @@ pub(super) enum Reaped {
 /// What one pass of the reaper did
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub(super) struct SessionCounts {
+    /// The sessions the listing returned
+    pub(super) listed: u64,
     pub(super) removed: u64,
     pub(super) released: u64,
     pub(super) waiting: u64,
     pub(super) failed: u64,
 }
 
-/// One pass over every session. Only a failed listing is an error; a
-/// session that fails is logged and kept for the next pass.
+/// One pass over the reapable sessions: the expired ones of every kind and
+/// the live `Pending`/`Completing` protected ones (MINOR 2, 4). Only a
+/// failed listing is an error; a session that fails is logged and kept for
+/// the next pass. The listing leaves out a row that does not decode.
 pub(super) async fn reap_sessions<B: Backend>(
     backend: &B,
     grace: Duration,
 ) -> Result<SessionCounts> {
     let now = backend.now();
-    let until = now.checked_add(EVERY_SESSION).unwrap_or(now);
-    let mut counts = SessionCounts::default();
+    let sessions = backend.db().fetch_reapable_upload_sessions(now).await?;
+    let mut counts = SessionCounts {
+        listed: sessions.len() as u64,
+        ..Default::default()
+    };
 
-    for session in backend.db().fetch_expired_upload_sessions(until).await? {
+    for session in sessions {
         match reap(backend, &session, now, grace).await {
             Ok(Reaped::Removed) => counts.removed += 1,
             Ok(Reaped::Released) => counts.released += 1,
@@ -1594,10 +1603,12 @@ mod tests {
         }
     }
 
-    /// MINOR 4: a live pending or aborted protected session whose row is
-    /// gone has its upload aborted at once, not at its expiry. The session
-    /// is flipped `Aborted` and kept until it expires; nothing else live is
-    /// touched, and a failed read of the row aborts nothing.
+    /// MINOR 4: a live pending protected session whose row is gone has its
+    /// upload aborted at once, not at its expiry. The session is flipped
+    /// `Aborted` and kept until it expires; nothing else live is touched,
+    /// and a failed read of the row aborts nothing. Slice 3 (contract 2.11):
+    /// a live session that is `Aborted` already is not listed any more, so
+    /// its upload goes at its expiry and no pass visits it twice.
     #[tokio::test]
     async fn released_reservation_multipart_aborted_without_waiting_for_expiry() {
         let (db, _guard) = test_db().await;
@@ -1625,9 +1636,11 @@ mod tests {
         }
 
         let counts = reap_sessions(&fake, GRACE).await.unwrap();
-        assert_eq!((counts.released, counts.removed, counts.failed), (2, 0, 0));
+        assert_eq!((counts.released, counts.removed, counts.failed), (1, 0, 0));
+        assert!(!fake.has_upload(&pending.s3_upload_id));
+        // Not listed while live: its upload waits for its expiry
+        assert!(fake.has_upload(&aborted.s3_upload_id));
         for session in [&pending, &aborted] {
-            assert!(!fake.has_upload(&session.s3_upload_id));
             let kept = session_row(&db, &session.id).await.expect("kept");
             assert_eq!(kept.state, UploadSessionState::Aborted);
         }
@@ -1646,7 +1659,8 @@ mod tests {
         db.insert_upload_session(&unread).await.unwrap();
         fake.fail(format!("row:{}", unread_row.id));
         let counts = reap_sessions(&fake, GRACE).await.unwrap();
-        assert_eq!((counts.released, counts.failed), (2, 1));
+        // `pending` is `Aborted` now: not visited a second time
+        assert_eq!((counts.released, counts.failed), (0, 1));
         assert!(fake.has_upload(&unread.s3_upload_id));
 
         // At expiry every row goes, with nothing left to release but the
@@ -1657,9 +1671,209 @@ mod tests {
         assert_eq!((counts.removed, counts.failed), (6, 0));
         for session in [&pending, &aborted, &live, &dm, &plain, &unread] {
             assert!(session_row(&db, &session.id).await.is_none());
+            assert!(!fake.has_upload(&session.s3_upload_id));
         }
         assert_eq!(shape(&db, &reserved.id).await, aborted_shape());
         assert!(fake.calls_of("delete").is_empty());
+    }
+
+    /// Slice 3: the listing leaves out every live plaintext and DM session,
+    /// whatever its state. The expired ones of both kinds are still taken
+    /// (an expired pending DM session counts toward its uploader's budget
+    /// until its row goes), and the live ones once their expiry has passed.
+    #[tokio::test]
+    async fn reaper_skips_live_attachment_and_dm_sessions() {
+        let (db, _guard) = test_db().await;
+        let fake = Fake::new(&db);
+        let later = ahead(Duration::hours(40));
+
+        let mut live = Vec::new();
+        for state in [
+            UploadSessionState::Pending,
+            UploadSessionState::Completing,
+            UploadSessionState::Completed,
+            UploadSessionState::Aborted,
+        ] {
+            let mut plain = expired_attachment(state.clone(), format!("mpu-{}", new_id()));
+            plain.expires_at = later;
+            live.push(plain);
+            live.push(dm_session(state, later));
+        }
+        let expired = [
+            expired_attachment(UploadSessionState::Pending, "mpu-expired-plain".to_string()),
+            dm_session(UploadSessionState::Pending, ago(Duration::minutes(1))),
+        ];
+        for session in live.iter().chain(&expired) {
+            fake.upload(
+                &session.path,
+                &session.s3_upload_id,
+                Some(Duration::hours(3)),
+            );
+            db.insert_upload_session(session).await.unwrap();
+        }
+
+        let counts = reap_sessions(&fake, GRACE).await.unwrap();
+        assert_eq!(
+            counts.listed, 2,
+            "a live plaintext or DM session was listed"
+        );
+        assert_eq!(
+            (
+                counts.removed,
+                counts.released,
+                counts.waiting,
+                counts.failed
+            ),
+            (2, 0, 0, 0)
+        );
+        for session in &expired {
+            let label = session.kind.as_variant_str();
+            assert!(session_row(&db, &session.id).await.is_none(), "{label}");
+            assert!(!fake.has_upload(&session.s3_upload_id), "{label}");
+        }
+        for session in &live {
+            let label = format!("{} {:?}", session.kind.as_variant_str(), session.state);
+            assert!(fake.has_upload(&session.s3_upload_id), "{label}");
+            assert_eq!(
+                session_row(&db, &session.id).await.map(|row| row.state),
+                Some(session.state.clone()),
+                "{label}"
+            );
+        }
+        // Two aborts, and no other store call
+        assert_eq!(fake.calls().len(), 2, "{:?}", fake.calls());
+        assert_eq!(fake.calls_of("abort").len(), 2);
+
+        // Past their expiry and the grace, all eight are listed and taken
+        fake.ahead.set(Duration::hours(42));
+        let counts = reap_sessions(&fake, GRACE).await.unwrap();
+        assert_eq!(
+            (
+                counts.listed,
+                counts.removed,
+                counts.waiting,
+                counts.failed
+            ),
+            (8, 8, 0, 0)
+        );
+        for session in &live {
+            let label = format!("{} {:?}", session.kind.as_variant_str(), session.state);
+            assert!(session_row(&db, &session.id).await.is_none(), "{label}");
+            // A completed session has no upload left to abort
+            assert_eq!(
+                fake.has_upload(&session.s3_upload_id),
+                session.state == UploadSessionState::Completed,
+                "{label}"
+            );
+        }
+        assert!(fake.calls_of("delete").is_empty());
+    }
+
+    /// Slice 3: the listing still carries the live protected sessions that
+    /// are `Pending` or `Completing`, so one whose row was released is taken
+    /// before its expiry (MINOR 2, MINOR 4) while the live plaintext and DM
+    /// sessions beside it are not read. A live `Aborted` one is not listed
+    /// (contract 2.11): its upload goes at its expiry.
+    #[tokio::test]
+    async fn reaper_still_takes_live_protected_with_released_row() {
+        let (db, _guard) = test_db().await;
+        let fake = Fake::new(&db);
+        let later = ahead(Duration::hours(40));
+
+        let mut released_rows = Vec::new();
+        for _ in 0..3 {
+            let row = chunked_row(ProtectedBlobState::Deleted);
+            put_row(&db, &row).await;
+            released_rows.push(row);
+        }
+        let reserved = reserved_row(&db).await;
+
+        let pending = pc_session(&released_rows[0], UploadSessionState::Pending, later);
+        let completing = pc_session(&released_rows[1], UploadSessionState::Completing, later);
+        let aborted = pc_session(&released_rows[2], UploadSessionState::Aborted, later);
+        let kept = pc_session(&reserved, UploadSessionState::Pending, later);
+        let dm = dm_session(UploadSessionState::Pending, later);
+        let mut plain = expired_attachment(UploadSessionState::Pending, "plain".into());
+        plain.expires_at = later;
+        for session in [&pending, &completing, &aborted, &kept, &dm, &plain] {
+            fake.object(&session.path);
+            fake.upload(
+                &session.path,
+                &session.s3_upload_id,
+                Some(Duration::hours(3)),
+            );
+            db.insert_upload_session(session).await.unwrap();
+        }
+
+        let counts = reap_sessions(&fake, GRACE).await.unwrap();
+        assert_eq!(
+            counts.listed, 3,
+            "the live pending and completing protected sessions, and no other"
+        );
+        assert_eq!(
+            (
+                counts.released,
+                counts.removed,
+                counts.waiting,
+                counts.failed
+            ),
+            (1, 1, 0, 0)
+        );
+        // MINOR 4: aborted now, the session kept `Aborted` until it expires
+        assert!(!fake.has_upload(&pending.s3_upload_id));
+        assert_eq!(
+            session_row(&db, &pending.id).await.map(|row| row.state),
+            Some(UploadSessionState::Aborted)
+        );
+        // MINOR 2: aborted and removed
+        assert!(!fake.has_upload(&completing.s3_upload_id));
+        assert!(session_row(&db, &completing.id).await.is_none());
+        // Not listed: nothing of it is touched
+        assert!(fake.has_upload(&aborted.s3_upload_id));
+        assert_eq!(
+            session_row(&db, &aborted.id).await.map(|row| row.state),
+            Some(UploadSessionState::Aborted)
+        );
+        // A reservation that still stands keeps its session
+        for session in [&kept, &dm, &plain] {
+            assert!(fake.has_upload(&session.s3_upload_id));
+            assert_eq!(
+                session_row(&db, &session.id).await.map(|row| row.state),
+                Some(UploadSessionState::Pending)
+            );
+        }
+        assert_eq!(shape(&db, &reserved.id).await, shape_of(&reserved));
+        for row in &released_rows {
+            assert_eq!(shape(&db, &row.id).await, shape_of(row));
+        }
+        assert_eq!(fake.calls_of("abort").len(), 2);
+
+        // The next pass lists the standing reservation alone
+        let counts = reap_sessions(&fake, GRACE).await.unwrap();
+        assert_eq!(
+            (counts.listed, counts.released, counts.removed),
+            (1, 0, 0)
+        );
+        assert_eq!(fake.calls_of("abort").len(), 2);
+
+        // At expiry the five rows left go, the live `Aborted` one's upload
+        // with them
+        fake.ahead.set(Duration::hours(41));
+        let counts = reap_sessions(&fake, GRACE).await.unwrap();
+        assert_eq!(
+            (counts.listed, counts.removed, counts.failed),
+            (5, 5, 0)
+        );
+        for session in [&pending, &aborted, &kept, &dm, &plain] {
+            assert!(session_row(&db, &session.id).await.is_none());
+            assert!(!fake.has_upload(&session.s3_upload_id));
+        }
+        assert_eq!(shape(&db, &reserved.id).await, aborted_shape());
+        // M5: never an object
+        assert!(fake.calls_of("delete").is_empty());
+        for session in [&pending, &completing, &aborted, &kept, &dm, &plain] {
+            assert!(fake.has_object(&session.path));
+        }
     }
 
     /// MINOR 3: a late re-entry that mints the DM blob while the reaper

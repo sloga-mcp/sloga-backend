@@ -29,7 +29,7 @@ use axum::{
 };
 use revolt_config::{
     ae2a_ciphertext_len, config, E2eeAttachmentFeatures, E2eeAttachmentTier,
-    E2EE_ONE_SHOT_PLAINTEXT_BOUNDARY,
+    E2EE_FREE_SELF_ABORTS_PER_DAY, E2EE_ONE_SHOT_PLAINTEXT_BOUNDARY,
 };
 use revolt_database::{
     iso8601_timestamp::{Duration, Timestamp},
@@ -303,24 +303,74 @@ async fn release_reserved_row(db: &Database, channel_id: &str, blob_id: &str) ->
     }
 }
 
+/// HOLD-LOOP: the uploader's own abort of a session's reserved row, counted
+/// against the uploader's UTC day `day` in the row's channel. One driver
+/// call, one transaction: the row goes `Deleted { Aborted }`, its bytes
+/// leave `reserved` and the abort is counted together, so a reservation is
+/// never given back uncounted. Past the day's free aborts the row's size
+/// goes to the daily release counter create reads at step 7a.
+///
+/// `Ok` as well when nothing of the session's is left to release (the row
+/// was released or taken by the idle pass already, or is held); that is
+/// not counted. A row or a counter the driver cannot read changes nothing
+/// and is `InternalError` here: the reservation is still held, so the
+/// abort must not answer 204. Only the session's own device gets this far;
+/// every other caller had the 404 before the session was read.
+async fn self_abort_reserved_row(
+    db: &Database,
+    channel_id: &str,
+    upload: &UploadSession,
+    blob_id: &str,
+    day: i32,
+) -> Result<()> {
+    match db
+        .self_abort_chunked_protected_reservation(blob_id, day, E2EE_FREE_SELF_ABORTS_PER_DAY)
+        .await
+    {
+        Ok(_) => Ok(()),
+        Err(error) => {
+            tracing::error!(
+                "PROTECTED_SELF_ABORT_FAILED session={} blob={blob_id} channel={channel_id} \
+                 day={day}: the reservation is still held: {error:?}",
+                upload.id
+            );
+            Err(create_error!(InternalError))
+        }
+    }
+}
+
+/// What `give_up` does with the session's reserved row
+#[derive(Clone, Copy, Debug)]
+enum RowRelease {
+    /// Nothing: the row is already lost (a part or a complete could not
+    /// extend it), and the idle pass or the release that took it charges it
+    Keep,
+    /// Released uncharged: the server refused the upload (m4, OQ-5)
+    Uncharged,
+    /// Released as the uploader's own abort, counted against the UTC day
+    /// `day` (HOLD-LOOP)
+    SelfAbort { day: i32 },
+}
+
 /// Give an upload up: flip the session `Aborted` (no part records after
-/// this), abort its multipart upload, then, with `release_row`, release its
-/// reserved row. A session already `Aborted` goes through the same steps
-/// again, so a repeated abort finishes one that was cut short. `false`,
-/// with nothing done, for a session that is completing or complete.
+/// this), abort its multipart upload, then release its reserved row as
+/// `release` says. A session already `Aborted` goes through the same steps
+/// again, so a repeated abort finishes one that was cut short; a row
+/// already released is not released or counted twice. `false`, with nothing
+/// done, for a session that is completing or complete.
 ///
 /// Runs in its own task: a client that goes away cannot stop it half way.
 async fn give_up(
     db: &Database,
     upload: &UploadSession,
     blob_id: &str,
-    release_row: bool,
+    release: RowRelease,
 ) -> Result<bool> {
     let task = tokio::spawn(give_up_steps(
         db.clone(),
         upload.clone(),
         blob_id.to_string(),
-        release_row,
+        release,
     ));
 
     match task.await {
@@ -337,7 +387,7 @@ async fn give_up_steps(
     db: Database,
     upload: UploadSession,
     blob_id: String,
-    release_row: bool,
+    release: RowRelease,
 ) -> Result<bool> {
     if !db.set_upload_session_aborted(&upload.id).await? {
         let current = or_miss(db.fetch_upload_session(&upload.id).await)?;
@@ -348,11 +398,18 @@ async fn give_up_steps(
 
     abort_multipart(&upload).await;
 
-    if release_row {
-        let UploadSessionKind::ProtectedChannel { channel_id, .. } = &upload.kind else {
-            return Err(create_error!(InternalError));
-        };
-        release_reserved_row(&db, channel_id, &blob_id).await?;
+    if matches!(release, RowRelease::Keep) {
+        return Ok(true);
+    }
+    let UploadSessionKind::ProtectedChannel { channel_id, .. } = &upload.kind else {
+        return Err(create_error!(InternalError));
+    };
+    match release {
+        RowRelease::Keep => {}
+        RowRelease::Uncharged => release_reserved_row(&db, channel_id, &blob_id).await?,
+        RowRelease::SelfAbort { day } => {
+            self_abort_reserved_row(&db, channel_id, &upload, &blob_id, day).await?
+        }
     }
 
     Ok(true)
@@ -588,14 +645,14 @@ async fn part(
         .extend_protected_blob_reservation(&blob_id, now, until)
         .await?
     {
-        let _ = give_up(db, &upload, &blob_id, false).await;
+        let _ = give_up(db, &upload, &blob_id, RowRelease::Keep).await;
         return Err(not_found());
     }
 
     // m2: the tier is read again; m4: a refusal gives the row back
     let tier = settings.tier(&user.id);
     if over_tier(upload.total_size, &tier) {
-        let _ = give_up(db, &upload, &blob_id, true).await;
+        let _ = give_up(db, &upload, &blob_id, RowRelease::Uncharged).await;
         return Err(too_large(&tier));
     }
 
@@ -752,7 +809,7 @@ async fn complete(
     // m2: the tier is read again; m4: a refusal gives the row back
     let tier = settings.tier(&user.id);
     if over_tier(upload.total_size, &tier) {
-        let _ = give_up(db, &upload, &blob_id, true).await;
+        let _ = give_up(db, &upload, &blob_id, RowRelease::Uncharged).await;
         return Err(too_large(&tier));
     }
     let row = or_miss(db.fetch_protected_blob(channel_id, &blob_id).await)?;
@@ -768,7 +825,7 @@ async fn complete(
         .extend_protected_blob_reservation(&blob_id, now, until)
         .await?
     {
-        let _ = give_up(db, &upload, &blob_id, false).await;
+        let _ = give_up(db, &upload, &blob_id, RowRelease::Keep).await;
         return Err(not_found());
     }
 
@@ -797,21 +854,34 @@ async fn complete(
 }
 
 /// Abort, behind its extractors: steps 1, 1b, 2, 3 to 5 and the lookup,
-/// never 1c (m7: an upload can always be given up)
+/// never 1c (m7: an upload can always be given up). `now` names the UTC day
+/// the abort is counted in (HOLD-LOOP).
+///
+/// When the release itself fails (a row or a counter the driver cannot
+/// read) the answer is `InternalError`, not 204: the session is given up
+/// but its reservation is still held, until a repeated abort or the idle
+/// pass takes it. That answer is the owning device's alone.
+#[allow(clippy::too_many_arguments)]
 async fn abort(
     db: &Database,
     user: &User,
     session: &Session,
     channel_id: &str,
     session_id: &str,
+    now: Timestamp,
     settings: &UploadSettings,
 ) -> Result<()> {
     let OwnedUpload {
         upload, blob_id, ..
     } = owned_upload(db, user, session, channel_id, session_id, settings, false).await?;
 
+    // The uploader's own abort: counted, and charged past the day's free ones
+    let release = RowRelease::SelfAbort {
+        day: release_day(&now),
+    };
+
     // A completing or complete upload is not cancelled
-    if give_up(db, &upload, &blob_id, true).await? {
+    if give_up(db, &upload, &blob_id, release).await? {
         Ok(())
     } else {
         Err(create_error!(UploadSessionConflict))
@@ -962,6 +1032,11 @@ pub async fn complete_protected_upload(
 ///
 /// Gives the session up, drops its stored parts and releases its
 /// reservation. Works with chunked uploads switched off.
+///
+/// The first cancel of a UTC day in a channel is free. Each later one
+/// counts the upload's declared size against the caller's daily release
+/// allowance in that channel, which can refuse their next upload there
+/// until the next UTC day.
 #[utoipa::path(
     delete,
     path = "/protected/{channel_id}/uploads/{session_id}",
@@ -979,7 +1054,16 @@ pub async fn abort_protected_upload(
     Path((channel_id, session_id)): Path<(String, String)>,
 ) -> Result<StatusCode> {
     let settings = UploadSettings::load().await;
-    abort(&db, &user, &session, &channel_id, &session_id, &settings).await?;
+    abort(
+        &db,
+        &user,
+        &session,
+        &channel_id,
+        &session_id,
+        Timestamp::now_utc(),
+        &settings,
+    )
+    .await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -995,7 +1079,7 @@ pub(crate) mod tests {
     use revolt_database::{
         mongodb::bson::{doc, Document},
         BotInformation, Channel, ChannelEntitlementState, ChannelSeat, DatabaseInfo, MlsGroup,
-        MlsGroupKind,
+        MlsGroupKind, ProtectedUploadRelease,
     };
     use revolt_permissions::{ChannelPermission, OverrideField};
     use std::{
@@ -1295,13 +1379,27 @@ pub(crate) mod tests {
             .await
         }
 
+        /// Abort on the clock's UTC day
         async fn abort(&self, who: &Caller, channel_id: &str, session_id: &str) -> Result<()> {
+            self.abort_at(who, channel_id, session_id, Timestamp::now_utc())
+                .await
+        }
+
+        /// Abort at `now`, which names the UTC day it is counted in
+        async fn abort_at(
+            &self,
+            who: &Caller,
+            channel_id: &str,
+            session_id: &str,
+            now: Timestamp,
+        ) -> Result<()> {
             abort(
                 &self.db,
                 &who.user,
                 &who.session,
                 channel_id,
                 session_id,
+                now,
                 &self.settings,
             )
             .await
@@ -1343,6 +1441,15 @@ pub(crate) mod tests {
         async fn released(&self, channel_id: &str, user_id: &str, day: i32) -> i64 {
             self.db
                 .fetch_protected_upload_released_bytes(channel_id, user_id, day)
+                .await
+                .unwrap()
+        }
+
+        /// The chunked reservations `user_id` aborted in `channel_id` on
+        /// `day`, charged or not
+        async fn self_aborts(&self, channel_id: &str, user_id: &str, day: i32) -> i64 {
+            self.db
+                .fetch_protected_upload_self_aborts(channel_id, user_id, day)
                 .await
                 .unwrap()
         }
@@ -2637,6 +2744,9 @@ pub(crate) mod tests {
                     assert!(multipart_open(&upload).await);
                 }
 
+                // Self-aborts past the day's first are charged: at most
+                // 5 x 200 bytes per member before the last round, under
+                // the 1_028 that would refuse its creates at step 7a
                 for (who, session_id) in &won {
                     abort(
                         &case.db,
@@ -2644,6 +2754,7 @@ pub(crate) mod tests {
                         &who.session,
                         CHANNEL,
                         session_id,
+                        now,
                         &racing_settings(),
                     )
                     .await
@@ -2655,8 +2766,9 @@ pub(crate) mod tests {
         .await;
     }
 
-    /// Abort releases the full reservation at once, uncharged, drops the
-    /// stored parts, and is idempotent; a complete upload is not cancelled
+    /// Abort releases the full reservation at once (the day's first one
+    /// uncharged), drops the stored parts, and is idempotent; a complete
+    /// upload is not cancelled
     #[tokio::test]
     async fn abort_releases_reservation() {
         with_db(|db| async move {
@@ -2669,7 +2781,7 @@ pub(crate) mod tests {
             assert_eq!(case.storage(CHANNEL).await, (0, SMALL));
             assert!(multipart_open(&upload).await);
 
-            case.abort(&me, CHANNEL, &upload.id).await.unwrap();
+            case.abort_at(&me, CHANNEL, &upload.id, now).await.unwrap();
             let row = case.row(&upload).await;
             assert_eq!(row.state, ProtectedBlobState::Deleted);
             assert_eq!(
@@ -2683,12 +2795,13 @@ pub(crate) mod tests {
             );
             assert!(!multipart_open(&upload).await);
             assert!(!object_at(&upload).await);
-            // A self-abort is not charged (OQ-5)
+            // The day's first self-abort is not charged (OQ-5, HOLD-LOOP)
             assert_eq!(case.released(CHANNEL, MEMBER, release_day(&now)).await, 0);
             assert_eq!(case.active(MEMBER).await, 0);
 
             // Again: the same answer, nothing more
-            case.abort(&me, CHANNEL, &upload.id).await.unwrap();
+            case.abort_at(&me, CHANNEL, &upload.id, now).await.unwrap();
+            assert_eq!(case.released(CHANNEL, MEMBER, release_day(&now)).await, 0);
             assert_eq!(case.storage(CHANNEL).await, (0, 0));
             let status = case.status(&me, CHANNEL, &upload.id).await.unwrap();
             assert_eq!(status.state, "Aborted");
@@ -2835,7 +2948,9 @@ pub(crate) mod tests {
                 .await
                 .unwrap();
 
-            // None of these self-aborts was charged
+            // None of these self-aborts was charged: each is the first of
+            // its member, channel and day (the two above found their rows
+            // already taken by the idle pass, which is not a self-abort)
             assert_eq!(case.released(CHANNEL, MEMBER, day).await, released);
             assert_eq!(case.released(CHANNEL, SECOND, day).await, 0);
             assert_eq!(case.released(OTHER_CHANNEL, MEMBER, day).await, 0);
@@ -3506,6 +3621,469 @@ pub(crate) mod tests {
                 case.upload(&last.id).await.state,
                 UploadSessionState::Completed
             );
+        })
+        .await;
+    }
+
+    // -----------------------------------------------------------------
+    // Slice 3: self-aborts (HOLD-LOOP)
+    // -----------------------------------------------------------------
+
+    /// `ae2a(5 GB)`: the largest default-tier file, and that tier's daily
+    /// release cap
+    const MAX: i64 = 5_000_076_316;
+    /// 100 MiB, above the shipped floor
+    const HUNDRED_MIB: i64 = 104_857_600;
+
+    /// 00:00 UTC of a day far enough ahead that no counter of it expires
+    /// while a test runs. Only create and abort run on this clock: a
+    /// session's expiry comes from the real one.
+    fn day_start() -> Timestamp {
+        at_millis(23_000 * 86_400_000)
+    }
+
+    /// The shipped tiers and floor over the seeded pool, 10 slots of 1 GB
+    /// at a 100 % share: room for one largest file, not for two
+    fn shipped_settings() -> UploadSettings {
+        UploadSettings {
+            files: files_settings(),
+            chunked: true,
+            block: E2eeAttachmentFeatures::default(),
+            floor: CHUNKED_FLOOR,
+        }
+    }
+
+    /// The stated allowance: the creates one UTC day gives a
+    /// create-then-abort loop of `size`, the free aborts plus the charged
+    /// ones it takes to reach `cap`
+    fn loop_allowance(cap: i64, size: i64) -> i64 {
+        E2EE_FREE_SELF_ABORTS_PER_DAY + (cap + size - 1) / size
+    }
+
+    /// Create then abort, every 1 h 59 min of one UTC day: the first abort
+    /// is free and each later one is charged, so a member gets 1 + ceil(cap
+    /// / size) creates in a channel (2 at the largest size) and is then
+    /// refused there until midnight. Nothing is reserved after any step,
+    /// the other member and the other channel are not affected, and the
+    /// next UTC day starts fresh.
+    #[tokio::test]
+    async fn pc_hold_loop_24h_cannot_pin_pool_or_share() {
+        with_db(|db| async move {
+            let mut case = Case::new(db);
+            case.settings = shipped_settings();
+            let cap = daily_release_cap(&case.settings.tier(MEMBER));
+            assert_eq!(cap, MAX);
+            let midnight = day_start();
+            let day = release_day(&midnight);
+            let (me, them) = (member(), second());
+
+            for (who, size, allowed) in [(&me, MAX, 2_i64), (&them, 2_000_000_000_i64, 4_i64)] {
+                assert_eq!(loop_allowance(cap, size), allowed);
+                let user_id = who.user.id.as_str();
+                let charged = (allowed - E2EE_FREE_SELF_ABORTS_PER_DAY) * size;
+
+                let mut created_at_step = Vec::new();
+                for step in 0..13_i64 {
+                    let now = later(midnight, step * 119 * 60);
+                    assert_eq!(release_day(&now), day);
+
+                    match case.create(who, CHANNEL, size, now).await {
+                        Ok(created) => {
+                            created_at_step.push(step);
+                            assert_eq!(case.storage(CHANNEL).await, (0, size), "step {step}");
+                            case.abort_at(who, CHANNEL, &created.session_id, now)
+                                .await
+                                .unwrap();
+                        }
+                        Err(error) => match error.error_type {
+                            ErrorType::ProtectedStorageShareFull { used, max_share } => {
+                                assert_eq!((used, max_share), (charged, cap), "step {step}")
+                            }
+                            other => panic!("step {step}: {other:?}"),
+                        },
+                    }
+
+                    // Nothing is held after any step, refused or not
+                    assert_eq!(case.storage(CHANNEL).await, (0, 0), "step {step}");
+                    assert!(case.reservations(CHANNEL).await.is_empty(), "step {step}");
+                    assert_eq!(case.active(user_id).await, 0, "step {step}");
+                }
+
+                assert_eq!(created_at_step, (0..allowed).collect::<Vec<i64>>());
+                assert_eq!(case.released(CHANNEL, user_id, day).await, charged);
+                assert_eq!(case.self_aborts(CHANNEL, user_id, day).await, allowed);
+            }
+
+            // The smallest chunked file is refused as well, to the end of
+            // the day
+            let late = later(midnight, 23 * 3_600 + 59 * 60);
+            assert_eq!(release_day(&late), day);
+            let smallest = CHUNKED_FLOOR as i64 + 1;
+            assert!(matches!(
+                error_of(case.create(&me, CHANNEL, smallest, late).await, "late"),
+                ErrorType::ProtectedStorageShareFull { .. }
+            ));
+            assert_eq!(case.storage(CHANNEL).await, (0, 0));
+
+            // Per channel: the same member's largest file fits elsewhere
+            let elsewhere = case.create(&me, OTHER_CHANNEL, MAX, late).await.unwrap();
+            case.abort_at(&me, OTHER_CHANNEL, &elsewhere.session_id, late)
+                .await
+                .unwrap();
+            assert_eq!(case.released(OTHER_CHANNEL, MEMBER, day).await, 0);
+            assert_eq!(case.storage(OTHER_CHANNEL).await, (0, 0));
+
+            // Past midnight the day starts fresh
+            let tomorrow = later(midnight, 24 * 3_600 + 60);
+            let next_day = release_day(&tomorrow);
+            assert_ne!(next_day, day);
+            assert_eq!(case.released(CHANNEL, MEMBER, next_day).await, 0);
+            let created = case.create(&me, CHANNEL, MAX, tomorrow).await.unwrap();
+            assert_eq!(case.storage(CHANNEL).await, (0, MAX));
+            case.abort_at(&me, CHANNEL, &created.session_id, tomorrow)
+                .await
+                .unwrap();
+            assert_eq!(case.released(CHANNEL, MEMBER, next_day).await, 0);
+            assert_eq!(case.self_aborts(CHANNEL, MEMBER, next_day).await, 1);
+            assert_eq!(case.storage(CHANNEL).await, (0, 0));
+            assert_eq!(case.released(CHANNEL, MEMBER, day).await, MAX);
+        })
+        .await;
+    }
+
+    /// One self-abort of the largest file in a day costs nothing and the
+    /// same file is reserved again at once; and of five 100 MiB self-aborts
+    /// in a day the first is free and the create after each one succeeds
+    #[tokio::test]
+    async fn pc_honest_aborts_are_never_refused() {
+        with_db(|db| async move {
+            let mut case = Case::new(db);
+            case.settings = shipped_settings();
+            let me = member();
+            let today = day_start();
+            let day = release_day(&today);
+
+            let first = case.create(&me, CHANNEL, MAX, today).await.unwrap();
+            case.abort_at(&me, CHANNEL, &first.session_id, today)
+                .await
+                .unwrap();
+            assert_eq!(case.released(CHANNEL, MEMBER, day).await, 0);
+            assert_eq!(case.self_aborts(CHANNEL, MEMBER, day).await, 1);
+            assert_eq!(case.storage(CHANNEL).await, (0, 0));
+
+            let again = case.open(CHANNEL, MAX, later(today, 60)).await;
+            assert_eq!(case.storage(CHANNEL).await, (0, MAX));
+            // Given back the way the server does it, which is no self-abort
+            assert!(
+                give_up(&case.db, &again, &blob_of(&again), RowRelease::Uncharged)
+                    .await
+                    .unwrap()
+            );
+            assert_eq!(case.storage(CHANNEL).await, (0, 0));
+            assert_eq!(case.released(CHANNEL, MEMBER, day).await, 0);
+            assert_eq!(case.self_aborts(CHANNEL, MEMBER, day).await, 1);
+
+            // Another day: five small aborts, a create after each
+            let another = later(today, 48 * 3_600);
+            let another_day = release_day(&another);
+            assert_ne!(another_day, day);
+            for round in 0..5_i64 {
+                let created = case
+                    .create(&me, CHANNEL, HUNDRED_MIB, another)
+                    .await
+                    .unwrap();
+                case.abort_at(&me, CHANNEL, &created.session_id, another)
+                    .await
+                    .unwrap();
+                assert_eq!(
+                    case.released(CHANNEL, MEMBER, another_day).await,
+                    round * HUNDRED_MIB,
+                    "round {round}"
+                );
+            }
+            let after = case.open(CHANNEL, HUNDRED_MIB, another).await;
+            assert_eq!(case.storage(CHANNEL).await, (0, HUNDRED_MIB));
+            assert!(
+                give_up(&case.db, &after, &blob_of(&after), RowRelease::Uncharged)
+                    .await
+                    .unwrap()
+            );
+            assert_eq!(
+                case.released(CHANNEL, MEMBER, another_day).await,
+                4 * HUNDRED_MIB
+            );
+            assert_eq!(case.self_aborts(CHANNEL, MEMBER, another_day).await, 5);
+            assert_eq!(case.released(CHANNEL, MEMBER, day).await, 0);
+        })
+        .await;
+    }
+
+    /// Only the abort that releases the row is counted: a repeat, another
+    /// caller's attempt, a refused abort and a row the idle pass took
+    /// change nothing. Counted with chunked uploads switched off as well
+    /// (m7). On Mongo, a counter that cannot be read fails the abort
+    /// closed: no 204, the reservation stays, and nobody else learns of it.
+    #[tokio::test]
+    async fn pc_self_abort_charged_once_per_session() {
+        with_db(|db| async move {
+            let mut case = Case::new(db);
+            let now = now_ms();
+            let at = later(now, 60);
+            let day = release_day(&now);
+            let me = member();
+
+            let mut uploads = Vec::new();
+            for extra in 0..3 {
+                uploads.push(case.open(CHANNEL, SMALL + extra, now).await);
+            }
+            let held = 3 * SMALL + 3;
+            assert_eq!(case.storage(CHANNEL).await, (0, held));
+
+            // The day's free one, and repeats of it
+            for _ in 0..3 {
+                case.abort_at(&me, CHANNEL, &uploads[0].id, now)
+                    .await
+                    .unwrap();
+                assert_eq!(case.released(CHANNEL, MEMBER, day).await, 0);
+                assert_eq!(case.self_aborts(CHANNEL, MEMBER, day).await, 1);
+                assert_eq!(case.storage(CHANNEL).await, (0, held - SMALL));
+            }
+
+            // Another member's and a stranger's abort are the 404 and
+            // count for nobody
+            for who in [second(), outsider()] {
+                let answer = case.abort_at(&who, CHANNEL, &uploads[1].id, now).await;
+                assert_not_found(answer, "not the uploader").await;
+            }
+            assert_eq!(
+                case.upload(&uploads[1].id).await.state,
+                UploadSessionState::Pending
+            );
+            assert_eq!(
+                case.row(&uploads[1]).await.state,
+                ProtectedBlobState::Reserved
+            );
+            assert_eq!(case.self_aborts(CHANNEL, MEMBER, day).await, 1);
+            assert_eq!(case.self_aborts(CHANNEL, SECOND, day).await, 0);
+
+            // The second is charged its declared size, once
+            for _ in 0..3 {
+                case.abort_at(&me, CHANNEL, &uploads[1].id, now)
+                    .await
+                    .unwrap();
+                assert_eq!(case.released(CHANNEL, MEMBER, day).await, SMALL + 1);
+                assert_eq!(case.self_aborts(CHANNEL, MEMBER, day).await, 2);
+                assert_eq!(case.storage(CHANNEL).await, (0, SMALL + 2));
+            }
+
+            // A complete upload is not cancelled and is not counted
+            let done = case.open_with_part(SMALL, now, at).await;
+            case.complete(&me, CHANNEL, &done.id, at).await.unwrap();
+            let answer = case.abort_at(&me, CHANNEL, &done.id, now).await;
+            assert!(matches!(
+                error_of(answer, "abort after complete"),
+                ErrorType::UploadSessionConflict
+            ));
+            assert_eq!(case.released(CHANNEL, MEMBER, day).await, SMALL + 1);
+            assert_eq!(case.self_aborts(CHANNEL, MEMBER, day).await, 2);
+
+            // A row the idle pass took: its charge, not a self-abort
+            let idle = case.open(CHANNEL, SMALL, now).await;
+            assert!(case
+                .db
+                .mark_idle_protected_reservation(&blob_of(&idle), later(now, IDLE_SECS + 1), day)
+                .await
+                .unwrap());
+            assert_eq!(case.released(CHANNEL, MEMBER, day).await, 2 * SMALL + 1);
+            case.abort_at(&me, CHANNEL, &idle.id, now).await.unwrap();
+            assert_eq!(case.released(CHANNEL, MEMBER, day).await, 2 * SMALL + 1);
+            assert_eq!(case.self_aborts(CHANNEL, MEMBER, day).await, 2);
+
+            // m7: with chunked uploads switched off the abort still
+            // answers, and is still counted
+            case.settings.chunked = false;
+            case.abort_at(&me, CHANNEL, &uploads[2].id, now)
+                .await
+                .unwrap();
+            case.settings.chunked = true;
+            let released = 3 * SMALL + 3;
+            assert_eq!(case.released(CHANNEL, MEMBER, day).await, released);
+            assert_eq!(case.self_aborts(CHANNEL, MEMBER, day).await, 3);
+            assert_eq!(case.storage(CHANNEL).await, (SMALL, 0));
+
+            // Nothing of it reached another member, channel or day
+            assert_eq!(case.released(CHANNEL, SECOND, day).await, 0);
+            assert_eq!(case.released(OTHER_CHANNEL, MEMBER, day).await, 0);
+            assert_eq!(case.self_aborts(OTHER_CHANNEL, MEMBER, day).await, 0);
+
+            // The reference driver's counter is typed and cannot be
+            // malformed; the stored one can
+            if let Database::MongoDb(mongo) = &case.db {
+                let stuck = case.open(CHANNEL, SMALL, now).await;
+                let key = ProtectedUploadRelease::key(CHANNEL, MEMBER, day);
+                let written = mongo
+                    .col::<Document>("protected_upload_releases")
+                    .update_one(
+                        doc! { "_id": &key },
+                        doc! { "$set": { "self_aborts": "three" } },
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(written.matched_count, 1, "setup: the counter exists");
+                assert!(
+                    case.db
+                        .fetch_protected_upload_self_aborts(CHANNEL, MEMBER, day)
+                        .await
+                        .is_err(),
+                    "setup: this counter is unreadable"
+                );
+
+                // Not a 204: the reservation was not released
+                let answer = case.abort_at(&me, CHANNEL, &stuck.id, now).await;
+                assert_eq!(
+                    wire(refusal(answer, "unreadable counter")).await,
+                    (500, serde_json::json!({ "type": "InternalError" }))
+                );
+                assert_eq!(
+                    case.row(&stuck).await.state,
+                    ProtectedBlobState::Reserved
+                );
+                assert_eq!(case.storage(CHANNEL).await, (SMALL, SMALL));
+                assert_eq!(case.released(CHANNEL, MEMBER, day).await, released);
+                assert_eq!(
+                    case.upload(&stuck.id).await.state,
+                    UploadSessionState::Aborted
+                );
+
+                // Everyone else still gets the one 404
+                for who in [second(), outsider()] {
+                    let answer = case.abort_at(&who, CHANNEL, &stuck.id, now).await;
+                    assert_not_found(answer, "not the uploader, unreadable counter").await;
+                }
+
+                // Repaired: a repeat of the abort releases and counts it
+                mongo
+                    .col::<Document>("protected_upload_releases")
+                    .update_one(
+                        doc! { "_id": &key },
+                        doc! { "$set": { "self_aborts": 3_i64 } },
+                    )
+                    .await
+                    .unwrap();
+                case.abort_at(&me, CHANNEL, &stuck.id, now).await.unwrap();
+                let row = case.row(&stuck).await;
+                assert_eq!(row.state, ProtectedBlobState::Deleted);
+                assert_eq!(
+                    row.deleted_reason,
+                    Some(ProtectedBlobDeletedReason::Aborted)
+                );
+                assert_eq!(case.storage(CHANNEL).await, (SMALL, 0));
+                assert_eq!(case.released(CHANNEL, MEMBER, day).await, released + SMALL);
+                assert_eq!(case.self_aborts(CHANNEL, MEMBER, day).await, 4);
+            }
+        })
+        .await;
+    }
+
+    /// With the day's free self-abort already spent, what the server gives
+    /// up on its own stays uncharged and uncounted: a tier refusal at a
+    /// part and at a complete, a create refused by the pool, a create that
+    /// fails after its reservation, and a lost extension. A self-abort
+    /// after them is charged.
+    #[tokio::test]
+    async fn pc_tier_refusal_and_create_failure_stay_uncharged() {
+        with_db(|db| async move {
+            let mut case = Case::new(db);
+            let now = now_ms();
+            let at = later(now, 60);
+            let day = release_day(&now);
+            let me = member();
+
+            let spent = case.open(CHANNEL, SMALL, now).await;
+            case.abort_at(&me, CHANNEL, &spent.id, now).await.unwrap();
+            assert_eq!(case.released(CHANNEL, MEMBER, day).await, 0);
+            assert_eq!(case.self_aborts(CHANNEL, MEMBER, day).await, 1);
+
+            // m4: the tier removed mid-upload
+            case.settings.block.developer_user_ids = vec![MEMBER.to_string()];
+            let at_part = case.open(CHANNEL, OVER_DEFAULT, now).await;
+            let at_complete = case.open_with_part(OVER_DEFAULT, now, at).await;
+            assert_eq!(case.storage(CHANNEL).await, (0, 2 * OVER_DEFAULT));
+            case.settings.block.developer_user_ids = vec![];
+            let body = bytes(OVER_DEFAULT, 2);
+            assert_too_large(
+                case.part(&me, CHANNEL, &at_part.id, 1, &body, at).await,
+                DEFAULT_CAP,
+                "part",
+            );
+            assert_too_large(
+                case.complete(&me, CHANNEL, &at_complete.id, at).await,
+                DEFAULT_CAP,
+                "complete",
+            );
+            for upload in [&at_part, &at_complete] {
+                let row = case.row(upload).await;
+                assert_eq!(row.state, ProtectedBlobState::Deleted);
+                assert_eq!(
+                    row.deleted_reason,
+                    Some(ProtectedBlobDeletedReason::Aborted)
+                );
+            }
+            assert_eq!(case.storage(CHANNEL).await, (0, 0));
+            assert_eq!(case.released(CHANNEL, MEMBER, day).await, 0);
+            assert_eq!(case.self_aborts(CHANNEL, MEMBER, day).await, 1);
+
+            // The client's own abort of a session the server gave up finds
+            // nothing left to release, and is not counted
+            for upload in [&at_part, &at_complete] {
+                case.abort_at(&me, CHANNEL, &upload.id, now).await.unwrap();
+            }
+            assert_eq!(case.released(CHANNEL, MEMBER, day).await, 0);
+            assert_eq!(case.self_aborts(CHANNEL, MEMBER, day).await, 1);
+
+            // A create the pool refuses: 10 slots of 10 bytes
+            case.settings.files.storage_per_slot_bytes = 10;
+            let answer = case.create(&me, CHANNEL, SMALL + 1, now).await;
+            assert!(matches!(
+                error_of(answer, "pool"),
+                ErrorType::ProtectedStorageFull { .. }
+            ));
+            case.settings.files.storage_per_slot_bytes = 1_000_000_000;
+
+            // A create that fails after its reservation: the store has no
+            // such bucket, so the row is given back
+            case.settings.files.bucket_id = "p4s3-lane-i-no-such-bucket".to_string();
+            let answer = case.create(&me, CHANNEL, SMALL, now).await;
+            assert!(answer.is_err(), "a create into a missing bucket passed");
+            case.settings.files.bucket_id = TEST_BUCKET.to_string();
+            assert_eq!(case.storage(CHANNEL).await, (0, 0));
+            assert!(case.reservations(CHANNEL).await.is_empty());
+            assert_eq!(case.active(MEMBER).await, 0);
+            assert_eq!(case.released(CHANNEL, MEMBER, day).await, 0);
+            assert_eq!(case.self_aborts(CHANNEL, MEMBER, day).await, 1);
+
+            // A lost extension gives the session up and leaves its row to
+            // the idle pass
+            let lost = case.open(CHANNEL, SMALL, now).await;
+            let idle = later_ms(later(now, IDLE_SECS), 1);
+            let answer = case
+                .part(&me, CHANNEL, &lost.id, 1, &bytes(SMALL, 1), idle)
+                .await;
+            assert_not_found(answer, "lost extension").await;
+            assert_eq!(
+                case.upload(&lost.id).await.state,
+                UploadSessionState::Aborted
+            );
+            assert_eq!(case.row(&lost).await.state, ProtectedBlobState::Reserved);
+            assert_eq!(case.released(CHANNEL, MEMBER, day).await, 0);
+            assert_eq!(case.self_aborts(CHANNEL, MEMBER, day).await, 1);
+
+            // None of it refuses the next create, and a self-abort now is
+            // the day's second: charged
+            let next = case.open(CHANNEL, SMALL + 1, now).await;
+            case.abort_at(&me, CHANNEL, &next.id, now).await.unwrap();
+            assert_eq!(case.released(CHANNEL, MEMBER, day).await, SMALL + 1);
+            assert_eq!(case.self_aborts(CHANNEL, MEMBER, day).await, 2);
         })
         .await;
     }

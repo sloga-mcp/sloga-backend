@@ -34,6 +34,8 @@ use std::time::Duration as StdDuration;
 use tokio::time::Instant;
 use utoipa::ToSchema;
 
+use crate::e2ee_egress::{check_fleet_chunked, count_fleet_one_shot, limits_for, meter_fleet};
+
 /// Largest plaintext of a channel file in this slice (S3a). Equals the
 /// native `MAX_ATTACHMENT_PLAINTEXT`; the two move together.
 pub const MAX_PROTECTED_BLOB_PLAINTEXT: u64 = 20 * 1024 * 1024;
@@ -867,7 +869,8 @@ pub(crate) fn blob_response() -> axum::http::response::Builder {
 /// Fetch steps 7b and 8: ask whether the bytes this response serves still
 /// fit the budget, open the object at the row's path, charge the bytes, then
 /// stream them. A `HEAD` and a 416 serve nothing, are neither checked nor
-/// charged and never reach the store.
+/// charged and never reach the store. The fleet total (OD-R5-13) refuses
+/// chunked blobs only and is never charged by a refused fetch.
 async fn serve_blob(
     db: &Database,
     blob: &ProtectedChannelBlob,
@@ -918,6 +921,17 @@ async fn serve_blob(
     )
     .await?;
 
+    // OD-R5-13, after the channel's own check: a chunked blob is refused
+    // once the day's fleet total is at its cap. Read only; a counter fault
+    // serves nothing. A one-shot blob is never held to the fleet cap.
+    let fleet_cap = if blob.chunked {
+        let cap = limits_for("").await.fleet_bytes_per_day;
+        check_fleet_chunked(db, length, now_secs, cap).await?;
+        Some(cap)
+    } else {
+        None
+    };
+
     // 8. The object comes before the charge. A row without one is a miss
     // like any other, and a store that fails is a 500; neither is charged.
     if !object_exists_in_s3(&blob.bucket_id, &blob.path).await? {
@@ -947,6 +961,15 @@ async fn serve_blob(
     });
     #[cfg(test)]
     let stream = tests::metered(stream);
+
+    // Past every refusal. A chunked blob adds to the fleet total the bytes
+    // that really leave; a one-shot blob is counted while the chunked block
+    // is on, and a fault of that count never fails the fetch.
+    if let Some(cap) = fleet_cap {
+        let stream = meter_fleet(stream, db.clone(), now_secs, cap);
+        return report_internal_error!(builder.body(Body::from_stream(stream)));
+    }
+    count_fleet_one_shot(db, length, now_secs).await;
 
     report_internal_error!(builder.body(Body::from_stream(stream)))
 }
@@ -1034,7 +1057,10 @@ pub async fn fetch_protected_blob(
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+    use crate::e2ee_upload::tests::{override_block, switched_on};
     use axum::{extract::FromRequest, response::IntoResponse};
+    use revolt_config::E2eeAttachmentFeatures;
+    use revolt_database::{release_day, DatabaseInfo, E2eeDayScope};
     use revolt_database::{
         mongodb::bson::{doc, Document},
         BotInformation, ChannelEntitlementSource, ChannelEntitlementState, ChannelSeat,
@@ -3874,5 +3900,560 @@ pub(crate) mod tests {
         );
         assert_eq!(world.storage().await, (0, 0));
         assert!(!object_exists(&blob).await);
+    }
+
+    // -----------------------------------------------------------------
+    // The fleet total (OD-R5-13), on the driver `TEST_DB` names
+    // -----------------------------------------------------------------
+
+    /// The UTC day after `TODAY`
+    const TOMORROW: i32 = 2026_11_30;
+    /// From `NOW_SECS` to the next UTC midnight
+    const TO_MIDNIGHT: u64 = 32_155;
+
+    /// Run a test on the driver `TEST_DB` names, in a throwaway database
+    /// seeded by `seed` and dropped afterwards, even if the body panics.
+    /// `DatabaseInfo::Test` refuses to connect at all when `TEST_DB` is
+    /// unset.
+    async fn with_seeded_db<F, Fut>(test: F)
+    where
+        F: FnOnce(Database) -> Fut,
+        Fut: std::future::Future<Output = ()> + Send + 'static,
+    {
+        ensure_bucket().await;
+        let db = DatabaseInfo::Test(format!("revolt_test_{}", ulid::Ulid::new().0))
+            .connect()
+            .await
+            .expect("test database");
+        seed(&db).await;
+
+        let outcome = tokio::spawn(test(db.clone())).await;
+
+        if let Database::MongoDb(mongo) = &db {
+            assert!(mongo.1.starts_with("revolt_test_"), "{}", mongo.1);
+            mongo.db().drop().await.expect("drop the test database");
+        }
+        if let Err(error) = outcome {
+            std::panic::resume_unwind(error.into_panic());
+        }
+    }
+
+    /// The block switched on with the fleet cap at `cap`
+    fn block_with_fleet_cap(cap: u64) -> E2eeAttachmentFeatures {
+        let mut block = switched_on();
+        block.e2ee_egress_bytes_per_day = cap;
+        assert!(block.is_enabled(), "{}", block.startup_report());
+        block
+    }
+
+    /// A 100-byte `Uploaded` row of `MEMBER`'s `DEVICE` in `CHANNEL`, put
+    /// through the driver; its uploader may fetch it. `bytes` are stored at
+    /// its path when given, else the row has no object.
+    async fn fleet_row(db: &Database, chunked: bool, bytes: Option<&[u8]>) -> ProtectedChannelBlob {
+        let mut row = blob_row(
+            &ulid::Ulid::new().to_string(),
+            CHANNEL,
+            ProtectedBlobState::Reserved,
+        );
+        row.chunked = chunked;
+        // A chunked reservation carries its idle limit
+        row.reserved_until = chunked.then(|| at(NOW_SECS + 7_200));
+        db.insert_protected_blob_reserved(&row, 10_000, 100)
+            .await
+            .unwrap();
+        db.mark_protected_blob_uploaded(&row.id).await.unwrap();
+
+        if let Some(bytes) = bytes {
+            assert_eq!(bytes.len() as i64, row.size);
+            let body = futures::stream::iter(vec![Ok::<Vec<u8>, Error>(bytes.to_vec())]);
+            upload_raw_stream_to_s3(&row.bucket_id, &row.path, body, bytes.len() as u64, 100)
+                .await
+                .unwrap();
+        }
+
+        let row = db.fetch_protected_blob(CHANNEL, &row.id).await.unwrap();
+        assert_eq!(row.state, ProtectedBlobState::Uploaded);
+        assert_eq!(row.chunked, chunked);
+        assert_eq!(object_exists(&row).await, bytes.is_some());
+        row
+    }
+
+    /// `MEMBER`'s fetch from `DEVICE` at `now_secs`
+    async fn member_fetch(
+        db: &Database,
+        blob_id: &str,
+        head: bool,
+        range: Option<&str>,
+        now_secs: i64,
+        settings: &Settings,
+    ) -> Result<Response> {
+        fetch(
+            db,
+            &user(MEMBER),
+            &session(SESSION, MEMBER),
+            CHANNEL,
+            blob_id,
+            head,
+            range,
+            at(now_secs),
+            settings,
+        )
+        .await
+    }
+
+    #[track_caller]
+    fn retry_after_of<T>(result: Result<T>) -> u64 {
+        match kind(result) {
+            ErrorType::InSlowmode { retry_after } => retry_after,
+            other => panic!("expected InSlowmode, got {other:?}"),
+        }
+    }
+
+    async fn fleet_bytes(db: &Database, day: i32) -> i64 {
+        db.fetch_e2ee_day_bytes(E2eeDayScope::Fleet, None, day)
+            .await
+            .unwrap()
+    }
+
+    /// Put the fleet counter of `day` at exactly `total`
+    async fn fill_fleet(db: &Database, day: i32, total: i64) {
+        let held = fleet_bytes(db, day).await;
+        assert!(held < total, "setup: the counter is already at {held}");
+        db.add_e2ee_day_bytes(E2eeDayScope::Fleet, None, day, total - held, None)
+            .await
+            .unwrap();
+        assert_eq!(fleet_bytes(db, day).await, total);
+    }
+
+    /// Every E2EE day counter of the database, of any scope and any day
+    async fn day_counters(db: &Database) -> usize {
+        match db {
+            Database::Reference(reference) => reference.e2ee_day_counters.lock().await.len(),
+            Database::MongoDb(mongo) => mongo
+                .find::<Document>("e2ee_day_counters", doc! {})
+                .await
+                .unwrap()
+                .len(),
+        }
+    }
+
+    /// No fleet counter of `day` was ever written: a claim at threshold 0
+    /// finds nothing to claim
+    async fn assert_no_fleet_counter(db: &Database, day: i32) {
+        assert_eq!(fleet_bytes(db, day).await, 0);
+        assert!(
+            !db.claim_e2ee_fleet_alert(day, false, 0).await.unwrap(),
+            "a fleet counter was written"
+        );
+    }
+
+    /// Wait, without sleeping, until the fleet counter of `day` holds
+    /// `expected`: a metered stream may add its last bytes from a task of
+    /// its own
+    async fn fleet_settles_at(db: &Database, day: i32, expected: i64) {
+        let settled = tokio::time::timeout(StdDuration::from_secs(2), async {
+            while fleet_bytes(db, day).await != expected {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await;
+        assert!(
+            settled.is_ok(),
+            "fleet counter is {}, expected {expected}",
+            fleet_bytes(db, day).await
+        );
+    }
+
+    /// Gate 7 (OD-R5-13): with the fleet counter at its cap a chunked
+    /// channel file is a 429 until the next UTC midnight, before the store,
+    /// and nothing is charged. The cap is the default one when the block is
+    /// off. HEAD, 416 and the access 404 are answered as before.
+    #[tokio::test]
+    async fn channel_chunked_fetch_429_at_fleet_cap() {
+        with_seeded_db(|db| async move {
+            const CAP: i64 = 1_000;
+            let on = override_block(block_with_fleet_cap(CAP as u64));
+            assert_eq!(release_day(&at(NOW_SECS)), TODAY);
+            let plain = settings();
+            let data: Vec<u8> = (0..100u8).collect();
+            let chunked = fleet_row(&db, true, Some(&data)).await;
+            let missing = fleet_row(&db, true, None).await;
+            let one_shot = fleet_row(&db, false, Some(&data)).await;
+
+            // Under the cap: served, and the fleet total holds what was sent
+            let response = member_fetch(&db, &chunked.id, false, None, NOW_SECS, &plain)
+                .await
+                .unwrap();
+            assert_eq!(response.status(), 200);
+            assert_eq!(body_of(response).await, data);
+            fleet_settles_at(&db, TODAY, 100).await;
+            assert_eq!(channel_egress(&db).await, 100);
+
+            // At the cap: refused whatever is asked for, and before the
+            // store (a row with no object gets the 429, not the store's 404)
+            fill_fleet(&db, TODAY, CAP).await;
+            forget_store_reads();
+            for (what, id) in [("stored", &chunked.id), ("no object", &missing.id)] {
+                for range in [None, Some("bytes=0-0")] {
+                    let refusal = refused(
+                        member_fetch(&db, id, false, range, NOW_SECS, &plain).await,
+                    );
+                    match &refusal.error_type {
+                        ErrorType::InSlowmode { retry_after } => {
+                            assert_eq!(*retry_after, TO_MIDNIGHT, "{what} {range:?}")
+                        }
+                        other => panic!("{what} {range:?}: {other:?}"),
+                    }
+                    assert_eq!(wire(refusal).await.0, 429, "{what} {range:?}");
+                }
+            }
+            let last_second = NOW_SECS + TO_MIDNIGHT as i64 - 1;
+            assert_eq!(
+                retry_after_of(
+                    member_fetch(&db, &chunked.id, false, None, last_second, &plain).await
+                ),
+                1
+            );
+            assert!(store_reads().is_empty(), "{:?}", store_reads());
+            assert_eq!(fleet_bytes(&db, TODAY).await, CAP);
+            assert_eq!(channel_egress(&db).await, 100);
+
+            // HEAD and 416 serve nothing and are not held to the cap
+            let response = member_fetch(&db, &chunked.id, true, None, NOW_SECS, &plain)
+                .await
+                .unwrap();
+            assert_eq!(response.status(), 200);
+            assert!(body_of(response).await.is_empty());
+            let response =
+                member_fetch(&db, &chunked.id, false, Some("bytes=100-"), NOW_SECS, &plain)
+                    .await
+                    .unwrap();
+            assert_eq!(response.status(), 416);
+
+            // The access decision comes first: no 429 for a caller without it
+            let outsider = refused(
+                fetch(
+                    &db,
+                    &user(OUTSIDER),
+                    &session(OUTSIDER_SESSION, OUTSIDER),
+                    CHANNEL,
+                    &chunked.id,
+                    false,
+                    None,
+                    at(NOW_SECS),
+                    &plain,
+                )
+                .await,
+            );
+            assert_eq!(wire(outsider).await, wire(not_found()).await);
+            let unknown = ulid::Ulid::new().to_string();
+            let miss = refused(member_fetch(&db, &unknown, false, None, NOW_SECS, &plain).await);
+            assert_eq!(wire(miss).await, wire(not_found()).await);
+            assert_eq!(fleet_bytes(&db, TODAY).await, CAP);
+            assert_eq!(channel_egress(&db).await, 100);
+
+            // A one-shot file is not held to the cap
+            let response = member_fetch(&db, &one_shot.id, false, None, NOW_SECS, &plain)
+                .await
+                .unwrap();
+            assert_eq!(response.status(), 200);
+            assert_eq!(body_of(response).await, data);
+            assert_eq!(fleet_bytes(&db, TODAY).await, CAP + 100);
+
+            // The next UTC day starts from zero
+            let tomorrow = NOW_SECS + TO_MIDNIGHT as i64;
+            assert_eq!(release_day(&at(tomorrow)), TOMORROW);
+            let response =
+                member_fetch(&db, &chunked.id, false, Some("bytes=0-9"), tomorrow, &plain)
+                    .await
+                    .unwrap();
+            assert_eq!(response.status(), 206);
+            assert_eq!(body_of(response).await, data[..10].to_vec());
+            fleet_settles_at(&db, TOMORROW, 10).await;
+            assert_eq!(fleet_bytes(&db, TODAY).await, CAP + 100);
+
+            // Block off: a chunked file is still counted, and held to the
+            // default cap
+            drop(on);
+            let off = E2eeAttachmentFeatures::default();
+            let default_cap = i64::try_from(off.e2ee_egress_bytes_per_day).unwrap();
+            assert!(!off.is_enabled() && default_cap > CAP + 110);
+            let _off = override_block(off);
+            let response =
+                member_fetch(&db, &chunked.id, false, Some("bytes=0-9"), NOW_SECS, &plain)
+                    .await
+                    .unwrap();
+            assert_eq!(response.status(), 206);
+            assert_eq!(body_of(response).await, data[..10].to_vec());
+            fleet_settles_at(&db, TODAY, CAP + 110).await;
+            fill_fleet(&db, TODAY, default_cap).await;
+            assert_eq!(
+                retry_after_of(
+                    member_fetch(&db, &chunked.id, false, Some("bytes=0-0"), NOW_SECS, &plain)
+                        .await
+                ),
+                TO_MIDNIGHT
+            );
+            assert_eq!(fleet_bytes(&db, TODAY).await, default_cap);
+
+            for row in [&chunked, &one_shot] {
+                let _ = delete_from_s3(&row.bucket_id, &row.path).await;
+            }
+        })
+        .await;
+    }
+
+    /// Gate 7: a one-shot channel file is served with the fleet counter
+    /// past its cap, and each fetch adds the length of its response
+    #[tokio::test]
+    async fn channel_one_shot_serves_past_fleet_cap_and_counts() {
+        with_seeded_db(|db| async move {
+            const CAP: i64 = 1_000;
+            let _block = override_block(block_with_fleet_cap(CAP as u64));
+            let plain = settings();
+            let data: Vec<u8> = (0..100u8).collect();
+            let one_shot = fleet_row(&db, false, Some(&data)).await;
+            let past = CAP + 5;
+            fill_fleet(&db, TODAY, past).await;
+
+            let response = member_fetch(&db, &one_shot.id, false, None, NOW_SECS, &plain)
+                .await
+                .unwrap();
+            assert_eq!(response.status(), 200);
+            assert_eq!(
+                header_of(&response, header::CONTENT_LENGTH).as_deref(),
+                Some("100")
+            );
+            assert_eq!(body_of(response).await, data);
+            assert_eq!(fleet_bytes(&db, TODAY).await, past + 100);
+            assert_eq!(channel_egress(&db).await, 100);
+
+            // A range adds its own length
+            let response =
+                member_fetch(&db, &one_shot.id, false, Some("bytes=10-19"), NOW_SECS, &plain)
+                    .await
+                    .unwrap();
+            assert_eq!(response.status(), 206);
+            assert_eq!(body_of(response).await, data[10..=19].to_vec());
+            assert_eq!(fleet_bytes(&db, TODAY).await, past + 110);
+            assert_eq!(channel_egress(&db).await, 110);
+
+            // HEAD and 416 serve nothing and add nothing
+            let response = member_fetch(&db, &one_shot.id, true, None, NOW_SECS, &plain)
+                .await
+                .unwrap();
+            assert_eq!(response.status(), 200);
+            assert!(body_of(response).await.is_empty());
+            let response =
+                member_fetch(&db, &one_shot.id, false, Some("bytes=100-"), NOW_SECS, &plain)
+                    .await
+                    .unwrap();
+            assert_eq!(response.status(), 416);
+            assert_eq!(fleet_bytes(&db, TODAY).await, past + 110);
+
+            // The fleet's is the only day counter a channel fetch writes
+            assert_eq!(day_counters(&db).await, 1);
+
+            let _ = delete_from_s3(&one_shot.bucket_id, &one_shot.path).await;
+        })
+        .await;
+    }
+
+    /// Dark: with `[features.e2ee_attachments]` absent, off or invalid a
+    /// one-shot channel fetch answers as before and no day counter document
+    /// exists afterwards
+    #[tokio::test]
+    async fn channel_fetch_flag_off_writes_no_fleet_counter() {
+        with_seeded_db(|db| async move {
+            let plain = settings();
+            let data: Vec<u8> = (0..100u8).collect();
+            let one_shot = fleet_row(&db, false, Some(&data)).await;
+
+            let mut switched_off = switched_on();
+            switched_off.enabled = false;
+            let mut invalid = switched_on();
+            invalid.default_budget_bytes = 1;
+            assert!(!invalid.is_enabled() && invalid.has_faults());
+
+            let mut charged = 0;
+            for (case, block) in [
+                ("absent", E2eeAttachmentFeatures::default()),
+                ("off", switched_off),
+                ("invalid", invalid),
+            ] {
+                assert!(!block.is_enabled(), "{case}");
+                let _block = override_block(block);
+
+                let response = member_fetch(&db, &one_shot.id, false, None, NOW_SECS, &plain)
+                    .await
+                    .unwrap();
+                assert_eq!(response.status(), 200, "{case}");
+                assert_eq!(body_of(response).await, data, "{case}");
+                let response = member_fetch(
+                    &db,
+                    &one_shot.id,
+                    false,
+                    Some("bytes=10-19"),
+                    NOW_SECS,
+                    &plain,
+                )
+                .await
+                .unwrap();
+                assert_eq!(response.status(), 206, "{case}");
+                assert_eq!(body_of(response).await, data[10..=19].to_vec(), "{case}");
+                let response = member_fetch(&db, &one_shot.id, true, None, NOW_SECS, &plain)
+                    .await
+                    .unwrap();
+                assert_eq!(response.status(), 200, "{case}");
+                let response = member_fetch(
+                    &db,
+                    &one_shot.id,
+                    false,
+                    Some("bytes=100-"),
+                    NOW_SECS,
+                    &plain,
+                )
+                .await
+                .unwrap();
+                assert_eq!(response.status(), 416, "{case}");
+
+                // The channel's own budget is charged as before
+                charged += 110;
+                assert_eq!(channel_egress(&db).await, charged, "{case}");
+                // No counter document of any scope or day
+                assert_eq!(day_counters(&db).await, 0, "{case}");
+                assert_no_fleet_counter(&db, TODAY).await;
+            }
+
+            // The same fetch with the block on is counted: the reads above
+            // look where a counter would be
+            let _on = override_block(switched_on());
+            let response =
+                member_fetch(&db, &one_shot.id, false, Some("bytes=0-9"), NOW_SECS, &plain)
+                    .await
+                    .unwrap();
+            assert_eq!(response.status(), 206);
+            assert_eq!(fleet_bytes(&db, TODAY).await, 10);
+            assert_eq!(day_counters(&db).await, 1);
+
+            let _ = delete_from_s3(&one_shot.bucket_id, &one_shot.path).await;
+        })
+        .await;
+    }
+
+    /// D9: a fetch the channel refuses, a row without its object, a HEAD, a
+    /// 416 and an access miss never reach the fleet counter, for a one-shot
+    /// and for a chunked file alike
+    #[tokio::test]
+    async fn channel_refusal_never_charges_fleet() {
+        with_seeded_db(|db| async move {
+            let _block = override_block(switched_on());
+            let plain = settings();
+            let data: Vec<u8> = (0..100u8).collect();
+            let one_shot = fleet_row(&db, false, Some(&data)).await;
+            let chunked = fleet_row(&db, true, Some(&data)).await;
+            let one_shot_missing = fleet_row(&db, false, None).await;
+            let chunked_missing = fleet_row(&db, true, None).await;
+            let stored = [("one-shot", &one_shot), ("chunked", &chunked)];
+            let missing = [
+                ("one-shot", &one_shot_missing),
+                ("chunked", &chunked_missing),
+            ];
+
+            // 50 bytes are left of the channel's 10 000; the rows are 100 long
+            charge_channel_egress(&db, CHANNEL, MEMBER, 9_950, NOW_SECS, 10_000, 100)
+                .await
+                .unwrap();
+            for (what, row) in stored {
+                for range in [None, Some("bytes=0-50")] {
+                    assert_eq!(
+                        retry_after_of(
+                            member_fetch(&db, &row.id, false, range, NOW_SECS, &plain).await
+                        ),
+                        TO_MIDNIGHT,
+                        "{what} {range:?}"
+                    );
+                }
+            }
+
+            // The member's own share refuses the same way
+            let shared = Settings {
+                egress_bytes_per_day: 1_000_000,
+                egress_user_share_pct: 1,
+                ..settings()
+            };
+            for (what, row) in stored {
+                assert_eq!(
+                    retry_after_of(
+                        member_fetch(&db, &row.id, false, None, NOW_SECS, &shared).await
+                    ),
+                    TO_MIDNIGHT,
+                    "{what}"
+                );
+            }
+
+            // Ten bytes fit the budget: these go past both checks and are
+            // refused at the store
+            for (what, row) in missing {
+                let miss = refused(
+                    member_fetch(&db, &row.id, false, Some("bytes=0-9"), NOW_SECS, &plain)
+                        .await,
+                );
+                assert_eq!(wire(miss).await, wire(not_found()).await, "{what}");
+            }
+
+            // HEAD, 416 and a caller without access
+            for (what, row) in stored {
+                let response = member_fetch(&db, &row.id, true, None, NOW_SECS, &plain)
+                    .await
+                    .unwrap();
+                assert_eq!(response.status(), 200, "{what}");
+                let response =
+                    member_fetch(&db, &row.id, false, Some("bytes=100-"), NOW_SECS, &plain)
+                        .await
+                        .unwrap();
+                assert_eq!(response.status(), 416, "{what}");
+                let outsider = refused(
+                    fetch(
+                        &db,
+                        &user(OUTSIDER),
+                        &session(OUTSIDER_SESSION, OUTSIDER),
+                        CHANNEL,
+                        &row.id,
+                        false,
+                        Some("bytes=0-9"),
+                        at(NOW_SECS),
+                        &plain,
+                    )
+                    .await,
+                );
+                assert_eq!(wire(outsider).await, wire(not_found()).await, "{what}");
+            }
+
+            assert_eq!(channel_egress(&db).await, 9_950);
+            assert_eq!(day_counters(&db).await, 0);
+            assert_no_fleet_counter(&db, TODAY).await;
+
+            // What is served is counted: the reads above look at a live
+            // counter
+            let response =
+                member_fetch(&db, &one_shot.id, false, Some("bytes=0-9"), NOW_SECS, &plain)
+                    .await
+                    .unwrap();
+            assert_eq!(body_of(response).await, data[..10].to_vec());
+            assert_eq!(fleet_bytes(&db, TODAY).await, 10);
+            let response =
+                member_fetch(&db, &chunked.id, false, Some("bytes=0-9"), NOW_SECS, &plain)
+                    .await
+                    .unwrap();
+            assert_eq!(body_of(response).await, data[..10].to_vec());
+            fleet_settles_at(&db, TODAY, 20).await;
+            assert_eq!(channel_egress(&db).await, 9_970);
+
+            for row in [&one_shot, &chunked] {
+                let _ = delete_from_s3(&row.bucket_id, &row.path).await;
+            }
+        })
+        .await;
     }
 }
