@@ -20,8 +20,13 @@
 //!   uploader's daily release counter.
 //! - (a2) access: every chunked reservation whose uploader no longer
 //!   passes steps 3 to 5 of the file routes (`chunked_uploader_keeps_access`,
-//!   asked twice) is released `Deleted { Aborted }` and charged. A read
-//!   that fails keeps the reservation. The session reaper
+//!   asked once per tick) is released `Deleted { Aborted }` and charged,
+//!   once the loss was seen on two ticks at least `ACCESS_SUSPECT_GAP`
+//!   apart. The first loss only records the row as a suspect, in this
+//!   task's memory (`Cursors::access_suspects`), never in the database: a
+//!   restart forgets every suspect and so only delays a release. An answer
+//!   that the uploader keeps access forgets the suspect. A read that fails
+//!   keeps the reservation and is no observation. The session reaper
 //!   (`prune_upload_sessions`) aborts the upload of a released row.
 //! - (b) anti-join: an `Attached` row older than
 //!   `blob_reconcile_grace_minutes` whose message, channel or entitlement is
@@ -136,6 +141,14 @@ const DB_FAILURES: u32 = 10;
 const ALERT_GONE: u64 = 100;
 const ALERT_SHARE: u64 = 10;
 
+/// Arm (a2): the least time between the tick that first saw an uploader
+/// without access and the tick that may release the reservation. Half a
+/// `TICK`: two ticks of one task are a whole `TICK` apart, so the next tick
+/// always passes it, while a second pass at the same time, or one that
+/// follows too soon, never counts as the second tick. Compared on the `now`
+/// of the ticks.
+const ACCESS_SUSPECT_GAP: Duration = Duration::seconds(TICK.as_secs() as i64 / 2);
+
 /// How much one arm does per tick
 pub(super) struct Limits {
     /// Rows read per page
@@ -184,6 +197,13 @@ pub(super) struct Cursors {
     /// `(reserved_until, id)` of the idle pass
     idle: Option<(Timestamp, String)>,
     access: Option<String>,
+    /// Arm (a2): the chunked reservations whose uploader was seen without
+    /// access, each with the time of the tick that first saw it. Kept here
+    /// and nowhere else, so a task that starts again starts with none. It
+    /// holds only ids the listing returned, and every walk drops the ones
+    /// it no longer returns, so it is never larger than the number of
+    /// chunked reservations.
+    access_suspects: HashMap<String, Timestamp>,
     attached: Option<String>,
     sweep: Option<(Timestamp, String)>,
     recount: Option<String>,
@@ -519,7 +539,14 @@ pub(super) async fn tick<B: Backend>(
         report.orphans = reap_orphans(backend, older_than, limits, &mut cursors.orphans).await;
     }
     report.idle = reap_idle(backend, now, limits, &mut cursors.idle).await;
-    report.access = check_access(backend, now, limits, &mut cursors.access).await;
+    report.access = check_access(
+        backend,
+        now,
+        limits,
+        &mut cursors.access,
+        &mut cursors.access_suspects,
+    )
+    .await;
     if let Some(older_than) = now.checked_sub(grace) {
         let turn = cursors.turn;
         report.attached = anti_join(backend, older_than, limits, &mut cursors.attached, turn).await;
@@ -675,20 +702,23 @@ async fn reap_idle<B: Backend>(
     run.counts
 }
 
-/// Arm (a2): release the chunked reservations whose uploader lost access.
-/// Asked twice, the second time right before the release; an error is never
-/// "lost access".
+/// Arm (a2): release the chunked reservations whose uploader lost access,
+/// once two ticks at least `ACCESS_SUSPECT_GAP` apart both saw the loss
+/// (`suspects`). Asked once per row per tick; an error is never "lost
+/// access".
 async fn check_access<B: Backend>(
     backend: &B,
     now: Timestamp,
     limits: &Limits,
     cursor: &mut Option<String>,
+    suspects: &mut HashMap<String, Timestamp>,
 ) -> Counts {
     let mut run = Run::default();
     let day = release_day(&now);
 
     while let Some(limit) = limits.next(run.counts.seen) {
-        let page = match backend.chunked_page(cursor.clone(), limit).await {
+        let from = cursor.clone();
+        let page = match backend.chunked_page(from.clone(), limit).await {
             Ok(page) => page,
             Err(error) => {
                 error!("PROTECTED_BLOB_ACCESS_PAGE_FAILED: {error:?}");
@@ -699,10 +729,11 @@ async fn check_access<B: Backend>(
         };
         run.reads.ok();
         let last_page = (page.len() as i64) < limit;
+        forget_unlisted(suspects, from.as_ref(), &page, last_page);
 
         for row in page {
             run.counts.seen += 1;
-            if !lost_access(backend, &row, &mut run).await {
+            if !lost_access(backend, &row, now, suspects, &mut run).await {
                 *cursor = Some(row.id);
                 if run.reads.open() {
                     log_stopped("access");
@@ -723,9 +754,14 @@ async fn check_access<B: Backend>(
                     );
                     run.counts.done += 1;
                     run.writes.ok();
+                    suspects.remove(&row.id);
                 }
                 // Uploaded, released or held since it was listed
-                Ok(false) => run.writes.ok(),
+                Ok(false) => {
+                    run.writes.ok();
+                    suspects.remove(&row.id);
+                }
+                // Still a suspect: the next tick asks again and releases
                 Err(error) => {
                     error!(
                         "PROTECTED_BLOB_ACCESS_RELEASE_FAILED blob={}, retrying next tick: \
@@ -752,26 +788,79 @@ async fn check_access<B: Backend>(
     run.counts
 }
 
-/// Whether the uploader of `row` lost access, on two reads that agree
-async fn lost_access<B: Backend>(backend: &B, row: &ProtectedChannelBlob, run: &mut Run) -> bool {
-    for _ in 0..2 {
-        match backend.keeps_access(row).await {
-            Ok(true) => {
-                run.reads.ok();
-                return false;
-            }
-            Ok(false) => run.reads.ok(),
-            Err(error) => {
-                error!(
-                    "PROTECTED_BLOB_ACCESS_UNREADABLE blob={}, kept: {error:?}",
-                    row.id
+/// Drop the suspects this part of the walk passed and the listing did not
+/// return: gone, released, uploaded or held since. `page` is what the
+/// listing returned after `from`, in id order. It covers the ids up to its
+/// last row, and every id after `from` when it is the last page. A suspect
+/// outside of that is one the walk has not reached; it stays.
+fn forget_unlisted(
+    suspects: &mut HashMap<String, Timestamp>,
+    from: Option<&String>,
+    page: &[ProtectedChannelBlob],
+    last_page: bool,
+) {
+    if suspects.is_empty() {
+        return;
+    }
+    let to = if last_page {
+        None
+    } else {
+        page.last().map(|row| &row.id)
+    };
+    let passed = |id: &String| from.is_none_or(|from| id > from) && to.is_none_or(|to| id <= to);
+    let listed: HashSet<&String> = page.iter().map(|row| &row.id).collect();
+    suspects.retain(|id, _| listed.contains(id) || !passed(id));
+}
+
+/// Whether the reservation `row` is released in this tick: its uploader is
+/// without access now, and was already on an earlier tick (`second_tick`).
+/// The first loss records the row in `suspects` and keeps it. An uploader
+/// who keeps access is forgotten, so a later loss starts again from one. A
+/// read that fails keeps the row and leaves `suspects` as it is.
+async fn lost_access<B: Backend>(
+    backend: &B,
+    row: &ProtectedChannelBlob,
+    now: Timestamp,
+    suspects: &mut HashMap<String, Timestamp>,
+    run: &mut Run,
+) -> bool {
+    match backend.keeps_access(row).await {
+        Ok(true) => {
+            run.reads.ok();
+            suspects.remove(&row.id);
+            false
+        }
+        Ok(false) => {
+            run.reads.ok();
+            let first = suspects.get(&row.id).copied();
+            if first.is_none() {
+                info!(
+                    "PROTECTED_BLOB_ACCESS_SUSPECT blob={} channel={}: the uploader is without \
+                     access; released if the next tick finds the same",
+                    row.id, row.channel_id
                 );
-                run.read_failed(&error);
-                return false;
+                suspects.insert(row.id.clone(), now);
             }
+            first.is_some_and(|first| second_tick(first, now))
+        }
+        Err(error) => {
+            error!(
+                "PROTECTED_BLOB_ACCESS_UNREADABLE blob={}, kept: {error:?}",
+                row.id
+            );
+            run.read_failed(&error);
+            false
         }
     }
-    true
+}
+
+/// Whether `now` is the time of a later tick than the one at `first`: at
+/// least `ACCESS_SUSPECT_GAP` after it. A time that cannot be computed is
+/// not.
+fn second_tick(first: Timestamp, now: Timestamp) -> bool {
+    first
+        .checked_add(ACCESS_SUSPECT_GAP)
+        .is_some_and(|due| now >= due)
 }
 
 /// Why an `Attached` row is gone (#358). The row's reason is `Reconciled`
@@ -3172,6 +3261,9 @@ mod tests {
         assert_eq!((LIMITS.listed, LIMITS.failures), (50_000, 25));
         assert_eq!(LIMITS.object_timeout, StdDuration::from_secs(30));
         assert_eq!(LIMITS.hold_age, StdDuration::from_secs(30));
+        // Half the 10 minutes between two ticks
+        assert_eq!(TICK, StdDuration::from_secs(10 * 60));
+        assert_eq!(ACCESS_SUSPECT_GAP, Duration::seconds(5 * 60));
     }
 
     /// `n` rows of `SERVER` old enough to sweep, oldest first
@@ -4003,8 +4095,16 @@ mod tests {
         assert_eq!(counters(&db, CHANNEL).await, (0, extended.size));
     }
 
+    /// The ids arm (a2) holds as suspects, in id order
+    fn suspects(cursors: &Cursors) -> Vec<String> {
+        let mut ids: Vec<String> = cursors.access_suspects.keys().cloned().collect();
+        ids.sort();
+        ids
+    }
+
     /// M3: the reservation of an uploader who left the server is released
-    /// `Aborted` and charged; one whose uploader keeps access stays
+    /// `Aborted` and charged on the second tick that finds it so; one whose
+    /// uploader keeps access stays
     #[tokio::test]
     async fn m3_removed_member_reservation_released() {
         let (db, _guard) = test_db().await;
@@ -4042,8 +4142,24 @@ mod tests {
         let fake = Fake::new(&db);
         fake.fail("page:sweep");
         fake.access.borrow_mut().insert(kept.id.clone(), true);
-        let report = fake.tick().await;
+        let mut cursors = Cursors::default();
 
+        // The first tick only suspects: nothing is released or charged
+        let report = fake.tick_from(&SMALL, &mut cursors).await;
+        assert_eq!(
+            (report.access.seen, report.access.done, report.access.failed),
+            (2, 0, 0)
+        );
+        assert_eq!(
+            state(&db, &removed).await,
+            Some(ProtectedBlobState::Reserved)
+        );
+        assert_eq!(counters(&db, CHANNEL).await, (0, removed.size + kept.size));
+        assert_eq!(released_today(&db, USER, fake.now()).await, 0);
+
+        // The next tick, one `TICK` on, finds the same and releases
+        fake.later(Duration::minutes(10));
+        let report = fake.tick_from(&SMALL, &mut cursors).await;
         assert_eq!(
             (report.access.seen, report.access.done, report.access.failed),
             (2, 1, 0)
@@ -4057,8 +4173,8 @@ mod tests {
         assert_eq!(released_today(&db, USER, fake.now()).await, removed.size);
         assert_eq!(released_today(&db, OTHER_USER, fake.now()).await, 0);
 
-        // A second tick releases nothing more and charges nothing twice
-        let report = fake.tick().await;
+        // A third tick releases nothing more and charges nothing twice
+        let report = fake.tick_from(&SMALL, &mut cursors).await;
         assert_eq!((report.access.done, report.access.failed), (0, 0));
         assert_eq!(released_today(&db, USER, fake.now()).await, removed.size);
         assert_eq!(released_today(&db, OTHER_USER, fake.now()).await, 0);
@@ -4066,8 +4182,9 @@ mod tests {
     }
 
     /// A failed access read is never "lost access": the reservation stays
-    /// and the failure is counted. Once the reads answer, it is judged on
-    /// them.
+    /// and the failure is counted. It is no observation either: it neither
+    /// makes a suspect nor moves one on. Once the reads answer, the row is
+    /// judged on them, on two ticks.
     #[tokio::test]
     async fn access_arm_keeps_on_read_error() {
         let (db, _guard) = test_db().await;
@@ -4078,23 +4195,283 @@ mod tests {
         let fake = Fake::new(&db);
         fake.fail("page:sweep");
         fake.fail(format!("access:{}", row.id));
-        let report = fake.tick().await;
+        let mut cursors = Cursors::default();
+        let report = fake.tick_from(&SMALL, &mut cursors).await;
         assert_eq!(
             (report.access.seen, report.access.done, report.access.failed),
             (1, 0, 1)
         );
         assert_eq!(state(&db, &row).await, Some(ProtectedBlobState::Reserved));
         assert_eq!(counters(&db, CHANNEL).await, (0, row.size));
+        assert!(cursors.access_suspects.is_empty());
 
-        // Healed, the reads answer: no server, no seat, released
+        // Healed, the reads answer: no server, no seat. The failed read did
+        // not count, so this is the first loss
         fake.heal();
         fake.fail("page:sweep");
-        let report = fake.tick().await;
+        fake.later(ACCESS_SUSPECT_GAP);
+        let report = fake.tick_from(&SMALL, &mut cursors).await;
+        assert_eq!((report.access.done, report.access.failed), (0, 0));
+        assert_eq!(state(&db, &row).await, Some(ProtectedBlobState::Reserved));
+        let first = cursors.access_suspects.get(&row.id).copied();
+        assert!(first.is_some());
+
+        // A read that fails on a suspect keeps it, and keeps it a suspect
+        fake.fail(format!("access:{}", row.id));
+        fake.later(ACCESS_SUSPECT_GAP * 2);
+        let report = fake.tick_from(&SMALL, &mut cursors).await;
+        assert_eq!((report.access.done, report.access.failed), (0, 1));
+        assert_eq!(state(&db, &row).await, Some(ProtectedBlobState::Reserved));
+        assert_eq!(counters(&db, CHANNEL).await, (0, row.size));
+        assert_eq!(cursors.access_suspects.get(&row.id).copied(), first);
+
+        // The second loss the reads answer releases
+        fake.heal();
+        fake.fail("page:sweep");
+        let report = fake.tick_from(&SMALL, &mut cursors).await;
         assert_eq!((report.access.done, report.access.failed), (1, 0));
         assert_eq!(
             reason(&db, &row).await,
             Some(ProtectedBlobDeletedReason::Aborted)
         );
         assert_eq!(counters(&db, CHANNEL).await, (0, 0));
+        assert!(cursors.access_suspects.is_empty());
+    }
+
+    /// Mutation 18: one tick that finds an uploader without access releases
+    /// nothing. Neither does a second pass at the same time, one that
+    /// follows inside `ACCESS_SUSPECT_GAP`, or the first tick of a task
+    /// that started again. The tick `ACCESS_SUSPECT_GAP` on releases.
+    #[tokio::test]
+    async fn access_arm_needs_loss_on_two_separate_ticks() {
+        let (db, _guard) = test_db().await;
+        live_channel(&db).await;
+        let lost = chunked(0, in_minutes(120));
+        let kept = ProtectedChannelBlob {
+            uploader_user_id: OTHER_USER.to_string(),
+            ..chunked(0, in_minutes(120))
+        };
+        reserve(&db, &lost).await;
+        reserve(&db, &kept).await;
+
+        let fake = Fake::new(&db);
+        fake.fail("page:sweep");
+        fake.access.borrow_mut().insert(lost.id.clone(), false);
+        fake.access.borrow_mut().insert(kept.id.clone(), true);
+        let mut cursors = Cursors::default();
+
+        let report = fake.tick_from(&SMALL, &mut cursors).await;
+        assert_eq!(
+            (report.access.seen, report.access.done, report.access.failed),
+            (2, 0, 0)
+        );
+        assert_eq!(suspects(&cursors), vec![lost.id.clone()]);
+        let first = cursors.access_suspects.get(&lost.id).copied();
+
+        // A second pass right away, then one inside the gap: neither is the
+        // second tick, and neither moves the first time
+        for ahead in [Duration::ZERO, ACCESS_SUSPECT_GAP - Duration::minutes(2)] {
+            fake.later(ahead);
+            let report = fake.tick_from(&SMALL, &mut cursors).await;
+            assert_eq!((report.access.seen, report.access.done), (2, 0));
+            assert_eq!(state(&db, &lost).await, Some(ProtectedBlobState::Reserved));
+            assert_eq!(cursors.access_suspects.get(&lost.id).copied(), first);
+        }
+
+        // A task that started again knows no suspect: its first tick, even
+        // this late, is one observation
+        fake.later(ACCESS_SUSPECT_GAP);
+        let report = fake.tick_from(&SMALL, &mut Cursors::default()).await;
+        assert_eq!((report.access.seen, report.access.done), (2, 0));
+        assert_eq!(state(&db, &lost).await, Some(ProtectedBlobState::Reserved));
+        assert_eq!(counters(&db, CHANNEL).await, (0, lost.size + kept.size));
+        assert_eq!(released_today(&db, USER, fake.now()).await, 0);
+
+        // The task that saw the first loss sees it again, the gap on
+        let report = fake.tick_from(&SMALL, &mut cursors).await;
+        assert_eq!(
+            (report.access.seen, report.access.done, report.access.failed),
+            (2, 1, 0)
+        );
+        assert_eq!(
+            reason(&db, &lost).await,
+            Some(ProtectedBlobDeletedReason::Aborted)
+        );
+        assert_eq!(state(&db, &kept).await, Some(ProtectedBlobState::Reserved));
+        assert_eq!(counters(&db, CHANNEL).await, (0, kept.size));
+        assert_eq!(released_today(&db, USER, fake.now()).await, lost.size);
+        assert!(cursors.access_suspects.is_empty());
+    }
+
+    /// A suspect whose uploader is seen with access again is forgotten: a
+    /// later loss is a first loss
+    #[tokio::test]
+    async fn access_arm_forgets_a_suspect_that_regains_access() {
+        let (db, _guard) = test_db().await;
+        live_channel(&db).await;
+        let row = chunked(0, in_minutes(120));
+        reserve(&db, &row).await;
+
+        let fake = Fake::new(&db);
+        fake.fail("page:sweep");
+        fake.access.borrow_mut().insert(row.id.clone(), false);
+        let mut cursors = Cursors::default();
+        assert_eq!(fake.tick_from(&SMALL, &mut cursors).await.access.done, 0);
+        assert_eq!(suspects(&cursors), vec![row.id.clone()]);
+
+        // Access is back on the tick that would have released
+        fake.access.borrow_mut().insert(row.id.clone(), true);
+        fake.later(ACCESS_SUSPECT_GAP);
+        assert_eq!(fake.tick_from(&SMALL, &mut cursors).await.access.done, 0);
+        assert!(cursors.access_suspects.is_empty());
+
+        // Lost again, long after the first loss: this one counts as the
+        // first, and a pass right after it changes nothing
+        fake.access.borrow_mut().insert(row.id.clone(), false);
+        fake.later(ACCESS_SUSPECT_GAP * 2);
+        for _ in 0..2 {
+            let report = fake.tick_from(&SMALL, &mut cursors).await;
+            assert_eq!((report.access.seen, report.access.done), (1, 0));
+            assert_eq!(state(&db, &row).await, Some(ProtectedBlobState::Reserved));
+            assert_eq!(suspects(&cursors), vec![row.id.clone()]);
+        }
+        assert_eq!(counters(&db, CHANNEL).await, (0, row.size));
+        assert_eq!(released_today(&db, USER, fake.now()).await, 0);
+
+        // Seen again the gap after that, it is released
+        fake.later(ACCESS_SUSPECT_GAP * 3);
+        let report = fake.tick_from(&SMALL, &mut cursors).await;
+        assert_eq!((report.access.done, report.access.failed), (1, 0));
+        assert_eq!(
+            reason(&db, &row).await,
+            Some(ProtectedBlobDeletedReason::Aborted)
+        );
+        assert_eq!(counters(&db, CHANNEL).await, (0, 0));
+    }
+
+    /// `n` chunked reservations in id order, live for two hours
+    async fn reserved_rows(db: &Database, n: usize) -> Vec<ProtectedChannelBlob> {
+        let mut rows = Vec::new();
+        for place in 1..=n {
+            let row = numbered(place, chunked(0, in_minutes(120)));
+            reserve(db, &row).await;
+            rows.push(row);
+        }
+        rows
+    }
+
+    /// A suspect the listing no longer returns (its row gone, uploaded or
+    /// released) is dropped by the walk that passes its place, so the map
+    /// holds live chunked reservations only. A row that comes back under
+    /// the id starts again from one.
+    #[tokio::test]
+    async fn access_arm_suspects_dropped_when_row_gone() {
+        let (db, _guard) = test_db().await;
+        live_channel(&db).await;
+        let rows = reserved_rows(&db, 5).await;
+        let ids: Vec<String> = rows.iter().map(|row| row.id.clone()).collect();
+
+        let fake = Fake::new(&db);
+        fake.fail("page:sweep");
+        fake.keeps.set(Some(false));
+        let mut cursors = Cursors::default();
+        let report = fake.tick_from(&SMALL, &mut cursors).await;
+        assert_eq!((report.access.seen, report.access.done), (5, 0));
+        assert_eq!(suspects(&cursors), ids);
+
+        // The first is gone, the third uploaded, the last released
+        remove(&db, &ids[0]).await;
+        remove(&db, &ids[2]).await;
+        let uploaded = ProtectedChannelBlob {
+            state: ProtectedBlobState::Uploaded,
+            reserved_until: None,
+            ..rows[2].clone()
+        };
+        put(&db, &uploaded).await;
+        let released = db
+            .release_chunked_protected_reservation(
+                &ids[4],
+                ProtectedBlobDeletedReason::Aborted,
+                release_day(&fake.now()),
+            )
+            .await
+            .expect("release");
+        assert!(released);
+
+        // A pass at the same time releases nothing, and forgets the three
+        let report = fake.tick_from(&SMALL, &mut cursors).await;
+        assert_eq!(
+            (report.access.seen, report.access.done, report.access.failed),
+            (2, 0, 0)
+        );
+        assert_eq!(suspects(&cursors), vec![ids[1].clone(), ids[3].clone()]);
+
+        // The first row is a reservation again, under its old id. The two
+        // suspects go; its own loss is a first one
+        put(&db, &rows[0]).await;
+        fake.later(ACCESS_SUSPECT_GAP);
+        let report = fake.tick_from(&SMALL, &mut cursors).await;
+        assert_eq!(
+            (report.access.seen, report.access.done, report.access.failed),
+            (3, 2, 0)
+        );
+        assert_eq!(
+            state(&db, &rows[0]).await,
+            Some(ProtectedBlobState::Reserved)
+        );
+        for row in [&rows[1], &rows[3]] {
+            assert_eq!(
+                reason(&db, row).await,
+                Some(ProtectedBlobDeletedReason::Aborted)
+            );
+        }
+        assert_eq!(
+            state(&db, &uploaded).await,
+            Some(ProtectedBlobState::Uploaded)
+        );
+        assert_eq!(suspects(&cursors), vec![ids[0].clone()]);
+    }
+
+    /// A walk the cap stops forgets none of the suspects it has not come
+    /// back to: they are released when it reaches them again
+    #[tokio::test]
+    async fn access_arm_keeps_suspects_a_capped_walk_did_not_reach() {
+        let (db, _guard) = test_db().await;
+        live_channel(&db).await;
+        let rows = reserved_rows(&db, 4).await;
+        let ids: Vec<String> = rows.iter().map(|row| row.id.clone()).collect();
+        let limits = Limits {
+            page: 2,
+            cap: 2,
+            ..LIMITS
+        };
+
+        let fake = Fake::new(&db);
+        fake.fail("page:sweep");
+        fake.keeps.set(Some(false));
+        let mut cursors = Cursors::default();
+
+        // Two ticks to see the four, a third to find the end of the walk
+        for (seen, known) in [(2, 2), (2, 4), (0, 4)] {
+            let report = fake.tick_from(&limits, &mut cursors).await;
+            assert_eq!((report.access.seen, report.access.done), (seen, 0));
+            assert_eq!(suspects(&cursors).len(), known);
+        }
+        assert!(cursors.access.is_none());
+
+        // The gap on, each half is released by the tick that reaches it
+        fake.later(ACCESS_SUSPECT_GAP);
+        let report = fake.tick_from(&limits, &mut cursors).await;
+        assert_eq!((report.access.seen, report.access.done), (2, 2));
+        assert_eq!(suspects(&cursors), vec![ids[2].clone(), ids[3].clone()]);
+        let report = fake.tick_from(&limits, &mut cursors).await;
+        assert_eq!((report.access.seen, report.access.done), (2, 2));
+        assert!(cursors.access_suspects.is_empty());
+        for row in &rows {
+            assert_eq!(
+                reason(&db, row).await,
+                Some(ProtectedBlobDeletedReason::Aborted)
+            );
+        }
     }
 }

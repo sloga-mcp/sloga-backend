@@ -1111,62 +1111,69 @@ mod tests {
     /// Frozen, Deleted and no entitlement: the owner's release still
     /// answers and gives the reservation back (releasing only returns
     /// bytes), while a member and a caller without a seat get the 404 and
-    /// release nothing. One fresh fixture per state, so no session spends
-    /// more than one call of the release's 2-per-10-s bucket.
-    #[test]
-    fn a_stopped_channel_still_lets_the_owner_release() {
-        crate::util::test::rt().block_on(Box::pin(
-            a_stopped_channel_still_lets_the_owner_release_case(),
-        ))
+    /// release nothing. One test per state, each with its own fixture, so
+    /// no session spends more than one call of the release's 2-per-10-s
+    /// bucket.
+    async fn stopped_channel_release_case(state: Option<ChannelEntitlementState>) {
+        configure(true, true, 100).await;
+        let case = format!("{:?}", state);
+        let fixture = Box::pin(fixture()).await;
+        let (_, unseated_session) = fixture.unseated(THIRD_DEVICE_SEED).await;
+        let id = fixture.reserve_chunked(&fixture.member.id, 100).await;
+        fixture.set_entitlement(state).await;
+
+        for session in [&unseated_session, &fixture.member_session] {
+            assert_miss(&fixture.post(session, &fixture.release_path()).await, &case);
+        }
+        let row = fixture.stored_blob(fixture.channel_id(), &id).await;
+        assert_eq!(
+            row.state,
+            ProtectedBlobState::Reserved,
+            "{}: {:?}",
+            case,
+            row
+        );
+
+        let answer = fixture
+            .post(&fixture.owner_session, &fixture.release_path())
+            .await;
+        assert_eq!(answer.0, Status::Ok, "{}: {:?}", case, answer);
+        assert_eq!(body(&answer), json!({ "released": 1 }), "{}", case);
+        let row = fixture.stored_blob(fixture.channel_id(), &id).await;
+        assert_eq!(
+            row.state,
+            ProtectedBlobState::Deleted,
+            "{}: {:?}",
+            case,
+            row
+        );
+        assert_eq!(
+            row.deleted_reason,
+            Some(ProtectedBlobDeletedReason::Aborted),
+            "{}: {:?}",
+            case,
+            row
+        );
+        assert_eq!(fixture.reserved().await, 0, "{}", case);
     }
 
-    async fn a_stopped_channel_still_lets_the_owner_release_case() {
-        configure(true, true, 100).await;
-        for state in [
-            Some(ChannelEntitlementState::Frozen),
-            Some(ChannelEntitlementState::Deleted),
-            None,
-        ] {
-            let case = format!("{:?}", state);
-            let fixture = Box::pin(fixture()).await;
-            let (_, unseated_session) = fixture.unseated(THIRD_DEVICE_SEED).await;
-            let id = fixture.reserve_chunked(&fixture.member.id, 100).await;
-            fixture.set_entitlement(state).await;
+    #[test]
+    fn a_frozen_channel_still_lets_the_owner_release() {
+        crate::util::test::rt().block_on(Box::pin(stopped_channel_release_case(Some(
+            ChannelEntitlementState::Frozen,
+        ))))
+    }
 
-            for session in [&unseated_session, &fixture.member_session] {
-                assert_miss(&fixture.post(session, &fixture.release_path()).await, &case);
-            }
-            let row = fixture.stored_blob(fixture.channel_id(), &id).await;
-            assert_eq!(
-                row.state,
-                ProtectedBlobState::Reserved,
-                "{}: {:?}",
-                case,
-                row
-            );
+    #[test]
+    fn a_deleted_entitlement_still_lets_the_owner_release() {
+        crate::util::test::rt().block_on(Box::pin(stopped_channel_release_case(Some(
+            ChannelEntitlementState::Deleted,
+        ))))
+    }
 
-            let answer = fixture
-                .post(&fixture.owner_session, &fixture.release_path())
-                .await;
-            assert_eq!(answer.0, Status::Ok, "{}: {:?}", case, answer);
-            assert_eq!(body(&answer), json!({ "released": 1 }), "{}", case);
-            let row = fixture.stored_blob(fixture.channel_id(), &id).await;
-            assert_eq!(
-                row.state,
-                ProtectedBlobState::Deleted,
-                "{}: {:?}",
-                case,
-                row
-            );
-            assert_eq!(
-                row.deleted_reason,
-                Some(ProtectedBlobDeletedReason::Aborted),
-                "{}: {:?}",
-                case,
-                row
-            );
-            assert_eq!(fixture.reserved().await, 0, "{}", case);
-        }
+    #[test]
+    fn a_channel_without_entitlement_still_lets_the_owner_release() {
+        crate::util::test::rt().block_on(Box::pin(stopped_channel_release_case(None)))
     }
 
     /// The served allowance is exactly what a reservation enforces
