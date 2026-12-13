@@ -5670,3 +5670,182 @@ async fn idle_listing_is_served_by_the_chunked_index() {
         }
     });
 }
+
+/// The blob rows, the storage documents and the release counters as stored
+#[cfg(feature = "mongodb")]
+async fn stored_self_abort_state(mongo: &crate::MongoDb) -> [Vec<bson::Document>; 3] {
+    [
+        stored_documents(mongo, "protected_channel_blobs").await,
+        stored_documents(mongo, "protected_channel_storage").await,
+        stored_documents(mongo, "protected_upload_releases").await,
+    ]
+}
+
+/// MONGODB only (the Reference maps are typed and can hold neither): a
+/// self-abort that meets a release counter whose `self_aborts` is not an
+/// integer `>= 0`, or a row whose channel, uploader or size it cannot read,
+/// is `InternalError` whatever the free allowance, with nothing changed: the
+/// row is still `Reserved`, `(used, reserved, version)` and the counter
+/// document are as they were. The counter is refused after the row and the
+/// storage counters were written inside the transaction, so this rests on
+/// the abort. Control: read a malformed `self_aborts` as 0.
+#[cfg(feature = "mongodb")]
+#[tokio::test]
+async fn self_abort_fails_closed_on_malformed_counter_or_unreadable_row() {
+    database_test!(|db| async move {
+        let Database::MongoDb(mongo) = &db else {
+            eprintln!(
+                "NOTE self_abort_fails_closed_on_malformed_counter_or_unreadable_row: Mongo only"
+            );
+            return;
+        };
+        let db = &db;
+        let blobs = mongo.col::<bson::Document>("protected_channel_blobs");
+        let releases = mongo.col::<bson::Document>("protected_upload_releases");
+        let key = crate::ProtectedUploadRelease::key(CHANNEL, USER_A, DAY);
+        let expires_at = bson::DateTime::from_millis(4_102_444_800_000);
+
+        // Bytes in `used` too, so a release into the wrong counter shows
+        uploaded(db, blob(CHANNEL, USER_A, DEVICE_1, 5)).await;
+        let row = reserve_chunked(db, 40, later(7_200)).await;
+
+        // A counter that is not a count
+        let malformed = [
+            ("string", bson::Bson::String("3".to_string())),
+            ("double", bson::Bson::Double(1.5)),
+            ("whole double", bson::Bson::Double(1.0)),
+            ("negative", bson::Bson::Int64(-1)),
+            ("negative narrow", bson::Bson::Int32(-1)),
+            ("null", bson::Bson::Null),
+        ];
+        for (shape, self_aborts) in malformed {
+            releases.delete_one(doc! { "_id": &key }).await.unwrap();
+            releases
+                .insert_one(doc! {
+                    "_id": &key,
+                    "channel_id": CHANNEL,
+                    "user_id": USER_A,
+                    "day": DAY,
+                    "bytes": 5_i64,
+                    "self_aborts": self_aborts,
+                    "expires_at": expires_at
+                })
+                .await
+                .unwrap();
+            let before = stored_self_abort_state(mongo).await;
+            let counters = storage_of(db, CHANNEL).await;
+            assert_eq!((counters.0, counters.1), (5, 40), "{shape}");
+
+            let error = db
+                .fetch_protected_upload_self_aborts(CHANNEL, USER_A, DAY)
+                .await
+                .expect_err(shape);
+            assert!(
+                matches!(error.error_type, ErrorType::InternalError),
+                "{shape}: {error:?}"
+            );
+            for free_aborts in [0, 1, LOTS] {
+                let error = db
+                    .self_abort_chunked_protected_reservation(&row.id, DAY, free_aborts)
+                    .await
+                    .expect_err(shape);
+                assert!(
+                    matches!(error.error_type, ErrorType::InternalError),
+                    "{shape} {free_aborts}: {error:?}"
+                );
+            }
+
+            let stored = state_of(db, CHANNEL, &row.id).await;
+            assert_eq!(stored.state, ProtectedBlobState::Reserved, "{shape}");
+            assert_eq!(stored.deleted_reason, None, "{shape}");
+            assert_eq!(storage_of(db, CHANNEL).await, counters, "{shape}");
+            assert_eq!(
+                stored_self_abort_state(mongo).await,
+                before,
+                "{shape}: a refused self-abort wrote something"
+            );
+        }
+
+        // Only the counter stood in the way: as a count of either width the
+        // same row is aborted, and charged from that count
+        let counters = storage_of(db, CHANNEL).await;
+        let result = releases
+            .update_one(doc! { "_id": &key }, doc! { "$set": { "self_aborts": 1_i32 } })
+            .await
+            .unwrap();
+        assert_eq!(result.matched_count, 1);
+        assert!(self_abort(db, &row.id, DAY, 1).await);
+        assert_eq!(self_aborts_on(db, CHANNEL, USER_A, DAY).await, 2);
+        assert_eq!(released_on(db, CHANNEL, USER_A, DAY).await, 45);
+        assert_eq!(storage_of(db, CHANNEL).await, (5, 0, counters.2 + 1));
+
+        // A row whose channel, uploader or size cannot be read: refused
+        // before anything is written
+        let live = reserve_chunked(db, 30, later(7_200)).await;
+        let original = blobs
+            .find_one(doc! { "_id": &live.id })
+            .await
+            .unwrap()
+            .unwrap();
+        let spoils = [
+            ("size string", doc! { "$set": { "size": "ten" } }),
+            ("size double", doc! { "$set": { "size": 1.5_f64 } }),
+            ("size negative", doc! { "$set": { "size": -30_i64 } }),
+            ("size null", doc! { "$set": { "size": bson::Bson::Null } }),
+            ("no size", doc! { "$unset": { "size": "" } }),
+            ("channel number", doc! { "$set": { "channel_id": 5_i32 } }),
+            ("no channel", doc! { "$unset": { "channel_id": "" } }),
+            ("uploader number", doc! { "$set": { "uploader_user_id": 5_i32 } }),
+            ("no uploader", doc! { "$unset": { "uploader_user_id": "" } }),
+        ];
+        for (shape, spoil) in spoils {
+            blobs.delete_one(doc! { "_id": &live.id }).await.unwrap();
+            blobs.insert_one(original.clone()).await.unwrap();
+            let result = blobs
+                .update_one(doc! { "_id": &live.id }, spoil)
+                .await
+                .unwrap();
+            assert_eq!(result.matched_count, 1, "{shape}");
+            let before = stored_self_abort_state(mongo).await;
+            let counters = storage_of(db, CHANNEL).await;
+            assert_eq!((counters.0, counters.1), (5, 30), "{shape}");
+
+            for free_aborts in [0, 1, LOTS] {
+                let error = db
+                    .self_abort_chunked_protected_reservation(&live.id, DAY, free_aborts)
+                    .await
+                    .expect_err(shape);
+                assert!(
+                    matches!(error.error_type, ErrorType::InternalError),
+                    "{shape} {free_aborts}: {error:?}"
+                );
+            }
+
+            let stored = blobs
+                .find_one(doc! { "_id": &live.id })
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(stored.get("state"), original.get("state"), "{shape}");
+            assert!(stored.get("deleted_reason").is_none(), "{shape}: {stored}");
+            assert_eq!(storage_of(db, CHANNEL).await, counters, "{shape}");
+            assert_eq!(
+                stored_self_abort_state(mongo).await,
+                before,
+                "{shape}: a refused self-abort wrote something"
+            );
+        }
+
+        // Only the row stood in the way: as first stored it is aborted
+        blobs.delete_one(doc! { "_id": &live.id }).await.unwrap();
+        blobs.insert_one(original).await.unwrap();
+        assert_eq!(
+            state_of(db, CHANNEL, &live.id).await.state,
+            ProtectedBlobState::Reserved
+        );
+        assert!(self_abort(db, &live.id, DAY, 1).await);
+        assert_eq!(self_aborts_on(db, CHANNEL, USER_A, DAY).await, 3);
+        assert_eq!(released_on(db, CHANNEL, USER_A, DAY).await, 75);
+        assert_eq!(reserved_bytes(db, CHANNEL).await, 0);
+    });
+}

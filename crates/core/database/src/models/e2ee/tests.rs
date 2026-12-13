@@ -2843,3 +2843,137 @@ async fn a_failed_pending_pass_fails_the_revocation_closed() {
         }
     });
 }
+
+// ---------------------------------------------------------------------------
+// Phase 4 slice 3: a stored `served` that is not a count
+// ---------------------------------------------------------------------------
+
+/// MONGODB only (the Reference row is typed and cannot hold one): a
+/// recipient entry whose `served` is a string, a double, negative or null
+/// is an error on the charge, never 0, `OverCap` or `NotRecipient`, whether
+/// or not the add would fit, and the row is left exactly as stored. Another
+/// device's entry on the same row is still charged. Control: read a
+/// malformed `served` as 0.
+#[tokio::test]
+async fn served_malformed_fails_closed() {
+    database_test!(|db| async move {
+        // An integer that is not negative is a count
+        let good = chunked_blob(1000);
+        db.insert_e2ee_blob(&good).await.unwrap();
+        assert_eq!(
+            db.charge_e2ee_blob_served(&good.id, "bob", "dev_b", 7, 4000)
+                .await
+                .unwrap(),
+            E2eeServedCharge::Charged { served_before: 0 }
+        );
+
+        #[cfg(feature = "mongodb")]
+        if let Database::MongoDb(mongo) = &db {
+            let blobs = mongo.col::<bson::Document>("e2ee_blobs");
+            let malformed = [
+                ("string", bson::Bson::String("12".to_string())),
+                ("double", bson::Bson::Double(1.5)),
+                ("whole double", bson::Bson::Double(12.0)),
+                ("negative", bson::Bson::Int64(-5)),
+                ("negative narrow", bson::Bson::Int32(-5)),
+                ("null", bson::Bson::Null),
+            ];
+            for (shape, served) in malformed {
+                let id = Ulid::new().to_string();
+                let row = bson::doc! {
+                    "_id": id.as_str(),
+                    "uploader_user_id": "alice",
+                    "uploader_device_id": "dev_alice",
+                    "size": 1000_i64,
+                    "bucket_id": "bucket",
+                    "iv": "",
+                    "path": format!("e2ee_chunked/{id}"),
+                    "chunked": true,
+                    "recipients": [
+                        {
+                            "user_id": "bob",
+                            "device_id": "dev_b",
+                            "fetched": false,
+                            "served": served.clone()
+                        },
+                        {
+                            "user_id": "carol",
+                            "device_id": "dev_c",
+                            "fetched": false,
+                            "served": 10_i64
+                        }
+                    ]
+                };
+                blobs.insert_one(row.clone()).await.unwrap();
+
+                // Room for the add, exactly none, or more than the cap in
+                // one request: the answer is the error
+                for bytes in [1, 4000, 4001] {
+                    let error = db
+                        .charge_e2ee_blob_served(&id, "bob", "dev_b", bytes, 4000)
+                        .await
+                        .expect_err(shape);
+                    assert!(is_internal_error(&error), "{shape} {bytes}: {error:?}");
+                }
+
+                let stored = blobs
+                    .find_one(bson::doc! { "_id": id.as_str() })
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(stored, row, "{shape}: a failed charge wrote to the row");
+
+                // The other device's entry is a count and is charged
+                assert_eq!(
+                    db.charge_e2ee_blob_served(&id, "carol", "dev_c", 5, 4000)
+                        .await
+                        .unwrap(),
+                    E2eeServedCharge::Charged { served_before: 10 },
+                    "{shape}"
+                );
+                let stored = blobs
+                    .find_one(bson::doc! { "_id": id.as_str() })
+                    .await
+                    .unwrap()
+                    .unwrap();
+                let entries = stored.get_array("recipients").unwrap();
+                assert_eq!(
+                    entries[0].as_document().unwrap().get("served"),
+                    Some(&served),
+                    "{shape}"
+                );
+                assert_eq!(
+                    entries[1].as_document().unwrap().get("served"),
+                    Some(&bson::Bson::Int64(15)),
+                    "{shape}"
+                );
+
+                // Only `served` stood in the way: as a count of either
+                // width the same entry is charged from it
+                let result = blobs
+                    .update_one(
+                        bson::doc! { "_id": id.as_str() },
+                        bson::doc! { "$set": { "recipients.0.served": 7_i32 } },
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(result.matched_count, 1);
+                assert_eq!(
+                    db.charge_e2ee_blob_served(&id, "bob", "dev_b", 3, 4000)
+                        .await
+                        .unwrap(),
+                    E2eeServedCharge::Charged { served_before: 7 },
+                    "{shape}"
+                );
+            }
+        }
+
+        assert_eq!(
+            db.fetch_e2ee_blob(&good.id)
+                .await
+                .unwrap()
+                .served_by("bob", "dev_b"),
+            Some(7)
+        );
+    });
+}
