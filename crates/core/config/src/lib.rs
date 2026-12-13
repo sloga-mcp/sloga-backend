@@ -2547,9 +2547,13 @@ pub struct E2eeAttachmentTier {
 }
 
 /// Self-aborts of a chunked upload session that are not charged, per UTC
-/// day: per user for a DM session, per (channel, member) for a Protected
-/// channel session. Every later one is charged as released bytes
+/// day. Every later one is charged as released bytes. This one is for the
+/// Protected channel kind, per (channel, member)
 pub const E2EE_FREE_SELF_ABORTS_PER_DAY: i64 = 1;
+
+/// The same for the DM kind, per user: a DM reservation only fills the
+/// sender's own budget
+pub const E2EE_FREE_DM_SELF_ABORTS_PER_DAY: i64 = 3;
 
 /// Largest value of any byte setting the counters hold: they are stored and
 /// compared as signed 64-bit integers
@@ -10279,6 +10283,11 @@ mod e2ee_attachments_config_tests {
     #[test]
     fn free_self_aborts_is_one() {
         assert_eq!(E2EE_FREE_SELF_ABORTS_PER_DAY, 1);
+    }
+
+    #[test]
+    fn free_dm_self_aborts_is_three() {
+        assert_eq!(super::E2EE_FREE_DM_SELF_ABORTS_PER_DAY, 3);
     }
 
     #[test]
