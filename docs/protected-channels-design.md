@@ -9293,21 +9293,36 @@ left, not a declared length.
   and its parts are aborted and the answer is `FileTooLarge { max: budget }`. Self-abort bytes
   are not read at complete.
 
-**HOLD-LOOP, both kinds.** `E2EE_FREE_SELF_ABORTS_PER_DAY = 1`: the first self-abort of a UTC
-day is free, every later one is charged with the session's declared size.
+**HOLD-LOOP, both kinds.** A self-abort is counted per UTC day. The first ones of a day are
+free; every later one is charged with the session's declared size. Each kind has its own
+constant:
+
+| Kind | Constant | Free per UTC day | Counted per |
+|---|---|---|---|
+| ProtectedChannel | `E2EE_FREE_SELF_ABORTS_PER_DAY` | 1 | (channel, member) |
+| DM | `E2EE_FREE_DM_SELF_ABORTS_PER_DAY` | 3 | user |
+
+The DM kind can afford more. A DM reservation pins nothing shared: the charge only fills the
+user's own budget, and the abort drops the parts at once. A channel reservation holds bytes of
+a pool that other members share.
 
 - **DM kind.** `DELETE /e2ee/upload/{session_id}` counts only when it flipped the session
-  (a repeat is not counted). `charge_e2ee_self_abort` raises `count` and, past the free one,
+  (a repeat is not counted). `charge_e2ee_self_abort` raises `count` and, past the free ones,
   adds the size to the user's own `SelfAbort` counter of that day, which create reads as used
   budget until the day ends. A failed charge is logged as `E2EE_SELF_ABORT_CHARGE_FAILED` and
-  the abort still answers `204`. The charge only protects the user's own budget.
-- **Worst case, DM, at the largest size:** create and abort (free), create and abort
-  (charged), create and abort (charged). The charged bytes then fill the budget and every
-  create is refused until the next UTC midnight. Three creates a day.
-- **Honest-user edge, DM.** Three cancels of near-largest files in one UTC day exhaust the
-  budget until midnight. After two, one largest file still fits if nothing else is held. Five
-  cancels of 100 MiB files are not refused. The refusal is `FileTooLarge { max }` with a small
-  `max` or 0; that needs its own copy in slice 5.
+  the abort still answers `204`.
+- **The DM abort runs in a task of its own**, as the channel one does: the flip, the charge
+  and the abort of the multipart upload. A client that disconnects cannot skip the charge or
+  leave the parts behind.
+- **Worst case, DM, at the largest size.** In a loop that always aborts, the creates per UTC
+  day are 3 free + ceil(budget / size) = 5. The fourth and the fifth abort are charged, the
+  charged bytes then fill the budget, and every create is refused until the next UTC midnight.
+- **Honest-user edge, DM.** The fourth cancel of a near-largest file in one UTC day is the
+  first that is charged. With nothing else held, the fifth cancel leaves no room until
+  midnight. With one largest file delivered but not yet acked, the charged cancel that fills
+  the rest of the budget does the same. Small files are far from this: five cancels of
+  100 MiB files are not refused. The refusal is `FileTooLarge { max }` with a small `max` or
+  0; that needs its own copy in slice 5.
 - **ProtectedChannel kind.** Only the DELETE route's release is a self-abort. It goes through
   `self_abort_chunked_protected_reservation`, one transaction (Mongo) or one lock set
   (Reference): the `Reserved`, chunked, unheld row goes `Deleted { Aborted }`, its bytes leave
@@ -9327,13 +9342,13 @@ day is free, every later one is charged with the session's declared size.
 - **The allowance, channel.** Per (member, channel) per UTC day, the loop gets at most
   1 + ceil(cap / size) creates, where cap is the tier's `max_ciphertext` and size the declared
   length. Each create can hold its reservation for one 2 h idle window.
-  - At exactly the largest size: two creates, about 4 h of 24 held. The second abort charges
-    a full cap and step 7a refuses until midnight.
+  - At exactly the largest size: two creates, about 4 h of 24 held (8 h back to back across
+    UTC midnight). The second abort charges a full cap and step 7a refuses until midnight.
   - At any size above half the cap and below the cap: three creates, about 6 h of a
-    near-largest reservation.
-  - A file under about an eleventh of the cap (about 455 MB at the default tier) can be
-    reserved again all day; that holds only that one file's size per member.
-  - Across UTC midnight two days' allowances can run back to back.
+    near-largest reservation (12 h across midnight).
+  - A file under a tenth of the cap (about 500 MB at the default tier) can be reserved again
+    all day: twelve 2 h holds need ceil(cap / size) of at least 11. That holds only that one
+    file's size per member.
 - **Step 7a reads released bytes only.** A member can open up to 5 sessions in parallel
   before any charge lands. Those are bounded by the member's share and the pool, and each
   lasts one idle window unless parts keep coming.
@@ -9372,10 +9387,13 @@ keeps the row for the next sweep.
   not answer in that time is a listing failure like any other: the same log line, the pass
   ends, and the sweep still returns Ok. Pass 4 never fails the sweep. Passes 1 to 3 run
   before it and keep their error behavior.
-- **DEPLOY RULE: no crond may run against the production bucket with any database but the
-  production one.** Pass 4 deletes every `e2ee_chunked/` object older than 24 h that the
-  CONNECTED database does not know. A dev, staging or build-box crond pointed at the
-  production bucket would delete live files.
+- **DEPLOY RULE: the bucket must be exclusive to one database.** Pass 4 deletes every
+  `e2ee_chunked/` object older than 24 h that the CONNECTED database does not know. Both
+  halves follow:
+  - No crond with another database (dev, staging, build box) may run against the production
+    bucket. It would delete live files.
+  - No other environment's autumn may write `e2ee_chunked/` objects into the production
+    bucket. The production crond would delete them.
 - The sweep reads stored fields only, never the config block. It runs with the feature off, so
   what a flag-on period left behind is still cleaned up after a flag-off rollback.
 - Nothing lists `e2ee_pc/` for objects without a row; that is still arm (c)'s (7.7.17).
@@ -9408,6 +9426,11 @@ reservation is released for lost access only after two observations of the loss.
 - **The suspects live in the task's memory only** (`access_suspects` on `Cursors`), never in
   the database. A crond restart forgets them all, which only delays a release. Each crond
   replica keeps its own map.
+- **A clock that steps back only delays a release.** The time of the first loss is kept, and
+  the second observation waits until the clock is past it by the gap.
+- **A task that panics in a later arm restarts with an empty map.** While that repeats, the
+  access arm records suspects and never releases. The idle arm is the backstop: it takes the
+  reservation once `reserved_until` has passed.
 - So a release for lost access comes one tick later than in slice 2.
 
 **Migration revision 89** (the `revision <= 88` block; `LATEST_REVISION` 89). One collection
@@ -9423,9 +9446,11 @@ and indexes. No document is written or changed, and there is no backfill.
 
 - Idempotent: a re-run is a no-op, and an existing collection is tolerated. `init.rs` calls
   the same helper for a fresh database.
-- An index with one of these keys under another name makes `createIndexes` fail and the
-  migration panic, so the revision does not advance without the indexes. Check `getIndexes()`
-  on `e2ee_blobs` and `upload_sessions` in production before delta deploys.
+- `createIndexes` fails, and the migration panics, on an index with one of these keys under
+  another name and on an index with one of these names under another spec. The revision does
+  not advance without the indexes. Before delta deploys, check `getIndexes()` in production
+  on `e2ee_blobs`, `upload_sessions` and `e2ee_day_counters`: neither case may be there, and
+  `e2ee_day_counters` must be absent or carry only `_id_`.
 - New fields need no migration: `served` and `self_aborts` are absent on old rows and read
   as 0.
 
@@ -9439,8 +9464,24 @@ and indexes. No document is written or changed, and there is no backfill.
 | `/e2ee/upload/*`, `/protected/{c}/uploads*` | 404 as in slice 2; both aborts still answer (m7) and count the self-abort, which can only hit sessions created while the flag was on |
 | crond | the sweeps above, on stored fields only |
 
-New while dark, on a system that never had the flag on: one listing of `e2ee_chunked/` per
-hour, the narrower reaper listing, and revision 89. Nothing else changes.
+**New with the block absent**, on a system that never had the flag on. This is the whole
+list:
+
+- Crond, hourly: one `ListObjectsV2` of `e2ee_chunked/`, and the delete of any object there
+  older than 24 h that the connected database does not own.
+- Crond, per sweep: one query for chunked rows past `expires_at`.
+- Crond, pass 1: its query gains `size <= 91,000,000` and `chunked != true`. No change for
+  one-shot rows.
+- Crond, the reaper: it lists expired sessions plus live protected `Pending` or `Completing`
+  ones, instead of every session.
+- Revision 89: one collection and five indexes (one on `e2ee_day_counters`, two on
+  `e2ee_blobs`, two on `upload_sessions`).
+- `served: 0` is stored on every new one-shot blob row and on every recipient entry of a DM
+  session.
+- `POST /e2ee/{id}/ack` answers, the 404 for every blob that is not chunked, with its rate
+  arm.
+- One in-memory config read on each one-shot DM fetch and each one-shot channel fetch. No
+  database call.
 
 **Deploy order and floors.**
 
@@ -9448,24 +9489,46 @@ hour, the narrower reaper listing, and revision 89. Nothing else changes.
   revision 89`. Then autumn and crond together. If autumn starts first, Mongo creates
   `e2ee_day_counters` on the first upsert without its TTL index until the migration runs;
   harmless.
-- **Before crond deploys:** confirm that R2 lists `e2ee_chunked/` by prefix (`ListObjectsV2`).
-  A failed listing only skips pass 4.
-- **New floor, from the first flag-on: autumn never below the slice-3 build.** A slice-2
-  autumn serves chunked blobs with no served cap, no budgets and no fleet cap, and serves
-  released devices. It corrupts no data; the harm is unbounded egress. A crond below slice 3
-  only loses the orphan pass and the narrow listing.
+- **Before crond deploys:** run the `ListObjectsV2` of `e2ee_chunked/` with crond's own key
+  and READ the output. It proves that R2 lists by prefix for that key. It also shows what the
+  first sweep will delete: anything under `e2ee_chunked/` older than 24 h with no row in the
+  production database. The expected listing is empty. A failed listing only skips pass 4.
+- **New floor, from the first flag-on: autumn never below the slice-3 build, on every autumn
+  replica.** A slice-2 autumn serves chunked blobs with no served cap, no budgets and no
+  fleet cap, and serves released devices. It corrupts no data; the harm is unbounded egress.
+- **Crond: a soft floor.** A slice-2 crond loses the orphan pass with its listing timeout,
+  the narrow reaper listing and the two-tick access arm. Slice 3 is the only cleaner of
+  unowned `e2ee_chunked/` objects.
+- **Delta: no new floor**, but revision 89, its TTL index included, must be confirmed before
+  flag-on: the log line `Currently at revision 89`. The migration's own `Running migration`
+  line prints the guard number, 88.
 - The floors of 7.7.17 and 7.7.15 still hold. `rekey_files` has no behavior change here.
 - **Rollback while dark is safe.** Older builds ignore `served`, `self_aborts` and the new
-  collection. Revision 89 is not rolled back. Rollback after flag-on is `enabled = false` and a
-  restart, never a downgrade of autumn.
-- **Open, for the owner:** the final `e2ee_egress_bytes_per_day` (the default stands until
-  then; the counter gives a baseline only once the block is enabled); and whether to raise
-  the free self-aborts from 1, given the honest-user edge above.
+  collection. Revision 89 is not rolled back.
+- **Rollback after flag-on is `enabled = false` and a restart, never a downgrade.**
+  `enabled = false` on a slice-2 autumn does not bring back the ack, the metering or the
+  budget.
+- **Open, for the owner:** the final `e2ee_egress_bytes_per_day`. The default stands until
+  then; the counter gives a baseline only once the block is enabled.
 
-**For later slices.** The slice-4 client engine must fetch closed ranges of at most 32 MiB,
-so an abandoned range costs little of the 4x allowance, and must treat a long `retry_after`
-from the served cap as terminal. A whole-file GET that the client drops is charged in full.
-Slice 5 needs copy for `FileTooLarge { max: 0 }` from the storage budget.
+**For later slices.** A whole-file GET that the client drops is charged in full, so the
+slice-4 engine fetches in closed ranges (below). Slice 5 needs copy for `FileTooLarge { max:
+0 }` from the storage budget.
+
+**Before the flag can be turned on.**
+
+- The slice 4 and 5 client fails closed, with no plaintext retry, on each of these:
+  - the served-cap 429 (a long `retry_after`, to the blob's expiry; terminal for that device);
+  - the until-midnight 429 of a day budget or the fleet cap;
+  - a body cut short of its `Content-Length`;
+  - `FileTooLarge { max: 0 }` from the storage budget;
+  - `ProtectedStorageShareFull` after cancels in a channel.
+- The client fetches closed ranges of at most 32 MiB, so an abandoned range costs little of
+  the 4x allowance.
+- The owner sets the final fleet bytes per day and confirms where the two fleet alerts are
+  routed.
+- Known and still open: the store deletes of the blob sweep have no timeout. Only the pass-4
+  listing has one.
 
 ---
 
@@ -12890,11 +12953,12 @@ S3 is landed or enabled.
      `e2ee_day_counters` for the sender, the recipient, the fleet and DM self-aborts, charged
      by response length before the first byte, except the fleet, which counts bytes streamed
      and cuts a stream at the cap; every counter fault fails a chunked fetch closed; the DM
-     storage budget at create and complete; one free self-abort per UTC day on both kinds,
-     which closes the hold loop of #384; the blob sweep by `expires_at` with an orphan pass
-     over `e2ee_chunked/`; the reaper's narrower listing; migration revision 89; from the
-     first flag-on autumn never below this build. Open, for the owner: the final fleet bytes
-     per day, and whether one free self-abort is enough (7.7.17, 7.7.18).
+     storage budget at create and complete; self-aborts charged past the free ones of a UTC
+     day (one on the channel kind, three on the DM kind), which closes the hold loop of #384;
+     the blob sweep by `expires_at` with an orphan pass over `e2ee_chunked/`; the two-tick
+     access arm; the reaper's narrower listing; migration revision 89; from the first flag-on
+     autumn never below this build. Open, for the owner: the final fleet bytes per day
+     (7.7.17, 7.7.18).
 
 ---
 
