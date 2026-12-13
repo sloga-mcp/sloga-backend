@@ -2,7 +2,7 @@ use iso8601_timestamp::Timestamp;
 use revolt_result::Result;
 
 use crate::ReferenceDb;
-use crate::{UploadPartRecord, UploadSession, UploadSessionState};
+use crate::{UploadPartRecord, UploadSession, UploadSessionKind, UploadSessionState};
 
 use super::AbstractUploadSessions;
 
@@ -142,6 +142,36 @@ impl AbstractUploadSessions for ReferenceDb {
         Ok(rows
             .values()
             .filter(|row| row.expires_at < before)
+            .cloned()
+            .collect())
+    }
+
+    async fn fetch_open_e2ee_session_sizes_for_user(
+        &self,
+        uploader_id: &str,
+    ) -> Result<Vec<(String, i64)>> {
+        let rows = self.upload_sessions.lock().await;
+        let mut sizes: Vec<(String, i64)> = rows
+            .values()
+            .filter(|row| {
+                row.uploader_id == uploader_id
+                    && matches!(row.kind, UploadSessionKind::E2ee { .. })
+                    && row.is_active()
+            })
+            .map(|row| (row.id.clone(), row.total_size))
+            .collect();
+        sizes.sort();
+        Ok(sizes)
+    }
+
+    async fn fetch_reapable_upload_sessions(&self, now: Timestamp) -> Result<Vec<UploadSession>> {
+        let rows = self.upload_sessions.lock().await;
+        Ok(rows
+            .values()
+            .filter(|row| {
+                let protected = matches!(row.kind, UploadSessionKind::ProtectedChannel { .. });
+                row.expires_at < now || (protected && row.is_active())
+            })
             .cloned()
             .collect())
     }

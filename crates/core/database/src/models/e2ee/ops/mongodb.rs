@@ -1,15 +1,16 @@
 use std::collections::HashSet;
 
-use bson::{to_document, Document};
+use bson::{to_document, Bson, Document};
 use iso8601_timestamp::Timestamp;
-use mongodb::options::FindOptions;
+use mongodb::options::{FindOneAndUpdateOptions, FindOptions, ReturnDocument};
 use revolt_result::Result;
 
 use futures::StreamExt;
 
+use super::{day_counter_expires_at, day_counter_id, malformed_day_counter};
 use crate::{
     AbstractE2EE, E2EEBackup, E2EEBlob, E2EEEnvelope, E2EEIdentity, E2EEOneTimeKey,
-    E2EERemovedDevice, MongoDb,
+    E2EERemovedDevice, E2eeDayCounter, E2eeDayScope, E2eeServedCharge, MongoDb,
 };
 
 const COL_IDENTITY: &str = "e2ee_identity";
@@ -18,6 +19,96 @@ const COL_QUEUE: &str = "e2ee_queue";
 const COL_BLOBS: &str = "e2ee_blobs";
 const COL_BACKUPS: &str = "e2ee_backups";
 const COL_REMOVED: &str = "e2ee_removed_devices";
+const COL_DAY_COUNTERS: &str = "e2ee_day_counters";
+
+/// Typed writes serialize `Timestamp` as Int64 unix milliseconds; a
+/// hand-built `$lt` must use the same encoding
+fn timestamp_millis(at: &Timestamp) -> i64 {
+    at.duration_since(Timestamp::UNIX_EPOCH)
+        .whole_milliseconds() as i64
+}
+
+/// An update reports a duplicate key as a write error, findAndModify as a
+/// command error
+fn is_duplicate_key(error: &mongodb::error::Error) -> bool {
+    match *error.kind {
+        mongodb::error::ErrorKind::Write(mongodb::error::WriteFailure::WriteError(
+            ref write_error,
+        )) => write_error.code == 11000,
+        mongodb::error::ErrorKind::Command(ref command) => command.code == 11000,
+        _ => false,
+    }
+}
+
+/// A stored counter value: an integer that is not negative. Anything else
+/// (a string, a double, a negative number, no value) is not a count.
+fn counter_value(value: Option<&Bson>) -> Option<i64> {
+    match value {
+        Some(Bson::Int64(n)) if *n >= 0 => Some(*n),
+        Some(Bson::Int32(n)) if *n >= 0 => Some(i64::from(*n)),
+        _ => None,
+    }
+}
+
+/// The `bytes` of a stored day counter document, never read as 0 when it
+/// is missing or malformed
+fn stored_day_bytes(row: &Document, scope: &E2eeDayScope, day: i32, id: &str) -> Result<i64> {
+    match counter_value(row.get("bytes")) {
+        Some(bytes) => Ok(bytes),
+        None => Err(malformed_day_counter(scope, day, id)),
+    }
+}
+
+/// What a day counter document gets besides its `_id` and counts when an
+/// add creates it. `expires_at` is a BSON date: the TTL index ignores
+/// anything else.
+fn day_counter_on_insert(
+    scope: &E2eeDayScope,
+    user_id: Option<&str>,
+    day: i32,
+) -> Result<Document> {
+    let expires_at = day_counter_expires_at(day)?;
+    let mut on_insert = doc! {
+        "scope": bson::to_bson(scope).map_err(|_| create_error!(InternalError))?,
+        "day": day,
+        "expires_at": Bson::DateTime(bson::DateTime::from_millis(timestamp_millis(&expires_at)))
+    };
+    if let Some(user_id) = user_id {
+        on_insert.insert("user_id", user_id);
+    }
+    Ok(on_insert)
+}
+
+/// The entries of (user, device) in a blob document's `recipients` that
+/// have not released the blob
+fn unreleased_entries<'a>(
+    row: &'a Document,
+    user_id: &'a str,
+    device_id: &'a str,
+) -> impl Iterator<Item = &'a Document> {
+    row.get_array("recipients")
+        .map(|recipients| recipients.as_slice())
+        .unwrap_or_default()
+        .iter()
+        .filter_map(Bson::as_document)
+        .filter(move |entry| {
+            matches!(entry.get_str("user_id"), Ok(value) if value == user_id)
+                && matches!(entry.get_str("device_id"), Ok(value) if value == device_id)
+                && matches!(entry.get_bool("fetched"), Ok(false))
+        })
+}
+
+/// The `served` of a recipient entry: none stored is 0, and one that is
+/// not a non-negative integer is an error
+fn entry_served(entry: &Document, blob_id: &str) -> Result<i64> {
+    match entry.get("served") {
+        None => Ok(0),
+        value => counter_value(value).ok_or_else(|| {
+            error!("E2EE_SERVED_MALFORMED blob={blob_id}");
+            create_error!(InternalError)
+        }),
+    }
+}
 
 #[async_trait]
 impl AbstractE2EE for MongoDb {
@@ -466,20 +557,385 @@ impl AbstractE2EE for MongoDb {
     async fn fetch_expired_e2ee_blobs(
         &self,
         threshold_id: &str,
-        min_size: isize,
+        min_size: i64,
+        max_size: Option<i64>,
+        include_chunked: bool,
     ) -> Result<Vec<E2EEBlob>> {
+        let mut size = doc! { "$gt": min_size };
+        if let Some(max_size) = max_size {
+            size.insert("$lte", max_size);
+        }
+
+        let mut filter = doc! {
+            "_id": { "$lt": threshold_id },
+            "size": size
+        };
+        if !include_chunked {
+            // `$ne` also keeps a row written before the field existed
+            filter.insert("chunked", doc! { "$ne": true });
+        }
+
         Ok(self
             .col::<E2EEBlob>(COL_BLOBS)
-            .find(doc! {
-                "_id": { "$lt": threshold_id },
-                "size": { "$gt": min_size as i64 }
-            })
+            .find(filter)
             .with_options(FindOptions::builder().sort(doc! { "_id": 1 }).build())
             .await
             .map_err(|_| create_database_error!("find", COL_BLOBS))?
             .filter_map(|s| async { s.ok() })
             .collect::<Vec<E2EEBlob>>()
             .await)
+    }
+
+    async fn fetch_expired_chunked_e2ee_blobs(
+        &self,
+        now: Timestamp,
+        limit: i64,
+    ) -> Result<Vec<E2EEBlob>> {
+        if limit < 1 {
+            return Ok(Vec::new());
+        }
+
+        // A typed insert stored `expires_at` as Int64 milliseconds
+        Ok(self
+            .col::<E2EEBlob>(COL_BLOBS)
+            .find(doc! {
+                "chunked": true,
+                "expires_at": { "$lt": timestamp_millis(&now) }
+            })
+            .with_options(
+                FindOptions::builder()
+                    .sort(doc! { "expires_at": 1, "_id": 1 })
+                    .limit(limit)
+                    .build(),
+            )
+            .await
+            .map_err(|_| create_database_error!("find", COL_BLOBS))?
+            .filter_map(|s| async { s.ok() })
+            .collect::<Vec<E2EEBlob>>()
+            .await)
+    }
+
+    async fn sum_unacked_chunked_e2ee_blob_bytes(
+        &self,
+        uploader_user_id: &str,
+        exclude_ids: &[String],
+    ) -> Result<i64> {
+        let mut cursor = self
+            .col::<Document>(COL_BLOBS)
+            .aggregate(vec![
+                doc! {
+                    "$match": {
+                        "chunked": true,
+                        "uploader_user_id": uploader_user_id,
+                        "_id": { "$nin": exclude_ids }
+                    }
+                },
+                doc! {
+                    "$group": {
+                        "_id": null,
+                        "total": { "$sum": "$size" }
+                    }
+                },
+            ])
+            .await
+            .map_err(|_| create_database_error!("aggregate", COL_BLOBS))?;
+
+        // No group at all means no row. `$sum` answers Int32, Int64 or,
+        // past Int64, Double; a total that is not a count is never read as 0.
+        match cursor.next().await {
+            None => Ok(0),
+            Some(Ok(document)) => match document.get("total") {
+                Some(Bson::Double(total)) if *total >= 0.0 => Ok(*total as i64),
+                value => counter_value(value).ok_or_else(|| create_error!(InternalError)),
+            },
+            Some(Err(_)) => Err(create_database_error!("aggregate", COL_BLOBS)),
+        }
+    }
+
+    async fn charge_e2ee_blob_served(
+        &self,
+        id: &str,
+        user_id: &str,
+        device_id: &str,
+        bytes: i64,
+        cap: i64,
+    ) -> Result<E2eeServedCharge> {
+        if bytes <= 0 {
+            return Err(create_error!(InvalidOperation));
+        }
+
+        // The most the device may hold before this add; none when the add
+        // could not fit an unserved device either
+        if let Some(room) = cap.checked_sub(bytes).filter(|room| *room >= 0) {
+            // One `$elemMatch`: the same array entry must carry the user,
+            // the device, the unreleased flag and the room, so neither a
+            // released device nor another entry's counter can satisfy it.
+            // The update returns the document as it was before the add.
+            let before = self
+                .col::<Document>(COL_BLOBS)
+                .find_one_and_update(
+                    doc! {
+                        "_id": id,
+                        "recipients": {
+                            "$elemMatch": {
+                                "user_id": user_id,
+                                "device_id": device_id,
+                                "fetched": false,
+                                "$or": [
+                                    { "served": { "$exists": false } },
+                                    {
+                                        "served": {
+                                            "$type": ["int", "long"],
+                                            "$gte": 0_i64,
+                                            "$lte": room
+                                        }
+                                    }
+                                ]
+                            }
+                        }
+                    },
+                    doc! {
+                        "$inc": { "recipients.$.served": bytes }
+                    },
+                )
+                .with_options(
+                    FindOneAndUpdateOptions::builder()
+                        .return_document(ReturnDocument::Before)
+                        .build(),
+                )
+                .await
+                .map_err(|_| create_database_error!("find_one_and_update", COL_BLOBS))?;
+
+            if let Some(before) = before {
+                // The entry the filter matched: the first that fits
+                for entry in unreleased_entries(&before, user_id, device_id) {
+                    let served_before = entry_served(entry, id)?;
+                    if served_before <= room {
+                        return Ok(E2eeServedCharge::Charged { served_before });
+                    }
+                }
+                return Err(create_error!(InternalError));
+            }
+        }
+
+        // Nothing was charged: say why
+        let row = self
+            .col::<Document>(COL_BLOBS)
+            .find_one(doc! { "_id": id })
+            .await
+            .map_err(|_| create_database_error!("find_one", COL_BLOBS))?;
+        let Some(row) = row else {
+            return Ok(E2eeServedCharge::NotRecipient);
+        };
+
+        let mut listed = false;
+        for entry in unreleased_entries(&row, user_id, device_id) {
+            entry_served(entry, id)?;
+            listed = true;
+        }
+        Ok(if listed {
+            E2eeServedCharge::OverCap
+        } else {
+            E2eeServedCharge::NotRecipient
+        })
+    }
+
+    async fn add_e2ee_day_bytes(
+        &self,
+        scope: E2eeDayScope,
+        user_id: Option<&str>,
+        day: i32,
+        bytes: i64,
+        budget: Option<i64>,
+    ) -> Result<Option<i64>> {
+        let id = day_counter_id(&scope, user_id, day)?;
+        if bytes < 0 {
+            return Err(create_error!(InvalidOperation));
+        }
+        let on_insert = day_counter_on_insert(&scope, user_id, day)?;
+
+        let mut filter = doc! { "_id": &id };
+        if let Some(budget) = budget {
+            // The most the counter may hold before this add
+            match budget.checked_sub(bytes) {
+                Some(room) if room >= 0 => {
+                    // Only a well-formed counter can match; a malformed
+                    // one falls through to the read below and fails there
+                    filter.insert(
+                        "bytes",
+                        doc! { "$type": ["int", "long"], "$gte": 0_i64, "$lte": room },
+                    );
+                }
+                _ => {
+                    // Fits no counter; a malformed one is still an error
+                    self.fetch_e2ee_day_bytes(scope, user_id, day).await?;
+                    return Ok(None);
+                }
+            }
+        }
+
+        // One upsert, atomic on the one document. When a conditional filter
+        // misses an existing counter, the upsert tries to insert its id and
+        // fails on the duplicate key: over the budget. A duplicate on the
+        // first attempt can also be a lost race to create the document, so
+        // it is tried once more; the document exists by then.
+        for _ in 0..2 {
+            let outcome = self
+                .col::<Document>(COL_DAY_COUNTERS)
+                .find_one_and_update(
+                    filter.clone(),
+                    doc! {
+                        "$inc": { "bytes": bytes },
+                        "$setOnInsert": on_insert.clone()
+                    },
+                )
+                .with_options(
+                    FindOneAndUpdateOptions::builder()
+                        .upsert(true)
+                        .return_document(ReturnDocument::After)
+                        .build(),
+                )
+                .await;
+            match outcome {
+                Ok(Some(row)) => return stored_day_bytes(&row, &scope, day, &id).map(Some),
+                Err(error) if is_duplicate_key(&error) => continue,
+                _ => {
+                    return Err(create_database_error!(
+                        "find_one_and_update",
+                        COL_DAY_COUNTERS
+                    ))
+                }
+            }
+        }
+
+        // The counter exists and the add did not happen. A malformed
+        // counter is an error; otherwise a budget refused it.
+        self.fetch_e2ee_day_bytes(scope, user_id, day).await?;
+        if budget.is_some() {
+            Ok(None)
+        } else {
+            Err(create_database_error!(
+                "find_one_and_update",
+                COL_DAY_COUNTERS
+            ))
+        }
+    }
+
+    async fn fetch_e2ee_day_bytes(
+        &self,
+        scope: E2eeDayScope,
+        user_id: Option<&str>,
+        day: i32,
+    ) -> Result<i64> {
+        let id = day_counter_id(&scope, user_id, day)?;
+        day_counter_expires_at(day)?;
+
+        // A plain document: the stored `expires_at` is a BSON date, which
+        // the typed struct does not decode
+        let row = self
+            .col::<Document>(COL_DAY_COUNTERS)
+            .find_one(doc! { "_id": &id })
+            .await
+            .map_err(|_| create_database_error!("find_one", COL_DAY_COUNTERS))?;
+        match row {
+            None => Ok(0),
+            Some(row) => stored_day_bytes(&row, &scope, day, &id),
+        }
+    }
+
+    async fn claim_e2ee_fleet_alert(&self, day: i32, full: bool, threshold: i64) -> Result<bool> {
+        day_counter_expires_at(day)?;
+        let flag = if full { "full_alerted" } else { "half_alerted" };
+
+        // Compare-and-set on the one document: of any number of callers,
+        // one finds the flag unset
+        let mut filter = doc! {
+            "_id": E2eeDayCounter::key(&E2eeDayScope::Fleet, None, day),
+            "bytes": { "$gte": threshold }
+        };
+        filter.insert(flag, doc! { "$ne": true });
+        let mut set = Document::new();
+        set.insert(flag, true);
+
+        self.col::<Document>(COL_DAY_COUNTERS)
+            .update_one(filter, doc! { "$set": set })
+            .await
+            .map_err(|_| create_database_error!("update_one", COL_DAY_COUNTERS))
+            .map(|result| result.modified_count == 1)
+    }
+
+    async fn charge_e2ee_self_abort(
+        &self,
+        user_id: &str,
+        day: i32,
+        bytes: i64,
+        free: i64,
+    ) -> Result<bool> {
+        let scope = E2eeDayScope::SelfAbort;
+        let id = day_counter_id(&scope, Some(user_id), day)?;
+        if bytes < 0 {
+            return Err(create_error!(InvalidOperation));
+        }
+        let on_insert = day_counter_on_insert(&scope, Some(user_id), day)?;
+
+        // Step one, atomic: count this abort and read the count before it.
+        // `bytes` is added as 0 so that a counter always carries the field.
+        // A duplicate key is a lost race to create the document.
+        let mut counted = None;
+        for _ in 0..2 {
+            let outcome = self
+                .col::<Document>(COL_DAY_COUNTERS)
+                .find_one_and_update(
+                    doc! { "_id": &id },
+                    doc! {
+                        "$inc": { "count": 1_i64, "bytes": 0_i64 },
+                        "$setOnInsert": on_insert.clone()
+                    },
+                )
+                .with_options(
+                    FindOneAndUpdateOptions::builder()
+                        .upsert(true)
+                        .return_document(ReturnDocument::Before)
+                        .build(),
+                )
+                .await;
+            match outcome {
+                Ok(before) => {
+                    counted = Some(before);
+                    break;
+                }
+                Err(error) if is_duplicate_key(&error) => continue,
+                Err(_) => {
+                    return Err(create_database_error!(
+                        "find_one_and_update",
+                        COL_DAY_COUNTERS
+                    ))
+                }
+            }
+        }
+        let Some(before) = counted else {
+            return Err(create_database_error!(
+                "find_one_and_update",
+                COL_DAY_COUNTERS
+            ));
+        };
+
+        let count_before = match before.as_ref().map(|row| row.get("count")) {
+            None | Some(None) => 0,
+            Some(value) => {
+                counter_value(value).ok_or_else(|| malformed_day_counter(&scope, day, &id))?
+            }
+        };
+        if count_before < free {
+            return Ok(false);
+        }
+
+        // Step two: this abort is past the free ones, so its bytes count
+        self.col::<Document>(COL_DAY_COUNTERS)
+            .update_one(doc! { "_id": &id }, doc! { "$inc": { "bytes": bytes } })
+            .await
+            .map_err(|_| create_database_error!("update_one", COL_DAY_COUNTERS))?;
+        Ok(true)
     }
 
     async fn fetch_e2ee_backup(

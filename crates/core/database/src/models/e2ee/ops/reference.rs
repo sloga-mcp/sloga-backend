@@ -3,9 +3,10 @@ use std::collections::HashSet;
 use iso8601_timestamp::Timestamp;
 use revolt_result::Result;
 
+use super::{day_counter_expires_at, day_counter_id, malformed_day_counter};
 use crate::{
     AbstractE2EE, E2EEBackup, E2EEBlob, E2EEEnvelope, E2EEIdentity, E2EEOneTimeKey,
-    E2EERemovedDevice, ReferenceDb,
+    E2EERemovedDevice, E2eeDayCounter, E2eeDayScope, E2eeServedCharge, ReferenceDb,
 };
 
 #[async_trait]
@@ -324,16 +325,234 @@ impl AbstractE2EE for ReferenceDb {
     async fn fetch_expired_e2ee_blobs(
         &self,
         threshold_id: &str,
-        min_size: isize,
+        min_size: i64,
+        max_size: Option<i64>,
+        include_chunked: bool,
     ) -> Result<Vec<E2EEBlob>> {
         let blobs = self.e2ee_blobs.lock().await;
         let mut expired: Vec<E2EEBlob> = blobs
             .values()
-            .filter(|blob| blob.id.as_str() < threshold_id && blob.size > min_size as i64)
+            .filter(|blob| {
+                blob.id.as_str() < threshold_id
+                    && blob.size > min_size
+                    && max_size.is_none_or(|max_size| blob.size <= max_size)
+                    && (include_chunked || !blob.chunked)
+            })
             .cloned()
             .collect();
         expired.sort_by(|a, b| a.id.cmp(&b.id));
         Ok(expired)
+    }
+
+    async fn fetch_expired_chunked_e2ee_blobs(
+        &self,
+        now: Timestamp,
+        limit: i64,
+    ) -> Result<Vec<E2EEBlob>> {
+        if limit < 1 {
+            return Ok(Vec::new());
+        }
+
+        let blobs = self.e2ee_blobs.lock().await;
+        let mut expired: Vec<E2EEBlob> = blobs
+            .values()
+            .filter(|blob| blob.chunked && blob.expires_at.is_some_and(|at| at < now))
+            .cloned()
+            .collect();
+        expired.sort_by(|a, b| (a.expires_at, &a.id).cmp(&(b.expires_at, &b.id)));
+        expired.truncate(limit as usize);
+        Ok(expired)
+    }
+
+    async fn sum_unacked_chunked_e2ee_blob_bytes(
+        &self,
+        uploader_user_id: &str,
+        exclude_ids: &[String],
+    ) -> Result<i64> {
+        let blobs = self.e2ee_blobs.lock().await;
+        let total = blobs
+            .values()
+            .filter(|blob| {
+                blob.chunked
+                    && blob.uploader_user_id == uploader_user_id
+                    && !exclude_ids.contains(&blob.id)
+            })
+            .fold(0_i64, |total, blob| total.saturating_add(blob.size));
+        if total < 0 {
+            return Err(create_error!(InternalError));
+        }
+        Ok(total)
+    }
+
+    async fn charge_e2ee_blob_served(
+        &self,
+        id: &str,
+        user_id: &str,
+        device_id: &str,
+        bytes: i64,
+        cap: i64,
+    ) -> Result<E2eeServedCharge> {
+        if bytes <= 0 {
+            return Err(create_error!(InvalidOperation));
+        }
+
+        // The mutex makes check-and-add atomic, matching Mongo's one
+        // `$elemMatch` update
+        let mut blobs = self.e2ee_blobs.lock().await;
+        let Some(blob) = blobs.get_mut(id) else {
+            return Ok(E2eeServedCharge::NotRecipient);
+        };
+        // A device that released the blob is no recipient here
+        let Some(recipient) = blob
+            .recipients
+            .iter_mut()
+            .filter(|recipient| !recipient.fetched)
+            .find(|recipient| recipient.user_id == user_id && recipient.device_id == device_id)
+        else {
+            return Ok(E2eeServedCharge::NotRecipient);
+        };
+
+        if recipient.served < 0 {
+            return Err(create_error!(InternalError));
+        }
+        let served_before = recipient.served;
+        match served_before.checked_add(bytes) {
+            Some(served) if served <= cap => {
+                recipient.served = served;
+                Ok(E2eeServedCharge::Charged { served_before })
+            }
+            _ => Ok(E2eeServedCharge::OverCap),
+        }
+    }
+
+    async fn add_e2ee_day_bytes(
+        &self,
+        scope: E2eeDayScope,
+        user_id: Option<&str>,
+        day: i32,
+        bytes: i64,
+        budget: Option<i64>,
+    ) -> Result<Option<i64>> {
+        let id = day_counter_id(&scope, user_id, day)?;
+        if bytes < 0 {
+            return Err(create_error!(InvalidOperation));
+        }
+        let expires_at = day_counter_expires_at(day)?;
+
+        // The mutex makes check-and-add atomic, matching Mongo's
+        // conditional upsert
+        let mut counters = self.e2ee_day_counters.lock().await;
+        let held = match counters.get(&id) {
+            Some(counter) if counter.bytes < 0 => {
+                return Err(malformed_day_counter(&scope, day, &id))
+            }
+            Some(counter) => counter.bytes,
+            None => 0,
+        };
+        let total = match (held.checked_add(bytes), budget) {
+            (Some(total), None) => total,
+            (Some(total), Some(budget)) if total <= budget => total,
+            (_, Some(_)) => return Ok(None),
+            (None, None) => return Err(create_error!(InternalError)),
+        };
+
+        counters
+            .entry(id.clone())
+            .or_insert_with(|| E2eeDayCounter {
+                id,
+                scope,
+                user_id: user_id.map(str::to_string),
+                day,
+                bytes: 0,
+                count: 0,
+                half_alerted: false,
+                full_alerted: false,
+                expires_at,
+            })
+            .bytes = total;
+        Ok(Some(total))
+    }
+
+    async fn fetch_e2ee_day_bytes(
+        &self,
+        scope: E2eeDayScope,
+        user_id: Option<&str>,
+        day: i32,
+    ) -> Result<i64> {
+        let id = day_counter_id(&scope, user_id, day)?;
+        day_counter_expires_at(day)?;
+
+        let counters = self.e2ee_day_counters.lock().await;
+        match counters.get(&id) {
+            None => Ok(0),
+            Some(counter) if counter.bytes < 0 => Err(malformed_day_counter(&scope, day, &id)),
+            Some(counter) => Ok(counter.bytes),
+        }
+    }
+
+    async fn claim_e2ee_fleet_alert(&self, day: i32, full: bool, threshold: i64) -> Result<bool> {
+        day_counter_expires_at(day)?;
+
+        // Check-and-set under the mutex, matching Mongo's filtered update
+        let mut counters = self.e2ee_day_counters.lock().await;
+        let Some(counter) = counters.get_mut(&E2eeDayCounter::key(&E2eeDayScope::Fleet, None, day))
+        else {
+            return Ok(false);
+        };
+        let bytes = counter.bytes;
+        let flag = if full {
+            &mut counter.full_alerted
+        } else {
+            &mut counter.half_alerted
+        };
+        if *flag || bytes < threshold {
+            return Ok(false);
+        }
+
+        *flag = true;
+        Ok(true)
+    }
+
+    async fn charge_e2ee_self_abort(
+        &self,
+        user_id: &str,
+        day: i32,
+        bytes: i64,
+        free: i64,
+    ) -> Result<bool> {
+        let scope = E2eeDayScope::SelfAbort;
+        let id = day_counter_id(&scope, Some(user_id), day)?;
+        if bytes < 0 {
+            return Err(create_error!(InvalidOperation));
+        }
+        let expires_at = day_counter_expires_at(day)?;
+
+        let mut counters = self.e2ee_day_counters.lock().await;
+        let counter = counters
+            .entry(id.clone())
+            .or_insert_with(|| E2eeDayCounter {
+                id: id.clone(),
+                scope,
+                user_id: Some(user_id.to_string()),
+                day,
+                bytes: 0,
+                count: 0,
+                half_alerted: false,
+                full_alerted: false,
+                expires_at,
+            });
+        if counter.count < 0 {
+            return Err(malformed_day_counter(&scope, day, &id));
+        }
+
+        let count_before = counter.count;
+        counter.count = count_before.saturating_add(1);
+        if count_before < free {
+            return Ok(false);
+        }
+
+        counter.bytes = counter.bytes.saturating_add(bytes);
+        Ok(true)
     }
 
     async fn fetch_e2ee_backup(

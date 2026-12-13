@@ -367,6 +367,8 @@ pub trait AbstractProtectedChannelBlobs: Sync + Send {
     // release-counter locks), releases the row's bytes from `reserved`, and
     // charges them to the uploader's daily release counter for `day`
     // (`yyyymmdd`; anything else is `InvalidOperation` before any write).
+    // The uploader's own abort is the one release that may be free
+    // (`self_abort_chunked_protected_reservation`).
     // -----------------------------------------------------------------------
 
     /// The compare-and-set a part and a complete run: while the row `id` is
@@ -407,6 +409,27 @@ pub trait AbstractProtectedChannelBlobs: Sync + Send {
         day: i32,
     ) -> Result<bool>;
 
+    /// The uploader's own abort of ONE chunked reservation: a `Reserved`,
+    /// chunked, unheld row goes to `Deleted { Aborted }` and its bytes
+    /// leave `reserved`, as in `release_chunked_protected_reservation`. The
+    /// uploader's counter for `day` gets `self_aborts += 1`, and `bytes +=
+    /// size` only when it held `free_aborts` self-aborts or more before
+    /// this one (`self_abort_charge`): the first `free_aborts` of a day are
+    /// free, and none are with `free_aborts <= 0`. The counter document is
+    /// written either way. `false` with nothing changed for anything else,
+    /// as for the release above. One Mongo transaction, or the same three
+    /// locks, so racing aborts of one uploader count exactly.
+    ///
+    /// On Mongo a row whose channel, uploader or size cannot be read, or a
+    /// counter whose `self_aborts` is not an integer `>= 0`, is
+    /// `InternalError` with nothing changed: it is never aborted uncounted.
+    async fn self_abort_chunked_protected_reservation(
+        &self,
+        id: &str,
+        day: i32,
+        free_aborts: i64,
+    ) -> Result<bool>;
+
     /// The owner's release: every `Reserved`, chunked, unheld row of
     /// `channel_id` goes to `Deleted { Aborted }`, released and charged to
     /// its uploader. Returns how many moved. Paged like the bulk marks (at
@@ -441,6 +464,17 @@ pub trait AbstractProtectedChannelBlobs: Sync + Send {
     /// The bytes `user_id`'s chunked reservations in `channel_id` released
     /// on `day`; none stored is 0
     async fn fetch_protected_upload_released_bytes(
+        &self,
+        channel_id: &str,
+        user_id: &str,
+        day: i32,
+    ) -> Result<i64>;
+
+    /// How many chunked reservations `user_id` aborted in `channel_id` on
+    /// `day`, charged or not; none stored is 0, and so is a counter that
+    /// only other releases wrote. On Mongo a stored count that is not an
+    /// integer `>= 0` is `InternalError`.
+    async fn fetch_protected_upload_self_aborts(
         &self,
         channel_id: &str,
         user_id: &str,
@@ -550,6 +584,17 @@ pub(super) fn release_charges<'a>(
         *entry = entry.saturating_add(size);
     }
     charges
+}
+
+/// What a self-abort of a row of `size` adds to the release counter's
+/// `bytes`: the size once the counter already held `free_aborts`
+/// self-aborts, nothing before that. Both drivers decide here.
+pub(super) fn self_abort_charge(aborts_before: i64, free_aborts: i64, size: i64) -> i64 {
+    if aborts_before >= free_aborts {
+        size.max(0)
+    } else {
+        0
+    }
 }
 
 /// Whether the cached counters cannot be true: no release ever takes them

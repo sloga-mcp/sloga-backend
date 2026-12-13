@@ -5657,6 +5657,7 @@ mod tests {
             user_id: "01JDZ3K8Q4W7XN5T2B9V6RHCM3".to_string(),
             device_id: "01JDZ3K8Q4W7XN5T2B9V6RHCM4".to_string(),
             fetched: false,
+            served: 0,
         }]
     }
 

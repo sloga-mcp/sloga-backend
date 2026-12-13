@@ -235,6 +235,49 @@ impl AbstractUploadSessions for MongoDb {
             .await)
     }
 
+    async fn fetch_open_e2ee_session_sizes_for_user(
+        &self,
+        uploader_id: &str,
+    ) -> Result<Vec<(String, i64)>> {
+        let mut cursor = self
+            .col::<UploadSession>(COL)
+            .find(doc! {
+                "uploader_id": uploader_id,
+                "kind.E2ee": { "$exists": true },
+                "state": { "$in": active_states() }
+            })
+            .await
+            .map_err(|_| create_database_error!("find", COL))?;
+
+        // A budget input: a row that does not decode fails the read
+        let mut sizes = Vec::new();
+        while let Some(row) = cursor.next().await {
+            let row = row.map_err(|_| create_database_error!("find", COL))?;
+            sizes.push((row.id, row.total_size));
+        }
+        sizes.sort();
+        Ok(sizes)
+    }
+
+    async fn fetch_reapable_upload_sessions(&self, now: Timestamp) -> Result<Vec<UploadSession>> {
+        Ok(self
+            .col::<UploadSession>(COL)
+            .find(doc! {
+                "$or": [
+                    { "expires_at": { "$lt": timestamp_bson(&now) } },
+                    {
+                        "kind.ProtectedChannel": { "$exists": true },
+                        "state": { "$in": active_states() }
+                    },
+                ]
+            })
+            .await
+            .map_err(|_| create_database_error!("find", COL))?
+            .filter_map(|s| async { s.ok() })
+            .collect()
+            .await)
+    }
+
     async fn delete_upload_session(&self, id: &str) -> Result<()> {
         self.col::<UploadSession>(COL)
             .delete_one(doc! { "_id": id })

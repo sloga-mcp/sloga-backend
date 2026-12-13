@@ -2546,6 +2546,33 @@ pub struct E2eeAttachmentTier {
     pub sender_egress_bytes_per_day: u64,
 }
 
+/// Self-aborts of a chunked upload session that are not charged, per UTC
+/// day: per user for a DM session, per (channel, member) for a Protected
+/// channel session. Every later one is charged as released bytes
+pub const E2EE_FREE_SELF_ABORTS_PER_DAY: i64 = 1;
+
+/// Largest value of any byte setting the counters hold: they are stored and
+/// compared as signed 64-bit integers
+const E2EE_ATTACHMENTS_MAX_COUNTER_BYTES: u64 = 9_223_372_036_854_775_807;
+
+/// Age in hours at which the sweep removes a chunked blob whatever its
+/// `expires_at` says (30 days). It ages the blob id, which is the session id
+/// minted at create, so a session TTL plus the grace plus the retention
+/// must fit inside it
+const E2EE_ATTACHMENTS_BACKSTOP_HOURS: u64 = 720;
+
+/// The day egress budgets of one chunked fetch, resolved by
+/// `E2eeAttachmentFeatures::egress_limits_for`
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct E2eeEgressLimits {
+    /// Bytes served per UTC day of the sender's files, at the sender's tier
+    pub sender_bytes_per_day: i64,
+    /// Bytes one recipient may re-download per UTC day
+    pub recipient_bytes_per_day: i64,
+    /// Chunked E2EE bytes served per UTC day by the whole fleet (OD-R5-13)
+    pub fleet_bytes_per_day: i64,
+}
+
 impl Default for E2eeAttachmentFeatures {
     fn default() -> Self {
         Self {
@@ -2857,6 +2884,29 @@ impl E2eeAttachmentFeatures {
         self.tier(self.developer_user_ids.iter().any(|id| id == user_id))
     }
 
+    /// The day egress budgets for a fetch of a file sent by
+    /// `sender_user_id`. From a valid block, whatever `enabled` says: a
+    /// chunked blob outlives a flag flip. From an invalid block, the
+    /// defaults at the default tier, never a number the block holds
+    pub fn egress_limits_for(&self, sender_user_id: &str) -> E2eeEgressLimits {
+        let fallback;
+        let (block, tier) = if self.validate().is_ok() {
+            (self, self.tier_for(sender_user_id))
+        } else {
+            fallback = Self::default();
+            let tier = fallback.tier(false);
+            (&fallback, tier)
+        };
+        // A valid block holds nothing above i64::MAX
+        let bytes = |value: u64| i64::try_from(value).unwrap_or(i64::MAX);
+
+        E2eeEgressLimits {
+            sender_bytes_per_day: bytes(tier.sender_egress_bytes_per_day),
+            recipient_bytes_per_day: bytes(block.recipient_egress_bytes_per_day),
+            fleet_bytes_per_day: bytes(block.e2ee_egress_bytes_per_day),
+        }
+    }
+
     /// Every fault in the block: the load faults first, then each m1 rule
     /// that fails. Each fault starts with `features.e2ee_attachments.<key>`
     /// and names, in the same full form, every key it compares against (a
@@ -2911,6 +2961,19 @@ impl E2eeAttachmentFeatures {
                     tier.budget_bytes
                 ));
             }
+            // A max above the counter range is already above the ceiling
+            for (setting, value) in [
+                ("fanout_bytes", tier.fanout_bytes),
+                ("budget_bytes", tier.budget_bytes),
+                ("sender_egress_bytes_per_day", tier.sender_egress_bytes_per_day),
+            ] {
+                if value > E2EE_ATTACHMENTS_MAX_COUNTER_BYTES {
+                    faults.push(format!(
+                        "{} {value} is above {E2EE_ATTACHMENTS_MAX_COUNTER_BYTES}",
+                        key(&format!("{name}_{setting}"))
+                    ));
+                }
+            }
             if tier.session_ttl_hours < 1 {
                 faults.push(format!("{ttl_key} must be at least 1"));
             }
@@ -2944,7 +3007,10 @@ impl E2eeAttachmentFeatures {
                     tier.fanout_bytes, tier.max_ciphertext
                 ));
             }
-            if tier.sender_egress_bytes_per_day < tier.fanout_bytes {
+            // An over-range fan-out is one fault and is not compared further
+            if tier.fanout_bytes <= E2EE_ATTACHMENTS_MAX_COUNTER_BYTES
+                && tier.sender_egress_bytes_per_day < tier.fanout_bytes
+            {
                 faults.push(format!(
                     "{} {} is below {fanout_key} {}",
                     key(&format!("{name}_sender_egress_bytes_per_day")),
@@ -2955,10 +3021,38 @@ impl E2eeAttachmentFeatures {
             if tier.retention_hours < 1 {
                 faults.push(format!("{retention_key} must be at least 1"));
             }
+            // An over-cap retention or TTL is one fault and is not summed
+            let held_hours = u64::from(tier.session_ttl_hours)
+                + u64::from(tier.retention_hours)
+                + grace_secs.div_ceil(3600);
             if tier.retention_hours > E2EE_ATTACHMENTS_MAX_HOURS {
                 faults.push(format!(
                     "{retention_key} {} is above {E2EE_ATTACHMENTS_MAX_HOURS} hours",
                     tier.retention_hours
+                ));
+            } else if tier.session_ttl_hours <= E2EE_ATTACHMENTS_MAX_HOURS
+                && held_hours > E2EE_ATTACHMENTS_BACKSTOP_HOURS
+            {
+                faults.push(format!(
+                    "{retention_key} {} plus {ttl_key} {} plus {} {grace_secs} must end within the {E2EE_ATTACHMENTS_BACKSTOP_HOURS} hour backstop",
+                    tier.retention_hours,
+                    tier.session_ttl_hours,
+                    key("complete_grace_secs")
+                ));
+            }
+        }
+
+        for (setting, value) in [
+            ("recipient_egress_bytes_per_day", self.recipient_egress_bytes_per_day),
+            ("e2ee_egress_bytes_per_day", self.e2ee_egress_bytes_per_day),
+        ] {
+            if value < 1 {
+                faults.push(format!("{} must be at least 1", key(setting)));
+            }
+            if value > E2EE_ATTACHMENTS_MAX_COUNTER_BYTES {
+                faults.push(format!(
+                    "{} {value} is above {E2EE_ATTACHMENTS_MAX_COUNTER_BYTES}",
+                    key(setting)
                 ));
             }
         }
@@ -9197,8 +9291,9 @@ mod e2ee_attachments_config_tests {
     use config::{Config, Environment, File, FileFormat};
 
     use super::{
-        ae2a_ciphertext_len, E2eeAttachmentFeatures, E2eeAttachmentTier, Settings,
-        E2EE_ONE_SHOT_PLAINTEXT_BOUNDARY, E2EE_STREAMED_PLAINTEXT_CEILING,
+        ae2a_ciphertext_len, E2eeAttachmentFeatures, E2eeAttachmentTier, E2eeEgressLimits, Settings,
+        E2EE_FREE_SELF_ABORTS_PER_DAY, E2EE_ONE_SHOT_PLAINTEXT_BOUNDARY,
+        E2EE_STREAMED_PLAINTEXT_CEILING,
     };
 
     const EMBEDDED: &str = include_str!("../Revolt.toml");
@@ -9359,7 +9454,7 @@ mod e2ee_attachments_config_tests {
                 "every max at or under the ceiling",
                 |b| {
                     b.developer_max_bytes = 256_000_000_001;
-                    b.developer_budget_bytes = u64::MAX;
+                    b.developer_budget_bytes = i64::MAX as u64;
                 },
                 "features.e2ee_attachments.developer_max_bytes 256000000001 is above the ceiling",
             ),
@@ -9543,6 +9638,82 @@ mod e2ee_attachments_config_tests {
                 |b| b.developer_retention_hours = 8761,
                 "features.e2ee_attachments.developer_retention_hours 8761 is above 8760 hours",
             ),
+            (
+                "a recipient day budget of 0",
+                |b| b.recipient_egress_bytes_per_day = 0,
+                "features.e2ee_attachments.recipient_egress_bytes_per_day must be at least 1",
+            ),
+            (
+                "a fleet day cap of 0",
+                |b| b.e2ee_egress_bytes_per_day = 0,
+                "features.e2ee_attachments.e2ee_egress_bytes_per_day must be at least 1",
+            ),
+            (
+                "recipient day budget inside the counter range",
+                |b| b.recipient_egress_bytes_per_day = 9_223_372_036_854_775_808,
+                "features.e2ee_attachments.recipient_egress_bytes_per_day 9223372036854775808 is above 9223372036854775807",
+            ),
+            (
+                "fleet day cap inside the counter range",
+                |b| b.e2ee_egress_bytes_per_day = u64::MAX,
+                "features.e2ee_attachments.e2ee_egress_bytes_per_day 18446744073709551615 is above 9223372036854775807",
+            ),
+            (
+                "default sender egress inside the counter range",
+                |b| b.default_sender_egress_bytes_per_day = 9_223_372_036_854_775_808,
+                "features.e2ee_attachments.default_sender_egress_bytes_per_day 9223372036854775808 is above 9223372036854775807",
+            ),
+            (
+                "developer sender egress inside the counter range",
+                |b| b.developer_sender_egress_bytes_per_day = 9_223_372_036_854_775_808,
+                "features.e2ee_attachments.developer_sender_egress_bytes_per_day 9223372036854775808 is above 9223372036854775807",
+            ),
+            (
+                "default budget inside the counter range",
+                |b| b.default_budget_bytes = 9_223_372_036_854_775_808,
+                "features.e2ee_attachments.default_budget_bytes 9223372036854775808 is above 9223372036854775807",
+            ),
+            (
+                "developer budget inside the counter range",
+                |b| b.developer_budget_bytes = 9_223_372_036_854_775_808,
+                "features.e2ee_attachments.developer_budget_bytes 9223372036854775808 is above 9223372036854775807",
+            ),
+            (
+                "default fan-out inside the counter range",
+                |b| b.default_fanout_bytes = 9_223_372_036_854_775_808,
+                "features.e2ee_attachments.default_fanout_bytes 9223372036854775808 is above 9223372036854775807",
+            ),
+            (
+                "developer fan-out inside the counter range",
+                |b| b.developer_fanout_bytes = 9_223_372_036_854_775_808,
+                "features.e2ee_attachments.developer_fanout_bytes 9223372036854775808 is above 9223372036854775807",
+            ),
+            (
+                "default ttl, grace and retention inside the backstop",
+                |b| b.default_retention_hours = 672,
+                "features.e2ee_attachments.default_retention_hours 672 plus features.e2ee_attachments.default_session_ttl_hours 48 plus features.e2ee_attachments.complete_grace_secs 3600 must end within the 720 hour backstop",
+            ),
+            (
+                "developer ttl, grace and retention inside the backstop",
+                |b| b.developer_retention_hours = 576,
+                "features.e2ee_attachments.developer_retention_hours 576 plus features.e2ee_attachments.developer_session_ttl_hours 144 plus features.e2ee_attachments.complete_grace_secs 3600 must end within the 720 hour backstop",
+            ),
+            (
+                "a long ttl counts against the backstop",
+                |b| {
+                    b.store_multipart_expiry_hours = 8760;
+                    b.developer_session_ttl_hours = 576;
+                },
+                "features.e2ee_attachments.developer_retention_hours 144 plus features.e2ee_attachments.developer_session_ttl_hours 576 plus",
+            ),
+            (
+                "a started grace hour counts whole against the backstop",
+                |b| {
+                    b.default_retention_hours = 671;
+                    b.complete_grace_secs = 3601;
+                },
+                "features.e2ee_attachments.default_retention_hours 671 plus features.e2ee_attachments.default_session_ttl_hours 48 plus features.e2ee_attachments.complete_grace_secs 3601",
+            ),
         ];
 
         for (rule, mutate, expected) in rows {
@@ -9581,13 +9752,25 @@ mod e2ee_attachments_config_tests {
             ("a store expiry of a year", |b| {
                 b.store_multipart_expiry_hours = 8760
             }),
-            ("both retentions at a year", |b| {
-                b.default_retention_hours = 8760;
-                b.developer_retention_hours = 8760;
+            // 48 + 671 + 1 and 144 + 575 + 1 are both exactly 720
+            ("both retentions at the backstop", |b| {
+                b.default_retention_hours = 671;
+                b.developer_retention_hours = 575;
             }),
-            ("the longest ttl under a year-long store expiry", |b| {
+            ("the longest ttl under the backstop", |b| {
                 b.store_multipart_expiry_hours = 8760;
-                b.developer_session_ttl_hours = 8758;
+                b.developer_session_ttl_hours = 575;
+            }),
+            ("day budgets of one byte", |b| {
+                b.recipient_egress_bytes_per_day = 1;
+                b.e2ee_egress_bytes_per_day = 1;
+            }),
+            ("byte settings at the top of the counter range", |b| {
+                b.recipient_egress_bytes_per_day = i64::MAX as u64;
+                b.e2ee_egress_bytes_per_day = i64::MAX as u64;
+                b.developer_sender_egress_bytes_per_day = i64::MAX as u64;
+                b.developer_fanout_bytes = i64::MAX as u64;
+                b.developer_budget_bytes = i64::MAX as u64;
             }),
             ("default equal to developer", |b| {
                 b.developer_max_bytes = 5_000_000_000;
@@ -9936,6 +10119,166 @@ mod e2ee_attachments_config_tests {
         assert!(!raised.developer);
         assert_eq!(raised.max_bytes, 10_000_000_000);
         assert_eq!(raised.max_ciphertext, 10_000_152_604);
+    }
+
+    fn default_egress() -> E2eeEgressLimits {
+        E2eeEgressLimits {
+            sender_bytes_per_day: 200_000_000_000,
+            recipient_bytes_per_day: 50_000_000_000,
+            fleet_bytes_per_day: 1_000_000_000_000,
+        }
+    }
+
+    #[test]
+    fn egress_limits_default_and_developer() {
+        let mut block = switched_on();
+        block.developer_user_ids = vec![DEV_A.to_owned()];
+
+        assert_eq!(block.egress_limits_for(DEV_B), default_egress());
+        assert_eq!(
+            block.egress_limits_for(DEV_A),
+            E2eeEgressLimits {
+                sender_bytes_per_day: 2_000_000_000_000,
+                ..default_egress()
+            }
+        );
+        // Exact match only, as `tier_for`
+        assert_eq!(
+            block.egress_limits_for(&DEV_A.to_lowercase()),
+            default_egress()
+        );
+        assert_eq!(block.egress_limits_for(""), default_egress());
+
+        // A valid block is read whatever `enabled` says
+        block.enabled = false;
+        block.default_sender_egress_bytes_per_day = 300_000_000_000;
+        block.developer_sender_egress_bytes_per_day = 3_000_000_000_000;
+        block.recipient_egress_bytes_per_day = 60_000_000_000;
+        block.e2ee_egress_bytes_per_day = 500_000_000_000;
+        assert_eq!(block.validate(), Ok(()));
+        assert!(!block.is_enabled());
+        assert_eq!(
+            block.egress_limits_for(DEV_B),
+            E2eeEgressLimits {
+                sender_bytes_per_day: 300_000_000_000,
+                recipient_bytes_per_day: 60_000_000_000,
+                fleet_bytes_per_day: 500_000_000_000,
+            }
+        );
+        assert_eq!(
+            block.egress_limits_for(DEV_A).sender_bytes_per_day,
+            3_000_000_000_000
+        );
+
+        // The top of the counter range converts exactly
+        block.e2ee_egress_bytes_per_day = i64::MAX as u64;
+        assert_eq!(block.validate(), Ok(()));
+        assert_eq!(block.egress_limits_for(DEV_B).fleet_bytes_per_day, i64::MAX);
+    }
+
+    #[test]
+    fn egress_limits_fall_back_when_block_invalid() {
+        // Numbers of its own, a listed developer, and one validator fault
+        let mut block = switched_on();
+        block.developer_user_ids = vec![DEV_A.to_owned()];
+        block.default_sender_egress_bytes_per_day = 300_000_000_000;
+        block.developer_sender_egress_bytes_per_day = 3_000_000_000_000;
+        block.recipient_egress_bytes_per_day = 60_000_000_000;
+        block.e2ee_egress_bytes_per_day = 500_000_000_000;
+        assert_eq!(block.validate(), Ok(()));
+        assert_eq!(
+            block.egress_limits_for(DEV_A).sender_bytes_per_day,
+            3_000_000_000_000,
+            "the base must read its own numbers"
+        );
+
+        block.default_budget_bytes = 1;
+        assert!(block.validate().is_err());
+        // Defaults at the default tier, for the listed developer too
+        assert_eq!(block.egress_limits_for(DEV_A), default_egress());
+        assert_eq!(block.egress_limits_for(DEV_B), default_egress());
+
+        // A day budget of 0 or above the counter range is never handed out
+        let mut zero = switched_on();
+        zero.recipient_egress_bytes_per_day = 0;
+        assert_eq!(zero.egress_limits_for(DEV_B), default_egress());
+        let mut over = switched_on();
+        over.e2ee_egress_bytes_per_day = u64::MAX;
+        assert_eq!(over.egress_limits_for(DEV_B), default_egress());
+
+        // A load fault falls back the same way, through the loader
+        let loaded = build(
+            &[
+                EMBEDDED,
+                "[features.e2ee_attachments]\nenabled = true\nrecipient_egress_bytes_per_day = 7\ne2ee_egress_bytes_per_day = \"lots\"\n",
+            ],
+            &[],
+        )
+        .features
+        .e2ee_attachments;
+        assert!(loaded.has_faults());
+        assert_eq!(loaded.recipient_egress_bytes_per_day, 7);
+        assert_eq!(loaded.egress_limits_for(DEV_B), default_egress());
+
+        // Control: the same source without the bad key reads its own number
+        let loaded = build(
+            &[
+                EMBEDDED,
+                "[features.e2ee_attachments]\nenabled = true\nrecipient_egress_bytes_per_day = 7\n",
+            ],
+            &[],
+        )
+        .features
+        .e2ee_attachments;
+        assert_eq!(loaded.validate(), Ok(()));
+        assert_eq!(
+            loaded.egress_limits_for(DEV_B),
+            E2eeEgressLimits {
+                recipient_bytes_per_day: 7,
+                ..default_egress()
+            }
+        );
+    }
+
+    /// Prod carries no `[features.e2ee_attachments]` table at all
+    #[test]
+    fn absent_block_loads_defaults() {
+        let built = builder(&[EMBEDDED], &[]);
+        assert!(
+            built.get_table("features.e2ee_attachments").is_err(),
+            "the source must carry no block, or this proves nothing"
+        );
+        let absent = load(built).features.e2ee_attachments;
+        let default = E2eeAttachmentFeatures::default();
+
+        assert!(!absent.enabled);
+        assert!(!absent.is_enabled());
+        assert!(!absent.has_faults());
+        assert_eq!(absent.validate(), Ok(()));
+        assert_eq!(format!("{absent:?}"), format!("{default:?}"));
+        assert_eq!(
+            absent.startup_report(),
+            "e2ee_attachments: enabled=false, developers=0, faults=[]"
+        );
+        assert_eq!(absent.tier_for(DEV_A), default_tier());
+        assert_eq!(absent.egress_limits_for(DEV_A), default_egress());
+        assert_eq!(absent.effective_complete_grace_secs(), 3600);
+
+        // The defaults sit inside the 30-day backstop with room to spare:
+        // ttl + retention + one grace hour, per tier
+        assert_eq!(
+            default.default_session_ttl_hours + default.default_retention_hours + 1,
+            97
+        );
+        assert_eq!(
+            default.developer_session_ttl_hours + default.developer_retention_hours + 1,
+            289
+        );
+    }
+
+    #[test]
+    fn free_self_aborts_is_one() {
+        assert_eq!(E2EE_FREE_SELF_ABORTS_PER_DAY, 1);
     }
 
     #[test]

@@ -16,6 +16,9 @@ use crate::{
     SeatListPreHistory, SeatListSubmission, SeatListV2Lines, Server, E2EE_LARGE_BLOB_SIZE,
     E2EE_PROTOCOL_VERSION,
 };
+use crate::{
+    E2eeDayCounter, E2eeDayScope, E2eeServedCharge, E2EE_ONE_SHOT_SWEEP_MAX, E2EE_SERVED_FACTOR,
+};
 
 fn random_bytes<const N: usize>() -> [u8; N] {
     let mut bytes = [0u8; N];
@@ -852,7 +855,10 @@ async fn e2ee_blob_old_row_decodes_defaults() {
         assert_eq!(fetched.object_path(), format!("e2ee_{id}"));
 
         // The old row still takes part in the sweep and the fetch marks
-        let swept = db.fetch_expired_e2ee_blobs(&later_ulid(), 0).await.unwrap();
+        let swept = db
+            .fetch_expired_e2ee_blobs(&later_ulid(), 0, None, true)
+            .await
+            .unwrap();
         assert_eq!(
             swept
                 .iter()
@@ -901,7 +907,7 @@ async fn e2ee_blob_size_i64_round_trips_5gb_256gb() {
 
         // The one-shot sweep's size floor still compares on the wider type
         let expired = db
-            .fetch_expired_e2ee_blobs(&later_ulid(), E2EE_LARGE_BLOB_SIZE)
+            .fetch_expired_e2ee_blobs(&later_ulid(), E2EE_LARGE_BLOB_SIZE as i64, None, true)
             .await
             .unwrap();
         assert_eq!(expired.len(), 3);
@@ -951,6 +957,7 @@ fn recipient(user_id: &str, device_id: &str) -> E2EEBlobRecipient {
         user_id: user_id.to_string(),
         device_id: device_id.to_string(),
         fetched: false,
+        served: 0,
     }
 }
 
@@ -1058,7 +1065,7 @@ async fn blob_ttl_sweep_is_size_tiered() {
             Ulid::from_datetime(SystemTime::now() - Duration::from_secs(24 * 60 * 60))
                 .to_string();
         let expired = db
-            .fetch_expired_e2ee_blobs(&threshold_24h, E2EE_LARGE_BLOB_SIZE)
+            .fetch_expired_e2ee_blobs(&threshold_24h, E2EE_LARGE_BLOB_SIZE as i64, None, true)
             .await
             .unwrap();
         assert_eq!(
@@ -1073,13 +1080,1194 @@ async fn blob_ttl_sweep_is_size_tiered() {
         )
         .to_string();
         let expired = db
-            .fetch_expired_e2ee_blobs(&threshold_30d, 0)
+            .fetch_expired_e2ee_blobs(&threshold_30d, 0, None, true)
             .await
             .unwrap();
         assert_eq!(
             expired.iter().map(|b| b.id.as_str()).collect::<Vec<_>>(),
             vec![small_ancient.id.as_str()]
         );
+    });
+}
+
+// ---------------------------------------------------------------------------
+// Phase 4 slice 3: the served counter, the day counters, the bounded sweep
+// listings and the unacked sum
+// ---------------------------------------------------------------------------
+
+/// The UTC day the counter tests use; its counters expire at the end of
+/// 2026-12-15, which is `DAY_EXPIRES_MS`
+const DAY: i32 = 20261213;
+const DAY_EXPIRES_MS: i64 = 1_797_379_200_000;
+
+fn is_invalid_operation(error: &revolt_result::Error) -> bool {
+    matches!(error.error_type, ErrorType::InvalidOperation)
+}
+
+fn is_internal_error(error: &revolt_result::Error) -> bool {
+    matches!(error.error_type, ErrorType::InternalError)
+}
+
+/// `seconds` after 2027-01-15T08:00:00Z
+fn at(seconds: i64) -> Timestamp {
+    Timestamp::UNIX_EPOCH
+        .checked_add(iso8601_timestamp::Duration::seconds(
+            1_800_000_000 + seconds,
+        ))
+        .unwrap()
+}
+
+/// What the stored day counter `id` holds: (bytes, count, half_alerted,
+/// full_alerted, expires_at in unix milliseconds). On Mongo `expires_at`
+/// must be a BSON date.
+async fn stored_day_counter(db: &Database, id: &str) -> Option<(i64, i64, bool, bool, i64)> {
+    match db {
+        Database::Reference(reference) => {
+            reference
+                .e2ee_day_counters
+                .lock()
+                .await
+                .get(id)
+                .map(|counter| {
+                    (
+                        counter.bytes,
+                        counter.count,
+                        counter.half_alerted,
+                        counter.full_alerted,
+                        counter
+                            .expires_at
+                            .duration_since(Timestamp::UNIX_EPOCH)
+                            .whole_milliseconds() as i64,
+                    )
+                })
+        }
+        #[cfg(feature = "mongodb")]
+        Database::MongoDb(mongo) => mongo
+            .col::<bson::Document>("e2ee_day_counters")
+            .find_one(bson::doc! { "_id": id })
+            .await
+            .unwrap()
+            .map(|row| {
+                (
+                    row.get_i64("bytes").expect("bytes is an Int64"),
+                    row.get_i64("count").unwrap_or(0),
+                    row.get_bool("half_alerted").unwrap_or(false),
+                    row.get_bool("full_alerted").unwrap_or(false),
+                    row.get_datetime("expires_at")
+                        .expect("expires_at is a BSON date")
+                        .timestamp_millis(),
+                )
+            }),
+    }
+}
+
+/// A recipient entry written before `served` existed reads as 0, on the
+/// blob row and inside a session's recipient list, and the first charge on
+/// such a row starts from 0
+#[tokio::test]
+async fn recipient_served_absent_on_old_rows() {
+    database_test!(|db| async move {
+        assert_eq!(E2EE_SERVED_FACTOR, 4);
+
+        let id = Ulid::new().to_string();
+        put_raw_blob(
+            &db,
+            serde_json::json!({
+                "_id": id,
+                "uploader_user_id": "alice",
+                "uploader_device_id": "dev_alice",
+                "size": 1000,
+                "bucket_id": "bucket",
+                "iv": "",
+                "path": format!("e2ee_chunked/{id}"),
+                "chunked": true,
+                "recipients": [
+                    { "user_id": "bob", "device_id": "dev_b", "fetched": false }
+                ]
+            }),
+        )
+        .await;
+
+        let fetched = db.fetch_e2ee_blob(&id).await.unwrap();
+        assert_eq!(fetched.recipients[0].served, 0);
+        assert_eq!(fetched.served_by("bob", "dev_b"), Some(0));
+        assert_eq!(fetched.served_by("bob", "dev_other"), None);
+        assert_eq!(fetched.served_by("mallory", "dev_b"), None);
+        assert_eq!(fetched.served_cap(), 4000);
+        assert_eq!(chunked_blob(i64::MAX).served_cap(), i64::MAX);
+
+        assert_eq!(
+            db.charge_e2ee_blob_served(&id, "bob", "dev_b", 600, 4000)
+                .await
+                .unwrap(),
+            E2eeServedCharge::Charged { served_before: 0 }
+        );
+        assert_eq!(
+            db.fetch_e2ee_blob(&id)
+                .await
+                .unwrap()
+                .served_by("bob", "dev_b"),
+            Some(600)
+        );
+
+        // A recipient as a slice-2 session row embeds it
+        let old: E2EEBlobRecipient = serde_json::from_value(serde_json::json!({
+            "user_id": "bob", "device_id": "dev_b", "fetched": true
+        }))
+        .expect("an old recipient decodes");
+        assert_eq!(old.served, 0);
+        assert!(old.fetched);
+    });
+}
+
+/// Gate 9: a device that released the blob (`fetched`) is charged nothing
+/// and reads as no recipient, while another device of the same user on the
+/// same blob is still served. Control: drop the `fetched: false` condition
+/// of the charge, or match it on another array entry.
+#[tokio::test]
+async fn served_charge_refuses_released_device() {
+    database_test!(|db| async move {
+        let mut blob = chunked_blob(1000);
+        blob.recipients = vec![
+            recipient("bob", "dev_b1"),
+            recipient("bob", "dev_b2"),
+            recipient("carol", "dev_c"),
+        ];
+        db.insert_e2ee_blob(&blob).await.unwrap();
+        let cap = blob.served_cap();
+
+        db.mark_e2ee_blob_fetched(&blob.id, "bob", "dev_b1")
+            .await
+            .unwrap();
+        let row = db.fetch_e2ee_blob(&blob.id).await.unwrap();
+        assert!(row.authorizes_fetch("bob", "dev_b1"));
+        assert!(!row.authorizes_chunked_fetch("bob", "dev_b1"));
+        assert!(row.authorizes_chunked_fetch("bob", "dev_b2"));
+        assert!(row.authorizes_chunked_fetch("carol", "dev_c"));
+        assert!(!row.authorizes_chunked_fetch("bob", "dev_c"));
+        assert!(!row.authorizes_chunked_fetch("mallory", "dev_m"));
+
+        // The released device, with an unreleased device beside it
+        assert_eq!(
+            db.charge_e2ee_blob_served(&blob.id, "bob", "dev_b1", 100, cap)
+                .await
+                .unwrap(),
+            E2eeServedCharge::NotRecipient
+        );
+        let row = db.fetch_e2ee_blob(&blob.id).await.unwrap();
+        for recipient in &row.recipients {
+            assert_eq!(recipient.served, 0, "{recipient:?}");
+        }
+
+        // The unreleased one is charged, and only it
+        assert_eq!(
+            db.charge_e2ee_blob_served(&blob.id, "bob", "dev_b2", 100, cap)
+                .await
+                .unwrap(),
+            E2eeServedCharge::Charged { served_before: 0 }
+        );
+        let row = db.fetch_e2ee_blob(&blob.id).await.unwrap();
+        assert_eq!(row.served_by("bob", "dev_b1"), Some(0));
+        assert_eq!(row.served_by("bob", "dev_b2"), Some(100));
+        assert_eq!(row.served_by("carol", "dev_c"), Some(0));
+        assert!(row.recipients[0].fetched);
+        assert!(!row.recipients[1].fetched);
+
+        // A stranger, a user and device from two different entries, and an
+        // unknown blob all read the same
+        for (blob_id, user_id, device_id) in [
+            (blob.id.as_str(), "mallory", "dev_m"),
+            (blob.id.as_str(), "bob", "dev_c"),
+            (blob.id.as_str(), "carol", "dev_b2"),
+            ("01UNKNOWNBLOB0000000000000", "bob", "dev_b2"),
+        ] {
+            assert_eq!(
+                db.charge_e2ee_blob_served(blob_id, user_id, device_id, 100, cap)
+                    .await
+                    .unwrap(),
+                E2eeServedCharge::NotRecipient,
+                "{user_id} {device_id}"
+            );
+        }
+
+        for bytes in [0, -1] {
+            let error = db
+                .charge_e2ee_blob_served(&blob.id, "bob", "dev_b2", bytes, cap)
+                .await
+                .unwrap_err();
+            assert!(is_invalid_operation(&error), "{error:?}");
+        }
+        let row = db.fetch_e2ee_blob(&blob.id).await.unwrap();
+        assert_eq!(row.served_by("bob", "dev_b2"), Some(100));
+    });
+}
+
+/// F15: a device is charged up to the cap exactly and never past it, and a
+/// refusal changes nothing; one device's total is no other device's
+#[tokio::test]
+async fn served_charge_refuses_past_cap() {
+    database_test!(|db| async move {
+        let mut blob = chunked_blob(1000);
+        blob.recipients = vec![recipient("bob", "dev_b"), recipient("carol", "dev_c")];
+        db.insert_e2ee_blob(&blob).await.unwrap();
+        let cap = blob.served_cap();
+        assert_eq!(cap, 4000);
+
+        let charge = |bytes: i64| db.charge_e2ee_blob_served(&blob.id, "bob", "dev_b", bytes, cap);
+        assert_eq!(
+            charge(1000).await.unwrap(),
+            E2eeServedCharge::Charged { served_before: 0 }
+        );
+        assert_eq!(
+            charge(2500).await.unwrap(),
+            E2eeServedCharge::Charged {
+                served_before: 1000
+            }
+        );
+        assert_eq!(charge(501).await.unwrap(), E2eeServedCharge::OverCap);
+        assert_eq!(
+            db.fetch_e2ee_blob(&blob.id)
+                .await
+                .unwrap()
+                .served_by("bob", "dev_b"),
+            Some(3500)
+        );
+        assert_eq!(
+            charge(500).await.unwrap(),
+            E2eeServedCharge::Charged {
+                served_before: 3500
+            }
+        );
+        assert_eq!(charge(1).await.unwrap(), E2eeServedCharge::OverCap);
+
+        // More than the cap in one request, on a device served nothing
+        assert_eq!(
+            db.charge_e2ee_blob_served(&blob.id, "carol", "dev_c", 4001, cap)
+                .await
+                .unwrap(),
+            E2eeServedCharge::OverCap
+        );
+        assert_eq!(
+            db.charge_e2ee_blob_served(&blob.id, "carol", "dev_c", i64::MAX, cap)
+                .await
+                .unwrap(),
+            E2eeServedCharge::OverCap
+        );
+        let row = db.fetch_e2ee_blob(&blob.id).await.unwrap();
+        assert_eq!(row.served_by("bob", "dev_b"), Some(4000));
+        assert_eq!(row.served_by("carol", "dev_c"), Some(0));
+
+        // Bob at the cap does not use up Carol's
+        assert_eq!(
+            db.charge_e2ee_blob_served(&blob.id, "carol", "dev_c", 4000, cap)
+                .await
+                .unwrap(),
+            E2eeServedCharge::Charged { served_before: 0 }
+        );
+
+        // Past the cap and not a recipient reads as not a recipient
+        assert_eq!(
+            db.charge_e2ee_blob_served(&blob.id, "mallory", "dev_m", 4001, cap)
+                .await
+                .unwrap(),
+            E2eeServedCharge::NotRecipient
+        );
+    });
+}
+
+/// 64 racing charges of 100 bytes against room for 40: exactly 40 are
+/// charged, each from a different total, and the device ends at the cap
+#[tokio::test]
+async fn served_charge_is_exact_under_races() {
+    database_test!(|db| async move {
+        let blob = chunked_blob(1000);
+        db.insert_e2ee_blob(&blob).await.unwrap();
+        let cap = blob.served_cap();
+
+        let results = futures::future::join_all(
+            (0..64).map(|_| db.charge_e2ee_blob_served(&blob.id, "bob", "dev_b", 100, cap)),
+        )
+        .await;
+
+        let mut charged_from = BTreeSet::new();
+        let mut refused = 0;
+        for result in results {
+            match result.unwrap() {
+                E2eeServedCharge::Charged { served_before } => {
+                    assert!(charged_from.insert(served_before), "{served_before} twice");
+                }
+                E2eeServedCharge::OverCap => refused += 1,
+                E2eeServedCharge::NotRecipient => panic!("a declared recipient"),
+            }
+        }
+        assert_eq!(
+            charged_from,
+            (0..40).map(|n| n * 100).collect::<BTreeSet<i64>>()
+        );
+        assert_eq!(refused, 24);
+        assert_eq!(
+            db.fetch_e2ee_blob(&blob.id)
+                .await
+                .unwrap()
+                .served_by("bob", "dev_b"),
+            Some(4000)
+        );
+    });
+}
+
+/// A conditional add happens only while the total stays within the budget:
+/// of 32 racing adds of 100 against a budget of 1000 exactly 10 land, and
+/// a refusal changes nothing
+#[tokio::test]
+async fn day_counter_conditional_add_never_passes_budget() {
+    database_test!(|db| async move {
+        let results = futures::future::join_all((0..32).map(|_| {
+            db.add_e2ee_day_bytes(E2eeDayScope::Sender, Some("alice"), DAY, 100, Some(1000))
+        }))
+        .await;
+
+        let mut totals = BTreeSet::new();
+        let mut refused = 0;
+        for result in results {
+            match result.unwrap() {
+                Some(total) => assert!(totals.insert(total), "{total} twice"),
+                None => refused += 1,
+            }
+        }
+        assert_eq!(totals, (1..=10).map(|n| n * 100).collect::<BTreeSet<i64>>());
+        assert_eq!(refused, 22);
+
+        let held = || db.fetch_e2ee_day_bytes(E2eeDayScope::Sender, Some("alice"), DAY);
+        assert_eq!(held().await.unwrap(), 1000);
+
+        // At the budget: one more byte is refused, nothing is
+        assert_eq!(
+            db.add_e2ee_day_bytes(E2eeDayScope::Sender, Some("alice"), DAY, 1, Some(1000))
+                .await
+                .unwrap(),
+            None
+        );
+        assert_eq!(
+            db.add_e2ee_day_bytes(E2eeDayScope::Sender, Some("alice"), DAY, 0, Some(1000))
+                .await
+                .unwrap(),
+            Some(1000)
+        );
+        // A budget below what is held, and one below zero
+        for budget in [500, 0, -1] {
+            assert_eq!(
+                db.add_e2ee_day_bytes(E2eeDayScope::Sender, Some("alice"), DAY, 1, Some(budget))
+                    .await
+                    .unwrap(),
+                None,
+                "budget {budget}"
+            );
+        }
+        assert_eq!(held().await.unwrap(), 1000);
+
+        // More than the budget into no counter at all: refused, and no
+        // counter is left behind
+        assert_eq!(
+            db.add_e2ee_day_bytes(E2eeDayScope::Recipient, Some("bob"), DAY, 1001, Some(1000))
+                .await
+                .unwrap(),
+            None
+        );
+        let bob = E2eeDayCounter::key(&E2eeDayScope::Recipient, Some("bob"), DAY);
+        assert_eq!(stored_day_counter(&db, &bob).await, None);
+        // The whole budget in one add fits
+        assert_eq!(
+            db.add_e2ee_day_bytes(E2eeDayScope::Recipient, Some("bob"), DAY, 1000, Some(1000))
+                .await
+                .unwrap(),
+            Some(1000)
+        );
+
+        // A negative add, a scope with the wrong user and a day that is
+        // not a date are refused before any write
+        for (scope, user_id, day, bytes) in [
+            (E2eeDayScope::Sender, Some("alice"), DAY, -1),
+            (E2eeDayScope::Fleet, Some("alice"), DAY, 1),
+            (E2eeDayScope::Sender, None, DAY, 1),
+            (E2eeDayScope::Recipient, Some(""), DAY, 1),
+            (E2eeDayScope::Sender, Some("alice"), 20261340, 1),
+            (E2eeDayScope::Sender, Some("alice"), 0, 1),
+        ] {
+            let error = db
+                .add_e2ee_day_bytes(scope, user_id, day, bytes, None)
+                .await
+                .unwrap_err();
+            assert!(
+                is_invalid_operation(&error),
+                "{scope:?} {user_id:?} {day} {bytes}: {error:?}"
+            );
+        }
+        assert_eq!(held().await.unwrap(), 1000);
+    });
+}
+
+/// An add without a budget always lands and answers the new total, racing
+/// adds on a counter that does not exist yet included; a counter not
+/// stored holds 0; each day is its own counter, stored with the scope, the
+/// user and an expiry two days after the day ends
+#[tokio::test]
+async fn day_counter_unconditional_add_returns_total() {
+    database_test!(|db| async move {
+        let fleet = |day: i32, bytes: i64| {
+            db.add_e2ee_day_bytes(E2eeDayScope::Fleet, None, day, bytes, None)
+        };
+        assert_eq!(
+            db.fetch_e2ee_day_bytes(E2eeDayScope::Fleet, None, DAY)
+                .await
+                .unwrap(),
+            0
+        );
+        assert_eq!(fleet(DAY, 5).await.unwrap(), Some(5));
+        assert_eq!(fleet(DAY, 7).await.unwrap(), Some(12));
+        assert_eq!(fleet(DAY, 0).await.unwrap(), Some(12));
+        // Far past any budget a conditional add would take
+        assert_eq!(
+            fleet(DAY, 5_000_000_000_000).await.unwrap(),
+            Some(5_000_000_000_012)
+        );
+        assert_eq!(
+            db.fetch_e2ee_day_bytes(E2eeDayScope::Fleet, None, DAY)
+                .await
+                .unwrap(),
+            5_000_000_000_012
+        );
+
+        // The next day starts from nothing
+        assert_eq!(
+            db.fetch_e2ee_day_bytes(E2eeDayScope::Fleet, None, DAY + 1)
+                .await
+                .unwrap(),
+            0
+        );
+        let results = futures::future::join_all((0..32).map(|_| fleet(DAY + 1, 10))).await;
+        let totals: BTreeSet<i64> = results
+            .into_iter()
+            .map(|result| result.unwrap().expect("no budget, never refused"))
+            .collect();
+        assert_eq!(totals, (1..=32).map(|n| n * 10).collect::<BTreeSet<i64>>());
+
+        // What is stored: the expiry of each day, across a leap day and a
+        // year end
+        for (day, expires_ms) in [
+            (DAY, DAY_EXPIRES_MS),
+            (20240228, 1_709_337_600_000),
+            (20261231, 1_798_934_400_000),
+        ] {
+            db.add_e2ee_day_bytes(E2eeDayScope::Sender, Some("alice"), day, 3, None)
+                .await
+                .unwrap();
+            let id = E2eeDayCounter::key(&E2eeDayScope::Sender, Some("alice"), day);
+            assert_eq!(
+                stored_day_counter(&db, &id).await,
+                Some((3, 0, false, false, expires_ms)),
+                "{day}"
+            );
+        }
+        let id = E2eeDayCounter::key(&E2eeDayScope::Fleet, None, DAY);
+        assert_eq!(
+            stored_day_counter(&db, &id).await,
+            Some((5_000_000_000_012, 0, false, false, DAY_EXPIRES_MS))
+        );
+
+        match &db {
+            Database::Reference(reference) => {
+                let counters = reference.e2ee_day_counters.lock().await;
+                let stored = &counters["fleet:20261213"];
+                assert_eq!(stored.scope, E2eeDayScope::Fleet);
+                assert_eq!(stored.user_id, None);
+                assert_eq!(stored.day, DAY);
+                let stored = &counters["s:5:alice:20261213"];
+                assert_eq!(stored.scope, E2eeDayScope::Sender);
+                assert_eq!(stored.user_id.as_deref(), Some("alice"));
+                assert_eq!(stored.day, DAY);
+            }
+            #[cfg(feature = "mongodb")]
+            Database::MongoDb(mongo) => {
+                let counters = mongo.col::<bson::Document>("e2ee_day_counters");
+                let stored = counters
+                    .find_one(bson::doc! { "_id": "fleet:20261213" })
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert!(matches!(stored.get_str("scope"), Ok("Fleet")), "{stored}");
+                assert!(matches!(stored.get_i32("day"), Ok(DAY)), "{stored}");
+                assert!(!stored.contains_key("user_id"), "{stored}");
+                let sender = counters
+                    .find_one(bson::doc! { "_id": "s:5:alice:20261213" })
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert!(matches!(sender.get_str("scope"), Ok("Sender")), "{sender}");
+                assert!(matches!(sender.get_str("user_id"), Ok("alice")), "{sender}");
+            }
+        }
+    });
+}
+
+/// The four scopes, users and days never share a counter: the keys are
+/// pinned, differ for every (scope, user, day) even when a user id is
+/// built to look like another key's tail, and each stored counter holds
+/// only its own bytes
+#[tokio::test]
+async fn day_counter_keys_never_collide() {
+    database_test!(|db| async move {
+        assert_eq!(
+            E2eeDayCounter::key(&E2eeDayScope::Fleet, None, DAY),
+            "fleet:20261213"
+        );
+        assert_eq!(
+            E2eeDayCounter::key(&E2eeDayScope::Sender, Some("alice"), DAY),
+            "s:5:alice:20261213"
+        );
+        assert_eq!(
+            E2eeDayCounter::key(&E2eeDayScope::Recipient, Some("alice"), DAY),
+            "r:5:alice:20261213"
+        );
+        assert_eq!(
+            E2eeDayCounter::key(&E2eeDayScope::SelfAbort, Some("alice"), DAY),
+            "a:5:alice:20261213"
+        );
+
+        let users = [
+            "alice",
+            "alic",
+            "a",
+            "1:a",
+            "a:20261213",
+            "alice:20261213",
+            "5:alice",
+            "fleet",
+            "leet",
+            "s:5:alice",
+        ];
+        let days = [DAY, DAY + 1, 2026121, 3];
+        let mut keys = BTreeSet::new();
+        let mut expected = 0;
+        for day in days {
+            assert!(keys.insert(E2eeDayCounter::key(&E2eeDayScope::Fleet, None, day)));
+            expected += 1;
+            for scope in [
+                E2eeDayScope::Sender,
+                E2eeDayScope::Recipient,
+                E2eeDayScope::SelfAbort,
+            ] {
+                for user in users {
+                    let key = E2eeDayCounter::key(&scope, Some(user), day);
+                    assert!(keys.insert(key.clone()), "{key} twice");
+                    expected += 1;
+                }
+            }
+        }
+        assert_eq!(keys.len(), expected);
+
+        // Stored: one amount per counter, read back from that counter only
+        let counters = [
+            (E2eeDayScope::Fleet, None, DAY, 1),
+            (E2eeDayScope::Fleet, None, DAY + 1, 2),
+            (E2eeDayScope::Sender, Some("alice"), DAY, 4),
+            (E2eeDayScope::Recipient, Some("alice"), DAY, 8),
+            (E2eeDayScope::SelfAbort, Some("alice"), DAY, 16),
+            (E2eeDayScope::Sender, Some("bob"), DAY, 32),
+            (E2eeDayScope::Sender, Some("alice"), DAY + 1, 64),
+            (E2eeDayScope::Sender, Some("alice:20261213"), 20261201, 128),
+            (E2eeDayScope::Sender, Some("fleet"), DAY, 256),
+        ];
+        for (scope, user_id, day, bytes) in counters {
+            assert_eq!(
+                db.add_e2ee_day_bytes(scope, user_id, day, bytes, None)
+                    .await
+                    .unwrap(),
+                Some(bytes)
+            );
+        }
+        for (scope, user_id, day, bytes) in counters {
+            assert_eq!(
+                db.fetch_e2ee_day_bytes(scope, user_id, day).await.unwrap(),
+                bytes,
+                "{scope:?} {user_id:?} {day}"
+            );
+        }
+    });
+}
+
+/// MONGODB only (the Reference map is typed and cannot hold one): a stored
+/// counter whose `bytes` is missing, a string, a double or negative is an
+/// error on the read and on a conditional add, never 0 and never a
+/// refusal, and nothing is written to it. Control: read a malformed
+/// `bytes` as 0.
+#[tokio::test]
+async fn malformed_day_counter_fails_closed() {
+    database_test!(|db| async move {
+        // An integer of either width is a count
+        assert_eq!(
+            db.add_e2ee_day_bytes(E2eeDayScope::Sender, Some("good"), DAY, 7, None)
+                .await
+                .unwrap(),
+            Some(7)
+        );
+
+        #[cfg(feature = "mongodb")]
+        if let Database::MongoDb(mongo) = &db {
+            let counters = mongo.col::<bson::Document>("e2ee_day_counters");
+            let expires_at = bson::DateTime::from_millis(4_102_444_800_000);
+            let raw = |user: &str, bytes: Option<bson::Bson>| {
+                let mut row = bson::doc! {
+                    "_id": E2eeDayCounter::key(&E2eeDayScope::Sender, Some(user), DAY),
+                    "scope": "Sender",
+                    "user_id": user,
+                    "day": DAY,
+                    "expires_at": expires_at
+                };
+                if let Some(bytes) = bytes {
+                    row.insert("bytes", bytes);
+                }
+                row
+            };
+
+            counters
+                .insert_one(raw("narrow", Some(bson::Bson::Int32(9))))
+                .await
+                .unwrap();
+            assert_eq!(
+                db.fetch_e2ee_day_bytes(E2eeDayScope::Sender, Some("narrow"), DAY)
+                    .await
+                    .unwrap(),
+                9
+            );
+
+            let malformed = [
+                ("missing", None),
+                ("string", Some(bson::Bson::String("12".to_string()))),
+                ("double", Some(bson::Bson::Double(1.5))),
+                ("negative", Some(bson::Bson::Int64(-5))),
+                ("null", Some(bson::Bson::Null)),
+            ];
+            for (user, bytes) in malformed {
+                let row = raw(user, bytes);
+                counters.insert_one(row.clone()).await.unwrap();
+
+                let error = db
+                    .fetch_e2ee_day_bytes(E2eeDayScope::Sender, Some(user), DAY)
+                    .await
+                    .expect_err(user);
+                assert!(is_internal_error(&error), "{user}: {error:?}");
+
+                // Room for the add or not, the answer is the error
+                for (bytes, budget) in [(1, 1_000_000), (1_000_001, 1_000_000)] {
+                    let error = db
+                        .add_e2ee_day_bytes(
+                            E2eeDayScope::Sender,
+                            Some(user),
+                            DAY,
+                            bytes,
+                            Some(budget),
+                        )
+                        .await
+                        .expect_err(user);
+                    assert!(is_internal_error(&error), "{user}: {error:?}");
+                }
+
+                let stored = counters
+                    .find_one(bson::doc! { "_id": row.get_str("_id").unwrap() })
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(stored, row, "{user}: a failed call wrote to the counter");
+            }
+
+            // An add without a budget cannot land on a string either
+            assert!(db
+                .add_e2ee_day_bytes(E2eeDayScope::Sender, Some("string"), DAY, 1, None)
+                .await
+                .is_err());
+
+            // A self-abort count that is not a count
+            let mut row = raw("abort", Some(bson::Bson::Int64(0)));
+            row.insert(
+                "_id",
+                E2eeDayCounter::key(&E2eeDayScope::SelfAbort, Some("abort"), DAY),
+            );
+            row.insert("count", "3");
+            counters.insert_one(row).await.unwrap();
+            assert!(db
+                .charge_e2ee_self_abort("abort", DAY, 100, 1)
+                .await
+                .is_err());
+            assert_eq!(
+                db.fetch_e2ee_day_bytes(E2eeDayScope::SelfAbort, Some("abort"), DAY)
+                    .await
+                    .unwrap(),
+                0
+            );
+        }
+
+        assert_eq!(
+            db.fetch_e2ee_day_bytes(E2eeDayScope::Sender, Some("good"), DAY)
+                .await
+                .unwrap(),
+            7
+        );
+    });
+}
+
+/// Each of the day's two fleet alerts is claimed by exactly one of any
+/// number of callers, only once the counter holds the threshold, and each
+/// day has its own
+#[tokio::test]
+async fn fleet_alert_claimed_once_per_mark() {
+    database_test!(|db| async move {
+        let add = |day: i32, bytes: i64| {
+            db.add_e2ee_day_bytes(E2eeDayScope::Fleet, None, day, bytes, None)
+        };
+        let race = |day: i32, full: bool, threshold: i64| {
+            let db = &db;
+            async move {
+                futures::future::join_all(
+                    (0..16).map(|_| db.claim_e2ee_fleet_alert(day, full, threshold)),
+                )
+                .await
+                .into_iter()
+                .filter(|claimed| *claimed.as_ref().unwrap())
+                .count()
+            }
+        };
+
+        // No counter yet: nothing to claim, whatever the threshold
+        assert!(!db.claim_e2ee_fleet_alert(DAY, false, 0).await.unwrap());
+        assert!(!db.claim_e2ee_fleet_alert(DAY, true, 0).await.unwrap());
+
+        add(DAY, 499).await.unwrap();
+        assert_eq!(race(DAY, false, 500).await, 0);
+        add(DAY, 1).await.unwrap();
+        assert_eq!(race(DAY, false, 500).await, 1);
+        assert_eq!(race(DAY, false, 500).await, 0);
+        assert!(!db.claim_e2ee_fleet_alert(DAY, false, 0).await.unwrap());
+
+        // The cap mark is separate and still waits for its threshold
+        assert_eq!(race(DAY, true, 1000).await, 0);
+        add(DAY, 500).await.unwrap();
+        assert_eq!(race(DAY, true, 1000).await, 1);
+        assert_eq!(race(DAY, true, 1000).await, 0);
+        assert!(!db.claim_e2ee_fleet_alert(DAY, true, 0).await.unwrap());
+
+        let id = E2eeDayCounter::key(&E2eeDayScope::Fleet, None, DAY);
+        assert_eq!(
+            stored_day_counter(&db, &id).await,
+            Some((1000, 0, true, true, DAY_EXPIRES_MS))
+        );
+        // A claimed alert does not disturb the counter
+        assert_eq!(add(DAY, 1).await.unwrap(), Some(1001));
+
+        // The next day has both marks unclaimed; a refused chunked fetch
+        // claims the cap mark with threshold 0
+        add(DAY + 1, 1).await.unwrap();
+        assert_eq!(race(DAY + 1, true, 0).await, 1);
+        assert_eq!(race(DAY + 1, false, 2).await, 0);
+        assert_eq!(race(DAY + 1, false, 1).await, 1);
+
+        // Only the fleet counter carries alerts
+        db.add_e2ee_day_bytes(E2eeDayScope::Sender, Some("alice"), DAY + 2, 1000, None)
+            .await
+            .unwrap();
+        assert!(!db.claim_e2ee_fleet_alert(DAY + 2, false, 1).await.unwrap());
+
+        let error = db
+            .claim_e2ee_fleet_alert(20261340, true, 0)
+            .await
+            .unwrap_err();
+        assert!(is_invalid_operation(&error), "{error:?}");
+    });
+}
+
+/// HOLD-LOOP, DM kind: every self-abort is counted, the first `free` of a
+/// UTC day are not charged and every later one is charged exactly its
+/// bytes, also when they race
+#[tokio::test]
+async fn self_abort_charge_is_exact_under_races() {
+    database_test!(|db| async move {
+        let results = futures::future::join_all(
+            (0..32).map(|_| db.charge_e2ee_self_abort("alice", DAY, 1000, 3)),
+        )
+        .await;
+        let charged = results
+            .into_iter()
+            .filter(|charged| *charged.as_ref().unwrap())
+            .count();
+        assert_eq!(charged, 29);
+
+        let alice = E2eeDayCounter::key(&E2eeDayScope::SelfAbort, Some("alice"), DAY);
+        assert_eq!(
+            stored_day_counter(&db, &alice).await,
+            Some((29_000, 32, false, false, DAY_EXPIRES_MS))
+        );
+        assert_eq!(
+            db.fetch_e2ee_day_bytes(E2eeDayScope::SelfAbort, Some("alice"), DAY)
+                .await
+                .unwrap(),
+            29_000
+        );
+
+        // One free abort: the first is free whatever its size, and its
+        // counter already reads as 0 bytes; the second is charged
+        let bob = || db.fetch_e2ee_day_bytes(E2eeDayScope::SelfAbort, Some("bob"), DAY);
+        assert_eq!(bob().await.unwrap(), 0);
+        assert!(!db
+            .charge_e2ee_self_abort("bob", DAY, 5_000_076_316, 1)
+            .await
+            .unwrap());
+        assert_eq!(bob().await.unwrap(), 0);
+        assert!(db
+            .charge_e2ee_self_abort("bob", DAY, 5_000_076_316, 1)
+            .await
+            .unwrap());
+        assert_eq!(bob().await.unwrap(), 5_000_076_316);
+        assert!(db.charge_e2ee_self_abort("bob", DAY, 100, 1).await.unwrap());
+        assert_eq!(bob().await.unwrap(), 5_000_076_416);
+
+        // The next UTC day starts with its free abort again
+        assert!(!db
+            .charge_e2ee_self_abort("bob", DAY + 1, 100, 1)
+            .await
+            .unwrap());
+        assert_eq!(
+            db.fetch_e2ee_day_bytes(E2eeDayScope::SelfAbort, Some("bob"), DAY + 1)
+                .await
+                .unwrap(),
+            0
+        );
+
+        // No free abort at all charges the first one
+        assert!(db.charge_e2ee_self_abort("carol", DAY, 7, 0).await.unwrap());
+        assert_eq!(
+            db.fetch_e2ee_day_bytes(E2eeDayScope::SelfAbort, Some("carol"), DAY)
+                .await
+                .unwrap(),
+            7
+        );
+
+        // The self-abort counter is not the user's sender or recipient one
+        for scope in [E2eeDayScope::Sender, E2eeDayScope::Recipient] {
+            assert_eq!(
+                db.fetch_e2ee_day_bytes(scope, Some("alice"), DAY)
+                    .await
+                    .unwrap(),
+                0
+            );
+        }
+        assert_eq!(
+            stored_day_counter(&db, &alice).await,
+            Some((29_000, 32, false, false, DAY_EXPIRES_MS))
+        );
+
+        let error = db
+            .charge_e2ee_self_abort("alice", DAY, -1, 3)
+            .await
+            .unwrap_err();
+        assert!(is_invalid_operation(&error), "{error:?}");
+        let error = db.charge_e2ee_self_abort("", DAY, 1, 3).await.unwrap_err();
+        assert!(is_invalid_operation(&error), "{error:?}");
+    });
+}
+
+fn ids(blobs: &[E2EEBlob]) -> Vec<&str> {
+    blobs.iter().map(|blob| blob.id.as_str()).collect()
+}
+
+/// F5: the one-shot large sweep is a bounded size range that never lists a
+/// chunked blob, whatever its size; a row written before `chunked` existed
+/// is a one-shot blob; the backstop call still lists everything
+#[tokio::test]
+async fn expired_range_is_bounded_and_skips_chunked() {
+    database_test!(|db| async move {
+        assert_eq!(E2EE_ONE_SHOT_SWEEP_MAX, 91_000_000);
+        let large = E2EE_LARGE_BLOB_SIZE as i64;
+        let one_shot = |size: i64| {
+            make_blob(
+                SystemTime::now(),
+                size as isize,
+                vec![recipient("bob", "dev_b")],
+            )
+        };
+
+        let small = one_shot(1000);
+        let at_floor = one_shot(large);
+        let over_floor = one_shot(large + 1);
+        let at_max = one_shot(E2EE_ONE_SHOT_SWEEP_MAX);
+        let over_max = one_shot(E2EE_ONE_SHOT_SWEEP_MAX + 1);
+        let chunked_in_range = chunked_blob(50_000_000);
+        let chunked_5gb = chunked_blob(5_000_076_316);
+        for blob in [
+            &small,
+            &at_floor,
+            &over_floor,
+            &at_max,
+            &over_max,
+            &chunked_in_range,
+            &chunked_5gb,
+        ] {
+            db.insert_e2ee_blob(blob).await.unwrap();
+        }
+        let old_row = Ulid::new().to_string();
+        put_raw_blob(
+            &db,
+            serde_json::json!({
+                "_id": old_row,
+                "uploader_user_id": "alice",
+                "uploader_device_id": "dev_alice",
+                "size": large + 2,
+                "bucket_id": "bucket",
+                "iv": "iv",
+                "recipients": [
+                    { "user_id": "bob", "device_id": "dev_b", "fetched": false }
+                ]
+            }),
+        )
+        .await;
+
+        let threshold = later_ulid();
+        let listed = |min_size: i64, max_size: Option<i64>, include_chunked: bool| {
+            let db = &db;
+            let threshold = &threshold;
+            async move {
+                let blobs = db
+                    .fetch_expired_e2ee_blobs(threshold, min_size, max_size, include_chunked)
+                    .await
+                    .unwrap();
+                let listed: Vec<String> = blobs.into_iter().map(|blob| blob.id).collect();
+                let mut ordered = listed.clone();
+                ordered.sort_unstable();
+                assert_eq!(listed, ordered, "ordered by id");
+                listed
+            }
+        };
+        let expect = |blobs: &[&String]| -> Vec<String> {
+            let mut ids: Vec<String> = blobs.iter().map(|id| id.to_string()).collect();
+            ids.sort_unstable();
+            ids
+        };
+
+        // The large pass as crond runs it
+        assert_eq!(
+            listed(large, Some(E2EE_ONE_SHOT_SWEEP_MAX), false).await,
+            expect(&[&over_floor.id, &at_max.id, &old_row])
+        );
+        // Without the upper bound, still no chunked blob
+        assert_eq!(
+            listed(large, None, false).await,
+            expect(&[&over_floor.id, &at_max.id, &over_max.id, &old_row])
+        );
+        // The bound alone does not keep a chunked blob of one-shot size out
+        assert_eq!(
+            listed(large, Some(E2EE_ONE_SHOT_SWEEP_MAX), true).await,
+            expect(&[&over_floor.id, &at_max.id, &old_row, &chunked_in_range.id])
+        );
+        // The backstop call lists every row
+        assert_eq!(listed(0, None, true).await.len(), 8);
+        assert_eq!(
+            listed(0, None, false).await,
+            expect(&[
+                &small.id,
+                &at_floor.id,
+                &over_floor.id,
+                &at_max.id,
+                &over_max.id,
+                &old_row
+            ])
+        );
+
+        // Nothing is older than a threshold an hour back
+        let hour_ago =
+            Ulid::from_datetime(SystemTime::now() - Duration::from_secs(60 * 60)).to_string();
+        assert!(db
+            .fetch_expired_e2ee_blobs(&hour_ago, 0, None, true)
+            .await
+            .unwrap()
+            .is_empty());
+    });
+}
+
+/// The chunked sweep lists by the stored `expires_at`, strictly before
+/// `now`, oldest expiry first with the id breaking a tie and the limit
+/// cutting the tail. The id's age plays no part: a month-old id with a
+/// later expiry is not listed, a fresh id with a past expiry is. One-shot
+/// blobs and a chunked row without an expiry are never listed.
+#[tokio::test]
+async fn expired_chunked_listing_follows_expires_at() {
+    database_test!(|db| async move {
+        let chunked_until = |expires_at: Option<Timestamp>| {
+            let mut blob = chunked_blob(1000);
+            blob.expires_at = expires_at;
+            blob
+        };
+        let first = chunked_until(Some(at(5)));
+        let second = chunked_until(Some(at(10)));
+        let third = chunked_until(Some(at(20)));
+        let tie_a = chunked_until(Some(at(30)));
+        let tie_b = chunked_until(Some(at(30)));
+        let no_expiry = chunked_until(None);
+        let mut one_shot = make_blob(SystemTime::now(), 1000, vec![recipient("bob", "dev_b")]);
+        one_shot.expires_at = Some(at(1));
+        let mut old_id = chunked_until(Some(at(1000)));
+        old_id.id = Ulid::from_datetime(SystemTime::now() - Duration::from_secs(31 * 24 * 60 * 60))
+            .to_string();
+        for blob in [
+            &third, &tie_b, &first, &no_expiry, &one_shot, &tie_a, &old_id, &second,
+        ] {
+            db.insert_e2ee_blob(blob).await.unwrap();
+        }
+        let (tie_low, tie_high) = if tie_a.id < tie_b.id {
+            (&tie_a, &tie_b)
+        } else {
+            (&tie_b, &tie_a)
+        };
+
+        let listed = |now: Timestamp, limit: i64| {
+            let db = &db;
+            async move {
+                db.fetch_expired_chunked_e2ee_blobs(now, limit)
+                    .await
+                    .unwrap()
+            }
+        };
+
+        assert!(listed(at(5), 500).await.is_empty());
+        assert_eq!(ids(&listed(at(6), 500).await), vec![first.id.as_str()]);
+        // Strictly before `now`
+        assert_eq!(ids(&listed(at(10), 500).await), vec![first.id.as_str()]);
+        assert_eq!(
+            ids(&listed(at(11), 500).await),
+            vec![first.id.as_str(), second.id.as_str()]
+        );
+        let all = [
+            first.id.as_str(),
+            second.id.as_str(),
+            third.id.as_str(),
+            tie_low.id.as_str(),
+            tie_high.id.as_str(),
+        ];
+        assert_eq!(ids(&listed(at(100), 500).await), all);
+        // The row comes back whole
+        assert_eq!(listed(at(6), 500).await, vec![first.clone()]);
+
+        // The limit keeps the head of the order
+        assert_eq!(ids(&listed(at(100), 2).await), all[..2]);
+        assert_eq!(ids(&listed(at(100), 4).await), all[..4]);
+        assert_eq!(ids(&listed(at(100), 5).await), all);
+        assert!(listed(at(100), 0).await.is_empty());
+        assert!(listed(at(100), -1).await.is_empty());
+
+        // The month-old id is listed only once its own expiry has passed
+        assert!(!ids(&listed(at(1000), 500).await).contains(&old_id.id.as_str()));
+        let late = listed(at(1001), 500).await;
+        assert_eq!(late.len(), 6);
+        assert_eq!(late[5].id, old_id.id);
+
+        // A removed row leaves the listing
+        db.delete_e2ee_blob(&first.id).await.unwrap();
+        assert_eq!(ids(&listed(at(100), 500).await), all[1..]);
+    });
+}
+
+/// OD4: the unacked sum is the `size` of every chunked row the user
+/// uploaded, whoever has fetched it, and of nothing else: not a one-shot
+/// blob, not another uploader's row, not a row that is gone
+#[tokio::test]
+async fn unacked_sum_counts_only_chunked_rows_of_uploader() {
+    database_test!(|db| async move {
+        let sum = |user: &'static str| {
+            let db = &db;
+            async move {
+                db.sum_unacked_chunked_e2ee_blob_bytes(user, &[])
+                    .await
+                    .unwrap()
+            }
+        };
+        assert_eq!(sum("alice").await, 0);
+
+        let big = chunked_blob(5_000_076_316);
+        let mut two_devices = chunked_blob(100);
+        two_devices.recipients = vec![recipient("bob", "dev_b1"), recipient("bob", "dev_b2")];
+        let one_shot = make_blob(SystemTime::now(), 1000, vec![recipient("bob", "dev_b")]);
+        let mut bobs = chunked_blob(7);
+        bobs.uploader_user_id = "bob".to_string();
+        // Alice is a recipient of this one, not its uploader
+        bobs.recipients = vec![recipient("alice", "dev_alice")];
+        for blob in [&big, &two_devices, &one_shot, &bobs] {
+            db.insert_e2ee_blob(blob).await.unwrap();
+        }
+
+        assert_eq!(sum("alice").await, 5_000_076_416);
+        assert_eq!(sum("bob").await, 7);
+        assert_eq!(sum("carol").await, 0);
+        assert_eq!(sum("").await, 0);
+
+        // A row counts until it is gone, however many devices acked
+        db.mark_e2ee_blob_fetched(&two_devices.id, "bob", "dev_b1")
+            .await
+            .unwrap();
+        assert_eq!(sum("alice").await, 5_000_076_416);
+        // Bytes served do not change what is stored
+        db.charge_e2ee_blob_served(&big.id, "bob", "dev_b", 1000, big.served_cap())
+            .await
+            .unwrap();
+        assert_eq!(sum("alice").await, 5_000_076_416);
+
+        db.delete_e2ee_blob(&two_devices.id).await.unwrap();
+        assert_eq!(sum("alice").await, 5_000_076_316);
+        db.delete_e2ee_blob(&big.id).await.unwrap();
+        assert_eq!(sum("alice").await, 0);
+        assert_eq!(sum("bob").await, 7);
+    });
+}
+
+/// 9.1: rows named in `exclude_ids` are left out of the sum, so a session
+/// that is completing and the blob minted from it (same id) count once
+#[tokio::test]
+async fn unacked_sum_excludes_listed_ids() {
+    database_test!(|db| async move {
+        let (a, b, c) = (chunked_blob(10), chunked_blob(20), chunked_blob(40));
+        let mut bobs = chunked_blob(80);
+        bobs.uploader_user_id = "bob".to_string();
+        let one_shot = make_blob(SystemTime::now(), 1000, vec![recipient("bob", "dev_b")]);
+        for blob in [&a, &b, &c, &bobs, &one_shot] {
+            db.insert_e2ee_blob(blob).await.unwrap();
+        }
+
+        let sum = |user: &'static str, exclude: Vec<&E2EEBlob>| {
+            let db = &db;
+            let exclude: Vec<String> = exclude.into_iter().map(|blob| blob.id.clone()).collect();
+            async move {
+                db.sum_unacked_chunked_e2ee_blob_bytes(user, &exclude)
+                    .await
+                    .unwrap()
+            }
+        };
+
+        assert_eq!(sum("alice", vec![]).await, 70);
+        assert_eq!(sum("alice", vec![&a]).await, 60);
+        assert_eq!(sum("alice", vec![&a, &c]).await, 20);
+        assert_eq!(sum("alice", vec![&c, &a, &a]).await, 20);
+        assert_eq!(sum("alice", vec![&a, &b, &c]).await, 0);
+
+        // Ids that are not her chunked rows exclude nothing
+        assert_eq!(sum("alice", vec![&bobs, &one_shot]).await, 70);
+        assert_eq!(
+            db.sum_unacked_chunked_e2ee_blob_bytes(
+                "alice",
+                &["01UNKNOWNBLOB0000000000000".to_string(), String::new()]
+            )
+            .await
+            .unwrap(),
+            70
+        );
+        // Her ids exclude nothing of Bob's
+        assert_eq!(sum("bob", vec![&a, &b, &c]).await, 80);
+        assert_eq!(sum("bob", vec![&bobs]).await, 0);
     });
 }
 

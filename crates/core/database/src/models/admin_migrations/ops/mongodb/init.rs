@@ -1,10 +1,11 @@
 use super::scripts::{
-    create_guest_indexes, create_payment_indexes, create_prot_indexes, create_prot_store_indexes,
-    create_prot_tank_indexes, create_protected_blob_indexes, create_protected_egress_indexes,
+    create_e2ee_retention_indexes, create_guest_indexes, create_payment_indexes,
+    create_prot_indexes, create_prot_store_indexes, create_prot_tank_indexes,
+    create_protected_blob_indexes, create_protected_egress_indexes,
     create_protected_upload_release_indexes, create_upload_session_indexes,
-    seed_cipher_numbers_table, LATEST_REVISION, PAYMENT_COLLECTIONS, PROTECTED_BLOB_COLLECTIONS,
-    PROTECTED_UPLOAD_RELEASES_COLLECTION, PROT_COLLECTIONS, PROT_STORE_COLLECTIONS,
-    PROT_TANK_COLLECTIONS,
+    seed_cipher_numbers_table, E2EE_DAY_COUNTERS_COLLECTION, LATEST_REVISION, PAYMENT_COLLECTIONS,
+    PROTECTED_BLOB_COLLECTIONS, PROTECTED_UPLOAD_RELEASES_COLLECTION, PROT_COLLECTIONS,
+    PROT_STORE_COLLECTIONS, PROT_TANK_COLLECTIONS,
 };
 
 use crate::mongodb::bson::doc;
@@ -489,6 +490,10 @@ pub async fn create_database(db: &MongoDb) {
     db.create_collection(PROTECTED_UPLOAD_RELEASES_COLLECTION)
         .await
         .expect("Failed to create protected_upload_releases collection.");
+    // Daily E2EE attachment counters (revision 89).
+    db.create_collection(E2EE_DAY_COUNTERS_COLLECTION)
+        .await
+        .expect("Failed to create e2ee_day_counters collection.");
 
     db.run_command(doc! {
         "createIndexes": "users",
@@ -1691,6 +1696,13 @@ pub async fn create_database(db: &MongoDb) {
     create_upload_session_indexes(&db)
         .await
         .expect("Failed to create upload session indexes.");
+
+    // Phase 4 slice 3 (revision 89): the day counters' TTL index, the
+    // chunked indexes on e2ee_blobs and the reaper indexes on
+    // upload_sessions. The same helper the migration runs.
+    create_e2ee_retention_indexes(&db)
+        .await
+        .expect("Failed to create the e2ee retention indexes.");
 
     // Guest accounts. The same helper revision 86 runs: two sparse indexes
     // on `users`, beside the ones created above.

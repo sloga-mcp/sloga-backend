@@ -331,8 +331,20 @@ auto_derived!(
         pub device_id: String,
         /// Whether this device has fetched the blob
         pub fetched: bool,
+        /// Chunked blobs only: ciphertext bytes charged to this device
+        /// (F15). Absent on rows written before the field existed.
+        #[serde(default)]
+        pub served: i64,
     }
 );
+
+/// A device may be served a chunked blob's ciphertext this many times over
+/// (F15): the cap is `size * E2EE_SERVED_FACTOR`
+pub const E2EE_SERVED_FACTOR: i64 = 4;
+
+/// Upper size bound of the one-shot large sweep. No one-shot blob is larger,
+/// so the 24-hour tier never ranges over a chunked blob's size (F5).
+pub const E2EE_ONE_SHOT_SWEEP_MAX: i64 = 91_000_000;
 
 auto_derived!(
     /// An end-to-end encrypted attachment blob in TRANSIT storage
@@ -410,7 +422,108 @@ impl E2EEBlob {
             .iter()
             .any(|recipient| recipient.user_id == user_id && recipient.device_id == device_id)
     }
+
+    /// Whether the given (user, device) may fetch this chunked blob: a
+    /// declared recipient device that has not released it yet
+    pub fn authorizes_chunked_fetch(&self, user_id: &str, device_id: &str) -> bool {
+        self.recipients.iter().any(|recipient| {
+            recipient.user_id == user_id && recipient.device_id == device_id && !recipient.fetched
+        })
+    }
+
+    /// Ciphertext bytes charged to the given (user, device) so far; None
+    /// when it is not a declared recipient device
+    pub fn served_by(&self, user_id: &str, device_id: &str) -> Option<i64> {
+        self.recipients
+            .iter()
+            .find(|recipient| recipient.user_id == user_id && recipient.device_id == device_id)
+            .map(|recipient| recipient.served)
+    }
+
+    /// The most ciphertext bytes one device may be served of this blob
+    pub fn served_cap(&self) -> i64 {
+        self.size.saturating_mul(E2EE_SERVED_FACTOR)
+    }
 }
+
+auto_derived!(
+    /// What a daily E2EE attachment counter counts
+    #[derive(Copy)]
+    pub enum E2eeDayScope {
+        /// Every E2EE attachment byte served (OD-R5-13); no user
+        Fleet,
+        /// Chunked bytes served of one sender's blobs
+        Sender,
+        /// Chunked bytes one recipient re-downloaded
+        Recipient,
+        /// One user's self-aborted chunked DM uploads
+        SelfAbort,
+    }
+);
+
+auto_derived!(
+    /// One scope's bytes for one UTC day
+    ///
+    /// Read and written only by `_id`. The Mongo driver stores `expires_at`
+    /// as a BSON date (the TTL index reads it) and never reads or writes
+    /// this struct with a typed call; the Reference driver stores it as is.
+    pub struct E2eeDayCounter {
+        /// `E2eeDayCounter::key`
+        #[serde(rename = "_id")]
+        pub id: String,
+        /// What is counted
+        pub scope: E2eeDayScope,
+        /// The user counted; absent on the fleet counter
+        #[serde(skip_serializing_if = "Option::is_none", default)]
+        pub user_id: Option<String>,
+        /// UTC day as `yyyymmdd`
+        pub day: i32,
+        /// Bytes counted that day
+        pub bytes: i64,
+        /// `SelfAbort` only: self-aborts that day, charged or free
+        #[serde(default)]
+        pub count: i64,
+        /// `Fleet` only: the half-cap alert was claimed
+        #[serde(default)]
+        pub half_alerted: bool,
+        /// `Fleet` only: the cap alert was claimed
+        #[serde(default)]
+        pub full_alerted: bool,
+        /// End of the day plus two days
+        pub expires_at: Timestamp,
+    }
+);
+
+impl E2eeDayCounter {
+    /// The id of a counter: `fleet:{day}`, or `s:` (sender), `r:`
+    /// (recipient) or `a:` (self-abort) followed by
+    /// `{len}:{user_id}:{day}`. The prefix keeps the scopes apart and the
+    /// length keeps two different (user, day) apart. The fleet counter has
+    /// no user; a missing user elsewhere is keyed as the empty id.
+    pub fn key(scope: &E2eeDayScope, user_id: Option<&str>, day: i32) -> String {
+        let prefix = match scope {
+            E2eeDayScope::Fleet => return format!("fleet:{day}"),
+            E2eeDayScope::Sender => "s",
+            E2eeDayScope::Recipient => "r",
+            E2eeDayScope::SelfAbort => "a",
+        };
+        let user_id = user_id.unwrap_or_default();
+        format!("{prefix}:{}:{user_id}:{day}", user_id.len())
+    }
+}
+
+auto_derived!(
+    /// Outcome of charging a chunked blob's bytes to one recipient device
+    pub enum E2eeServedCharge {
+        /// Charged; `served_before` is the device's total before this add
+        Charged { served_before: i64 },
+        /// The add would pass the cap; nothing changed
+        OverCap,
+        /// No such blob, not a declared recipient device, or a device that
+        /// released the blob; nothing changed
+        NotRecipient,
+    }
+);
 
 /// Maximum decoded ciphertext size of a key-backup blob (design §4.4). Fits
 /// a MongoDB document with comfortable headroom; S3 offload is the escape

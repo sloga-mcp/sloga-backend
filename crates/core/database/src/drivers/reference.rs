@@ -115,6 +115,9 @@ database_derived!(
         pub e2ee_blobs: Arc<Mutex<HashMap<String, E2EEBlob>>>,
         pub e2ee_backups: Arc<Mutex<HashMap<String, E2EEBackup>>>,
         pub e2ee_removed_devices: Arc<Mutex<HashMap<String, E2EERemovedDevice>>>,
+        /// Keyed by `E2eeDayCounter::key`; its own lock, never held with
+        /// another (no TTL here: the reference store keeps every day)
+        pub e2ee_day_counters: Arc<Mutex<HashMap<String, crate::E2eeDayCounter>>>,
         /// Keyed by `_id` (the direct message channel id); its own lock,
         /// never held with another
         pub e2ee_dm_marks: Arc<Mutex<HashMap<String, E2EEDmMark>>>,

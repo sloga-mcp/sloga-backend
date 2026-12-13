@@ -5145,6 +5145,463 @@ fn release_day_is_the_utc_day_across_midnight() {
     assert!(release_day(&Timestamp::now_utc()) >= 2026_01_01);
 }
 
+// ---------------------------------------------------------------------------
+// Self-aborts (Phase 4 slice 3): the uploader's own abort of a chunked
+// reservation, counted per (channel, user, day) and charged past the free
+// allowance its caller passes
+// ---------------------------------------------------------------------------
+
+async fn self_abort(db: &Database, id: &str, day: i32, free_aborts: i64) -> bool {
+    db.self_abort_chunked_protected_reservation(id, day, free_aborts)
+        .await
+        .unwrap()
+}
+
+async fn self_aborts_on(db: &Database, channel_id: &str, user_id: &str, day: i32) -> i64 {
+    db.fetch_protected_upload_self_aborts(channel_id, user_id, day)
+        .await
+        .unwrap()
+}
+
+/// `(used, reserved, version)` of a channel's storage document
+async fn storage_of(db: &Database, channel_id: &str) -> (i64, i64, i64) {
+    let storage = db.fetch_protected_storage(channel_id).await.unwrap();
+    (storage.used, storage.reserved, storage.version)
+}
+
+/// A counter without `self_aborts` (every one slice 2 wrote) reads 0, as a
+/// struct and through both drivers, and its first self-abort is a free one
+#[tokio::test]
+async fn self_aborts_absent_on_old_rows() {
+    database_test!(|db| async move {
+        let key = crate::ProtectedUploadRelease::key(CHANNEL, USER_A, DAY);
+        let counter = crate::ProtectedUploadRelease {
+            id: key.clone(),
+            channel_id: CHANNEL.to_string(),
+            user_id: USER_A.to_string(),
+            day: DAY,
+            bytes: 5,
+            self_aborts: 2,
+            expires_at: at_ms(0),
+        };
+        let mut value = serde_json::to_value(&counter).unwrap();
+        assert_eq!(value.get("self_aborts"), Some(&serde_json::json!(2)));
+        value.as_object_mut().unwrap().remove("self_aborts");
+        let read: crate::ProtectedUploadRelease = serde_json::from_value(value).unwrap();
+        assert_eq!(read.self_aborts, 0);
+        assert_eq!(read.bytes, 5);
+
+        // Nothing stored
+        assert_eq!(self_aborts_on(&db, CHANNEL, USER_A, DAY).await, 0);
+
+        // A counter only another release wrote: on Mongo it has no field
+        let old = reserve_chunked(&db, 100, later(7_200)).await;
+        assert!(db
+            .release_chunked_protected_reservation(
+                &old.id,
+                ProtectedBlobDeletedReason::Aborted,
+                DAY
+            )
+            .await
+            .unwrap());
+        #[cfg(feature = "mongodb")]
+        if let Database::MongoDb(mongo) = &db {
+            let row = mongo
+                .col::<bson::Document>("protected_upload_releases")
+                .find_one(doc! { "_id": &key })
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(row.get("self_aborts").is_none(), "{row}");
+        }
+        assert_eq!(self_aborts_on(&db, CHANNEL, USER_A, DAY).await, 0);
+        assert_eq!(released_on(&db, CHANNEL, USER_A, DAY).await, 100);
+
+        // Its first self-abort is free, the next one is charged
+        let mine = reserve_chunked(&db, 30, later(7_200)).await;
+        assert!(self_abort(&db, &mine.id, DAY, 1).await);
+        assert_eq!(self_aborts_on(&db, CHANNEL, USER_A, DAY).await, 1);
+        assert_eq!(released_on(&db, CHANNEL, USER_A, DAY).await, 100);
+        let again = reserve_chunked(&db, 7, later(7_200)).await;
+        assert!(self_abort(&db, &again.id, DAY, 1).await);
+        assert_eq!(self_aborts_on(&db, CHANNEL, USER_A, DAY).await, 2);
+        assert_eq!(released_on(&db, CHANNEL, USER_A, DAY).await, 107);
+
+        // A day that is not a yyyymmdd
+        for day in [0, 2026_00_01] {
+            let error = db
+                .fetch_protected_upload_self_aborts(CHANNEL, USER_A, day)
+                .await
+                .unwrap_err();
+            assert!(matches!(error.error_type, ErrorType::InvalidOperation));
+        }
+    });
+}
+
+/// The first `free_aborts` self-aborts of a (channel, user, day) charge
+/// nothing and every later one charges its row's size, into the same
+/// `bytes` the other releases add to
+#[tokio::test]
+async fn self_abort_free_then_charged() {
+    database_test!(|db| async move {
+        let until = later(7_200);
+
+        // One free a day
+        let mut charged = 0;
+        for (n, size) in [100_i64, 20, 3].into_iter().enumerate() {
+            let row = reserve_chunked(&db, size, until).await;
+            assert_eq!(reserved_bytes(&db, CHANNEL).await, size);
+            assert!(self_abort(&db, &row.id, DAY, 1).await);
+            let stored = state_of(&db, CHANNEL, &row.id).await;
+            assert_eq!(stored.state, ProtectedBlobState::Deleted);
+            assert_eq!(
+                stored.deleted_reason,
+                Some(ProtectedBlobDeletedReason::Aborted)
+            );
+            if n >= 1 {
+                charged += size;
+            }
+            assert_eq!(reserved_bytes(&db, CHANNEL).await, 0);
+            assert_eq!(
+                self_aborts_on(&db, CHANNEL, USER_A, DAY).await,
+                n as i64 + 1
+            );
+            assert_eq!(released_on(&db, CHANNEL, USER_A, DAY).await, charged, "{n}");
+        }
+        assert_eq!(charged, 23);
+
+        // The idle pass adds to the same bytes and is no self-abort
+        let t = at_ms(10_000);
+        let idle = reserve_chunked(&db, 1_000, t).await;
+        assert!(db
+            .mark_idle_protected_reservation(&idle.id, plus_ms(t, 1), DAY)
+            .await
+            .unwrap());
+        assert_eq!(released_on(&db, CHANNEL, USER_A, DAY).await, 1_023);
+        assert_eq!(self_aborts_on(&db, CHANNEL, USER_A, DAY).await, 3);
+
+        // Three free: another uploader has a counter of their own
+        let mut charged = 0;
+        for (n, size) in [1_i64, 2, 4, 8, 16].into_iter().enumerate() {
+            let row = chunked(CHANNEL, USER_B, size, until);
+            db.insert_protected_blob_reserved(&row, LOTS, 100)
+                .await
+                .unwrap();
+            assert!(self_abort(&db, &row.id, DAY, 3).await);
+            if n >= 3 {
+                charged += size;
+            }
+            assert_eq!(released_on(&db, CHANNEL, USER_B, DAY).await, charged, "{n}");
+        }
+        assert_eq!(charged, 24);
+        assert_eq!(self_aborts_on(&db, CHANNEL, USER_B, DAY).await, 5);
+
+        // None free: charged from the first, in another channel's counter
+        for (free_aborts, total) in [(0, 9), (-1, 18)] {
+            let row = chunked(OTHER_CHANNEL, USER_A, 9, until);
+            db.insert_protected_blob_reserved(&row, LOTS, 100)
+                .await
+                .unwrap();
+            assert!(self_abort(&db, &row.id, DAY, free_aborts).await);
+            assert_eq!(released_on(&db, OTHER_CHANNEL, USER_A, DAY).await, total);
+        }
+        assert_eq!(self_aborts_on(&db, OTHER_CHANNEL, USER_A, DAY).await, 2);
+
+        // The next day starts fresh
+        let tomorrow = reserve_chunked(&db, 50, until).await;
+        assert!(self_abort(&db, &tomorrow.id, NEXT_DAY, 1).await);
+        assert_eq!(self_aborts_on(&db, CHANNEL, USER_A, NEXT_DAY).await, 1);
+        assert_eq!(released_on(&db, CHANNEL, USER_A, NEXT_DAY).await, 0);
+        assert_eq!(self_aborts_on(&db, CHANNEL, USER_A, DAY).await, 3);
+        assert_eq!(released_on(&db, CHANNEL, USER_A, DAY).await, 1_023);
+
+        // The counter a free abort created: 2026-11-29 expires at
+        // 2026-12-02T00:00:00Z, and `bytes` is stored though nothing was
+        // charged
+        let key = crate::ProtectedUploadRelease::key(CHANNEL, USER_A, NEXT_DAY);
+        let expires_ms = 1_796_169_600_000_i64;
+        match &db {
+            Database::Reference(reference) => {
+                let counters = reference.protected_upload_releases.lock().await;
+                let counter = counters.get(&key).unwrap();
+                assert_eq!(counter.id, key);
+                assert_eq!(counter.channel_id, CHANNEL);
+                assert_eq!(counter.user_id, USER_A);
+                assert_eq!(counter.day, NEXT_DAY);
+                assert_eq!(counter.bytes, 0);
+                assert_eq!(counter.self_aborts, 1);
+                assert_eq!(millis(&counter.expires_at), expires_ms);
+            }
+            #[cfg(feature = "mongodb")]
+            Database::MongoDb(mongo) => {
+                let row = mongo
+                    .col::<bson::Document>("protected_upload_releases")
+                    .find_one(doc! { "_id": &key })
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(row.get_str("channel_id").unwrap(), CHANNEL);
+                assert_eq!(row.get_str("user_id").unwrap(), USER_A);
+                assert_eq!(row.get_i32("day").unwrap(), NEXT_DAY);
+                assert_eq!(row.get("bytes"), Some(&bson::Bson::Int64(0)));
+                assert_eq!(row.get("self_aborts"), Some(&bson::Bson::Int64(1)));
+                match row.get("expires_at") {
+                    Some(bson::Bson::DateTime(at)) => {
+                        assert_eq!(at.timestamp_millis(), expires_ms)
+                    }
+                    other => panic!("expires_at must be a BSON date for the TTL index: {other:?}"),
+                }
+            }
+        }
+    });
+}
+
+/// A self-abort takes the row's bytes out of `reserved` once (one version
+/// bump, `used` untouched); a second call, and every loser of a race over
+/// the one row, changes nothing and counts nothing
+#[tokio::test]
+async fn self_abort_releases_reserved_exactly_once() {
+    database_test!(|db| async move {
+        let until = later(7_200);
+        let first = reserve_chunked(&db, 50, until).await;
+        let second = reserve_chunked(&db, 70, until).await;
+        uploaded(&db, blob(CHANNEL, USER_A, DEVICE_1, 5)).await;
+        let (used, reserved_before, version) = storage_of(&db, CHANNEL).await;
+        assert_eq!((used, reserved_before), (5, 120));
+
+        assert!(self_abort(&db, &first.id, DAY, 1).await);
+        assert_eq!(storage_of(&db, CHANNEL).await, (5, 70, version + 1));
+
+        for free_aborts in [0, 1] {
+            assert!(!self_abort(&db, &first.id, DAY, free_aborts).await);
+        }
+        assert_eq!(storage_of(&db, CHANNEL).await, (5, 70, version + 1));
+        assert_eq!(self_aborts_on(&db, CHANNEL, USER_A, DAY).await, 1);
+        assert_eq!(released_on(&db, CHANNEL, USER_A, DAY).await, 0);
+
+        // Racing aborts of one row: one wins, and it is charged once
+        let results = futures::future::join_all(
+            (0..8).map(|_| db.self_abort_chunked_protected_reservation(&second.id, DAY, 0)),
+        )
+        .await;
+        let won = results
+            .into_iter()
+            .filter(|result| *result.as_ref().unwrap())
+            .count();
+        assert_eq!(won, 1);
+        assert_eq!(storage_of(&db, CHANNEL).await, (5, 0, version + 2));
+        assert_eq!(self_aborts_on(&db, CHANNEL, USER_A, DAY).await, 2);
+        assert_eq!(released_on(&db, CHANNEL, USER_A, DAY).await, 70);
+
+        // Nothing is left for the other releases
+        assert!(!db
+            .release_chunked_protected_reservation(
+                &second.id,
+                ProtectedBlobDeletedReason::Aborted,
+                DAY
+            )
+            .await
+            .unwrap());
+        assert_eq!(released_on(&db, CHANNEL, USER_A, DAY).await, 70);
+        assert_eq!(storage_of(&db, CHANNEL).await, (5, 0, version + 2));
+    });
+}
+
+/// Only a `Reserved`, chunked, unheld row is self-aborted: an uploaded, an
+/// attached, a held, a one-shot, a deleted and an unknown one are `false`
+/// with the row, the storage counters and the release counter untouched
+#[tokio::test]
+async fn self_abort_refuses_uploaded_attached_held_and_one_shot() {
+    database_test!(|db| async move {
+        let until = later(7_200);
+        let done = reserve_chunked(&db, 1, until).await;
+        db.mark_protected_blob_uploaded(&done.id).await.unwrap();
+        let sent = reserve_chunked(&db, 2, until).await;
+        db.mark_protected_blob_uploaded(&sent.id).await.unwrap();
+        db.claim_protected_blobs(
+            CHANNEL,
+            USER_A,
+            DEVICE_1,
+            "01MESSAGE1",
+            std::slice::from_ref(&sent.id),
+        )
+        .await
+        .unwrap();
+        let held = reserve_chunked(&db, 4, until).await;
+        set_held(&db, &held.id).await;
+        let one_shot = reserved(&db, blob(CHANNEL, USER_A, DEVICE_1, 8)).await;
+        let gone = reserve_chunked(&db, 16, until).await;
+        db.mark_protected_blob_deleted(&gone.id, ProtectedBlobDeletedReason::Orphan)
+            .await
+            .unwrap();
+
+        let before = storage_of(&db, CHANNEL).await;
+        assert_eq!((before.0, before.1), (3, 12));
+
+        for (id, state, reason) in [
+            (done.id.as_str(), ProtectedBlobState::Uploaded, None),
+            (sent.id.as_str(), ProtectedBlobState::Attached, None),
+            (held.id.as_str(), ProtectedBlobState::Reserved, None),
+            (one_shot.as_str(), ProtectedBlobState::Reserved, None),
+            (
+                gone.id.as_str(),
+                ProtectedBlobState::Deleted,
+                Some(ProtectedBlobDeletedReason::Orphan),
+            ),
+        ] {
+            for free_aborts in [0, 1] {
+                assert!(!self_abort(&db, id, DAY, free_aborts).await, "{id}");
+            }
+            let stored = state_of(&db, CHANNEL, id).await;
+            assert_eq!(stored.state, state, "{id}");
+            assert_eq!(stored.deleted_reason, reason, "{id}");
+        }
+        assert!(!self_abort(&db, "01NOSUCHBLOB00000000000000", DAY, 0).await);
+        assert!(state_of(&db, CHANNEL, &held.id).await.held);
+
+        assert_eq!(storage_of(&db, CHANNEL).await, before);
+        assert_eq!(self_aborts_on(&db, CHANNEL, USER_A, DAY).await, 0);
+        assert_eq!(released_on(&db, CHANNEL, USER_A, DAY).await, 0);
+
+        // No counter document was written by a refusal
+        let key = crate::ProtectedUploadRelease::key(CHANNEL, USER_A, DAY);
+        match &db {
+            Database::Reference(reference) => {
+                assert!(!reference
+                    .protected_upload_releases
+                    .lock()
+                    .await
+                    .contains_key(&key));
+            }
+            #[cfg(feature = "mongodb")]
+            Database::MongoDb(mongo) => {
+                let row = mongo
+                    .col::<bson::Document>("protected_upload_releases")
+                    .find_one(doc! { "_id": &key })
+                    .await
+                    .unwrap();
+                assert!(row.is_none(), "{row:?}");
+            }
+        }
+
+        // A day that is not a yyyymmdd: refused before anything is read
+        let live = reserve_chunked(&db, 32, until).await;
+        for day in [0, 2026_00_01] {
+            let error = db
+                .self_abort_chunked_protected_reservation(&live.id, day, 1)
+                .await
+                .unwrap_err();
+            assert!(matches!(error.error_type, ErrorType::InvalidOperation));
+            assert_eq!(
+                state_of(&db, CHANNEL, &live.id).await.state,
+                ProtectedBlobState::Reserved
+            );
+        }
+        assert_eq!(reserved_bytes(&db, CHANNEL).await, 44);
+        assert!(self_abort(&db, &live.id, DAY, 1).await);
+        assert_eq!(reserved_bytes(&db, CHANNEL).await, 12);
+    });
+}
+
+/// Racing self-aborts of distinct reservations of one member: every one is
+/// counted, and exactly those past the free allowance are charged
+#[tokio::test]
+async fn self_abort_count_is_exact_under_races() {
+    database_test!(|db| async move {
+        const RACERS: usize = 8;
+        let until = later(7_200);
+
+        // Equal sizes, three free: five are charged
+        let rows: Vec<ProtectedChannelBlob> = (0..RACERS)
+            .map(|_| chunked(CHANNEL, USER_A, 7, until))
+            .collect();
+        for row in &rows {
+            db.insert_protected_blob_reserved(row, LOTS, 100)
+                .await
+                .unwrap();
+        }
+        assert_eq!(reserved_bytes(&db, CHANNEL).await, 56);
+        let results = futures::future::join_all(
+            rows.iter()
+                .map(|row| db.self_abort_chunked_protected_reservation(&row.id, DAY, 3)),
+        )
+        .await;
+        assert!(results.into_iter().all(|result| result.unwrap()));
+        assert_eq!(self_aborts_on(&db, CHANNEL, USER_A, DAY).await, 8);
+        assert_eq!(released_on(&db, CHANNEL, USER_A, DAY).await, 35);
+        assert_eq!(reserved_bytes(&db, CHANNEL).await, 0);
+
+        // Sizes that are distinct powers of two, one free: whichever abort
+        // came first, the bytes left uncharged are exactly one row's
+        let rows: Vec<ProtectedChannelBlob> = (0..RACERS)
+            .map(|n| chunked(OTHER_CHANNEL, USER_B, 1_i64 << n, until))
+            .collect();
+        for row in &rows {
+            db.insert_protected_blob_reserved(row, LOTS, 100)
+                .await
+                .unwrap();
+        }
+        let total: i64 = rows.iter().map(|row| row.size).sum();
+        assert_eq!(total, 255);
+        let results = futures::future::join_all(
+            rows.iter()
+                .map(|row| db.self_abort_chunked_protected_reservation(&row.id, DAY, 1)),
+        )
+        .await;
+        assert!(results.into_iter().all(|result| result.unwrap()));
+        assert_eq!(self_aborts_on(&db, OTHER_CHANNEL, USER_B, DAY).await, 8);
+        let free = total - released_on(&db, OTHER_CHANNEL, USER_B, DAY).await;
+        assert_eq!(free.count_ones(), 1, "{free}");
+        assert!((1..=128).contains(&free), "{free}");
+        assert_eq!(reserved_bytes(&db, OTHER_CHANNEL).await, 0);
+        for row in &rows {
+            let stored = state_of(&db, OTHER_CHANNEL, &row.id).await;
+            assert_eq!(stored.state, ProtectedBlobState::Deleted);
+            assert_eq!(
+                stored.deleted_reason,
+                Some(ProtectedBlobDeletedReason::Aborted)
+            );
+        }
+
+        // Against the other release of the same member, which adds to the
+        // same counter document: no add is lost on either field
+        let mine: Vec<ProtectedChannelBlob> = (0..4)
+            .map(|_| chunked(THIRD_CHANNEL, USER_A, 10, until))
+            .collect();
+        let reaped: Vec<ProtectedChannelBlob> = (0..4)
+            .map(|_| chunked(THIRD_CHANNEL, USER_A, 100, until))
+            .collect();
+        for row in mine.iter().chain(&reaped) {
+            db.insert_protected_blob_reserved(row, LOTS, 100)
+                .await
+                .unwrap();
+        }
+        let (aborts, releases) = futures::future::join(
+            futures::future::join_all(
+                mine.iter()
+                    .map(|row| db.self_abort_chunked_protected_reservation(&row.id, DAY, 0)),
+            ),
+            futures::future::join_all(reaped.iter().map(|row| {
+                db.release_chunked_protected_reservation(
+                    &row.id,
+                    ProtectedBlobDeletedReason::Orphan,
+                    DAY,
+                )
+            })),
+        )
+        .await;
+        assert!(aborts.into_iter().all(|result| result.unwrap()));
+        assert!(releases.into_iter().all(|result| result.unwrap()));
+        assert_eq!(self_aborts_on(&db, THIRD_CHANNEL, USER_A, DAY).await, 4);
+        assert_eq!(released_on(&db, THIRD_CHANNEL, USER_A, DAY).await, 440);
+        assert_eq!(reserved_bytes(&db, THIRD_CHANNEL).await, 0);
+
+        // The first counter was not touched by the later races
+        assert_eq!(self_aborts_on(&db, CHANNEL, USER_A, DAY).await, 8);
+        assert_eq!(released_on(&db, CHANNEL, USER_A, DAY).await, 35);
+    });
+}
+
 /// Mongo explain: the idle listing, first page and later ones, is served in
 /// order by the partial chunked reservation index alone: no collection scan,
 /// no other index and no blocking sort

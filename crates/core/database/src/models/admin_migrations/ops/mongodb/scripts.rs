@@ -26,7 +26,7 @@ struct MigrationInfo {
     revision: i32,
 }
 
-pub const LATEST_REVISION: i32 = 88; // MUST BE +1 to last migration
+pub const LATEST_REVISION: i32 = 89; // MUST BE +1 to last migration
 
 pub async fn migrate_database(db: &MongoDb) {
     let migrations = db.col::<Document>("migrations");
@@ -3420,6 +3420,41 @@ pub async fn run_migrations(db: &MongoDb, revision: i32) -> i32 {
             .expect("Failed to create upload session indexes.");
     }
 
+    // E2EE attachments phase 4 slice 3 (ack and retention) = 88/89, after
+    // slice 2's 87/88. The number lives in this guard, LATEST_REVISION, the
+    // latest-revision pin, the 88 count in the guard-count pin of
+    // `afk_backfill_tests` and the `revision_89_*` test in `tests`.
+    if revision <= 88 {
+        info!("Running migration [revision 88 / 13-12-2026]: Create e2ee_day_counters with its TTL index, the chunked expiry and uploader indexes on e2ee_blobs and the expiry and protected state indexes on upload_sessions (phase 4 slice 3)");
+
+        // One collection and indexes only: no existing document changes and
+        // no backfill. The counters are written by upserts, which would
+        // create the collection without its TTL index, so it is created up
+        // front; an earlier run may have created it, so only
+        // NamespaceExists is tolerated. The indexes come from the helper
+        // init.rs also calls; a re-run is a no-op, and an index with the
+        // same name or key under another spec fails createIndexes and
+        // panics, so the revision is not advanced without them.
+        if let Err(error) = db
+            .db()
+            .create_collection(E2EE_DAY_COUNTERS_COLLECTION)
+            .await
+        {
+            // 48 = NamespaceExists.
+            let exists = matches!(
+                *error.kind,
+                crate::mongodb::error::ErrorKind::Command(ref command) if command.code == 48
+            );
+            if !exists {
+                panic!("Failed to create {E2EE_DAY_COUNTERS_COLLECTION} collection: {error}");
+            }
+        }
+
+        create_e2ee_retention_indexes(&db.db())
+            .await
+            .expect("Failed to create the e2ee retention indexes.");
+    }
+
     // Reminder to update LATEST_REVISION when adding new migrations.
     LATEST_REVISION.max(revision)
 }
@@ -3464,6 +3499,9 @@ pub const PROTECTED_BLOB_COLLECTIONS: [&str; 3] = [
 
 /// The daily release counters of chunked protected uploads (revision 87)
 pub const PROTECTED_UPLOAD_RELEASES_COLLECTION: &str = "protected_upload_releases";
+
+/// The daily E2EE attachment counters (revision 88)
+pub const E2EE_DAY_COUNTERS_COLLECTION: &str = "e2ee_day_counters";
 
 /// Revision 76: the Prot indexes, shared by the migration and `init.rs` (same shape as
 /// create_payment_indexes). Re-running is a no-op.
@@ -3957,6 +3995,90 @@ pub async fn create_upload_session_indexes(
                     "path": 1_i32
                 },
                 "name": "upload_sessions_path"
+            }
+        ]
+    })
+    .await?;
+
+    Ok(())
+}
+
+/// Revision 88: the indexes of phase 4 slice 3, shared by the migration and `init.rs`. Re-running
+/// is a no-op.
+///
+/// `e2ee_day_counters`: each document is one scope's bytes for one UTC day, keyed by
+/// `E2eeDayCounter::key` and read and written only by that id. The TTL index removes a day once
+/// its `expires_at` (the end of the day plus two days) has passed, which MongoDB only does for a
+/// BSON date.
+///
+/// `e2ee_blobs`: the chunked expiry index serves `fetch_expired_chunked_e2ee_blobs` (the sweep by
+/// `expires_at`, then `_id`), the uploader index `sum_unacked_chunked_e2ee_blob_bytes`. Both are
+/// partial on `chunked: true`, so one-shot blobs stay out of them.
+///
+/// `upload_sessions`: the expiry index and the state index over protected-channel sessions serve
+/// the two arms of `fetch_reapable_upload_sessions`.
+pub async fn create_e2ee_retention_indexes(
+    db: &crate::mongodb::Database,
+) -> Result<(), crate::mongodb::error::Error> {
+    db.run_command(doc! {
+        "createIndexes": E2EE_DAY_COUNTERS_COLLECTION,
+        "indexes": [
+            {
+                "key": {
+                    "expires_at": 1_i32
+                },
+                "name": "e2ee_day_counters_expires",
+                "expireAfterSeconds": 0_i32
+            }
+        ]
+    })
+    .await?;
+
+    db.run_command(doc! {
+        "createIndexes": "e2ee_blobs",
+        "indexes": [
+            {
+                "key": {
+                    "expires_at": 1_i32,
+                    "_id": 1_i32
+                },
+                "name": "e2ee_blobs_chunked_expires_at",
+                "partialFilterExpression": {
+                    "chunked": true
+                }
+            },
+            {
+                "key": {
+                    "uploader_user_id": 1_i32
+                },
+                "name": "e2ee_blobs_chunked_uploader",
+                "partialFilterExpression": {
+                    "chunked": true
+                }
+            }
+        ]
+    })
+    .await?;
+
+    db.run_command(doc! {
+        "createIndexes": "upload_sessions",
+        "indexes": [
+            {
+                "key": {
+                    "expires_at": 1_i32
+                },
+                "name": "upload_sessions_expires_at"
+            },
+            {
+                "key": {
+                    "state": 1_i32
+                },
+                "name": "upload_sessions_protected_state",
+                "partialFilterExpression": {
+                    "kind.ProtectedChannel": {
+                        "$exists": true
+                    }
+                }
             }
         ]
     })
@@ -4581,8 +4703,8 @@ mod afk_backfill_tests {
     #[test]
     fn latest_revision_is_pinned() {
         assert_eq!(
-            LATEST_REVISION, 88,
-            "the AFK backfill is revision 72, the ViewAuditLog backfill 73, the payments collections 74, protected channels 75, the Prot collections 76, E2EE removal tombstones 77, protected channels S2 78, the Prot tanks (S5b) 79, protected channels S4 80, the Prot store (S6) 81, passkeys 82, protected channels S3 83, message_expiries 84, e2ee_dm_marks 85, guest accounts 86, phase 4 slice 2 chunked uploads 87"
+            LATEST_REVISION, 89,
+            "the AFK backfill is revision 72, the ViewAuditLog backfill 73, the payments collections 74, protected channels 75, the Prot collections 76, E2EE removal tombstones 77, protected channels S2 78, the Prot tanks (S5b) 79, protected channels S4 80, the Prot store (S6) 81, passkeys 82, protected channels S3 83, message_expiries 84, e2ee_dm_marks 85, guest accounts 86, phase 4 slice 2 chunked uploads 87, phase 4 slice 3 ack and retention 88"
         );
     }
 
@@ -4636,11 +4758,12 @@ mod afk_backfill_tests {
     /// The AFK backfill was the last migration when it landed; so were
     /// revision 81 (the Prot store, S6), the passkeys block (82),
     /// protected channels S3 (83), message_expiries (84),
-    /// e2ee_dm_marks (85) and guest accounts (86), and phase 4 slice 2
-    /// chunked uploads (87) now is. The 72 to 87 guards are pinned to
-    /// exactly one block each, and the last guard to `LATEST_REVISION - 1`.
+    /// e2ee_dm_marks (85), guest accounts (86) and phase 4 slice 2 chunked
+    /// uploads (87), and phase 4 slice 3 ack and retention (88) now is. The
+    /// 72 to 88 guards are pinned to exactly one block each, and the last
+    /// guard to `LATEST_REVISION - 1`.
     #[test]
-    fn backfill_is_guarded_by_revision_72_and_revision_87_is_the_last_migration() {
+    fn backfill_is_guarded_by_revision_72_and_revision_88_is_the_last_migration() {
         let guards: Vec<i32> = shipping()
             .match_indices("if revision <= ")
             .map(|(at, needle)| {
@@ -4730,6 +4853,11 @@ mod afk_backfill_tests {
             guards.iter().filter(|guard| **guard == 87).count(),
             1,
             "exactly one `if revision <= 87` block"
+        );
+        assert_eq!(
+            guards.iter().filter(|guard| **guard == 88).count(),
+            1,
+            "exactly one `if revision <= 88` block"
         );
         assert_eq!(
             guards.iter().max(),
@@ -8466,9 +8594,11 @@ mod tests {
 
     /// The revision 88 schema (the `<= 87` block): `protected_upload_releases`
     /// carrying exactly `_id_` and the TTL index, `upload_sessions` exactly
-    /// `_id_` and the path index, and the chunked reservation index among the
-    /// blob indexes (all of which `assert_has_the_s3_schema` pins). Spelled
-    /// out here so a drift in a shared spec fails.
+    /// `_id_`, the path index and the two indexes the `<= 88` block adds
+    /// (every caller migrates to LATEST_REVISION or builds a fresh
+    /// database), and the chunked reservation index among the blob indexes
+    /// (all of which `assert_has_the_s3_schema` pins). Spelled out here so a
+    /// drift in a shared spec fails.
     async fn assert_has_the_revision_88_schema(mongo: &crate::MongoDb) {
         let collections = collection_names(mongo).await;
         assert!(
@@ -8503,7 +8633,17 @@ mod tests {
             index_specs(mongo, "upload_sessions").await,
             vec![
                 spec("_id_", &["_id"], doc! {}),
+                spec("upload_sessions_expires_at", &["expires_at"], doc! {}),
                 spec("upload_sessions_path", &["path"], doc! {}),
+                spec(
+                    "upload_sessions_protected_state",
+                    &["state"],
+                    doc! {
+                        "partialFilterExpression": {
+                            "kind.ProtectedChannel": { "$exists": true }
+                        }
+                    }
+                ),
             ],
             "upload_sessions indexes"
         );
@@ -8514,6 +8654,217 @@ mod tests {
         );
         let blobs = index_specs(mongo, "protected_channel_blobs").await;
         assert!(blobs.contains(&chunked), "{blobs:?}");
+    }
+
+    /// The revision 89 schema (the `<= 88` block): `e2ee_day_counters`
+    /// carrying exactly `_id_` and the TTL index, `e2ee_blobs` exactly
+    /// `_id_` and the two indexes partial on `chunked: true`, and
+    /// `upload_sessions` the expiry index and the state index partial on
+    /// the protected-channel kind beside the path index of the `<= 87`
+    /// block. Spelled out here so a drift in the shared spec fails.
+    async fn assert_has_the_revision_89_schema(mongo: &crate::MongoDb) {
+        let collections = collection_names(mongo).await;
+        assert!(
+            collections
+                .iter()
+                .any(|collection| collection == "e2ee_day_counters"),
+            "e2ee_day_counters missing from {collections:?}"
+        );
+
+        let spec = |name: &str, key: &[&str], options: Document| -> IndexSpec {
+            (
+                name.to_string(),
+                key.iter()
+                    .map(|field| (field.to_string(), Bson::Int32(1)))
+                    .collect(),
+                options,
+            )
+        };
+        assert_eq!(
+            index_specs(mongo, "e2ee_day_counters").await,
+            vec![
+                spec("_id_", &["_id"], doc! {}),
+                spec(
+                    "e2ee_day_counters_expires",
+                    &["expires_at"],
+                    doc! { "expireAfterSeconds": 0_i32 }
+                ),
+            ],
+            "e2ee_day_counters indexes"
+        );
+        assert_eq!(
+            index_specs(mongo, "e2ee_blobs").await,
+            vec![
+                spec("_id_", &["_id"], doc! {}),
+                spec(
+                    "e2ee_blobs_chunked_expires_at",
+                    &["expires_at", "_id"],
+                    doc! { "partialFilterExpression": { "chunked": true } }
+                ),
+                spec(
+                    "e2ee_blobs_chunked_uploader",
+                    &["uploader_user_id"],
+                    doc! { "partialFilterExpression": { "chunked": true } }
+                ),
+            ],
+            "e2ee_blobs indexes"
+        );
+        assert_eq!(
+            index_specs(mongo, "upload_sessions").await,
+            vec![
+                spec("_id_", &["_id"], doc! {}),
+                spec("upload_sessions_expires_at", &["expires_at"], doc! {}),
+                spec("upload_sessions_path", &["path"], doc! {}),
+                spec(
+                    "upload_sessions_protected_state",
+                    &["state"],
+                    doc! {
+                        "partialFilterExpression": {
+                            "kind.ProtectedChannel": { "$exists": true }
+                        }
+                    }
+                ),
+            ],
+            "upload_sessions indexes"
+        );
+    }
+
+    /// Revision 89 (the `<= 88` block) on a database stored at 88 creates
+    /// the day counters' collection and TTL index, the two chunked indexes
+    /// on e2ee_blobs and the two reaper indexes on upload_sessions (beside
+    /// the path index, which the helper of the `<= 87` block builds here as
+    /// init.rs or that block did on a real database), and returns
+    /// LATEST_REVISION. A second run (the stored revision unadvanced after a
+    /// crash) is a no-op over them and their rows; from 87 the two blocks
+    /// agree on the upload_sessions indexes; and a database at
+    /// LATEST_REVISION does not run the block: dropped indexes stay gone.
+    #[tokio::test]
+    async fn revision_89_indexes_and_ttl() {
+        // Named by hand for the same 63-character reason as above.
+        let db = crate::DatabaseInfo::Test("migration_rev89_retention".to_string())
+            .connect()
+            .await
+            .expect("Database connection failed.");
+        db.drop_database().await;
+        let guard = crate::test_teardown::TestDatabaseGuard::arm(&db).await;
+
+        {
+            #[allow(irrefutable_let_patterns)]
+            let Database::MongoDb(mongo) = db.clone() else {
+                // The migration scripts are MongoDB-only.
+                db.drop_database().await;
+                guard.disarm();
+                return;
+            };
+
+            // A database at 88 already carries the path index.
+            super::create_upload_session_indexes(&mongo.db())
+                .await
+                .expect("the path index");
+
+            assert_eq!(
+                super::run_migrations(&mongo, 88).await,
+                super::LATEST_REVISION
+            );
+            assert_has_the_revision_89_schema(&mongo).await;
+
+            // Expires in 2100, so the TTL monitor leaves it alone.
+            let counters = mongo.col::<Document>("e2ee_day_counters");
+            counters
+                .insert_one(doc! {
+                    "_id": "fleet:20261213",
+                    "scope": "Fleet",
+                    "day": 20261213_i32,
+                    "bytes": 1_i64,
+                    "expires_at": crate::mongodb::bson::DateTime::from_millis(4_102_444_800_000)
+                })
+                .await
+                .expect("a counter row");
+            let blobs = mongo.col::<Document>("e2ee_blobs");
+            blobs
+                .insert_many(vec![
+                    doc! { "_id": "B1", "uploader_user_id": "U1", "size": 1_i64 },
+                    doc! {
+                        "_id": "B2",
+                        "uploader_user_id": "U1",
+                        "size": 2_i64,
+                        "chunked": true,
+                        "expires_at": 4_102_444_800_000_i64
+                    },
+                ])
+                .await
+                .expect("two blob rows");
+            let sessions = mongo.col::<Document>("upload_sessions");
+            sessions
+                .insert_one(doc! { "_id": "S1", "path": "e2ee_chunked/S1" })
+                .await
+                .expect("a session row");
+
+            // Re-running over populated collections changes nothing.
+            assert_eq!(
+                super::run_migrations(&mongo, 88).await,
+                super::LATEST_REVISION,
+                "a re-run"
+            );
+            assert_has_the_revision_89_schema(&mongo).await;
+            assert_eq!(counters.count_documents(doc! {}).await.expect("count"), 1);
+            assert_eq!(blobs.count_documents(doc! {}).await.expect("count"), 2);
+            assert_eq!(sessions.count_documents(doc! {}).await.expect("count"), 1);
+
+            // From 87, block 87 and this block build one set of indexes.
+            assert_eq!(
+                super::run_migrations(&mongo, 87).await,
+                super::LATEST_REVISION
+            );
+            assert_has_the_revision_88_schema(&mongo).await;
+            assert_has_the_revision_89_schema(&mongo).await;
+
+            // At LATEST_REVISION the block does not run.
+            let dropped = [
+                ("e2ee_day_counters", "e2ee_day_counters_expires"),
+                ("e2ee_blobs", "e2ee_blobs_chunked_expires_at"),
+                ("e2ee_blobs", "e2ee_blobs_chunked_uploader"),
+                ("upload_sessions", "upload_sessions_expires_at"),
+                ("upload_sessions", "upload_sessions_protected_state"),
+            ];
+            for (collection, index) in dropped {
+                mongo
+                    .db()
+                    .run_command(doc! { "dropIndexes": collection, "index": index })
+                    .await
+                    .expect("drop an index");
+            }
+            assert_eq!(
+                super::run_migrations(&mongo, super::LATEST_REVISION).await,
+                super::LATEST_REVISION
+            );
+            for (collection, index) in dropped {
+                assert!(
+                    !index_specs(&mongo, collection)
+                        .await
+                        .iter()
+                        .any(|(name, _, _)| name == index),
+                    "{collection} {index}"
+                );
+            }
+        }
+
+        db.drop_database().await;
+        guard.disarm();
+    }
+
+    /// Fresh databases skip the migrations, so init.rs must build the
+    /// revision 89 schema too: the day counters' collection and the shared
+    /// index helper.
+    #[test]
+    fn init_builds_the_revision_89_schema() {
+        let init = include_str!("init.rs");
+        for needle in [
+            "E2EE_DAY_COUNTERS_COLLECTION",
+            "create_e2ee_retention_indexes(&db)",
+        ] {
+            assert!(init.contains(needle), "init.rs must contain {needle}");
+        }
     }
 
     /// Revision 88 (the `<= 87` block) on a database stored at 87 creates
@@ -8666,6 +9017,7 @@ mod tests {
 
             super::super::init::create_database(&mongo).await;
             assert_has_the_revision_88_schema(&mongo).await;
+            assert_has_the_revision_89_schema(&mongo).await;
             assert_has_the_s3_schema(&mongo).await;
         }
 

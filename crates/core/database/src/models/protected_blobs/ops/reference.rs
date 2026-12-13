@@ -20,8 +20,9 @@ use super::{
     check_egress, check_quota, check_reservable, check_share_pct, claim_ids, egress_fits,
     egress_fits_after, extends_past_now, is_chunked_reservation, is_claimable, is_corrupt,
     is_extendable_at, is_idle_at, live_totals, log_recount_healed, recount_window, release_charges,
-    release_expires_at, releases, single_delete_verdict, timestamp_millis, uploader_list,
-    AbstractProtectedChannelBlobs, ProtectedRecount, Release, UploaderSum, RECOUNT_ATTEMPTS,
+    release_expires_at, releases, self_abort_charge, single_delete_verdict, timestamp_millis,
+    uploader_list, AbstractProtectedChannelBlobs, ProtectedRecount, Release, UploaderSum,
+    RECOUNT_ATTEMPTS,
 };
 
 /// Release the live chunked reservations matching `select` (on top of
@@ -72,6 +73,7 @@ fn release_chunked_locked(
                 user_id,
                 day,
                 bytes: 0,
+                self_aborts: 0,
                 expires_at,
             });
         counter.bytes = counter.bytes.saturating_add(bytes);
@@ -775,6 +777,47 @@ impl AbstractProtectedChannelBlobs for ReferenceDb {
         Ok(moved == 1)
     }
 
+    async fn self_abort_chunked_protected_reservation(
+        &self,
+        id: &str,
+        day: i32,
+        free_aborts: i64,
+    ) -> Result<bool> {
+        let expires_at = release_expires_at(day)?;
+        let mut blobs = self.protected_channel_blobs.lock().await;
+        let mut storage = self.protected_channel_storage.lock().await;
+        let mut counters = self.protected_upload_releases.lock().await;
+        let row = match blobs.get(id) {
+            Some(blob) if is_chunked_reservation(blob) => blob.clone(),
+            _ => return Ok(false),
+        };
+        mark_deleted_locked(
+            &mut blobs,
+            &mut storage,
+            |blob| blob.id == id,
+            &[ProtectedBlobState::Reserved],
+            &ProtectedBlobDeletedReason::Aborted,
+        );
+
+        let key = ProtectedUploadRelease::key(&row.channel_id, &row.uploader_user_id, day);
+        let counter = counters
+            .entry(key.clone())
+            .or_insert_with(|| ProtectedUploadRelease {
+                id: key,
+                channel_id: row.channel_id.clone(),
+                user_id: row.uploader_user_id.clone(),
+                day,
+                bytes: 0,
+                self_aborts: 0,
+                expires_at,
+            });
+        // Charged on the count before this abort
+        let charge = self_abort_charge(counter.self_aborts, free_aborts, row.size);
+        counter.bytes = counter.bytes.saturating_add(charge);
+        counter.self_aborts = counter.self_aborts.saturating_add(1);
+        Ok(true)
+    }
+
     async fn release_chunked_protected_reservations_for_channel(
         &self,
         channel_id: &str,
@@ -848,5 +891,18 @@ impl AbstractProtectedChannelBlobs for ReferenceDb {
         Ok(counters
             .get(&ProtectedUploadRelease::key(channel_id, user_id, day))
             .map_or(0, |counter| counter.bytes))
+    }
+
+    async fn fetch_protected_upload_self_aborts(
+        &self,
+        channel_id: &str,
+        user_id: &str,
+        day: i32,
+    ) -> Result<i64> {
+        release_expires_at(day)?;
+        let counters = self.protected_upload_releases.lock().await;
+        Ok(counters
+            .get(&ProtectedUploadRelease::key(channel_id, user_id, day))
+            .map_or(0, |counter| counter.self_aborts))
     }
 }

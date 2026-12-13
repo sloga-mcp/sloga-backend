@@ -97,6 +97,23 @@ pub trait AbstractUploadSessions: Sync + Send {
     /// branches on state to resolve each.
     async fn fetch_expired_upload_sessions(&self, before: Timestamp) -> Result<Vec<UploadSession>>;
 
+    /// `(id, total_size)` of every open (`Pending`/`Completing`) session of
+    /// kind `E2ee` a user holds, ascending by id — the open-session half of
+    /// the DM storage budget. Expiry is not a condition: a session holds
+    /// its bytes until it is reaped. A row that does not decode is an
+    /// error, never a smaller list.
+    async fn fetch_open_e2ee_session_sizes_for_user(
+        &self,
+        uploader_id: &str,
+    ) -> Result<Vec<(String, i64)>>;
+
+    /// What the reaper visits: every session whose `expires_at` is before
+    /// `now` (any kind, any state), plus every live `ProtectedChannel`
+    /// session that is `Pending` or `Completing` (its reserved row can be
+    /// released before the session expires). A live session of another
+    /// kind, or a live terminal one, is not listed.
+    async fn fetch_reapable_upload_sessions(&self, now: Timestamp) -> Result<Vec<UploadSession>>;
+
     /// Remove a session row.
     async fn delete_upload_session(&self, id: &str) -> Result<()>;
 }
@@ -365,6 +382,7 @@ mod tests {
                 user_id: "01BOB0000000000000000000000".to_string(),
                 device_id: "00000000000000000000000000000002".to_string(),
                 fetched: false,
+                served: 0,
             }],
         }
     }
@@ -720,6 +738,224 @@ mod tests {
                     .map(|row| row.state),
                 Some(UploadSessionState::Aborted)
             );
+        });
+    }
+
+    // -----------------------------------------------------------------------
+    // Phase 4 slice 3: budget and reaper listings
+    // -----------------------------------------------------------------------
+
+    /// A protected kind with its own blob, so every session has its own path
+    fn protected_kind_for(blob: u32) -> UploadSessionKind {
+        UploadSessionKind::ProtectedChannel {
+            channel_id: CHANNEL.to_string(),
+            server_id: "01PROTSERVER0000000000000A".to_string(),
+            blob_id: format!("01PROTBLOB{blob:016}"),
+            sender_device_id: DEVICE.to_string(),
+        }
+    }
+
+    /// A session of `kind` (`None` is the plaintext kind) stored in `state`
+    /// with the given size and expiry
+    fn staged(
+        uploader_id: &str,
+        kind: Option<UploadSessionKind>,
+        state: UploadSessionState,
+        total_size: i64,
+        expires_at: Timestamp,
+    ) -> UploadSession {
+        let mut row = match kind {
+            Some(kind) => e2ee_session(uploader_id, kind),
+            None => session(uploader_id),
+        };
+        row.state = state;
+        row.total_size = total_size;
+        row.expires_at = expires_at;
+        row
+    }
+
+    /// Only the caller's `E2ee` sessions that are `Pending` or `Completing`
+    /// are listed, each with its own size; expiry does not take one off
+    #[tokio::test]
+    async fn open_e2ee_sizes_list_pending_and_completing_only() {
+        database_test!(|db| async move {
+            use UploadSessionState::{Aborted, Completed, Completing, Pending};
+
+            let user = "01USER000000000000000000000";
+            let other = "01OTHER00000000000000000000";
+            let now = Timestamp::UNIX_EPOCH + Duration::days(20_000);
+            let past = now - Duration::hours(1);
+            let future = now + Duration::hours(1);
+
+            let pending = staged(user, Some(e2ee_kind()), Pending, 100, future);
+            let completing = staged(user, Some(e2ee_kind()), Completing, 250, future);
+            let overdue = staged(user, Some(e2ee_kind()), Pending, 7, past);
+            let theirs = staged(other, Some(e2ee_kind()), Pending, 64_000, future);
+            let unlisted = [
+                staged(user, Some(e2ee_kind()), Aborted, 1_000, future),
+                staged(user, Some(e2ee_kind()), Completed, 2_000, future),
+                staged(user, None, Pending, 4_000, future),
+                staged(user, None, Completing, 8_000, future),
+                staged(user, Some(protected_kind_for(1)), Pending, 16_000, future),
+                staged(user, Some(protected_kind_for(2)), Completing, 32_000, future),
+            ];
+            for row in [&pending, &completing, &overdue, &theirs] {
+                db.insert_upload_session(row).await.unwrap();
+            }
+            for row in &unlisted {
+                db.insert_upload_session(row).await.unwrap();
+            }
+            // A row from before `kind` existed is a plaintext session
+            put_without_kind(&db, &staged(user, None, Pending, 128_000, future)).await;
+
+            let mut expected: Vec<(String, i64)> = vec![
+                (pending.id.clone(), 100),
+                (completing.id.clone(), 250),
+                (overdue.id.clone(), 7),
+            ];
+            expected.sort();
+            assert_eq!(
+                db.fetch_open_e2ee_session_sizes_for_user(user)
+                    .await
+                    .unwrap(),
+                expected
+            );
+            assert_eq!(
+                db.fetch_open_e2ee_session_sizes_for_user(other)
+                    .await
+                    .unwrap(),
+                vec![(theirs.id.clone(), 64_000_i64)]
+            );
+            assert!(db
+                .fetch_open_e2ee_session_sizes_for_user("01NOBODY0000000000000000000")
+                .await
+                .unwrap()
+                .is_empty());
+
+            // A session leaves the list when the real writes make it terminal
+            assert!(db.set_upload_session_aborted(&overdue.id).await.unwrap());
+            db.set_upload_session_completed(&completing.id, &completing.id)
+                .await
+                .unwrap();
+            assert_eq!(
+                db.fetch_open_e2ee_session_sizes_for_user(user)
+                    .await
+                    .unwrap(),
+                vec![(pending.id.clone(), 100_i64)]
+            );
+
+            // And joins it at the Pending -> Completing flip, still once
+            db.begin_upload_session_complete(&pending.id, "composite")
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                db.fetch_open_e2ee_session_sizes_for_user(user)
+                    .await
+                    .unwrap(),
+                vec![(pending.id.clone(), 100_i64)]
+            );
+        });
+    }
+
+    /// The reaper's listing: everything expired, plus a live protected
+    /// session that is still open. Nothing else that is live.
+    #[tokio::test]
+    async fn reapable_listing_is_expired_or_live_protected() {
+        database_test!(|db| async move {
+            use UploadSessionState::{Aborted, Completed, Completing, Pending};
+
+            let user = "01USER000000000000000000000";
+            let now = Timestamp::UNIX_EPOCH + Duration::days(20_000);
+            let past = now - Duration::hours(1);
+            let future = now + Duration::hours(1);
+
+            let dm = || Some(e2ee_kind());
+            let pc = |blob: u32| Some(protected_kind_for(blob));
+
+            // (label, row, listed at `now`)
+            let cases = vec![
+                ("expired plaintext pending", staged(user, None, Pending, 100, past), true),
+                ("expired plaintext completed", staged(user, None, Completed, 100, past), true),
+                ("expired dm pending", staged(user, dm(), Pending, 100, past), true),
+                ("expired dm completing", staged(user, dm(), Completing, 100, past), true),
+                ("expired dm aborted", staged(user, dm(), Aborted, 100, past), true),
+                ("expired protected pending", staged(user, pc(1), Pending, 100, past), true),
+                ("expired protected completed", staged(user, pc(2), Completed, 100, past), true),
+                ("expired protected aborted", staged(user, pc(3), Aborted, 100, past), true),
+                ("live protected pending", staged(user, pc(4), Pending, 100, future), true),
+                ("live protected completing", staged(user, pc(5), Completing, 100, future), true),
+                ("live protected aborted", staged(user, pc(6), Aborted, 100, future), false),
+                ("live protected completed", staged(user, pc(7), Completed, 100, future), false),
+                ("live plaintext pending", staged(user, None, Pending, 100, future), false),
+                ("live plaintext completing", staged(user, None, Completing, 100, future), false),
+                ("live dm pending", staged(user, dm(), Pending, 100, future), false),
+                ("live dm completing", staged(user, dm(), Completing, 100, future), false),
+                // The cutoff is strict
+                ("plaintext expiring at now", staged(user, None, Pending, 100, now), false),
+                ("dm expiring at now", staged(user, dm(), Pending, 100, now), false),
+            ];
+            for (_, row, _) in &cases {
+                db.insert_upload_session(row).await.unwrap();
+            }
+            // Rows from before `kind` existed are plaintext sessions
+            let old_live = staged(user, None, Pending, 100, future);
+            let old_expired = staged(user, None, Pending, 100, past);
+            put_without_kind(&db, &old_live).await;
+            put_without_kind(&db, &old_expired).await;
+
+            let listed = db.fetch_reapable_upload_sessions(now).await.unwrap();
+            for (label, row, expected) in &cases {
+                assert_eq!(
+                    listed.iter().filter(|found| found.id == row.id).count(),
+                    usize::from(*expected),
+                    "{label}"
+                );
+            }
+            assert!(listed.iter().any(|found| found.id == old_expired.id));
+            assert!(!listed.iter().any(|found| found.id == old_live.id));
+            assert_eq!(
+                listed.len(),
+                cases.iter().filter(|(_, _, expected)| *expected).count() + 1
+            );
+            // Rows come back whole
+            for (_, row, expected) in &cases {
+                if *expected {
+                    let found = listed.iter().find(|found| found.id == row.id).unwrap();
+                    assert_eq!(found.kind, row.kind);
+                    assert_eq!(found.state, row.state);
+                    assert_eq!(found.path, row.path);
+                }
+            }
+
+            // The clock is the argument: an hour earlier nothing has expired
+            // and only the open protected sessions are listed (expired or
+            // not); two hours later everything is
+            let earlier = db.fetch_reapable_upload_sessions(past).await.unwrap();
+            let mut earlier_ids: Vec<&str> = earlier.iter().map(|row| row.id.as_str()).collect();
+            earlier_ids.sort();
+            let mut open_protected: Vec<&str> = cases
+                .iter()
+                .filter(|(_, row, _)| {
+                    matches!(row.kind, UploadSessionKind::ProtectedChannel { .. })
+                        && row.is_active()
+                })
+                .map(|(_, row, _)| row.id.as_str())
+                .collect();
+            open_protected.sort();
+            assert_eq!(open_protected.len(), 3);
+            assert_eq!(earlier_ids, open_protected);
+
+            let later = db
+                .fetch_reapable_upload_sessions(now + Duration::hours(2))
+                .await
+                .unwrap();
+            assert_eq!(later.len(), cases.len() + 2);
+
+            // The expiry-only listing is unchanged: no live session
+            let expired = db.fetch_expired_upload_sessions(now).await.unwrap();
+            assert_eq!(expired.len(), 9);
+            assert!(expired.iter().all(|row| row.expires_at < now));
         });
     }
 }

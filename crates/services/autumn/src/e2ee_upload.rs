@@ -331,6 +331,7 @@ pub async fn create_e2ee_upload(
                     user_id: recipient.user_id,
                     device_id: recipient.device_id,
                     fetched: false,
+                    served: 0,
                 })
                 .collect(),
         },
@@ -864,6 +865,7 @@ pub(crate) mod tests {
                 user_id: owner.to_string(),
                 device_id: device(2),
                 fetched: false,
+                served: 0,
             }],
         }
     }

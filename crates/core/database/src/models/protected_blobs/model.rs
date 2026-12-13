@@ -136,8 +136,9 @@ auto_derived!(
     /// channel released on one UTC day (`protected_upload_releases`): by
     /// the idle pass, the session reaper, the access pass and the owner's
     /// release. Read by the chunked create, which refuses an uploader who
-    /// released a whole tier's worth today (OD-R5-12). A self-abort is not
-    /// charged.
+    /// released a whole tier's worth today (OD-R5-12). The uploader's own
+    /// aborts are counted here too (`self_aborts`); one past the day's free
+    /// allowance is charged to `bytes` like any other release.
     pub struct ProtectedUploadRelease {
         /// `ProtectedUploadRelease::key(channel_id, user_id, day)`
         #[serde(rename = "_id")]
@@ -150,6 +151,10 @@ auto_derived!(
         pub day: i32,
         /// Bytes released that day
         pub bytes: i64,
+        /// Chunked reservations the uploader aborted that day, charged or
+        /// not. A counter written before the field existed reads 0.
+        #[serde(default)]
+        pub self_aborts: i64,
         /// End of the day plus two days. As for the egress counters, the
         /// Mongo driver stores a BSON date (the TTL index reads it) and
         /// never writes this struct with a typed insert.

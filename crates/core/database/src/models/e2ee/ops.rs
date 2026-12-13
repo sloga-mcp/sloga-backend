@@ -1,14 +1,65 @@
 use std::collections::HashSet;
 
+use iso8601_timestamp::Timestamp;
 use revolt_result::Result;
 
 use crate::{
     E2EEBackup, E2EEBlob, E2EEEnvelope, E2EEIdentity, E2EEOneTimeKey, E2EERemovedDevice,
+    E2eeDayCounter, E2eeDayScope, E2eeServedCharge,
 };
 
 #[cfg(feature = "mongodb")]
 mod mongodb;
 mod reference;
+
+/// Refuse a counter day that is not a `yyyymmdd`, and return when its
+/// counter expires: the end of that UTC day plus two days
+fn day_counter_expires_at(day: i32) -> Result<Timestamp> {
+    let (year, month, day_of_month) = (
+        i64::from(day / 10_000),
+        i64::from((day / 100) % 100),
+        i64::from(day % 100),
+    );
+    if !(1970..=9999).contains(&year)
+        || !(1..=12).contains(&month)
+        || !(1..=31).contains(&day_of_month)
+    {
+        return Err(create_error!(InvalidOperation));
+    }
+
+    // Days since 1970-01-01 of a proleptic Gregorian date
+    let shifted_year = if month <= 2 { year - 1 } else { year };
+    let era = shifted_year.div_euclid(400);
+    let year_of_era = shifted_year - era * 400;
+    let day_of_year = (153 * ((month + 9) % 12) + 2) / 5 + day_of_month - 1;
+    let day_of_era = year_of_era * 365 + year_of_era / 4 - year_of_era / 100 + day_of_year;
+    let days = era * 146_097 + day_of_era - 719_468;
+
+    Timestamp::UNIX_EPOCH
+        .checked_add(iso8601_timestamp::Duration::seconds((days + 3) * 86_400))
+        .ok_or_else(|| create_error!(InvalidOperation))
+}
+
+/// The id of a day counter. The fleet counter has no user and every other
+/// scope names one; anything else is refused.
+fn day_counter_id(scope: &E2eeDayScope, user_id: Option<&str>, day: i32) -> Result<String> {
+    match (scope, user_id) {
+        (E2eeDayScope::Fleet, None) => {}
+        (E2eeDayScope::Fleet, Some(_)) | (_, None) => return Err(create_error!(InvalidOperation)),
+        (_, Some(user_id)) if user_id.is_empty() => return Err(create_error!(InvalidOperation)),
+        _ => {}
+    }
+
+    Ok(E2eeDayCounter::key(scope, user_id, day))
+}
+
+/// A stored counter that cannot be trusted. Logged with its scope and day;
+/// the id embeds a user id, so it stays in this log line and is never sent
+/// to error reporting.
+fn malformed_day_counter(scope: &E2eeDayScope, day: i32, id: &str) -> revolt_result::Error {
+    error!("E2EE_COUNTER_MALFORMED scope={scope:?} day={day} id={id}");
+    create_error!(InternalError)
+}
 
 #[async_trait]
 pub trait AbstractE2EE: Sync + Send {
@@ -151,14 +202,96 @@ pub trait AbstractE2EE: Sync + Send {
     /// (Callers delete the S3 object — the record carries bucket/path/iv.)
     async fn delete_e2ee_blob(&self, id: &str) -> Result<bool>;
 
-    /// TTL sweep candidates: blobs with id (ULID) older than the threshold
-    /// and ciphertext size strictly greater than `min_size` bytes. Returns
-    /// the records so the caller can delete the S3 objects too.
+    /// TTL sweep candidates: blobs with id (ULID) older than the threshold,
+    /// ciphertext size strictly greater than `min_size` bytes and, when
+    /// `max_size` is given, at most that. Chunked blobs are left out unless
+    /// `include_chunked`. Ordered by id. Returns the records so the caller
+    /// can delete the S3 objects too.
     async fn fetch_expired_e2ee_blobs(
         &self,
         threshold_id: &str,
-        min_size: isize,
+        min_size: i64,
+        max_size: Option<i64>,
+        include_chunked: bool,
     ) -> Result<Vec<E2EEBlob>>;
+
+    /// Chunked blobs whose `expires_at` is before `now`, ordered by
+    /// (`expires_at`, id), at most `limit` (none for a limit below 1). A
+    /// chunked blob without an `expires_at` is never listed.
+    async fn fetch_expired_chunked_e2ee_blobs(
+        &self,
+        now: Timestamp,
+        limit: i64,
+    ) -> Result<Vec<E2EEBlob>>;
+
+    /// Sum of `size` over the chunked blobs `uploader_user_id` uploaded
+    /// whose id is not in `exclude_ids`. A chunked row exists until every
+    /// recipient device has acked it, so every row counts.
+    async fn sum_unacked_chunked_e2ee_blob_bytes(
+        &self,
+        uploader_user_id: &str,
+        exclude_ids: &[String],
+    ) -> Result<i64>;
+
+    /// Charge `bytes` of a chunked blob to one recipient device, in one
+    /// atomic update: the device must be listed, must not have released the
+    /// blob (`fetched`), and its `served` must stay at or below `cap`.
+    /// `Charged` carries the total before the add. `OverCap` and
+    /// `NotRecipient` (an unknown blob included) change nothing.
+    /// `bytes <= 0` is InvalidOperation; a stored `served` that is not a
+    /// non-negative integer is InternalError.
+    async fn charge_e2ee_blob_served(
+        &self,
+        id: &str,
+        user_id: &str,
+        device_id: &str,
+        bytes: i64,
+        cap: i64,
+    ) -> Result<E2eeServedCharge>;
+
+    /// Add `bytes` to a day counter and return the new total. With a
+    /// `budget`, the add happens only if the total then stays at or below
+    /// it; otherwise nothing changes and None is returned. Atomic on the
+    /// one counter. `Fleet` takes no user, every other scope takes one;
+    /// `day` is a `yyyymmdd` from `release_day`. A negative `bytes` is
+    /// InvalidOperation; a malformed stored counter is an error.
+    async fn add_e2ee_day_bytes(
+        &self,
+        scope: E2eeDayScope,
+        user_id: Option<&str>,
+        day: i32,
+        bytes: i64,
+        budget: Option<i64>,
+    ) -> Result<Option<i64>>;
+
+    /// The bytes a day counter holds; one that is not stored holds none.
+    /// A stored counter whose `bytes` is missing, not an integer or
+    /// negative is logged (`E2EE_COUNTER_MALFORMED`) and is InternalError,
+    /// never read as 0.
+    async fn fetch_e2ee_day_bytes(
+        &self,
+        scope: E2eeDayScope,
+        user_id: Option<&str>,
+        day: i32,
+    ) -> Result<i64>;
+
+    /// Claim one of the day's two fleet alerts (`full`: the cap mark, else
+    /// the half mark): set its flag iff the fleet counter of `day` holds at
+    /// least `threshold` bytes and the flag is unset. True for exactly one
+    /// caller per day per mark; false when there is no counter yet.
+    async fn claim_e2ee_fleet_alert(&self, day: i32, full: bool, threshold: i64) -> Result<bool>;
+
+    /// Count one self-abort of `user_id` on `day`, and charge its `bytes`
+    /// to the user's `SelfAbort` counter iff `free` or more were counted
+    /// before it. Returns whether the bytes were charged. The count is
+    /// atomic, so racing aborts get distinct positions.
+    async fn charge_e2ee_self_abort(
+        &self,
+        user_id: &str,
+        day: i32,
+        bytes: i64,
+        free: i64,
+    ) -> Result<bool>;
 
     /// Fetch one device's key-backup blob, if present (design §5).
     async fn fetch_e2ee_backup(

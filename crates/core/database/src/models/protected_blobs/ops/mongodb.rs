@@ -46,9 +46,9 @@ use crate::{
 use super::{
     check_egress, check_quota, check_reservable, check_share_pct, claim_ids, egress_fits,
     egress_fits_after, extends_past_now, is_corrupt, log_recount_healed, mark_page, recount_window,
-    release_charges, release_expires_at, releases, single_delete_verdict, timestamp_millis,
-    uploader_list, AbstractProtectedChannelBlobs, ProtectedRecount, Release, UploaderSum,
-    RECOUNT_ATTEMPTS,
+    release_charges, release_expires_at, releases, self_abort_charge, single_delete_verdict,
+    timestamp_millis, uploader_list, AbstractProtectedChannelBlobs, ProtectedRecount, Release,
+    UploaderSum, RECOUNT_ATTEMPTS,
 };
 
 static BLOBS: &str = "protected_channel_blobs";
@@ -953,6 +953,123 @@ async fn release_chunked_paged(
             return Ok(total);
         }
     }
+}
+
+/// The self-aborts a release counter document holds. No document, or one
+/// without the field (written by the other releases), holds none. `None`
+/// for a stored value that is not an integer `>= 0`: never read as zero,
+/// which would make every abort free.
+fn stored_self_aborts(counter: Option<&Document>) -> Option<i64> {
+    match counter.and_then(|counter| counter.get("self_aborts")) {
+        None => Some(0),
+        value => bson_integer(value).filter(|count| *count >= 0),
+    }
+}
+
+/// The uploader's own abort of the chunked reservation `id` inside
+/// `session`: the row goes to `Deleted { Aborted }` under the same
+/// compare-and-set as `release_chunked_in_session` (`Reserved`, `chunked:
+/// true`, unheld), its bytes leave `reserved`, and the uploader's release
+/// counter for `day` gets `self_aborts + 1` and what `self_abort_charge`
+/// says for the count it read. `false` with nothing written when no such
+/// row is there.
+///
+/// The count is read and written in the one snapshot transaction, and a
+/// rival that writes the same counter document (or creates it) makes this
+/// attempt fail on a write conflict or a duplicate key and run again, so
+/// two aborts never charge on the same count.
+///
+/// Unlike the other releases it refuses a row or a counter it cannot read
+/// (`InternalError`, nothing changed): the idle pass still takes that row.
+async fn self_abort_in_session(
+    db: &MongoDb,
+    session: &mut ClientSession,
+    id: &str,
+    day: i32,
+    expires_at: &Timestamp,
+    free_aborts: i64,
+) -> Attempt<bool> {
+    let filter = doc! {
+        "_id": id,
+        "state": enum_bson(&ProtectedBlobState::Reserved)?,
+        "chunked": true,
+        "held": { "$ne": true }
+    };
+    let row = db
+        .col::<Document>(BLOBS)
+        .find_one(filter.clone())
+        .projection(doc! { "channel_id": 1_i32, "uploader_user_id": 1_i32, "size": 1_i32 })
+        .session(&mut *session)
+        .await
+        .map_err(db_err("find_one", BLOBS))?;
+    let Some(row) = row else {
+        return Ok(false);
+    };
+    let (Some(channel_id), Some(user_id), Some(size)) = (
+        row.get_str("channel_id").ok(),
+        row.get_str("uploader_user_id").ok(),
+        bson_integer(row.get("size")).filter(|size| *size >= 0),
+    ) else {
+        log::error!("PROTECTED_SELF_ABORT_UNREAD id={id}: channel, uploader or size not readable");
+        return Err(TxnFail::Refuse(create_error!(InternalError)));
+    };
+
+    let result = db
+        .col::<Document>(BLOBS)
+        .update_one(
+            filter,
+            doc! {
+                "$set": {
+                    "state": enum_bson(&ProtectedBlobState::Deleted)?,
+                    "deleted_reason": enum_bson(&ProtectedBlobDeletedReason::Aborted)?,
+                    "updated_at": timestamp_bson(&Timestamp::now_utc())
+                }
+            },
+        )
+        .session(&mut *session)
+        .await
+        .map_err(db_err("update_one", BLOBS))?;
+    if result.modified_count != 1 {
+        return Err(TxnFail::Retry {
+            operation: "update_one",
+            collection: BLOBS,
+        });
+    }
+    adjust_storage(db, session, channel_id, 0, size.saturating_neg()).await?;
+
+    let key = ProtectedUploadRelease::key(channel_id, user_id, day);
+    let counter = db
+        .col::<Document>(RELEASES)
+        .find_one(doc! { "_id": &key })
+        .projection(doc! { "self_aborts": 1_i32 })
+        .session(&mut *session)
+        .await
+        .map_err(db_err("find_one", RELEASES))?;
+    let Some(aborts_before) = stored_self_aborts(counter.as_ref()) else {
+        log::error!("PROTECTED_SELF_ABORTS_MALFORMED id={key}");
+        return Err(TxnFail::Refuse(create_error!(InternalError)));
+    };
+    let charge = self_abort_charge(aborts_before, free_aborts, size);
+    // `bytes` is written even when nothing is charged, so the document
+    // always has it
+    db.col::<Document>(RELEASES)
+        .update_one(
+            doc! { "_id": &key },
+            doc! {
+                "$inc": { "self_aborts": 1_i64, "bytes": charge },
+                "$setOnInsert": {
+                    "channel_id": channel_id,
+                    "user_id": user_id,
+                    "day": day,
+                    "expires_at": date_bson(expires_at)
+                }
+            },
+        )
+        .upsert(true)
+        .session(&mut *session)
+        .await
+        .map_err(dup_or_db_err("update_one", RELEASES))?;
+    Ok(true)
 }
 
 /// The idle chunked reservations at `now` (`Reserved`, `chunked: true`,
@@ -1975,6 +2092,19 @@ impl AbstractProtectedChannelBlobs for MongoDb {
         Ok(moved == 1)
     }
 
+    async fn self_abort_chunked_protected_reservation(
+        &self,
+        id: &str,
+        day: i32,
+        free_aborts: i64,
+    ) -> Result<bool> {
+        let expires_at = release_expires_at(day)?;
+        let aborted: bool = run_transaction!(self, |session| async {
+            self_abort_in_session(self, &mut session, id, day, &expires_at, free_aborts).await
+        })?;
+        Ok(aborted)
+    }
+
     async fn release_chunked_protected_reservations_for_channel(
         &self,
         channel_id: &str,
@@ -2035,5 +2165,25 @@ impl AbstractProtectedChannelBlobs for MongoDb {
             .await
             .map_err(|_| create_database_error!("find_one", RELEASES))?;
         Ok(row.map_or(0, |row| bson_i64(row.get("bytes"))))
+    }
+
+    async fn fetch_protected_upload_self_aborts(
+        &self,
+        channel_id: &str,
+        user_id: &str,
+        day: i32,
+    ) -> Result<i64> {
+        release_expires_at(day)?;
+        let key = ProtectedUploadRelease::key(channel_id, user_id, day);
+        let row = self
+            .col::<Document>(RELEASES)
+            .find_one(doc! { "_id": &key })
+            .projection(doc! { "self_aborts": 1_i32 })
+            .await
+            .map_err(|_| create_database_error!("find_one", RELEASES))?;
+        stored_self_aborts(row.as_ref()).ok_or_else(|| {
+            log::error!("PROTECTED_SELF_ABORTS_MALFORMED id={key}");
+            create_error!(InternalError)
+        })
     }
 }

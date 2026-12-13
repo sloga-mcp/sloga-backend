@@ -334,6 +334,7 @@ async fn store_one_shot(
                 user_id: recipient.user_id,
                 device_id: recipient.device_id,
                 fetched: false,
+                served: 0,
             })
             .collect(),
     })
@@ -771,6 +772,7 @@ pub(crate) mod tests {
                     user_id: user_id.to_string(),
                     device_id: device(*n),
                     fetched: false,
+                    served: 0,
                 })
                 .collect(),
         }

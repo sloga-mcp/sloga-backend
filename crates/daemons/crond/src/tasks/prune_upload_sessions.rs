@@ -708,6 +708,7 @@ mod tests {
                     user_id: "01UPSBOB000000000000000000".to_string(),
                     device_id: "00000000000000000000000000000002".to_string(),
                     fetched: false,
+                    served: 0,
                 }],
             },
             200_000_000,

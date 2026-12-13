@@ -58,7 +58,7 @@ async fn sweep(
     let threshold = Ulid::from_datetime(SystemTime::now() - ttl).to_string();
 
     let mut swept = 0;
-    for blob in db.fetch_expired_e2ee_blobs(&threshold, min_size).await? {
+    for blob in db.fetch_expired_e2ee_blobs(&threshold, min_size as i64, None, true).await? {
         if !takes(tier, &blob, now) {
             if blob.chunked && blob.expires_at.is_none() {
                 log::debug!(
