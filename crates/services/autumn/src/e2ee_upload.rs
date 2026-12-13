@@ -15,6 +15,11 @@
 //! A session is found by owner AND device AND kind, and every miss is the
 //! same 404 (I5, I9, F14). The create payload carries no name and no type:
 //! they ride inside the envelope (I4).
+//!
+//! Slice 3 (OD4, HOLD-LOOP): create and complete hold the uploader to the
+//! tier's storage budget, counted over open sessions and unacked chunked
+//! blobs, and a self-abort past the day's free one is charged to that budget
+//! for the rest of the UTC day.
 
 use axum::{
     body::Bytes,
@@ -24,13 +29,13 @@ use axum::{
     Json,
 };
 use revolt_config::{
-    ae2a_ciphertext_len, config, E2eeAttachmentFeatures, E2EE_ONE_SHOT_PLAINTEXT_BOUNDARY,
-    E2EE_STREAMED_PLAINTEXT_CEILING,
+    ae2a_ciphertext_len, config, E2eeAttachmentFeatures, E2EE_FREE_SELF_ABORTS_PER_DAY,
+    E2EE_ONE_SHOT_PLAINTEXT_BOUNDARY, E2EE_STREAMED_PLAINTEXT_CEILING,
 };
 use revolt_database::{
     iso8601_timestamp::{Duration, Timestamp},
-    Database, E2EEBlob, E2EEBlobRecipient, Session, UploadSession, UploadSessionKind,
-    UploadSessionState, User,
+    release_day, Database, E2EEBlob, E2EEBlobRecipient, E2eeDayScope, Session, UploadSession,
+    UploadSessionKind, UploadSessionState, User,
 };
 use revolt_result::{create_error, Result};
 use serde::{Deserialize, Serialize};
@@ -236,16 +241,73 @@ async fn refuse_over_tier(
     Err(too_large(tier.max_ciphertext))
 }
 
+/// OD4: the ciphertext bytes `user_id` holds in DM storage, open sessions
+/// plus unacked chunked blobs. The sessions are read first and their ids
+/// are left out of the blob sum: a completing session and the blob it mints
+/// share one id, so the pair counts once, also when the session completes
+/// between the two reads. An expired session counts until the reaper takes
+/// it, as its parts stay in the store until then.
+async fn od4_held(db: &Database, user_id: &str) -> Result<u64> {
+    let open = db.fetch_open_e2ee_session_sizes_for_user(user_id).await?;
+    let mut open_ids = Vec::with_capacity(open.len());
+    let mut open_bytes = 0_u64;
+    for (id, size) in open {
+        let size = u64::try_from(size).map_err(|_| create_error!(InternalError))?;
+        open_bytes = open_bytes.saturating_add(size);
+        open_ids.push(id);
+    }
+
+    let unacked = db
+        .sum_unacked_chunked_e2ee_blob_bytes(user_id, &open_ids)
+        .await?;
+    let unacked = u64::try_from(unacked).map_err(|_| create_error!(InternalError))?;
+    Ok(open_bytes.saturating_add(unacked))
+}
+
+/// What create holds against the budget: `od4_held` plus the bytes of the
+/// self-aborts charged to `user_id` on `day` (HOLD-LOOP)
+async fn od4_used_at_create(db: &Database, user_id: &str, day: i32) -> Result<u64> {
+    let held = od4_held(db, user_id).await?;
+    let charged = db
+        .fetch_e2ee_day_bytes(E2eeDayScope::SelfAbort, Some(user_id), day)
+        .await?;
+    let charged = u64::try_from(charged).map_err(|_| create_error!(InternalError))?;
+    Ok(held.saturating_add(charged))
+}
+
+/// HOLD-LOOP: count a self-abort against its uploader's UTC day. Past the
+/// free ones the declared bytes go to the day's `SelfAbort` counter, which
+/// create reads as used budget. A failed charge never fails the abort.
+async fn charge_self_abort(db: &Database, upload: &UploadSession, now: Timestamp) {
+    let day = release_day(&now);
+    if let Err(error) = db
+        .charge_e2ee_self_abort(
+            &upload.uploader_id,
+            day,
+            upload.total_size,
+            E2EE_FREE_SELF_ABORTS_PER_DAY,
+        )
+        .await
+    {
+        tracing::error!(
+            "E2EE_SELF_ABORT_CHARGE_FAILED session={} day={day}: {error:?}",
+            upload.id
+        );
+    }
+}
+
 /// Begin a chunked E2EE DM upload
 ///
 /// Checks, in order: the `e2ee` flag, the `e2ee_attachments` block (404
 /// while off), no bot, a device-bound session, the recipients (1 to 128,
 /// well-formed, unique), `SendMessage` to every other recipient user, the
-/// floor, the caller's tier, the fan-out cap and the open-session cap.
+/// floor, the caller's tier, the fan-out cap, the open-session cap and the
+/// storage budget (OD4).
 ///
 /// A `FileTooLarge` answer's `max` is in CIPHERTEXT bytes: the tier's
-/// ciphertext cap, or the fan-out share per recipient device. It is not the
-/// plaintext `max_bytes` that `/e2ee/upload/limits` answers.
+/// ciphertext cap, the fan-out share per recipient device, or the room left
+/// in the storage budget (0 when there is none). It is not the plaintext
+/// `max_bytes` that `/e2ee/upload/limits` answers.
 #[utoipa::path(
     post,
     path = "/e2ee/upload/create",
@@ -261,6 +323,20 @@ pub async fn create_e2ee_upload(
     session: Session,
     Json(payload): Json<E2eeCreateUploadPayload>,
 ) -> Result<Json<CreateUploadResponse>> {
+    create_e2ee_upload_at(&db, &user, &session, payload, Timestamp::now_utc())
+        .await
+        .map(Json)
+}
+
+/// `create_e2ee_upload` at `now`. `now` names the UTC day of the self-abort
+/// counter; the session's own clock is `UploadSession::new_e2ee`'s.
+async fn create_e2ee_upload_at(
+    db: &Database,
+    user: &User,
+    session: &Session,
+    payload: E2eeCreateUploadPayload,
+    now: Timestamp,
+) -> Result<CreateUploadResponse> {
     require_e2ee_enabled().await?;
     let block = e2ee_attachments().await;
     if !block.is_enabled() {
@@ -269,7 +345,7 @@ pub async fn create_e2ee_upload(
     if user.bot.is_some() {
         return Err(create_error!(IsBot));
     }
-    let device_id = require_bound_device_id(&db, &user, &session).await?;
+    let device_id = require_bound_device_id(db, user, session).await?;
 
     let recipients: Vec<BlobRecipient> = payload
         .recipients
@@ -281,8 +357,8 @@ pub async fn create_e2ee_upload(
         .collect();
     validate_recipients(&recipients)?;
     require_recipients_sendable(
-        &db,
-        &user,
+        db,
+        user,
         recipients
             .iter()
             .map(|recipient| recipient.user_id.as_str()),
@@ -321,6 +397,14 @@ pub async fn create_e2ee_upload(
         }));
     }
 
+    // OD4: open sessions, unacked chunked blobs and the day's charged
+    // self-aborts against the tier's storage budget. `max` is the room left.
+    let day = release_day(&now);
+    let used = od4_used_at_create(db, &user.id, day).await?;
+    if used.saturating_add(declared) > tier.budget_bytes {
+        return Err(too_large(tier.budget_bytes.saturating_sub(used)));
+    }
+
     let mut upload = UploadSession::new_e2ee(
         user.id.clone(),
         UploadSessionKind::E2ee {
@@ -343,18 +427,40 @@ pub async fn create_e2ee_upload(
     upload.s3_upload_id =
         revolt_files::create_multipart_in_s3(&upload.bucket_id, &upload.path).await?;
 
+    #[cfg(test)]
+    tests::racing_create(db).await;
+
     if let Err(error) = db.insert_upload_session(&upload).await {
         // Nothing points at the multipart upload yet
         abort_store_upload(&upload).await;
         return Err(error);
     }
 
-    Ok(Json(CreateUploadResponse {
+    // D14: two creates that both passed the check above cannot both stay.
+    // Read again with this session counted; over budget, or unreadable, it
+    // ends here. Not a self-abort: nothing is charged.
+    match od4_used_at_create(db, &user.id, day).await {
+        Ok(held) if held <= tier.budget_bytes => {}
+        refused => {
+            if db.set_upload_session_aborted(&upload.id).await? {
+                abort_store_upload(&upload).await;
+            }
+            return Err(match refused {
+                // The room without this session, as the check above answers
+                Ok(held) => {
+                    too_large(tier.budget_bytes.saturating_sub(held.saturating_sub(declared)))
+                }
+                Err(error) => error,
+            });
+        }
+    }
+
+    Ok(CreateUploadResponse {
         chunk_size,
         total_parts: upload.total_parts(),
         expires_at: upload.expires_at.format().to_string(),
         session_id: upload.id,
-    }))
+    })
 }
 
 /// Fetch the caller's own send limit
@@ -489,6 +595,7 @@ async fn resolve_completing(
     db: &Database,
     upload: &UploadSession,
     block: &E2eeAttachmentFeatures,
+    now: Timestamp,
 ) -> Result<BlobUploadResponse> {
     let UploadSessionKind::E2ee {
         sender_device_id,
@@ -499,11 +606,7 @@ async fn resolve_completing(
     };
 
     // Keep clear of the reaper (a fresh CAS is always inside this: M4)
-    if !completing_reentry_open(
-        upload,
-        Timestamp::now_utc(),
-        block.effective_complete_grace_secs(),
-    ) {
+    if !completing_reentry_open(upload, now, block.effective_complete_grace_secs()) {
         return Err(create_error!(NotFound));
     }
 
@@ -511,7 +614,7 @@ async fn resolve_completing(
 
     // M4: retention from the sender's tier at this moment
     let tier = block.tier_for(&upload.uploader_id);
-    let expires_at = Timestamp::now_utc()
+    let expires_at = now
         .checked_add(Duration::hours(i64::from(tier.retention_hours)))
         .ok_or_else(|| create_error!(InternalError))?;
 
@@ -569,20 +672,34 @@ pub async fn complete_e2ee_upload(
     session: Session,
     Path(session_id): Path<String>,
 ) -> Result<Json<BlobUploadResponse>> {
-    let (block, device_id) = gate(&db, &user, &session).await?;
-    let upload = dm_session(&db, &session_id, &user, &device_id).await?;
+    complete_e2ee_upload_at(&db, &user, &session, &session_id, Timestamp::now_utc())
+        .await
+        .map(Json)
+}
+
+/// `complete_e2ee_upload` with one clock read, `now`, for M4, the re-entry
+/// line and the retention stamp
+async fn complete_e2ee_upload_at(
+    db: &Database,
+    user: &User,
+    session: &Session,
+    session_id: &str,
+    now: Timestamp,
+) -> Result<BlobUploadResponse> {
+    let (block, device_id) = gate(db, user, session).await?;
+    let upload = dm_session(db, session_id, user, &device_id).await?;
 
     match upload.state {
-        UploadSessionState::Completed => return completed_blob(&upload).map(Json),
+        UploadSessionState::Completed => return completed_blob(&upload),
         UploadSessionState::Aborted => return Err(create_error!(NotFound)),
         UploadSessionState::Completing => {
-            return resolve_completing(&db, &upload, &block).await.map(Json)
+            return resolve_completing(db, &upload, &block, now).await;
         }
         UploadSessionState::Pending => {}
     }
 
     // M4: a fresh complete must finish before the session expires
-    if !complete_budget_open(&upload, Timestamp::now_utc(), block.complete_budget_secs) {
+    if !complete_budget_open(&upload, now, block.complete_budget_secs) {
         return Err(create_error!(NotFound));
     }
 
@@ -591,20 +708,32 @@ pub async fn complete_e2ee_upload(
     }
 
     // §4.1 item 3: the tier the caller has now
-    refuse_over_tier(&db, &upload, &block, &user.id).await?;
+    refuse_over_tier(db, &upload, &block, &user.id).await?;
 
     // A block that landed mid-upload is not bypassed by an older session
     let UploadSessionKind::E2ee { recipients, .. } = &upload.kind else {
         return Err(create_error!(NotFound));
     };
     require_recipients_sendable(
-        &db,
-        &user,
+        db,
+        user,
         recipients
             .iter()
             .map(|recipient| recipient.user_id.as_str()),
     )
     .await?;
+
+    // OD4 again, at the budget the caller has now, this session counted.
+    // Self-abort bytes are a create-time charge and are not read here. Over
+    // budget the upload ends as a tier refusal does; not a self-abort.
+    let tier = block.tier_for(&user.id);
+    let held = od4_held(db, &user.id).await?;
+    if held > tier.budget_bytes {
+        if db.set_upload_session_aborted(&upload.id).await? {
+            abort_store_upload(&upload).await;
+        }
+        return Err(too_large(tier.budget_bytes));
+    }
 
     // The composite slot holds the session id: ciphertext is never deduped
     let Some(upload) = db
@@ -612,24 +741,24 @@ pub async fn complete_e2ee_upload(
         .await?
     else {
         // In-flight PUTs, or a racing complete won: join it or say so
-        let upload = dm_session(&db, &session_id, &user, &device_id).await?;
+        let upload = dm_session(db, session_id, user, &device_id).await?;
         return match upload.state {
-            UploadSessionState::Completed => completed_blob(&upload).map(Json),
-            UploadSessionState::Completing => {
-                resolve_completing(&db, &upload, &block).await.map(Json)
-            }
+            UploadSessionState::Completed => completed_blob(&upload),
+            UploadSessionState::Completing => resolve_completing(db, &upload, &block, now).await,
             _ => Err(create_error!(UploadSessionConflict)),
         };
     };
 
-    resolve_completing(&db, &upload, &block).await.map(Json)
+    resolve_completing(db, &upload, &block, now).await
 }
 
 /// Cancel a chunked DM upload
 ///
 /// Unlike the plaintext abort, the parts are dropped at once: parking up to
 /// a tier's worth of ciphertext until the session expires buys nothing.
-/// Answers with `[features.e2ee_attachments]` off (m7).
+/// Answers with `[features.e2ee_attachments]` off (m7). The first self-abort
+/// of a UTC day is free; each later one is charged, at the session's
+/// declared size, to the storage budget create checks until that day ends.
 #[utoipa::path(
     delete,
     path = "/e2ee/upload/{session_id}",
@@ -643,11 +772,26 @@ pub async fn abort_e2ee_upload(
     session: Session,
     Path(session_id): Path<String>,
 ) -> Result<StatusCode> {
-    require_e2ee_enabled().await?;
-    let device_id = require_bound_device_id(&db, &user, &session).await?;
-    let upload = dm_session(&db, &session_id, &user, &device_id).await?;
+    abort_e2ee_upload_at(&db, &user, &session, &session_id, Timestamp::now_utc()).await
+}
 
+/// `abort_e2ee_upload` at `now`, which names the UTC day a self-abort is
+/// counted in
+async fn abort_e2ee_upload_at(
+    db: &Database,
+    user: &User,
+    session: &Session,
+    session_id: &str,
+    now: Timestamp,
+) -> Result<StatusCode> {
+    require_e2ee_enabled().await?;
+    let device_id = require_bound_device_id(db, user, session).await?;
+    let upload = dm_session(db, session_id, user, &device_id).await?;
+
+    // Only the call that flipped the session counts: a repeat is not charged
     if db.set_upload_session_aborted(&upload.id).await? {
+        // Before the store call, so a slow store cannot delay the count
+        charge_self_abort(db, &upload, now).await;
         abort_store_upload(&upload).await;
         return Ok(StatusCode::NO_CONTENT);
     }
@@ -675,7 +819,8 @@ pub(crate) mod tests {
     use crate::api::Tag;
     use crate::e2ee::tests::{
         assert_not_found, delete, device, ensure_bucket, fetch, fetch_response, fetched_by,
-        object_exists, pseudo_random, session, sign_in, user, with_db, ALICE, MALLORY, TEST_BUCKET,
+        object_exists, pseudo_random, session, sign_in, user, with_db, ALICE, BOB, MALLORY,
+        TEST_BUCKET,
     };
     use crate::{ratelimits::AutumnRatelimits, AppState};
 
@@ -686,6 +831,19 @@ pub(crate) mod tests {
         static BLOCK: RefCell<Option<E2eeAttachmentFeatures>> = RefCell::new(None);
         /// `(chunk size, floor)` in place of the real ones on this thread
         static SIZES: Cell<Option<(i64, i64)>> = Cell::new(None);
+        /// A session row the next create on this thread finds inserted
+        /// between its budget check and its own insert: the racing create
+        /// that passed the same check
+        static RACER: RefCell<Option<UploadSession>> = RefCell::new(None);
+    }
+
+    /// Called by create between its budget check and its insert
+    /// (`#[cfg(test)]` only). Fires once per staged row.
+    pub(super) async fn racing_create(db: &Database) {
+        let racer = RACER.with(|slot| slot.borrow_mut().take());
+        if let Some(racer) = racer {
+            db.insert_upload_session(&racer).await.unwrap();
+        }
     }
 
     /// Called by `e2ee_attachments` (`#[cfg(test)]` only)
@@ -1742,6 +1900,626 @@ pub(crate) mod tests {
             // abort's 404, not a conflict or a 500 (contract §7)
             let part = vec![0u8; stored.expected_part_size(1).unwrap() as usize];
             assert_not_found(store_raw_part(&db, &stored, 1, &Bytes::from(part)).await);
+        })
+        .await;
+    }
+
+    // -----------------------------------------------------------------
+    // Slice 3: the storage budget (OD4) and self-aborts (HOLD-LOOP)
+    // -----------------------------------------------------------------
+
+    /// `ae2a(5 GB)`: the largest default-tier file, half the default budget
+    const MAX: i64 = 5_000_076_316;
+    /// 100 MiB, above the chunked floor
+    const SMALL: i64 = 104_857_600;
+
+    /// 00:00 UTC of a day far enough ahead that no counter of it expires
+    /// while a test runs
+    fn day_start() -> Timestamp {
+        Timestamp::UNIX_EPOCH + Duration::days(23_000)
+    }
+
+    async fn create_at(
+        db: &Database,
+        (user, session): &Caller,
+        total_size: i64,
+        to: &[(&str, String)],
+        now: Timestamp,
+    ) -> Result<CreateUploadResponse> {
+        create_e2ee_upload_at(
+            db,
+            user,
+            session,
+            E2eeCreateUploadPayload {
+                total_size,
+                recipients: recipients(to),
+            },
+            now,
+        )
+        .await
+    }
+
+    async fn abort_at(
+        db: &Database,
+        (user, session): &Caller,
+        id: &str,
+        now: Timestamp,
+    ) -> Result<StatusCode> {
+        abort_e2ee_upload_at(db, user, session, id, now).await
+    }
+
+    /// The bytes of `user_id`'s charged self-aborts on the UTC day of `now`
+    async fn self_abort_bytes(db: &Database, user_id: &str, now: Timestamp) -> i64 {
+        db.fetch_e2ee_day_bytes(E2eeDayScope::SelfAbort, Some(user_id), release_day(&now))
+            .await
+            .unwrap()
+    }
+
+    /// The sizes of `user_id`'s open DM sessions
+    async fn open_sizes(db: &Database, user_id: &str) -> Vec<i64> {
+        db.fetch_open_e2ee_session_sizes_for_user(user_id)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|(_, size)| size)
+            .collect()
+    }
+
+    /// End a session the way the reaper does: no self-abort is counted
+    async fn reap(db: &Database, id: &str) {
+        let stored = db.fetch_upload_session(id).await.unwrap();
+        assert!(db.set_upload_session_aborted(id).await.unwrap());
+        abort_store_upload(&stored).await;
+    }
+
+    /// An unacked chunked blob row of `uploader`. No object: the budget
+    /// reads the rows only.
+    fn chunked_row(uploader: &str, id: &str, size: i64, to: &[(&str, u32)]) -> E2EEBlob {
+        E2EEBlob {
+            id: id.to_string(),
+            uploader_user_id: uploader.to_string(),
+            uploader_device_id: device(1),
+            size,
+            bucket_id: TEST_BUCKET.to_string(),
+            iv: String::new(),
+            key_id: None,
+            path: Some(format!("e2ee_chunked/{id}")),
+            chunked: true,
+            expires_at: None,
+            recipients: to
+                .iter()
+                .map(|(user_id, n)| E2EEBlobRecipient {
+                    user_id: user_id.to_string(),
+                    device_id: device(*n),
+                    fetched: false,
+                    served: 0,
+                })
+                .collect(),
+        }
+    }
+
+    fn new_id() -> String {
+        ulid::Ulid::new().to_string()
+    }
+
+    #[track_caller]
+    fn assert_no_room<T: std::fmt::Debug>(result: Result<T>) {
+        assert!(matches!(error_of(result), ErrorType::FileTooLarge { max: 0 }));
+    }
+
+    /// The budget counts open sessions AND unacked blobs, the caller's own
+    /// only, and a refusal answers the room left
+    #[tokio::test]
+    async fn od4_create_refused_over_budget_counts_both_stages() {
+        const ROOM: i64 = 100_000_000;
+        with_db(true, |db| async move {
+            ensure_bucket().await;
+            let block = switched_on();
+            assert_eq!(block.tier_for(ALICE).budget_bytes, 2 * MAX as u64);
+            let _block = override_block(block);
+            let alice = sign_in(&db, ALICE, &device(1)).await;
+            let to = [(ALICE, device(2))];
+            let now = day_start();
+
+            // What someone else holds is not Alice's
+            let theirs = row(MALLORY, dm_kind(MALLORY, &device(1)), MAX);
+            db.insert_upload_session(&theirs).await.unwrap();
+            db.insert_e2ee_blob(&chunked_row(MALLORY, &new_id(), MAX, &[(ALICE, 2)]))
+                .await
+                .unwrap();
+
+            // One open session and one unacked blob leave ROOM
+            let open = row(ALICE, dm_kind(ALICE, &device(1)), MAX);
+            db.insert_upload_session(&open).await.unwrap();
+            let unacked = chunked_row(ALICE, &new_id(), MAX - ROOM, &[(BOB, 1)]);
+            db.insert_e2ee_blob(&unacked).await.unwrap();
+
+            assert!(matches!(
+                error_of(create_at(&db, &alice, ROOM + 1, &to, now).await),
+                ErrorType::FileTooLarge { max: 100_000_000 }
+            ));
+            assert_eq!(open_sizes(&db, ALICE).await, vec![MAX], "nothing opened");
+
+            let fits = create_at(&db, &alice, ROOM, &to, now).await.unwrap();
+            assert_no_room(create_at(&db, &alice, E2EE_CHUNKED_FLOOR + 1, &to, now).await);
+            reap(&db, &fits.session_id).await;
+
+            // Sessions alone fill it
+            assert!(db.delete_e2ee_blob(&unacked.id).await.unwrap());
+            let second = create_at(&db, &alice, MAX, &to, now).await.unwrap();
+            assert_no_room(create_at(&db, &alice, E2EE_CHUNKED_FLOOR + 1, &to, now).await);
+
+            // Blobs alone fill it
+            reap(&db, &second.session_id).await;
+            reap(&db, &open.id).await;
+            assert!(open_sizes(&db, ALICE).await.is_empty());
+            for _ in 0..2 {
+                db.insert_e2ee_blob(&chunked_row(ALICE, &new_id(), MAX, &[(BOB, 1)]))
+                    .await
+                    .unwrap();
+            }
+            assert_no_room(create_at(&db, &alice, E2EE_CHUNKED_FLOOR + 1, &to, now).await);
+            assert!(open_sizes(&db, ALICE).await.is_empty());
+
+            // No refusal was a self-abort
+            assert_eq!(self_abort_bytes(&db, ALICE, now).await, 0);
+        })
+        .await;
+    }
+
+    /// A blob holds its bytes until its last recipient device acks; then
+    /// the row is gone and the budget is free
+    #[tokio::test]
+    async fn od4_ack_frees_budget() {
+        with_db(true, |db| async move {
+            ensure_bucket().await;
+            let _block = override_block(switched_on());
+            let alice = sign_in(&db, ALICE, &device(1)).await;
+            let to = [(ALICE, device(2))];
+            let now = day_start();
+
+            let shared = chunked_row(ALICE, &new_id(), MAX, &[(BOB, 1), (BOB, 2)]);
+            db.insert_e2ee_blob(&shared).await.unwrap();
+            db.insert_e2ee_blob(&chunked_row(ALICE, &new_id(), MAX, &[(BOB, 1)]))
+                .await
+                .unwrap();
+            assert_no_room(create_at(&db, &alice, E2EE_CHUNKED_FLOOR + 1, &to, now).await);
+
+            // One of two devices acks: the row stays, and so do its bytes
+            let marked = db
+                .mark_e2ee_blob_fetched(&shared.id, BOB, &device(1))
+                .await
+                .unwrap();
+            assert!(!marked.fully_fetched());
+            assert_no_room(create_at(&db, &alice, E2EE_CHUNKED_FLOOR + 1, &to, now).await);
+
+            // The last ack: the route removes the row once every device is done
+            let marked = db
+                .mark_e2ee_blob_fetched(&shared.id, BOB, &device(2))
+                .await
+                .unwrap();
+            assert!(marked.fully_fetched());
+            assert!(db.delete_e2ee_blob(&shared.id).await.unwrap());
+
+            let created = create_at(&db, &alice, MAX, &to, now).await.unwrap();
+            assert_eq!(open_sizes(&db, ALICE).await, vec![MAX]);
+            reap(&db, &created.session_id).await;
+        })
+        .await;
+    }
+
+    /// Two creates that both pass the check: the one that inserts second
+    /// finds itself over budget and ends, uncharged. The racer is staged at
+    /// the hook between check and insert, so no scheduling is involved.
+    #[tokio::test]
+    async fn od4_racing_creates_never_stay_over_budget() {
+        with_db(true, |db| async move {
+            ensure_bucket().await;
+            let _block = override_block(switched_on());
+            let alice = sign_in(&db, ALICE, &device(1)).await;
+            let to = [(ALICE, device(2))];
+            let now = day_start();
+
+            let held = row(ALICE, dm_kind(ALICE, &device(1)), MAX);
+            db.insert_upload_session(&held).await.unwrap();
+
+            // Control: with no racer the same create fits and stays
+            let alone = create_at(&db, &alice, MAX, &to, now).await.unwrap();
+            assert_eq!(open_sizes(&db, ALICE).await, vec![MAX, MAX]);
+            reap(&db, &alone.session_id).await;
+
+            // The racer passed the same check and inserts first
+            let racer = row(ALICE, dm_kind(ALICE, &device(1)), MAX);
+            RACER.with(|slot| *slot.borrow_mut() = Some(racer.clone()));
+            assert_no_room(create_at(&db, &alice, MAX, &to, now).await);
+            assert!(RACER.with(|slot| slot.borrow().is_none()), "the hook ran");
+
+            // The loser is ended; what stays is inside the budget
+            assert_eq!(open_sizes(&db, ALICE).await, vec![MAX, MAX]);
+            assert_eq!(
+                db.count_active_upload_sessions_for_user(ALICE)
+                    .await
+                    .unwrap(),
+                2
+            );
+            assert!(od4_held(&db, ALICE).await.unwrap() <= 2 * MAX as u64);
+            for id in [&held.id, &racer.id] {
+                assert_eq!(
+                    db.fetch_upload_session(id).await.unwrap().state,
+                    UploadSessionState::Pending
+                );
+            }
+
+            // Not a self-abort: the day's free one is still there, and the
+            // next one is the first charged
+            assert_eq!(self_abort_bytes(&db, ALICE, now).await, 0);
+            abort_at(&db, &alice, &held.id, now).await.unwrap();
+            assert_eq!(self_abort_bytes(&db, ALICE, now).await, 0);
+            abort_at(&db, &alice, &racer.id, now).await.unwrap();
+            assert_eq!(self_abort_bytes(&db, ALICE, now).await, MAX);
+        })
+        .await;
+    }
+
+    /// Complete reads the budget again at the tier the caller has now. Over
+    /// it, the session ends there and the answer is the budget.
+    #[tokio::test]
+    async fn od4_complete_rechecks_budget() {
+        with_db(true, |db| async move {
+            let listed = override_block(switched_on());
+            let developer = sign_in(&db, DEVELOPER, &device(1)).await;
+            let alice = sign_in(&db, ALICE, &device(1)).await;
+
+            let ready = |owner: &str| {
+                let mut upload = row(owner, dm_kind(owner, &device(1)), MAX);
+                record_all_parts(&mut upload);
+                upload
+            };
+
+            // Three default-sized uploads fit a developer's budget
+            let uploads = [ready(DEVELOPER), ready(DEVELOPER), ready(DEVELOPER)];
+            for upload in &uploads {
+                db.insert_upload_session(upload).await.unwrap();
+            }
+
+            drop(listed);
+            let mut removed = switched_on();
+            removed.developer_user_ids.clear();
+            let _removed = override_block(removed);
+
+            // Off the list they are over the default budget
+            assert!(matches!(
+                error_of(complete(&db, &developer, &uploads[0].id).await),
+                ErrorType::FileTooLarge { max: 10_000_152_632 }
+            ));
+            let stored = db.fetch_upload_session(&uploads[0].id).await.unwrap();
+            assert_eq!(stored.state, UploadSessionState::Aborted);
+            assert_eq!(stored.file_id, None);
+            assert_not_found(db.fetch_e2ee_blob(&uploads[0].id).await);
+            assert_not_found(complete(&db, &developer, &uploads[0].id).await);
+            assert_eq!(self_abort_bytes(&db, DEVELOPER, Timestamp::now_utc()).await, 0);
+
+            // Control: the two left fill the budget exactly, so the next
+            // complete gets past it to the store (which has no such upload)
+            let outcome = complete(&db, &developer, &uploads[1].id).await;
+            assert!(
+                !matches!(
+                    &outcome,
+                    Err(error) if matches!(error.error_type, ErrorType::FileTooLarge { .. })
+                ),
+                "{outcome:?}"
+            );
+            assert_eq!(
+                db.fetch_upload_session(&uploads[1].id).await.unwrap().state,
+                UploadSessionState::Completing
+            );
+
+            // Unacked blobs count at complete as they do at create
+            let last = ready(ALICE);
+            db.insert_upload_session(&last).await.unwrap();
+            for _ in 0..2 {
+                db.insert_e2ee_blob(&chunked_row(ALICE, &new_id(), MAX, &[(BOB, 1)]))
+                    .await
+                    .unwrap();
+            }
+            assert!(matches!(
+                error_of(complete(&db, &alice, &last.id).await),
+                ErrorType::FileTooLarge { max: 10_000_152_632 }
+            ));
+            assert_eq!(
+                db.fetch_upload_session(&last.id).await.unwrap().state,
+                UploadSessionState::Aborted
+            );
+        })
+        .await;
+    }
+
+    /// Between minting the blob and stamping the session `Completed` both
+    /// rows exist under one id: the budget counts the pair once
+    #[tokio::test]
+    async fn od4_completing_session_with_its_blob_counts_once() {
+        with_db(true, |db| async move {
+            ensure_bucket().await;
+            let _block = override_block(switched_on());
+            let alice = sign_in(&db, ALICE, &device(1)).await;
+            let to = [(ALICE, device(2))];
+            let now = day_start();
+
+            let mut completing = row(ALICE, dm_kind(ALICE, &device(1)), MAX);
+            completing.state = UploadSessionState::Completing;
+            completing.composite_hash = Some(completing.id.clone());
+            db.insert_upload_session(&completing).await.unwrap();
+            db.insert_e2ee_blob(&chunked_row(ALICE, &completing.id, MAX, &[(BOB, 1)]))
+                .await
+                .unwrap();
+            assert_eq!(od4_held(&db, ALICE).await.unwrap(), MAX as u64);
+
+            // Exactly one more file of the same size fits, at create
+            let created = create_at(&db, &alice, MAX, &to, now).await.unwrap();
+            assert_no_room(create_at(&db, &alice, E2EE_CHUNKED_FLOOR + 1, &to, now).await);
+            reap(&db, &created.session_id).await;
+
+            // Stamped: the session leaves the open list and the blob counts
+            db.set_upload_session_completed(&completing.id, &completing.id)
+                .await
+                .unwrap();
+            assert_eq!(od4_held(&db, ALICE).await.unwrap(), MAX as u64);
+            let created = create_at(&db, &alice, MAX, &to, now).await.unwrap();
+            reap(&db, &created.session_id).await;
+
+            // And at complete: a second pair in flight beside a ready upload
+            // is over budget only if counted twice
+            assert!(db.delete_e2ee_blob(&completing.id).await.unwrap());
+            let mut second = row(ALICE, dm_kind(ALICE, &device(1)), MAX);
+            second.state = UploadSessionState::Completing;
+            second.composite_hash = Some(second.id.clone());
+            db.insert_upload_session(&second).await.unwrap();
+            db.insert_e2ee_blob(&chunked_row(ALICE, &second.id, MAX, &[(BOB, 1)]))
+                .await
+                .unwrap();
+            let mut ready = row(ALICE, dm_kind(ALICE, &device(1)), MAX);
+            record_all_parts(&mut ready);
+            db.insert_upload_session(&ready).await.unwrap();
+
+            let outcome = complete(&db, &alice, &ready.id).await;
+            assert!(
+                !matches!(
+                    &outcome,
+                    Err(error) if matches!(error.error_type, ErrorType::FileTooLarge { .. })
+                ),
+                "{outcome:?}"
+            );
+            assert_eq!(
+                db.fetch_upload_session(&ready.id).await.unwrap().state,
+                UploadSessionState::Completing
+            );
+        })
+        .await;
+    }
+
+    /// Create then abort, every 1 h 59 min of one UTC day, at the largest
+    /// size: the first abort is free and each later one is charged, so the
+    /// loop gets 1 + budget / size creates and is then refused until
+    /// midnight. Nothing is held after any step.
+    #[tokio::test]
+    async fn dm_hold_loop_24h_cannot_pin_budget() {
+        with_db(true, |db| async move {
+            ensure_bucket().await;
+            let _block = override_block(switched_on());
+            let alice = sign_in(&db, ALICE, &device(1)).await;
+            let to = [(ALICE, device(2))];
+            let midnight = day_start();
+
+            let mut created_at_step = Vec::new();
+            for step in 0..13_i64 {
+                let now = midnight + Duration::minutes(119 * step);
+                assert_eq!(release_day(&now), release_day(&midnight));
+
+                match create_at(&db, &alice, MAX, &to, now).await {
+                    Ok(created) => {
+                        created_at_step.push(step);
+                        assert_eq!(
+                            abort_at(&db, &alice, &created.session_id, now)
+                                .await
+                                .unwrap(),
+                            StatusCode::NO_CONTENT
+                        );
+                    }
+                    Err(error) => assert!(
+                        matches!(error.error_type, ErrorType::FileTooLarge { max: 0 }),
+                        "step {step}: {error:?}"
+                    ),
+                }
+                assert!(open_sizes(&db, ALICE).await.is_empty(), "step {step}");
+            }
+
+            // The default budget is two files: 1 free + 2 charged
+            assert_eq!(created_at_step, vec![0, 1, 2]);
+            assert_eq!(self_abort_bytes(&db, ALICE, midnight).await, 2 * MAX);
+            // The smallest chunked file is refused as well
+            let late = midnight + Duration::hours(23);
+            assert_no_room(create_at(&db, &alice, E2EE_CHUNKED_FLOOR + 1, &to, late).await);
+
+            // Past midnight the day starts fresh
+            let tomorrow = midnight + Duration::hours(24) + Duration::minutes(1);
+            assert_ne!(release_day(&tomorrow), release_day(&midnight));
+            assert_eq!(self_abort_bytes(&db, ALICE, tomorrow).await, 0);
+            let created = create_at(&db, &alice, MAX, &to, tomorrow).await.unwrap();
+            abort_at(&db, &alice, &created.session_id, tomorrow)
+                .await
+                .unwrap();
+            assert_eq!(self_abort_bytes(&db, ALICE, tomorrow).await, 0);
+        })
+        .await;
+    }
+
+    /// One self-abort of the largest file in a day costs nothing, with room
+    /// for exactly that file; and of five 100 MiB self-aborts in a day the
+    /// first is free and every create after one succeeds
+    #[tokio::test]
+    async fn dm_honest_aborts_are_never_refused() {
+        with_db(true, |db| async move {
+            ensure_bucket().await;
+            let _block = override_block(switched_on());
+            let alice = sign_in(&db, ALICE, &device(1)).await;
+            let to = [(ALICE, device(2))];
+            let today = day_start();
+
+            // A delivered file still unacked: room for one more, no slack
+            db.insert_e2ee_blob(&chunked_row(ALICE, &new_id(), MAX, &[(BOB, 1)]))
+                .await
+                .unwrap();
+
+            let first = create_at(&db, &alice, MAX, &to, today).await.unwrap();
+            abort_at(&db, &alice, &first.session_id, today)
+                .await
+                .unwrap();
+            assert_eq!(self_abort_bytes(&db, ALICE, today).await, 0);
+            let again = create_at(&db, &alice, MAX, &to, today).await.unwrap();
+            reap(&db, &again.session_id).await;
+
+            // Another day: five small aborts, a create after each
+            let later = today + Duration::hours(48);
+            for _ in 0..5 {
+                let created = create_at(&db, &alice, SMALL, &to, later).await.unwrap();
+                assert_eq!(
+                    abort_at(&db, &alice, &created.session_id, later)
+                        .await
+                        .unwrap(),
+                    StatusCode::NO_CONTENT
+                );
+            }
+            let after = create_at(&db, &alice, SMALL, &to, later).await.unwrap();
+            reap(&db, &after.session_id).await;
+            assert_eq!(self_abort_bytes(&db, ALICE, later).await, 4 * SMALL);
+            assert_eq!(self_abort_bytes(&db, ALICE, today).await, 0);
+        })
+        .await;
+    }
+
+    /// Only the abort that flips the session is counted: a repeat, a
+    /// stranger's attempt and a refused abort change nothing
+    #[tokio::test]
+    async fn dm_self_abort_charged_once_per_session() {
+        with_db(true, |db| async move {
+            ensure_bucket().await;
+            let _block = override_block(switched_on());
+            let alice = sign_in(&db, ALICE, &device(1)).await;
+            let mallory = sign_in(&db, MALLORY, &device(1)).await;
+            let to = [(ALICE, device(2))];
+            let now = day_start();
+
+            let mut ids = Vec::new();
+            for extra in 0..3 {
+                let created = create_at(&db, &alice, SMALL + extra, &to, now)
+                    .await
+                    .unwrap();
+                ids.push(created.session_id);
+            }
+
+            // The day's free one, and a repeat of it
+            for _ in 0..3 {
+                assert_eq!(
+                    abort_at(&db, &alice, &ids[0], now).await.unwrap(),
+                    StatusCode::NO_CONTENT
+                );
+                assert_eq!(self_abort_bytes(&db, ALICE, now).await, 0);
+            }
+
+            // A stranger's abort is the 404 and counts for nobody
+            assert_not_found(abort_at(&db, &mallory, &ids[1], now).await);
+            assert_eq!(
+                db.fetch_upload_session(&ids[1]).await.unwrap().state,
+                UploadSessionState::Pending
+            );
+
+            // The second is charged its declared size, once
+            for _ in 0..3 {
+                assert_eq!(
+                    abort_at(&db, &alice, &ids[1], now).await.unwrap(),
+                    StatusCode::NO_CONTENT
+                );
+                assert_eq!(self_abort_bytes(&db, ALICE, now).await, SMALL + 1);
+            }
+
+            // A completing session cannot be aborted and is not counted
+            let mut completing = row(ALICE, dm_kind(ALICE, &device(1)), SMALL);
+            completing.state = UploadSessionState::Completing;
+            completing.composite_hash = Some(completing.id.clone());
+            db.insert_upload_session(&completing).await.unwrap();
+            assert!(matches!(
+                error_of(abort_at(&db, &alice, &completing.id, now).await),
+                ErrorType::UploadSessionConflict
+            ));
+            assert_eq!(self_abort_bytes(&db, ALICE, now).await, SMALL + 1);
+
+            assert_eq!(abort_at(&db, &alice, &ids[2], now).await.unwrap(), StatusCode::NO_CONTENT);
+            assert_eq!(self_abort_bytes(&db, ALICE, now).await, (SMALL + 1) + (SMALL + 2));
+            assert_eq!(self_abort_bytes(&db, MALLORY, now).await, 0);
+        })
+        .await;
+    }
+
+    /// m7 holds with the charge in place: abort answers and counts with the
+    /// block off or invalid, and answers when the charge itself fails
+    #[tokio::test]
+    async fn dm_abort_answers_when_charge_fails_or_flag_off() {
+        with_db(true, |db| async move {
+            ensure_bucket().await;
+            let alice = sign_in(&db, ALICE, &device(1)).await;
+            let to = [(ALICE, device(2))];
+            let now = day_start();
+
+            let on = override_block(switched_on());
+            let mut ids = Vec::new();
+            for extra in 0..3 {
+                let created = create_at(&db, &alice, SMALL + extra, &to, now)
+                    .await
+                    .unwrap();
+                ids.push(created.session_id);
+            }
+            drop(on);
+
+            {
+                let _off = override_block(E2eeAttachmentFeatures::default());
+                for id in &ids[..2] {
+                    assert_eq!(
+                        abort_at(&db, &alice, id, now).await.unwrap(),
+                        StatusCode::NO_CONTENT
+                    );
+                }
+                assert_eq!(self_abort_bytes(&db, ALICE, now).await, SMALL + 1);
+            }
+            {
+                let _invalid = override_block(invalid());
+                assert_eq!(
+                    abort_at(&db, &alice, &ids[2], now).await.unwrap(),
+                    StatusCode::NO_CONTENT
+                );
+                assert_eq!(self_abort_bytes(&db, ALICE, now).await, (SMALL + 1) + (SMALL + 2));
+            }
+
+            // A row whose declared size no counter accepts: the charge fails
+            let _on = override_block(switched_on());
+            let mut broken = row(ALICE, dm_kind(ALICE, &device(1)), SMALL);
+            broken.total_size = -1;
+            db.insert_upload_session(&broken).await.unwrap();
+            assert!(
+                db.charge_e2ee_self_abort(ALICE, release_day(&now), broken.total_size, 1)
+                    .await
+                    .is_err(),
+                "setup: this charge is refused"
+            );
+
+            assert_eq!(
+                abort_at(&db, &alice, &broken.id, now).await.unwrap(),
+                StatusCode::NO_CONTENT
+            );
+            assert_eq!(
+                db.fetch_upload_session(&broken.id).await.unwrap().state,
+                UploadSessionState::Aborted
+            );
+            assert_eq!(self_abort_bytes(&db, ALICE, now).await, (SMALL + 1) + (SMALL + 2));
         })
         .await;
     }

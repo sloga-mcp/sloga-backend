@@ -22,6 +22,7 @@ mod api;
 pub mod clamav;
 mod download;
 mod e2ee;
+mod e2ee_egress;
 mod e2ee_upload;
 pub mod exif;
 pub mod metadata;
@@ -56,6 +57,7 @@ struct AppState {
         e2ee::upload_blob,
         e2ee::fetch_blob,
         e2ee::delete_blob,
+        e2ee::ack_blob,
         e2ee_upload::create_e2ee_upload,
         e2ee_upload::e2ee_upload_limits,
         e2ee_upload::get_e2ee_upload,
@@ -822,6 +824,7 @@ mod tests {
                 &[Post],
             ),
             ("/e2ee/{blob_id}", &[Get, Delete]),
+            ("/e2ee/{blob_id}/ack", &[Post]),
         ] {
             let item = doc
                 .paths

@@ -115,6 +115,12 @@ pub async fn router() -> Router<AppState> {
                 .delete(crate::e2ee::delete_blob)
                 .options(options),
         )
+        // A recipient device's ack of a chunked blob. Blob ids are ULIDs,
+        // never `upload`, so this cannot shadow the session routes below.
+        .route(
+            "/e2ee/:blob_id/ack",
+            post(crate::e2ee::ack_blob).options(options),
+        )
         // Chunked E2EE DM uploads. The literal `upload` segment wins over
         // `/e2ee/:blob_id`, and `create` and `limits` over `:session_id`
         // (session ids are ULIDs, never either word).
@@ -1404,6 +1410,49 @@ mod router_tests {
             status(address, "GET", "/e2ee/01BLOB").await,
             StatusCode::UNAUTHORIZED
         );
+    }
+
+    /// The chunked blob ack reaches its own handler: with no credentials
+    /// the handler's first extractor answers 401. Without the route the
+    /// path falls to `/:tag/:file_id/:file_name`, which takes no POST
+    /// (405). Its neighbours still resolve.
+    #[tokio::test]
+    async fn router_resolves_ack_route() {
+        let address = serve().await;
+
+        assert_eq!(
+            status(address, "POST", "/e2ee/01BLOB/ack").await,
+            StatusCode::UNAUTHORIZED
+        );
+        // The preflight a webview sends first
+        assert_eq!(
+            status(address, "OPTIONS", "/e2ee/01BLOB/ack").await,
+            StatusCode::OK
+        );
+        // A method the ack does not take is refused on the ack path, never
+        // handed to the blob or the tag routes
+        for method in ["GET", "DELETE", "PUT"] {
+            assert_eq!(
+                status(address, method, "/e2ee/01BLOB/ack").await,
+                StatusCode::METHOD_NOT_ALLOWED,
+                "{method}"
+            );
+        }
+
+        // The blob route and the chunked session routes are where they were
+        for (method, path) in [
+            ("GET", "/e2ee/01BLOB"),
+            ("DELETE", "/e2ee/01BLOB"),
+            ("GET", "/e2ee/upload/01SESSION"),
+            ("DELETE", "/e2ee/upload/01SESSION"),
+            ("POST", "/e2ee/upload/01SESSION/complete"),
+        ] {
+            assert_eq!(
+                status(address, method, path).await,
+                StatusCode::UNAUTHORIZED,
+                "{method} {path}"
+            );
+        }
     }
 
     // -----------------------------------------------------------------

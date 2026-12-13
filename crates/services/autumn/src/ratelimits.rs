@@ -25,6 +25,11 @@ impl RatelimitResolver<Parts> for AutumnRatelimits {
             // fetched a backlog releases it); the bucket is separate so that
             // neither can starve the other
             (&Method::DELETE, &["e2ee", _]) => ("e2ee_delete", None),
+            // Chunked blob ack: one per delivered blob, so it shares the
+            // modest chunked session bucket. The arm pins the literals, the
+            // method and the segment count, and sits above the generic
+            // chunked arms
+            (&Method::POST, &["e2ee", _, "ack"]) => ("upload_session", None),
             // Protected channel blobs (ciphertext only). Own buckets, so they
             // never share accounting with the E2EE blob routes above. Both
             // arms pin the literal `protected` and `blobs` segments and the
@@ -347,6 +352,82 @@ mod tests {
         assert_eq!(
             bucket(Method::POST, "/e2ee"),
             ("e2ee_upload".to_string(), 10)
+        );
+    }
+
+    /// The chunked blob ack spends the chunked session bucket instead of
+    /// falling through to `any`
+    #[test]
+    fn ack_has_the_upload_session_bucket() {
+        let session = ("upload_session".to_string(), 20);
+        for uri in [
+            "/e2ee/01BLOB/ack",
+            "/e2ee/01BLOB/ack/",
+            "/e2ee/01BLOB/ack?x=1",
+        ] {
+            assert_eq!(bucket(Method::POST, uri), session, "POST {uri}");
+        }
+
+        // The same bucket as the session routes of a chunked upload
+        assert_eq!(
+            bucket(Method::POST, "/e2ee/01BLOB/ack"),
+            bucket(Method::POST, "/e2ee/upload/01SESSION/complete"),
+        );
+    }
+
+    /// The ack arm: right method and shape only; anything near it resolves
+    /// as it did before the arm existed
+    #[test]
+    fn ack_arm_pins_shape() {
+        // Right path, wrong method
+        for method in [
+            Method::GET,
+            Method::HEAD,
+            Method::DELETE,
+            Method::PUT,
+            Method::PATCH,
+            Method::OPTIONS,
+        ] {
+            assert_bucket(method, "/e2ee/01BLOB/ack", ("any", None));
+        }
+
+        // Wrong literal segment
+        for uri in [
+            "/other/01BLOB/ack",
+            "/E2ee/01BLOB/ack",
+            "/e2ee/01BLOB/acks",
+            "/e2ee/01BLOB/Ack",
+            "/attachments/01FILE/ack",
+            "/protected/01CHN/ack",
+        ] {
+            assert_bucket(Method::POST, uri, ("any", None));
+        }
+
+        // Wrong segment count
+        for uri in [
+            "/e2ee/ack",
+            "/e2ee/01BLOB/ack/extra",
+            "/e2ee/01CHN/01BLOB/ack",
+            "/prefix/e2ee/01BLOB/ack",
+        ] {
+            assert_bucket(Method::POST, uri, ("any", None));
+        }
+
+        // The routes beside it are unchanged
+        assert_bucket(Method::POST, "/e2ee", ("e2ee_upload", None));
+        assert_bucket(Method::GET, "/e2ee/01BLOB", ("e2ee_fetch", None));
+        assert_bucket(Method::HEAD, "/e2ee/01BLOB", ("e2ee_fetch", None));
+        assert_bucket(Method::DELETE, "/e2ee/01BLOB", ("e2ee_delete", None));
+        assert_bucket(Method::POST, "/e2ee/upload/create", ("upload_create", None));
+        assert_bucket(
+            Method::POST,
+            "/e2ee/upload/01SESSION/complete",
+            ("upload_session", None),
+        );
+        assert_bucket(
+            Method::DELETE,
+            "/e2ee/upload/01SESSION",
+            ("upload_session", None),
         );
     }
 
