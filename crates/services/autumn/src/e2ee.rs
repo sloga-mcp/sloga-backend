@@ -2130,6 +2130,55 @@ pub(crate) mod tests {
         .await;
     }
 
+    /// When the store refuses the delete behind the last ack, the ack is
+    /// still a 204 and the row stays, fully fetched, for the TTL sweep. The
+    /// device has released it all the same, and a repeated ack tries the
+    /// delete again.
+    #[tokio::test]
+    async fn ack_with_failed_object_delete_answers_204_and_keeps_row() {
+        with_db(true, |db| async move {
+            let bob = sign_in(&db, BOB, &device(1)).await;
+            let expires_at = Some(at(NOW_SECS + 3_600));
+            let mut blob = blob(MISSING_BUCKET, &[(BOB, 1)]);
+            blob.path = Some(format!("e2ee_chunked/{}", blob.id));
+            blob.chunked = true;
+            blob.expires_at = expires_at;
+            db.insert_e2ee_blob(&blob).await.unwrap();
+            assert!(
+                delete_from_s3(MISSING_BUCKET, &blob.object_path())
+                    .await
+                    .is_err(),
+                "setup: the store refuses this delete"
+            );
+
+            // The second ack retries the delete, which fails again
+            for _ in 0..2 {
+                assert_eq!(
+                    ack(&db, &bob, &blob.id).await.unwrap(),
+                    StatusCode::NO_CONTENT
+                );
+
+                // The row is what the sweep finds the object by
+                let row = db.fetch_e2ee_blob(&blob.id).await.unwrap();
+                assert!(row.chunked && row.fully_fetched());
+                assert_eq!(row.recipients.len(), 1);
+                assert_eq!(row.object_path(), blob.object_path());
+                assert_eq!(row.expires_at, expires_at);
+                assert_eq!(
+                    fetched_by(&db, &blob).await,
+                    vec![(BOB.to_string(), device(1))]
+                );
+
+                // Released: refused before the range and the store
+                assert_not_found(fetch(&db, &bob, &blob.id).await);
+                assert_not_found(get_at(&db, &bob, &blob.id, Some("bytes=0-9"), NOW_SECS).await);
+                assert_not_found(head_at(&db, &bob, &blob.id, None, NOW_SECS).await);
+                assert_eq!(served(&db, &blob, BOB, 1).await, 0);
+            }
+        })
+        .await;
+    }
+
     /// Gate 2: one recipient has fetched and acked, the other is part of
     /// the way through. The object and the row stay until the second one
     /// acks, and the second one can resume.
@@ -3308,6 +3357,109 @@ pub(crate) mod tests {
             assert_eq!(gone, absent);
 
             server.abort();
+        })
+        .await;
+    }
+
+    /// Over the wire: a device that released a chunked blob and a blob that
+    /// does not exist get the same status, the same body bytes and the same
+    /// headers, whatever the range. Nothing in the answer carries the size.
+    #[allow(clippy::disallowed_methods)]
+    #[tokio::test]
+    async fn released_and_gone_chunked_get_are_indistinguishable_over_http() {
+        with_db(true, |db| async move {
+            let bob = sign_in(&db, BOB, &device(1)).await;
+            let carol = sign_in(&db, CAROL, &device(1)).await;
+            for (user, session) in [&bob, &carol] {
+                db.insert_user(user).await.unwrap();
+                db.save_session(session).await.unwrap();
+            }
+            let blob = chunked_blob(&db, &pseudo_random(SIZE, 40), &[(BOB, 1), (CAROL, 1)]).await;
+            let path = format!("/e2ee/{}", blob.id);
+            let missing = format!("/e2ee/{}", ulid::Ulid::new());
+
+            let state = AppState {
+                database: db.clone(),
+                ratelimit_storage: ratelimiter::RatelimitStorage::new(AutumnRatelimits),
+            };
+            let app = crate::api::router()
+                .await
+                .layer(from_fn_with_state(
+                    state.clone(),
+                    ratelimiter::ratelimit_middleware,
+                ))
+                .with_state(state);
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let address = listener.local_addr().unwrap();
+            let server = tokio::spawn(async move {
+                axum::serve(listener, app.into_make_service())
+                    .await
+                    .unwrap();
+            });
+
+            let bob_token = ("X-Session-Token", bob.1.token.as_str());
+            let carol_token = ("X-Session-Token", carol.1.token.as_str());
+
+            // Bob releases; Carol has not, so the row and the object stay
+            let ack_path = format!("{path}/ack");
+            let (status, ..) = http(address, "POST", &ack_path, &[bob_token]).await;
+            assert_eq!(status, 204);
+            assert_eq!(
+                fetched_by(&db, &blob).await,
+                vec![(BOB.to_string(), device(1))]
+            );
+            assert!(object_exists(&blob).await);
+
+            // The head without the lines that differ between any two
+            // requests: the clock and the rate limiter's countdown
+            fn stable(head: &str) -> Vec<&str> {
+                head.lines()
+                    .filter(|line| {
+                        !line.starts_with("date:")
+                            && !line.starts_with("x-ratelimit-remaining:")
+                            && !line.starts_with("x-ratelimit-reset-after:")
+                    })
+                    .collect()
+            }
+
+            for (method, range) in [
+                ("GET", None),
+                ("GET", Some("bytes=0-9")),
+                ("GET", Some("bytes=5000-")),
+                ("GET", Some("bytes=abc")),
+                ("HEAD", None),
+            ] {
+                let mut headers = vec![bob_token];
+                if let Some(range) = range {
+                    headers.push(("Range", range));
+                }
+                let (status, head, released) = http(address, method, &path, &headers).await;
+                assert_eq!(status, 404, "{method} {range:?}: {head}");
+                let (status, gone_head, gone) = http(address, method, &missing, &headers).await;
+                assert_eq!(status, 404, "{method} {range:?}: {gone_head}");
+
+                assert_eq!(released.as_bytes(), gone.as_bytes(), "{method} {range:?}");
+                assert_eq!(stable(&head), stable(&gone_head), "{method} {range:?}");
+                for line in head.lines() {
+                    for name in ["content-range:", "accept-ranges:", "content-disposition:"] {
+                        assert!(!line.starts_with(name), "{head}");
+                    }
+                    assert_ne!(line, "content-length: 1000", "{head}");
+                }
+            }
+
+            // Control: the blob is there, and to a device that has not
+            // released it the same requests do carry its size
+            let (status, head, _) = http(address, "HEAD", &path, &[carol_token]).await;
+            assert_eq!(status, 200, "{head}");
+            assert!(head.contains("content-length: 1000"), "{head}");
+            let unsatisfiable = [carol_token, ("Range", "bytes=5000-")];
+            let (status, head, _) = http(address, "GET", &path, &unsatisfiable).await;
+            assert_eq!(status, 416, "{head}");
+            assert!(head.contains("content-range: bytes */1000"), "{head}");
+
+            server.abort();
+            discard(&blob).await;
         })
         .await;
     }

@@ -13,7 +13,9 @@
 //! while `[features.e2ee_attachments]` is on and are never refused.
 //!
 //! Chunked fetches fail closed: a counter that cannot be read or written
-//! serves nothing. The fleet count itself never fails a fetch or a stream.
+//! serves nothing. The fleet count itself never fails a fetch. A metered
+//! stream is cut short once its own add finds the day at the fleet cap, so
+//! the cap bounds a burst to about `FLEET_FLUSH_BYTES` per open stream.
 
 use futures::{Stream, StreamExt};
 use revolt_config::E2eeEgressLimits;
@@ -267,7 +269,8 @@ async fn claim_fleet_alert(db: &Database, day: i32, full: bool, threshold: i64) 
 /// until the next UTC midnight, once the day's fleet counter is at
 /// `fleet_bytes_per_day`. Reads only and fails closed. The fleet is counted
 /// as it is streamed, so the request's own `length` is not part of the
-/// test; the overshoot is what the streams already open still send.
+/// test; the overshoot is what `meter_fleet` lets each open stream send
+/// before it cuts it, about `FLEET_FLUSH_BYTES`.
 pub(crate) async fn check_fleet_chunked(
     db: &Database,
     _length: u64,
@@ -294,14 +297,34 @@ pub(crate) async fn check_fleet_chunked(
     }))
 }
 
+/// The fleet counter after one add: the UTC day and the bytes it holds
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct FleetTotal {
+    day: i32,
+    bytes: i64,
+}
+
 /// Add `bytes` to the fleet counter of `now_secs`' day, whatever it holds,
 /// and raise the alerts whose mark this add crossed. Returns those alerts.
 async fn add_fleet(db: &Database, bytes: u64, now_secs: i64, cap: i64) -> Result<Vec<FleetAlert>> {
+    let (_, alerts) = add_fleet_counted(db, bytes, now_secs, cap).await?;
+
+    Ok(alerts)
+}
+
+/// `add_fleet`, with the day's total after the add; `None` when there was
+/// nothing to add
+async fn add_fleet_counted(
+    db: &Database,
+    bytes: u64,
+    now_secs: i64,
+    cap: i64,
+) -> Result<(Option<FleetTotal>, Vec<FleetAlert>)> {
     let day = day_window(now_secs)?.day;
     let bytes = i64::try_from(bytes).map_err(|_| create_error!(InternalError))?;
     // An add of nothing would still create the day's counter
     if bytes == 0 {
-        return Ok(Vec::new());
+        return Ok((None, Vec::new()));
     }
 
     // Never conditional: the fleet count only measures, the check refuses
@@ -330,13 +353,28 @@ async fn add_fleet(db: &Database, bytes: u64, now_secs: i64, cap: i64) -> Result
         alert.raise();
     }
 
-    Ok(alerts)
+    Ok((Some(FleetTotal { day, bytes: total }), alerts))
 }
 
-/// `add_fleet` for callers that must not fail: a fault is logged
-async fn record_fleet(db: Database, bytes: u64, now_secs: i64, cap: i64) {
-    if let Err(error) = add_fleet(&db, bytes, now_secs, cap).await {
-        tracing::error!("E2EE_EGRESS_COUNT_FAILED bytes={bytes} error={error:?}");
+/// `add_fleet` for callers that must not fail: a fault is logged. Returns
+/// the day's total after the add, `None` when the add failed or was empty.
+async fn record_fleet(db: Database, bytes: u64, now_secs: i64, cap: i64) -> Option<FleetTotal> {
+    match add_fleet_counted(&db, bytes, now_secs, cap).await {
+        Ok((counted, _)) => counted,
+        Err(error) => {
+            tracing::error!("E2EE_EGRESS_COUNT_FAILED bytes={bytes} error={error:?}");
+            None
+        }
+    }
+}
+
+/// The day an in-stream add ends its stream for: the add went through and
+/// left that day's total at or over the cap. A failed add ends nothing.
+fn cut_day(counted: Option<FleetTotal>, cap: i64) -> Option<i32> {
+    match counted {
+        Some(total) if total.bytes >= cap => Some(total.day),
+        Some(_) => None,
+        None => None,
     }
 }
 
@@ -358,7 +396,9 @@ pub(crate) async fn count_fleet_one_shot(db: &Database, length: u64, now_secs: i
 /// counter. Dropping it adds them.
 struct FleetTally {
     db: Database,
+    /// The request clock, and the monotonic clock when it was read
     now_secs: i64,
+    started: tokio::time::Instant,
     cap: i64,
     pending: u64,
 }
@@ -366,20 +406,20 @@ struct FleetTally {
 impl FleetTally {
     /// Start adding what is pending, in a task of its own: the add runs to
     /// its end even when the stream is dropped meanwhile, so it is neither
-    /// lost nor made twice.
-    fn flush(&mut self) -> Option<tokio::task::JoinHandle<()>> {
+    /// lost nor made twice. The add goes to the UTC day of the moment it is
+    /// started, which is not the stream's first day once midnight has passed.
+    fn flush(&mut self) -> Option<tokio::task::JoinHandle<Option<FleetTotal>>> {
         let bytes = std::mem::take(&mut self.pending);
         if bytes == 0 {
             return None;
         }
 
+        let elapsed = i64::try_from(self.started.elapsed().as_secs()).unwrap_or(i64::MAX);
+        let flush_secs = self.now_secs.saturating_add(elapsed);
         match tokio::runtime::Handle::try_current() {
-            Ok(runtime) => Some(runtime.spawn(record_fleet(
-                self.db.clone(),
-                bytes,
-                self.now_secs,
-                self.cap,
-            ))),
+            Ok(runtime) => {
+                Some(runtime.spawn(record_fleet(self.db.clone(), bytes, flush_secs, self.cap)))
+            }
             Err(_) => {
                 tracing::error!("E2EE_EGRESS_COUNT_FAILED bytes={bytes} error=no runtime");
                 None
@@ -396,12 +436,32 @@ impl Drop for FleetTally {
 }
 
 /// Wraps a chunked response stream and counts the bytes it yields toward the
-/// fleet counter of `now_secs`' day (an unconditional add). The bytes are
-/// added each time `FLEET_FLUSH_BYTES` of them are un-flushed, and once more
-/// when the stream ends or is dropped; the drop path adds from a spawned
-/// task. After each add the alert rule runs against `fleet_bytes_per_day`.
-/// Items pass through untouched. A failed add logs `E2EE_EGRESS_COUNT_FAILED`
-/// and never breaks the stream.
+/// fleet counter (an unconditional add). The bytes are added each time
+/// `FLEET_FLUSH_BYTES` of them are un-flushed, and once more when the stream
+/// ends or is dropped; the drop path adds from a spawned task. After each add
+/// the alert rule runs against `fleet_bytes_per_day`. Items pass through
+/// untouched.
+///
+/// Each add goes to the UTC day of the moment it is made: `now_secs` is the
+/// request clock, advanced by the monotonic time since this call. A stream
+/// that runs past midnight counts its later bytes toward the new day.
+///
+/// Cut at the cap: when an add made mid-stream leaves its day's total at or
+/// over `fleet_bytes_per_day`, the chunk that crossed the flush mark is still
+/// yielded (it is in that total), the inner stream is dropped, and the next
+/// poll ends the stream. No error item is made. The body is then shorter
+/// than its Content-Length, so the client sees a failed transfer, and its
+/// resume is refused by `check_fleet_chunked`. Logged once per cut stream
+/// as `E2EE_EGRESS_STREAM_CUT`. The adds at the end and on drop cut nothing.
+///
+/// So once the counter is at the cap, a stream sends at most what it had not
+/// yet added: under `FLEET_FLUSH_BYTES` plus one chunk. The overshoot of the
+/// cap is bounded by about `FLEET_FLUSH_BYTES` per concurrent stream, not by
+/// the length of those streams. (One-shot fetches are never refused and are
+/// outside this bound.)
+///
+/// A failed add logs `E2EE_EGRESS_COUNT_FAILED` and neither cuts nor breaks
+/// the stream.
 pub(crate) fn meter_fleet<S, B, E>(
     stream: S,
     db: Database,
@@ -416,13 +476,16 @@ where
     let tally = FleetTally {
         db,
         now_secs,
+        started: tokio::time::Instant::now(),
         cap: fleet_bytes_per_day,
         pending: 0,
     };
 
     futures::stream::unfold(
-        (Box::pin(stream), tally),
-        |(mut stream, mut tally)| async move {
+        (Some(Box::pin(stream)), tally),
+        |(stream, mut tally)| async move {
+            // `None` after a cut: the inner stream is gone, nothing is pending
+            let mut stream = stream?;
             let Some(item) = stream.next().await else {
                 if let Some(add) = tally.flush() {
                     let _ = add.await;
@@ -435,19 +498,29 @@ where
                 Err(_) => 0,
             };
             tally.pending = tally.pending.saturating_add(yielded);
+            let mut cut = None;
             if tally.pending >= FLEET_FLUSH_BYTES {
                 if let Some(add) = tally.flush() {
-                    let _ = add.await;
+                    // An add that failed, or whose task did, counts as none
+                    cut = cut_day(add.await.ok().flatten(), tally.cap);
                 }
             }
+            if let Some(day) = cut {
+                let cap = tally.cap;
+                tracing::warn!("E2EE_EGRESS_STREAM_CUT day={day} cap={cap}");
+                // This chunk is counted and is the last one
+                return Some((item, (None, tally)));
+            }
 
-            Some((item, (stream, tally)))
+            Some((item, (Some(stream), tally)))
         },
     )
 }
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
     use std::time::Duration as StdDuration;
 
     use axum::body::Bytes;
@@ -523,6 +596,46 @@ mod tests {
     fn chunks(len: usize, count: usize) -> impl Stream<Item = std::io::Result<Bytes>> + Send {
         let chunk = Bytes::from(vec![7u8; len]);
         futures::stream::iter((0..count).map(move |_| Ok(chunk.clone())))
+    }
+
+    /// `chunks`, and the number of chunks the stream has handed out. The
+    /// stream holds the only other reference to that number.
+    fn counted_chunks(
+        len: usize,
+        count: usize,
+    ) -> (
+        impl Stream<Item = std::io::Result<Bytes>> + Send,
+        Arc<AtomicUsize>,
+    ) {
+        let handed_out = Arc::new(AtomicUsize::new(0));
+        let counter = handed_out.clone();
+        let chunk = Bytes::from(vec![7u8; len]);
+        let stream = futures::stream::iter((0..count).map(move |_| {
+            counter.fetch_add(1, Ordering::SeqCst);
+            Ok(chunk.clone())
+        }));
+
+        (stream, handed_out)
+    }
+
+    /// Read a metered stream of sixteen 8 MiB chunks (128 MiB) until it
+    /// ends: the lengths that arrived, and the chunks the inner stream
+    /// handed out. The inner stream is dropped by then.
+    async fn read_metered(db: &Database, now_secs: i64, cap: i64) -> (Vec<usize>, usize) {
+        let (source, handed_out) = counted_chunks(8 * MIB, 16);
+        let mut stream = Box::pin(meter_fleet(source, db.clone(), now_secs, cap));
+        let mut lengths = Vec::new();
+        while let Some(chunk) = stream.next().await {
+            lengths.push(chunk.unwrap().len());
+        }
+        assert_eq!(Arc::strong_count(&handed_out), 1, "inner stream is held");
+        drop(stream);
+
+        // Nothing is asked of the inner stream, or added, afterwards
+        for _ in 0..64 {
+            tokio::task::yield_now().await;
+        }
+        (lengths, handed_out.load(Ordering::SeqCst))
     }
 
     /// Wait, without sleeping, until the fleet counter of `DAY` holds
@@ -886,7 +999,8 @@ mod tests {
                 assert!(!db.claim_e2ee_fleet_alert(DAY, is_full, 0).await.unwrap());
             }
 
-            // It measures and never refuses; the check does
+            // No add was made mid-stream, so nothing was cut; the check
+            // refuses what comes next
             assert_eq!(
                 retry_after_of(check_fleet_chunked(&db, 1, NOW_SECS, CAP).await),
                 TO_MIDNIGHT
@@ -909,7 +1023,9 @@ mod tests {
                 "setup: the add must fail"
             );
 
-            for now_secs in [NOW_SECS, -1] {
+            // The meter's clock moves on from `now_secs`, so the clock no
+            // day fits is a day before 1970, not a second
+            for now_secs in [NOW_SECS, -86_400] {
                 // The second chunk crosses the flush mark: one failed add
                 // mid-stream and one at the end
                 let source = chunks(16 * MIB, 2).chain(chunks(9, 1));
@@ -941,6 +1057,189 @@ mod tests {
                 chunk.unwrap();
             }
             assert_eq!(fleet(&db, DAY + 1).await, 18);
+        })
+        .await;
+    }
+
+    /// The add made at a 32 MiB mark that leaves the day at or over the cap
+    /// ends the stream: the chunk that crossed the mark arrives, then the
+    /// end, the inner stream is asked for nothing more, and the counter
+    /// holds exactly the bytes that arrived
+    #[tokio::test]
+    async fn fleet_meter_cuts_the_stream_at_the_cap() {
+        with_db(true, |db| async move {
+            const SEED: i64 = 10 * MIB as i64;
+            const CAP: i64 = 40 * MIB as i64;
+            let flush = FLEET_FLUSH_BYTES as i64;
+
+            // 10 MiB under a cap of 40 MiB: the fetch is admitted
+            db.add_e2ee_day_bytes(E2eeDayScope::Fleet, None, DAY, SEED, None)
+                .await
+                .unwrap();
+            check_fleet_chunked(&db, 1, NOW_SECS, CAP).await.unwrap();
+
+            let (source, handed_out) = counted_chunks(8 * MIB, 16);
+            let mut stream = Box::pin(meter_fleet(source, db.clone(), NOW_SECS, CAP));
+            for taken in 1..=3 {
+                assert_eq!(stream.next().await.unwrap().unwrap().len(), 8 * MIB);
+                assert_eq!(fleet(&db, DAY).await, SEED, "after chunk {taken}");
+            }
+            // The fourth chunk crosses the mark: 42 MiB, over the cap. It
+            // still arrives, and the inner stream is dropped with it
+            assert_eq!(stream.next().await.unwrap().unwrap().len(), 8 * MIB);
+            assert_eq!(fleet(&db, DAY).await, SEED + flush);
+            assert_eq!(Arc::strong_count(&handed_out), 1, "inner stream is held");
+            // Then the end, 96 MiB early
+            assert!(stream.next().await.is_none());
+            drop(stream);
+            for _ in 0..64 {
+                tokio::task::yield_now().await;
+            }
+            assert_eq!(handed_out.load(Ordering::SeqCst), 4);
+            assert_eq!(fleet(&db, DAY).await, SEED + flush);
+
+            // The add that crossed the cap claimed its alert, and the resume
+            // is refused
+            assert!(!db.claim_e2ee_fleet_alert(DAY, true, 0).await.unwrap());
+            assert_eq!(
+                retry_after_of(check_fleet_chunked(&db, 1, NOW_SECS, CAP).await),
+                TO_MIDNIGHT
+            );
+
+            // A total that only reaches the cap cuts too: the second add of
+            // a day that began empty, with the cap at 64 MiB
+            let tomorrow = NOW_SECS + 86_400;
+            let (lengths, handed_out) = read_metered(&db, tomorrow, 2 * flush).await;
+            assert_eq!(lengths, vec![8 * MIB; 8]);
+            assert_eq!(handed_out, 8);
+            assert_eq!(fleet(&db, DAY + 1).await, 2 * flush);
+            assert_eq!(fleet(&db, DAY).await, SEED + flush);
+        })
+        .await;
+    }
+
+    /// The control of the test above: one byte of cap more than the stream
+    /// can reach, and the same stream runs to its end
+    #[tokio::test]
+    async fn fleet_meter_below_cap_runs_to_the_end() {
+        with_db(true, |db| async move {
+            const SEED: i64 = 10 * MIB as i64;
+            const LENGTH: i64 = 128 * MIB as i64;
+
+            db.add_e2ee_day_bytes(E2eeDayScope::Fleet, None, DAY, SEED, None)
+                .await
+                .unwrap();
+            // The last 32 MiB add leaves the day one byte under this cap
+            let cap = SEED + LENGTH + 1;
+            let (lengths, handed_out) = read_metered(&db, NOW_SECS, cap).await;
+            assert_eq!(lengths, vec![8 * MIB; 16]);
+            assert_eq!(handed_out, 16);
+            assert_eq!(fleet(&db, DAY).await, SEED + LENGTH);
+            check_fleet_chunked(&db, 1, NOW_SECS, cap).await.unwrap();
+
+            // And with no cap to speak of
+            let tomorrow = NOW_SECS + 86_400;
+            let (lengths, handed_out) = read_metered(&db, tomorrow, i64::MAX).await;
+            assert_eq!((lengths.len(), handed_out), (16, 16));
+            assert_eq!(fleet(&db, DAY + 1).await, LENGTH);
+        })
+        .await;
+    }
+
+    /// Only an add that went through can cut. A counter far over the cap
+    /// that cannot take the add leaves the stream whole and without an error
+    /// item; a counter at the cap that takes it cuts the same stream.
+    #[tokio::test]
+    async fn fleet_meter_failed_add_does_not_cut() {
+        with_db(true, |db| async move {
+            const CAP: i64 = 1_000;
+            db.add_e2ee_day_bytes(E2eeDayScope::Fleet, None, DAY, i64::MAX, None)
+                .await
+                .unwrap();
+            assert!(
+                add_fleet(&db, 1, NOW_SECS, CAP).await.is_err(),
+                "setup: the add must fail"
+            );
+
+            // Four failed adds mid-stream, on a day far over the cap, and
+            // on a clock no day fits (a day before 1970: the meter's clock
+            // moves on from `now_secs`)
+            for now_secs in [NOW_SECS, -86_400] {
+                let (lengths, handed_out) = read_metered(&db, now_secs, CAP).await;
+                assert_eq!(lengths, vec![8 * MIB; 16]);
+                assert_eq!(handed_out, 16);
+            }
+
+            // The same stream and cap on a day whose counter works
+            let tomorrow = NOW_SECS + 86_400;
+            db.add_e2ee_day_bytes(E2eeDayScope::Fleet, None, DAY + 1, CAP, None)
+                .await
+                .unwrap();
+            let (lengths, handed_out) = read_metered(&db, tomorrow, CAP).await;
+            assert_eq!(lengths, vec![8 * MIB; 4]);
+            assert_eq!(handed_out, 4);
+            assert_eq!(fleet(&db, DAY + 1).await, CAP + FLEET_FLUSH_BYTES as i64);
+        })
+        .await;
+    }
+
+    /// Each add goes to the UTC day it is made in: a stream that starts two
+    /// seconds before midnight and makes its second add after it
+    ///
+    /// The clock is not paused for the whole test: a paused clock jumps to
+    /// the next timer whenever the runtime waits, and a database round trip
+    /// is such a wait. It is frozen only around the one `advance`.
+    #[tokio::test]
+    async fn fleet_meter_books_each_flush_to_its_own_day() {
+        with_db(true, |db| async move {
+            const CAP: i64 = i64::MAX;
+            const BEFORE_MIDNIGHT: u64 = 2;
+            let flush = FLEET_FLUSH_BYTES as i64;
+            let start = NOW_SECS + (TO_MIDNIGHT - BEFORE_MIDNIGHT) as i64;
+            assert_eq!(egress_window(start).unwrap().day, DAY);
+
+            // Nine chunks of 8 MiB
+            let mut stream = Box::pin(meter_fleet(chunks(8 * MIB, 9), db.clone(), start, CAP));
+            for _ in 0..4 {
+                assert_eq!(stream.next().await.unwrap().unwrap().len(), 8 * MIB);
+            }
+            // The first add, made on the day the stream began
+            assert_eq!(fleet(&db, DAY).await, flush);
+            assert_eq!(fleet(&db, DAY + 1).await, 0);
+
+            // Midnight passes
+            tokio::time::pause();
+            tokio::time::advance(StdDuration::from_secs(BEFORE_MIDNIGHT)).await;
+            tokio::time::resume();
+
+            // The second add, and the one at the end, are the new day's
+            for _ in 0..4 {
+                assert_eq!(stream.next().await.unwrap().unwrap().len(), 8 * MIB);
+            }
+            assert_eq!(fleet(&db, DAY + 1).await, flush);
+            assert_eq!(stream.next().await.unwrap().unwrap().len(), 8 * MIB);
+            assert!(stream.next().await.is_none());
+            assert_eq!(fleet(&db, DAY + 1).await, flush + 8 * MIB as i64);
+            assert_eq!(fleet(&db, DAY).await, flush);
+            drop(stream);
+
+            // The drop path uses the same clock: a stream begun before
+            // midnight and dropped after it
+            let mut stream = Box::pin(meter_fleet(chunks(9, 2), db.clone(), start, CAP));
+            assert_eq!(stream.next().await.unwrap().unwrap().len(), 9);
+            tokio::time::pause();
+            tokio::time::advance(StdDuration::from_secs(BEFORE_MIDNIGHT)).await;
+            tokio::time::resume();
+            drop(stream);
+            let expected = flush + 8 * MIB as i64 + 9;
+            let settled = tokio::time::timeout(StdDuration::from_secs(2), async {
+                while fleet(&db, DAY + 1).await != expected {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await;
+            assert!(settled.is_ok(), "the dropped stream's add is missing");
+            assert_eq!(fleet(&db, DAY).await, flush);
         })
         .await;
     }
