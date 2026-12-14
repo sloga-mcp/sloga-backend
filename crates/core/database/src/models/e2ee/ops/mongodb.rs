@@ -7,10 +7,10 @@ use revolt_result::Result;
 
 use futures::StreamExt;
 
-use super::{day_counter_expires_at, day_counter_id, malformed_day_counter};
+use super::{day_alert_counter_id, day_counter_expires_at, day_counter_id, malformed_day_counter};
 use crate::{
     AbstractE2EE, E2EEBackup, E2EEBlob, E2EEEnvelope, E2EEIdentity, E2EEOneTimeKey,
-    E2EERemovedDevice, E2eeDayCounter, E2eeDayScope, E2eeServedCharge, MongoDb,
+    E2EERemovedDevice, E2eeDayScope, E2eeServedCharge, MongoDb,
 };
 
 const COL_IDENTITY: &str = "e2ee_identity";
@@ -844,13 +844,23 @@ impl AbstractE2EE for MongoDb {
     }
 
     async fn claim_e2ee_fleet_alert(&self, day: i32, full: bool, threshold: i64) -> Result<bool> {
-        day_counter_expires_at(day)?;
+        self.claim_e2ee_day_alert(E2eeDayScope::Fleet, day, full, threshold).await
+    }
+
+    async fn claim_e2ee_day_alert(
+        &self,
+        scope: E2eeDayScope,
+        day: i32,
+        full: bool,
+        threshold: i64,
+    ) -> Result<bool> {
+        let id = day_alert_counter_id(&scope, day)?;
         let flag = if full { "full_alerted" } else { "half_alerted" };
 
         // Compare-and-set on the one document: of any number of callers,
         // one finds the flag unset
         let mut filter = doc! {
-            "_id": E2eeDayCounter::key(&E2eeDayScope::Fleet, None, day),
+            "_id": id,
             "bytes": { "$gte": threshold }
         };
         filter.insert(flag, doc! { "$ne": true });

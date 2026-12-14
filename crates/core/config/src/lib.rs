@@ -2527,9 +2527,64 @@ pub struct E2eeAttachmentFeatures {
     /// rule is 7 days (168); the dev MinIO aborts at 72 h, so a dev
     /// override sets 72 and keeps every session TTL at 70 h or less
     pub store_multipart_expiry_hours: u32,
+    /// How chunked E2EE bytes reach a recipient (slice 3b). `Proxied`:
+    /// through autumn only. `Direct`: autumn also hands out signed links to
+    /// the object store
+    pub download_transfer: TransferMode,
+    /// The same for uploaded parts
+    pub upload_transfer: TransferMode,
+    /// Lifetime of one signed link in seconds
+    pub link_ttl_secs: u32,
+    /// Bytes of signed download links per UTC day above which an alert is
+    /// raised. It never refuses a link
+    pub direct_alert_bytes_per_day: u64,
+    /// Bucket for new chunked E2EE objects; empty means
+    /// `files.s3.default_bucket`. Read it through `chunked_bucket()`
+    pub chunked_bucket: String,
+    /// Access key id that signs download links. Never logged
+    pub download_signing_key_id: String,
+    /// Its secret. Never logged
+    pub download_signing_secret: String,
+    /// Access key id that signs part upload links. Never logged
+    pub upload_signing_key_id: String,
+    /// Its secret. Never logged
+    pub upload_signing_secret: String,
     /// Keys that could not be read. Never holds a configured value
     load_faults: Vec<String>,
 }
+
+/// How the bytes of a chunked E2EE transfer travel: through autumn, or
+/// straight to and from the object store over signed links. In config, the
+/// words `proxied` and `direct`
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum TransferMode {
+    #[default]
+    Proxied,
+    Direct,
+}
+
+impl TransferMode {
+    /// The config word
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            TransferMode::Proxied => "proxied",
+            TransferMode::Direct => "direct",
+        }
+    }
+
+    /// Exactly `proxied` or `direct`; any other word is `None`
+    fn parse(word: &str) -> Option<Self> {
+        match word {
+            "proxied" => Some(TransferMode::Proxied),
+            "direct" => Some(TransferMode::Direct),
+            _ => None,
+        }
+    }
+}
+
+/// Smallest and largest `link_ttl_secs`
+const E2EE_LINK_TTL_MIN_SECS: u32 = 15;
+const E2EE_LINK_TTL_MAX_SECS: u32 = 300;
 
 /// The limits one user gets, resolved by `E2eeAttachmentFeatures::tier_for`
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -2602,13 +2657,23 @@ impl Default for E2eeAttachmentFeatures {
             idle_window_secs: 7200,
             min_upload_rate_bps: 1_000_000,
             store_multipart_expiry_hours: 168,
+            download_transfer: TransferMode::Proxied,
+            upload_transfer: TransferMode::Proxied,
+            link_ttl_secs: 60,
+            direct_alert_bytes_per_day: 1_000_000_000_000,
+            chunked_bucket: String::new(),
+            download_signing_key_id: String::new(),
+            download_signing_secret: String::new(),
+            upload_signing_key_id: String::new(),
+            upload_signing_secret: String::new(),
             load_faults: Vec::new(),
         }
     }
 }
 
 /// Prints the developer id COUNT, never the ids: `init()` prints the whole
-/// `Settings` with `{:?}`
+/// `Settings` with `{:?}`. A signing secret prints as `<redacted>` and a
+/// signing key id as `<set>` or `<empty>`
 impl std::fmt::Debug for E2eeAttachmentFeatures {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("E2eeAttachmentFeatures")
@@ -2651,6 +2716,21 @@ impl std::fmt::Debug for E2eeAttachmentFeatures {
                 "store_multipart_expiry_hours",
                 &self.store_multipart_expiry_hours,
             )
+            .field("download_transfer", &self.download_transfer)
+            .field("upload_transfer", &self.upload_transfer)
+            .field("link_ttl_secs", &self.link_ttl_secs)
+            .field("direct_alert_bytes_per_day", &self.direct_alert_bytes_per_day)
+            .field("chunked_bucket", &self.chunked_bucket)
+            .field(
+                "download_signing_key_id",
+                &format_args!("{}", e2ee_attachments_presence(&self.download_signing_key_id)),
+            )
+            .field("download_signing_secret", &format_args!("<redacted>"))
+            .field(
+                "upload_signing_key_id",
+                &format_args!("{}", e2ee_attachments_presence(&self.upload_signing_key_id)),
+            )
+            .field("upload_signing_secret", &format_args!("<redacted>"))
             .field("load_faults", &self.load_faults)
             .finish()
     }
@@ -2699,6 +2779,40 @@ fn e2ee_attachments_read_u32(value: config::Value, out: &mut u32) -> bool {
             true
         }
         None => false,
+    }
+}
+
+fn e2ee_attachments_read_string(value: config::Value, out: &mut String) -> bool {
+    match value.into_string() {
+        Ok(read) => {
+            *out = read;
+            true
+        }
+        Err(_) => false,
+    }
+}
+
+/// The word `proxied` or `direct`, as a string. Anything else is a fault
+fn e2ee_attachments_read_transfer(value: config::Value, out: &mut TransferMode) -> bool {
+    let word = match value.kind {
+        config::ValueKind::String(word) => word,
+        _ => return false,
+    };
+    match TransferMode::parse(&word) {
+        Some(read) => {
+            *out = read;
+            true
+        }
+        None => false,
+    }
+}
+
+/// What `Debug` prints for a signing key id: whether one is set, never it
+fn e2ee_attachments_presence(value: &str) -> &'static str {
+    if value.is_empty() {
+        "<empty>"
+    } else {
+        "<set>"
     }
 }
 
@@ -2824,6 +2938,29 @@ impl E2eeAttachmentFeatures {
                 "store_multipart_expiry_hours" => {
                     e2ee_attachments_read_u32(value, &mut block.store_multipart_expiry_hours)
                 }
+                "download_transfer" => {
+                    e2ee_attachments_read_transfer(value, &mut block.download_transfer)
+                }
+                "upload_transfer" => {
+                    e2ee_attachments_read_transfer(value, &mut block.upload_transfer)
+                }
+                "link_ttl_secs" => e2ee_attachments_read_u32(value, &mut block.link_ttl_secs),
+                "direct_alert_bytes_per_day" => {
+                    e2ee_attachments_read_u64(value, &mut block.direct_alert_bytes_per_day)
+                }
+                "chunked_bucket" => e2ee_attachments_read_string(value, &mut block.chunked_bucket),
+                "download_signing_key_id" => {
+                    e2ee_attachments_read_string(value, &mut block.download_signing_key_id)
+                }
+                "download_signing_secret" => {
+                    e2ee_attachments_read_string(value, &mut block.download_signing_secret)
+                }
+                "upload_signing_key_id" => {
+                    e2ee_attachments_read_string(value, &mut block.upload_signing_key_id)
+                }
+                "upload_signing_secret" => {
+                    e2ee_attachments_read_string(value, &mut block.upload_signing_secret)
+                }
                 _ => {
                     block.load_faults.push(format!(
                         "features.e2ee_attachments.{key} is not a known setting"
@@ -2833,13 +2970,81 @@ impl E2eeAttachmentFeatures {
             };
 
             if !read {
-                block.load_faults.push(format!(
-                    "features.e2ee_attachments.{key} has the wrong type or is out of range"
-                ));
+                // Never the value: it may be a secret
+                let fault = match key.as_str() {
+                    "download_transfer" | "upload_transfer" => "must be proxied or direct",
+                    _ => "has the wrong type or is out of range",
+                };
+                block
+                    .load_faults
+                    .push(format!("features.e2ee_attachments.{key} {fault}"));
             }
         }
 
         block
+    }
+
+    /// The bucket for new chunked E2EE objects, the one place that names
+    /// it: `chunked_bucket`, or `files.default_bucket` while that is empty.
+    /// A stored row keeps the bucket it was written with
+    pub fn chunked_bucket<'a>(&'a self, files: &'a FilesS3) -> &'a str {
+        if self.chunked_bucket.is_empty() {
+            &files.default_bucket
+        } else {
+            &self.chunked_bucket
+        }
+    }
+
+    /// The autumn-only rule: a switch at `direct` needs that direction's
+    /// signing key id and secret. Not part of `validate()`: crond reads the
+    /// same block and holds no signing secrets. A fault names the key and
+    /// never a value
+    pub fn signing_faults(&self) -> Vec<String> {
+        let key = |name: &str| format!("{E2EE_ATTACHMENTS_BLOCK}.{name}");
+        let mut faults = Vec::new();
+
+        for (switch, mode, key_id, secret) in [
+            (
+                "download",
+                self.download_transfer,
+                &self.download_signing_key_id,
+                &self.download_signing_secret,
+            ),
+            (
+                "upload",
+                self.upload_transfer,
+                &self.upload_signing_key_id,
+                &self.upload_signing_secret,
+            ),
+        ] {
+            if mode != TransferMode::Direct {
+                continue;
+            }
+            for (setting, value) in [("signing_key_id", key_id), ("signing_secret", secret)] {
+                if value.is_empty() {
+                    faults.push(format!(
+                        "{} must be set while {} is direct",
+                        key(&format!("{switch}_{setting}")),
+                        key(&format!("{switch}_transfer"))
+                    ));
+                }
+            }
+        }
+
+        faults
+    }
+
+    /// The block as autumn reads it: every `signing_faults()` entry becomes
+    /// a load fault, so `is_enabled()` is false and `startup_report()` names
+    /// it. Every read of the block in autumn goes through this; crond never
+    /// calls it
+    pub fn for_autumn(mut self) -> Self {
+        for fault in self.signing_faults() {
+            if !self.load_faults.contains(&fault) {
+                self.load_faults.push(fault);
+            }
+        }
+        self
     }
 
     fn tier(&self, developer: bool) -> E2eeAttachmentTier {
@@ -3059,6 +3264,35 @@ impl E2eeAttachmentFeatures {
                     key(setting)
                 ));
             }
+        }
+
+        if !(E2EE_LINK_TTL_MIN_SECS..=E2EE_LINK_TTL_MAX_SECS).contains(&self.link_ttl_secs) {
+            faults.push(format!(
+                "{} {} must be between {E2EE_LINK_TTL_MIN_SECS} and {E2EE_LINK_TTL_MAX_SECS}",
+                key("link_ttl_secs"),
+                self.link_ttl_secs
+            ));
+        }
+        if self.direct_alert_bytes_per_day < 1 {
+            faults.push(format!("{} must be at least 1", key("direct_alert_bytes_per_day")));
+        }
+        if self.direct_alert_bytes_per_day > E2EE_ATTACHMENTS_MAX_COUNTER_BYTES {
+            faults.push(format!(
+                "{} {} is above {E2EE_ATTACHMENTS_MAX_COUNTER_BYTES}",
+                key("direct_alert_bytes_per_day"),
+                self.direct_alert_bytes_per_day
+            ));
+        }
+        // The signing credentials are not checked here: see `signing_faults`
+        let direct = self.download_transfer == TransferMode::Direct
+            || self.upload_transfer == TransferMode::Direct;
+        if direct && self.chunked_bucket.is_empty() {
+            faults.push(format!(
+                "{} must be set while {} or {} is direct",
+                key("chunked_bucket"),
+                key("download_transfer"),
+                key("upload_transfer")
+            ));
         }
 
         if self.default_max_bytes > self.developer_max_bytes {
@@ -9295,8 +9529,8 @@ mod e2ee_attachments_config_tests {
     use config::{Config, Environment, File, FileFormat};
 
     use super::{
-        ae2a_ciphertext_len, E2eeAttachmentFeatures, E2eeAttachmentTier, E2eeEgressLimits, Settings,
-        E2EE_FREE_SELF_ABORTS_PER_DAY, E2EE_ONE_SHOT_PLAINTEXT_BOUNDARY,
+        ae2a_ciphertext_len, E2eeAttachmentFeatures, E2eeAttachmentTier, E2eeEgressLimits, FilesS3,
+        Settings, TransferMode, E2EE_FREE_SELF_ABORTS_PER_DAY, E2EE_ONE_SHOT_PLAINTEXT_BOUNDARY,
         E2EE_STREAMED_PLAINTEXT_CEILING,
     };
 
@@ -10288,6 +10522,770 @@ mod e2ee_attachments_config_tests {
     #[test]
     fn free_dm_self_aborts_is_three() {
         assert_eq!(super::E2EE_FREE_DM_SELF_ABORTS_PER_DAY, 3);
+    }
+
+    // Direct transfer (phase 4 slice 3b, lane B)
+
+    const DIRECT_EXAMPLE_FIRST: &str = "# download_transfer = \"proxied\"";
+    const BUCKET: &str = "e2ee-chunked-test";
+    const DOWN_KEY_ID: &str = "w1bDownKeyId0123456789";
+    const DOWN_SECRET: &str = "w1bDownSecret9876543210";
+    const UP_KEY_ID: &str = "w1bUpKeyId0123456789";
+    const UP_SECRET: &str = "w1bUpSecret9876543210";
+    const SIGNING_VALUES: [&str; 4] = [DOWN_KEY_ID, DOWN_SECRET, UP_KEY_ID, UP_SECRET];
+
+    /// On, downloads direct, with everything that switch needs
+    fn direct_download() -> E2eeAttachmentFeatures {
+        let mut block = switched_on();
+        block.download_transfer = TransferMode::Direct;
+        block.chunked_bucket = BUCKET.to_owned();
+        block.download_signing_key_id = DOWN_KEY_ID.to_owned();
+        block.download_signing_secret = DOWN_SECRET.to_owned();
+        block
+    }
+
+    /// On, both directions direct, with every credential
+    fn direct_both() -> E2eeAttachmentFeatures {
+        let mut block = direct_download();
+        block.upload_transfer = TransferMode::Direct;
+        block.upload_signing_key_id = UP_KEY_ID.to_owned();
+        block.upload_signing_secret = UP_SECRET.to_owned();
+        block
+    }
+
+    fn signing_fault(switch: &str, setting: &str) -> String {
+        format!(
+            "features.e2ee_attachments.{switch}_{setting} must be set while \
+             features.e2ee_attachments.{switch}_transfer is direct"
+        )
+    }
+
+    fn assert_no_signing_value(what: &str, text: &str) {
+        for value in SIGNING_VALUES {
+            assert!(!text.contains(value), "{what} quotes a signing value: {text}");
+        }
+    }
+
+    /// The direct-transfer keys of the embedded Revolt.toml, uncommented
+    /// under the block header
+    fn uncommented_direct_example() -> String {
+        let lines: Vec<&str> = EMBEDDED
+            .lines()
+            .skip_while(|line| *line != DIRECT_EXAMPLE_FIRST)
+            .take_while(|line| line.starts_with("# "))
+            .map(|line| &line[2..])
+            .collect();
+        format!("[features.e2ee_attachments]\n{}\n", lines.join("\n"))
+    }
+
+    #[test]
+    fn direct_transfer_defaults_and_example() {
+        let block = E2eeAttachmentFeatures::default();
+        assert_eq!(block.download_transfer, TransferMode::Proxied);
+        assert_eq!(block.upload_transfer, TransferMode::Proxied);
+        assert_eq!(block.link_ttl_secs, 60);
+        assert_eq!(block.direct_alert_bytes_per_day, 1_000_000_000_000);
+        assert!(block.chunked_bucket.is_empty());
+        assert!(block.download_signing_key_id.is_empty());
+        assert!(block.download_signing_secret.is_empty());
+        assert!(block.upload_signing_key_id.is_empty());
+        assert!(block.upload_signing_secret.is_empty());
+        assert!(block.signing_faults().is_empty());
+        assert_eq!(TransferMode::default(), TransferMode::Proxied);
+        assert_eq!(TransferMode::Proxied.as_str(), "proxied");
+        assert_eq!(TransferMode::Direct.as_str(), "direct");
+
+        // The first example stops before the new keys: uncommenting it on a
+        // fleet that still has an older build sets none of them
+        assert!(!uncommented_example().contains("_transfer"));
+        assert!(!uncommented_example().contains("signing"));
+
+        // The second example names every new key at its default
+        let example = uncommented_direct_example();
+        assert_eq!(
+            example.lines().filter(|line| line.contains(" = ")).count(),
+            9
+        );
+        for key in [
+            "download_transfer",
+            "upload_transfer",
+            "link_ttl_secs",
+            "direct_alert_bytes_per_day",
+            "chunked_bucket",
+            "download_signing_key_id",
+            "download_signing_secret",
+            "upload_signing_key_id",
+            "upload_signing_secret",
+        ] {
+            assert!(example.contains(&format!("\n{key} = ")), "{key}");
+        }
+        let uncommented = build(&[EMBEDDED, example.as_str()], &[])
+            .features
+            .e2ee_attachments;
+        assert_eq!(uncommented.validate(), Ok(()));
+        assert!(!uncommented.is_enabled());
+        assert_eq!(format!("{uncommented:?}"), format!("{block:?}"));
+
+        // Both examples together, switched on, are on for autumn too
+        let both = uncommented_example().replace("enabled = false", "enabled = true")
+            + example
+                .strip_prefix("[features.e2ee_attachments]\n")
+                .expect("the example starts with the header");
+        let on = build(&[EMBEDDED, both.as_str()], &[])
+            .features
+            .e2ee_attachments;
+        assert!(on.is_enabled());
+        assert!(on.for_autumn().is_enabled());
+    }
+
+    #[test]
+    fn link_ttl_bounds_15_to_300() {
+        for ttl in [15, 16, 60, 299, 300] {
+            let mut block = switched_on();
+            block.link_ttl_secs = ttl;
+            assert_eq!(block.validate(), Ok(()), "{ttl}");
+            assert!(block.is_enabled(), "{ttl}");
+        }
+        for ttl in [0, 1, 14, 301, 3600, u32::MAX] {
+            let mut block = switched_on();
+            block.link_ttl_secs = ttl;
+            assert_eq!(
+                block.validate(),
+                Err(vec![format!(
+                    "features.e2ee_attachments.link_ttl_secs {ttl} must be between 15 and 300"
+                )])
+            );
+            assert!(!block.is_enabled(), "{ttl}");
+            assert!(block
+                .startup_report()
+                .starts_with("e2ee_attachments: FEATURE OFF"));
+        }
+
+        // Through the loader, in the file form and the env form
+        for (ttl, on) in [(15, true), (300, true), (14, false), (301, false)] {
+            let toml = format!(
+                "[features.e2ee_attachments]\nenabled = true\nlink_ttl_secs = {ttl}\n"
+            );
+            let block = build(&[EMBEDDED, toml.as_str()], &[])
+                .features
+                .e2ee_attachments;
+            assert_eq!(block.link_ttl_secs, ttl);
+            assert_eq!(block.is_enabled(), on, "file {ttl}");
+
+            let ttl_text = ttl.to_string();
+            let block = build(
+                &[EMBEDDED],
+                &[
+                    ("REVOLT__FEATURES__E2EE_ATTACHMENTS__ENABLED", "true"),
+                    (
+                        "REVOLT__FEATURES__E2EE_ATTACHMENTS__LINK_TTL_SECS",
+                        ttl_text.as_str(),
+                    ),
+                ],
+            )
+            .features
+            .e2ee_attachments;
+            assert_eq!(block.link_ttl_secs, ttl);
+            assert_eq!(block.is_enabled(), on, "env {ttl}");
+        }
+    }
+
+    #[test]
+    fn direct_alert_bounds() {
+        for bytes in [1, 2, 1_000_000_000_000, i64::MAX as u64] {
+            let mut block = switched_on();
+            block.direct_alert_bytes_per_day = bytes;
+            assert_eq!(block.validate(), Ok(()), "{bytes}");
+            assert!(block.is_enabled(), "{bytes}");
+        }
+
+        let mut zero = switched_on();
+        zero.direct_alert_bytes_per_day = 0;
+        assert_eq!(
+            zero.validate(),
+            Err(vec![
+                "features.e2ee_attachments.direct_alert_bytes_per_day must be at least 1"
+                    .to_owned()
+            ])
+        );
+        assert!(!zero.is_enabled());
+
+        for bytes in [i64::MAX as u64 + 1, u64::MAX] {
+            let mut over = switched_on();
+            over.direct_alert_bytes_per_day = bytes;
+            assert_eq!(
+                over.validate(),
+                Err(vec![format!(
+                    "features.e2ee_attachments.direct_alert_bytes_per_day {bytes} is above 9223372036854775807"
+                )])
+            );
+            assert!(!over.is_enabled(), "{bytes}");
+        }
+
+        // Through the loader: a value is read, a negative one is a load fault
+        let read = build(
+            &[
+                EMBEDDED,
+                "[features.e2ee_attachments]\nenabled = true\ndirect_alert_bytes_per_day = 7\n",
+            ],
+            &[],
+        )
+        .features
+        .e2ee_attachments;
+        assert_eq!(read.direct_alert_bytes_per_day, 7);
+        assert!(read.is_enabled());
+
+        let negative = build(
+            &[
+                EMBEDDED,
+                "[features.e2ee_attachments]\nenabled = true\ndirect_alert_bytes_per_day = -1\n",
+            ],
+            &[],
+        )
+        .features
+        .e2ee_attachments;
+        assert!(!negative.is_enabled());
+        assert_eq!(
+            negative.validate(),
+            Err(vec![
+                "features.e2ee_attachments.direct_alert_bytes_per_day has the wrong type or is out of range"
+                    .to_owned()
+            ])
+        );
+    }
+
+    #[test]
+    fn transfer_mode_other_word_is_load_fault() {
+        // Control: the two words load, in the file form and the env form
+        let good = build(
+            &[
+                EMBEDDED,
+                "[features.e2ee_attachments]\nenabled = true\ndownload_transfer = \"direct\"\nupload_transfer = \"proxied\"\nchunked_bucket = \"e2ee-chunked-test\"\n",
+            ],
+            &[],
+        )
+        .features
+        .e2ee_attachments;
+        assert_eq!(good.validate(), Ok(()));
+        assert!(good.is_enabled());
+        assert_eq!(good.download_transfer, TransferMode::Direct);
+        assert_eq!(good.upload_transfer, TransferMode::Proxied);
+
+        let good = build(
+            &[EMBEDDED],
+            &[
+                ("REVOLT__FEATURES__E2EE_ATTACHMENTS__ENABLED", "true"),
+                ("REVOLT__FEATURES__E2EE_ATTACHMENTS__UPLOAD_TRANSFER", "direct"),
+                ("REVOLT__FEATURES__E2EE_ATTACHMENTS__CHUNKED_BUCKET", BUCKET),
+            ],
+        )
+        .features
+        .e2ee_attachments;
+        assert_eq!(good.validate(), Ok(()));
+        assert!(good.is_enabled());
+        assert_eq!(good.download_transfer, TransferMode::Proxied);
+        assert_eq!(good.upload_transfer, TransferMode::Direct);
+        assert_eq!(good.chunked_bucket, BUCKET);
+
+        // Any other word, or anything that is not a word, is a load fault
+        // and the switch stays proxied
+        for key in ["download_transfer", "upload_transfer"] {
+            for value in [
+                "\"presigned\"",
+                "\"Direct\"",
+                "\"DIRECT\"",
+                "\" direct\"",
+                "\"\"",
+                "true",
+                "1",
+                "[\"direct\"]",
+            ] {
+                let toml = format!(
+                    "[features.e2ee_attachments]\nenabled = true\n{key} = {value}\nchunked_bucket = \"e2ee-chunked-test\"\n"
+                );
+                let block = build(&[EMBEDDED, toml.as_str()], &[])
+                    .features
+                    .e2ee_attachments;
+                assert_eq!(
+                    block.validate(),
+                    Err(vec![format!(
+                        "features.e2ee_attachments.{key} must be proxied or direct"
+                    )]),
+                    "{toml}"
+                );
+                assert!(!block.is_enabled(), "{toml}");
+                assert!(block.has_faults(), "{toml}");
+                assert_eq!(block.download_transfer, TransferMode::Proxied, "{toml}");
+                assert_eq!(block.upload_transfer, TransferMode::Proxied, "{toml}");
+                let report = block.startup_report();
+                assert!(report.starts_with("e2ee_attachments: FEATURE OFF"), "{report}");
+                assert!(!report.contains("presigned"), "{report}");
+            }
+        }
+
+        let env = build(
+            &[EMBEDDED],
+            &[
+                ("REVOLT__FEATURES__E2EE_ATTACHMENTS__ENABLED", "true"),
+                ("REVOLT__FEATURES__E2EE_ATTACHMENTS__DOWNLOAD_TRANSFER", "Proxied"),
+            ],
+        )
+        .features
+        .e2ee_attachments;
+        assert!(!env.is_enabled());
+        assert_eq!(
+            env.validate(),
+            Err(vec![
+                "features.e2ee_attachments.download_transfer must be proxied or direct".to_owned()
+            ])
+        );
+    }
+
+    #[test]
+    fn chunked_bucket_required_while_direct() {
+        let expected = "features.e2ee_attachments.chunked_bucket must be set while \
+                        features.e2ee_attachments.download_transfer or \
+                        features.e2ee_attachments.upload_transfer is direct";
+        let switches: &[(&str, fn(&mut E2eeAttachmentFeatures))] = &[
+            ("download", |b| b.download_transfer = TransferMode::Direct),
+            ("upload", |b| b.upload_transfer = TransferMode::Direct),
+            ("both", |b| {
+                b.download_transfer = TransferMode::Direct;
+                b.upload_transfer = TransferMode::Direct;
+            }),
+        ];
+        for (switch, set) in switches {
+            let mut block = switched_on();
+            set(&mut block);
+            assert_eq!(block.validate(), Err(vec![expected.to_owned()]), "{switch}");
+            assert!(!block.is_enabled(), "{switch}");
+            assert!(block.startup_report().contains(expected), "{switch}");
+
+            // Naming the bucket is the whole fix for the shared validator
+            block.chunked_bucket = BUCKET.to_owned();
+            assert_eq!(block.validate(), Ok(()), "{switch}");
+            assert!(block.is_enabled(), "{switch}");
+        }
+
+        // Proxied both ways, the bucket may be empty or set
+        let mut proxied = switched_on();
+        assert_eq!(proxied.validate(), Ok(()));
+        proxied.chunked_bucket = BUCKET.to_owned();
+        assert_eq!(proxied.validate(), Ok(()));
+        assert!(proxied.is_enabled());
+
+        // Through the loader
+        let loaded = build(
+            &[
+                EMBEDDED,
+                "[features.e2ee_attachments]\nenabled = true\nupload_transfer = \"direct\"\n",
+            ],
+            &[],
+        )
+        .features
+        .e2ee_attachments;
+        assert_eq!(loaded.validate(), Err(vec![expected.to_owned()]));
+        assert!(!loaded.is_enabled());
+    }
+
+    #[test]
+    fn chunked_bucket_helper_falls_back_to_default() {
+        let files = FilesS3 {
+            endpoint: "http://minio:9000".to_owned(),
+            path_style_buckets: true,
+            region: "minio".to_owned(),
+            access_key_id: "w1bAccessKeyId".to_owned(),
+            secret_access_key: "w1bSecretAccessKey".to_owned(),
+            default_bucket: "w1b-default-bucket".to_owned(),
+        };
+
+        let mut block = switched_on();
+        assert_eq!(block.chunked_bucket(&files), "w1b-default-bucket");
+        assert_eq!(
+            E2eeAttachmentFeatures::default().chunked_bucket(&files),
+            "w1b-default-bucket"
+        );
+
+        block.chunked_bucket = BUCKET.to_owned();
+        assert_eq!(block.chunked_bucket(&files), BUCKET);
+        // Whatever the switches say
+        assert_eq!(direct_both().chunked_bucket(&files), BUCKET);
+
+        // Through the loader, against the files section of the same config
+        let settings = build(&[EMBEDDED], &[]);
+        assert!(!settings.files.s3.default_bucket.is_empty());
+        assert_eq!(
+            settings
+                .features
+                .e2ee_attachments
+                .chunked_bucket(&settings.files.s3),
+            settings.files.s3.default_bucket
+        );
+        let settings = build(
+            &[
+                EMBEDDED,
+                "[features.e2ee_attachments]\nchunked_bucket = \"e2ee-chunked-test\"\n",
+            ],
+            &[],
+        );
+        assert_ne!(settings.files.s3.default_bucket, BUCKET);
+        assert_eq!(
+            settings
+                .features
+                .e2ee_attachments
+                .chunked_bucket(&settings.files.s3),
+            BUCKET
+        );
+    }
+
+    #[test]
+    fn direct_without_signing_credentials_is_feature_off() {
+        // Control: with its credentials each base is on for autumn, so a red
+        // below is the missing credential
+        for full in [direct_download(), direct_both()] {
+            assert!(full.signing_faults().is_empty());
+            let full = full.for_autumn();
+            assert_eq!(full.validate(), Ok(()));
+            assert!(full.is_enabled());
+            assert!(!full.has_faults());
+            assert!(!full.startup_report().contains("FEATURE OFF"));
+        }
+
+        type Row = (
+            &'static str,
+            fn(&mut E2eeAttachmentFeatures),
+            &'static [(&'static str, &'static str)],
+        );
+        let rows: &[Row] = &[
+            (
+                "download without a key id",
+                |b| b.download_signing_key_id.clear(),
+                &[("download", "signing_key_id")],
+            ),
+            (
+                "download without a secret",
+                |b| b.download_signing_secret.clear(),
+                &[("download", "signing_secret")],
+            ),
+            (
+                "download with the upload credentials only",
+                |b| {
+                    b.download_signing_key_id.clear();
+                    b.download_signing_secret.clear();
+                    b.upload_signing_key_id = UP_KEY_ID.to_owned();
+                    b.upload_signing_secret = UP_SECRET.to_owned();
+                },
+                &[("download", "signing_key_id"), ("download", "signing_secret")],
+            ),
+            (
+                "upload with the download credentials only",
+                |b| b.upload_transfer = TransferMode::Direct,
+                &[("upload", "signing_key_id"), ("upload", "signing_secret")],
+            ),
+            (
+                "upload without a secret",
+                |b| {
+                    b.upload_transfer = TransferMode::Direct;
+                    b.upload_signing_key_id = UP_KEY_ID.to_owned();
+                },
+                &[("upload", "signing_secret")],
+            ),
+            (
+                "both without anything",
+                |b| {
+                    b.upload_transfer = TransferMode::Direct;
+                    b.download_signing_key_id.clear();
+                    b.download_signing_secret.clear();
+                },
+                &[
+                    ("download", "signing_key_id"),
+                    ("download", "signing_secret"),
+                    ("upload", "signing_key_id"),
+                    ("upload", "signing_secret"),
+                ],
+            ),
+        ];
+
+        for (rule, mutate, missing) in rows {
+            let mut block = direct_download();
+            mutate(&mut block);
+            let expected: Vec<String> = missing
+                .iter()
+                .map(|(switch, setting)| signing_fault(switch, setting))
+                .collect();
+
+            assert_eq!(block.signing_faults(), expected, "{rule}");
+
+            let autumn = block.clone().for_autumn();
+            assert!(!autumn.is_enabled(), "{rule}: autumn must read it off");
+            assert!(autumn.has_faults(), "{rule}");
+            assert_eq!(autumn.validate(), Err(expected.clone()), "{rule}");
+            let report = autumn.startup_report();
+            assert!(
+                report.starts_with("e2ee_attachments: FEATURE OFF"),
+                "{rule}: {report}"
+            );
+            for fault in &expected {
+                assert!(report.contains(fault.as_str()), "{rule}: {report}");
+            }
+            assert_no_signing_value("the report", &report);
+            assert_no_signing_value("Debug", &format!("{autumn:?}"));
+
+            // Off as any invalid block is: no number of its own is handed out
+            assert_eq!(autumn.egress_limits_for(DEV_B), default_egress(), "{rule}");
+            assert_eq!(autumn.effective_complete_grace_secs(), 3600, "{rule}");
+
+            // A second pass adds nothing
+            assert_eq!(autumn.clone().for_autumn().validate(), Err(expected), "{rule}");
+        }
+
+        // Through the loader: the switch from a file, then the credentials
+        // from the environment
+        let toml = "[features.e2ee_attachments]\nenabled = true\ndownload_transfer = \"direct\"\nchunked_bucket = \"e2ee-chunked-test\"\n";
+        let bare = build(&[EMBEDDED, toml], &[]).features.e2ee_attachments;
+        assert!(!bare.for_autumn().is_enabled());
+
+        let with_key_only = build(
+            &[EMBEDDED, toml],
+            &[(
+                "REVOLT__FEATURES__E2EE_ATTACHMENTS__DOWNLOAD_SIGNING_KEY_ID",
+                DOWN_KEY_ID,
+            )],
+        )
+        .features
+        .e2ee_attachments
+        .for_autumn();
+        assert!(!with_key_only.is_enabled());
+        assert_eq!(
+            with_key_only.validate(),
+            Err(vec![signing_fault("download", "signing_secret")])
+        );
+
+        let complete = build(
+            &[EMBEDDED, toml],
+            &[
+                (
+                    "REVOLT__FEATURES__E2EE_ATTACHMENTS__DOWNLOAD_SIGNING_KEY_ID",
+                    DOWN_KEY_ID,
+                ),
+                (
+                    "REVOLT__FEATURES__E2EE_ATTACHMENTS__DOWNLOAD_SIGNING_SECRET",
+                    DOWN_SECRET,
+                ),
+            ],
+        )
+        .features
+        .e2ee_attachments
+        .for_autumn();
+        assert_eq!(complete.download_signing_key_id, DOWN_KEY_ID);
+        assert_eq!(complete.download_signing_secret, DOWN_SECRET);
+        assert_eq!(complete.validate(), Ok(()));
+        assert!(complete.is_enabled());
+    }
+
+    #[test]
+    fn proxied_with_empty_credentials_is_valid() {
+        let rows: &[(&str, fn(&mut E2eeAttachmentFeatures))] = &[
+            ("nothing set", |_| {}),
+            ("the bucket set", |b| b.chunked_bucket = BUCKET.to_owned()),
+            ("a key id without its secret", |b| {
+                b.download_signing_key_id = DOWN_KEY_ID.to_owned();
+                b.upload_signing_key_id = UP_KEY_ID.to_owned();
+            }),
+            ("a secret without its key id", |b| {
+                b.download_signing_secret = DOWN_SECRET.to_owned();
+                b.upload_signing_secret = UP_SECRET.to_owned();
+            }),
+        ];
+        for (rule, mutate) in rows {
+            let mut block = switched_on();
+            mutate(&mut block);
+            assert_eq!(block.download_transfer, TransferMode::Proxied);
+            assert_eq!(block.upload_transfer, TransferMode::Proxied);
+            assert!(block.signing_faults().is_empty(), "{rule}");
+
+            let autumn = block.for_autumn();
+            assert_eq!(autumn.validate(), Ok(()), "{rule}");
+            assert!(autumn.is_enabled(), "{rule}");
+            assert!(!autumn.has_faults(), "{rule}");
+        }
+
+        // Back at proxied with the download token deleted, uploads still
+        // direct: only the direction at direct needs its credentials
+        let mut block = direct_both();
+        block.download_transfer = TransferMode::Proxied;
+        block.download_signing_key_id.clear();
+        block.download_signing_secret.clear();
+        assert!(block.signing_faults().is_empty());
+        let autumn = block.for_autumn();
+        assert_eq!(autumn.validate(), Ok(()));
+        assert!(autumn.is_enabled());
+        assert_eq!(
+            autumn.startup_report(),
+            "e2ee_attachments: enabled=true, developers=0, faults=[]"
+        );
+
+        // Through the loader: a block that sets none of the new keys
+        let loaded = build(
+            &[EMBEDDED, "[features.e2ee_attachments]\nenabled = true\n"],
+            &[],
+        )
+        .features
+        .e2ee_attachments
+        .for_autumn();
+        assert_eq!(loaded.validate(), Ok(()));
+        assert!(loaded.is_enabled());
+
+        // And no block at all stays off without a fault
+        let absent = build(&[EMBEDDED], &[])
+            .features
+            .e2ee_attachments
+            .for_autumn();
+        assert!(!absent.is_enabled());
+        assert!(!absent.has_faults());
+        assert_eq!(
+            absent.startup_report(),
+            "e2ee_attachments: enabled=false, developers=0, faults=[]"
+        );
+    }
+
+    /// crond reads the same block without `for_autumn` and holds no signing
+    /// secrets: the shared validator must not know the credential rule
+    #[test]
+    fn crond_ignores_signing_rule() {
+        let rows: &[(&str, fn(&mut E2eeAttachmentFeatures))] = &[
+            ("download", |b| b.download_transfer = TransferMode::Direct),
+            ("upload", |b| b.upload_transfer = TransferMode::Direct),
+            ("both", |b| {
+                b.download_transfer = TransferMode::Direct;
+                b.upload_transfer = TransferMode::Direct;
+            }),
+        ];
+        for (switch, set) in rows {
+            let mut block = switched_on();
+            set(&mut block);
+            block.chunked_bucket = BUCKET.to_owned();
+            block.complete_grace_secs = 1800;
+
+            // The rule does apply to this block, or this proves nothing
+            assert!(!block.signing_faults().is_empty(), "{switch}");
+            assert!(!block.clone().for_autumn().is_enabled(), "{switch}");
+
+            assert_eq!(block.validate(), Ok(()), "{switch}");
+            assert!(block.is_enabled(), "{switch}");
+            assert!(!block.has_faults(), "{switch}");
+            assert_eq!(
+                block.startup_report(),
+                "e2ee_attachments: enabled=true, developers=0, faults=[]",
+                "{switch}"
+            );
+            // crond's own reads come from the block, not the fallback
+            assert_eq!(block.effective_complete_grace_secs(), 1800, "{switch}");
+        }
+
+        // Through the loader, as crond gets it
+        let loaded = build(
+            &[
+                EMBEDDED,
+                "[features.e2ee_attachments]\nenabled = true\ndownload_transfer = \"direct\"\nupload_transfer = \"direct\"\nchunked_bucket = \"e2ee-chunked-test\"\ncomplete_grace_secs = 1800\n",
+            ],
+            &[],
+        )
+        .features
+        .e2ee_attachments;
+        assert_eq!(loaded.signing_faults().len(), 4);
+        assert_eq!(loaded.validate(), Ok(()));
+        assert!(loaded.is_enabled());
+        assert!(!loaded.has_faults());
+        assert_eq!(loaded.effective_complete_grace_secs(), 1800);
+    }
+
+    #[test]
+    fn secrets_redacted_in_debug() {
+        let block = direct_both();
+        let debug = format!("{block:?}");
+        assert_no_signing_value("Debug", &debug);
+        assert!(debug.contains("download_signing_secret: <redacted>"), "{debug}");
+        assert!(debug.contains("upload_signing_secret: <redacted>"), "{debug}");
+        assert!(debug.contains("download_signing_key_id: <set>"), "{debug}");
+        assert!(debug.contains("upload_signing_key_id: <set>"), "{debug}");
+        assert!(debug.contains("download_transfer: Direct"), "{debug}");
+        assert!(debug.contains(&format!("chunked_bucket: {BUCKET:?}")), "{debug}");
+        assert_no_signing_value("the report", &block.startup_report());
+
+        // An unset secret prints the same, so Debug does not tell them apart
+        let empty = format!("{:?}", E2eeAttachmentFeatures::default());
+        assert!(empty.contains("download_signing_secret: <redacted>"), "{empty}");
+        assert!(empty.contains("upload_signing_secret: <redacted>"), "{empty}");
+        assert!(empty.contains("download_signing_key_id: <empty>"), "{empty}");
+        assert!(empty.contains("upload_signing_key_id: <empty>"), "{empty}");
+
+        // Faults of every kind beside the values: none quotes one
+        let mut faulty = direct_both();
+        faulty.link_ttl_secs = 5;
+        faulty.direct_alert_bytes_per_day = 0;
+        faulty.chunked_bucket.clear();
+        faulty.upload_signing_secret.clear();
+        let faulty = faulty.for_autumn();
+        let faults = faulty.validate().expect_err("the block is faulty");
+        assert_eq!(faults.len(), 4, "{faults:?}");
+        assert_no_signing_value("the faults", &faults.join("; "));
+        assert_no_signing_value("the faulty report", &faulty.startup_report());
+        assert_no_signing_value("the faulty Debug", &format!("{faulty:?}"));
+
+        // Through the loader: the whole Settings Debug (`init()` prints it),
+        // from a file, from the environment, and with a value of the wrong
+        // shape
+        let file = format!(
+            "[features.e2ee_attachments]\nenabled = true\ndownload_transfer = \"direct\"\nupload_transfer = \"direct\"\nchunked_bucket = \"e2ee-chunked-test\"\ndownload_signing_key_id = \"{DOWN_KEY_ID}\"\ndownload_signing_secret = \"{DOWN_SECRET}\"\nupload_signing_key_id = \"{UP_KEY_ID}\"\nupload_signing_secret = \"{UP_SECRET}\"\n"
+        );
+        let wrong_shape = format!(
+            "[features.e2ee_attachments]\nenabled = true\ndownload_signing_key_id = [\"{DOWN_KEY_ID}\"]\ndownload_signing_secret = {{ value = \"{DOWN_SECRET}\" }}\nupload_signing_key_id = \"{UP_KEY_ID}\"\nupload_signing_secret = \"{UP_SECRET}\"\nupload_transfer = \"{UP_SECRET}\"\n"
+        );
+        let sources: &[(&str, &[(&str, &str)], bool)] = &[
+            (file.as_str(), &[], true),
+            (
+                "[features.e2ee_attachments]\nenabled = true\n",
+                &[
+                    (
+                        "REVOLT__FEATURES__E2EE_ATTACHMENTS__DOWNLOAD_SIGNING_KEY_ID",
+                        DOWN_KEY_ID,
+                    ),
+                    (
+                        "REVOLT__FEATURES__E2EE_ATTACHMENTS__DOWNLOAD_SIGNING_SECRET",
+                        DOWN_SECRET,
+                    ),
+                    (
+                        "REVOLT__FEATURES__E2EE_ATTACHMENTS__UPLOAD_SIGNING_KEY_ID",
+                        UP_KEY_ID,
+                    ),
+                    (
+                        "REVOLT__FEATURES__E2EE_ATTACHMENTS__UPLOAD_SIGNING_SECRET",
+                        UP_SECRET,
+                    ),
+                ],
+                true,
+            ),
+            (wrong_shape.as_str(), &[], false),
+        ];
+        for (toml, env, on) in sources {
+            let settings = build(&[EMBEDDED, *toml], env);
+            assert_no_signing_value("the Settings Debug", &format!("{settings:?}"));
+            let block = settings.features.e2ee_attachments.for_autumn();
+            assert_eq!(block.is_enabled(), *on, "{toml}");
+            assert_no_signing_value("the loaded report", &block.startup_report());
+            assert_no_signing_value("the loaded Debug", &format!("{block:?}"));
+            if *on {
+                // The values did load, or the checks above prove nothing
+                assert_eq!(block.download_signing_key_id, DOWN_KEY_ID);
+                assert_eq!(block.download_signing_secret, DOWN_SECRET);
+                assert_eq!(block.upload_signing_key_id, UP_KEY_ID);
+                assert_eq!(block.upload_signing_secret, UP_SECRET);
+            } else {
+                let faults = block.validate().expect_err("the wrong shapes are faults");
+                assert_eq!(faults.len(), 3, "{faults:?}");
+            }
+        }
     }
 
     #[test]

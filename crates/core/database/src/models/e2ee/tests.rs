@@ -1884,6 +1884,455 @@ async fn fleet_alert_claimed_once_per_mark() {
     });
 }
 
+/// The direct counter takes no budget and never refuses: every add lands
+/// and answers the new total, racing adds on a counter that does not exist
+/// yet included, also far past any mark and after both alerts were
+/// claimed. It is stored like every other day counter: its scope, no user
+/// and an expiry two days after the day ends (a BSON date on Mongo, read by
+/// the TTL index).
+#[tokio::test]
+async fn direct_day_counter_adds_and_never_refuses() {
+    database_test!(|db| async move {
+        let direct = |day: i32, bytes: i64| {
+            db.add_e2ee_day_bytes(E2eeDayScope::Direct, None, day, bytes, None)
+        };
+        let held = |day: i32| db.fetch_e2ee_day_bytes(E2eeDayScope::Direct, None, day);
+
+        assert_eq!(held(DAY).await.unwrap(), 0);
+        assert_eq!(direct(DAY, 5).await.unwrap(), Some(5));
+        assert_eq!(direct(DAY, 7).await.unwrap(), Some(12));
+        assert_eq!(direct(DAY, 0).await.unwrap(), Some(12));
+        // Far past any mark an alert would use
+        assert_eq!(
+            direct(DAY, 5_000_000_000_000).await.unwrap(),
+            Some(5_000_000_000_012)
+        );
+        assert_eq!(held(DAY).await.unwrap(), 5_000_000_000_012);
+
+        // Both alerts claimed: the counter still takes every add
+        assert!(db
+            .claim_e2ee_day_alert(E2eeDayScope::Direct, DAY, false, 1)
+            .await
+            .unwrap());
+        assert!(db
+            .claim_e2ee_day_alert(E2eeDayScope::Direct, DAY, true, 1)
+            .await
+            .unwrap());
+        assert_eq!(direct(DAY, 1).await.unwrap(), Some(5_000_000_000_013));
+
+        // The next day starts from nothing, and racing adds all land
+        assert_eq!(held(DAY + 1).await.unwrap(), 0);
+        let results = futures::future::join_all((0..32).map(|_| direct(DAY + 1, 10))).await;
+        let totals: BTreeSet<i64> = results
+            .into_iter()
+            .map(|result| result.unwrap().expect("no budget, never refused"))
+            .collect();
+        assert_eq!(totals, (1..=32).map(|n| n * 10).collect::<BTreeSet<i64>>());
+        assert_eq!(held(DAY + 1).await.unwrap(), 320);
+
+        // What is stored, the expiry across a leap day included
+        assert_eq!(
+            stored_day_counter(&db, "direct:20261213").await,
+            Some((5_000_000_000_013, 0, true, true, DAY_EXPIRES_MS))
+        );
+        assert_eq!(
+            stored_day_counter(&db, "direct:20261214").await,
+            Some((320, 0, false, false, DAY_EXPIRES_MS + 86_400_000))
+        );
+        assert_eq!(direct(20240228, 3).await.unwrap(), Some(3));
+        assert_eq!(
+            stored_day_counter(&db, "direct:20240228").await,
+            Some((3, 0, false, false, 1_709_337_600_000))
+        );
+
+        match &db {
+            Database::Reference(reference) => {
+                let counters = reference.e2ee_day_counters.lock().await;
+                let stored = &counters["direct:20261213"];
+                assert_eq!(stored.scope, E2eeDayScope::Direct);
+                assert_eq!(stored.user_id, None);
+                assert_eq!(stored.day, DAY);
+            }
+            #[cfg(feature = "mongodb")]
+            Database::MongoDb(mongo) => {
+                let stored = mongo
+                    .col::<bson::Document>("e2ee_day_counters")
+                    .find_one(bson::doc! { "_id": "direct:20261213" })
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert!(matches!(stored.get_str("scope"), Ok("Direct")), "{stored}");
+                assert!(matches!(stored.get_i32("day"), Ok(DAY)), "{stored}");
+                assert!(!stored.contains_key("user_id"), "{stored}");
+                assert!(stored.get_datetime("expires_at").is_ok(), "{stored}");
+            }
+        }
+    });
+}
+
+/// The direct counter is keyed `direct:{day}`, apart from the fleet key and
+/// from every user-scoped key, and takes no user: a call that names one, a
+/// day that is not a date and a negative add are refused before any write
+#[tokio::test]
+async fn direct_day_counter_key_and_user_rules() {
+    database_test!(|db| async move {
+        assert_eq!(
+            E2eeDayCounter::key(&E2eeDayScope::Direct, None, DAY),
+            "direct:20261213"
+        );
+
+        let users = [
+            "direct",
+            "irect",
+            "d",
+            "direct:20261213",
+            "6:direct",
+            "fleet",
+            "alice",
+        ];
+        let mut keys = BTreeSet::new();
+        let mut expected = 0;
+        for day in [DAY, DAY + 1, 2026121, 3] {
+            assert!(keys.insert(E2eeDayCounter::key(&E2eeDayScope::Direct, None, day)));
+            assert!(keys.insert(E2eeDayCounter::key(&E2eeDayScope::Fleet, None, day)));
+            expected += 2;
+            for scope in [
+                E2eeDayScope::Sender,
+                E2eeDayScope::Recipient,
+                E2eeDayScope::SelfAbort,
+            ] {
+                for user in users {
+                    let key = E2eeDayCounter::key(&scope, Some(user), day);
+                    assert!(keys.insert(key.clone()), "{key} twice");
+                    expected += 1;
+                }
+            }
+        }
+        assert_eq!(keys.len(), expected);
+
+        let refused: [(Option<&str>, i32, i64); 5] = [
+            (Some("alice"), DAY, 1),
+            (Some(""), DAY, 1),
+            (None, 20261340, 1),
+            (None, 0, 1),
+            (None, DAY, -1),
+        ];
+        for (user_id, day, bytes) in refused {
+            let error = db
+                .add_e2ee_day_bytes(E2eeDayScope::Direct, user_id, day, bytes, None)
+                .await
+                .unwrap_err();
+            assert!(
+                is_invalid_operation(&error),
+                "add {user_id:?} {day} {bytes}: {error:?}"
+            );
+        }
+        for (user_id, day) in [(Some("alice"), DAY), (Some(""), DAY), (None, 20261340)] {
+            let error = db
+                .fetch_e2ee_day_bytes(E2eeDayScope::Direct, user_id, day)
+                .await
+                .unwrap_err();
+            assert!(
+                is_invalid_operation(&error),
+                "fetch {user_id:?} {day}: {error:?}"
+            );
+        }
+        assert_eq!(stored_day_counter(&db, "direct:20261213").await, None);
+
+        // Without a user it is one counter, and a user named like it keeps
+        // their own
+        assert_eq!(
+            db.add_e2ee_day_bytes(E2eeDayScope::Direct, None, DAY, 1, None)
+                .await
+                .unwrap(),
+            Some(1)
+        );
+        assert_eq!(
+            db.add_e2ee_day_bytes(E2eeDayScope::Sender, Some("direct"), DAY, 64, None)
+                .await
+                .unwrap(),
+            Some(64)
+        );
+        assert_eq!(
+            db.fetch_e2ee_day_bytes(E2eeDayScope::Direct, None, DAY)
+                .await
+                .unwrap(),
+            1
+        );
+        assert_eq!(
+            db.fetch_e2ee_day_bytes(E2eeDayScope::Sender, Some("direct"), DAY)
+                .await
+                .unwrap(),
+            64
+        );
+    });
+}
+
+/// Each of the day's two direct alerts is claimed by exactly one of any
+/// number of callers, only once the direct counter holds the threshold,
+/// and each day has its own. Scopes that carry no alert are refused.
+#[tokio::test]
+async fn direct_alert_claimed_exactly_once() {
+    database_test!(|db| async move {
+        let add = |day: i32, bytes: i64| {
+            db.add_e2ee_day_bytes(E2eeDayScope::Direct, None, day, bytes, None)
+        };
+        let claim = |day: i32, full: bool, threshold: i64| {
+            db.claim_e2ee_day_alert(E2eeDayScope::Direct, day, full, threshold)
+        };
+        let race = |day: i32, full: bool, threshold: i64| {
+            let db = &db;
+            async move {
+                futures::future::join_all((0..16).map(|_| {
+                    db.claim_e2ee_day_alert(E2eeDayScope::Direct, day, full, threshold)
+                }))
+                .await
+                .into_iter()
+                .filter(|claimed| *claimed.as_ref().unwrap())
+                .count()
+            }
+        };
+
+        // No counter yet: nothing to claim, whatever the threshold
+        assert!(!claim(DAY, false, 0).await.unwrap());
+        assert!(!claim(DAY, true, 0).await.unwrap());
+        assert_eq!(stored_day_counter(&db, "direct:20261213").await, None);
+
+        add(DAY, 499).await.unwrap();
+        assert_eq!(race(DAY, false, 500).await, 0);
+        add(DAY, 1).await.unwrap();
+        assert_eq!(race(DAY, false, 500).await, 1);
+        assert_eq!(race(DAY, false, 500).await, 0);
+        assert!(!claim(DAY, false, 0).await.unwrap());
+
+        // The full mark is separate and still waits for its threshold
+        assert_eq!(race(DAY, true, 1000).await, 0);
+        add(DAY, 500).await.unwrap();
+        assert_eq!(race(DAY, true, 1000).await, 1);
+        assert_eq!(race(DAY, true, 1000).await, 0);
+        assert!(!claim(DAY, true, 0).await.unwrap());
+
+        assert_eq!(
+            stored_day_counter(&db, "direct:20261213").await,
+            Some((1000, 0, true, true, DAY_EXPIRES_MS))
+        );
+        // A claimed alert does not disturb the counter
+        assert_eq!(add(DAY, 1).await.unwrap(), Some(1001));
+
+        // The next day has both marks unclaimed
+        add(DAY + 1, 1).await.unwrap();
+        assert_eq!(race(DAY + 1, true, 2).await, 0);
+        assert_eq!(race(DAY + 1, true, 1).await, 1);
+        assert_eq!(race(DAY + 1, false, 1).await, 1);
+        assert_eq!(race(DAY + 1, false, 0).await, 0);
+
+        // A user's counter of that day is not the direct counter
+        db.add_e2ee_day_bytes(E2eeDayScope::Sender, Some("alice"), DAY + 2, 1000, None)
+            .await
+            .unwrap();
+        assert!(!claim(DAY + 2, false, 1).await.unwrap());
+
+        // Only the fleet and direct counters carry alerts
+        for scope in [
+            E2eeDayScope::Sender,
+            E2eeDayScope::Recipient,
+            E2eeDayScope::SelfAbort,
+        ] {
+            for full in [false, true] {
+                let error = db
+                    .claim_e2ee_day_alert(scope, DAY + 2, full, 0)
+                    .await
+                    .unwrap_err();
+                assert!(is_invalid_operation(&error), "{scope:?}: {error:?}");
+            }
+        }
+        let alice = E2eeDayCounter::key(&E2eeDayScope::Sender, Some("alice"), DAY + 2);
+        assert_eq!(
+            stored_day_counter(&db, &alice).await,
+            Some((1000, 0, false, false, DAY_EXPIRES_MS + 2 * 86_400_000))
+        );
+
+        let error = claim(20261340, true, 0).await.unwrap_err();
+        assert!(is_invalid_operation(&error), "{error:?}");
+    });
+}
+
+/// The direct and fleet counters of one day are two rows: an add or a
+/// claim on one neither creates nor changes the other, in both directions
+#[tokio::test]
+async fn direct_counter_does_not_touch_fleet() {
+    database_test!(|db| async move {
+        let next_expires_ms = DAY_EXPIRES_MS + 86_400_000;
+
+        // Direct first: bytes and both alerts
+        assert_eq!(
+            db.add_e2ee_day_bytes(E2eeDayScope::Direct, None, DAY, 1000, None)
+                .await
+                .unwrap(),
+            Some(1000)
+        );
+        for full in [false, true] {
+            assert!(db
+                .claim_e2ee_day_alert(E2eeDayScope::Direct, DAY, full, 1000)
+                .await
+                .unwrap());
+        }
+        assert_eq!(stored_day_counter(&db, "fleet:20261213").await, None);
+        assert_eq!(
+            db.fetch_e2ee_day_bytes(E2eeDayScope::Fleet, None, DAY)
+                .await
+                .unwrap(),
+            0
+        );
+        // No fleet counter to claim on, and a claim never creates one
+        for full in [false, true] {
+            assert!(!db.claim_e2ee_fleet_alert(DAY, full, 0).await.unwrap());
+            assert!(!db
+                .claim_e2ee_day_alert(E2eeDayScope::Fleet, DAY, full, 0)
+                .await
+                .unwrap());
+        }
+        assert_eq!(stored_day_counter(&db, "fleet:20261213").await, None);
+
+        // A fleet add under a budget sees none of the direct bytes, and the
+        // fleet row starts with its own unclaimed alerts
+        assert_eq!(
+            db.add_e2ee_day_bytes(E2eeDayScope::Fleet, None, DAY, 1000, Some(1000))
+                .await
+                .unwrap(),
+            Some(1000)
+        );
+        assert_eq!(
+            stored_day_counter(&db, "fleet:20261213").await,
+            Some((1000, 0, false, false, DAY_EXPIRES_MS))
+        );
+        assert_eq!(
+            stored_day_counter(&db, "direct:20261213").await,
+            Some((1000, 0, true, true, DAY_EXPIRES_MS))
+        );
+
+        // The reverse on the next day: fleet first
+        assert_eq!(
+            db.add_e2ee_day_bytes(E2eeDayScope::Fleet, None, DAY + 1, 700, None)
+                .await
+                .unwrap(),
+            Some(700)
+        );
+        for full in [false, true] {
+            assert!(db.claim_e2ee_fleet_alert(DAY + 1, full, 700).await.unwrap());
+        }
+        assert_eq!(stored_day_counter(&db, "direct:20261214").await, None);
+        assert_eq!(
+            db.fetch_e2ee_day_bytes(E2eeDayScope::Direct, None, DAY + 1)
+                .await
+                .unwrap(),
+            0
+        );
+        for full in [false, true] {
+            assert!(!db
+                .claim_e2ee_day_alert(E2eeDayScope::Direct, DAY + 1, full, 0)
+                .await
+                .unwrap());
+        }
+        assert_eq!(stored_day_counter(&db, "direct:20261214").await, None);
+
+        assert_eq!(
+            db.add_e2ee_day_bytes(E2eeDayScope::Direct, None, DAY + 1, 5, None)
+                .await
+                .unwrap(),
+            Some(5)
+        );
+        assert_eq!(
+            stored_day_counter(&db, "direct:20261214").await,
+            Some((5, 0, false, false, next_expires_ms))
+        );
+        assert_eq!(
+            stored_day_counter(&db, "fleet:20261214").await,
+            Some((700, 0, true, true, next_expires_ms))
+        );
+    });
+}
+
+/// `claim_e2ee_fleet_alert` is what it was: it claims on the fleet counter
+/// only, once per mark at the threshold, whatever the direct counter of
+/// that day holds; `claim_e2ee_day_alert` with `Fleet` is the same claim on
+/// the same flags
+#[tokio::test]
+async fn fleet_alert_unchanged() {
+    database_test!(|db| async move {
+        let add = |day: i32, bytes: i64| {
+            db.add_e2ee_day_bytes(E2eeDayScope::Fleet, None, day, bytes, None)
+        };
+        let race = |day: i32, full: bool, threshold: i64| {
+            let db = &db;
+            async move {
+                futures::future::join_all(
+                    (0..16).map(|_| db.claim_e2ee_fleet_alert(day, full, threshold)),
+                )
+                .await
+                .into_iter()
+                .filter(|claimed| *claimed.as_ref().unwrap())
+                .count()
+            }
+        };
+
+        // A direct counter far past the threshold is not the fleet counter
+        db.add_e2ee_day_bytes(E2eeDayScope::Direct, None, DAY, 1_000_000, None)
+            .await
+            .unwrap();
+        assert!(!db.claim_e2ee_fleet_alert(DAY, false, 0).await.unwrap());
+        assert!(!db.claim_e2ee_fleet_alert(DAY, true, 0).await.unwrap());
+
+        add(DAY, 499).await.unwrap();
+        assert_eq!(race(DAY, false, 500).await, 0);
+        add(DAY, 1).await.unwrap();
+        assert_eq!(race(DAY, false, 500).await, 1);
+        assert_eq!(race(DAY, false, 500).await, 0);
+
+        assert_eq!(race(DAY, true, 1000).await, 0);
+        add(DAY, 500).await.unwrap();
+        assert_eq!(race(DAY, true, 1000).await, 1);
+        assert_eq!(race(DAY, true, 1000).await, 0);
+
+        assert_eq!(
+            stored_day_counter(&db, "fleet:20261213").await,
+            Some((1000, 0, true, true, DAY_EXPIRES_MS))
+        );
+        // None of it reached the direct counter
+        assert_eq!(
+            stored_day_counter(&db, "direct:20261213").await,
+            Some((1_000_000, 0, false, false, DAY_EXPIRES_MS))
+        );
+
+        // One flag per mark, whichever op claims it
+        add(DAY + 1, 10).await.unwrap();
+        assert!(db
+            .claim_e2ee_day_alert(E2eeDayScope::Fleet, DAY + 1, false, 10)
+            .await
+            .unwrap());
+        assert!(!db.claim_e2ee_fleet_alert(DAY + 1, false, 0).await.unwrap());
+        assert!(!db
+            .claim_e2ee_day_alert(E2eeDayScope::Fleet, DAY + 1, true, 11)
+            .await
+            .unwrap());
+        assert!(db.claim_e2ee_fleet_alert(DAY + 1, true, 10).await.unwrap());
+        assert!(!db
+            .claim_e2ee_day_alert(E2eeDayScope::Fleet, DAY + 1, true, 0)
+            .await
+            .unwrap());
+        assert_eq!(
+            stored_day_counter(&db, "fleet:20261214").await,
+            Some((10, 0, true, true, DAY_EXPIRES_MS + 86_400_000))
+        );
+
+        let error = db
+            .claim_e2ee_fleet_alert(20261340, true, 0)
+            .await
+            .unwrap_err();
+        assert!(is_invalid_operation(&error), "{error:?}");
+    });
+}
+
 /// HOLD-LOOP, DM kind: every self-abort is counted, the first `free` of a
 /// UTC day are not charged and every later one is charged exactly its
 /// bytes, also when they race

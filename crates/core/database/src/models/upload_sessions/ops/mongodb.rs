@@ -5,7 +5,7 @@ use mongodb::options::{FindOneAndUpdateOptions, ReturnDocument};
 use revolt_result::Result;
 
 use crate::MongoDb;
-use crate::{UploadPartRecord, UploadSession, UploadSessionState};
+use crate::{UploadPartRecord, UploadSession, UploadSessionState, UPLOAD_PART_INTENT_CAP};
 
 use super::AbstractUploadSessions;
 
@@ -35,6 +35,31 @@ fn part_record_document(record: &UploadPartRecord) -> Document {
         "size": record.size,
         "etag": &record.etag,
         "sha256": &record.sha256,
+    }
+}
+
+/// No claim on the part, or one older than `stale_cutoff`
+fn part_unclaimed_or_stale(part_key: &str, stale_cutoff: &Timestamp) -> Document {
+    let claim_field = format!("in_flight.{part_key}");
+    doc! {
+        "$or": [
+            { &claim_field: { "$exists": false } },
+            { &claim_field: { "$lt": timestamp_bson(stale_cutoff) } },
+        ]
+    }
+}
+
+/// No intent on the part, or one that declared exactly these hashes
+fn intent_absent_or_same(part_key: &str, md5: &str, sha256: &str) -> Document {
+    let intent_field = format!("intents.{part_key}");
+    doc! {
+        "$or": [
+            { &intent_field: { "$exists": false } },
+            {
+                format!("{intent_field}.md5"): md5,
+                format!("{intent_field}.sha256"): sha256,
+            },
+        ]
     }
 }
 
@@ -74,18 +99,26 @@ impl AbstractUploadSessions for MongoDb {
         part_key: &str,
         claimed_at: Timestamp,
         stale_cutoff: Timestamp,
+        hashes: Option<(&str, &str)>,
     ) -> Result<Option<UploadSession>> {
         let claim_field = format!("in_flight.{part_key}");
+        let unclaimed = part_unclaimed_or_stale(part_key, &stale_cutoff);
+        let mut filter = doc! {
+            "_id": id,
+            "state": UploadSessionState::Pending.as_variant_str(),
+        };
+        match hashes {
+            // The plaintext path: `{ _id, state, $or }`, as it has always been
+            None => filter.extend(unclaimed),
+            // Raw kinds: a document holds one `$or` key, so both sit in `$and`
+            Some((md5, sha256)) => {
+                let claim_intent = intent_absent_or_same(part_key, md5, sha256);
+                filter.insert("$and", vec![unclaimed, claim_intent]);
+            }
+        }
         self.col::<UploadSession>(COL)
             .find_one_and_update(
-                doc! {
-                    "_id": id,
-                    "state": UploadSessionState::Pending.as_variant_str(),
-                    "$or": [
-                        { &claim_field: { "$exists": false } },
-                        { &claim_field: { "$lt": timestamp_bson(&stale_cutoff) } },
-                    ]
-                },
+                filter,
                 doc! {
                     "$set": { &claim_field: timestamp_bson(&claimed_at) }
                 },
@@ -99,12 +132,100 @@ impl AbstractUploadSessions for MongoDb {
             .map_err(|_| create_database_error!("find_one_and_update", COL))
     }
 
+    /// One document write: the part is unrecorded, has no live claim and no
+    /// intent with other hashes, and the session holds fewer than the cap
+    /// (or this part already has its intent). `$min` keeps the first issue
+    /// time when the same hashes are declared again.
+    async fn write_upload_part_intent(
+        &self,
+        id: &str,
+        part_number: i32,
+        md5: &str,
+        sha256: &str,
+        now: Timestamp,
+        claim_cutoff: Timestamp,
+    ) -> Result<Option<UploadSession>> {
+        let part_key = UploadSession::part_key(part_number);
+        let part_field = format!("parts.{part_key}");
+        let intent_field = format!("intents.{part_key}");
+        let cap = UPLOAD_PART_INTENT_CAP as i32;
+
+        let unclaimed = part_unclaimed_or_stale(&part_key, &claim_cutoff);
+        let same_intent = intent_absent_or_same(&part_key, md5, sha256);
+        // `intents` is absent on a row from before the field existed
+        let under_cap = doc! {
+            "$or": [
+                { &intent_field: { "$exists": true } },
+                { "$expr": { "$lt": [
+                    { "$size": { "$objectToArray": { "$ifNull": ["$intents", Document::new()] } } },
+                    cap,
+                ] } },
+            ]
+        };
+
+        self.col::<UploadSession>(COL)
+            .find_one_and_update(
+                doc! {
+                    "_id": id,
+                    "state": UploadSessionState::Pending.as_variant_str(),
+                    &part_field: { "$exists": false },
+                    "$and": [unclaimed, same_intent, under_cap],
+                },
+                doc! {
+                    "$set": {
+                        format!("{intent_field}.md5"): md5,
+                        format!("{intent_field}.sha256"): sha256,
+                    },
+                    "$min": { format!("{intent_field}.issued_at"): timestamp_bson(&now) },
+                },
+            )
+            .with_options(
+                FindOneAndUpdateOptions::builder()
+                    .return_document(ReturnDocument::After)
+                    .build(),
+            )
+            .await
+            .map_err(|_| create_database_error!("find_one_and_update", COL))
+    }
+
+    async fn commit_upload_part(
+        &self,
+        id: &str,
+        part_number: i32,
+        md5: &str,
+        sha256: &str,
+        record: &UploadPartRecord,
+    ) -> Result<bool> {
+        let part_key = UploadSession::part_key(part_number);
+        let intent_field = format!("intents.{part_key}");
+
+        self.col::<UploadSession>(COL)
+            .update_one(
+                doc! {
+                    "_id": id,
+                    "state": UploadSessionState::Pending.as_variant_str(),
+                    format!("parts.{part_key}"): { "$exists": false },
+                    format!("{intent_field}.md5"): md5,
+                    format!("{intent_field}.sha256"): sha256,
+                },
+                doc! {
+                    "$set": { format!("parts.{part_key}"): part_record_document(record) },
+                    // A stale proxied claim would block the complete compare-and-set
+                    "$unset": { &intent_field: "", format!("in_flight.{part_key}"): "" },
+                },
+            )
+            .await
+            .map(|result| result.matched_count == 1)
+            .map_err(|_| create_database_error!("update_one", COL))
+    }
+
     async fn record_upload_part(
         &self,
         id: &str,
         part_key: &str,
         record: &UploadPartRecord,
         head_b64: Option<&str>,
+        hashes: Option<(&str, &str)>,
     ) -> Result<bool> {
         let mut set = doc! {
             format!("parts.{part_key}"): part_record_document(record),
@@ -113,17 +234,27 @@ impl AbstractUploadSessions for MongoDb {
             set.insert("head_b64", head);
         }
 
+        // `state: Pending` in the filter is what stops a PUT that
+        // raced past a complete/abort from recording anything
+        let mut filter = doc! {
+            "_id": id,
+            "state": UploadSessionState::Pending.as_variant_str(),
+        };
+        let mut unset = doc! { format!("in_flight.{part_key}"): "" };
+        // Raw kinds: never over a recorded part or an intent with other
+        // hashes, and the part's intent goes with the record
+        if let Some((md5, sha256)) = hashes {
+            filter.insert(format!("parts.{part_key}"), doc! { "$exists": false });
+            filter.extend(intent_absent_or_same(part_key, md5, sha256));
+            unset.insert(format!("intents.{part_key}"), "");
+        }
+
         self.col::<UploadSession>(COL)
             .update_one(
-                // `state: Pending` in the filter is what stops a PUT that
-                // raced past a complete/abort from recording anything
-                doc! {
-                    "_id": id,
-                    "state": UploadSessionState::Pending.as_variant_str(),
-                },
+                filter,
                 doc! {
                     "$set": set,
-                    "$unset": { format!("in_flight.{part_key}"): "" },
+                    "$unset": unset,
                 },
             )
             .await

@@ -108,6 +108,120 @@ pub async fn object_exists_in_s3(bucket_id: &str, path: &str) -> Result<bool> {
     report_internal_error!(storage().await.object_exists(bucket_id, path).await)
 }
 
+/// What HeadObject says about an object
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HeadAnswer {
+    /// Object size in bytes
+    pub size: u64,
+    /// The store's clock when it answered (the `Date` header), in whole
+    /// seconds since the epoch, None if the store sent none
+    pub store_date_unix: Option<i64>,
+}
+
+/// Size of the object at `path` and the store's clock, None if there is no object
+pub async fn head_object_in_s3(bucket_id: &str, path: &str) -> Result<Option<HeadAnswer>> {
+    report_internal_error!(storage().await.head_object(bucket_id, path).await)
+}
+
+/// One stored part of an in-progress multipart upload, as the store lists it
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct S3Part {
+    /// 1-based part number
+    pub part_number: i32,
+    /// Part size in bytes
+    pub size: i64,
+    /// The ETag through [`normalize_etag`]: the form to compare
+    pub e_tag: String,
+    /// The ETag exactly as the store listed it: the form to record, and to
+    /// send at complete
+    pub raw_e_tag: String,
+}
+
+/// Every stored part of a multipart upload, or that the store knows no such upload
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ListedParts {
+    /// The parts, in ascending part number order
+    Parts(Vec<S3Part>),
+    /// The upload was completed, aborted, or never existed
+    NoSuchUpload,
+}
+
+/// An ETag without its quotes and without a weak `W/` prefix
+///
+/// For both sides of a compare, and nothing else: what is recorded and sent
+/// to the store is the ETag as it came. Hex case is left alone.
+pub fn normalize_etag(raw: &str) -> &str {
+    let tag = raw.trim();
+    let tag = tag.strip_prefix("W/").unwrap_or(tag);
+    let tag = tag.strip_prefix('"').unwrap_or(tag);
+    tag.strip_suffix('"').unwrap_or(tag)
+}
+
+/// What the store holds for one part number of a multipart upload
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ListedPart {
+    /// The part is stored
+    Found(S3Part),
+    /// The upload is there and holds no such part
+    Absent,
+    /// The upload was completed, aborted, or never existed
+    NoSuchUpload,
+}
+
+impl ListedPart {
+    /// The part, if it is stored
+    pub fn found(self) -> Option<S3Part> {
+        match self {
+            ListedPart::Found(part) => Some(part),
+            ListedPart::Absent | ListedPart::NoSuchUpload => None,
+        }
+    }
+}
+
+/// The stored part `part_number` of a multipart upload
+///
+/// One ListParts with marker `part_number - 1` and one part asked for. With
+/// the part absent the store answers with the next higher part, which is not
+/// returned.
+///
+/// MinIO lists nothing after a marker that is not itself a stored part, where
+/// S3 lists by number. So for a part above 1, any answer but the part itself
+/// is settled by the full paged listing (up to 10 more requests at 10,000
+/// parts). The result is exact on both.
+///
+/// An upload the store does not know is `Ok(ListedPart::NoSuchUpload)`; every
+/// other store failure is an `InternalError`.
+pub async fn list_part_in_s3(
+    bucket_id: &str,
+    path: &str,
+    upload_id: &str,
+    part_number: i32,
+) -> Result<ListedPart> {
+    report_internal_error!(
+        storage()
+            .await
+            .list_part(bucket_id, path, upload_id, part_number)
+            .await
+    )
+}
+
+/// List every stored part of a multipart upload
+///
+/// An upload the store does not know is `Ok(ListedParts::NoSuchUpload)`;
+/// every other store failure is an `InternalError`.
+pub async fn list_all_parts_in_s3(
+    bucket_id: &str,
+    path: &str,
+    upload_id: &str,
+) -> Result<ListedParts> {
+    report_internal_error!(
+        storage()
+            .await
+            .list_parts(bucket_id, path, upload_id, None)
+            .await
+    )
+}
+
 /// One object in a bucket listing
 #[derive(Debug, Clone)]
 pub struct S3ObjectInfo {

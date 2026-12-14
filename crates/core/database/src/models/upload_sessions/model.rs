@@ -24,6 +24,10 @@ pub const UPLOAD_SESSION_TTL_HOURS: i64 = 48;
 /// a politeness lock against concurrent same-index uploads.
 pub const UPLOAD_PART_CLAIM_TTL_MINUTES: i64 = 10;
 
+/// How many parts of one session may hold an intent at once. A fifth
+/// distinct part is refused until one of the four is recorded.
+pub const UPLOAD_PART_INTENT_CAP: usize = 4;
+
 auto_derived!(
     /// Lifecycle state of a chunked upload session.
     ///
@@ -84,6 +88,18 @@ auto_derived!(
         pub sha256: String,
     }
 
+    /// The hashes a raw-kind part was declared with when a direct link was
+    /// signed for it. Held until the part is recorded: a declaration with
+    /// other hashes is refused, and so is a proxied PUT of other bytes.
+    pub struct UploadPartIntent {
+        /// MD5 of the part body, lowercase hex
+        pub md5: String,
+        /// SHA-256 of the part body, lowercase hex
+        pub sha256: String,
+        /// When the first link for these hashes was issued
+        pub issued_at: Timestamp,
+    }
+
     /// A chunked/resumable upload in progress — the persisted state that
     /// lets S3's create/part/complete multipart phases span separate HTTP
     /// requests (and autumn restarts).
@@ -138,6 +154,12 @@ auto_derived!(
         /// In-flight part claims (politeness locks), same key scheme.
         /// A claim older than [`UPLOAD_PART_CLAIM_TTL_MINUTES`] is stealable.
         pub in_flight: HashMap<String, Timestamp>,
+        /// Open part intents of a raw kind, same key scheme. Every raw-kind
+        /// write that records a part removes its intent; a plaintext
+        /// session never holds one. Absent on rows written before the field
+        /// existed.
+        #[serde(default)]
+        pub intents: HashMap<String, UploadPartIntent>,
         /// Base64 of the first bytes of part 1, for the magic-byte mime
         /// sniff at complete (base64 rather than a byte array: BSON encodes
         /// `Vec<u8>` as an int32 array, ~5x the size)
@@ -270,6 +292,7 @@ impl UploadSession {
             key_id: None,
             parts: HashMap::new(),
             in_flight: HashMap::new(),
+            intents: HashMap::new(),
             head_b64: String::new(),
             state: UploadSessionState::Pending,
             composite_hash: None,
@@ -318,6 +341,7 @@ impl UploadSession {
             key_id: None,
             parts: HashMap::new(),
             in_flight: HashMap::new(),
+            intents: HashMap::new(),
             head_b64: String::new(),
             state: UploadSessionState::Pending,
             composite_hash: None,
@@ -382,6 +406,18 @@ impl UploadSession {
             .collect();
         parts.sort_by_key(|(n, _)| *n);
         parts
+    }
+
+    /// Part numbers that hold an intent and are not recorded, ascending
+    pub fn open_intents(&self) -> Vec<u32> {
+        let mut open: Vec<u32> = self
+            .intents
+            .keys()
+            .filter(|key| !self.parts.contains_key(*key))
+            .filter_map(|key| key.parse::<u32>().ok())
+            .collect();
+        open.sort_unstable();
+        open
     }
 
     /// Non-terminal — counts against the per-user open-session cap

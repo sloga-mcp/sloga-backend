@@ -28,6 +28,8 @@ typenum = { workspace = true }
 
 aws-config = { workspace = true }
 aws-sdk-s3 = { workspace = true, features = ["behavior-version-latest"] }
+# query-string signing of E2EE links; the version aws-sdk-s3 already resolves
+aws-sigv4 = "1.4.5"
 
 revolt-config = { workspace = true, features = [
     "report-macros",
@@ -48,3 +50,6 @@ uuid = { workspace = true, features = ["v4"] }
 # "stream" unlocks aead::stream for the differential test proving
 # SegmentedStreamCipher is byte-identical to EncryptorBE32
 aes-gcm = { workspace = true, features = ["stream"] }
+# presign_test: part MD5s, and a plain HTTP client to try links on the store
+md-5 = "0.10.6"
+reqwest = { workspace = true }

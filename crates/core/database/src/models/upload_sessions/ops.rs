@@ -38,12 +38,18 @@ pub trait AbstractUploadSessions: Sync + Send {
     /// becomes stealable). Returns the post-claim session, or `None` when
     /// the claim was refused — the caller re-fetches to distinguish "another
     /// PUT is in flight" from "state changed" for its error message.
+    ///
+    /// `hashes` is `None` on the plaintext path, which is exactly the claim
+    /// above. A raw kind passes the body's `(md5, sha256)` as lowercase hex:
+    /// the claim is then also refused while the part holds an intent that
+    /// declared other hashes.
     async fn try_claim_upload_part(
         &self,
         id: &str,
         part_key: &str,
         claimed_at: Timestamp,
         stale_cutoff: Timestamp,
+        hashes: Option<(&str, &str)>,
     ) -> Result<Option<UploadSession>>;
 
     /// Record a part (etag + plaintext sha256 + size) and release its claim
@@ -52,12 +58,55 @@ pub trait AbstractUploadSessions: Sync + Send {
     /// Filtered on `state == Pending`, so a PUT that raced past a
     /// `complete`/abort cannot record anything afterwards — returns whether
     /// the write happened.
+    ///
+    /// `hashes` is `None` on the plaintext path: the filter and update above
+    /// and nothing else (a second record of a part overwrites the first). A
+    /// raw kind passes the body's `(md5, sha256)`: the write then also needs
+    /// the part unrecorded and no intent with other hashes, and it removes
+    /// the part's intent. A `false` there has three causes (not `Pending`,
+    /// already recorded, other-hash intent); the caller re-reads.
     async fn record_upload_part(
         &self,
         id: &str,
         part_key: &str,
         record: &UploadPartRecord,
         head_b64: Option<&str>,
+        hashes: Option<(&str, &str)>,
+    ) -> Result<bool>;
+
+    /// ATOMICALLY declare the hashes (lowercase hex) of a part that will be
+    /// sent straight to the store, and return the post-write session.
+    ///
+    /// Succeeds only while the session is `Pending`, the part is not
+    /// recorded, it has no claim fresher than `claim_cutoff`, it has no
+    /// intent with other hashes, and either it already holds an intent or
+    /// fewer than [`crate::UPLOAD_PART_INTENT_CAP`] parts do. Declaring the
+    /// same hashes again succeeds and keeps the first `issued_at`. `None`
+    /// when refused; the caller re-reads to tell the causes apart.
+    async fn write_upload_part_intent(
+        &self,
+        id: &str,
+        part_number: i32,
+        md5: &str,
+        sha256: &str,
+        now: Timestamp,
+        claim_cutoff: Timestamp,
+    ) -> Result<Option<UploadSession>>;
+
+    /// Record a part the store already holds, in one write with the removal
+    /// of its intent and of any claim left on it (a stale claim would block
+    /// [`Self::begin_upload_session_complete`]).
+    ///
+    /// Succeeds only while the session is `Pending`, the part is not
+    /// recorded and its intent declared exactly `md5` and `sha256`. Returns
+    /// whether the write happened.
+    async fn commit_upload_part(
+        &self,
+        id: &str,
+        part_number: i32,
+        md5: &str,
+        sha256: &str,
+        record: &UploadPartRecord,
     ) -> Result<bool>;
 
     /// Release a claim without recording (the PUT failed).
@@ -188,19 +237,19 @@ mod tests {
 
             // First claim wins, second is refused while fresh
             assert!(db
-                .try_claim_upload_part(&row.id, "1", now, stale_cutoff)
+                .try_claim_upload_part(&row.id, "1", now, stale_cutoff, None)
                 .await
                 .unwrap()
                 .is_some());
             assert!(db
-                .try_claim_upload_part(&row.id, "1", now, stale_cutoff)
+                .try_claim_upload_part(&row.id, "1", now, stale_cutoff, None)
                 .await
                 .unwrap()
                 .is_none());
 
             // A different index is unaffected
             assert!(db
-                .try_claim_upload_part(&row.id, "2", now, stale_cutoff)
+                .try_claim_upload_part(&row.id, "2", now, stale_cutoff, None)
                 .await
                 .unwrap()
                 .is_some());
@@ -208,7 +257,7 @@ mod tests {
             // Release makes it claimable again
             db.release_upload_part_claim(&row.id, "1").await.unwrap();
             assert!(db
-                .try_claim_upload_part(&row.id, "1", now, stale_cutoff)
+                .try_claim_upload_part(&row.id, "1", now, stale_cutoff, None)
                 .await
                 .unwrap()
                 .is_some());
@@ -216,7 +265,7 @@ mod tests {
             // A claim older than the cutoff is stealable
             let future_cutoff = now + Duration::minutes(1);
             assert!(db
-                .try_claim_upload_part(&row.id, "1", now, future_cutoff)
+                .try_claim_upload_part(&row.id, "1", now, future_cutoff, None)
                 .await
                 .unwrap()
                 .is_some());
@@ -231,12 +280,12 @@ mod tests {
 
             let now = Timestamp::now_utc();
             let cutoff = now - Duration::minutes(10);
-            db.try_claim_upload_part(&row.id, "1", now, cutoff)
+            db.try_claim_upload_part(&row.id, "1", now, cutoff, None)
                 .await
                 .unwrap()
                 .unwrap();
             assert!(db
-                .record_upload_part(&row.id, "1", &record(40, "one"), Some("aGVhZA=="))
+                .record_upload_part(&row.id, "1", &record(40, "one"), Some("aGVhZA=="), None)
                 .await
                 .unwrap());
 
@@ -248,11 +297,11 @@ mod tests {
             // Aborted sessions accept nothing
             assert!(db.set_upload_session_aborted(&row.id).await.unwrap());
             assert!(!db
-                .record_upload_part(&row.id, "2", &record(40, "two"), None)
+                .record_upload_part(&row.id, "2", &record(40, "two"), None, None)
                 .await
                 .unwrap());
             assert!(db
-                .try_claim_upload_part(&row.id, "2", now, cutoff)
+                .try_claim_upload_part(&row.id, "2", now, cutoff, None)
                 .await
                 .unwrap()
                 .is_none());
@@ -269,7 +318,7 @@ mod tests {
             let cutoff = now - Duration::minutes(10);
 
             // In-flight claim blocks the CAS
-            db.try_claim_upload_part(&row.id, "1", now, cutoff)
+            db.try_claim_upload_part(&row.id, "1", now, cutoff, None)
                 .await
                 .unwrap()
                 .unwrap();
@@ -956,6 +1005,862 @@ mod tests {
             let expired = db.fetch_expired_upload_sessions(now).await.unwrap();
             assert_eq!(expired.len(), 9);
             assert!(expired.iter().all(|row| row.expires_at < now));
+        });
+    }
+
+    // -----------------------------------------------------------------------
+    // Phase 4 slice 3b: part intents
+    // -----------------------------------------------------------------------
+
+    const USER: &str = "01USER000000000000000000000";
+
+    /// A DM session of ten 40-byte parts
+    fn intent_session() -> UploadSession {
+        let mut row = e2ee_session(USER, e2ee_kind());
+        row.total_size = 400;
+        row
+    }
+
+    /// `(md5, sha256)` as lowercase hex, one digit repeated
+    fn hashes(digit: char) -> (String, String) {
+        (digit.to_string().repeat(32), digit.to_string().repeat(64))
+    }
+
+    /// The `hashes` argument of the proxied claim and record
+    fn pair(hashes: &(String, String)) -> Option<(&str, &str)> {
+        Some((hashes.0.as_str(), hashes.1.as_str()))
+    }
+
+    /// A clock on a whole millisecond, which both drivers store exactly
+    fn t0() -> Timestamp {
+        Timestamp::UNIX_EPOCH + Duration::days(20_000)
+    }
+
+    /// The cutoff a route passes at `now`
+    fn cutoff_at(now: Timestamp) -> Timestamp {
+        now - Duration::minutes(crate::UPLOAD_PART_CLAIM_TTL_MINUTES)
+    }
+
+    /// Declare the hashes of `digit` for `part` at `now`
+    async fn declare(
+        db: &Database,
+        id: &str,
+        part: i32,
+        digit: char,
+        now: Timestamp,
+    ) -> Option<UploadSession> {
+        let (md5, sha256) = hashes(digit);
+        db.write_upload_part_intent(id, part, &md5, &sha256, now, cutoff_at(now))
+            .await
+            .unwrap()
+    }
+
+    /// Store `row` as a build from before `intents` existed wrote it
+    async fn put_without_intents(db: &Database, row: &UploadSession) {
+        let mut value = serde_json::to_value(row).unwrap();
+        assert!(value.as_object_mut().unwrap().remove("intents").is_some());
+        match db {
+            Database::Reference(reference) => {
+                let old: UploadSession = serde_json::from_value(value).unwrap();
+                reference
+                    .upload_sessions
+                    .lock()
+                    .await
+                    .insert(old.id.clone(), old);
+            }
+            #[cfg(feature = "mongodb")]
+            Database::MongoDb(mongo) => {
+                mongo
+                    .col::<UploadSession>("upload_sessions")
+                    .insert_one(row)
+                    .await
+                    .unwrap();
+                let result = mongo
+                    .col::<bson::Document>("upload_sessions")
+                    .update_one(
+                        bson::doc! { "_id": &row.id },
+                        bson::doc! { "$unset": { "intents": "" } },
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(result.modified_count, 1);
+            }
+        }
+    }
+
+    /// The first declaration writes the intent; the same hashes again are
+    /// accepted and the first issue time stays
+    #[tokio::test]
+    async fn intent_first_write_then_same_hashes_keeps_issued_at() {
+        database_test!(|db| async move {
+            let row = intent_session();
+            db.insert_upload_session(&row).await.unwrap();
+            let (md5, sha256) = hashes('a');
+
+            let first = declare(&db, &row.id, 1, 'a', t0())
+                .await
+                .expect("the first declaration");
+            assert_eq!(first.intents.len(), 1);
+            assert_eq!(first.intents["1"].md5, md5);
+            assert_eq!(first.intents["1"].sha256, sha256);
+            assert_eq!(first.intents["1"].issued_at, t0());
+            assert_eq!(first.open_intents(), vec![1]);
+            assert!(first.parts.is_empty());
+            assert!(first.in_flight.is_empty(), "an intent is not a claim");
+            assert_eq!(first.state, UploadSessionState::Pending);
+
+            let again = declare(&db, &row.id, 1, 'a', t0() + Duration::minutes(5))
+                .await
+                .expect("the same hashes again");
+            assert_eq!(again.intents.len(), 1);
+            assert_eq!(again.intents["1"].md5, md5);
+            assert_eq!(again.intents["1"].sha256, sha256);
+            assert_eq!(again.intents["1"].issued_at, t0());
+
+            let fetched = db.fetch_upload_session(&row.id).await.unwrap();
+            assert_eq!(fetched.intents, again.intents);
+
+            // Stored like every other timestamp of the row: Int64 millis
+            #[cfg(feature = "mongodb")]
+            if let Database::MongoDb(mongo) = &db {
+                let stored = mongo
+                    .col::<bson::Document>("upload_sessions")
+                    .find_one(bson::doc! { "_id": &row.id })
+                    .await
+                    .unwrap()
+                    .unwrap();
+                let intent = stored
+                    .get_document("intents")
+                    .unwrap()
+                    .get_document("1")
+                    .unwrap();
+                assert_eq!(intent.len(), 3);
+                assert_eq!(intent.get_str("md5").unwrap(), md5);
+                assert_eq!(intent.get_str("sha256").unwrap(), sha256);
+                assert_eq!(
+                    intent.get_i64("issued_at").unwrap(),
+                    20_000 * 86_400_000_i64
+                );
+            }
+        });
+    }
+
+    /// Sixteen declarations of one part race, each with its own hashes:
+    /// one is accepted and its hashes are the ones stored
+    #[tokio::test]
+    async fn two_links_other_hashes_exactly_one_wins() {
+        database_test!(|db| async move {
+            let row = intent_session();
+            db.insert_upload_session(&row).await.unwrap();
+
+            let now = t0();
+            let cutoff = cutoff_at(now);
+            let declared: Vec<(String, String)> = "0123456789abcdef".chars().map(hashes).collect();
+            let results = futures::future::join_all(declared.iter().map(|(md5, sha256)| {
+                db.write_upload_part_intent(&row.id, 1, md5, sha256, now, cutoff)
+            }))
+            .await;
+
+            let winners: Vec<UploadSession> = results
+                .into_iter()
+                .filter_map(|result| result.unwrap())
+                .collect();
+            assert_eq!(winners.len(), 1);
+
+            let stored = db.fetch_upload_session(&row.id).await.unwrap();
+            assert_eq!(stored.intents.len(), 1);
+            let held = stored.intents["1"].clone();
+            assert_eq!(winners[0].intents["1"], held);
+            assert_eq!(
+                declared
+                    .iter()
+                    .filter(|(md5, sha256)| *md5 == held.md5 && *sha256 == held.sha256)
+                    .count(),
+                1
+            );
+
+            // One matching hash is not enough
+            let other = declared
+                .iter()
+                .find(|(md5, _)| *md5 != held.md5)
+                .unwrap()
+                .clone();
+            for (md5, sha256) in [(&held.md5, &other.1), (&other.0, &held.sha256)] {
+                assert!(db
+                    .write_upload_part_intent(&row.id, 1, md5, sha256, now, cutoff)
+                    .await
+                    .unwrap()
+                    .is_none());
+            }
+            assert_eq!(
+                db.fetch_upload_session(&row.id).await.unwrap().intents["1"],
+                held
+            );
+        });
+    }
+
+    /// An intent is not replaced, does not age out and is not taken by a
+    /// failed proxied PUT; the commit under its hashes ends it
+    #[tokio::test]
+    async fn intent_survives_until_commit() {
+        database_test!(|db| async move {
+            let row = intent_session();
+            db.insert_upload_session(&row).await.unwrap();
+            let a = hashes('a');
+            let b = hashes('b');
+
+            assert!(declare(&db, &row.id, 1, 'a', t0()).await.is_some());
+
+            // Other hashes are refused however much later they come
+            for later in [Duration::minutes(1), Duration::hours(47)] {
+                assert!(declare(&db, &row.id, 1, 'b', t0() + later).await.is_none());
+            }
+            let held = db.fetch_upload_session(&row.id).await.unwrap();
+            assert_eq!(held.intents.len(), 1);
+            assert_eq!(held.intents["1"].md5, a.0);
+            assert_eq!(held.intents["1"].sha256, a.1);
+            assert_eq!(held.intents["1"].issued_at, t0());
+
+            // A proxied PUT of the declared bytes that fails: claim, release
+            let now = t0() + Duration::hours(1);
+            assert!(db
+                .try_claim_upload_part(&row.id, "1", now, cutoff_at(now), pair(&a))
+                .await
+                .unwrap()
+                .is_some());
+            db.release_upload_part_claim(&row.id, "1").await.unwrap();
+            let after_put = db.fetch_upload_session(&row.id).await.unwrap();
+            assert_eq!(after_put.intents, held.intents);
+            assert_eq!(after_put.open_intents(), vec![1]);
+
+            // The commit under other hashes leaves it; under its own ends it
+            assert!(!db
+                .commit_upload_part(&row.id, 1, &b.0, &b.1, &record(40, "direct"))
+                .await
+                .unwrap());
+            assert_eq!(
+                db.fetch_upload_session(&row.id).await.unwrap().intents,
+                held.intents
+            );
+            assert!(db
+                .commit_upload_part(&row.id, 1, &a.0, &a.1, &record(40, "direct"))
+                .await
+                .unwrap());
+            let done = db.fetch_upload_session(&row.id).await.unwrap();
+            assert!(done.intents.is_empty());
+            assert!(done.open_intents().is_empty());
+            assert_eq!(done.parts["1"], record(40, "direct"));
+            assert_eq!(done.state, UploadSessionState::Pending);
+        });
+    }
+
+    /// Four parts may hold an intent. A fifth distinct part is refused;
+    /// asking again for one of the four is not
+    #[tokio::test]
+    async fn fifth_intent_is_409() {
+        database_test!(|db| async move {
+            let row = intent_session();
+            db.insert_upload_session(&row).await.unwrap();
+
+            for part in 1..=4 {
+                let after = declare(&db, &row.id, part, 'a', t0())
+                    .await
+                    .expect("under the cap");
+                assert_eq!(after.intents.len(), part as usize);
+            }
+            for part in [5, 6, 10] {
+                assert!(declare(&db, &row.id, part, 'a', t0()).await.is_none());
+            }
+
+            // An open one again, with its hashes: accepted, still four
+            let again = declare(&db, &row.id, 3, 'a', t0() + Duration::minutes(1))
+                .await
+                .expect("an open intent again");
+            assert_eq!(again.intents.len(), 4);
+            assert_eq!(again.open_intents(), vec![1, 2, 3, 4]);
+            // With other hashes it is refused by the hash rule, not the cap
+            assert!(declare(&db, &row.id, 3, 'b', t0()).await.is_none());
+
+            let held = db.fetch_upload_session(&row.id).await.unwrap();
+            assert_eq!(held.open_intents(), vec![1, 2, 3, 4]);
+            assert!(held.intents.values().all(|intent| intent.issued_at == t0()));
+
+            // The cap is per session
+            let second = intent_session();
+            db.insert_upload_session(&second).await.unwrap();
+            assert!(declare(&db, &second.id, 5, 'a', t0()).await.is_some());
+        });
+    }
+
+    /// A live proxied claim on the part refuses the declaration, whatever
+    /// its hashes; a claim older than the cutoff does not
+    #[tokio::test]
+    async fn intent_refused_under_live_claim_allowed_under_stale_claim() {
+        database_test!(|db| async move {
+            let row = intent_session();
+            db.insert_upload_session(&row).await.unwrap();
+            let a = hashes('a');
+
+            let claimed_at = t0();
+            assert!(db
+                .try_claim_upload_part(&row.id, "1", claimed_at, cutoff_at(claimed_at), pair(&a))
+                .await
+                .unwrap()
+                .is_some());
+
+            let ttl = Duration::minutes(crate::UPLOAD_PART_CLAIM_TTL_MINUTES);
+            // Live a minute later, and still live exactly at the cutoff
+            for now in [claimed_at + Duration::minutes(1), claimed_at + ttl] {
+                for digit in ['a', 'b'] {
+                    assert!(declare(&db, &row.id, 1, digit, now).await.is_none());
+                }
+            }
+            assert!(db
+                .fetch_upload_session(&row.id)
+                .await
+                .unwrap()
+                .intents
+                .is_empty());
+
+            // Another part is not held by that claim
+            assert!(declare(&db, &row.id, 2, 'b', claimed_at).await.is_some());
+
+            // One millisecond past the cutoff the claim is stale
+            let stale = claimed_at + ttl + Duration::milliseconds(1);
+            let after = declare(&db, &row.id, 1, 'b', stale)
+                .await
+                .expect("a stale claim does not refuse");
+            assert_eq!(after.intents["1"].issued_at, stale);
+            // The declaration neither takes nor clears the claim
+            assert_eq!(after.in_flight["1"], claimed_at);
+        });
+    }
+
+    /// A recorded part takes no intent, with the same hashes or others
+    #[tokio::test]
+    async fn intent_refused_on_recorded_part() {
+        database_test!(|db| async move {
+            let row = intent_session();
+            db.insert_upload_session(&row).await.unwrap();
+            let a = hashes('a');
+
+            assert!(db
+                .record_upload_part(&row.id, "1", &record(40, "one"), None, pair(&a))
+                .await
+                .unwrap());
+            for digit in ['a', 'b'] {
+                assert!(declare(&db, &row.id, 1, digit, t0()).await.is_none());
+            }
+            let fetched = db.fetch_upload_session(&row.id).await.unwrap();
+            assert!(fetched.intents.is_empty());
+            assert_eq!(fetched.parts["1"], record(40, "one"));
+
+            // An unrecorded part of the same session still takes one
+            assert!(declare(&db, &row.id, 2, 'a', t0()).await.is_some());
+        });
+    }
+
+    /// The proxied claim of a raw kind is refused while the part holds an
+    /// intent that declared other hashes
+    #[tokio::test]
+    async fn claim_refused_under_other_hash_intent() {
+        database_test!(|db| async move {
+            let row = intent_session();
+            db.insert_upload_session(&row).await.unwrap();
+            let a = hashes('a');
+            let b = hashes('b');
+            let now = t0();
+            let cutoff = cutoff_at(now);
+
+            assert!(declare(&db, &row.id, 1, 'a', now).await.is_some());
+
+            // Other hashes, and each half-match, are refused; nothing is claimed
+            let half_md5 = (a.0.clone(), b.1.clone());
+            let half_sha = (b.0.clone(), a.1.clone());
+            for other in [&b, &half_md5, &half_sha] {
+                assert!(db
+                    .try_claim_upload_part(&row.id, "1", now, cutoff, pair(other))
+                    .await
+                    .unwrap()
+                    .is_none());
+            }
+            assert!(db
+                .fetch_upload_session(&row.id)
+                .await
+                .unwrap()
+                .in_flight
+                .is_empty());
+
+            // A part without an intent is claimed under any hashes
+            assert!(db
+                .try_claim_upload_part(&row.id, "2", now, cutoff, pair(&b))
+                .await
+                .unwrap()
+                .is_some());
+
+            // The declared hashes claim it, and the claim is exclusive as ever
+            let claimed = db
+                .try_claim_upload_part(&row.id, "1", now, cutoff, pair(&a))
+                .await
+                .unwrap()
+                .expect("the declared hashes");
+            assert_eq!(claimed.in_flight["1"], now);
+            assert_eq!(claimed.intents["1"].md5, a.0);
+            assert!(db
+                .try_claim_upload_part(&row.id, "1", now, cutoff, pair(&a))
+                .await
+                .unwrap()
+                .is_none());
+
+            // A stale claim is stealable only under the declared hashes
+            let later = now + Duration::minutes(11);
+            assert!(db
+                .try_claim_upload_part(&row.id, "1", later, cutoff_at(later), pair(&b))
+                .await
+                .unwrap()
+                .is_none());
+            assert!(db
+                .try_claim_upload_part(&row.id, "1", later, cutoff_at(later), pair(&a))
+                .await
+                .unwrap()
+                .is_some());
+        });
+    }
+
+    /// The proxied record of a raw kind is refused under an intent that
+    /// declared other hashes, and over a recorded part
+    #[tokio::test]
+    async fn record_refused_under_other_hash_intent() {
+        database_test!(|db| async move {
+            let row = intent_session();
+            db.insert_upload_session(&row).await.unwrap();
+            let a = hashes('a');
+            let b = hashes('b');
+
+            assert!(declare(&db, &row.id, 1, 'a', t0()).await.is_some());
+
+            let half_md5 = (a.0.clone(), b.1.clone());
+            let half_sha = (b.0.clone(), a.1.clone());
+            for other in [&b, &half_md5, &half_sha] {
+                assert!(!db
+                    .record_upload_part(&row.id, "1", &record(40, "other"), None, pair(other))
+                    .await
+                    .unwrap());
+            }
+            let refused = db.fetch_upload_session(&row.id).await.unwrap();
+            assert!(refused.parts.is_empty());
+            assert_eq!(refused.intents["1"].md5, a.0);
+            assert_eq!(refused.intents["1"].issued_at, t0());
+
+            // The declared hashes record
+            assert!(db
+                .record_upload_part(&row.id, "1", &record(40, "one"), Some("aGVhZA=="), pair(&a))
+                .await
+                .unwrap());
+            let recorded = db.fetch_upload_session(&row.id).await.unwrap();
+            assert_eq!(recorded.parts["1"], record(40, "one"));
+            assert_eq!(recorded.head_b64, "aGVhZA==");
+            assert!(recorded.intents.is_empty());
+
+            // A raw-kind record never overwrites a recorded part
+            for again in [&a, &b] {
+                assert!(!db
+                    .record_upload_part(&row.id, "1", &record(40, "again"), None, pair(again))
+                    .await
+                    .unwrap());
+            }
+            assert_eq!(
+                db.fetch_upload_session(&row.id).await.unwrap().parts["1"],
+                record(40, "one")
+            );
+        });
+    }
+
+    /// The proxied record removes the part's intent in the same write, so
+    /// the session is under the cap again
+    #[tokio::test]
+    async fn proxied_record_clears_intent_and_frees_cap() {
+        database_test!(|db| async move {
+            let row = intent_session();
+            db.insert_upload_session(&row).await.unwrap();
+            let a = hashes('a');
+            let now = t0();
+
+            for part in 1..=4 {
+                assert!(declare(&db, &row.id, part, 'a', now).await.is_some());
+            }
+            assert!(declare(&db, &row.id, 5, 'a', now).await.is_none());
+
+            // The proxied PUT of part 1 with the declared hashes
+            assert!(db
+                .try_claim_upload_part(&row.id, "1", now, cutoff_at(now), pair(&a))
+                .await
+                .unwrap()
+                .is_some());
+            assert!(db
+                .record_upload_part(&row.id, "1", &record(40, "one"), None, pair(&a))
+                .await
+                .unwrap());
+
+            let recorded = db.fetch_upload_session(&row.id).await.unwrap();
+            assert!(!recorded.intents.contains_key("1"));
+            assert_eq!(recorded.intents.len(), 3);
+            assert_eq!(recorded.open_intents(), vec![2, 3, 4]);
+            assert!(recorded.in_flight.is_empty());
+            assert_eq!(recorded.parts["1"], record(40, "one"));
+
+            // Part 5 now fits, and the cap holds again at four
+            let after = declare(&db, &row.id, 5, 'a', now)
+                .await
+                .expect("the cap was freed");
+            assert_eq!(after.open_intents(), vec![2, 3, 4, 5]);
+            assert!(declare(&db, &row.id, 6, 'a', now).await.is_none());
+        });
+    }
+
+    /// A commit never replaces a recorded part
+    #[tokio::test]
+    async fn commit_cannot_overwrite_a_proxied_record() {
+        database_test!(|db| async move {
+            let row = intent_session();
+            db.insert_upload_session(&row).await.unwrap();
+            let a = hashes('a');
+
+            // The usual order: the proxied record took the intent with it
+            assert!(declare(&db, &row.id, 1, 'a', t0()).await.is_some());
+            assert!(db
+                .record_upload_part(&row.id, "1", &record(40, "proxied"), None, pair(&a))
+                .await
+                .unwrap());
+            assert!(!db
+                .commit_upload_part(&row.id, 1, &a.0, &a.1, &record(40, "direct"))
+                .await
+                .unwrap());
+
+            // A recorded part that still holds a matching intent (staged with
+            // the plaintext record, which leaves intents alone): refused too
+            assert!(declare(&db, &row.id, 2, 'a', t0()).await.is_some());
+            assert!(db
+                .record_upload_part(&row.id, "2", &record(40, "proxied"), None, None)
+                .await
+                .unwrap());
+            let staged = db.fetch_upload_session(&row.id).await.unwrap();
+            assert_eq!(staged.intents["2"].md5, a.0);
+            assert_eq!(staged.intents["2"].sha256, a.1);
+            assert!(staged.parts.contains_key("2"));
+            assert!(!db
+                .commit_upload_part(&row.id, 2, &a.0, &a.1, &record(40, "direct"))
+                .await
+                .unwrap());
+
+            let after = db.fetch_upload_session(&row.id).await.unwrap();
+            assert_eq!(after.parts["1"], record(40, "proxied"));
+            assert_eq!(after.parts["2"], record(40, "proxied"));
+            assert_eq!(after.intents, staged.intents);
+        });
+    }
+
+    /// A commit removes the claim a dead proxied PUT left on the part, so
+    /// the complete compare-and-set is not blocked by it
+    #[tokio::test]
+    async fn commit_clears_stale_claim() {
+        database_test!(|db| async move {
+            let row = intent_session();
+            db.insert_upload_session(&row).await.unwrap();
+            let a = hashes('a');
+
+            let claimed_at = t0();
+            assert!(db
+                .try_claim_upload_part(&row.id, "1", claimed_at, cutoff_at(claimed_at), pair(&a))
+                .await
+                .unwrap()
+                .is_some());
+
+            // Past the claim TTL the link is issued; the claim is still there
+            let later = claimed_at + Duration::minutes(11);
+            let declared = declare(&db, &row.id, 1, 'a', later)
+                .await
+                .expect("the claim is stale");
+            assert_eq!(declared.in_flight["1"], claimed_at);
+            assert!(db
+                .begin_upload_session_complete(&row.id, "composite")
+                .await
+                .unwrap()
+                .is_none());
+
+            assert!(db
+                .commit_upload_part(&row.id, 1, &a.0, &a.1, &record(40, "direct"))
+                .await
+                .unwrap());
+            let after = db.fetch_upload_session(&row.id).await.unwrap();
+            assert!(after.in_flight.is_empty());
+            assert!(after.intents.is_empty());
+            assert_eq!(after.parts["1"], record(40, "direct"));
+
+            // A claim on another part is not touched by a commit
+            assert!(db
+                .try_claim_upload_part(&row.id, "2", later, cutoff_at(later), pair(&a))
+                .await
+                .unwrap()
+                .is_some());
+            assert!(declare(&db, &row.id, 3, 'a', later).await.is_some());
+            assert!(db
+                .commit_upload_part(&row.id, 3, &a.0, &a.1, &record(40, "direct"))
+                .await
+                .unwrap());
+            let held = db.fetch_upload_session(&row.id).await.unwrap();
+            assert_eq!(held.in_flight.len(), 1);
+            assert_eq!(held.in_flight["2"], later);
+
+            db.release_upload_part_claim(&row.id, "2").await.unwrap();
+            assert!(db
+                .begin_upload_session_complete(&row.id, "composite")
+                .await
+                .unwrap()
+                .is_some());
+        });
+    }
+
+    /// A commit needs the part's intent with exactly its hashes, and a
+    /// `Pending` session
+    #[tokio::test]
+    async fn commit_refused_without_intent_or_with_other_hashes() {
+        database_test!(|db| async move {
+            let row = intent_session();
+            db.insert_upload_session(&row).await.unwrap();
+            let a = hashes('a');
+            let b = hashes('b');
+
+            // No intent
+            assert!(!db
+                .commit_upload_part(&row.id, 1, &a.0, &a.1, &record(40, "direct"))
+                .await
+                .unwrap());
+
+            // An intent on another part is not this part's
+            assert!(declare(&db, &row.id, 2, 'a', t0()).await.is_some());
+            assert!(!db
+                .commit_upload_part(&row.id, 1, &a.0, &a.1, &record(40, "direct"))
+                .await
+                .unwrap());
+
+            // Other hashes, and each half-match
+            assert!(declare(&db, &row.id, 1, 'a', t0()).await.is_some());
+            for (md5, sha256) in [(&b.0, &b.1), (&a.0, &b.1), (&b.0, &a.1)] {
+                assert!(!db
+                    .commit_upload_part(&row.id, 1, md5, sha256, &record(40, "direct"))
+                    .await
+                    .unwrap());
+            }
+            let refused = db.fetch_upload_session(&row.id).await.unwrap();
+            assert!(refused.parts.is_empty());
+            assert_eq!(refused.open_intents(), vec![1, 2]);
+
+            // Not Pending: nothing is recorded
+            let gone = intent_session();
+            db.insert_upload_session(&gone).await.unwrap();
+            assert!(declare(&db, &gone.id, 1, 'a', t0()).await.is_some());
+            assert!(db.set_upload_session_aborted(&gone.id).await.unwrap());
+            assert!(!db
+                .commit_upload_part(&gone.id, 1, &a.0, &a.1, &record(40, "direct"))
+                .await
+                .unwrap());
+            assert!(declare(&db, &gone.id, 2, 'a', t0()).await.is_none());
+            assert!(db
+                .fetch_upload_session(&gone.id)
+                .await
+                .unwrap()
+                .parts
+                .is_empty());
+            // An unknown session
+            assert!(!db
+                .commit_upload_part("01NOSESSION000000000000000", 1, &a.0, &a.1, &record(40, "x"))
+                .await
+                .unwrap());
+            assert!(declare(&db, "01NOSESSION000000000000000", 1, 'a', t0())
+                .await
+                .is_none());
+
+            // The declared hashes commit once
+            assert!(db
+                .commit_upload_part(&row.id, 1, &a.0, &a.1, &record(40, "direct"))
+                .await
+                .unwrap());
+            assert!(!db
+                .commit_upload_part(&row.id, 1, &a.0, &a.1, &record(40, "again"))
+                .await
+                .unwrap());
+            let done = db.fetch_upload_session(&row.id).await.unwrap();
+            assert_eq!(done.parts.len(), 1);
+            assert_eq!(done.parts["1"], record(40, "direct"));
+            assert_eq!(done.open_intents(), vec![2]);
+        });
+    }
+
+    /// With `None` the claim and the record are what they were before
+    /// intents: a second record of a part overwrites the first, and an
+    /// intent is neither read nor removed
+    #[tokio::test]
+    async fn plaintext_part_path_unchanged() {
+        database_test!(|db| async move {
+            let row = session(USER);
+            db.insert_upload_session(&row).await.unwrap();
+            let now = t0();
+            let cutoff = cutoff_at(now);
+
+            assert!(db
+                .try_claim_upload_part(&row.id, "1", now, cutoff, None)
+                .await
+                .unwrap()
+                .is_some());
+            assert!(db
+                .try_claim_upload_part(&row.id, "1", now, cutoff, None)
+                .await
+                .unwrap()
+                .is_none());
+            assert!(db
+                .record_upload_part(&row.id, "1", &record(40, "one"), Some("aGVhZA=="), None)
+                .await
+                .unwrap());
+
+            // The same part again: recorded over the first
+            assert!(db
+                .record_upload_part(&row.id, "1", &record(40, "uno"), None, None)
+                .await
+                .unwrap());
+            let fetched = db.fetch_upload_session(&row.id).await.unwrap();
+            assert_eq!(fetched.parts.len(), 1);
+            assert_eq!(fetched.parts["1"], record(40, "uno"));
+            assert_eq!(fetched.head_b64, "aGVhZA==");
+            assert!(fetched.in_flight.is_empty());
+            assert!(fetched.intents.is_empty());
+
+            // An intent (no plaintext route writes one) changes nothing here
+            assert!(declare(&db, &row.id, 2, 'a', now).await.is_some());
+            assert!(db
+                .try_claim_upload_part(&row.id, "2", now, cutoff, None)
+                .await
+                .unwrap()
+                .is_some());
+            for marker in ["two", "dos"] {
+                assert!(db
+                    .record_upload_part(&row.id, "2", &record(40, marker), None, None)
+                    .await
+                    .unwrap());
+            }
+            let fetched = db.fetch_upload_session(&row.id).await.unwrap();
+            assert_eq!(fetched.parts["2"], record(40, "dos"));
+            assert!(fetched.in_flight.is_empty());
+            assert_eq!(fetched.intents.len(), 1);
+            assert_eq!(fetched.intents["2"].issued_at, now);
+            // Recorded, so not listed as open
+            assert!(fetched.open_intents().is_empty());
+        });
+    }
+
+    /// A row written before `intents` existed decodes with none, and every
+    /// intent write works on it
+    #[tokio::test]
+    async fn pre_3b_row_without_intents_decodes() {
+        database_test!(|db| async move {
+            let old = intent_session();
+            put_without_intents(&db, &old).await;
+
+            #[cfg(feature = "mongodb")]
+            if let Database::MongoDb(mongo) = &db {
+                let stored = mongo
+                    .col::<bson::Document>("upload_sessions")
+                    .find_one(bson::doc! { "_id": &old.id })
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert!(!stored.contains_key("intents"));
+            }
+
+            let fetched = db.fetch_upload_session(&old.id).await.unwrap();
+            assert!(fetched.intents.is_empty());
+            assert!(fetched.open_intents().is_empty());
+            assert_eq!(fetched.kind, old.kind);
+            assert_eq!(fetched.state, UploadSessionState::Pending);
+            let by_path = db
+                .fetch_upload_session_by_path(&old.path)
+                .await
+                .unwrap()
+                .expect("the old row by its path");
+            assert!(by_path.intents.is_empty());
+
+            // The proxied claim and record of a raw kind, field still absent
+            let a = hashes('a');
+            let now = t0();
+            assert!(db
+                .try_claim_upload_part(&old.id, "1", now, cutoff_at(now), pair(&a))
+                .await
+                .unwrap()
+                .is_some());
+            assert!(db
+                .record_upload_part(&old.id, "1", &record(40, "one"), None, pair(&a))
+                .await
+                .unwrap());
+
+            // The first declaration creates the field; the cap counts from it
+            for part in 2..=5 {
+                let after = declare(&db, &old.id, part, 'a', now)
+                    .await
+                    .expect("under the cap");
+                assert_eq!(after.intents.len(), part as usize - 1);
+                assert_eq!(after.intents[&part.to_string()].issued_at, now);
+            }
+            assert!(declare(&db, &old.id, 6, 'a', now).await.is_none());
+
+            assert!(db
+                .commit_upload_part(&old.id, 2, &a.0, &a.1, &record(40, "two"))
+                .await
+                .unwrap());
+            let done = db.fetch_upload_session(&old.id).await.unwrap();
+            assert_eq!(done.parts.len(), 2);
+            assert_eq!(done.open_intents(), vec![3, 4, 5]);
+        });
+    }
+
+    /// The complete compare-and-set, the rollback and the abort neither
+    /// read nor change intents
+    #[tokio::test]
+    async fn begin_complete_ignores_intents() {
+        database_test!(|db| async move {
+            let row = intent_session();
+            db.insert_upload_session(&row).await.unwrap();
+            assert!(declare(&db, &row.id, 1, 'a', t0()).await.is_some());
+            assert!(declare(&db, &row.id, 2, 'b', t0()).await.is_some());
+            let held = db.fetch_upload_session(&row.id).await.unwrap().intents;
+            assert_eq!(held.len(), 2);
+
+            let completing = db
+                .begin_upload_session_complete(&row.id, "composite")
+                .await
+                .unwrap()
+                .expect("open intents do not block the compare-and-set");
+            assert_eq!(completing.state, UploadSessionState::Completing);
+            assert_eq!(completing.composite_hash.as_deref(), Some("composite"));
+            assert_eq!(completing.intents, held);
+
+            // Not Pending: no declaration, no commit
+            let a = hashes('a');
+            assert!(declare(&db, &row.id, 3, 'a', t0()).await.is_none());
+            assert!(!db
+                .commit_upload_part(&row.id, 1, &a.0, &a.1, &record(40, "direct"))
+                .await
+                .unwrap());
+
+            assert!(db.revert_upload_session_to_pending(&row.id).await.unwrap());
+            let reverted = db.fetch_upload_session(&row.id).await.unwrap();
+            assert_eq!(reverted.intents, held);
+            assert!(reverted.parts.is_empty());
+
+            assert!(db.set_upload_session_aborted(&row.id).await.unwrap());
+            assert_eq!(
+                db.fetch_upload_session(&row.id).await.unwrap().intents,
+                held
+            );
         });
     }
 }

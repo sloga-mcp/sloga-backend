@@ -458,6 +458,9 @@ auto_derived!(
         Recipient,
         /// One user's self-aborted chunked DM uploads
         SelfAbort,
+        /// Chunked bytes signed into direct download links; no user. It
+        /// only alerts and never refuses.
+        Direct,
     }
 );
 
@@ -473,7 +476,7 @@ auto_derived!(
         pub id: String,
         /// What is counted
         pub scope: E2eeDayScope,
-        /// The user counted; absent on the fleet counter
+        /// The user counted; absent on the fleet and direct counters
         #[serde(skip_serializing_if = "Option::is_none", default)]
         pub user_id: Option<String>,
         /// UTC day as `yyyymmdd`
@@ -483,10 +486,10 @@ auto_derived!(
         /// `SelfAbort` only: self-aborts that day, charged or free
         #[serde(default)]
         pub count: i64,
-        /// `Fleet` only: the half-cap alert was claimed
+        /// `Fleet` and `Direct` only: the half mark alert was claimed
         #[serde(default)]
         pub half_alerted: bool,
-        /// `Fleet` only: the cap alert was claimed
+        /// `Fleet` and `Direct` only: the full mark alert was claimed
         #[serde(default)]
         pub full_alerted: bool,
         /// End of the day plus two days
@@ -495,14 +498,16 @@ auto_derived!(
 );
 
 impl E2eeDayCounter {
-    /// The id of a counter: `fleet:{day}`, or `s:` (sender), `r:`
-    /// (recipient) or `a:` (self-abort) followed by
+    /// The id of a counter: `fleet:{day}`, `direct:{day}`, or `s:`
+    /// (sender), `r:` (recipient) or `a:` (self-abort) followed by
     /// `{len}:{user_id}:{day}`. The prefix keeps the scopes apart and the
-    /// length keeps two different (user, day) apart. The fleet counter has
-    /// no user; a missing user elsewhere is keyed as the empty id.
+    /// length keeps two different (user, day) apart. The fleet and direct
+    /// counters have no user; a missing user elsewhere is keyed as the
+    /// empty id.
     pub fn key(scope: &E2eeDayScope, user_id: Option<&str>, day: i32) -> String {
         let prefix = match scope {
             E2eeDayScope::Fleet => return format!("fleet:{day}"),
+            E2eeDayScope::Direct => return format!("direct:{day}"),
             E2eeDayScope::Sender => "s",
             E2eeDayScope::Recipient => "r",
             E2eeDayScope::SelfAbort => "a",

@@ -40,17 +40,34 @@ fn day_counter_expires_at(day: i32) -> Result<Timestamp> {
         .ok_or_else(|| create_error!(InvalidOperation))
 }
 
-/// The id of a day counter. The fleet counter has no user and every other
-/// scope names one; anything else is refused.
+/// The id of a day counter. The fleet and direct counters have no user and
+/// every other scope names one; anything else is refused.
 fn day_counter_id(scope: &E2eeDayScope, user_id: Option<&str>, day: i32) -> Result<String> {
     match (scope, user_id) {
         (E2eeDayScope::Fleet, None) => {}
+        (E2eeDayScope::Direct, None) => {}
         (E2eeDayScope::Fleet, Some(_)) | (_, None) => return Err(create_error!(InvalidOperation)),
+        (E2eeDayScope::Direct, Some(_)) => return Err(create_error!(InvalidOperation)),
         (_, Some(user_id)) if user_id.is_empty() => return Err(create_error!(InvalidOperation)),
         _ => {}
     }
 
     Ok(E2eeDayCounter::key(scope, user_id, day))
+}
+
+/// The id of the counter a day alert is claimed on. Only the fleet and
+/// direct counters carry alerts; any other scope, and a day that is not a
+/// `yyyymmdd`, is refused.
+fn day_alert_counter_id(scope: &E2eeDayScope, day: i32) -> Result<String> {
+    match scope {
+        E2eeDayScope::Fleet | E2eeDayScope::Direct => {}
+        E2eeDayScope::Sender | E2eeDayScope::Recipient | E2eeDayScope::SelfAbort => {
+            return Err(create_error!(InvalidOperation))
+        }
+    }
+    day_counter_expires_at(day)?;
+
+    Ok(E2eeDayCounter::key(scope, None, day))
 }
 
 /// A stored counter that cannot be trusted. Logged with its scope and day;
@@ -252,9 +269,9 @@ pub trait AbstractE2EE: Sync + Send {
     /// Add `bytes` to a day counter and return the new total. With a
     /// `budget`, the add happens only if the total then stays at or below
     /// it; otherwise nothing changes and None is returned. Atomic on the
-    /// one counter. `Fleet` takes no user, every other scope takes one;
-    /// `day` is a `yyyymmdd` from `release_day`. A negative `bytes` is
-    /// InvalidOperation; a malformed stored counter is an error.
+    /// one counter. `Fleet` and `Direct` take no user, every other scope
+    /// takes one; `day` is a `yyyymmdd` from `release_day`. A negative
+    /// `bytes` is InvalidOperation; a malformed stored counter is an error.
     async fn add_e2ee_day_bytes(
         &self,
         scope: E2eeDayScope,
@@ -280,6 +297,21 @@ pub trait AbstractE2EE: Sync + Send {
     /// least `threshold` bytes and the flag is unset. True for exactly one
     /// caller per day per mark; false when there is no counter yet.
     async fn claim_e2ee_fleet_alert(&self, day: i32, full: bool, threshold: i64) -> Result<bool>;
+
+    /// Claim one of the day's two alerts of the `Fleet` or `Direct` counter
+    /// (`full`: the full mark, else the half mark): set its flag iff that
+    /// counter of `day` holds at least `threshold` bytes and the flag is
+    /// unset. True for exactly one caller per day per mark; false when
+    /// there is no counter yet. The two scopes never share a counter or a
+    /// flag; with `Fleet` this is `claim_e2ee_fleet_alert`. Any other scope
+    /// is InvalidOperation.
+    async fn claim_e2ee_day_alert(
+        &self,
+        scope: E2eeDayScope,
+        day: i32,
+        full: bool,
+        threshold: i64,
+    ) -> Result<bool>;
 
     /// Count one self-abort of `user_id` on `day`, and charge its `bytes`
     /// to the user's `SelfAbort` counter iff `free` or more were counted

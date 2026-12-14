@@ -1,14 +1,18 @@
 use std::collections::HashSet;
 use std::io::Write;
+use std::sync::{Arc, Mutex};
 
 use anyhow::Context;
 use aws_sdk_s3::{
-    config::{Credentials, Region},
-    error::SdkError,
-    primitives::ByteStream,
+    config::{
+        interceptors::BeforeDeserializationInterceptorContextRef, ConfigBag, Credentials,
+        Intercept, Region, RuntimeComponents,
+    },
+    error::{BoxError, SdkError},
+    primitives::{ByteStream, DateTime, DateTimeFormat},
     types::{
         AbortIncompleteMultipartUpload, BucketLifecycleConfiguration, CompletedMultipartUpload,
-        CompletedPart, ExpirationStatus, LifecycleRule, LifecycleRuleFilter,
+        CompletedPart, ExpirationStatus, LifecycleRule, LifecycleRuleFilter, Part,
     },
     Client, Config,
 };
@@ -92,6 +96,91 @@ fn next_upload_marker(
             }
             Ok(Some(next))
         }
+    }
+}
+
+/// Most ListParts pages one listing may take before it gives up
+///
+/// An upload holds at most 10,000 parts, so this is every part on a page of
+/// its own.
+const MAX_PART_PAGES: usize = 10_001;
+
+/// S3 part numbers run from 1 to this
+const MAX_PART_NUMBER: i32 = 10_000;
+
+/// The marker for the next ListParts page, or `None` once the listing is
+/// complete
+///
+/// An explicit `IsTruncated` of `false` is authoritative (MinIO then sends a
+/// `NextPartNumberMarker` of `0`, seen 2026-12-14); otherwise a marker means
+/// there is another page. Fails on a truncated page with no marker, or a
+/// marker already in `seen`. A marker it returns is added to `seen`.
+fn next_part_marker(
+    bucket_id: &str,
+    is_truncated: Option<bool>,
+    next_part_number_marker: Option<&str>,
+    seen: &mut HashSet<String>,
+) -> anyhow::Result<Option<String>> {
+    let next = next_part_number_marker
+        .filter(|marker| !marker.is_empty())
+        .map(str::to_owned);
+
+    match (is_truncated, next) {
+        (Some(false), _) | (None, None) => Ok(None),
+        (Some(true), None) => {
+            anyhow::bail!("failed to list parts in {bucket_id}: truncated page with no marker")
+        }
+        (_, Some(next)) => {
+            if !seen.insert(next.clone()) {
+                anyhow::bail!("failed to list parts in {bucket_id}: marker repeated")
+            }
+            Ok(Some(next))
+        }
+    }
+}
+
+/// One listed part; fails if the store left out its number, size or ETag
+fn listed_part(part: &Part, bucket_id: &str, path: &str) -> anyhow::Result<crate::S3Part> {
+    let part_number = part
+        .part_number()
+        .with_context(|| format!("S3 listed a part with no number at {path} in {bucket_id}"))?;
+    let size = part.size().with_context(|| {
+        format!("S3 listed part {part_number} with no size at {path} in {bucket_id}")
+    })?;
+    let raw_e_tag = part.e_tag().with_context(|| {
+        format!("S3 listed part {part_number} with no e_tag at {path} in {bucket_id}")
+    })?;
+
+    Ok(crate::S3Part {
+        part_number,
+        size,
+        e_tag: crate::normalize_etag(raw_e_tag).to_owned(),
+        raw_e_tag: raw_e_tag.to_owned(),
+    })
+}
+
+/// Keeps the `Date` header of one answer; `HeadObjectOutput` has no field for it
+#[derive(Debug)]
+struct StoreDate(Arc<Mutex<Option<String>>>);
+
+impl Intercept for StoreDate {
+    fn name(&self) -> &'static str {
+        "StoreDate"
+    }
+
+    fn read_before_deserialization(
+        &self,
+        context: &BeforeDeserializationInterceptorContextRef<'_>,
+        _runtime_components: &RuntimeComponents,
+        _cfg: &mut ConfigBag,
+    ) -> Result<(), BoxError> {
+        if let Some(date) = context.response().headers().get("date") {
+            if let Ok(mut slot) = self.0.lock() {
+                *slot = Some(date.to_owned());
+            }
+        }
+
+        Ok(())
     }
 }
 
@@ -279,6 +368,192 @@ impl<ER: EncryptionRepository> S3Storage<ER> {
                 Err(err).with_context(|| format!("failed to head object at {path} in {bucket_id}"))
             }
         }
+    }
+
+    /// Size of the object at `path` and the store's clock, or `None` if there
+    /// is no object (HeadObject)
+    ///
+    /// The clock is the `Date` header of the answer, read by a per-call
+    /// interceptor: `None` if the store sent none, or one that does not parse.
+    pub async fn head_object(
+        &self,
+        bucket_id: &str,
+        path: &str,
+    ) -> anyhow::Result<Option<crate::HeadAnswer>> {
+        let date = Arc::new(Mutex::new(None));
+        let head = match self
+            .client
+            .head_object()
+            .bucket(bucket_id)
+            .key(path)
+            .customize()
+            .interceptor(StoreDate(date.clone()))
+            .send()
+            .await
+        {
+            Ok(head) => head,
+            Err(SdkError::ServiceError(err)) if err.raw().status().as_u16() == 404 => {
+                return Ok(None)
+            }
+            Err(err) => {
+                return Err(err)
+                    .with_context(|| format!("failed to head object at {path} in {bucket_id}"))
+            }
+        };
+
+        let size = head
+            .content_length()
+            .and_then(|length| u64::try_from(length).ok())
+            .with_context(|| format!("S3 returned no size for {path} in {bucket_id}"))?;
+
+        let store_date = date.lock().ok().and_then(|slot| slot.clone());
+        let store_date_unix = store_date
+            .and_then(|date| DateTime::from_str(&date, DateTimeFormat::HttpDate).ok())
+            .map(|date| date.secs());
+
+        Ok(Some(crate::HeadAnswer {
+            size,
+            store_date_unix,
+        }))
+    }
+
+    /// The stored part `part_number` of a multipart upload
+    ///
+    /// First one ListParts with marker `part_number - 1` and one part asked
+    /// for. With the part absent the store answers with the next higher part,
+    /// so that answer only counts when its number is `part_number`.
+    ///
+    /// S3 lists the parts numbered above the marker. MinIO lists nothing when
+    /// the marker is not itself a stored part (seen 2026-12-14 on the dev
+    /// store), so for a part above 1 any other answer is settled by the full
+    /// paged listing. Part 1 needs none: marker 0 is answered by number.
+    pub async fn list_part(
+        &self,
+        bucket_id: &str,
+        path: &str,
+        upload_id: &str,
+        part_number: i32,
+    ) -> anyhow::Result<crate::ListedPart> {
+        anyhow::ensure!(
+            (1..=MAX_PART_NUMBER).contains(&part_number),
+            "refused to list part {part_number} at {path} in {bucket_id}: not a part number"
+        );
+
+        let page = match self
+            .client
+            .list_parts()
+            .bucket(bucket_id)
+            .key(path)
+            .upload_id(upload_id)
+            .part_number_marker((part_number - 1).to_string())
+            .max_parts(1)
+            .send()
+            .await
+        {
+            Ok(page) => page,
+            Err(SdkError::ServiceError(err)) if err.err().meta().code() == Some("NoSuchUpload") => {
+                return Ok(crate::ListedPart::NoSuchUpload)
+            }
+            Err(err) => {
+                return Err(err).with_context(|| {
+                    format!("failed to list part {part_number} at {path} in {bucket_id}")
+                })
+            }
+        };
+
+        let answered = match page.parts().first() {
+            Some(part) if part.part_number() == Some(part_number) => {
+                Some(listed_part(part, bucket_id, path)?)
+            }
+            _ => None,
+        };
+        if let Some(part) = answered {
+            return Ok(crate::ListedPart::Found(part));
+        }
+
+        // Only a part above 1 can be hidden behind a marker the store does not hold
+        if part_number == 1 {
+            return Ok(crate::ListedPart::Absent);
+        }
+
+        Ok(
+            match self.list_parts(bucket_id, path, upload_id, None).await? {
+                crate::ListedParts::NoSuchUpload => crate::ListedPart::NoSuchUpload,
+                crate::ListedParts::Parts(parts) => parts
+                    .into_iter()
+                    .find(|part| part.part_number == part_number)
+                    .map_or(crate::ListedPart::Absent, crate::ListedPart::Found),
+            },
+        )
+    }
+
+    /// List every stored part of a multipart upload, following part number
+    /// markers; `page_size` of `None` is the store's own (tests make it page)
+    ///
+    /// An upload the store does not know is `NoSuchUpload`, not an error.
+    /// Fails rather than loops when an endpoint repeats a marker or exceeds
+    /// [`MAX_PART_PAGES`], and fails if the parts do not come back in
+    /// ascending order.
+    pub async fn list_parts(
+        &self,
+        bucket_id: &str,
+        path: &str,
+        upload_id: &str,
+        page_size: Option<i32>,
+    ) -> anyhow::Result<crate::ListedParts> {
+        let mut parts: Vec<crate::S3Part> = Vec::new();
+        let mut marker: Option<String> = None;
+        let mut seen: HashSet<String> = HashSet::new();
+
+        for _ in 0..MAX_PART_PAGES {
+            let page = match self
+                .client
+                .list_parts()
+                .bucket(bucket_id)
+                .key(path)
+                .upload_id(upload_id)
+                .set_part_number_marker(marker.take())
+                .set_max_parts(page_size)
+                .send()
+                .await
+            {
+                Ok(page) => page,
+                Err(SdkError::ServiceError(err))
+                    if err.err().meta().code() == Some("NoSuchUpload") =>
+                {
+                    return Ok(crate::ListedParts::NoSuchUpload)
+                }
+                Err(err) => {
+                    return Err(err)
+                        .with_context(|| format!("failed to list parts at {path} in {bucket_id}"))
+                }
+            };
+
+            for part in page.parts() {
+                let part = listed_part(part, bucket_id, path)?;
+                let ascending = parts
+                    .last()
+                    .is_none_or(|last| last.part_number < part.part_number);
+                anyhow::ensure!(
+                    ascending,
+                    "failed to list parts at {path} in {bucket_id}: part {} is out of order",
+                    part.part_number
+                );
+                parts.push(part);
+            }
+
+            match next_part_marker(
+                bucket_id,
+                page.is_truncated(),
+                page.next_part_number_marker(),
+                &mut seen,
+            )? {
+                None => return Ok(crate::ListedParts::Parts(parts)),
+                Some(next) => marker = Some(next),
+            }
+        }
+
+        anyhow::bail!("failed to list parts in {bucket_id}: exceeded {MAX_PART_PAGES} pages")
     }
 
     /// Stream an object's raw (still-encrypted) bytes
@@ -794,5 +1069,53 @@ mod tests {
         assert_eq!(page("a").unwrap(), Some(marker("k", "a")));
         assert_eq!(page("b").unwrap(), Some(marker("k", "b")));
         assert!(page("a").is_err(), "A, B, A is a loop");
+    }
+
+    fn no_part_markers() -> HashSet<String> {
+        HashSet::new()
+    }
+
+    #[test]
+    fn untruncated_part_page_ends_the_listing() {
+        // MinIO's last page: IsTruncated false, NextPartNumberMarker 0
+        let next = next_part_marker("b", Some(false), Some("0"), &mut no_part_markers());
+        assert_eq!(next.unwrap(), None);
+
+        let next = next_part_marker("b", Some(false), Some("7"), &mut no_part_markers());
+        assert_eq!(next.unwrap(), None);
+
+        let next = next_part_marker("b", None, None, &mut no_part_markers());
+        assert_eq!(next.unwrap(), None);
+
+        let next = next_part_marker("b", None, Some(""), &mut no_part_markers());
+        assert_eq!(next.unwrap(), None);
+    }
+
+    #[test]
+    fn truncated_part_page_follows_the_marker() {
+        let mut seen = no_part_markers();
+        let next = next_part_marker("b", Some(true), Some("1000"), &mut seen);
+        assert_eq!(next.unwrap(), Some("1000".to_owned()));
+        assert_eq!(seen, HashSet::from(["1000".to_owned()]));
+    }
+
+    #[test]
+    fn truncated_part_page_with_no_marker_fails() {
+        let next = next_part_marker("b", Some(true), None, &mut no_part_markers());
+        assert!(next.is_err());
+
+        let next = next_part_marker("b", Some(true), Some(""), &mut no_part_markers());
+        assert!(next.is_err());
+    }
+
+    #[test]
+    fn part_marker_cycle_fails() {
+        let mut seen = no_part_markers();
+        let mut page = |marker| next_part_marker("b", Some(true), Some(marker), &mut seen);
+
+        assert_eq!(page("1").unwrap(), Some("1".to_owned()));
+        assert_eq!(page("2").unwrap(), Some("2".to_owned()));
+        assert!(page("1").is_err(), "1, 2, 1 is a loop");
+        assert!(page("2").is_err(), "an immediate repeat is a loop");
     }
 }

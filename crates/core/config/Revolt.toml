@@ -753,6 +753,33 @@ dm_mark = false
 # idle_window_secs = 7200
 # min_upload_rate_bps = 1_000_000
 # store_multipart_expiry_hours = 168
+#
+# Direct transfer (phase 4 slice 3b). With a switch at "direct", autumn hands
+# out short-lived signed links and the app moves chunked E2EE bytes to and
+# from the object store itself; "proxied" keeps every byte going through
+# autumn. Everything ships "proxied". The keys below belong under the same
+# [features.e2ee_attachments] header (REVOLT__FEATURES__E2EE_ATTACHMENTS__<KEY>
+# in the environment) and show their code defaults. A build older than slice
+# 3b does not know them and turns the whole feature off: set none of them
+# until every autumn and crond runs slice 3b, and remove them all before any
+# downgrade. A switch takes the word "proxied" or "direct"; any other word
+# turns the feature off. link_ttl_secs is 15 to 300. chunked_bucket is where
+# new chunked E2EE objects go: empty means files.s3.default_bucket, and it
+# must be set while either switch is "direct". A switch at "direct" also needs
+# that direction's signing key id and secret; without them autumn turns the
+# feature off and its startup log names the missing key (crond needs no
+# signing key). With both switches at "proxied" the signing keys may stay
+# empty. direct_alert_bytes_per_day only raises an alert; it never refuses a
+# link. The signing key ids and secrets are never logged.
+# download_transfer = "proxied"
+# upload_transfer = "proxied"
+# link_ttl_secs = 60
+# direct_alert_bytes_per_day = 1_000_000_000_000
+# chunked_bucket = ""
+# download_signing_key_id = ""
+# download_signing_secret = ""
+# upload_signing_key_id = ""
+# upload_signing_secret = ""
 
 [features.passkeys]
 # Passkeys. Everything ships OFF, and a config without a key keeps that part

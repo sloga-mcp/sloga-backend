@@ -3,7 +3,7 @@ use std::collections::HashSet;
 use iso8601_timestamp::Timestamp;
 use revolt_result::Result;
 
-use super::{day_counter_expires_at, day_counter_id, malformed_day_counter};
+use super::{day_alert_counter_id, day_counter_expires_at, day_counter_id, malformed_day_counter};
 use crate::{
     AbstractE2EE, E2EEBackup, E2EEBlob, E2EEEnvelope, E2EEIdentity, E2EEOneTimeKey,
     E2EERemovedDevice, E2eeDayCounter, E2eeDayScope, E2eeServedCharge, ReferenceDb,
@@ -491,12 +491,21 @@ impl AbstractE2EE for ReferenceDb {
     }
 
     async fn claim_e2ee_fleet_alert(&self, day: i32, full: bool, threshold: i64) -> Result<bool> {
-        day_counter_expires_at(day)?;
+        self.claim_e2ee_day_alert(E2eeDayScope::Fleet, day, full, threshold).await
+    }
+
+    async fn claim_e2ee_day_alert(
+        &self,
+        scope: E2eeDayScope,
+        day: i32,
+        full: bool,
+        threshold: i64,
+    ) -> Result<bool> {
+        let id = day_alert_counter_id(&scope, day)?;
 
         // Check-and-set under the mutex, matching Mongo's filtered update
         let mut counters = self.e2ee_day_counters.lock().await;
-        let Some(counter) = counters.get_mut(&E2eeDayCounter::key(&E2eeDayScope::Fleet, None, day))
-        else {
+        let Some(counter) = counters.get_mut(&id) else {
             return Ok(false);
         };
         let bytes = counter.bytes;
