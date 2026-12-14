@@ -40,11 +40,17 @@
 //! `chunked/` (the plaintext uploads), and aborts an upload only when it was
 //! initiated more than `MULTIPART_SWEEP_MIN_AGE` ago AND no session owns it
 //! (none at its key, or one with another upload id). A failed session read
-//! or a missing initiated time keeps the upload.
+//! or a missing initiated time keeps the upload. It lists them in the default
+//! bucket and, when that is another one, in the bucket new chunked E2EE
+//! objects are stored in (slice 3b, `sweep_buckets`). A failed listing of
+//! one bucket or prefix is counted and the others are still listed.
 //!
-//! crond reads one value of `[features.e2ee_attachments]`, the grace, and
-//! through the validated accessor: sessions outlive a flag flip and a bad
-//! block. Multi-replica safety: every step is idempotent (an abort of a
+//! crond reads two values of `[features.e2ee_attachments]`: the grace,
+//! through the validated accessor, and the chunked bucket, through
+//! `chunked_bucket()`, whatever the switches and the block's faults say:
+//! sessions and uploads outlive a flag flip and a bad block. Never through
+//! `for_autumn`: crond holds no signing credentials and needs none.
+//! Multi-replica safety: every step is idempotent (an abort of a
 //! missing upload and a delete of a missing object are successes, the
 //! releases are compare-and-sets).
 
@@ -52,6 +58,7 @@ use std::time::Duration as StdDuration;
 
 use iso8601_timestamp::{Duration, Timestamp};
 use log::{error, info, warn};
+use revolt_config::{E2eeAttachmentFeatures, FilesS3};
 use revolt_database::{
     release_day, Database, E2EEBlob, ProtectedBlobDeletedReason, ProtectedBlobState,
     ProtectedChannelBlob, UploadSession, UploadSessionKind, UploadSessionState, AMQP,
@@ -81,6 +88,29 @@ pub(super) const PROTECTED_PREFIX: &str = "e2ee_pc/";
 /// m5: the prefixes the multipart sweep lists, exactly. Never `chunked/`:
 /// the store holds live plaintext uploads there.
 pub(super) const MULTIPART_SWEEP_PREFIXES: [&str; 2] = [E2EE_CHUNKED_PREFIX, PROTECTED_PREFIX];
+
+/// The buckets a sweep of the chunked E2EE objects lists: the default one
+/// and, when it is another, the one new chunked objects are stored in
+/// (slice 3b). What was stored before that bucket was set, and every
+/// one-shot `e2ee_pc/` upload, is in the default bucket. The same bucket is
+/// listed once.
+pub(super) fn sweep_buckets<'a>(default_bucket: &'a str, chunked_bucket: &'a str) -> Vec<&'a str> {
+    let mut buckets = vec![default_bucket];
+    if !chunked_bucket.is_empty() && chunked_bucket != default_bucket {
+        buckets.push(chunked_bucket);
+    }
+    buckets
+}
+
+/// `sweep_buckets` of the config as loaded. The plain helper, never
+/// `for_autumn`: the bucket is swept with the switches at any word, with a
+/// faulty block and without signing credentials.
+pub(super) fn configured_sweep_buckets<'a>(
+    files: &'a FilesS3,
+    block: &'a E2eeAttachmentFeatures,
+) -> Vec<&'a str> {
+    sweep_buckets(&files.default_bucket, block.chunked_bucket(files))
+}
 
 /// `NotFound` is an answer; every other error stays an error
 fn found<T>(read: Result<T>) -> Result<Option<T>> {
@@ -163,12 +193,9 @@ pub async fn task(db: Database, _: AMQP) -> Result<()> {
         let backend = Live { db: &db };
 
         let sessions = reap_sessions(&backend, grace).await;
-        let multipart = sweep_multipart(
-            &backend,
-            &config.files.s3.default_bucket,
-            &MULTIPART_SWEEP_PREFIXES,
-        )
-        .await;
+        let buckets = configured_sweep_buckets(&config.files.s3, &config.features.e2ee_attachments);
+        let multipart =
+            sweep_multipart_buckets(&backend, &buckets, &MULTIPART_SWEEP_PREFIXES).await;
         multipart.log();
 
         // A failed listing restarts the task (and reaches Sentry), after the
@@ -528,6 +555,13 @@ pub(super) struct MultipartCounts {
 }
 
 impl MultipartCounts {
+    fn add(&mut self, other: MultipartCounts) {
+        self.listed += other.listed;
+        self.aborted += other.aborted;
+        self.kept += other.kept;
+        self.failed += other.failed;
+    }
+
     fn log(&self) {
         let MultipartCounts {
             listed,
@@ -598,8 +632,23 @@ async fn judge_upload<B: Backend>(
     }
 }
 
-/// Abort the in-progress uploads under `prefixes` that no session owns.
-/// Production passes `MULTIPART_SWEEP_PREFIXES`.
+/// The multipart sweep over each of `buckets` in turn. Production passes
+/// `configured_sweep_buckets`. A bucket whose listings fail adds to `failed`
+/// and the next one is still swept.
+pub(super) async fn sweep_multipart_buckets<B: Backend>(
+    backend: &B,
+    buckets: &[&str],
+    prefixes: &[&str],
+) -> MultipartCounts {
+    let mut counts = MultipartCounts::default();
+    for bucket_id in buckets {
+        counts.add(sweep_multipart(backend, bucket_id, prefixes).await);
+    }
+    counts
+}
+
+/// Abort the in-progress uploads of one bucket under `prefixes` that no
+/// session owns. Production passes `MULTIPART_SWEEP_PREFIXES`.
 pub(super) async fn sweep_multipart<B: Backend>(
     backend: &B,
     bucket_id: &str,
@@ -612,7 +661,7 @@ pub(super) async fn sweep_multipart<B: Backend>(
         let uploads = match backend.list(bucket_id, prefix).await {
             Ok(uploads) => uploads,
             Err(error) => {
-                error!("E2EE_MULTIPART_LIST_FAILED prefix={prefix}: {error:?}");
+                error!("E2EE_MULTIPART_LIST_FAILED prefix={prefix} bucket={bucket_id}: {error:?}");
                 counts.failed += 1;
                 continue;
             }
@@ -666,6 +715,7 @@ mod tests {
         collections::{BTreeSet, HashSet},
     };
 
+    use revolt_config::TransferMode;
     use revolt_database::{
         mongodb::bson::doc, test_teardown::TestDatabaseGuard, DatabaseInfo, E2EEBlobRecipient,
     };
@@ -2112,5 +2162,303 @@ mod tests {
             upload_ids(&session.path).await,
             BTreeSet::from([session.s3_upload_id.clone()])
         );
+    }
+
+    // -----------------------------------------------------------------
+    // The chunked bucket (slice 3b)
+    // -----------------------------------------------------------------
+
+    /// A second bucket. Never created: only `Buckets` holds it.
+    const CHUNKED_BUCKET: &str = "autumn-chunked-tests";
+
+    fn files_config() -> FilesS3 {
+        FilesS3 {
+            endpoint: "http://127.0.0.1:14009".to_string(),
+            path_style_buckets: false,
+            region: "minio".to_string(),
+            access_key_id: "unused".to_string(),
+            secret_access_key: "unused".to_string(),
+            default_bucket: BUCKET.to_string(),
+        }
+    }
+
+    /// The block as crond loads it once both switches say `direct`: the
+    /// bucket, and none of the signing credentials autumn needs
+    fn direct_block(chunked_bucket: &str) -> E2eeAttachmentFeatures {
+        let mut block = E2eeAttachmentFeatures::default();
+        block.enabled = true;
+        block.download_transfer = TransferMode::Direct;
+        block.upload_transfer = TransferMode::Direct;
+        block.chunked_bucket = chunked_bucket.to_string();
+        // The autumn-only rule does apply to it
+        assert!(!block.signing_faults().is_empty());
+        block
+    }
+
+    fn dm_key() -> String {
+        format!("{E2EE_CHUNKED_PREFIX}{}", new_id())
+    }
+
+    fn pc_key() -> String {
+        ProtectedChannelBlob::object_path(&new_id(), &new_id())
+    }
+
+    /// The in-progress multipart uploads of several buckets, in memory, at
+    /// a fixed time. The multipart sweep makes no other store call.
+    struct Buckets<'a> {
+        db: &'a Database,
+        now: Timestamp,
+        /// Bucket and upload
+        uploads: RefCell<Vec<(String, Upload)>>,
+        /// Every store call, in order, as `<call>:<bucket>:<key>`
+        calls: RefCell<Vec<String>>,
+        /// Calls that fail, in that form
+        bad: RefCell<HashSet<String>>,
+    }
+
+    impl<'a> Buckets<'a> {
+        fn new(db: &'a Database, now: Timestamp) -> Buckets<'a> {
+            Buckets {
+                db,
+                now,
+                uploads: Default::default(),
+                calls: Default::default(),
+                bad: Default::default(),
+            }
+        }
+
+        /// An upload at `key` of `bucket`, initiated `age` before `now`
+        fn upload(&self, bucket: &str, key: &str, upload_id: &str, age: Duration) {
+            let initiated = self.now.checked_sub(age).expect("timestamp");
+            self.uploads.borrow_mut().push((
+                bucket.to_string(),
+                Upload {
+                    key: key.to_string(),
+                    upload_id: upload_id.to_string(),
+                    initiated_unix: Some(unix_seconds(initiated)),
+                },
+            ));
+        }
+
+        fn has_upload(&self, bucket: &str, upload_id: &str) -> bool {
+            self.uploads
+                .borrow()
+                .iter()
+                .any(|(of, upload)| of == bucket && upload.upload_id == upload_id)
+        }
+
+        fn fail(&self, call: impl Into<String>) {
+            self.bad.borrow_mut().insert(call.into());
+        }
+
+        fn heal(&self) {
+            self.bad.borrow_mut().clear();
+        }
+
+        fn forget_calls(&self) {
+            self.calls.borrow_mut().clear();
+        }
+
+        /// The `<bucket>:<key>` of the store calls of one kind, in order
+        fn calls_of(&self, call: &str) -> Vec<String> {
+            let prefix = format!("{call}:");
+            self.calls
+                .borrow()
+                .iter()
+                .filter_map(|made| made.strip_prefix(&prefix).map(str::to_string))
+                .collect()
+        }
+
+        fn record(&self, call: &str, bucket: &str, key: &str) -> Result<()> {
+            let call = format!("{call}:{bucket}:{key}");
+            self.calls.borrow_mut().push(call.clone());
+            if self.bad.borrow().contains(&call) {
+                return Err(create_error!(InternalError));
+            }
+            Ok(())
+        }
+
+        /// The sweep as the task runs it, over the buckets `block` gives
+        async fn sweep(&self, block: &E2eeAttachmentFeatures) -> MultipartCounts {
+            let files = files_config();
+            let buckets = configured_sweep_buckets(&files, block);
+            sweep_multipart_buckets(self, &buckets, &MULTIPART_SWEEP_PREFIXES).await
+        }
+    }
+
+    impl Backend for Buckets<'_> {
+        fn db(&self) -> &Database {
+            self.db
+        }
+
+        fn now(&self) -> Timestamp {
+            self.now
+        }
+
+        /// A true prefix listing of one bucket
+        async fn list(&self, bucket_id: &str, prefix: &str) -> Result<Vec<S3MultipartUpload>> {
+            self.record("list", bucket_id, prefix)?;
+            Ok(self
+                .uploads
+                .borrow()
+                .iter()
+                .filter(|(of, upload)| of == bucket_id && upload.key.starts_with(prefix))
+                .map(|(_, upload)| S3MultipartUpload {
+                    key: upload.key.clone(),
+                    upload_id: upload.upload_id.clone(),
+                    initiated_unix: upload.initiated_unix,
+                })
+                .collect())
+        }
+
+        async fn abort(&self, bucket_id: &str, path: &str, upload_id: &str) -> Result<()> {
+            self.record("abort", bucket_id, &format!("{path}#{upload_id}"))?;
+            self.uploads.borrow_mut().retain(|(of, upload)| {
+                !(of == bucket_id && upload.key == path && upload.upload_id == upload_id)
+            });
+            Ok(())
+        }
+
+        async fn delete(&self, bucket_id: &str, path: &str) -> Result<()> {
+            panic!("the multipart sweep deleted {path} of {bucket_id}");
+        }
+
+        async fn exists(&self, bucket_id: &str, path: &str) -> Result<bool> {
+            panic!("the multipart sweep read {path} of {bucket_id}");
+        }
+    }
+
+    fn tally(counts: &MultipartCounts) -> (u64, u64, u64, u64) {
+        (counts.listed, counts.aborted, counts.kept, counts.failed)
+    }
+
+    /// Gate 13 (3b contract 2.11): the sweep lists both E2EE prefixes in
+    /// the default bucket and in the chunked bucket, and aborts an upload in
+    /// the bucket it was listed in. The bucket comes from the block with the
+    /// switches at `direct` and no signing credentials. A bucket that cannot
+    /// be listed is counted and the other one is still swept. With the key
+    /// removed the chunked bucket is not listed any more.
+    #[tokio::test]
+    async fn multipart_sweep_covers_both_buckets() {
+        let (db, _guard) = test_db().await;
+        let fake = Buckets::new(&db, Timestamp::now_utc());
+        let block = direct_block(CHUNKED_BUCKET);
+        let old = Duration::hours(3);
+
+        // Nobody's, under each prefix of each bucket
+        fake.upload(BUCKET, &dm_key(), "dm-default", old);
+        fake.upload(BUCKET, &pc_key(), "pc-default", old);
+        fake.upload(CHUNKED_BUCKET, &dm_key(), "dm-chunked", old);
+        fake.upload(CHUNKED_BUCKET, &pc_key(), "pc-chunked", old);
+        // A session of the chunked bucket owns its upload there. One at the
+        // same key of the default bucket, under another id, is nobody's.
+        let mut session = dm_session(UploadSessionState::Pending, ahead(Duration::hours(40)));
+        session.bucket_id = CHUNKED_BUCKET.to_string();
+        db.insert_upload_session(&session).await.unwrap();
+        fake.upload(CHUNKED_BUCKET, &session.path, &session.s3_upload_id, old);
+        fake.upload(BUCKET, &session.path, "leftover", old);
+        fake.upload(CHUNKED_BUCKET, &dm_key(), "young", Duration::minutes(90));
+        // Plaintext: never listed, in the chunked bucket either
+        let plain = format!("chunked/{}", new_id());
+        fake.upload(CHUNKED_BUCKET, &plain, "plaintext", Duration::days(5));
+
+        let counts = fake.sweep(&block).await;
+        assert_eq!(
+            fake.calls_of("list"),
+            vec![
+                format!("{BUCKET}:e2ee_chunked/"),
+                format!("{BUCKET}:e2ee_pc/"),
+                format!("{CHUNKED_BUCKET}:e2ee_chunked/"),
+                format!("{CHUNKED_BUCKET}:e2ee_pc/"),
+            ]
+        );
+        assert_eq!(tally(&counts), (7, 5, 2, 0));
+        for (bucket, gone) in [
+            (BUCKET, "dm-default"),
+            (BUCKET, "pc-default"),
+            (BUCKET, "leftover"),
+            (CHUNKED_BUCKET, "dm-chunked"),
+            (CHUNKED_BUCKET, "pc-chunked"),
+        ] {
+            assert!(!fake.has_upload(bucket, gone), "{bucket} {gone}");
+        }
+        for kept in [session.s3_upload_id.as_str(), "young", "plaintext"] {
+            assert!(fake.has_upload(CHUNKED_BUCKET, kept), "{kept}");
+        }
+        // Each abort went to the bucket its upload was listed in
+        let aborts = fake.calls_of("abort");
+        let aborts_in = |bucket: &str| {
+            let prefix = format!("{bucket}:");
+            aborts
+                .iter()
+                .filter(|call| call.starts_with(&prefix))
+                .count()
+        };
+        assert_eq!((aborts_in(BUCKET), aborts_in(CHUNKED_BUCKET)), (3, 2));
+
+        // The default bucket cannot be listed: counted, and the chunked
+        // bucket is swept all the same
+        fake.upload(BUCKET, &dm_key(), "unlisted", old);
+        fake.upload(CHUNKED_BUCKET, &dm_key(), "late", old);
+        fake.fail(format!("list:{BUCKET}:{E2EE_CHUNKED_PREFIX}"));
+        fake.fail(format!("list:{BUCKET}:{PROTECTED_PREFIX}"));
+        let counts = fake.sweep(&block).await;
+        assert_eq!(tally(&counts), (3, 1, 2, 2));
+        assert!(fake.has_upload(BUCKET, "unlisted"));
+        assert!(!fake.has_upload(CHUNKED_BUCKET, "late"));
+
+        // And the other way round
+        fake.heal();
+        fake.fail(format!("list:{CHUNKED_BUCKET}:{E2EE_CHUNKED_PREFIX}"));
+        fake.fail(format!("list:{CHUNKED_BUCKET}:{PROTECTED_PREFIX}"));
+        let counts = fake.sweep(&block).await;
+        assert_eq!(tally(&counts), (1, 1, 0, 2));
+        assert!(!fake.has_upload(BUCKET, "unlisted"));
+
+        // The key removed (3b contract 10.4: the last one, once the bucket
+        // is empty): the default bucket alone is listed, and what the
+        // chunked bucket still held is not swept by crond
+        fake.heal();
+        fake.forget_calls();
+        fake.upload(CHUNKED_BUCKET, &dm_key(), "stranded", old);
+        let counts = fake.sweep(&E2eeAttachmentFeatures::default()).await;
+        assert_eq!(
+            fake.calls_of("list"),
+            vec![
+                format!("{BUCKET}:e2ee_chunked/"),
+                format!("{BUCKET}:e2ee_pc/"),
+            ]
+        );
+        assert_eq!(tally(&counts), (0, 0, 0, 0));
+        assert!(fake.has_upload(CHUNKED_BUCKET, "stranded"));
+    }
+
+    /// Gate 13, and the flag-off row of 3b contract 2.12: with
+    /// `chunked_bucket` empty, or naming the default bucket, the sweep is the
+    /// one before slice 3b: each prefix listed once, in the default bucket
+    #[tokio::test]
+    async fn same_bucket_is_listed_once() {
+        assert_eq!(sweep_buckets(BUCKET, ""), vec![BUCKET]);
+        assert_eq!(sweep_buckets(BUCKET, BUCKET), vec![BUCKET]);
+        assert_eq!(
+            sweep_buckets(BUCKET, CHUNKED_BUCKET),
+            vec![BUCKET, CHUNKED_BUCKET]
+        );
+
+        let files = files_config();
+        let (db, _guard) = test_db().await;
+        for block in [E2eeAttachmentFeatures::default(), direct_block(BUCKET)] {
+            let buckets = configured_sweep_buckets(&files, &block);
+            assert_eq!(buckets, vec![BUCKET]);
+
+            // `Fake` refuses every bucket but `BUCKET`
+            let fake = Fake::new(&db);
+            let key = dm_key();
+            fake.upload(&key, "orphan", Some(Duration::hours(3)));
+            let counts = sweep_multipart_buckets(&fake, &buckets, &MULTIPART_SWEEP_PREFIXES).await;
+            assert_eq!(fake.calls_of("list"), vec!["e2ee_chunked/", "e2ee_pc/"]);
+            assert_eq!(tally(&counts), (1, 1, 0, 0));
+            assert_eq!(fake.calls_of("abort"), vec![format!("{key}#orphan")]);
+        }
     }
 }

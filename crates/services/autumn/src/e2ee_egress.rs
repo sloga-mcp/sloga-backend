@@ -16,6 +16,20 @@
 //! serves nothing. The fleet count itself never fails a fetch. A metered
 //! stream is cut short once its own add finds the day at the fleet cap, so
 //! the cap bounds a burst to about `FLEET_FLUSH_BYTES` per open stream.
+//!
+//! A direct download link (slice 3b) is charged like the fetch it replaces,
+//! by its signed range, to the same three counters. Its bytes never pass
+//! through this process, so the fleet counter is neither asked nor moved;
+//! they are added to the `Direct` day counter instead (`count_direct`),
+//! which raises one alert a day and refuses nothing.
+//!
+//! Links are signed on the store's clock. The offset of that clock from
+//! this process's is noted from the `Date` of a HeadObject answer
+//! (`note_store_clock`). A link is refused, before any charge, while the
+//! two are more than `STORE_CLOCK_MAX_SKEW_SECS` apart.
+
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration as StdDuration, SystemTime, UNIX_EPOCH};
 
 use futures::{Stream, StreamExt};
 use revolt_config::E2eeEgressLimits;
@@ -23,12 +37,20 @@ use revolt_database::{
     iso8601_timestamp::{Duration, Timestamp},
     release_day, Database, E2EEBlob, E2eeDayScope, E2eeServedCharge,
 };
+use revolt_files::HeadAnswer;
 use revolt_result::{create_error, Error, ErrorType, Result};
 
 use crate::protected_blobs::{egress_window, EgressWindow};
 
 /// Un-flushed bytes at which a metered stream adds them to the fleet counter
 pub(crate) const FLEET_FLUSH_BYTES: u64 = 33_554_432;
+
+/// Largest offset between the store's clock and this process's under which
+/// a link is signed, in seconds
+const STORE_CLOCK_MAX_SKEW_SECS: i64 = 30;
+
+/// Age from which a noted store-clock offset is no longer used, in seconds
+const STORE_CLOCK_MAX_AGE_SECS: i64 = 600;
 
 /// The F15 wait for a blob that has no `expires_at`
 const SERVED_CAP_RETRY_SECS: u64 = 86_400;
@@ -124,12 +146,30 @@ async fn add_day_bytes(
     }
 }
 
-/// Chunked DM GET, step 4: whether `length` more bytes of `blob` still fit
-/// every limit of this device. Reads only, asked before the store, so a
-/// caller over a limit costs no store call. Its answer can be old;
-/// `charge_dm_chunked` decides. Order: this device's served cap (from the
-/// row just read), the sender's day, the recipient's day, the fleet.
-pub(crate) async fn check_dm_chunked(
+/// Whether a range precheck also asks the fleet counter. The proxied GET
+/// streams the bytes itself and passes `Check`; a direct link streams
+/// nothing through this process and passes `Skip`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[allow(dead_code)] // 3b: lane R removes
+pub(crate) enum FleetStep {
+    Check,
+    Skip,
+}
+
+/// What a range precheck found: the day limits it checked against and the
+/// store's answer for the object. Nothing is charged yet.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[allow(dead_code)] // 3b: lane R removes
+pub(crate) struct Prechecked {
+    pub(crate) limits: E2eeEgressLimits,
+    pub(crate) head: HeadAnswer,
+}
+
+/// Whether `length` more bytes of `blob` still fit this device's served cap
+/// (from the row just read), the sender's day and the recipient's day, in
+/// that order. Reads only, and the fleet counter is neither read nor
+/// written. Its answer can be old; `charge_dm_chunked` decides.
+pub(crate) async fn check_dm_chunked_budgets(
     db: &Database,
     blob: &E2EEBlob,
     user_id: &str,
@@ -139,8 +179,7 @@ pub(crate) async fn check_dm_chunked(
     limits: &E2eeEgressLimits,
 ) -> Result<()> {
     let bytes = i64::try_from(length).map_err(|_| create_error!(InternalError))?;
-    let now_secs = unix_seconds(&now);
-    let window = day_window(now_secs)?;
+    let window = day_window(unix_seconds(&now))?;
     let day = release_day(&now);
 
     // A device that is not listed, or that released the blob, learns nothing
@@ -175,6 +214,26 @@ pub(crate) async fn check_dm_chunked(
         }
     }
 
+    Ok(())
+}
+
+/// Chunked DM GET, step 4: whether `length` more bytes of `blob` still fit
+/// every limit of this device. Reads only, asked before the store, so a
+/// caller over a limit costs no store call. Its answer can be old;
+/// `charge_dm_chunked` decides. Order: `check_dm_chunked_budgets`, then the
+/// fleet.
+pub(crate) async fn check_dm_chunked(
+    db: &Database,
+    blob: &E2EEBlob,
+    user_id: &str,
+    device_id: &str,
+    length: u64,
+    now: Timestamp,
+    limits: &E2eeEgressLimits,
+) -> Result<()> {
+    check_dm_chunked_budgets(db, blob, user_id, device_id, length, now, limits).await?;
+
+    let now_secs = unix_seconds(&now);
     check_fleet_chunked(db, length, now_secs, limits.fleet_bytes_per_day).await
 }
 
@@ -392,6 +451,219 @@ pub(crate) async fn count_fleet_one_shot(db: &Database, length: u64, now_secs: i
     record_fleet(db.clone(), length, now_secs, cap).await;
 }
 
+/// The day's alert of the `Direct` counter: the bytes signed into download
+/// links reached the mark
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct DirectAlert {
+    day: i32,
+    bytes: i64,
+    mark: i64,
+}
+
+impl DirectAlert {
+    fn line(&self) -> String {
+        let DirectAlert { day, bytes, mark } = self;
+        format!("E2EE_DIRECT_ALERT day={day} bytes={bytes} mark={mark}")
+    }
+
+    /// Log the alert and hand it to error reporting
+    fn raise(&self) {
+        let line = self.line();
+        tracing::error!("{line}");
+        revolt_config::capture_message(&line, revolt_config::Level::Error);
+    }
+}
+
+/// Add `bytes` to the `Direct` counter of `now_secs`' day, whatever it
+/// holds, and raise the day's alert when the total is at or over
+/// `alert_mark` and no instance raised it yet. Returns that alert.
+async fn add_direct(
+    db: &Database,
+    bytes: u64,
+    now_secs: i64,
+    alert_mark: u64,
+) -> Result<Option<DirectAlert>> {
+    let day = day_window(now_secs)?.day;
+    let bytes = i64::try_from(bytes).map_err(|_| create_error!(InternalError))?;
+    // An add of nothing would still create the day's counter
+    if bytes == 0 {
+        return Ok(None);
+    }
+    let mark = i64::try_from(alert_mark).unwrap_or(i64::MAX);
+
+    // Never conditional: this counter measures and can refuse nothing
+    let never_refused: Option<i64> = None;
+    let scope = E2eeDayScope::Direct;
+    let total = db
+        .add_e2ee_day_bytes(scope, None, day, bytes, never_refused)
+        .await?
+        .ok_or_else(|| create_error!(InternalError))?;
+    if total < mark {
+        return Ok(None);
+    }
+
+    // The mark's flag is the counter's `full` one; the half flag is unused.
+    // Asked by every add at or over the mark, so a claim that failed is
+    // made by the next link.
+    if !db.claim_e2ee_day_alert(scope, day, true, mark).await? {
+        return Ok(None);
+    }
+    let alert = DirectAlert {
+        day,
+        bytes: total,
+        mark,
+    };
+    alert.raise();
+
+    Ok(Some(alert))
+}
+
+/// Count `bytes` signed into a direct download link toward the day's
+/// `Direct` counter, and raise `E2EE_DIRECT_ALERT` once a day when the
+/// total is at or over `alert_mark` (`direct_alert_bytes_per_day`). Called
+/// after the charge. It refuses nothing and returns nothing: a fault is
+/// logged and the link is signed all the same.
+#[allow(dead_code)] // 3b: lane R removes
+pub(crate) async fn count_direct(db: &Database, bytes: u64, now_secs: i64, alert_mark: u64) {
+    if let Err(error) = add_direct(db, bytes, now_secs, alert_mark).await {
+        tracing::error!("E2EE_DIRECT_COUNT_FAILED bytes={bytes} error={error:?}");
+    }
+}
+
+/// The store's clock as last seen: its offset from this process's clock in
+/// whole seconds, and the local second that was noted at, in one word, so a
+/// reader never pairs one note's offset with another's age. 0 is "nothing
+/// noted", which reads as an offset of 0.
+struct StoreClock(AtomicU64);
+
+impl StoreClock {
+    const fn new() -> Self {
+        Self(AtomicU64::new(0))
+    }
+
+    /// Keep the offset of `store_date_unix` from `local_now_secs`. A local
+    /// clock the word cannot hold forgets the last offset.
+    fn note(&self, local_now_secs: i64, store_date_unix: i64) {
+        let packed = match u32::try_from(local_now_secs) {
+            Ok(noted_at) => {
+                let offset = store_date_unix
+                    .saturating_sub(local_now_secs)
+                    .clamp(i64::from(i32::MIN), i64::from(i32::MAX))
+                    as i32;
+                (u64::from(offset as u32) << 32) | u64::from(noted_at)
+            }
+            Err(_) => 0,
+        };
+        self.0.store(packed, Ordering::Relaxed);
+    }
+
+    /// The last offset while it is younger than `STORE_CLOCK_MAX_AGE_SECS`
+    /// on the local clock, else 0: the local clock itself
+    fn recent_offset(&self, local_now_secs: i64) -> i64 {
+        let packed = self.0.load(Ordering::Relaxed);
+        let offset = i64::from((packed >> 32) as u32 as i32);
+        let noted_at = i64::from(packed as u32);
+        let age = local_now_secs.saturating_sub(noted_at);
+        if (0..STORE_CLOCK_MAX_AGE_SECS).contains(&age) {
+            offset
+        } else {
+            0
+        }
+    }
+}
+
+#[cfg(not(test))]
+static STORE_CLOCK: StoreClock = StoreClock::new();
+
+// One per thread in test builds, so tests of one process share no offset
+#[cfg(test)]
+thread_local! {
+    static STORE_CLOCK: StoreClock = const { StoreClock::new() };
+}
+
+/// The process-wide store clock
+fn with_store_clock<T>(read: impl FnOnce(&StoreClock) -> T) -> T {
+    #[cfg(not(test))]
+    {
+        read(&STORE_CLOCK)
+    }
+    #[cfg(test)]
+    {
+        STORE_CLOCK.with(read)
+    }
+}
+
+/// The `Date` of a HeadObject answer as the clock helpers read it
+fn store_date_of(head_date: Option<i64>) -> Option<i64> {
+    #[cfg(test)]
+    if let Some(forced) = tests::forced_store_date() {
+        return forced;
+    }
+
+    head_date
+}
+
+/// The time a link is signed at: `local_now_secs` moved by `offset_secs`.
+/// An offset over `STORE_CLOCK_MAX_SKEW_SECS` either way signs nothing: a
+/// 500, logged `E2EE_LINK_CLOCK_SKEW`.
+fn signing_time(local_now_secs: i64, offset_secs: i64) -> Result<SystemTime> {
+    // A clock before 1970 has no day either
+    if local_now_secs < 0 {
+        return Err(create_error!(InternalError));
+    }
+    if offset_secs.saturating_abs() > STORE_CLOCK_MAX_SKEW_SECS {
+        tracing::error!("E2EE_LINK_CLOCK_SKEW offset_secs={offset_secs}");
+        return Err(create_error!(InternalError));
+    }
+
+    local_now_secs
+        .checked_add(offset_secs)
+        .and_then(|secs| u64::try_from(secs).ok())
+        .and_then(|secs| UNIX_EPOCH.checked_add(StdDuration::from_secs(secs)))
+        .ok_or_else(|| create_error!(InternalError))
+}
+
+/// Note the store's clock from the `Date` of a HeadObject answer
+/// (`HeadAnswer::store_date_unix`) read at `local_now_secs`. An answer
+/// without a `Date` leaves the last offset as it is. It never refuses: the
+/// proxied GET notes the clock and serves whatever the skew.
+#[allow(dead_code)] // 3b: lane R removes
+pub(crate) fn note_store_clock(local_now_secs: i64, store_date_unix: Option<i64>) {
+    if let Some(store_date) = store_date_of(store_date_unix) {
+        with_store_clock(|clock| clock.note(local_now_secs, store_date));
+    }
+}
+
+/// The time a part link is signed at: the local clock moved by the last
+/// noted offset while that is younger than ten minutes, else the local
+/// clock. A recent offset over 30 s is the 500 of `signing_time`. Reads
+/// only; call it before the intent is written.
+#[allow(dead_code)] // 3b: lane R removes
+pub(crate) fn store_now(local_now_secs: i64) -> Result<SystemTime> {
+    let offset = with_store_clock(|clock| clock.recent_offset(local_now_secs));
+
+    signing_time(local_now_secs, offset)
+}
+
+/// The time a download link is signed at, from the `Date` of the link's
+/// own HeadObject answer: notes the offset, then refuses as `signing_time`
+/// does. An answer without a `Date` leaves the clock unknown and is a 500
+/// too, logged `E2EE_LINK_CLOCK_UNKNOWN`. Called after the precheck and
+/// before the charge, so a refusal here charges nothing.
+#[allow(dead_code)] // 3b: lane R removes
+pub(crate) fn link_store_now(
+    local_now_secs: i64,
+    store_date_unix: Option<i64>,
+) -> Result<SystemTime> {
+    let Some(store_date) = store_date_of(store_date_unix) else {
+        tracing::error!("E2EE_LINK_CLOCK_UNKNOWN");
+        return Err(create_error!(InternalError));
+    };
+    with_store_clock(|clock| clock.note(local_now_secs, store_date));
+
+    signing_time(local_now_secs, store_date.saturating_sub(local_now_secs))
+}
+
 /// The bytes a metered stream has yielded and not yet added to the fleet
 /// counter. Dropping it adds them.
 struct FleetTally {
@@ -518,7 +790,8 @@ where
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
+    use std::cell::Cell;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Arc;
     use std::time::Duration as StdDuration;
@@ -539,10 +812,60 @@ mod tests {
 
     const MIB: usize = 1024 * 1024;
 
+    thread_local! {
+        static STORE_DATE: Cell<Option<Option<i64>>> = const { Cell::new(None) };
+    }
+
+    /// The store `Date` forced on this thread, if one is
+    pub(super) fn forced_store_date() -> Option<Option<i64>> {
+        STORE_DATE.with(|slot| slot.get())
+    }
+
+    /// Puts the store's own `Date` back when dropped
+    pub(crate) struct StoreDateOverride(());
+
+    impl Drop for StoreDateOverride {
+        fn drop(&mut self) {
+            STORE_DATE.with(|slot| slot.set(None));
+        }
+    }
+
+    /// On this thread `note_store_clock` and `link_store_now` read `date`
+    /// as the store's `Date` (`None`: the store sent none), whatever the
+    /// HeadObject answer says. A test with a fixed clock uses it to put the
+    /// store on that clock, or a known distance from it.
+    pub(crate) fn override_store_date(date: Option<i64>) -> StoreDateOverride {
+        STORE_DATE.with(|slot| slot.set(Some(date)));
+        StoreDateOverride(())
+    }
+
     fn at(secs: i64) -> Timestamp {
         Timestamp::UNIX_EPOCH
             .checked_add(Duration::seconds(secs))
             .unwrap()
+    }
+
+    /// `secs` on the clock links are signed at
+    fn clock(secs: i64) -> SystemTime {
+        UNIX_EPOCH + StdDuration::from_secs(u64::try_from(secs).unwrap())
+    }
+
+    async fn direct(db: &Database, day: i32) -> i64 {
+        db.fetch_e2ee_day_bytes(E2eeDayScope::Direct, None, day)
+            .await
+            .unwrap()
+    }
+
+    #[track_caller]
+    fn assert_internal<T: std::fmt::Debug>(result: Result<T>) {
+        match result {
+            Err(error) => assert!(
+                matches!(error.error_type, ErrorType::InternalError),
+                "expected InternalError, got {:?}",
+                error.error_type
+            ),
+            Ok(value) => panic!("expected InternalError, got {value:?}"),
+        }
     }
 
     /// The block switched on with the fleet cap at `cap`
@@ -1454,6 +1777,396 @@ mod tests {
             let open = limits(1_000_000, 1_000_000, 1_000_000);
             let refused = check_then_charge(&db, &blob.id, (CAROL, 1), 3_001, &open).await;
             assert_eq!(retry_after_of(refused), 86_400);
+        })
+        .await;
+    }
+
+    /// The budgets half of the DM check passes with the fleet at its cap
+    /// and claims no fleet alert; the whole check, as the GET makes it,
+    /// refuses there and claims it
+    #[tokio::test]
+    async fn dm_budgets_check_skips_the_fleet() {
+        with_db(true, |db| async move {
+            let blob = chunked_blob(&[(BOB, 1)], None);
+            db.insert_e2ee_blob(&blob).await.unwrap();
+            let fleet_full = limits(1_000_000, 1_000_000, 50);
+            for day in [DAY, DAY + 1] {
+                db.add_e2ee_day_bytes(E2eeDayScope::Fleet, None, day, 50, None)
+                    .await
+                    .unwrap();
+            }
+
+            // Tomorrow: the budgets pass, and the cap alert is still there
+            // for this test to claim
+            let tomorrow = at(NOW_SECS + 86_400);
+            check_dm_chunked_budgets(&db, &blob, BOB, &device(1), 1_000, tomorrow, &fleet_full)
+                .await
+                .unwrap();
+            assert!(
+                db.claim_e2ee_fleet_alert(DAY + 1, true, 0).await.unwrap(),
+                "the budgets check claimed the cap alert"
+            );
+
+            // Today: the same budgets pass, the whole check refuses at the
+            // fleet and claims the alert
+            let now = at(NOW_SECS);
+            check_dm_chunked_budgets(&db, &blob, BOB, &device(1), 1_000, now, &fleet_full)
+                .await
+                .unwrap();
+            let refused =
+                check_dm_chunked(&db, &blob, BOB, &device(1), 1_000, now, &fleet_full).await;
+            assert_eq!(retry_after_of(refused), TO_MIDNIGHT);
+            assert!(!db.claim_e2ee_fleet_alert(DAY, true, 0).await.unwrap());
+            assert_eq!(fleet(&db, DAY).await, 50);
+
+            // A fleet cap of 0 refuses the whole check on a day without a
+            // counter; the budgets pass and create none
+            let no_fleet = limits(1_000_000, 1_000_000, 0);
+            let later = at(NOW_SECS + 2 * 86_400);
+            check_dm_chunked_budgets(&db, &blob, BOB, &device(1), 1_000, later, &no_fleet)
+                .await
+                .unwrap();
+            assert_no_fleet_counter(&db, DAY + 2).await;
+            let refused =
+                check_dm_chunked(&db, &blob, BOB, &device(1), 1_000, later, &no_fleet).await;
+            assert_eq!(retry_after_of(refused), TO_MIDNIGHT);
+
+            // The budgets still refuse what is theirs: an unlisted device,
+            // and a sender's day that is spent
+            let unlisted =
+                check_dm_chunked_budgets(&db, &blob, CAROL, &device(1), 1, now, &fleet_full).await;
+            assert!(matches!(
+                unlisted.unwrap_err().error_type,
+                ErrorType::NotFound
+            ));
+            db.add_e2ee_day_bytes(E2eeDayScope::Sender, Some(ALICE), DAY, 999_999, None)
+                .await
+                .unwrap();
+            let spent =
+                check_dm_chunked_budgets(&db, &blob, BOB, &device(1), 1_000, now, &fleet_full)
+                    .await;
+            assert_eq!(retry_after_of(spent), TO_MIDNIGHT);
+        })
+        .await;
+    }
+
+    /// Gate 3: a link's bytes go to the `Direct` counter and nowhere else,
+    /// and the alert is raised once a day, by the add that finds the total
+    /// at or over the mark
+    #[tokio::test]
+    async fn link_counts_direct_alert_only() {
+        with_db(true, |db| async move {
+            const MARK: u64 = 1_000;
+            let alert = DirectAlert {
+                day: DAY,
+                bytes: 1_000,
+                mark: 1_000,
+            };
+            assert_eq!(
+                alert.line(),
+                "E2EE_DIRECT_ALERT day=20261201 bytes=1000 mark=1000"
+            );
+
+            // Below the mark: counted, nothing raised
+            assert_eq!(add_direct(&db, 999, NOW_SECS, MARK).await.unwrap(), None);
+            // The add that reaches it
+            assert_eq!(
+                add_direct(&db, 1, NOW_SECS, MARK).await.unwrap(),
+                Some(alert)
+            );
+            // Past it: counted, never raised again that day
+            assert_eq!(add_direct(&db, 500, NOW_SECS, MARK).await.unwrap(), None);
+            assert_eq!(direct(&db, DAY).await, 1_500);
+
+            // The flag is stored, so no other instance raises it either;
+            // the half flag is nobody's
+            let scope = E2eeDayScope::Direct;
+            assert!(!db.claim_e2ee_day_alert(scope, DAY, true, 0).await.unwrap());
+            assert!(db.claim_e2ee_day_alert(scope, DAY, false, 0).await.unwrap());
+
+            // One add far over the mark raises it, on a day of its own
+            let tomorrow = NOW_SECS + 86_400;
+            assert_eq!(
+                add_direct(&db, 5_000, tomorrow, MARK).await.unwrap(),
+                Some(DirectAlert {
+                    day: DAY + 1,
+                    bytes: 5_000,
+                    mark: 1_000
+                })
+            );
+
+            // A counter over the mark whose add never claimed (a claim that
+            // failed): the next link claims
+            let later = NOW_SECS + 2 * 86_400;
+            db.add_e2ee_day_bytes(scope, None, DAY + 2, 2_000, None)
+                .await
+                .unwrap();
+            assert_eq!(
+                add_direct(&db, 1, later, MARK).await.unwrap(),
+                Some(DirectAlert {
+                    day: DAY + 2,
+                    bytes: 2_001,
+                    mark: 1_000
+                })
+            );
+            assert_eq!(add_direct(&db, 1, later, MARK).await.unwrap(), None);
+
+            // An add of nothing creates no counter
+            let empty_day = NOW_SECS + 3 * 86_400;
+            assert_eq!(add_direct(&db, 0, empty_day, MARK).await.unwrap(), None);
+            assert!(!db
+                .claim_e2ee_day_alert(scope, DAY + 3, false, 0)
+                .await
+                .unwrap());
+
+            // Nothing else moved: no fleet counter was written on any of
+            // those days, and no user's day
+            for day in [DAY, DAY + 1, DAY + 2, DAY + 3] {
+                assert_no_fleet_counter(&db, day).await;
+            }
+            assert_eq!(sender(&db, ALICE).await, 0);
+            assert_eq!(recipient(&db, BOB).await, 0);
+        })
+        .await;
+    }
+
+    /// Gate 3: the `Direct` counter takes every add, under, at and far past
+    /// the mark, and no fault of it reaches the link
+    #[tokio::test]
+    async fn direct_alert_never_refuses() {
+        with_db(true, |db| async move {
+            const MARK: u64 = 1_000;
+
+            for (bytes, total) in [(600, 600), (600, 1_200), (5_000, 6_200), (1, 6_201)] {
+                count_direct(&db, bytes, NOW_SECS, MARK).await;
+                assert_eq!(direct(&db, DAY).await, total, "after {bytes}");
+            }
+            // The alert was raised on the way
+            let scope = E2eeDayScope::Direct;
+            assert!(!db.claim_e2ee_day_alert(scope, DAY, true, 0).await.unwrap());
+
+            // The smallest mark the block allows, and the largest link
+            let tomorrow = NOW_SECS + 86_400;
+            for _ in 0..2 {
+                count_direct(&db, 33_554_432, tomorrow, 1).await;
+            }
+            assert_eq!(direct(&db, DAY + 1).await, 2 * 33_554_432);
+            // A mark no counter reaches
+            count_direct(&db, 1, tomorrow, u64::MAX).await;
+            assert_eq!(direct(&db, DAY + 1).await, 2 * 33_554_432 + 1);
+
+            // A counter that cannot take the add, a length no counter
+            // holds and a clock no day fits: logged, and the caller goes on
+            let later = NOW_SECS + 2 * 86_400;
+            db.add_e2ee_day_bytes(scope, None, DAY + 2, i64::MAX, None)
+                .await
+                .unwrap();
+            assert!(
+                add_direct(&db, 1, later, MARK).await.is_err(),
+                "setup: the add must fail"
+            );
+            count_direct(&db, 1, later, MARK).await;
+            count_direct(&db, u64::MAX, NOW_SECS, MARK).await;
+            assert!(add_direct(&db, 1, -1, MARK).await.is_err());
+            count_direct(&db, 1, -1, MARK).await;
+
+            // The other days are as they were
+            assert_eq!(direct(&db, DAY).await, 6_201);
+            assert_eq!(direct(&db, DAY + 1).await, 2 * 33_554_432 + 1);
+        })
+        .await;
+    }
+
+    /// The offset is kept with the local second it was noted at and is
+    /// used for ten minutes of the local clock
+    #[test]
+    fn store_clock_keeps_the_last_offset_for_ten_minutes() {
+        let store = StoreClock::new();
+        // Nothing noted: the local clock
+        assert_eq!(store.recent_offset(NOW_SECS), 0);
+        assert_eq!(store.recent_offset(0), 0);
+
+        for offset in [12, -12, 30, -30, 31, -31, 86_400, -86_400] {
+            store.note(NOW_SECS, NOW_SECS + offset);
+            for age in [0, 1, 599] {
+                assert_eq!(
+                    store.recent_offset(NOW_SECS + age),
+                    offset,
+                    "{offset} {age}"
+                );
+            }
+            // Ten minutes old, or noted after the local clock's now
+            for age in [600, 601, 86_400, -1] {
+                assert_eq!(store.recent_offset(NOW_SECS + age), 0, "{offset} {age}");
+            }
+        }
+
+        // The last note wins, with its own age
+        store.note(NOW_SECS, NOW_SECS + 5);
+        store.note(NOW_SECS + 60, NOW_SECS + 53);
+        assert_eq!(store.recent_offset(NOW_SECS + 60), -7);
+        assert_eq!(store.recent_offset(NOW_SECS + 659), -7);
+        assert_eq!(store.recent_offset(NOW_SECS + 660), 0);
+
+        // A store date no offset fits is clamped, never wrapped
+        store.note(NOW_SECS, i64::MAX);
+        assert_eq!(store.recent_offset(NOW_SECS), i64::from(i32::MAX));
+        store.note(NOW_SECS, i64::MIN);
+        assert_eq!(store.recent_offset(NOW_SECS), i64::from(i32::MIN));
+
+        // A local clock the word cannot hold forgets the offset
+        store.note(NOW_SECS, NOW_SECS + 5);
+        store.note(-1, 4);
+        assert_eq!(store.recent_offset(NOW_SECS), 0);
+        store.note(NOW_SECS, NOW_SECS + 5);
+        store.note(i64::from(u32::MAX) + 1, 0);
+        assert_eq!(store.recent_offset(NOW_SECS), 0);
+    }
+
+    /// 30 s either way signs at the store's time; one more signs nothing
+    #[test]
+    fn signing_time_refuses_past_thirty_seconds() {
+        assert_eq!(STORE_CLOCK_MAX_SKEW_SECS, 30);
+        assert_eq!(STORE_CLOCK_MAX_AGE_SECS, 600);
+
+        for offset in [0, 1, -1, 30, -30] {
+            assert_eq!(
+                signing_time(NOW_SECS, offset).unwrap(),
+                clock(NOW_SECS + offset),
+                "{offset}"
+            );
+        }
+        for offset in [31, -31, 3_600, -3_600, i64::MAX, i64::MIN] {
+            assert_internal(signing_time(NOW_SECS, offset));
+        }
+
+        // A clock before 1970, or a time before it, signs nothing
+        assert_eq!(signing_time(0, 0).unwrap(), UNIX_EPOCH);
+        assert_internal(signing_time(-1, 0));
+        assert_internal(signing_time(-1, 30));
+        assert_internal(signing_time(10, -30));
+    }
+
+    /// The part link's clock: the last noted offset while it is younger
+    /// than ten minutes, else the local clock. Noting never refuses; a
+    /// recent offset over 30 s refuses the link.
+    #[test]
+    fn store_now_uses_recent_offset_else_local_clock() {
+        // Nothing noted
+        assert_eq!(store_now(NOW_SECS).unwrap(), clock(NOW_SECS));
+
+        // The store is 12 s ahead
+        note_store_clock(NOW_SECS, Some(NOW_SECS + 12));
+        assert_eq!(store_now(NOW_SECS).unwrap(), clock(NOW_SECS + 12));
+        assert_eq!(store_now(NOW_SECS + 599).unwrap(), clock(NOW_SECS + 611));
+        assert_eq!(store_now(NOW_SECS + 600).unwrap(), clock(NOW_SECS + 600));
+
+        // An answer without a Date changes nothing
+        note_store_clock(NOW_SECS + 100, None);
+        assert_eq!(store_now(NOW_SECS + 100).unwrap(), clock(NOW_SECS + 112));
+
+        // An hour behind: noted without a refusal, and no link is signed
+        // on it until it is ten minutes old
+        note_store_clock(NOW_SECS, Some(NOW_SECS - 3_600));
+        assert_internal(store_now(NOW_SECS));
+        assert_internal(store_now(NOW_SECS + 599));
+        assert_eq!(store_now(NOW_SECS + 600).unwrap(), clock(NOW_SECS + 600));
+
+        // A download link's own answer is the note the next part link uses
+        link_store_now(NOW_SECS, Some(NOW_SECS - 9)).unwrap();
+        assert_eq!(store_now(NOW_SECS + 1).unwrap(), clock(NOW_SECS - 8));
+        assert_internal(link_store_now(NOW_SECS, Some(NOW_SECS + 31)));
+        assert_internal(store_now(NOW_SECS + 1));
+    }
+
+    /// The test seam: a forced store date replaces the answer's, in both
+    /// helpers that read one, and goes when its guard does
+    #[test]
+    fn forced_store_date_replaces_the_answers() {
+        {
+            let _date = override_store_date(Some(NOW_SECS + 3));
+            note_store_clock(NOW_SECS, Some(NOW_SECS + 3_600));
+            assert_eq!(store_now(NOW_SECS).unwrap(), clock(NOW_SECS + 3));
+            assert_eq!(link_store_now(NOW_SECS, None).unwrap(), clock(NOW_SECS + 3));
+        }
+        {
+            let _date = override_store_date(None);
+            note_store_clock(NOW_SECS, Some(NOW_SECS + 20));
+            assert_eq!(store_now(NOW_SECS).unwrap(), clock(NOW_SECS + 3));
+            assert_internal(link_store_now(NOW_SECS, Some(NOW_SECS)));
+        }
+
+        // The answer's own date again
+        assert_eq!(forced_store_date(), None);
+        assert_eq!(
+            link_store_now(NOW_SECS, Some(NOW_SECS + 20)).unwrap(),
+            clock(NOW_SECS + 20)
+        );
+    }
+
+    /// The download link's steps that live in this file, in the order of
+    /// contract 10.1: the budgets, the store clock, the charge, the direct
+    /// count. The route's own order is tested where the route lives.
+    async fn link_steps(
+        db: &Database,
+        blob_id: &str,
+        store_date: Option<i64>,
+        length: u64,
+    ) -> Result<SystemTime> {
+        let open = limits(1_000_000, 1_000_000, 1_000_000);
+        let blob = db.fetch_e2ee_blob(blob_id).await?;
+        let now = at(NOW_SECS);
+        check_dm_chunked_budgets(db, &blob, BOB, &device(1), length, now, &open).await?;
+        let signed_at = link_store_now(NOW_SECS, store_date)?;
+        charge_dm_chunked(db, &blob, BOB, &device(1), length, now, &open).await?;
+        count_direct(db, length, NOW_SECS, 1_000_000).await;
+
+        Ok(signed_at)
+    }
+
+    /// Gate 12: a store clock more than 30 s from this one, or a store
+    /// answer without a `Date`, is a 500 that charged nothing
+    #[tokio::test]
+    async fn link_clock_skew_500_uncharged() {
+        with_db(true, |db| async move {
+            let blob = chunked_blob(&[(BOB, 1)], None);
+            db.insert_e2ee_blob(&blob).await.unwrap();
+            // (this device's served, the sender's day, the direct day)
+            let charged = || {
+                let (db, id) = (db.clone(), blob.id.clone());
+                async move {
+                    let row = db.fetch_e2ee_blob(&id).await.unwrap();
+                    (
+                        row.served_by(BOB, &device(1)).unwrap(),
+                        sender(&db, ALICE).await,
+                        direct(&db, DAY).await,
+                    )
+                }
+            };
+
+            for store_date in [Some(NOW_SECS + 31), Some(NOW_SECS - 31), Some(0), None] {
+                assert_internal(link_steps(&db, &blob.id, store_date, 400).await);
+                assert_eq!(charged().await, (0, 0, 0), "{store_date:?}");
+            }
+
+            // Within 30 s the link is charged, and signed at the store's time
+            for (store_date, total) in [
+                (NOW_SECS + 30, 400_i64),
+                (NOW_SECS - 30, 800),
+                (NOW_SECS, 1_200),
+            ] {
+                let signed_at = link_steps(&db, &blob.id, Some(store_date), 400)
+                    .await
+                    .unwrap();
+                assert_eq!(signed_at, clock(store_date));
+                assert_eq!(charged().await, (total, total.min(1_000), total));
+            }
+
+            // Each link is judged by its own answer, not by the last good one
+            assert_internal(link_steps(&db, &blob.id, Some(NOW_SECS + 31), 400).await);
+            assert_eq!(charged().await, (1_200, 1_000, 1_200));
+            assert_eq!(recipient(&db, BOB).await, 200);
+            assert_no_fleet_counter(&db, DAY).await;
         })
         .await;
     }

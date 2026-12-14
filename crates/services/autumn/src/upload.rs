@@ -13,6 +13,7 @@
 //! with DIFFERENT bytes is AES-GCM nonce reuse and is rejected by content
 //! hash, never overwritten.
 
+use std::collections::HashSet;
 use std::io::Write;
 
 use axum::{
@@ -160,6 +161,95 @@ pub(crate) async fn assemble_once(session: &UploadSession) -> Result<()> {
         .await?;
     }
     Ok(())
+}
+
+/// What the store's part listing says about a session's recorded parts
+#[allow(dead_code)] // 3b: lane R removes
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ListingVerdict {
+    /// A whole listing, and it is exactly the recorded parts
+    Match,
+    /// A whole listing that is not the recorded parts
+    Mismatch,
+    /// No listing: the store failed, or knows no such upload
+    Unavailable,
+}
+
+/// Compare a raw-kind session's recorded parts with what the store holds
+/// for its multipart upload. `Match` needs a whole listing with as many
+/// parts as the record and, part by part, the recorded size and ETag (both
+/// sides through `normalize_etag`). The caller has checked that the part
+/// set is complete, and calls this while the session is still `Pending`.
+///
+/// A store failure and an upload the store does not know are both
+/// `Unavailable`: the caller reads the session again to tell an abort or a
+/// winning complete from a fault. The only error is a plaintext session,
+/// whose records hold plaintext sizes over sealed parts.
+#[allow(dead_code)] // 3b: lane R removes
+pub(crate) async fn compare_listing(session: &UploadSession) -> Result<ListingVerdict> {
+    if session.kind == UploadSessionKind::Attachment {
+        return Err(create_error!(InternalError));
+    }
+
+    #[cfg(test)]
+    if let Some(verdict) = tests::listing_fault() {
+        return Ok(verdict);
+    }
+
+    let listed = revolt_files::list_all_parts_in_s3(
+        &session.bucket_id,
+        &session.path,
+        &session.s3_upload_id,
+    )
+    .await;
+    match listed {
+        Ok(revolt_files::ListedParts::Parts(parts)) => Ok(listing_verdict(session, &parts)),
+        // A store error was reported where it was raised
+        Ok(revolt_files::ListedParts::NoSuchUpload) | Err(_) => Ok(ListingVerdict::Unavailable),
+    }
+}
+
+/// A whole listing against the recorded parts
+#[allow(dead_code)] // 3b: lane R removes
+fn listing_verdict(session: &UploadSession, listed: &[revolt_files::S3Part]) -> ListingVerdict {
+    if listed.len() != session.parts.len() {
+        return ListingVerdict::Mismatch;
+    }
+
+    let mut seen = HashSet::with_capacity(listed.len());
+    for part in listed {
+        let Some(record) = session
+            .parts
+            .get(&UploadSession::part_key(part.part_number))
+        else {
+            return ListingVerdict::Mismatch;
+        };
+        let listed_once = seen.insert(part.part_number);
+        let same_size = part.size == record.size;
+        let listed_etag = revolt_files::normalize_etag(&part.raw_e_tag);
+        let same_etag = listed_etag == revolt_files::normalize_etag(&record.etag);
+        if !(listed_once && same_size && same_etag) {
+            return ListingVerdict::Mismatch;
+        }
+    }
+
+    ListingVerdict::Match
+}
+
+/// Size of the object at a session's path, `None` if there is none. Read
+/// after `assemble_once`, on every entry, against the declared total.
+#[allow(dead_code)] // 3b: lane R removes
+pub(crate) async fn stored_size(session: &UploadSession) -> Result<Option<u64>> {
+    #[cfg(test)]
+    if let Some(size) = tests::size_fault() {
+        return Ok(size);
+    }
+
+    Ok(
+        revolt_files::head_object_in_s3(&session.bucket_id, &session.path)
+            .await?
+            .map(|head| head.size),
+    )
 }
 
 /// Begin a chunked upload
@@ -344,6 +434,41 @@ async fn aborted_underneath(db: &Database, id: &str) -> bool {
     }
 }
 
+/// MD5 of a part body as lowercase hex: the form the session ops take, and
+/// what the store lists as the part's ETag
+fn md5_hex(body: &[u8]) -> String {
+    format!("{:02x}", md5::Md5::digest(body))
+}
+
+/// The answer to a raw PUT whose claim or record was refused, from the
+/// session as it is now. Gone or aborted is the abort's 404. While it is
+/// `Pending`, the recorded-part rule: the same SHA-256 is success and
+/// anything else a 409, a part held by a live claim or by an intent that
+/// declared other hashes included. Any other state is a 409.
+///
+/// A recorded SHA-256 is what the PUT hashed, or what a direct commit's
+/// client declared; either way it speaks for the uploader's own part only.
+async fn refused_raw_answer(db: &Database, id: &str, part_key: &str, sha256: &str) -> Result<()> {
+    let session = match db.fetch_upload_session(id).await {
+        Ok(session) => session,
+        Err(error) if matches!(error.error_type, ErrorType::NotFound) => {
+            return Err(create_error!(NotFound));
+        }
+        Err(_) => return Err(create_error!(UploadSessionConflict)),
+    };
+
+    match session.state {
+        UploadSessionState::Pending => {}
+        UploadSessionState::Aborted => return Err(create_error!(NotFound)),
+        _ => return Err(create_error!(UploadSessionConflict)),
+    }
+
+    match session.parts.get(part_key) {
+        Some(recorded) if recorded.sha256 == sha256 => Ok(()),
+        _ => Err(create_error!(UploadSessionConflict)),
+    }
+}
+
 /// The part mechanics both stores share: the size rule, the hash rule for
 /// a recorded part, the per-index claim, then the store and the record
 async fn put_part(
@@ -379,6 +504,12 @@ async fn put_part(
         };
     }
 
+    // A raw kind claims and records under the body's hashes: both are
+    // refused while the part holds an intent that declared other ones. The
+    // plaintext kind passes none; its sessions never hold an intent.
+    let md5 = (store == PartStore::Raw).then(|| md5_hex(body));
+    let hashes = md5.as_deref().map(|md5| (md5, sha256.as_str()));
+
     // Politeness lock: one in-flight PUT per index. A stale claim (crashed
     // PUT) is stealable after the TTL.
     let now = Timestamp::now_utc();
@@ -388,12 +519,13 @@ async fn put_part(
             &part_key,
             now,
             now - Duration::minutes(UPLOAD_PART_CLAIM_TTL_MINUTES),
+            hashes,
         )
         .await?;
     let Some(claimed) = claimed else {
         // An E2EE client reads 404 as "start over", 409 as "retry"
-        if store == PartStore::Raw && aborted_underneath(db, &session.id).await {
-            return Err(create_error!(NotFound));
+        if store == PartStore::Raw {
+            return refused_raw_answer(db, &session.id, &part_key, &sha256).await;
         }
         return Err(create_error!(UploadSessionConflict));
     };
@@ -410,6 +542,9 @@ async fn put_part(
         };
     }
 
+    #[cfg(test)]
+    tests::after_claim().await;
+
     let result = match store {
         PartStore::Sealed => {
             let keyring = revolt_files::FileKeyring::global().await;
@@ -423,34 +558,54 @@ async fn put_part(
                 &keyring,
             )
             .await
+            .map(|()| true)
         }
-        PartStore::Raw => store_raw(db, &claimed, part_number, &part_key, &sha256, body).await,
+        PartStore::Raw => match hashes {
+            Some((md5, sha256)) => {
+                store_raw(db, &claimed, part_number, &part_key, md5, sha256, body).await
+            }
+            // Never a raw record without the body's hashes
+            None => Err(create_error!(InternalError)),
+        },
     };
 
-    if let Err(error) = result {
-        // Best-effort: a leaked claim ages out via the TTL anyway
-        let _ = db.release_upload_part_claim(&claimed.id, &part_key).await;
-
-        // An abort that raced this PUT dropped the multipart upload, so the
-        // store answered NoSuchUpload (contract §7): that is the abort's 404
-        if store == PartStore::Raw && aborted_underneath(db, &claimed.id).await {
-            return Err(create_error!(NotFound));
+    match result {
+        Ok(true) => Ok(()),
+        Ok(false) => {
+            // A raw record refused, possibly with the session still
+            // `Pending` (recorded meanwhile, or an intent with other
+            // hashes). The claim goes either way: left behind it would
+            // block the complete compare-and-set for good.
+            let _released = db.release_upload_part_claim(&claimed.id, &part_key).await;
+            refused_raw_answer(db, &claimed.id, &part_key, &sha256).await
         }
-        return Err(error);
-    }
+        Err(error) => {
+            // Best-effort: a leaked claim ages out via the TTL anyway
+            let _ = db.release_upload_part_claim(&claimed.id, &part_key).await;
 
-    Ok(())
+            // An abort that raced this PUT dropped the multipart upload, so the
+            // store answered NoSuchUpload (contract §7): that is the abort's 404
+            if store == PartStore::Raw && aborted_underneath(db, &claimed.id).await {
+                return Err(create_error!(NotFound));
+            }
+            Err(error)
+        }
+    }
 }
 
-/// Store one claimed raw part and record it
+/// Store one claimed raw part and record it under the body's hashes.
+/// `false` when the record was refused: the session left `Pending`, the
+/// part was recorded meanwhile, or it now holds an intent that declared
+/// other hashes. The caller releases the claim and reads the session again.
 async fn store_raw(
     db: &Database,
     session: &UploadSession,
     part_number: i32,
     part_key: &str,
+    md5: &str,
     sha256: &str,
     body: &Bytes,
-) -> Result<()> {
+) -> Result<bool> {
     let etag = revolt_files::upload_part_to_s3(
         &session.bucket_id,
         &session.path,
@@ -460,25 +615,18 @@ async fn store_raw(
     )
     .await?;
 
-    let recorded = db
-        .record_upload_part(
-            &session.id,
-            part_key,
-            &UploadPartRecord {
-                size: body.len() as i64,
-                etag,
-                sha256: sha256.to_owned(),
-            },
-            None,
-        )
-        .await?;
-
-    // The session left `Pending` while we were writing to S3
-    if !recorded {
-        return Err(create_error!(UploadSessionConflict));
-    }
-
-    Ok(())
+    db.record_upload_part(
+        &session.id,
+        part_key,
+        &UploadPartRecord {
+            size: body.len() as i64,
+            etag,
+            sha256: sha256.to_owned(),
+        },
+        None,
+        Some((md5, sha256)),
+    )
+    .await
 }
 
 /// Encrypt, store to S3 and record one claimed part
@@ -518,6 +666,8 @@ async fn store_part(
                 sha256: sha256.to_owned(),
             },
             head_b64.as_deref(),
+            // Plaintext: the filter and update from before intents existed
+            None,
         )
         .await?;
 
@@ -852,10 +1002,119 @@ pub async fn abort_upload(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use axum::extract::{Path, State};
     use revolt_database::{Database, UploadSession};
+
+    use std::cell::{Cell, RefCell};
+
+    thread_local! {
+        /// What `compare_listing` answers on this thread instead of asking
+        /// the store. A tokio test serves and calls on one thread, so it
+        /// never reaches another test.
+        static LISTING_FAULT: Cell<Option<ListingVerdict>> = Cell::new(None);
+        /// What `stored_size` answers on this thread instead of asking the
+        /// store
+        static SIZE_FAULT: Cell<Option<Option<u64>>> = Cell::new(None);
+        /// How many times `compare_listing` reached its listing on this
+        /// thread, forced answers included
+        static LISTINGS: Cell<usize> = Cell::new(0);
+        /// Where the next PUT on this thread stops between its claim and
+        /// its store write: it sends on the first half, then waits for the
+        /// second
+        static AFTER_CLAIM: RefCell<Option<ClaimGate>> = RefCell::new(None);
+    }
+
+    type ClaimGate = (
+        tokio::sync::oneshot::Sender<()>,
+        tokio::sync::oneshot::Receiver<()>,
+    );
+
+    /// A store answer to force on this thread
+    #[derive(Clone, Copy, Debug)]
+    pub(crate) enum StoreFault {
+        /// `compare_listing` answers `Unavailable`
+        Unavailable,
+        /// `compare_listing` answers `Mismatch`
+        Mismatch,
+        /// `stored_size` answers this; `None` is no object at the path
+        Size(Option<u64>),
+    }
+
+    /// Puts the real store answer back when dropped
+    #[must_use]
+    pub(crate) struct StoreFaultGuard {
+        listing: bool,
+    }
+
+    impl Drop for StoreFaultGuard {
+        fn drop(&mut self) {
+            if self.listing {
+                LISTING_FAULT.with(|slot| slot.set(None));
+            } else {
+                SIZE_FAULT.with(|slot| slot.set(None));
+            }
+        }
+    }
+
+    /// Force `fault` on this thread until the guard is dropped. A listing
+    /// fault and a size fault can be held together.
+    pub(crate) fn store_fault(fault: StoreFault) -> StoreFaultGuard {
+        match fault {
+            StoreFault::Unavailable => {
+                LISTING_FAULT.with(|slot| slot.set(Some(ListingVerdict::Unavailable)));
+                StoreFaultGuard { listing: true }
+            }
+            StoreFault::Mismatch => {
+                LISTING_FAULT.with(|slot| slot.set(Some(ListingVerdict::Mismatch)));
+                StoreFaultGuard { listing: true }
+            }
+            StoreFault::Size(size) => {
+                SIZE_FAULT.with(|slot| slot.set(Some(size)));
+                StoreFaultGuard { listing: false }
+            }
+        }
+    }
+
+    /// How many listings `compare_listing` has made on this thread
+    pub(crate) fn listings() -> usize {
+        LISTINGS.with(Cell::get)
+    }
+
+    /// Called by `compare_listing` (`#[cfg(test)]` only); counts the call
+    pub(super) fn listing_fault() -> Option<ListingVerdict> {
+        LISTINGS.with(|count| count.set(count.get() + 1));
+        LISTING_FAULT.with(Cell::get)
+    }
+
+    /// Called by `stored_size` (`#[cfg(test)]` only)
+    pub(super) fn size_fault() -> Option<Option<u64>> {
+        SIZE_FAULT.with(Cell::get)
+    }
+
+    /// Stop the next PUT on this thread between its claim and its store
+    /// write. The first half resolves when the PUT is there; sending on the
+    /// second lets it go on.
+    pub(crate) fn gate_after_claim() -> (
+        tokio::sync::oneshot::Receiver<()>,
+        tokio::sync::oneshot::Sender<()>,
+    ) {
+        let (reached, at_claim) = tokio::sync::oneshot::channel();
+        let (resume, resumed) = tokio::sync::oneshot::channel();
+        AFTER_CLAIM.with(|slot| *slot.borrow_mut() = Some((reached, resumed)));
+        (at_claim, resume)
+    }
+
+    /// Called by `put_part` right after its claim (`#[cfg(test)]` only).
+    /// Fires once per staged gate.
+    pub(super) async fn after_claim() {
+        let gate = AFTER_CLAIM.with(|slot| slot.borrow_mut().take());
+        if let Some((reached, resume)) = gate {
+            let _ = reached.send(());
+            let _ = resume.await;
+        }
+    }
 
     /// All tests share one scratch bucket so the cached global config (first
     /// loader wins) is consistent; objects are small and the bucket is not
@@ -1645,5 +1904,830 @@ mod tests {
 
         // Best-effort tidy-up of the scratch bucket
         let _ = revolt_files::delete_from_s3(&hash.bucket_id, &hash.path).await;
+    }
+
+    // -----------------------------------------------------------------------
+    // Phase 4 slice 3b: raw parts under intents, the listing compare, the
+    // size read
+    // -----------------------------------------------------------------------
+
+    use crate::e2ee::tests::with_db;
+
+    const RAW_BUCKET: &str = "autumn-upload-tests";
+
+    /// A DM session row of `total` bytes in `chunk`-byte parts. Nothing is
+    /// in the store and nothing is inserted.
+    fn raw_row(total: i64, chunk: i64) -> UploadSession {
+        UploadSession::new_e2ee(
+            ulid::Ulid::new().to_string(),
+            UploadSessionKind::E2ee {
+                sender_device_id: "00000000000000000000000000000001".to_string(),
+                recipients: Vec::new(),
+            },
+            total,
+            chunk,
+            RAW_BUCKET.to_string(),
+            Duration::hours(48),
+        )
+    }
+
+    /// `raw_row` inserted, over a live multipart upload in the scratch
+    /// bucket. The parts are far below the store's minimum, which only an
+    /// assembly of more than one part would meet.
+    async fn raw_session(db: &Database, total: i64, chunk: i64) -> UploadSession {
+        ensure_bucket().await;
+        let mut session = raw_row(total, chunk);
+        session.s3_upload_id =
+            revolt_files::create_multipart_in_s3(&session.bucket_id, &session.path)
+                .await
+                .unwrap();
+        db.insert_upload_session(&session).await.unwrap();
+        session
+    }
+
+    async fn stored_session(db: &Database, id: &str) -> UploadSession {
+        db.fetch_upload_session(id).await.unwrap()
+    }
+
+    /// The proxied raw PUT as a route makes it: on the session as stored
+    async fn put_raw(db: &Database, id: &str, part_number: i32, bytes: &[u8]) -> Result<()> {
+        let session = stored_session(db, id).await;
+        store_raw_part(db, &session, part_number, &Bytes::copy_from_slice(bytes)).await
+    }
+
+    /// `put_raw` of part 1 that drops a gate it never reached, so a test
+    /// waiting on the gate fails instead of hanging
+    async fn gated_put(db: &Database, id: &str, bytes: &[u8]) -> Result<()> {
+        let answer = put_raw(db, id, 1, bytes).await;
+        AFTER_CLAIM.with(|slot| slot.borrow_mut().take());
+        answer
+    }
+
+    /// The cutoff a route passes: a claim younger than the TTL is live
+    fn live_cutoff() -> Timestamp {
+        Timestamp::now_utc() - Duration::minutes(UPLOAD_PART_CLAIM_TTL_MINUTES)
+    }
+
+    /// A cutoff every claim is older than, as once its TTL has run out
+    fn stale_cutoff() -> Timestamp {
+        Timestamp::now_utc() + Duration::hours(1)
+    }
+
+    /// Declare the hashes of `bytes` for a part, as its part link does
+    async fn declare(
+        db: &Database,
+        id: &str,
+        part_number: i32,
+        bytes: &[u8],
+        claim_cutoff: Timestamp,
+    ) -> Option<UploadSession> {
+        db.write_upload_part_intent(
+            id,
+            part_number,
+            &md5_hex(bytes),
+            &sha256_hex(bytes),
+            Timestamp::now_utc(),
+            claim_cutoff,
+        )
+        .await
+        .unwrap()
+    }
+
+    #[track_caller]
+    fn raw_error(result: Result<()>) -> ErrorType {
+        match result {
+            Ok(()) => panic!("expected an error, got success"),
+            Err(error) => error.error_type,
+        }
+    }
+
+    async fn stored_part(session: &UploadSession, part_number: i32) -> revolt_files::ListedPart {
+        revolt_files::list_part_in_s3(
+            &session.bucket_id,
+            &session.path,
+            &session.s3_upload_id,
+            part_number,
+        )
+        .await
+        .unwrap()
+    }
+
+    /// Best-effort tidy-up of the scratch bucket
+    async fn drop_upload(session: &UploadSession) {
+        let _ = revolt_files::abort_multipart_in_s3(
+            &session.bucket_id,
+            &session.path,
+            &session.s3_upload_id,
+        )
+        .await;
+    }
+
+    #[test]
+    fn md5_hex_is_lowercase_hex_of_the_digest() {
+        assert_eq!(md5_hex(b""), "d41d8cd98f00b204e9800998ecf8427e");
+        assert_eq!(md5_hex(b"abc"), "900150983cd24fb0d6963f7d28e17f72");
+    }
+
+    /// The proxied PUT of a raw kind carries the body's MD5 and SHA-256 to
+    /// the claim and to the record. Under an intent that declared other
+    /// hashes the claim is refused before anything reaches the store, and a
+    /// record whose claim predates the intent is refused too. The declared
+    /// bytes go through and end the intent.
+    #[tokio::test]
+    async fn proxied_put_respects_intent_hash() {
+        with_db(true, |db| async move {
+            let session = raw_session(&db, 100, 40).await;
+            let declared = pseudo_random(40, 51);
+            let other = pseudo_random(40, 52);
+
+            assert!(declare(&db, &session.id, 1, &declared, live_cutoff())
+                .await
+                .is_some());
+
+            // Other bytes: a 409 from the claim, and no store write
+            assert!(matches!(
+                raw_error(put_raw(&db, &session.id, 1, &other).await),
+                ErrorType::UploadSessionConflict
+            ));
+            assert_eq!(
+                stored_part(&session, 1).await,
+                revolt_files::ListedPart::Absent
+            );
+            let held = stored_session(&db, &session.id).await;
+            assert!(held.parts.is_empty());
+            assert!(held.in_flight.is_empty());
+            assert_eq!(held.intents["1"].md5, md5_hex(&declared));
+
+            // The record of such a PUT, had its claim come first
+            let recorded = store_raw(
+                &db,
+                &held,
+                1,
+                "1",
+                &md5_hex(&other),
+                &sha256_hex(&other),
+                &Bytes::from(other.clone()),
+            )
+            .await
+            .unwrap();
+            assert!(!recorded, "a record under other hashes must be refused");
+            let held = stored_session(&db, &session.id).await;
+            assert!(held.parts.is_empty());
+            assert_eq!(held.intents["1"].sha256, sha256_hex(&declared));
+
+            // The declared bytes are stored and recorded; the intent is gone
+            put_raw(&db, &session.id, 1, &declared).await.unwrap();
+            let done = stored_session(&db, &session.id).await;
+            assert_eq!(done.parts["1"].sha256, sha256_hex(&declared));
+            assert_eq!(done.parts["1"].size, 40);
+            assert!(done.intents.is_empty());
+            assert!(done.in_flight.is_empty());
+
+            // The MD5 the claim and the record carried is the store's ETag
+            let revolt_files::ListedPart::Found(part) = stored_part(&session, 1).await else {
+                panic!("part 1 is stored");
+            };
+            assert_eq!(part.e_tag, md5_hex(&declared));
+            assert_eq!(
+                revolt_files::normalize_etag(&done.parts["1"].etag),
+                md5_hex(&declared)
+            );
+
+            // A part without an intent takes any bytes, as before
+            put_raw(&db, &session.id, 2, &other).await.unwrap();
+            assert!(stored_session(&db, &session.id)
+                .await
+                .parts
+                .contains_key("2"));
+
+            drop_upload(&session).await;
+        })
+        .await;
+    }
+
+    /// The proxied record of a part removes its intent, which frees one of
+    /// the four places a fifth part was refused for
+    #[tokio::test]
+    async fn proxied_record_clears_intent_and_frees_cap() {
+        with_db(true, |db| async move {
+            let session = raw_session(&db, 400, 40).await;
+            let bodies: Vec<Vec<u8>> = (0..5u64).map(|n| pseudo_random(40, 61 + n)).collect();
+
+            for (index, body) in bodies.iter().take(4).enumerate() {
+                assert!(
+                    declare(&db, &session.id, index as i32 + 1, body, live_cutoff())
+                        .await
+                        .is_some()
+                );
+            }
+            assert!(
+                declare(&db, &session.id, 5, &bodies[4], live_cutoff())
+                    .await
+                    .is_none(),
+                "four parts hold an intent: the fifth is refused"
+            );
+
+            put_raw(&db, &session.id, 2, &bodies[1]).await.unwrap();
+            let after = stored_session(&db, &session.id).await;
+            assert!(after.parts.contains_key("2"));
+            assert!(!after.intents.contains_key("2"));
+            assert_eq!(after.open_intents(), vec![1, 3, 4]);
+
+            assert!(declare(&db, &session.id, 5, &bodies[4], live_cutoff())
+                .await
+                .is_some());
+
+            drop_upload(&session).await;
+        })
+        .await;
+    }
+
+    /// The plaintext part route passes no hashes: its claim and its record
+    /// do not read an intent and do not remove one, and its record has no
+    /// "not yet recorded" condition. No route writes an intent on a
+    /// plaintext session; one is planted here to show nothing reads it.
+    #[tokio::test]
+    async fn plaintext_part_path_unchanged() {
+        with_db(true, |db| async move {
+            ensure_bucket().await;
+            let user = test_user();
+            let tail = pseudo_random(1000, 71);
+            let keyring = revolt_files::FileKeyring::global().await;
+
+            let mut session = UploadSession::new(
+                user.id.clone(),
+                "attachments".into(),
+                "plain.bin".into(),
+                "application/octet-stream".into(),
+                revolt_files::CHUNK_SIZE as i64 + 1000,
+                revolt_files::CHUNK_SIZE as i64,
+                RAW_BUCKET.into(),
+                String::new(),
+                BASE64_STANDARD.encode(revolt_files::SegmentedStreamCipher::generate_prefix()),
+            );
+            session.key_id = keyring.primary_id().map(str::to_string);
+            session.intents.insert(
+                UploadSession::part_key(2),
+                revolt_database::UploadPartIntent {
+                    md5: "0".repeat(32),
+                    sha256: "0".repeat(64),
+                    // A whole millisecond, which both drivers store exactly
+                    issued_at: Timestamp::UNIX_EPOCH + Duration::days(20_000),
+                },
+            );
+            session.s3_upload_id =
+                revolt_files::create_multipart_in_s3(&session.bucket_id, &session.path)
+                    .await
+                    .unwrap();
+            db.insert_upload_session(&session).await.unwrap();
+
+            // The tail part alone: sealing a whole chunk proves nothing more
+            upload_part(
+                State(db.clone()),
+                user.clone(),
+                Path((Tag::attachments, session.id.clone(), 2)),
+                Bytes::from(tail.clone()),
+            )
+            .await
+            .unwrap();
+
+            let stored = stored_session(&db, &session.id).await;
+            assert_eq!(stored.parts["2"].sha256, sha256_hex(&tail));
+            assert_eq!(stored.parts["2"].size, 1000);
+            assert!(stored.in_flight.is_empty());
+            assert_eq!(stored.intents, session.intents);
+
+            // The hash rule for a recorded part is the one it was
+            upload_part(
+                State(db.clone()),
+                user.clone(),
+                Path((Tag::attachments, session.id.clone(), 2)),
+                Bytes::from(tail.clone()),
+            )
+            .await
+            .unwrap();
+            let mut divergent = tail.clone();
+            divergent[0] ^= 1;
+            assert!(matches!(
+                raw_error(
+                    upload_part(
+                        State(db.clone()),
+                        user.clone(),
+                        Path((Tag::attachments, session.id.clone(), 2)),
+                        Bytes::from(divergent),
+                    )
+                    .await
+                ),
+                ErrorType::UploadSessionConflict
+            ));
+
+            // The plaintext record writes over a recorded part (same bytes
+            // here): the raw kinds' "unrecorded" condition is not on it
+            store_part(
+                &db,
+                &stored,
+                2,
+                "2",
+                &sha256_hex(&tail),
+                &Bytes::from(tail.clone()),
+                &keyring,
+            )
+            .await
+            .unwrap();
+            let again = stored_session(&db, &session.id).await;
+            assert_eq!(again.parts["2"].sha256, sha256_hex(&tail));
+            assert_eq!(again.intents, session.intents);
+
+            drop_upload(&session).await;
+        })
+        .await;
+    }
+
+    /// While a proxied PUT holds its claim, no hashes can be declared for
+    /// that part: not other ones, not its own. The PUT then records.
+    #[tokio::test]
+    async fn proxied_put_in_flight_blocks_other_hash_link() {
+        with_db(true, |db| async move {
+            let session = raw_session(&db, 100, 40).await;
+            let body = pseudo_random(40, 81);
+            let other = pseudo_random(40, 82);
+
+            let (reached, resume) = gate_after_claim();
+            let (answer, ()) = tokio::join!(gated_put(&db, &session.id, &body), async {
+                reached.await.expect("the PUT reached its claim");
+
+                for declared in [&other, &body] {
+                    assert!(declare(&db, &session.id, 1, declared, live_cutoff())
+                        .await
+                        .is_none());
+                }
+                let held = stored_session(&db, &session.id).await;
+                assert!(held.intents.is_empty());
+                assert!(held.in_flight.contains_key("1"));
+
+                // Another part is not held by that claim
+                assert!(declare(&db, &session.id, 2, &other, live_cutoff())
+                    .await
+                    .is_some());
+
+                resume.send(()).unwrap();
+            });
+            answer.unwrap();
+
+            let done = stored_session(&db, &session.id).await;
+            assert_eq!(done.parts["1"].sha256, sha256_hex(&body));
+            assert!(done.in_flight.is_empty());
+            assert_eq!(done.open_intents(), vec![2]);
+
+            drop_upload(&session).await;
+        })
+        .await;
+    }
+
+    /// A raw record refused while the session is still `Pending` (its claim
+    /// went stale and the part took an intent with other hashes) answers
+    /// 409 and leaves no claim behind: one would block complete for good.
+    #[tokio::test]
+    async fn refused_raw_record_releases_claim() {
+        with_db(true, |db| async move {
+            let session = raw_session(&db, 100, 40).await;
+            let body = pseudo_random(40, 83);
+            let other = pseudo_random(40, 84);
+
+            let (reached, resume) = gate_after_claim();
+            let (answer, ()) = tokio::join!(gated_put(&db, &session.id, &body), async {
+                reached.await.expect("the PUT reached its claim");
+                assert!(declare(&db, &session.id, 1, &other, stale_cutoff())
+                    .await
+                    .is_some());
+                resume.send(()).unwrap();
+            });
+            assert!(matches!(
+                raw_error(answer),
+                ErrorType::UploadSessionConflict
+            ));
+
+            let after = stored_session(&db, &session.id).await;
+            assert_eq!(after.state, UploadSessionState::Pending);
+            assert!(after.parts.is_empty());
+            assert!(
+                after.in_flight.is_empty(),
+                "a refused record must release its claim"
+            );
+            assert_eq!(after.intents["1"].md5, md5_hex(&other));
+
+            // The declared bytes still go through afterwards
+            put_raw(&db, &session.id, 1, &other).await.unwrap();
+
+            drop_upload(&session).await;
+        })
+        .await;
+    }
+
+    /// A raw record refused because the part was recorded underneath the
+    /// PUT answers by that record: the same SHA-256 is success, another a
+    /// 409, and the record is not written over. A session aborted
+    /// underneath is the abort's 404.
+    #[tokio::test]
+    async fn refused_raw_record_answers_by_recorded_part() {
+        with_db(true, |db| async move {
+            let body = pseudo_random(40, 85);
+            let other = pseudo_random(40, 86);
+
+            // (what is committed underneath, the PUT's answer)
+            for (committed, same) in [(&body, true), (&other, false)] {
+                let session = raw_session(&db, 100, 40).await;
+                let (reached, resume) = gate_after_claim();
+                let (answer, ()) = tokio::join!(gated_put(&db, &session.id, &body), async {
+                    reached.await.expect("the PUT reached its claim");
+                    assert!(declare(&db, &session.id, 1, committed, stale_cutoff())
+                        .await
+                        .is_some());
+                    assert!(db
+                        .commit_upload_part(
+                            &session.id,
+                            1,
+                            &md5_hex(committed),
+                            &sha256_hex(committed),
+                            &UploadPartRecord {
+                                size: 40,
+                                etag: "committed".to_string(),
+                                sha256: sha256_hex(committed),
+                            },
+                        )
+                        .await
+                        .unwrap());
+                    resume.send(()).unwrap();
+                });
+                if same {
+                    answer.unwrap();
+                } else {
+                    assert!(matches!(
+                        raw_error(answer),
+                        ErrorType::UploadSessionConflict
+                    ));
+                }
+
+                let after = stored_session(&db, &session.id).await;
+                assert_eq!(after.parts["1"].etag, "committed");
+                assert_eq!(after.parts["1"].sha256, sha256_hex(committed));
+                assert!(after.in_flight.is_empty());
+                assert!(after.intents.is_empty());
+                drop_upload(&session).await;
+            }
+
+            let session = raw_session(&db, 100, 40).await;
+            let (reached, resume) = gate_after_claim();
+            let (answer, ()) = tokio::join!(gated_put(&db, &session.id, &body), async {
+                reached.await.expect("the PUT reached its claim");
+                assert!(db.set_upload_session_aborted(&session.id).await.unwrap());
+                resume.send(()).unwrap();
+            });
+            assert!(matches!(raw_error(answer), ErrorType::NotFound));
+            assert!(stored_session(&db, &session.id).await.parts.is_empty());
+            drop_upload(&session).await;
+        })
+        .await;
+    }
+
+    /// A raw PUT whose claim is refused reads the session again: a part
+    /// recorded meanwhile answers by its SHA-256, a live claim on an
+    /// unrecorded part is the 409 it was, and a session that left `Pending`
+    /// answers as it did (404 aborted, 409 otherwise).
+    #[tokio::test]
+    async fn refused_raw_claim_answers_by_recorded_part() {
+        with_db(true, |db| async move {
+            // The row as a PUT read it before anything below happened
+            let session = raw_session(&db, 100, 40).await;
+            let body = pseudo_random(40, 91);
+            let other = pseudo_random(40, 92);
+
+            put_raw(&db, &session.id, 1, &body).await.unwrap();
+            // A second PUT of the recorded part, in flight
+            for part_key in ["1", "2"] {
+                assert!(db
+                    .try_claim_upload_part(
+                        &session.id,
+                        part_key,
+                        Timestamp::now_utc(),
+                        live_cutoff(),
+                        None,
+                    )
+                    .await
+                    .unwrap()
+                    .is_some());
+            }
+
+            store_raw_part(&db, &session, 1, &Bytes::from(body.clone()))
+                .await
+                .unwrap();
+            assert!(matches!(
+                raw_error(store_raw_part(&db, &session, 1, &Bytes::from(other.clone())).await),
+                ErrorType::UploadSessionConflict
+            ));
+            assert!(matches!(
+                raw_error(store_raw_part(&db, &session, 2, &Bytes::from(body.clone())).await),
+                ErrorType::UploadSessionConflict
+            ));
+            assert_eq!(
+                stored_part(&session, 2).await,
+                revolt_files::ListedPart::Absent
+            );
+
+            // Aborted underneath: the abort's 404, recorded part or not
+            assert!(db.set_upload_session_aborted(&session.id).await.unwrap());
+            for part_number in [1, 2] {
+                assert!(matches!(
+                    raw_error(
+                        store_raw_part(&db, &session, part_number, &Bytes::from(body.clone()))
+                            .await
+                    ),
+                    ErrorType::NotFound
+                ));
+            }
+            drop_upload(&session).await;
+
+            // Completing underneath: a 409
+            let session = raw_session(&db, 100, 40).await;
+            assert!(db
+                .begin_upload_session_complete(&session.id, &session.id)
+                .await
+                .unwrap()
+                .is_some());
+            assert!(matches!(
+                raw_error(store_raw_part(&db, &session, 1, &Bytes::from(body.clone())).await),
+                ErrorType::UploadSessionConflict
+            ));
+            drop_upload(&session).await;
+        })
+        .await;
+    }
+
+    fn listed(part_number: i32, size: i64, raw_e_tag: &str) -> revolt_files::S3Part {
+        revolt_files::S3Part {
+            part_number,
+            size,
+            e_tag: revolt_files::normalize_etag(raw_e_tag).to_owned(),
+            raw_e_tag: raw_e_tag.to_owned(),
+        }
+    }
+
+    /// The verdict over a listing, with no store: count, part numbers,
+    /// sizes and ETags all have to be the record's; quotes do not count
+    #[test]
+    fn listing_verdict_needs_every_part_to_be_the_record() {
+        let mut session = raw_row(100, 40);
+        for (part_number, size, etag) in [(1, 40, "\"aa\""), (2, 40, "bb"), (3, 20, "\"cc\"")] {
+            session.parts.insert(
+                UploadSession::part_key(part_number),
+                UploadPartRecord {
+                    size,
+                    etag: etag.to_string(),
+                    sha256: String::new(),
+                },
+            );
+        }
+
+        let whole = vec![listed(1, 40, "aa"), listed(2, 40, "\"bb\""), listed(3, 20, "\"cc\"")];
+        assert_eq!(listing_verdict(&session, &whole), ListingVerdict::Match);
+
+        let cases: Vec<(&str, Vec<revolt_files::S3Part>)> = vec![
+            ("nothing listed", vec![]),
+            ("a part short", whole[..2].to_vec()),
+            (
+                "a part over",
+                [whole.clone(), vec![listed(4, 20, "dd")]].concat(),
+            ),
+            (
+                "another size",
+                vec![whole[0].clone(), whole[1].clone(), listed(3, 21, "cc")],
+            ),
+            (
+                "another etag",
+                vec![whole[0].clone(), listed(2, 40, "bc"), whole[2].clone()],
+            ),
+            (
+                "another hex case",
+                vec![listed(1, 40, "AA"), whole[1].clone(), whole[2].clone()],
+            ),
+            (
+                "a part listed twice",
+                vec![whole[0].clone(), whole[0].clone(), whole[2].clone()],
+            ),
+            (
+                "an unrecorded part number",
+                vec![whole[0].clone(), whole[1].clone(), listed(4, 20, "cc")],
+            ),
+        ];
+        for (case, listing) in cases {
+            assert_eq!(
+                listing_verdict(&session, &listing),
+                ListingVerdict::Mismatch,
+                "{case}"
+            );
+        }
+
+        // Nothing recorded and nothing listed is a match; the caller has
+        // refused an incomplete part set before it asks
+        assert_eq!(
+            listing_verdict(&raw_row(100, 40), &[]),
+            ListingVerdict::Match
+        );
+    }
+
+    /// `compare_listing` against the real store: parts written through the
+    /// proxied PUT match their records; other bytes, another size, a part
+    /// the record lacks and a record the store lacks are each a mismatch;
+    /// an upload the store no longer knows is `Unavailable`, never a
+    /// mismatch.
+    #[tokio::test]
+    async fn compare_listing_follows_the_store() {
+        with_db(true, |db| async move {
+            let session = raw_session(&db, 100, 40).await;
+            let bodies = [
+                pseudo_random(40, 101),
+                pseudo_random(40, 102),
+                pseudo_random(20, 103),
+            ];
+            for (index, body) in bodies.iter().enumerate() {
+                put_raw(&db, &session.id, index as i32 + 1, body)
+                    .await
+                    .unwrap();
+            }
+            let recorded = stored_session(&db, &session.id).await;
+            assert!(recorded.is_part_set_complete());
+
+            let before = listings();
+            assert_eq!(
+                compare_listing(&recorded).await.unwrap(),
+                ListingVerdict::Match
+            );
+            assert_eq!(listings(), before + 1);
+
+            // The record in the other quoting matches all the same
+            let mut requoted = recorded.clone();
+            for record in requoted.parts.values_mut() {
+                let bare = revolt_files::normalize_etag(&record.etag).to_owned();
+                record.etag = if record.etag == bare {
+                    format!("\"{bare}\"")
+                } else {
+                    bare
+                };
+            }
+            assert_eq!(
+                compare_listing(&requoted).await.unwrap(),
+                ListingVerdict::Match
+            );
+
+            // A record that says another size, or another ETag
+            let mut resized = recorded.clone();
+            resized.parts.get_mut("3").unwrap().size = 21;
+            assert_eq!(
+                compare_listing(&resized).await.unwrap(),
+                ListingVerdict::Mismatch
+            );
+            let mut retagged = recorded.clone();
+            retagged.parts.get_mut("2").unwrap().etag = md5_hex(b"other");
+            assert_eq!(
+                compare_listing(&retagged).await.unwrap(),
+                ListingVerdict::Mismatch
+            );
+
+            // A record the store has no part for, and a part with no record
+            let mut over = recorded.clone();
+            over.parts
+                .insert("4".to_string(), recorded.parts["3"].clone());
+            assert_eq!(
+                compare_listing(&over).await.unwrap(),
+                ListingVerdict::Mismatch
+            );
+            let mut short = recorded.clone();
+            short.parts.remove("3");
+            assert_eq!(
+                compare_listing(&short).await.unwrap(),
+                ListingVerdict::Mismatch
+            );
+
+            // Other bytes of the same size written over part 2 in the store
+            revolt_files::upload_part_to_s3(
+                &session.bucket_id,
+                &session.path,
+                &session.s3_upload_id,
+                2,
+                pseudo_random(40, 104),
+            )
+            .await
+            .unwrap();
+            assert_eq!(
+                compare_listing(&recorded).await.unwrap(),
+                ListingVerdict::Mismatch
+            );
+            // The recorded bytes again: a match again
+            revolt_files::upload_part_to_s3(
+                &session.bucket_id,
+                &session.path,
+                &session.s3_upload_id,
+                2,
+                bodies[1].clone(),
+            )
+            .await
+            .unwrap();
+            assert_eq!(
+                compare_listing(&recorded).await.unwrap(),
+                ListingVerdict::Match
+            );
+
+            // The upload dropped (an abort): no listing, and not a mismatch
+            revolt_files::abort_multipart_in_s3(
+                &session.bucket_id,
+                &session.path,
+                &session.s3_upload_id,
+            )
+            .await
+            .unwrap();
+            assert_eq!(
+                compare_listing(&recorded).await.unwrap(),
+                ListingVerdict::Unavailable
+            );
+
+            // A plaintext session is never compared
+            let plaintext = recorded_session(&test_user(), 105);
+            let Err(error) = compare_listing(&plaintext).await else {
+                panic!("a plaintext session has no listing compare");
+            };
+            assert!(matches!(error.error_type, ErrorType::InternalError));
+        })
+        .await;
+    }
+
+    /// `stored_size` is the size of the assembled object, `None` before
+    /// there is one. Once assembled the upload is gone, so a listing is
+    /// `Unavailable`.
+    #[tokio::test]
+    async fn stored_size_reads_the_assembled_object() {
+        with_db(true, |db| async move {
+            let session = raw_session(&db, 100, 100).await;
+            assert_eq!(stored_size(&session).await.unwrap(), None);
+
+            put_raw(&db, &session.id, 1, &pseudo_random(100, 111))
+                .await
+                .unwrap();
+            let recorded = stored_session(&db, &session.id).await;
+            assert_eq!(stored_size(&recorded).await.unwrap(), None);
+            assert_eq!(
+                compare_listing(&recorded).await.unwrap(),
+                ListingVerdict::Match
+            );
+
+            assemble_once(&recorded).await.unwrap();
+            assert_eq!(stored_size(&recorded).await.unwrap(), Some(100));
+            assert_eq!(
+                compare_listing(&recorded).await.unwrap(),
+                ListingVerdict::Unavailable
+            );
+
+            let _ = revolt_files::delete_from_s3(&recorded.bucket_id, &recorded.path).await;
+            assert_eq!(stored_size(&recorded).await.unwrap(), None);
+        })
+        .await;
+    }
+
+    /// The fault hook forces a verdict or a size on this thread until its
+    /// guard is dropped, and a forced listing is counted like a real one.
+    /// Nothing here reaches the store.
+    #[tokio::test]
+    async fn store_fault_forces_a_verdict_or_a_size() {
+        let session = raw_row(100, 40);
+        let before = listings();
+
+        {
+            let _fault = store_fault(StoreFault::Unavailable);
+            assert_eq!(
+                compare_listing(&session).await.unwrap(),
+                ListingVerdict::Unavailable
+            );
+        }
+        assert!(LISTING_FAULT.with(Cell::get).is_none());
+
+        {
+            let _listing = store_fault(StoreFault::Mismatch);
+            let _size = store_fault(StoreFault::Size(Some(7)));
+            assert_eq!(
+                compare_listing(&session).await.unwrap(),
+                ListingVerdict::Mismatch
+            );
+            assert_eq!(stored_size(&session).await.unwrap(), Some(7));
+        }
+        assert!(LISTING_FAULT.with(Cell::get).is_none());
+        assert!(SIZE_FAULT.with(Cell::get).is_none());
+        assert_eq!(listings(), before + 2);
+
+        {
+            let _fault = store_fault(StoreFault::Size(None));
+            assert_eq!(stored_size(&session).await.unwrap(), None);
+            // A size fault forces no listing answer
+            assert!(LISTING_FAULT.with(Cell::get).is_none());
+        }
+        assert!(SIZE_FAULT.with(Cell::get).is_none());
     }
 }

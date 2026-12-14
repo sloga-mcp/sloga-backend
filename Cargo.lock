@@ -7512,6 +7512,7 @@ dependencies = [
  "kamadak-exif",
  "lazy_static",
  "lcms2",
+ "md-5 0.10.6",
  "moka",
  "nanoid",
  "revolt-config",

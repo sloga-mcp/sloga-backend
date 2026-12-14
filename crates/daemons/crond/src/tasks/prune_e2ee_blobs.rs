@@ -19,19 +19,25 @@
 //!    store that refuses every delete ends it until the next tick.
 //! 3. Backstop: every blob, chunked ones included, 30 days after upload.
 //! 4. Orphan objects (F2): the objects under `e2ee_chunked/` that neither an
-//!    upload session nor a blob row owns. This pass never fails the sweep.
+//!    upload session nor a blob row owns, in the default bucket and, when
+//!    that is another one, in the bucket new chunked objects are stored in
+//!    (slice 3b). This pass never fails the sweep.
 //!
 //! Passes 1 to 3 delete the object first and the row second (a failed store
 //! delete keeps the row for the next sweep instead of orphaning the object),
 //! always at `object_path()`: a chunked blob's object is at its stored path.
 //!
-//! The sweep reads stored fields only, never `[features.e2ee_attachments]`:
-//! blobs outlive a flag flip and a bad block.
+//! Passes 1 to 3 read stored fields only, never
+//! `[features.e2ee_attachments]`: blobs outlive a flag flip and a bad block.
+//! Pass 4 reads one value of it, the chunked bucket's name, through
+//! `chunked_bucket()` and whatever the switches and the block's faults say;
+//! never through `for_autumn` (crond holds no signing credentials).
 
 use std::time::Duration as StdDuration;
 
 use iso8601_timestamp::{Duration, Timestamp};
 use log::{error, info, warn};
+use revolt_config::{E2eeAttachmentFeatures, FilesS3};
 use revolt_database::{
     Database, E2EEBlob, UploadSession, AMQP, E2EE_CHUNKED_PREFIX, E2EE_LARGE_BLOB_SIZE,
     E2EE_ONE_SHOT_SWEEP_MAX,
@@ -40,6 +46,8 @@ use revolt_files::{delete_from_s3, list_objects_in_s3, S3ObjectInfo};
 use revolt_result::{ErrorType, Result};
 use tokio::time::{sleep, timeout};
 use ulid::Ulid;
+
+use super::prune_upload_sessions::sweep_buckets;
 
 /// Time between two sweeps
 const TICK: StdDuration = StdDuration::from_secs(60 * 60);
@@ -95,8 +103,15 @@ trait Backend {
         Timestamp::now_utc()
     }
 
-    /// The bucket pass 4 lists: the one chunked uploads assemble in
+    /// The default bucket. Pass 4 lists it: chunked uploads assembled in
+    /// it before the chunked bucket was set, and do while it is not set.
     fn bucket(&self) -> &str;
+
+    /// The bucket new chunked uploads assemble in (slice 3b). Pass 4 lists
+    /// it as well when it is another one.
+    fn chunked_bucket(&self) -> &str {
+        self.bucket()
+    }
 
     /// How long pass 4 waits for its listing
     fn list_timeout(&self) -> StdDuration {
@@ -125,6 +140,20 @@ trait Backend {
 struct Live<'a> {
     db: &'a Database,
     bucket: &'a str,
+    chunked_bucket: &'a str,
+}
+
+impl<'a> Live<'a> {
+    /// The buckets of the config as loaded. The plain helper, never
+    /// `for_autumn`: the chunked bucket is swept with the switches at any
+    /// word, with a faulty block and without signing credentials.
+    fn new(db: &'a Database, files: &'a FilesS3, block: &'a E2eeAttachmentFeatures) -> Live<'a> {
+        Live {
+            db,
+            bucket: &files.default_bucket,
+            chunked_bucket: block.chunked_bucket(files),
+        }
+    }
 }
 
 impl Backend for Live<'_> {
@@ -134,6 +163,10 @@ impl Backend for Live<'_> {
 
     fn bucket(&self) -> &str {
         self.bucket
+    }
+
+    fn chunked_bucket(&self) -> &str {
+        self.chunked_bucket
     }
 }
 
@@ -164,10 +197,7 @@ struct Counts {
 pub async fn task(db: Database, _: AMQP) -> Result<()> {
     loop {
         let config = revolt_config::config().await;
-        let backend = Live {
-            db: &db,
-            bucket: &config.files.s3.default_bucket,
-        };
+        let backend = Live::new(&db, &config.files.s3, &config.features.e2ee_attachments);
 
         let counts = sweep_all(&backend, backend.now()).await?;
         info!(
@@ -295,7 +325,8 @@ async fn sweep_backstop<B: Backend>(backend: &B, now: Timestamp) -> Result<u64> 
 
 /// Whether the object at `key` has an owner: the upload session at that
 /// path (any state), or the blob row named by the key's last part, stored
-/// at that path.
+/// at that path. Neither's stored bucket is compared: an object at an owned
+/// key is kept in whichever bucket it was listed.
 ///
 /// The session is read first and the row second, and the order matters. A
 /// complete mints the blob row before it touches the session, and the
@@ -361,29 +392,48 @@ async fn judge_object<B: Backend>(backend: &B, object: &S3ObjectInfo, now: Times
     Verdict::Delete
 }
 
-/// Pass 4: delete the objects under `e2ee_chunked/` that nothing owns. A
-/// listing that fails, or does not answer within `list_timeout`, ends the
-/// pass; a failed read or delete keeps that object and goes on.
+/// Pass 4: delete the objects under `e2ee_chunked/` that nothing owns, in
+/// the default bucket and, when it is another one, in the chunked bucket
+/// (`sweep_buckets`). A listing that fails, or does not answer within
+/// `list_timeout`, ends the pass over that bucket and is counted; the next
+/// bucket is still listed. A failed read or delete keeps that object and
+/// goes on.
 async fn sweep_orphans<B: Backend>(backend: &B, now: Timestamp) -> OrphanCounts {
     let mut counts = OrphanCounts::default();
-    let bucket_id = backend.bucket();
+    for bucket_id in sweep_buckets(backend.bucket(), backend.chunked_bucket()) {
+        sweep_orphans_in(backend, bucket_id, now, &mut counts).await;
+    }
+    counts
+}
 
+/// Pass 4 over one bucket, added to `counts`. Each listing has its own
+/// `list_timeout`.
+async fn sweep_orphans_in<B: Backend>(
+    backend: &B,
+    bucket_id: &str,
+    now: Timestamp,
+    counts: &mut OrphanCounts,
+) {
     let waits = backend.list_timeout();
     let listing = backend.list(bucket_id, ORPHAN_PREFIX);
     let objects = match timeout(waits, listing).await {
         Ok(Ok(objects)) => objects,
         Ok(Err(error)) => {
-            error!("E2EE_CHUNKED_ORPHAN_LIST_FAILED prefix={ORPHAN_PREFIX}: {error:?}");
+            error!(
+                "E2EE_CHUNKED_ORPHAN_LIST_FAILED prefix={ORPHAN_PREFIX} bucket={bucket_id}: \
+                 {error:?}"
+            );
             counts.failed += 1;
-            return counts;
+            return;
         }
         Err(_) => {
             error!(
-                "E2EE_CHUNKED_ORPHAN_LIST_FAILED prefix={ORPHAN_PREFIX}: timed out after {} s",
+                "E2EE_CHUNKED_ORPHAN_LIST_FAILED prefix={ORPHAN_PREFIX} bucket={bucket_id}: timed \
+                 out after {} s",
                 waits.as_secs()
             );
             counts.failed += 1;
-            return counts;
+            return;
         }
     };
 
@@ -413,8 +463,6 @@ async fn sweep_orphans<B: Backend>(backend: &B, now: Timestamp) -> OrphanCounts 
             },
         }
     }
-
-    counts
 }
 
 #[cfg(test)]
@@ -431,6 +479,7 @@ mod tests {
         collections::{BTreeMap, BTreeSet, HashSet},
     };
 
+    use revolt_config::TransferMode;
     use revolt_database::{
         test_teardown::TestDatabaseGuard, DatabaseInfo, E2EEBlobRecipient, UploadSessionKind,
     };
@@ -1425,6 +1474,7 @@ mod tests {
         let live = Live {
             db: &db,
             bucket: BUCKET,
+            chunked_bucket: BUCKET,
         };
         assert_eq!(live.list_timeout(), ORPHAN_LIST_TIMEOUT);
 
@@ -1459,5 +1509,308 @@ mod tests {
         let counts = fake.sweep().await;
         assert_eq!(counts.orphans, orphans(1, 1, 0, 0, 0));
         assert!(!fake.has_object(&orphan));
+    }
+
+    // -----------------------------------------------------------------
+    // Pass 4 and the chunked bucket (slice 3b)
+    // -----------------------------------------------------------------
+
+    /// A second bucket. Never created: only `Buckets` holds it.
+    const CHUNKED_BUCKET: &str = "autumn-chunked-tests";
+
+    fn files_config() -> FilesS3 {
+        FilesS3 {
+            endpoint: "http://127.0.0.1:14009".to_string(),
+            path_style_buckets: false,
+            region: "minio".to_string(),
+            access_key_id: "unused".to_string(),
+            secret_access_key: "unused".to_string(),
+            default_bucket: BUCKET.to_string(),
+        }
+    }
+
+    /// The block as crond loads it once both switches say `direct`: the
+    /// bucket, and none of the signing credentials autumn needs
+    fn direct_block(chunked_bucket: &str) -> E2eeAttachmentFeatures {
+        let mut block = E2eeAttachmentFeatures::default();
+        block.enabled = true;
+        block.download_transfer = TransferMode::Direct;
+        block.upload_transfer = TransferMode::Direct;
+        block.chunked_bucket = chunked_bucket.to_string();
+        // The autumn-only rule does apply to it
+        assert!(!block.signing_faults().is_empty());
+        block
+    }
+
+    /// The objects of several buckets, in memory. `BUCKET` is the default
+    /// one.
+    struct Buckets<'a> {
+        db: &'a Database,
+        chunked_bucket: String,
+        /// Bucket and key to last-modified time, in seconds
+        objects: RefCell<BTreeMap<(String, String), i64>>,
+        /// Every store call, in order, as `<call>:<bucket>:<key>`
+        calls: RefCell<Vec<String>>,
+        /// Calls that fail, in that form
+        bad: RefCell<HashSet<String>>,
+    }
+
+    impl<'a> Buckets<'a> {
+        fn new(db: &'a Database, chunked_bucket: &str) -> Buckets<'a> {
+            Buckets {
+                db,
+                chunked_bucket: chunked_bucket.to_string(),
+                objects: Default::default(),
+                calls: Default::default(),
+                bad: Default::default(),
+            }
+        }
+
+        /// An object at `key` of `bucket`, last written at `modified`
+        fn object(&self, bucket: &str, key: &str, modified: Timestamp) {
+            self.objects.borrow_mut().insert(
+                (bucket.to_string(), key.to_string()),
+                unix_seconds(modified),
+            );
+        }
+
+        fn has_object(&self, bucket: &str, key: &str) -> bool {
+            self.objects
+                .borrow()
+                .contains_key(&(bucket.to_string(), key.to_string()))
+        }
+
+        fn fail(&self, call: impl Into<String>) {
+            self.bad.borrow_mut().insert(call.into());
+        }
+
+        fn heal(&self) {
+            self.bad.borrow_mut().clear();
+        }
+
+        /// The `<bucket>:<key>` of the store calls of one kind, in order
+        fn calls_of(&self, call: &str) -> Vec<String> {
+            let prefix = format!("{call}:");
+            self.calls
+                .borrow()
+                .iter()
+                .filter_map(|made| made.strip_prefix(&prefix).map(str::to_string))
+                .collect()
+        }
+
+        fn record(&self, call: &str, bucket: &str, key: &str) -> Result<()> {
+            let call = format!("{call}:{bucket}:{key}");
+            self.calls.borrow_mut().push(call.clone());
+            if self.bad.borrow().contains(&call) {
+                return Err(create_error!(InternalError));
+            }
+            Ok(())
+        }
+
+        /// One sweep at `now`
+        async fn sweep(&self, now: Timestamp) -> Counts {
+            sweep_all(self, now).await.expect("sweep")
+        }
+    }
+
+    impl Backend for Buckets<'_> {
+        fn db(&self) -> &Database {
+            self.db
+        }
+
+        fn bucket(&self) -> &str {
+            BUCKET
+        }
+
+        fn chunked_bucket(&self) -> &str {
+            &self.chunked_bucket
+        }
+
+        /// A true prefix listing of one bucket
+        async fn list(&self, bucket_id: &str, prefix: &str) -> Result<Vec<S3ObjectInfo>> {
+            self.record("list", bucket_id, prefix)?;
+            Ok(self
+                .objects
+                .borrow()
+                .iter()
+                .filter(|((bucket, key), _)| bucket == bucket_id && key.starts_with(prefix))
+                .map(|((_, key), modified)| S3ObjectInfo {
+                    key: key.clone(),
+                    size: 512,
+                    last_modified_unix: Some(*modified),
+                })
+                .collect())
+        }
+
+        async fn delete(&self, bucket_id: &str, path: &str) -> Result<()> {
+            self.record("delete", bucket_id, path)?;
+            self.objects
+                .borrow_mut()
+                .remove(&(bucket_id.to_string(), path.to_string()));
+            Ok(())
+        }
+    }
+
+    /// Gate 13 (3b contract 2.11): pass 4 lists `e2ee_chunked/` in the
+    /// default bucket and in the chunked bucket, and deletes an unowned
+    /// object in the bucket it was listed in. The ownership and age rules
+    /// are the same in both. The bucket comes from the block with the
+    /// switches at `direct` and no signing credentials. A bucket whose
+    /// listing fails is counted, the other one is still swept and the sweep
+    /// is no error. Pass 2 deletes at its row's stored bucket, as before.
+    #[tokio::test]
+    async fn orphan_pass_covers_both_buckets() {
+        let (db, _guard) = test_db().await;
+        let t0 = Timestamp::now_utc();
+        let now = after(t0, Duration::hours(25));
+
+        // The task's backend, from the config as crond loads it
+        let files = files_config();
+        let block = direct_block(CHUNKED_BUCKET);
+        let live = Live::new(&db, &files, &block);
+        assert_eq!(
+            (live.bucket(), live.chunked_bucket()),
+            (BUCKET, CHUNKED_BUCKET)
+        );
+        let fake = Buckets::new(&db, live.chunked_bucket());
+
+        // Nobody's, one in each bucket
+        let (stray_default, stray_chunked) = (stray_key(), stray_key());
+        fake.object(BUCKET, &stray_default, t0);
+        fake.object(CHUNKED_BUCKET, &stray_chunked, t0);
+        // In the chunked bucket: a blob row's, a session's, a young one
+        let mut by_blob = blob(t0, 200_000_000, true, Some(after(t0, Duration::hours(48))));
+        by_blob.bucket_id = CHUNKED_BUCKET.to_string();
+        db.insert_e2ee_blob(&by_blob).await.unwrap();
+        let of_blob = by_blob.object_path();
+        fake.object(CHUNKED_BUCKET, &of_blob, t0);
+        let mut by_session = dm_session();
+        by_session.bucket_id = CHUNKED_BUCKET.to_string();
+        db.insert_upload_session(&by_session).await.unwrap();
+        fake.object(CHUNKED_BUCKET, &by_session.path, t0);
+        let young = stray_key();
+        fake.object(CHUNKED_BUCKET, &young, before(now, Duration::hours(1)));
+        // Never listed, in the chunked bucket either
+        let others = [
+            format!("chunked/{}", Ulid::new()),
+            format!("e2ee_pc/{}/{}", Ulid::new(), Ulid::new()),
+        ];
+        for key in &others {
+            fake.object(CHUNKED_BUCKET, key, t0);
+        }
+        // A chunked row of the chunked bucket, past its `expires_at`
+        let mut expired = blob(t0, 200_000_000, true, Some(after(t0, Duration::hours(1))));
+        expired.bucket_id = CHUNKED_BUCKET.to_string();
+        db.insert_e2ee_blob(&expired).await.unwrap();
+        let of_expired = expired.object_path();
+        fake.object(CHUNKED_BUCKET, &of_expired, t0);
+
+        let counts = fake.sweep(now).await;
+        assert_eq!(rows_swept(&counts), (0, 1, 0));
+        assert!(!has_row(&db, &expired).await);
+        assert_eq!(counts.orphans, orphans(5, 2, 1, 2, 0));
+        assert_eq!(
+            fake.calls_of("list"),
+            vec![
+                format!("{BUCKET}:{ORPHAN_PREFIX}"),
+                format!("{CHUNKED_BUCKET}:{ORPHAN_PREFIX}"),
+            ]
+        );
+        // Each delete went to the row's bucket, or to the bucket the object
+        // was listed in
+        assert_eq!(
+            fake.calls_of("delete"),
+            vec![
+                format!("{CHUNKED_BUCKET}:{of_expired}"),
+                format!("{BUCKET}:{stray_default}"),
+                format!("{CHUNKED_BUCKET}:{stray_chunked}"),
+            ]
+        );
+        for key in [&of_blob, &by_session.path, &young, &others[0], &others[1]] {
+            assert!(fake.has_object(CHUNKED_BUCKET, key), "{key}");
+        }
+        assert!(has_row(&db, &by_blob).await);
+
+        // The default bucket cannot be listed: counted, the chunked bucket
+        // is swept all the same, and the sweep is no error
+        let (unlisted, second) = (stray_key(), stray_key());
+        fake.object(BUCKET, &unlisted, t0);
+        fake.object(CHUNKED_BUCKET, &second, t0);
+        fake.fail(format!("list:{BUCKET}:{ORPHAN_PREFIX}"));
+        let counts = sweep_all(&fake, now).await.expect("the sweep is no error");
+        assert_eq!(counts.orphans, orphans(4, 1, 1, 2, 1));
+        assert!(fake.has_object(BUCKET, &unlisted));
+        assert!(!fake.has_object(CHUNKED_BUCKET, &second));
+
+        // And the other way round
+        fake.heal();
+        let third = stray_key();
+        fake.object(CHUNKED_BUCKET, &third, t0);
+        fake.fail(format!("list:{CHUNKED_BUCKET}:{ORPHAN_PREFIX}"));
+        let counts = sweep_all(&fake, now).await.expect("the sweep is no error");
+        assert_eq!(counts.orphans, orphans(1, 1, 0, 0, 1));
+        assert!(!fake.has_object(BUCKET, &unlisted));
+        assert!(fake.has_object(CHUNKED_BUCKET, &third));
+
+        // The key removed (3b contract 10.4: the last one, once the bucket
+        // is empty): the default bucket alone is listed, and what the
+        // chunked bucket still held is not swept by crond
+        let unset = E2eeAttachmentFeatures::default();
+        let live = Live::new(&db, &files, &unset);
+        let after_removal = Buckets::new(&db, live.chunked_bucket());
+        after_removal.object(CHUNKED_BUCKET, &third, t0);
+        let counts = after_removal.sweep(now).await;
+        assert_eq!(
+            after_removal.calls_of("list"),
+            vec![format!("{BUCKET}:{ORPHAN_PREFIX}")]
+        );
+        assert_eq!(counts.orphans, OrphanCounts::default());
+        assert!(after_removal.has_object(CHUNKED_BUCKET, &third));
+    }
+
+    /// Gate 13, and the flag-off row of 3b contract 2.12: with
+    /// `chunked_bucket` empty, or naming the default bucket, pass 4 is the
+    /// one before slice 3b: one listing, of the default bucket
+    #[tokio::test]
+    async fn same_bucket_is_listed_once() {
+        let files = files_config();
+        let (db, _guard) = test_db().await;
+        let t0 = Timestamp::now_utc();
+        let now = after(t0, Duration::hours(25));
+
+        for block in [E2eeAttachmentFeatures::default(), direct_block(BUCKET)] {
+            let live = Live::new(&db, &files, &block);
+            assert_eq!((live.bucket(), live.chunked_bucket()), (BUCKET, BUCKET));
+
+            let fake = Buckets::new(&db, live.chunked_bucket());
+            let orphan = stray_key();
+            fake.object(BUCKET, &orphan, t0);
+            let counts = fake.sweep(now).await;
+            assert_eq!(
+                fake.calls_of("list"),
+                vec![format!("{BUCKET}:{ORPHAN_PREFIX}")]
+            );
+            assert_eq!(counts.orphans, orphans(1, 1, 0, 0, 0));
+            assert_eq!(fake.calls_of("delete"), vec![format!("{BUCKET}:{orphan}")]);
+        }
+
+        // An empty name is the default bucket
+        let fake = Buckets::new(&db, "");
+        fake.sweep(now).await;
+        assert_eq!(
+            fake.calls_of("list"),
+            vec![format!("{BUCKET}:{ORPHAN_PREFIX}")]
+        );
+
+        // A backend that names one bucket has no other. `Fake` refuses
+        // every bucket but `BUCKET`.
+        let fake = Fake::new(&db, now);
+        assert_eq!(fake.chunked_bucket(), fake.bucket());
+        let orphan = stray_key();
+        fake.object(&orphan, Some(t0));
+        let counts = fake.sweep().await;
+        assert_eq!(fake.calls_of("list"), vec![ORPHAN_PREFIX.to_string()]);
+        assert_eq!(counts.orphans, orphans(1, 1, 0, 0, 0));
+        assert_eq!(fake.calls_of("delete"), vec![orphan]);
     }
 }
