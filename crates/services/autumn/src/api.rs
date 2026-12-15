@@ -82,6 +82,11 @@ fn hash_file(f: &mut File) -> std::io::Result<sha2::digest::Output<sha2::Sha256>
     Ok(hasher.finalize())
 }
 
+/// Body limit of the link routes that name none of their own: a byte range
+/// or two hashes, as JSON. The same number as
+/// `protected_blobs::PROTECTED_BLOB_LINK_BODY_LIMIT`.
+pub(crate) const LINK_BODY_LIMIT: usize = 1024;
+
 /// Build the API router
 pub async fn router() -> Router<AppState> {
     let config = config().await;
@@ -121,6 +126,15 @@ pub async fn router() -> Router<AppState> {
             "/e2ee/:blob_id/ack",
             post(crate::e2ee::ack_blob).options(options),
         )
+        // A signed download link for one range of a chunked blob (slice
+        // 3b). Like the ack, it cannot shadow the session routes below. The
+        // body is two numbers.
+        .route(
+            "/e2ee/:blob_id/link",
+            post(crate::e2ee::link_blob)
+                .options(options)
+                .layer(DefaultBodyLimit::max(LINK_BODY_LIMIT)),
+        )
         // Chunked E2EE DM uploads. The literal `upload` segment wins over
         // `/e2ee/:blob_id`, and `create` and `limits` over `:session_id`
         // (session ids are ULIDs, never either word).
@@ -148,6 +162,19 @@ pub async fn router() -> Router<AppState> {
                 .options(options)
                 .layer(DefaultBodyLimit::max(crate::upload::PART_BODY_LIMIT)),
         )
+        // A part sent straight to the store (slice 3b): the signed link for
+        // it, then the commit that records it. Both are one segment below
+        // the part PUT. The link's body is two hashes; the commit has none.
+        .route(
+            "/e2ee/upload/:session_id/part/:part_number/link",
+            post(crate::e2ee_upload::link_e2ee_part)
+                .options(options)
+                .layer(DefaultBodyLimit::max(LINK_BODY_LIMIT)),
+        )
+        .route(
+            "/e2ee/upload/:session_id/part/:part_number/commit",
+            post(crate::e2ee_upload::commit_e2ee_part).options(options),
+        )
         .route(
             "/e2ee/upload/:session_id/complete",
             post(crate::e2ee_upload::complete_e2ee_upload).options(options),
@@ -166,6 +193,16 @@ pub async fn router() -> Router<AppState> {
         .route(
             "/protected/:channel_id/blobs/:blob_id",
             get(crate::protected_blobs::fetch_protected_blob),
+        )
+        // A signed download link for one range of a chunked channel file
+        // (slice 3b)
+        .route(
+            "/protected/:channel_id/blobs/:blob_id/link",
+            post(crate::protected_blobs::link_protected_blob)
+                .options(options)
+                .layer(DefaultBodyLimit::max(
+                    crate::protected_blobs::PROTECTED_BLOB_LINK_BODY_LIMIT,
+                )),
         )
         // Chunked protected channel uploads (lane E's handlers)
         .route(
@@ -187,6 +224,18 @@ pub async fn router() -> Router<AppState> {
             axum::routing::put(crate::protected_upload::upload_protected_part)
                 .options(options)
                 .layer(DefaultBodyLimit::max(crate::upload::PART_BODY_LIMIT)),
+        )
+        // The part link and the part commit of a channel file (slice 3b),
+        // as for a DM file above
+        .route(
+            "/protected/:channel_id/uploads/:session_id/part/:part_number/link",
+            post(crate::protected_upload::link_protected_part)
+                .options(options)
+                .layer(DefaultBodyLimit::max(LINK_BODY_LIMIT)),
+        )
+        .route(
+            "/protected/:channel_id/uploads/:session_id/part/:part_number/commit",
+            post(crate::protected_upload::commit_protected_part).options(options),
         )
         .route(
             "/protected/:channel_id/uploads/:session_id/complete",
@@ -2170,5 +2219,778 @@ mod router_tests {
         );
 
         discard(&db, &id).await;
+    }
+
+    // -----------------------------------------------------------------
+    // Slice 3b: the two download links, the two part links and the two
+    // part commits, through the real router and the rate limiter.
+    //
+    // The DM routes and the channel download link read the block through
+    // `e2ee_attachments()`, which a test overrides on its thread. The
+    // channel part routes read it from the process config
+    // (`UploadSettings::load` has no seam), so the tests of those set it
+    // through the environment and need a process of their own (nextest).
+    // -----------------------------------------------------------------
+
+    use axum::middleware::from_fn_with_state;
+    use base64::{prelude::BASE64_STANDARD, Engine};
+    use revolt_config::{config, E2eeAttachmentFeatures, TransferMode};
+    use revolt_database::{
+        iso8601_timestamp::Timestamp, E2EEBlob, E2EEBlobRecipient, Session, UploadPartRecord,
+        UploadSession, UploadSessionKind, User,
+    };
+    use revolt_ratelimits::axum::ratelimit_middleware;
+
+    use crate::{
+        e2ee::tests::{device, put_raw_object, sign_in, with_db, ALICE, BOB},
+        e2ee_egress::tests::override_store_date,
+        e2ee_upload::tests::{override_block, switched_on},
+        protected_blobs::{
+            tests::{DEVICE, SERVER},
+            PROTECTED_BLOB_LINK_BODY_LIMIT,
+        },
+    };
+
+    /// The six paths, with made-up ids
+    const DIRECT_PATHS: [&str; 6] = [
+        "/e2ee/01BLOB/link",
+        "/protected/01CHN/blobs/01BLOB/link",
+        "/e2ee/upload/01SESSION/part/3/link",
+        "/e2ee/upload/01SESSION/part/3/commit",
+        "/protected/01CHN/uploads/01SES/part/3/link",
+        "/protected/01CHN/uploads/01SES/part/3/commit",
+    ];
+
+    /// Each of the six paths reaches its own handler: with no credentials
+    /// the handler's first extractor answers 401. Without the route the path
+    /// matches nothing (404). Each answers the plain OPTIONS a preflight
+    /// may fall back to, and refuses every other method on its own path.
+    #[tokio::test]
+    async fn direct_routes_resolve() {
+        let address = serve().await;
+
+        for path in DIRECT_PATHS {
+            assert_eq!(
+                status(address, "POST", path).await,
+                StatusCode::UNAUTHORIZED,
+                "POST {path}"
+            );
+            assert_eq!(
+                status(address, "OPTIONS", path).await,
+                StatusCode::OK,
+                "OPTIONS {path}"
+            );
+            for method in ["GET", "PUT", "DELETE"] {
+                assert_eq!(
+                    status(address, method, path).await,
+                    StatusCode::METHOD_NOT_ALLOWED,
+                    "{method} {path}"
+                );
+            }
+        }
+
+        // Control: a 401 above is a route. A path that is not one is a 404,
+        // the plaintext chunked routes have neither a link nor a commit, and
+        // nothing sits below the new paths.
+        for path in [
+            "/attachments/upload/01SESSION/part/3/link",
+            "/attachments/upload/01SESSION/part/3/commit",
+            "/e2ee/upload/01SESSION/part/3/other",
+            "/protected/01CHN/uploads/01SES/part/3/other",
+            "/e2ee/01BLOB/link/extra",
+            "/protected/01CHN/blobs/01BLOB/link/extra",
+            "/e2ee/upload/01SESSION/part/3/link/extra",
+        ] {
+            assert_eq!(
+                status(address, "POST", path).await,
+                StatusCode::NOT_FOUND,
+                "POST {path}"
+            );
+        }
+
+        // The routes beside them are where they were
+        for (method, path) in [
+            ("GET", "/e2ee/01BLOB"),
+            ("DELETE", "/e2ee/01BLOB"),
+            ("POST", "/e2ee/01BLOB/ack"),
+            ("PUT", "/e2ee/upload/01SESSION/part/3"),
+            ("POST", "/e2ee/upload/01SESSION/complete"),
+            ("GET", "/protected/01CHN/blobs/01BLOB"),
+            ("PUT", "/protected/01CHN/uploads/01SES/part/3"),
+            ("POST", "/protected/01CHN/uploads/01SES/complete"),
+        ] {
+            assert_eq!(
+                status(address, method, path).await,
+                StatusCode::UNAUTHORIZED,
+                "{method} {path}"
+            );
+        }
+    }
+
+    /// The link routes take a body of a kilobyte and no more
+    #[test]
+    fn link_body_limits_are_small() {
+        assert_eq!(super::LINK_BODY_LIMIT, 1024);
+        assert_eq!(PROTECTED_BLOB_LINK_BODY_LIMIT, super::LINK_BODY_LIMIT);
+    }
+
+    trait NotPrintable {
+        const HAS_DEBUG: bool = false;
+        const HAS_DISPLAY: bool = false;
+    }
+
+    impl<T> NotPrintable for T {}
+
+    /// `Printable::<T>::HAS_DEBUG` is the inherent `true` only when
+    /// `T: Debug`, and `HAS_DISPLAY` only when `T: Display`
+    struct Printable<T>(std::marker::PhantomData<T>);
+
+    impl<T: std::fmt::Debug> Printable<T> {
+        const HAS_DEBUG: bool = true;
+    }
+
+    impl<T: std::fmt::Display> Printable<T> {
+        const HAS_DISPLAY: bool = true;
+    }
+
+    /// Gate 12: a link answer holds a bearer credential, so none of the
+    /// four answer types can be printed. A `{:?}` of one in a log line or an
+    /// error would not compile.
+    #[test]
+    fn link_answers_are_not_printable() {
+        use std::marker::PhantomData;
+
+        use crate::{
+            e2ee::BlobLinkResponse,
+            e2ee_upload::{E2eePartLink, E2eePartLinkPayload},
+            protected_blobs::ProtectedBlobLinkResponse,
+            protected_upload::ProtectedPartLinkResponse,
+        };
+
+        let _probes = (
+            Printable::<String>(PhantomData),
+            Printable::<E2eePartLinkPayload>(PhantomData),
+            Printable::<BlobLinkResponse>(PhantomData),
+            Printable::<ProtectedBlobLinkResponse>(PhantomData),
+            Printable::<E2eePartLink>(PhantomData),
+            Printable::<ProtectedPartLinkResponse>(PhantomData),
+        );
+
+        // Control: the probe tells a type with both from a type with
+        // `Debug` alone (a request body, which holds no link)
+        assert_eq!(
+            [
+                Printable::<String>::HAS_DEBUG,
+                Printable::<String>::HAS_DISPLAY,
+                Printable::<E2eePartLinkPayload>::HAS_DEBUG,
+                Printable::<E2eePartLinkPayload>::HAS_DISPLAY,
+            ],
+            [true, true, true, false]
+        );
+
+        for (name, has_debug, has_display) in [
+            (
+                "e2ee::BlobLinkResponse",
+                Printable::<BlobLinkResponse>::HAS_DEBUG,
+                Printable::<BlobLinkResponse>::HAS_DISPLAY,
+            ),
+            (
+                "protected_blobs::ProtectedBlobLinkResponse",
+                Printable::<ProtectedBlobLinkResponse>::HAS_DEBUG,
+                Printable::<ProtectedBlobLinkResponse>::HAS_DISPLAY,
+            ),
+            (
+                "e2ee_upload::E2eePartLink",
+                Printable::<E2eePartLink>::HAS_DEBUG,
+                Printable::<E2eePartLink>::HAS_DISPLAY,
+            ),
+            (
+                "protected_upload::ProtectedPartLinkResponse",
+                Printable::<ProtectedPartLinkResponse>::HAS_DEBUG,
+                Printable::<ProtectedPartLinkResponse>::HAS_DISPLAY,
+            ),
+        ] {
+            assert!(!has_debug, "{name} has Debug");
+            assert!(!has_display, "{name} has Display");
+        }
+    }
+
+    /// Serve the real router behind the rate limiter, as `main` does
+    async fn serve_limited(database: Database) -> SocketAddr {
+        std::env::set_var("REVOLT__FILES__S3__DEFAULT_BUCKET", TEST_BUCKET);
+
+        let state = AppState {
+            database,
+            ratelimit_storage: RatelimitStorage::new(AutumnRatelimits),
+        };
+        let app: Router = super::router()
+            .await
+            .layer(from_fn_with_state(state.clone(), ratelimit_middleware))
+            .with_state(state);
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let address = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app.into_make_service()).await });
+        address
+    }
+
+    /// POST a JSON body as the session with `token`
+    async fn post_json(address: SocketAddr, token: &str, path: &str, body: &[u8]) -> Reply {
+        let headers = [
+            ("x-session-token", token),
+            ("content-type", "application/json"),
+        ];
+        send(address, "POST", path, &headers, body).await
+    }
+
+    /// POST with no body as the session with `token`
+    async fn post_empty(address: SocketAddr, token: &str, path: &str) -> Reply {
+        send(address, "POST", path, &[("x-session-token", token)], b"").await
+    }
+
+    /// A JSON object of exactly `len` bytes: `fields`, then padding in a
+    /// member no payload reads
+    fn json_of_len(fields: &str, len: usize) -> Vec<u8> {
+        let bare = format!("{{{fields},\"pad\":\"\"}}").len();
+        assert!(len >= bare);
+        let body = format!("{{{fields},\"pad\":\"{}\"}}", "a".repeat(len - bare));
+        assert_eq!(body.len(), len);
+        body.into_bytes()
+    }
+
+    /// What a link route answers while direct transfer is off for it
+    fn direct_disabled() -> (u16, serde_json::Value) {
+        (
+            400,
+            serde_json::json!({ "type": "FeatureDisabled", "feature": "e2ee_direct" }),
+        )
+    }
+
+    fn not_found() -> (u16, serde_json::Value) {
+        (404, serde_json::json!({ "type": "NotFound" }))
+    }
+
+    fn invalid_operation() -> (u16, serde_json::Value) {
+        (400, serde_json::json!({ "type": "InvalidOperation" }))
+    }
+
+    /// The limit of the bucket the request was metered in
+    #[track_caller]
+    fn assert_limit(reply: &Reply, limit: &str) {
+        assert_eq!(reply.header("x-ratelimit-limit"), Some(limit));
+    }
+
+    /// The answer holds a credential: it reached the client marked as
+    /// never to be stored, through every layer of the router
+    #[track_caller]
+    fn assert_never_cached(reply: &Reply) {
+        assert_eq!(reply.header("cache-control"), Some("private, no-store"));
+    }
+
+    /// A 200 of a download link route: `url` and `expires_in` and nothing
+    /// else. The link is never printed.
+    #[track_caller]
+    fn assert_signed_link(reply: &Reply) {
+        assert_eq!(
+            reply.status,
+            StatusCode::OK,
+            "{}",
+            // Not a link: the status says so
+            String::from_utf8_lossy(&reply.body)
+        );
+        let (_, answer) = reply.json();
+        let answer = answer.as_object().expect("an object");
+        assert_eq!(answer.len(), 2, "the answer has other members");
+        assert_eq!(answer["expires_in"], 60);
+        let url = answer["url"].as_str().expect("a link");
+        assert!(
+            url.starts_with("http") && url.contains("X-Amz-Signature="),
+            "the answer is not a signed link"
+        );
+        assert_never_cached(reply);
+    }
+
+    /// Unix seconds of the clock the routes read
+    fn now_secs() -> i64 {
+        Timestamp::now_utc()
+            .duration_since(Timestamp::UNIX_EPOCH)
+            .whole_seconds()
+    }
+
+    /// Declared ciphertext of the sessions below: above the chunked floor,
+    /// under every tier, three parts
+    const TOTAL: i64 = 100_000_000;
+
+    const PART_MD5: [u8; 16] = [7; 16];
+
+    /// The SHA-256 a part link declares here, 64 lowercase hex digits
+    fn part_sha256() -> String {
+        "ab".repeat(32)
+    }
+
+    /// The members of a part link body
+    fn part_hashes() -> String {
+        format!(
+            r#""md5":"{}","sha256":"{}""#,
+            BASE64_STANDARD.encode(PART_MD5),
+            part_sha256()
+        )
+    }
+
+    /// Record part 1 of `upload` under the SHA-256 the links here declare
+    fn record_first_part(upload: &mut UploadSession) {
+        let size = upload.expected_part_size(1).expect("a first part");
+        upload.parts.insert(
+            UploadSession::part_key(1),
+            UploadPartRecord {
+                size,
+                etag: "etag-1".to_string(),
+                sha256: part_sha256(),
+            },
+        );
+    }
+
+    /// Switched on, with direct download and its credential. Links are
+    /// signed for the scratch bucket; no request is sent with one.
+    fn direct_download_block() -> E2eeAttachmentFeatures {
+        let mut block = switched_on();
+        block.download_transfer = TransferMode::Direct;
+        block.chunked_bucket = TEST_BUCKET.to_string();
+        block.download_signing_key_id = "w4r-download-key-id".to_string();
+        block.download_signing_secret = "w4r-download-signing-secret".to_string();
+        assert!(
+            block.clone().for_autumn().is_enabled(),
+            "{}",
+            block.startup_report()
+        );
+        block
+    }
+
+    /// Switched on, with direct upload and its credential
+    fn direct_upload_block() -> E2eeAttachmentFeatures {
+        let mut block = switched_on();
+        block.upload_transfer = TransferMode::Direct;
+        block.chunked_bucket = TEST_BUCKET.to_string();
+        block.upload_signing_key_id = "w4r-upload-key-id".to_string();
+        block.upload_signing_secret = "w4r-upload-signing-secret".to_string();
+        assert!(
+            block.clone().for_autumn().is_enabled(),
+            "{}",
+            block.startup_report()
+        );
+        block
+    }
+
+    /// A signed-in DM device whose token the router accepts
+    #[allow(clippy::disallowed_methods)]
+    async fn dm_caller(db: &Database, user_id: &str, n: u32) -> (User, Session) {
+        let caller = sign_in(db, user_id, &device(n)).await;
+        db.insert_user(&caller.0).await.unwrap();
+        db.save_session(&caller.1).await.unwrap();
+        caller
+    }
+
+    /// A `Pending` DM session of Alice's device 1, with nothing in the store
+    fn dm_upload() -> UploadSession {
+        let kind = UploadSessionKind::E2ee {
+            sender_device_id: device(1),
+            recipients: vec![E2EEBlobRecipient {
+                user_id: BOB.to_string(),
+                device_id: device(1),
+                fetched: false,
+                served: 0,
+            }],
+        };
+        let mut upload = UploadSession::new_e2ee(
+            ALICE.to_string(),
+            kind,
+            TOTAL,
+            revolt_files::CHUNK_SIZE as i64,
+            TEST_BUCKET.to_string(),
+            revolt_database::iso8601_timestamp::Duration::hours(48),
+        );
+        upload.s3_upload_id = format!("no-such-upload-{}", upload.id);
+        upload
+    }
+
+    /// A chunked row of Alice's device 1 for Bob's device 1 that says it
+    /// holds 2 MiB, at its canonical key, over a small stand-in object: the
+    /// link route reads the size from the row and asks the store only
+    /// whether the object is there
+    async fn dm_chunked_blob(db: &Database) -> E2EEBlob {
+        let id = ulid::Ulid::new().to_string();
+        let blob = E2EEBlob {
+            path: Some(format!("e2ee_chunked/{id}")),
+            id,
+            uploader_user_id: ALICE.to_string(),
+            uploader_device_id: device(1),
+            size: 2 * 1024 * 1024,
+            bucket_id: TEST_BUCKET.to_string(),
+            iv: String::new(),
+            key_id: None,
+            chunked: true,
+            expires_at: None,
+            recipients: vec![E2EEBlobRecipient {
+                user_id: BOB.to_string(),
+                device_id: device(1),
+                fetched: false,
+                served: 0,
+            }],
+        };
+        put_raw_object(&blob.object_path(), b"stand-in object").await;
+        db.insert_e2ee_blob(&blob).await.unwrap();
+        blob
+    }
+
+    /// The three DM routes over HTTP, on the driver `TEST_DB` names: what
+    /// each answers under each switch (contract 2.12), its body limit, its
+    /// rate bucket, and `Cache-Control` on every answer that holds a link
+    /// or stands in for one
+    #[tokio::test]
+    async fn dm_link_and_commit_routes_over_http() {
+        with_db(true, |db| async move {
+            let alice = dm_caller(&db, ALICE, 1).await;
+            let bob = dm_caller(&db, BOB, 1).await;
+            let address = serve_limited(db.clone()).await;
+            let alice = alice.1.token.as_str();
+            let bob = bob.1.token.as_str();
+
+            // A session with nothing recorded, one with its first part
+            // recorded, and a chunked blob for Bob's device
+            let open = dm_upload();
+            let mut recorded = dm_upload();
+            record_first_part(&mut recorded);
+            for upload in [&open, &recorded] {
+                db.insert_upload_session(upload).await.unwrap();
+            }
+            let blob = dm_chunked_blob(&db).await;
+
+            let blob_link = format!("/e2ee/{}/link", blob.id);
+            let part_link =
+                |upload: &UploadSession| format!("/e2ee/upload/{}/part/1/link", upload.id);
+            let part_commit =
+                |upload: &UploadSession| format!("/e2ee/upload/{}/part/1/commit", upload.id);
+            let range_fields = r#""start":0,"end":1048575"#;
+            let range = format!("{{{range_fields}}}");
+            let hash_fields = part_hashes();
+            let hashes = format!("{{{hash_fields}}}");
+
+            // Block on, both switches at `proxied`: no link of either kind,
+            // before any lookup
+            let proxied = override_block(switched_on());
+            let reply = post_json(address, bob, &blob_link, range.as_bytes()).await;
+            assert_eq!(reply.json(), direct_disabled());
+            assert_limit(&reply, "100");
+            let missing_blob = format!("/e2ee/{}/link", ulid::Ulid::new());
+            let reply = post_json(address, bob, &missing_blob, range.as_bytes()).await;
+            assert_eq!(reply.json(), direct_disabled());
+            for upload in [&open, &recorded] {
+                let reply = post_json(address, alice, &part_link(upload), hashes.as_bytes()).await;
+                assert_eq!(reply.json(), direct_disabled());
+                assert_limit(&reply, "30");
+            }
+
+            // The commit is open while the switch says `proxied`: it gets
+            // past the gates and the lookup, to the part no link was issued
+            // for. Another caller's session and a missing one are the 404.
+            let reply = post_empty(address, alice, &part_commit(&open)).await;
+            assert_eq!(reply.json(), invalid_operation());
+            assert_limit(&reply, "30");
+            let reply = post_empty(address, bob, &part_commit(&open)).await;
+            assert_eq!(reply.json(), not_found());
+            let missing = format!("/e2ee/upload/{}/part/1/commit", ulid::Ulid::new());
+            let reply = post_empty(address, alice, &missing).await;
+            assert_eq!(reply.json(), not_found());
+
+            // Each link route takes a body of exactly its limit and not one
+            // byte more. The two bodies differ by one byte of padding, so
+            // the limit alone can refuse.
+            for (token, path, fields) in [
+                (bob, blob_link.clone(), range_fields),
+                (alice, part_link(&open), hash_fields.as_str()),
+            ] {
+                let exact = json_of_len(fields, super::LINK_BODY_LIMIT);
+                let reply = post_json(address, token, &path, &exact).await;
+                assert_eq!(reply.json(), direct_disabled(), "{path}");
+                let over = json_of_len(fields, super::LINK_BODY_LIMIT + 1);
+                let reply = post_json(address, token, &path, &over).await;
+                assert_eq!(reply.status, StatusCode::PAYLOAD_TOO_LARGE, "{path}");
+            }
+            drop(proxied);
+
+            // Uploads direct: the part link answers. A part that is already
+            // recorded under the declared SHA-256 needs no link, and that
+            // answer is not stored either. Downloads are another switch.
+            let upload_direct = override_block(direct_upload_block());
+            let reply = post_json(address, alice, &part_link(&recorded), hashes.as_bytes()).await;
+            assert_eq!(reply.json(), (200, serde_json::json!({ "recorded": true })));
+            assert_never_cached(&reply);
+            assert_limit(&reply, "30");
+            let reply = post_json(address, bob, &blob_link, range.as_bytes()).await;
+            assert_eq!(reply.json(), direct_disabled());
+            drop(upload_direct);
+
+            // Downloads direct: the blob link answers a signed link. Uploads
+            // are another switch.
+            let _download_direct = override_block(direct_download_block());
+            let _date = override_store_date(Some(now_secs()));
+            let reply = post_json(address, bob, &blob_link, range.as_bytes()).await;
+            assert_signed_link(&reply);
+            assert_limit(&reply, "100");
+            let reply = post_json(address, alice, &part_link(&open), hashes.as_bytes()).await;
+            assert_eq!(reply.json(), direct_disabled());
+
+            let _ = delete_from_s3(TEST_BUCKET, &blob.object_path()).await;
+        })
+        .await;
+    }
+
+    /// A fresh reservation of `MEMBER`'s device in `CHANNEL` for a chunked
+    /// file of `size` bytes
+    fn chunked_reservation(blob_id: &str, size: i64) -> ProtectedChannelBlob {
+        let now = Timestamp::now_utc();
+        ProtectedChannelBlob {
+            id: blob_id.to_string(),
+            channel_id: CHANNEL.to_string(),
+            server_id: SERVER.to_string(),
+            uploader_user_id: MEMBER.to_string(),
+            uploader_device_id: DEVICE.to_string(),
+            size,
+            bucket_id: TEST_BUCKET.to_string(),
+            path: ProtectedChannelBlob::object_path(CHANNEL, blob_id),
+            chunked: true,
+            state: ProtectedBlobState::Reserved,
+            message_id: None,
+            deleted_reason: None,
+            held: false,
+            reserved_until: now.checked_add(revolt_database::iso8601_timestamp::Duration::hours(2)),
+            created_at: now,
+            updated_at: now,
+        }
+    }
+
+    /// A `Pending` chunked session of `MEMBER`'s device in `CHANNEL` for
+    /// the row `blob_id`, with nothing in the store
+    fn channel_upload(blob_id: &str) -> UploadSession {
+        let kind = UploadSessionKind::ProtectedChannel {
+            channel_id: CHANNEL.to_string(),
+            server_id: SERVER.to_string(),
+            blob_id: blob_id.to_string(),
+            sender_device_id: DEVICE.to_string(),
+        };
+        let mut upload = UploadSession::new_e2ee(
+            MEMBER.to_string(),
+            kind,
+            TOTAL,
+            revolt_files::CHUNK_SIZE as i64,
+            TEST_BUCKET.to_string(),
+            revolt_database::iso8601_timestamp::Duration::hours(48),
+        );
+        upload.s3_upload_id = format!("no-such-upload-{}", upload.id);
+        upload
+    }
+
+    /// The channel download link over HTTP: what it answers with no block,
+    /// with both switches at `proxied` and with downloads direct, its body
+    /// limit, its rate bucket and `Cache-Control` on the link. The channel
+    /// part routes read the process config, which holds no block here: they
+    /// answer their own 404 (contract 10.4).
+    #[tokio::test]
+    async fn protected_link_routes_over_http() {
+        let _settings = override_settings(true);
+        let db = Database::Reference(Default::default());
+        seed(&db).await;
+        let address = serve_limited(db.clone()).await;
+        let member = token(SESSION);
+        let outsider = token(OUTSIDER_SESSION);
+
+        // A chunked file of the member's device: uploaded, not attached
+        let data: Vec<u8> = (0..200u8).collect();
+        let blob_id = ulid::Ulid::new().to_string();
+        let row = chunked_reservation(&blob_id, 200);
+        db.insert_protected_blob_reserved(&row, 1_000_000_000, 100)
+            .await
+            .unwrap();
+        put_raw_object(&row.path, &data).await;
+        db.mark_protected_blob_uploaded(&blob_id).await.unwrap();
+
+        let link = format!("/protected/{CHANNEL}/blobs/{blob_id}/link");
+        let range_fields = r#""start":0,"end":199"#;
+        let range = format!("{{{range_fields}}}");
+
+        // No block (production today): off for every caller, before any
+        // lookup
+        let in_config = config().await.features.e2ee_attachments.for_autumn();
+        assert!(
+            !in_config.is_enabled(),
+            "this test needs a process of its own"
+        );
+        for caller in [&member, &outsider] {
+            let reply = post_json(address, caller, &link, range.as_bytes()).await;
+            assert_eq!(reply.json(), direct_disabled());
+            assert_limit(&reply, "100");
+        }
+
+        // Block on, both switches at `proxied`: the same
+        let proxied = override_block(switched_on());
+        for caller in [&member, &outsider] {
+            let reply = post_json(address, caller, &link, range.as_bytes()).await;
+            assert_eq!(reply.json(), direct_disabled());
+        }
+
+        // A body of exactly the limit, and one byte more
+        let exact = json_of_len(range_fields, PROTECTED_BLOB_LINK_BODY_LIMIT);
+        let reply = post_json(address, &member, &link, &exact).await;
+        assert_eq!(reply.json(), direct_disabled());
+        let over = json_of_len(range_fields, PROTECTED_BLOB_LINK_BODY_LIMIT + 1);
+        let reply = post_json(address, &member, &link, &over).await;
+        assert_eq!(reply.status, StatusCode::PAYLOAD_TOO_LARGE);
+        assert_eq!(channel_egress(&db).await, 0);
+        drop(proxied);
+
+        // Downloads direct: a signed link, charged by its range. A caller
+        // without access gets the one 404 and nothing is charged.
+        let _direct = override_block(direct_download_block());
+        let _date = override_store_date(Some(now_secs()));
+        let reply = post_json(address, &member, &link, range.as_bytes()).await;
+        assert_signed_link(&reply);
+        assert_limit(&reply, "100");
+        assert_eq!(channel_egress(&db).await, 200);
+        let reply = post_json(address, &outsider, &link, range.as_bytes()).await;
+        assert_eq!(reply.json(), not_found());
+        assert_eq!(channel_egress(&db).await, 200);
+
+        // The part routes, with no block in the config: the kind's own 404
+        // for a session that exists, each in its own bucket
+        let upload = channel_upload(&ulid::Ulid::new().to_string());
+        db.insert_upload_session(&upload).await.unwrap();
+        let part = format!("/protected/{CHANNEL}/uploads/{}/part/1", upload.id);
+        let hashes = format!("{{{}}}", part_hashes());
+        let reply = post_json(address, &member, &format!("{part}/link"), hashes.as_bytes()).await;
+        assert_eq!(reply.json(), not_found());
+        assert_limit(&reply, "30");
+        let reply = post_empty(address, &member, &format!("{part}/commit")).await;
+        assert_eq!(reply.json(), not_found());
+        assert_limit(&reply, "30");
+
+        let _ = delete_from_s3(&row.bucket_id, &row.path).await;
+    }
+
+    /// Set `[features.e2ee_attachments]` of the process config through the
+    /// environment, before the config is first read, and return it as
+    /// autumn reads it. Fails when the config was read before: the caller
+    /// needs a process of its own (nextest).
+    async fn config_block(settings: &[(&str, &str)]) -> E2eeAttachmentFeatures {
+        std::env::set_var("REVOLT__FILES__S3__DEFAULT_BUCKET", TEST_BUCKET);
+        for (key, value) in settings {
+            std::env::set_var(format!("REVOLT__FEATURES__E2EE_ATTACHMENTS__{key}"), value);
+        }
+
+        let block = config().await.features.e2ee_attachments.for_autumn();
+        assert!(
+            block.is_enabled(),
+            "this test needs a process of its own: {}",
+            block.startup_report()
+        );
+        block
+    }
+
+    /// The channel part routes with the block on and both switches at
+    /// `proxied` (contract 2.12 row 2): the part link is `FeatureDisabled`
+    /// before any lookup, the commit is open, and the link takes a body of
+    /// its limit and no more. Reads the real config, so it needs a process
+    /// of its own (nextest).
+    #[tokio::test]
+    async fn protected_part_routes_while_proxied_over_http() {
+        let block = config_block(&[("ENABLED", "true")]).await;
+        assert_eq!(block.upload_transfer, TransferMode::Proxied);
+        assert_eq!(block.download_transfer, TransferMode::Proxied);
+
+        let _settings = override_settings(true);
+        let db = Database::Reference(Default::default());
+        seed(&db).await;
+        let address = serve_limited(db.clone()).await;
+        let member = token(SESSION);
+        let outsider = token(OUTSIDER_SESSION);
+
+        let upload = channel_upload(&ulid::Ulid::new().to_string());
+        db.insert_upload_session(&upload).await.unwrap();
+        let part = format!("/protected/{CHANNEL}/uploads/{}/part/1", upload.id);
+        let missing = format!("/protected/{CHANNEL}/uploads/{}/part/1", ulid::Ulid::new());
+        let hash_fields = part_hashes();
+        let hashes = format!("{{{hash_fields}}}");
+
+        // The link: off for every caller and every session, before any
+        // lookup
+        for (caller, path) in [(&member, &part), (&member, &missing), (&outsider, &part)] {
+            let reply =
+                post_json(address, caller, &format!("{path}/link"), hashes.as_bytes()).await;
+            assert_eq!(reply.json(), direct_disabled(), "{path}");
+            assert_limit(&reply, "30");
+        }
+
+        // The commit is open: it gets past the gates and the lookup, to the
+        // part no link was issued for. A missing session and a caller
+        // without access are the one 404.
+        let reply = post_empty(address, &member, &format!("{part}/commit")).await;
+        assert_eq!(reply.json(), invalid_operation());
+        assert_limit(&reply, "30");
+        for (caller, path) in [(&member, &missing), (&outsider, &part)] {
+            let reply = post_empty(address, caller, &format!("{path}/commit")).await;
+            assert_eq!(reply.json(), not_found(), "{path}");
+        }
+
+        // A body of exactly the limit, and one byte more
+        let exact = json_of_len(&hash_fields, super::LINK_BODY_LIMIT);
+        let reply = post_json(address, &member, &format!("{part}/link"), &exact).await;
+        assert_eq!(reply.json(), direct_disabled());
+        let over = json_of_len(&hash_fields, super::LINK_BODY_LIMIT + 1);
+        let reply = post_json(address, &member, &format!("{part}/link"), &over).await;
+        assert_eq!(reply.status, StatusCode::PAYLOAD_TOO_LARGE);
+    }
+
+    /// The channel part link with uploads direct: its answer reaches the
+    /// client marked as never to be stored. The part is already recorded
+    /// under the declared SHA-256, so the answer is `recorded` and no store
+    /// is asked. Reads the real config, so it needs a process of its own
+    /// (nextest).
+    #[tokio::test]
+    async fn protected_part_link_answer_is_never_cached_over_http() {
+        let block = config_block(&[
+            ("ENABLED", "true"),
+            ("UPLOAD_TRANSFER", "direct"),
+            ("CHUNKED_BUCKET", TEST_BUCKET),
+            ("UPLOAD_SIGNING_KEY_ID", "w4r-upload-key-id"),
+            ("UPLOAD_SIGNING_SECRET", "w4r-upload-signing-secret"),
+        ])
+        .await;
+        assert_eq!(block.upload_transfer, TransferMode::Direct);
+
+        let _settings = override_settings(true);
+        let db = Database::Reference(Default::default());
+        seed(&db).await;
+        let address = serve_limited(db.clone()).await;
+        let member = token(SESSION);
+
+        // A reserved row and its session, part 1 recorded
+        let blob_id = ulid::Ulid::new().to_string();
+        let row = chunked_reservation(&blob_id, TOTAL);
+        db.insert_protected_blob_reserved(&row, 1_000_000_000, 100)
+            .await
+            .unwrap();
+        let mut upload = channel_upload(&blob_id);
+        record_first_part(&mut upload);
+        db.insert_upload_session(&upload).await.unwrap();
+
+        let link = format!("/protected/{CHANNEL}/uploads/{}/part/1/link", upload.id);
+        let hashes = format!("{{{}}}", part_hashes());
+        let reply = post_json(address, &member, &link, hashes.as_bytes()).await;
+        assert_eq!(reply.json(), (200, serde_json::json!({ "recorded": true })));
+        assert_never_cached(&reply);
+        assert_limit(&reply, "30");
+
+        // A caller without access gets the one 404
+        let outsider = token(OUTSIDER_SESSION);
+        let reply = post_json(address, &outsider, &link, hashes.as_bytes()).await;
+        assert_eq!(reply.json(), not_found());
     }
 }

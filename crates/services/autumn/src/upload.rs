@@ -164,7 +164,6 @@ pub(crate) async fn assemble_once(session: &UploadSession) -> Result<()> {
 }
 
 /// What the store's part listing says about a session's recorded parts
-#[allow(dead_code)] // 3b: lane R removes
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ListingVerdict {
     /// A whole listing, and it is exactly the recorded parts
@@ -188,7 +187,6 @@ pub(crate) enum ListingVerdict {
 /// answers. An error means the call should not have been made: a plaintext
 /// session (its records hold plaintext sizes over sealed parts), or a part
 /// set that is not complete.
-#[allow(dead_code)] // 3b: lane R removes
 pub(crate) async fn compare_listing(session: &UploadSession) -> Result<ListingVerdict> {
     if session.kind == UploadSessionKind::Attachment {
         return Err(create_error!(InternalError));
@@ -220,7 +218,6 @@ pub(crate) async fn compare_listing(session: &UploadSession) -> Result<ListingVe
 }
 
 /// A whole listing against the recorded parts
-#[allow(dead_code)] // 3b: lane R removes
 fn listing_verdict(session: &UploadSession, listed: &[revolt_files::S3Part]) -> ListingVerdict {
     if listed.len() != session.parts.len() {
         return ListingVerdict::Mismatch;
@@ -248,7 +245,6 @@ fn listing_verdict(session: &UploadSession, listed: &[revolt_files::S3Part]) -> 
 
 /// Size of the object at a session's path, `None` if there is none. Read
 /// after `assemble_once`, on every entry, against the declared total.
-#[allow(dead_code)] // 3b: lane R removes
 pub(crate) async fn stored_size(session: &UploadSession) -> Result<Option<u64>> {
     #[cfg(test)]
     if let Some(size) = tests::size_fault() {

@@ -9389,14 +9389,17 @@ keeps the row for the next sweep.
   not answer in that time is a listing failure like any other: the same log line, the pass
   ends, and the sweep still returns Ok. Pass 4 never fails the sweep. Passes 1 to 3 run
   before it and keep their error behavior.
-- **DEPLOY RULE: the bucket must be exclusive to one database.** Pass 4 deletes every
-  `e2ee_chunked/` object older than 24 h that the CONNECTED database does not know. Both
-  halves follow:
+- **DEPLOY RULE: each bucket pass 4 lists must be exclusive to one database: the default
+  bucket and, when it is another one, the chunked bucket (`chunked_bucket`, 7.7.19).** Pass 4
+  deletes every `e2ee_chunked/` object older than 24 h that the CONNECTED database does not
+  know. Both halves follow:
   - No crond with another database (dev, staging, build box) may run against the production
     bucket. It would delete live files.
   - No other environment's autumn may write `e2ee_chunked/` objects into the production
     bucket. The production crond would delete them.
-- The sweep reads stored fields only, never the config block. It runs with the feature off, so
+- Passes 1 to 3 read stored fields only, never the config block. Pass 4 reads one value of it,
+  the chunked bucket's name, through the `chunked_bucket()` helper, whatever the switches and
+  the block's faults say (7.7.19). The sweep runs with the feature off, so
   what a flag-on period left behind is still cleaned up after a flag-off rollback.
 - Nothing lists `e2ee_pc/` for objects without a row; that is still arm (c)'s (7.7.17).
 
@@ -9531,6 +9534,378 @@ slice-4 engine fetches in closed ranges (below). Slice 5 needs copy for `FileToo
   routed.
 - Known and still open: the store deletes of the blob sweep have no timeout. Only the pass-4
   listing has one.
+
+#### 7.7.19 Phase 4 slice 3b: direct transfer with R2 (owner decisions O2, O3, O6 to O11)
+
+Slice 3b lets a client move the bytes of a chunked E2EE file to and from the object store
+itself. Autumn hands out a short-lived signed link for one range of a blob, or for one part of
+an upload, after the checks and the charges of 7.7.17 and 7.7.18. The bytes of a link never
+pass through autumn. The proxied routes stay and are the fallback. One-shot blobs and
+plaintext uploads have no links. It ships dark: two switches, both `proxied` by default.
+Nothing in this section is deployed or switched on. Code: files `implementation/presign.rs`;
+config `E2eeAttachmentFeatures`; database `models/upload_sessions/`, `models/e2ee/`; autumn
+`e2ee.rs`, `protected_blobs.rs`, `e2ee_upload.rs`, `protected_upload.rs`, `upload.rs`,
+`e2ee_egress.rs`, `api.rs`, `ratelimits.rs`; crond `prune_e2ee_blobs.rs`,
+`prune_upload_sessions.rs`. No new `ErrorType`. No migration: the revision stays 89.
+
+**Routes.** Autumn, all POST, always registered: the switches decide the answer.
+
+| Path | Body | Answer | Bucket, requests per 10 s |
+|---|---|---|---|
+| `/e2ee/{blob_id}/link` | `{ start, end }` | `200 { url, expires_in }` | `e2ee_link`, 100 |
+| `/protected/{channel_id}/blobs/{blob_id}/link` | `{ start, end }` | `200 { url, expires_in }` | `e2ee_link`, 100 |
+| `/e2ee/upload/{session_id}/part/{n}/link` | `{ md5, sha256 }` | `200 { url, expires_in }` or `200 { recorded: true }` | `upload_part_link`, 30 |
+| `/e2ee/upload/{session_id}/part/{n}/commit` | none | `200 {}` | `upload_part_commit`, 30 |
+| `/protected/{channel_id}/uploads/{session_id}/part/{n}/link` | `{ md5, sha256 }` | as the DM part link | `upload_part_link`, 30 |
+| `/protected/{channel_id}/uploads/{session_id}/part/{n}/commit` | none | `200 {}` | `upload_part_commit`, 30 |
+
+- `start` and `end` are byte offsets into the ciphertext, `end` inclusive. `md5` is the
+  standard base64 of the part's 16 MD5 bytes, `sha256` its 64 lowercase hex digits; any other
+  form is `InvalidOperation` (400).
+- `expires_in` is the link's lifetime in seconds. Every link answer carries `Cache-Control:
+  private, no-store`. A link is never logged: the signed link type has no `Display`, no
+  `Serialize` and a `Debug` that prints nothing of it, and no error carries it.
+- The rate arms pin the method, the literal segments and the segment count, above the generic
+  arms, as the ack arm does (7.7.18).
+
+**Config**, all in `[features.e2ee_attachments]`:
+
+| Key | Default | Rule |
+|---|---|---|
+| `download_transfer`, `upload_transfer` | `proxied` | `proxied` or `direct`; any other word is a load fault |
+| `link_ttl_secs` | 60 | 15 to 300 |
+| `direct_alert_bytes_per_day` | 1,000,000,000,000 | 1 to 9,223,372,036,854,775,807; it only alerts |
+| `chunked_bucket` | empty: `files.s3.default_bucket` | must be set while either switch is `direct` |
+| `download_signing_key_id`, `download_signing_secret` | empty | the signing rule below |
+| `upload_signing_key_id`, `upload_signing_secret` | empty | the signing rule below |
+
+- **The two switches are independent.** `download_transfer = "direct"` turns the two download
+  link routes on. `upload_transfer = "direct"` turns the two part link routes on. Commit is
+  not behind a switch (below).
+- **The signing rule is autumn's only.** A switch at `direct` whose direction has an empty
+  signing key id or secret is a fault. Autumn reads the block through `for_autumn()`, which
+  adds that fault to the load faults: `is_enabled()` is false and the WHOLE feature is off in
+  autumn, loudly, exactly as with an invalid block (7.7.17), not only the direction at fault.
+  The fault names the key, never a value. Crond never applies the rule: it holds no signing
+  credential, reads the same block, and keeps sweeping. With both switches at `proxied`, empty
+  credentials are valid.
+- The rule sees an EMPTY credential only. A wrong one is not detected by autumn: the store
+  refuses its links with a 403 and the client falls back (below).
+- Secrets print as `<redacted>` and key ids as `<set>` or `<empty>`.
+- `GET /e2ee/upload/limits` gains `transfer: { download, upload }`, each `proxied` or
+  `direct`, for both kinds: the block's values while it is on as autumn reads it, else both
+  `proxied`.
+- An autumn or crond below slice 3b does not know these keys, and an unknown key is a load
+  fault there: the feature is off on that build. See the floors.
+
+**What a link grants.** One request to the store, signed by query string. The URL is
+path-style: the store endpoint, the bucket, the object key.
+
+| | Download link | Part link |
+|---|---|---|
+| Method | GET | PUT (UploadPart) |
+| Object | the blob's own key, in the chunked bucket | the session's own key, upload id and part number |
+| Bound by signed headers | `range: bytes={start}-{end}`, the one range asked for | `content-length`, `content-md5`, `x-amz-content-sha256`: the part's expected size and the two declared hashes |
+| Size ceiling | 33,554,432 bytes (32 MiB) | 33,554,432 bytes, one full part |
+| Lifetime | `link_ttl_secs` from the store's clock at signing | the same |
+
+- **One key only.** The signer takes the kind and the id, builds the key itself
+  (`e2ee_chunked/{id}`, or `e2ee_pc/{channel_id}/{id}`) and signs only when the stored path is
+  EQUAL to it, never a prefix test. Every id must be a 26-character upper-case ULID. A one-shot
+  object, a plaintext object, another channel's object and a corrupt row are refused.
+- **One signer, two operations.** It signs a ranged GET and an UploadPart. There is no code
+  path for DELETE, a listing or a whole-object PUT. The signer itself refuses a range or a
+  part over 32 MiB and a lifetime over 300 s, whatever its caller asks.
+- A download link also signs `response-cache-control=no-store`,
+  `response-content-type=application/octet-stream` and
+  `response-content-disposition=attachment`. A part link never carries an `x-amz-checksum-*`
+  parameter.
+- **What it does not grant.** No other range, part, object or method. No key: the bytes are
+  ciphertext, and name, type and key stay in the envelope. It is not tied to a session: the
+  link alone is the credential until it expires, so whoever holds it can use it.
+- The URL shows the store host, the bucket name, the object key and the signing key id. None
+  is a secret.
+- That the store refuses another range, another length and other bytes is the store's
+  behavior, proven against R2 before the build and not by the build's tests: the tests that
+  PUT through a part link run against R2 only and are not a build gate.
+
+**Download link, in order.** Both kinds. "404" is the kind's one `NotFound`.
+
+1. The kind's flags, as its fetch: `e2ee_enabled` (DM), or checks 1 and 1b of 7.7.3 (channel).
+   Then the block is on as autumn reads it AND `download_transfer` is `direct`, else
+   `FeatureDisabled { feature: "e2ee_direct" }`. All of it before any lookup: with the switch
+   off, a blob that exists answers like one that does not.
+2. Admit, by the code the fetch uses. DM: steps 1 and 2 of the chunked GET (7.7.18), so a
+   device that released the blob gets the 404. Channel: checks 1 to 7 of 7.7.3. A blob that is
+   not chunked is the same 404.
+3. For an admitted caller only: a row whose bucket is not the chunked bucket, or whose stored
+   path is not its canonical key, answers `FeatureDisabled { feature: "e2ee_direct" }`, and
+   the client uses the proxied route. The second case is logged as
+   `E2EE_LINK_PATH_NOT_CANONICAL`.
+4. The range rule: `start <= end < size`, at most 33,554,432 bytes, and at least
+   `min(1,048,576, size - start)` bytes. Else `InvalidOperation` (400). Nothing is read from
+   a counter or the store, nothing is charged.
+5. The budgets, reads only, WITHOUT the fleet step. DM: the served cap, the sender's day and
+   the recipient's day (`check_dm_chunked_budgets`). Channel: the channel's egress budget and
+   the member's share (7.7.12). Refusals as on the fetch.
+6. The store HEAD: the object must exist, else the 404. A store failure is a 500. Neither is
+   charged.
+7. The clock check (below), on the `Date` of that HEAD answer: a 500, nothing charged.
+8. The charge, by the signed length `end - start + 1`, with the fetch's own call
+   (`charge_dm_chunked` with the M6 split, or `charge_channel_egress`): atomic, before the
+   link exists, never refunded. A device that released the blob since step 2 is the 404.
+9. The `Direct` day counter (below). It only alerts and never fails the request.
+10. Sign, with the download credential, for the chunked bucket and never a bucket a row
+    names. A signing failure is a 500 and the range stays charged: over-count only.
+
+- **The fleet counter is neither read nor written by a link.** `fleet:{day}` bounds bytes that
+  leave through autumn, and a link's bytes do not. The proxied GETs keep their fleet check,
+  meter and cut, and their order (check, open the stream, charge) is unchanged.
+- **The `Direct` day counter.** Document `direct:{day}` in `e2ee_day_counters`, no user. Each
+  link adds its signed length, unconditionally. When the total is at or over
+  `direct_alert_bytes_per_day`, one `E2EE_DIRECT_ALERT day=<day> bytes=<total> mark=<mark>`
+  is raised at ERROR and to Sentry, at most once per UTC day across all instances. A counter
+  fault is logged as `E2EE_DIRECT_COUNT_FAILED` and the link is signed all the same. It
+  counts bytes LINKED, not bytes delivered.
+- A link has no HEAD and no 416: a bad range is the 400 of step 4.
+- A retry needs a new link and pays again, as a dropped range does on the proxied route.
+
+**Part link, in order.**
+
+1. The gates of the kind's part route (7.7.17). Then `upload_transfer` is `direct`, else
+   `FeatureDisabled { feature: "e2ee_direct" }`. Both before the lookup. With the block off or
+   invalid the answer is the kind's 404, as on its part route.
+2. The lookup of the part route: the calling device's own session of that kind (and that
+   channel), else the 404 (I9).
+3. The state and M4, then the tier again, as the part route.
+4. The part number gives the expected size; the hash forms. Else `InvalidOperation`.
+5. Channel kind only: the row is read and must be `Reserved`, else the upload is given up and
+   the answer is the 404, so an owner's release stops new links at once. The reservation is
+   NOT extended: a link costs nothing to ask for and is not activity.
+6. A session whose bucket is not the chunked bucket: `FeatureDisabled`; it keeps to the
+   proxied PUT.
+7. A part already recorded: the same SHA-256 answers `{ recorded: true }` and no link;
+   another is `UploadSessionConflict` (409).
+8. The store clock (below). A refusal is a 500 and writes nothing.
+9. The intent (below). Refused: the session is read again. Recorded meanwhile with the same
+   SHA-256 is `{ recorded: true }`; a session no longer `Pending` gets its state answer;
+   everything else is the 409.
+10. Sign, with the upload credential, for the chunked bucket and the session's own path,
+    upload id, part number, expected size and the declared hashes.
+
+**The intent.** `intents` on the upload session, keyed like `parts`: `{ md5, sha256,
+issued_at }`, both hashes as lowercase hex. Absent on older rows; no migration.
+
+- **One conditional update writes it.** It succeeds only while the session is of a raw kind
+  and `Pending`, the part is not recorded, no proxied PUT holds a claim on it younger than 10
+  minutes, the part has no intent with other hashes, and the part already holds an intent or
+  fewer than 4 parts do (`UPLOAD_PART_INTENT_CAP`). Anything else changes nothing. Both
+  drivers.
+- **The cap is 4 open intents per session.** A link for a fifth part is the 409; the client
+  commits one, or asks again for one it holds.
+- **An intent never expires and is never replaced.** The first declaration wins. The same
+  hashes again give a fresh link and keep the first `issued_at`. It ends at commit, at a
+  proxied record of that part, or with the session.
+- **The proxied PUT respects it.** For the raw kinds the PUT now computes the body's MD5
+  beside its SHA-256. Its claim and its record are refused while the part holds an intent
+  with other hashes (the 409), and its record clears the part's intent in the same update.
+  The plaintext path passes no hashes and is unchanged.
+- Status (both kinds) gains `intents`: the part numbers that hold an intent and no record,
+  ascending. Numbers only. A client that crashed asks for the same link again with the same
+  hashes, or commits.
+
+**Commit, in order.** Commit records a part the client sent straight to the store, after
+autumn has read it back. It is open while `upload_transfer` says `proxied`, so a part sent
+before a switch back is not sent twice. Every other gate of the part route applies: with the
+block off or invalid it is the 404.
+
+1. Gates, lookup, state, M4 and the tier, as the part route.
+2. The part is already recorded (a repeat): the part is read back from the store. Listed
+   under the recorded ETag: 200. Another ETag, or no such part: the 409. The multipart upload
+   gone: the 404. Nothing is written and the reservation is not extended.
+3. No intent for the part: `InvalidOperation` (400).
+4. The part is read back (ListParts for that one part). Not there yet: `UploadIncomplete`
+   (400); the intent stays and nothing is charged. The multipart upload gone: the abort's 404.
+   A store error: 500.
+5. The stored size is not the expected size, or the stored ETag is not the intent's MD5: the
+   upload ENDS. The session goes `Aborted` by a compare-and-set on `Pending`, its multipart
+   upload is aborted, and the request that flipped it counts it as a self-abort (7.7.18:
+   `charge_e2ee_self_abort` on the DM kind, `self_abort_chunked_protected_reservation` on the
+   channel kind). Logged at warn as `E2EE_COMMIT_PART_MISMATCH`. The answer is the 404. A
+   request that did not flip the session charges nothing and answers by the session's state.
+6. Channel kind: extend `reserved_until`, as a proxied part does. Lost: give up, the 404.
+7. One update records `{ size, etag, sha256 }` and removes the intent and any stale claim on
+   the part. It matches only while the part is unrecorded and its intent holds the same
+   hashes, so a recorded part is never rewritten. No match: the session is read again and
+   answered by step 2, or by its state.
+
+- The recorded ETag is the store's string as listed; quotes are normalized on both sides of
+  every compare and nowhere else. The recorded `sha256` of a committed part is the one the
+  client declared; of a proxied part, the one autumn computed. Nothing a recipient sees
+  derives from it: the recipient verifies the whole ciphertext.
+- A commit that races an abort answers the 404, as the part route does.
+
+**Complete: two new checks, for every raw-kind session, whatever the switches say.** Proxied
+uploads get them too. The rest of 7.7.17 is unchanged.
+
+- **The listing compare**, after the existing checks, while the session is still `Pending`
+  and before the compare-and-set of 7.7.17. The store's full part listing must be the
+  recorded parts: the same count and, per part, the same size and ETag.
+  - **Mismatch:** the upload ends, charged, as at commit step 5: only the request whose
+    write flipped the session ends it and is counted. Logged as
+    `E2EE_COMPLETE_PARTS_MISMATCH`. The answer is the 404, which sends the client back to
+    create. A request that lost the flip reads the session again and joins: `Completed` is
+    `{ id }`, `Completing` is the re-entry, `Aborted` the 404, still `Pending` the 409.
+  - **Gone** (the store knows no such upload: assembled by a complete that won, or aborted):
+    the session is read again. `Completed` or `Completing` is joined. `Aborted` or still
+    `Pending` is the abort's 404. Nothing is ended and nothing is charged.
+  - **Unavailable** (the listing failed): the session is read again and joined the same way.
+    Still `Pending` is a 500. Nothing is ended and nothing is charged: a listing that was
+    never read is never a mismatch.
+  - A `Completing` re-entry makes no listing and can end nothing.
+- **The object size**, after the assembly, on EVERY entry, a re-entry and a joined request
+  included: the object at the path must exist and be exactly `total_size` bytes.
+  - No object: 500, logged as `E2EE_COMPLETE_OBJECT_MISSING`. No row is minted or marked.
+  - Another size: 500, logged as `E2EE_COMPLETE_SIZE_MISMATCH`. The session stays
+    `Completing` for the reaper and is never ended, reverted or charged here.
+  - DM kind: no blob row is minted. The object is deleted only when no blob row exists at the
+    session's id; with a row there, an earlier attempt minted it and the object is kept.
+  - Channel kind: the row is released `Deleted { Aborted }` with the reaper's charged call
+    (`release_chunked_protected_reservation`). The object is never deleted here: arm (c)
+    takes it with the row, under the hold checks of 7.7.5.
+- Cost: a paged part listing and one HEAD more per complete.
+
+**The chunked bucket and the credentials.**
+
+- **`chunked_bucket`** names the bucket for NEW chunked E2EE objects of both kinds, through
+  one helper (`chunked_bucket()`); empty means the default bucket. Create stores the session
+  (and the channel row) with it. A stored session or row keeps the bucket it was written
+  with, and the proxied routes work on the stored one. One-shot blobs of both kinds stay in
+  the default bucket.
+- **Links are signed for the chunked bucket only.** A row or a session stored elsewhere (from
+  before the key was set) gets `FeatureDisabled` on its link routes and uses the proxied
+  routes.
+- **Three credentials, two of them new.** The download signing credential signs GET links
+  only. The upload signing credential signs part links only. Autumn's own store calls
+  (create, part listing, HEAD, complete, abort, delete) and crond's sweeps keep the existing
+  store credential, which must therefore reach the chunked bucket too. The signing
+  credentials are meant to be limited to the chunked bucket, read only for downloads; that
+  is set at the store, not checked by this code.
+- **Crond sweeps both buckets.** The multipart sweep (7.7.17) lists `e2ee_chunked/` and
+  `e2ee_pc/`, and pass 4 of the blob sweep (7.7.18) lists `e2ee_chunked/`, in the default
+  bucket and, when it is another one, in the chunked bucket. The same bucket is listed once.
+  A listing that fails for one bucket is logged and counted, and the other is still listed.
+  Crond reads the bucket through the plain helper, whatever the switches and the block's
+  faults say. Arm (c) and the reaper use each row's stored bucket, as before.
+- The one-database-per-bucket rule of 7.7.18 holds for the chunked bucket as for the default
+  one.
+
+**The store clock (30 s).** A link is signed on the store's clock, not autumn's: with a 60 s
+lifetime, a link signed on a clock that runs behind is dead on arrival.
+
+- Autumn keeps the offset between the `Date` of a HeadObject answer and its own clock, per
+  process, in memory.
+- **Download link:** the offset comes from the link's own HEAD (step 6). More than 30 s
+  either way is a 500, logged as `E2EE_LINK_CLOCK_SKEW`. An answer without a `Date` is a 500
+  too, logged as `E2EE_LINK_CLOCK_UNKNOWN`. Both come before the charge.
+- **Part link:** no HEAD of its own. It uses the last noted offset while that is younger than
+  10 minutes, else its own clock. A recent offset over 30 s is the same 500, before the
+  intent is written.
+- **The proxied GETs note the clock and never refuse on it.**
+- A skew 500 does not clear by retrying: the client takes the proxied route (below), and the
+  fix is the host's time sync.
+
+**Accepted residual risk (owner decision O11).**
+
+- **A link is charged once and can be replayed until it expires.** The same range, any number
+  of times, from any host, with no session. Autumn does not see those requests and cannot
+  limit them. So the served cap (4x) and the day budgets bound bytes LINKED; bytes delivered
+  can be higher through replay. A replay delivers only ciphertext that device was already
+  allowed, and none of it passes through autumn.
+- **A link cannot be recalled, and it outlives a release or a removal by its lifetime.** After
+  a device acks or releases a blob, a member loses the seat or leaves the channel, a session
+  is revoked, or the switch goes back to `proxied`, NEW links are refused at once, but a link
+  already issued works until it expires: one range of at most 32 MiB, already charged, for at
+  most `link_ttl_secs` (60 s by default, 300 s at most). The lifetime bounds when a request
+  may start; a started range can finish later. Once the object is deleted (the last ack, a
+  delete, the sweep) the store has nothing to serve.
+- **The controls are the alert and the signing token.** A replay shows only as request volume
+  at the store, so the guard is an alert on the store's read operations, set up by the owner
+  at the store. `E2EE_DIRECT_ALERT` counts linked bytes and does not see a replay. The
+  response is `download_transfer = "proxied"`, a restart of autumn, and deleting the download
+  signing token at the store: that is the only way to end live links before they expire.
+  With both switches at `proxied` the missing credential is valid, so chunked files stay on
+  through the proxied routes.
+- A request to the store carries no identity, so an alert alone names no account.
+- A 5xx after the charge followed by the proxied route charges one range twice. Bounded,
+  over-count only.
+
+**The switch matrix**, on a build of this slice:
+
+| State | Link routes | Commit | Everything else |
+|---|---|---|---|
+| No block, or the block off or invalid | download links `FeatureDisabled`; part links the kind's 404 | the kind's 404 | as 7.7.18 |
+| Block on, both switches `proxied` | `FeatureDisabled` | open | as 7.7.18, plus the two checks at complete and the intent rule on the proxied PUT |
+| `download_transfer = "direct"` | download links answer | open | the same |
+| `upload_transfer = "direct"` | part links answer | open | the same |
+| A switch `direct`, its signing credential empty | as the first row | as the first row | autumn: feature off, as an invalid block; crond: unchanged |
+
+**Deploy order, floors and rollback.** None of it is done or approved here.
+
+- **Order.** Crond first, then autumn, from this slice's build, WITH NO NEW KEY SET. Only when
+  every autumn and every crond runs it: set `chunked_bucket` and the signing keys, restart
+  crond BEFORE autumn (crond must sweep the chunked bucket before autumn writes there), and
+  read autumn's startup report after every config change. Then, after the slice-6 fleet
+  gate, `download_transfer = "direct"`; after a watch period, `upload_transfer = "direct"`.
+- **New floor, from the first time either switch is set to `direct`: no autumn replica and no
+  crond below this slice**, until the switch is back at `proxied` AND every upload session
+  created before the flip back has been reaped (`expires_at` plus the grace, at most 144 h).
+  The steward records the first flip. Why: an older autumn has no commit route, ignores
+  intents on its part PUT and completes without the listing compare and the size check; an
+  older crond does not sweep the chunked bucket.
+- **Rollback of the feature is the switch and a restart of autumn, never a downgrade.** Links
+  already issued die within the lifetime. Sessions go on through the proxied PUT, and commit
+  stays open for parts already sent.
+- **Before any binary downgrade, remove every new key from the block first.** A build below
+  this slice reads an unknown key as a fault and turns the whole feature off.
+- **`chunked_bucket` is the last key removed.** It stays set, on a crond of this slice, until
+  the chunked bucket holds no session, no row and no multipart upload. Removed earlier, the
+  routes still serve stored rows from their stored bucket, but nothing sweeps that bucket's
+  orphans and abandoned multipart uploads.
+- The floors of 7.7.15, 7.7.17 and 7.7.18 still hold.
+- **Owed before a switch can be set to `direct`:** the chunked bucket and the two signing
+  credentials (owner, at the store); the existing store credential extended to the chunked
+  bucket; the alert on the store's read operations; one run of the R2-only part link tests;
+  a read of the production MongoDB version (the intent update uses `$expr` with
+  `$objectToArray`).
+
+**What the client engine must do (slices 4 and 5; not built).** Fail closed on every line:
+never a plaintext retry.
+
+- **`FeatureDisabled` or a 5xx from a link route means the proxied E2EE route for this
+  transfer**, remembered for 15 minutes. Never a link route in a loop, never the plaintext
+  upload path.
+- The transport comes from `transfer` in the limits answer, for both kinds, never from
+  probing.
+- **Bytes fetched straight from the store are digest-verified exactly as proxied ones:** the
+  SHA-256 of the whole ciphertext, before any plaintext is used and before the ack. The store
+  and the link are not trusted for integrity.
+- The download request sends exactly the signed `Range` and accepts only a 206 of exactly
+  that range and length.
+- The part PUT sends exactly `Content-Length`, `Content-MD5` (base64) and
+  `x-amz-content-sha256` (hex), and no other checksum header. The order is hash, link, PUT,
+  commit.
+- The file is encrypted once to a fixed artifact; a retried part carries the same bytes and
+  the same hashes. The first declaration wins on the server.
+- `BadDigest` or `XAmzContentSHA256Mismatch` from the store is terminal for that upload: abort
+  and create again. A 403 from the store: one fresh link, then the proxied route.
+- A 404 from a commit or a complete means start over with a new create; a 409 means retry.
+- The client that talks to the store carries no session token, follows no redirect, and
+  never logs or reports a link.
+- The refusals of 7.7.18 keep their rules on the link routes: the served-cap 429 and the
+  day-budget 429 come from a link as from a GET. The fleet 429 comes from the proxied GET
+  only.
+- Still to be proven there: the engine's own HTTP stack reaching the store on every platform.
 
 ---
 

@@ -243,7 +243,6 @@ pub struct E2eeUploadLimits {
 }
 
 /// Request body for a part link: the hashes of the part the client will send
-#[allow(dead_code)] // 3b: lane R removes
 #[derive(Deserialize, Debug, ToSchema)]
 pub struct E2eePartLinkPayload {
     /// MD5 of the part, standard base64: the `Content-MD5` the PUT must carry
@@ -256,7 +255,6 @@ pub struct E2eePartLinkPayload {
 /// Answer of a part link: `url` and `expires_in`, or `recorded: true` for a
 /// part that is already recorded with the declared SHA-256. No `Debug`:
 /// `url` is a credential until it expires.
-#[allow(dead_code)] // 3b: lane R removes
 #[derive(Serialize, ToSchema)]
 pub struct E2eePartLink {
     /// Where to PUT the part, with exactly the declared length and hashes
@@ -857,7 +855,6 @@ fn part_state_answer(current: &UploadSession) -> Result<()> {
     request_body(content_type = "application/json", content = E2eePartLinkPayload),
     security(("session_token" = []))
 )]
-#[allow(dead_code)] // 3b: lane R removes
 pub async fn link_e2ee_part(
     State(db): State<Database>,
     user: User,
@@ -1017,7 +1014,6 @@ fn recorded_part_answer(recorded: &UploadPartRecord, listed: &S3Part) -> Result<
     ),
     security(("session_token" = []))
 )]
-#[allow(dead_code)] // 3b: lane R removes
 pub async fn commit_e2ee_part(
     State(db): State<Database>,
     user: User,

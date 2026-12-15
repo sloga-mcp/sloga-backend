@@ -5,7 +5,7 @@ use std::sync::Arc;
 use axum::{middleware::from_fn_with_state, Router};
 
 use axum_macros::FromRef;
-use revolt_config::E2eeAttachmentFeatures;
+use revolt_config::{E2eeAttachmentFeatures, TransferMode};
 use revolt_database::mongodb::bson::{doc, Bson, Document};
 use revolt_database::{Database, DatabaseInfo, MongoDb, UploadSessionState};
 use revolt_files::{FileKeyring, COMMITTED_DEFAULT_KEY_FP, LEGACY_KEY_ID};
@@ -58,17 +58,23 @@ struct AppState {
         e2ee::fetch_blob,
         e2ee::delete_blob,
         e2ee::ack_blob,
+        e2ee::link_blob,
         e2ee_upload::create_e2ee_upload,
         e2ee_upload::e2ee_upload_limits,
         e2ee_upload::get_e2ee_upload,
         e2ee_upload::upload_e2ee_part,
+        e2ee_upload::link_e2ee_part,
+        e2ee_upload::commit_e2ee_part,
         e2ee_upload::complete_e2ee_upload,
         e2ee_upload::abort_e2ee_upload,
         protected_blobs::upload_protected_blob,
         protected_blobs::fetch_protected_blob,
+        protected_blobs::link_protected_blob,
         protected_upload::create_protected_upload,
         protected_upload::get_protected_upload,
         protected_upload::upload_protected_part,
+        protected_upload::link_protected_part,
+        protected_upload::commit_protected_part,
         protected_upload::complete_protected_upload,
         protected_upload::abort_protected_upload
     ),
@@ -85,14 +91,23 @@ struct AppState {
             upload::UploadSessionStatus,
             e2ee::BlobUploadPayload,
             e2ee::BlobUploadResponse,
+            e2ee::BlobLinkRequest,
+            e2ee::BlobLinkResponse,
             e2ee_upload::E2eeCreateUploadPayload,
             e2ee_upload::E2eeRecipient,
             e2ee_upload::E2eeUploadSessionStatus,
             e2ee_upload::E2eeUploadLimits,
+            e2ee_upload::E2eeTransfer,
+            e2ee_upload::E2eePartLinkPayload,
+            e2ee_upload::E2eePartLink,
             protected_blobs::ProtectedBlobUploadPayload,
             protected_blobs::ProtectedBlobUploadResponse,
+            protected_blobs::ProtectedBlobLinkPayload,
+            protected_blobs::ProtectedBlobLinkResponse,
             protected_upload::ProtectedCreateUploadPayload,
-            protected_upload::ProtectedUploadSessionStatus
+            protected_upload::ProtectedUploadSessionStatus,
+            protected_upload::ProtectedPartLinkPayload,
+            protected_upload::ProtectedPartLinkResponse
         )
     ),
     tags(
@@ -118,18 +133,66 @@ impl Modify for SecurityAddon {
     }
 }
 
-/// Log the `[features.e2ee_attachments]` block once at startup. A block
-/// with any fault switches the feature off, so it is logged at ERROR and
-/// handed to `capture` (Sentry in production): a typo must never switch
-/// 5 GB DMs off silently. A valid block is logged at INFO.
+/// The transfer modes in effect, for the startup log: the block's switches
+/// while the block is on, else `proxied` both ways, which is what
+/// `GET /e2ee/upload/limits` answers. `block` is the block as autumn reads
+/// it (`for_autumn`). Names no bucket, no key id and no secret.
+fn transfer_report(block: &E2eeAttachmentFeatures) -> String {
+    let (download, upload) = if block.is_enabled() {
+        (block.download_transfer, block.upload_transfer)
+    } else {
+        (TransferMode::Proxied, TransferMode::Proxied)
+    };
+
+    format!(
+        "e2ee_attachments: transfer in effect: download={}, upload={}",
+        download.as_str(),
+        upload.as_str()
+    )
+}
+
+/// Log the `[features.e2ee_attachments]` block once at startup, read the
+/// way autumn reads it (`for_autumn`, applied again here: it changes
+/// nothing the second time). A block with any fault switches the feature
+/// off, so it is logged at ERROR and handed to `capture` (Sentry in
+/// production): a typo must never switch 5 GB DMs off silently. A valid
+/// block is logged at INFO.
+///
+/// A switch at `direct` without its signing credentials is such a fault.
+/// It gets an ERROR line of its own after the report, since it switches
+/// off the whole feature and not only the direct path. The last line is
+/// the transfer modes in effect. No line names a key id or a secret: a
+/// fault names the config key and never its value.
 fn report_e2ee_attachments_block(block: &E2eeAttachmentFeatures, capture: impl FnOnce(&str)) {
+    let block = block.clone().for_autumn();
     let report = block.startup_report();
     if block.has_faults() {
         tracing::error!("{report}");
+        let signing = block.signing_faults();
+        if !signing.is_empty() {
+            tracing::error!(
+                "e2ee_attachments: DIRECT TRANSFER IS NOT IN EFFECT: a transfer switch says \
+                 direct but its signing credentials are not set, so the whole feature is off \
+                 until they are set or the switch says proxied ({})",
+                signing.join("; ")
+            );
+        }
         capture(&report);
     } else {
         tracing::info!("{report}");
     }
+    tracing::info!("{}", transfer_report(&block));
+}
+
+/// The buckets whose incomplete multipart uploads the store must reap: the
+/// default bucket, and the bucket of new chunked E2EE objects when it is
+/// another one
+fn lifecycle_buckets(default_bucket: &str, chunked_bucket: &str) -> Vec<String> {
+    let mut buckets = vec![default_bucket.to_string()];
+    if chunked_bucket != default_bucket {
+        buckets.push(chunked_bucket.to_string());
+    }
+    buckets
 }
 
 #[tokio::main]
@@ -137,12 +200,16 @@ async fn main() -> Result<(), std::io::Error> {
     // Configure logging and environment
     revolt_config::configure!(files);
 
-    report_e2ee_attachments_block(
-        &revolt_config::config().await.features.e2ee_attachments,
-        |report| {
-            revolt_config::capture_message(report, revolt_config::Level::Error);
-        },
-    );
+    // Read as every autumn route reads it: a switch at `direct` without its
+    // signing credentials is a fault, and the feature is off
+    let attachments_block = revolt_config::config()
+        .await
+        .features
+        .e2ee_attachments
+        .for_autumn();
+    report_e2ee_attachments_block(&attachments_block, |report| {
+        revolt_config::capture_message(report, revolt_config::Level::Error);
+    });
 
     // Build the file keyring before anything serves, so a bad [files] key
     // config stops the process here instead of panicking inside a request
@@ -163,10 +230,15 @@ async fn main() -> Result<(), std::io::Error> {
     // Ensure orphaned multipart uploads get reaped server-side (ship gate
     // for chunked uploads). On MinIO this is a no-op with a log line — its
     // `api stale_uploads_expiry` setting (72h in prod) is the real backstop.
+    // New chunked E2EE objects may have a bucket of their own, whatever the
+    // switches say: it gets the same rule, with the same tolerance.
     {
-        let bucket = revolt_config::config().await.files.s3.default_bucket;
-        if let Err(error) = revolt_files::ensure_bucket_lifecycle(&bucket).await {
-            tracing::warn!("could not apply bucket lifecycle to {bucket}: {error:?}");
+        let s3 = revolt_config::config().await.files.s3;
+        let chunked_bucket = attachments_block.chunked_bucket(&s3);
+        for bucket in lifecycle_buckets(&s3.default_bucket, chunked_bucket) {
+            if let Err(error) = revolt_files::ensure_bucket_lifecycle(&bucket).await {
+                tracing::warn!("could not apply bucket lifecycle to {bucket}: {error:?}");
+            }
         }
     }
 
@@ -642,7 +714,7 @@ mod tests {
     use std::sync::{Arc, Mutex};
 
     use base64::{prelude::BASE64_STANDARD, Engine};
-    use revolt_config::E2eeAttachmentFeatures;
+    use revolt_config::{E2eeAttachmentFeatures, TransferMode};
     use revolt_database::mongodb::bson::{doc, Bson};
     use revolt_files::FileKeyring;
 
@@ -825,6 +897,26 @@ mod tests {
             ),
             ("/e2ee/{blob_id}", &[Get, Delete]),
             ("/e2ee/{blob_id}/ack", &[Post]),
+            // Slice 3b: the two download links, the two part links and the
+            // two part commits
+            ("/e2ee/{blob_id}/link", &[Post]),
+            ("/protected/{channel_id}/blobs/{blob_id}/link", &[Post]),
+            ("/e2ee/upload/{session_id}/part/{part_number}/link", &[Post]),
+            (
+                "/e2ee/upload/{session_id}/part/{part_number}/commit",
+                &[Post],
+            ),
+            (
+                "/protected/{channel_id}/uploads/{session_id}/part/{part_number}/link",
+                &[Post],
+            ),
+            (
+                "/protected/{channel_id}/uploads/{session_id}/part/{part_number}/commit",
+                &[Post],
+            ),
+            // The routes they sit beside keep their own methods
+            ("/protected/{channel_id}/blobs", &[Post]),
+            ("/protected/{channel_id}/blobs/{blob_id}", &[Get]),
         ] {
             let item = doc
                 .paths
@@ -847,8 +939,50 @@ mod tests {
             "ProtectedUploadSessionStatus",
             "CreateUploadResponse",
             "BlobUploadResponse",
+            // Slice 3b
+            "BlobLinkRequest",
+            "BlobLinkResponse",
+            "ProtectedBlobLinkPayload",
+            "ProtectedBlobLinkResponse",
+            "E2eePartLinkPayload",
+            "E2eePartLink",
+            "E2eeTransfer",
+            "ProtectedPartLinkPayload",
+            "ProtectedPartLinkResponse",
         ] {
             assert!(schemas.contains_key(name), "{name} is not in the schema");
+        }
+
+        // Each link route documents its JSON body and its answer; a commit
+        // takes no body
+        let operation = |path: &str| {
+            doc.paths
+                .paths
+                .get(path)
+                .and_then(|item| item.operations.get(&Post))
+                .unwrap_or_else(|| panic!("POST {path} is not in the schema"))
+        };
+        for path in [
+            "/e2ee/{blob_id}/link",
+            "/protected/{channel_id}/blobs/{blob_id}/link",
+            "/e2ee/upload/{session_id}/part/{part_number}/link",
+            "/protected/{channel_id}/uploads/{session_id}/part/{part_number}/link",
+        ] {
+            let documented = operation(path);
+            let body = documented
+                .request_body
+                .as_ref()
+                .unwrap_or_else(|| panic!("{path} documents no body"));
+            assert!(body.content.contains_key("application/json"), "{path}");
+            assert!(documented.responses.responses.contains_key("200"), "{path}");
+        }
+        for path in [
+            "/e2ee/upload/{session_id}/part/{part_number}/commit",
+            "/protected/{channel_id}/uploads/{session_id}/part/{part_number}/commit",
+        ] {
+            let documented = operation(path);
+            assert!(documented.request_body.is_none(), "{path}");
+            assert!(documented.responses.responses.contains_key("200"), "{path}");
         }
     }
 
@@ -934,5 +1068,463 @@ mod tests {
             );
             assert!(captured.is_empty(), "{captured:?}");
         }
+    }
+
+    const DOWNLOAD_KEY_ID: &str = "w4r-download-key-id";
+    const DOWNLOAD_SECRET: &str = "w4r-download-signing-secret";
+    const UPLOAD_KEY_ID: &str = "w4r-upload-key-id";
+    const UPLOAD_SECRET: &str = "w4r-upload-signing-secret";
+    const CHUNKED_BUCKET: &str = "w4r-chunked-bucket";
+
+    /// Switched on, both switches at `proxied`, no signing credential
+    fn proxied_block() -> E2eeAttachmentFeatures {
+        let mut block = E2eeAttachmentFeatures::default();
+        block.enabled = true;
+        block.developer_user_ids = vec!["01DDDDDDDDDDDDDDDDDDDDDDDD".to_string()];
+        block
+    }
+
+    /// `proxied_block` with both switches at `direct`, the chunked bucket
+    /// named and both signing credentials set
+    fn direct_block() -> E2eeAttachmentFeatures {
+        let mut block = proxied_block();
+        block.download_transfer = TransferMode::Direct;
+        block.upload_transfer = TransferMode::Direct;
+        block.chunked_bucket = CHUNKED_BUCKET.to_string();
+        block.download_signing_key_id = DOWNLOAD_KEY_ID.to_string();
+        block.download_signing_secret = DOWNLOAD_SECRET.to_string();
+        block.upload_signing_key_id = UPLOAD_KEY_ID.to_string();
+        block.upload_signing_secret = UPLOAD_SECRET.to_string();
+        block
+    }
+
+    /// The lines of `log` that belong to the block's startup report
+    fn report_lines(log: &str) -> Vec<&str> {
+        log.lines()
+            .filter(|line| line.contains("e2ee_attachments:"))
+            .collect()
+    }
+
+    /// No startup line names a signing key id, a secret or the bucket
+    #[track_caller]
+    fn assert_names_no_credential(log: &str, captured: &[String]) {
+        for text in captured.iter().map(String::as_str).chain([log]) {
+            for value in [
+                DOWNLOAD_KEY_ID,
+                DOWNLOAD_SECRET,
+                UPLOAD_KEY_ID,
+                UPLOAD_SECRET,
+                CHUNKED_BUCKET,
+            ] {
+                assert!(!text.contains(value), "{value} is in {text:?}");
+            }
+        }
+    }
+
+    /// The startup report names the transfer modes in effect, at INFO, and
+    /// never a key id, a secret or the bucket
+    #[test]
+    fn autumn_reports_transfer_modes_in_effect() {
+        let mut download_only = direct_block();
+        download_only.upload_transfer = TransferMode::Proxied;
+        let mut off = direct_block();
+        off.enabled = false;
+
+        for (block, modes) in [
+            // Production today: no block at all
+            (
+                E2eeAttachmentFeatures::default(),
+                "download=proxied, upload=proxied",
+            ),
+            // Empty credentials are valid while both switches say proxied
+            (proxied_block(), "download=proxied, upload=proxied"),
+            (direct_block(), "download=direct, upload=direct"),
+            (download_only, "download=direct, upload=proxied"),
+            // Valid but switched off: the switches are not in effect
+            (off, "download=proxied, upload=proxied"),
+        ] {
+            assert!(!block.clone().for_autumn().has_faults());
+            let (log, captured) = logged(&block);
+            let lines = report_lines(&log);
+            assert_eq!(lines.len(), 2, "{log}");
+            assert!(lines[0].contains("INFO") && lines[0].contains("faults=[]"));
+            assert!(lines[1].contains("INFO"), "{}", lines[1]);
+            assert!(
+                lines[1].ends_with(&format!("transfer in effect: {modes}")),
+                "{}",
+                lines[1]
+            );
+            assert!(!log.contains("ERROR"), "{log}");
+            assert!(captured.is_empty(), "{captured:?}");
+            assert_names_no_credential(&log, &captured);
+        }
+    }
+
+    /// Contract 2.12 row 5: a switch at `direct` without its signing
+    /// credentials is an ERROR that names the missing keys, is captured, and
+    /// says the feature is off; the modes in effect are then `proxied`.
+    /// Handing the function the block as the config holds it is enough.
+    #[test]
+    fn autumn_logs_error_when_direct_lacks_signing_credentials() {
+        // (the block, the keys the report must name, the keys it must not)
+        let mut no_download = direct_block();
+        no_download.download_signing_key_id.clear();
+        no_download.download_signing_secret.clear();
+        let mut no_upload_secret = direct_block();
+        no_upload_secret.upload_signing_secret.clear();
+        let mut nothing = direct_block();
+        for value in [
+            &mut nothing.download_signing_key_id,
+            &mut nothing.download_signing_secret,
+            &mut nothing.upload_signing_key_id,
+            &mut nothing.upload_signing_secret,
+        ] {
+            value.clear();
+        }
+
+        let all = [
+            "download_signing_key_id",
+            "download_signing_secret",
+            "upload_signing_key_id",
+            "upload_signing_secret",
+        ];
+        for (raw, missing) in [
+            (no_download, &all[..2]),
+            (no_upload_secret, &all[3..]),
+            (nothing, &all[..]),
+        ] {
+            // Valid for crond, which holds no signing secret
+            assert!(!raw.has_faults() && raw.is_enabled());
+            assert!(!raw.signing_faults().is_empty());
+            let folded = raw.clone().for_autumn();
+            assert!(folded.has_faults() && !folded.is_enabled());
+
+            // The block as the config holds it, and as `main` hands it over
+            for block in [&raw, &folded] {
+                let (log, captured) = logged(block);
+                let lines = report_lines(&log);
+                assert_eq!(lines.len(), 3, "{log}");
+
+                let report = lines[0];
+                assert!(report.contains("ERROR"), "{report}");
+                assert!(report.contains("FEATURE OFF"), "{report}");
+                let direct = lines[1];
+                assert!(direct.contains("ERROR"), "{direct}");
+                assert!(
+                    direct.contains("DIRECT TRANSFER IS NOT IN EFFECT")
+                        && direct.contains("the whole feature is off"),
+                    "{direct}"
+                );
+                for key in all {
+                    let named = format!("features.e2ee_attachments.{key} must be set");
+                    let expected = missing.contains(&key);
+                    assert_eq!(report.contains(&named), expected, "{key}: {report}");
+                    assert_eq!(direct.contains(&named), expected, "{key}: {direct}");
+                }
+
+                // What is in effect is the proxied path, and it is off too
+                assert!(lines[2].contains("INFO"), "{}", lines[2]);
+                assert!(
+                    lines[2].ends_with("transfer in effect: download=proxied, upload=proxied"),
+                    "{}",
+                    lines[2]
+                );
+
+                assert_eq!(captured, vec![folded.startup_report()]);
+                assert_names_no_credential(&log, &captured);
+            }
+        }
+
+        // Control: the same block with its credentials is two INFO lines
+        let (log, captured) = logged(&direct_block());
+        assert!(!log.contains("ERROR") && captured.is_empty(), "{log}");
+        assert_eq!(report_lines(&log).len(), 2, "{log}");
+
+        // A fault of another kind is not reported as a signing fault
+        let mut broken = proxied_block();
+        broken.default_budget_bytes = 1;
+        let (log, _) = logged(&broken);
+        assert!(log.contains("FEATURE OFF"), "{log}");
+        assert!(!log.contains("DIRECT TRANSFER"), "{log}");
+    }
+
+    /// Contract 2.10: the multipart lifecycle rule goes to the default
+    /// bucket and, when it is another one, to the chunked bucket, once each
+    #[test]
+    fn lifecycle_covers_the_chunked_bucket_once() {
+        let files = revolt_config::FilesS3 {
+            endpoint: "http://store.example".to_string(),
+            path_style_buckets: true,
+            region: "auto".to_string(),
+            access_key_id: "main-key-id".to_string(),
+            secret_access_key: "main-secret".to_string(),
+            default_bucket: "default-bucket".to_string(),
+        };
+
+        // No chunked bucket named: the helper answers the default one
+        let unset = proxied_block();
+        assert_eq!(
+            super::lifecycle_buckets(&files.default_bucket, unset.chunked_bucket(&files)),
+            vec!["default-bucket".to_string()]
+        );
+
+        // Named, whatever the switches say
+        let mut named = proxied_block();
+        named.chunked_bucket = CHUNKED_BUCKET.to_string();
+        for block in [named, direct_block()] {
+            assert_eq!(
+                super::lifecycle_buckets(&files.default_bucket, block.chunked_bucket(&files)),
+                vec!["default-bucket".to_string(), CHUNKED_BUCKET.to_string()]
+            );
+        }
+
+        // Named as the default bucket itself: listed once
+        let mut same = proxied_block();
+        same.chunked_bucket = "default-bucket".to_string();
+        assert_eq!(
+            super::lifecycle_buckets(&files.default_bucket, same.chunked_bucket(&files)),
+            vec!["default-bucket".to_string()]
+        );
+    }
+
+    // -----------------------------------------------------------------
+    // Contract 10.2: every production read of the block in this crate goes
+    // through `for_autumn()`. A scan of the crate's own source.
+    // -----------------------------------------------------------------
+
+    /// A read of the block: this field access
+    const BLOCK_FIELD: &str = ".e2ee_attachments";
+
+    /// `source` without its top-level test modules, without its comments
+    /// and without white space: production code, each method chain unbroken
+    fn production_code(source: &str) -> String {
+        let lines: Vec<&str> = source.lines().collect();
+        let mut code = String::new();
+        let mut at = 0;
+        while at < lines.len() {
+            let opens_test_module = lines[at] == "#[cfg(test)]"
+                && lines.get(at + 1).is_some_and(|next| {
+                    // With its body here: `mod name;` has no brace to end at
+                    next.ends_with('{')
+                        && ["mod ", "pub mod ", "pub(crate) mod "]
+                            .iter()
+                            .any(|start| next.starts_with(*start))
+                });
+            if opens_test_module {
+                // A top-level module ends at the first brace in column 0
+                let length = lines[at..]
+                    .iter()
+                    .position(|line| *line == "}")
+                    .expect("a test module that ends");
+                at += length + 1;
+                continue;
+            }
+
+            let line = lines[at].split("//").next().unwrap_or("");
+            code.extend(line.chars().filter(|c| !c.is_whitespace()));
+            at += 1;
+        }
+        code
+    }
+
+    /// Where `code` (as `production_code` leaves it) reads the block, and
+    /// whether each read goes straight into `for_autumn()`
+    fn block_reads(code: &str) -> Vec<(usize, bool)> {
+        let mut reads = Vec::new();
+        let mut from = 0;
+        while let Some(found) = code[from..].find(BLOCK_FIELD) {
+            let at = from + found;
+            from = at + BLOCK_FIELD.len();
+            let rest = &code[from..];
+            // A longer name is another field
+            if rest.starts_with(|c: char| c.is_alphanumeric() || c == '_') {
+                continue;
+            }
+            let folded =
+                rest.starts_with(".for_autumn()") || rest.starts_with(".clone().for_autumn()");
+            reads.push((at, folded));
+        }
+        reads
+    }
+
+    /// The one read that is folded a call away: `UploadSettings::load`
+    /// hands the block to `UploadSettings::assemble` as its second argument,
+    /// and the first statement of `assemble` folds its second parameter
+    fn folded_by_assemble(code: &str, read_at: usize) -> bool {
+        const CALL: &str = "UploadSettings::assemble(";
+        const SIGNATURE: &str = "fnassemble(";
+        const BODY: &str = ")->UploadSettings{";
+
+        let second_argument = code[..read_at].rfind(CALL).is_some_and(|call| {
+            let before = &code[call + CALL.len()..read_at];
+            before.matches(',').count() == 1 && !before.contains([';', '(', ')', '{', '}'])
+        });
+
+        let folds_second_parameter = code.find(SIGNATURE).is_some_and(|signature| {
+            let rest = &code[signature + SIGNATURE.len()..];
+            rest.find(BODY).is_some_and(|body| {
+                let parameters: Vec<&str> = rest[..body].split(',').collect();
+                parameters.get(1) == Some(&"block:E2eeAttachmentFeatures")
+                    && rest[body + BODY.len()..].starts_with("letblock=block.for_autumn();")
+            })
+        });
+
+        second_argument && folds_second_parameter
+    }
+
+    /// Every `.rs` file under this crate's `src`, by its path from there
+    fn crate_sources() -> Vec<(String, String)> {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let mut pending = vec![root.clone()];
+        let mut sources = Vec::new();
+        while let Some(directory) = pending.pop() {
+            for entry in std::fs::read_dir(&directory).expect("a source directory") {
+                let path = entry.expect("a directory entry").path();
+                if path.is_dir() {
+                    pending.push(path);
+                } else if path.extension().and_then(|extension| extension.to_str()) == Some("rs") {
+                    let name = path
+                        .strip_prefix(&root)
+                        .expect("a path under src")
+                        .to_string_lossy()
+                        .replace('\\', "/");
+                    let source = std::fs::read_to_string(&path).expect("a source file");
+                    sources.push((name, source));
+                }
+            }
+        }
+        sources.sort();
+        sources
+    }
+
+    /// The code on both sides of a read, for a failure message
+    fn around(code: &str, at: usize) -> String {
+        let before: Vec<char> = code[..at].chars().rev().take(60).collect();
+        let before: String = before.into_iter().rev().collect();
+        let after: String = code[at..].chars().take(80).collect();
+        format!("{before}{after}")
+    }
+
+    /// Contract 10.2: a production read of `features.e2ee_attachments` that
+    /// does not go through `for_autumn()` would keep the feature on with a
+    /// switch at `direct` and no signing credentials. The three reads are
+    /// `e2ee_attachments()` (its branch outside tests, which no behavioural
+    /// test reaches), `UploadSettings::load` and the startup report.
+    #[test]
+    fn every_autumn_reader_uses_for_autumn() {
+        // The scan tells these apart before it is trusted with the crate
+        let unfolded = |source: &str| {
+            let reads = block_reads(&production_code(source));
+            (
+                reads.len(),
+                reads.iter().filter(|(_, folded)| !folded).count(),
+            )
+        };
+        assert_eq!(
+            unfolded("fn f() {\n    let block = config.features.e2ee_attachments.clone();\n}\n"),
+            (1, 1)
+        );
+        assert_eq!(
+            unfolded("fn f() {\n    let block = &config.features.e2ee_attachments;\n}\n"),
+            (1, 1)
+        );
+        assert_eq!(
+            unfolded("fn f() {\n    config().await.features.e2ee_attachments.is_enabled()\n}\n"),
+            (1, 1)
+        );
+        assert_eq!(
+            unfolded(
+                "fn f() {\n    config()\n        .await\n        .features\n        \
+                 .e2ee_attachments\n        .clone()\n        .for_autumn()\n}\n"
+            ),
+            (1, 0)
+        );
+        assert_eq!(
+            unfolded("fn f() {\n    config().await.features.e2ee_attachments.for_autumn()\n}\n"),
+            (1, 0)
+        );
+        // A comment, another field, a call of the reader, and a test module
+        assert_eq!(
+            unfolded(
+                "// config.features.e2ee_attachments.clone()\n\
+                 fn f() {\n    config.features.e2ee_attachments_next.clone();\n    \
+                 crate::e2ee_upload::e2ee_attachments().await;\n}\n\
+                 #[cfg(test)]\nmod tests {\n    fn g() {\n        \
+                 config.features.e2ee_attachments.clone();\n    }\n}\n\
+                 fn h() {}\n"
+            ),
+            (0, 0)
+        );
+        // Production code after a test module is still read
+        assert_eq!(
+            unfolded(
+                "#[cfg(test)]\nmod tests {\n    fn g() {}\n}\n\
+                 fn h() {\n    config.features.e2ee_attachments.clone();\n}\n"
+            ),
+            (1, 1)
+        );
+
+        // The read that is folded a call away, and the same code without
+        // the fold, with the block in another argument, or folding another
+        // parameter
+        let settings = |call: &str, parameters: &str, first: &str| {
+            production_code(&format!(
+                "impl UploadSettings {{\n    async fn load() -> UploadSettings {{\n        \
+                 UploadSettings::assemble({call})\n    }}\n\n    \
+                 fn assemble({parameters}) -> UploadSettings {{\n        {first}\n        \
+                 UploadSettings {{ files, block }}\n    }}\n}}\n"
+            ))
+        };
+        let call = "files, config.features.e2ee_attachments.clone(), endpoint";
+        let parameters = "files: Settings, block: E2eeAttachmentFeatures, endpoint: String";
+        let fold = "let block = block.for_autumn();";
+        for (call, parameters, first, expected) in [
+            (call, parameters, fold, true),
+            (call, parameters, "let block = block;", false),
+            (call, parameters, "let files = files.for_autumn();", false),
+            (
+                "config.features.e2ee_attachments.clone(), files, endpoint",
+                parameters,
+                fold,
+                false,
+            ),
+            (
+                call,
+                "block: E2eeAttachmentFeatures, files: Settings, endpoint: String",
+                fold,
+                false,
+            ),
+        ] {
+            let code = settings(call, parameters, first);
+            let reads = block_reads(&code);
+            assert_eq!(reads.len(), 1, "{code}");
+            assert!(!reads[0].1, "{code}");
+            assert_eq!(folded_by_assemble(&code, reads[0].0), expected, "{code}");
+        }
+
+        // The crate
+        let mut found = std::collections::BTreeMap::new();
+        for (name, source) in crate_sources() {
+            let code = production_code(&source);
+            for (at, folded) in block_reads(&code) {
+                let through_assemble =
+                    name == "protected_upload.rs" && folded_by_assemble(&code, at);
+                assert!(
+                    folded || through_assemble,
+                    "{name} reads features.e2ee_attachments without for_autumn(): {}",
+                    around(&code, at)
+                );
+                *found.entry(name.clone()).or_insert(0_usize) += 1;
+            }
+        }
+
+        // Not vacuous: the three known reads were found where they are
+        for name in ["e2ee_upload.rs", "protected_upload.rs", "main.rs"] {
+            assert!(
+                found.get(name).copied().unwrap_or(0) >= 1,
+                "no read of the block was found in {name}: {found:?}"
+            );
+        }
+        assert!(found.values().sum::<usize>() >= 3, "{found:?}");
     }
 }

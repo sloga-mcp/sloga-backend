@@ -1634,7 +1634,6 @@ pub async fn upload_protected_part(
     request_body(content_type = "application/json", content = ProtectedPartLinkPayload),
     security(("session_token" = []))
 )]
-#[allow(dead_code)] // 3b: lane R removes
 pub async fn link_protected_part(
     State(db): State<Database>,
     user: User,
@@ -1681,7 +1680,6 @@ pub async fn link_protected_part(
     ),
     security(("session_token" = []))
 )]
-#[allow(dead_code)] // 3b: lane R removes
 pub async fn commit_protected_part(
     State(db): State<Database>,
     user: User,
@@ -7333,6 +7331,164 @@ pub(crate) mod tests {
             assert_eq!(id, blob_of(&upload));
             assert_eq!(case.row(&upload).await.state, ProtectedBlobState::Uploaded);
             assert_eq!(case.storage(CHANNEL).await, (SMALL, 0));
+        })
+        .await;
+    }
+
+    /// Gate 5, the flag-off matrix (contract 2.12, 10.4): what every
+    /// chunked route of a protected channel answers under each state of the
+    /// block and of the upload switch. Every refusal has its control further
+    /// down: the same call on the same session, answered.
+    #[tokio::test]
+    async fn flag_off_matrix_unchanged() {
+        with_db(|db| async move {
+            let mut case = Case::new(db);
+            let now = now_ms();
+            let _clock = fixed_clock(&now);
+            let at = later(now, 60);
+            let me = member();
+            let part = |fill: u8| bytes(SMALL, fill);
+
+            // The states of the block
+            let off = E2eeAttachmentFeatures::default();
+            let mut invalid = enabled_block();
+            invalid.link_ttl_secs = 1;
+            let proxied = enabled_block();
+            let mut download = enabled_block();
+            download.download_transfer = TransferMode::Direct;
+            download.chunked_bucket = TEST_BUCKET.to_string();
+            download.download_signing_key_id = TEST_KEY_ID.to_string();
+            download.download_signing_secret = TEST_SECRET.to_string();
+            let mut direct = enabled_block();
+            direct.upload_transfer = TransferMode::Direct;
+            direct.chunked_bucket = TEST_BUCKET.to_string();
+            direct.upload_signing_key_id = TEST_KEY_ID.to_string();
+            direct.upload_signing_secret = TEST_SECRET.to_string();
+            let mut unsigned = direct.clone();
+            unsigned.upload_signing_secret.clear();
+            // Only autumn's reading turns that one off
+            assert!(unsigned.is_enabled(), "setup: valid for crond");
+            for (what, block, on) in [
+                ("off", &off, false),
+                ("invalid", &invalid, false),
+                ("direct, unsigned", &unsigned, false),
+                ("proxied", &proxied, true),
+                ("direct download", &download, true),
+                ("direct", &direct, true),
+            ] {
+                assert_eq!(assembled(block.clone()).chunked, on, "setup: {what}");
+            }
+
+            // `sent`: part 1 declared and in the store, not committed.
+            // `plain`: nothing sent. `spare`: one to abort under each state.
+            case.settings = assembled(direct.clone());
+            let sent = case.open(CHANNEL, SMALL, now).await;
+            let answer = case.link(&me, CHANNEL, &sent.id, 1, &part(1), at).await;
+            url_of(&answer.unwrap());
+            put_direct(&sent, 1, &part(1)).await;
+            let plain = case.open(CHANNEL, SMALL, now).await;
+            let mut spare = Vec::new();
+            for _ in 0..3 {
+                spare.push(case.open(CHANNEL, SMALL, now).await);
+            }
+            let until = until_of(&case.row(&sent).await);
+
+            // No block, an invalid one, or a switch at `direct` without its
+            // signing secret: every route but abort is the one 404
+            for (what, block) in [
+                ("off", off.clone()),
+                ("invalid", invalid.clone()),
+                ("direct, unsigned", unsigned.clone()),
+            ] {
+                case.settings = assembled(block);
+                let answer = case.create(&me, CHANNEL, SMALL, now).await;
+                assert_not_found(answer, what).await;
+                let answer = case.status(&me, CHANNEL, &sent.id).await;
+                assert_not_found(answer, what).await;
+                let answer = case.part(&me, CHANNEL, &plain.id, 1, &part(2), at).await;
+                assert_not_found(answer, what).await;
+                let answer = case.complete(&me, CHANNEL, &sent.id, at).await;
+                assert_not_found(answer, what).await;
+                let answer = case.link(&me, CHANNEL, &plain.id, 1, &part(2), at).await;
+                assert_not_found(answer, what).await;
+                let answer = case.commit(&me, CHANNEL, &sent.id, 1, at).await;
+                assert_not_found(answer, what).await;
+            }
+            let untouched = case.upload(&sent.id).await;
+            assert_eq!(untouched.state, UploadSessionState::Pending);
+            assert!(untouched.parts.is_empty());
+            assert_eq!(untouched.open_intents(), vec![1]);
+            let untouched = case.upload(&plain.id).await;
+            assert_eq!(untouched.state, UploadSessionState::Pending);
+            assert!(untouched.parts.is_empty() && untouched.intents.is_empty());
+            assert_eq!(until_of(&case.row(&sent).await), until);
+            assert_eq!(case.storage(CHANNEL).await, (0, 5 * SMALL));
+
+            // Block on, both switches `proxied`: no part link, commit open,
+            // the proxied routes as before
+            case.settings = assembled(proxied);
+            let answer = case.link(&me, CHANNEL, &plain.id, 1, &part(2), at).await;
+            assert_eq!(
+                feature_disabled(error_of(answer, "both proxied")),
+                "e2ee_direct"
+            );
+            case.commit(&me, CHANNEL, &sent.id, 1, at).await.unwrap();
+            case.part(&me, CHANNEL, &plain.id, 1, &part(2), at)
+                .await
+                .unwrap();
+            let status = case.status(&me, CHANNEL, &sent.id).await.unwrap();
+            assert_eq!(status.state, "Pending");
+            assert_eq!(status.parts, vec![1]);
+            assert!(status.intents.is_empty());
+            let id = case.complete(&me, CHANNEL, &sent.id, at).await.unwrap();
+            assert_eq!(id, blob_of(&sent));
+            // Create is on again (`sent` no longer counts as active)
+            let fresh = case.open(CHANNEL, SMALL, now).await;
+            let answer = case.complete(&me, CHANNEL, &fresh.id, at).await;
+            assert!(matches!(
+                error_of(answer, "no part stored yet"),
+                ErrorType::UploadIncomplete
+            ));
+
+            // Direct download alone: still no part link
+            case.settings = assembled(download);
+            let answer = case.link(&me, CHANNEL, &fresh.id, 1, &part(3), at).await;
+            assert_eq!(
+                feature_disabled(error_of(answer, "direct download")),
+                "e2ee_direct"
+            );
+            let status = case.status(&me, CHANNEL, &fresh.id).await.unwrap();
+            assert!(status.parts.is_empty() && status.intents.is_empty());
+
+            // Direct upload: part links are live, the proxied PUT stays
+            case.settings = assembled(direct);
+            let answer = case.link(&me, CHANNEL, &fresh.id, 1, &part(3), at).await;
+            url_of(&answer.unwrap());
+            let status = case.status(&me, CHANNEL, &fresh.id).await.unwrap();
+            assert_eq!(status.intents, vec![1]);
+            case.part(&me, CHANNEL, &fresh.id, 1, &part(3), at)
+                .await
+                .unwrap();
+            let status = case.status(&me, CHANNEL, &fresh.id).await.unwrap();
+            assert_eq!(status.parts, vec![1]);
+            assert!(status.intents.is_empty());
+            case.commit(&me, CHANNEL, &fresh.id, 1, at).await.unwrap();
+            let id = case.complete(&me, CHANNEL, &plain.id, at).await.unwrap();
+            assert_eq!(id, blob_of(&plain));
+
+            // m7: abort answers under every state
+            spare.push(fresh);
+            let states = [off, invalid, unsigned, enabled_block()];
+            for (block, upload) in states.into_iter().zip(&spare) {
+                case.settings = assembled(block);
+                case.abort(&me, CHANNEL, &upload.id).await.unwrap();
+                assert_eq!(
+                    case.upload(&upload.id).await.state,
+                    UploadSessionState::Aborted
+                );
+                assert!(!multipart_open(upload).await);
+            }
+            assert_eq!(case.storage(CHANNEL).await, (2 * SMALL, 0));
         })
         .await;
     }

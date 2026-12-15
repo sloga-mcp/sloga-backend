@@ -777,7 +777,6 @@ async fn admit_dm_chunked(
     request_body(content_type = "application/json", content = BlobLinkRequest),
     security(("session_token" = []))
 )]
-#[allow(dead_code)] // 3b: lane R removes
 pub async fn link_blob(
     State(db): State<Database>,
     user: User,

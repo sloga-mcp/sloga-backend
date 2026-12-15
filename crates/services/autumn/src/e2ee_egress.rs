@@ -150,7 +150,6 @@ async fn add_day_bytes(
 /// streams the bytes itself and passes `Check`; a direct link streams
 /// nothing through this process and passes `Skip`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[allow(dead_code)] // 3b: lane R removes
 pub(crate) enum FleetStep {
     Check,
     Skip,
@@ -159,7 +158,6 @@ pub(crate) enum FleetStep {
 /// What a range precheck found: the day limits it checked against and the
 /// store's answer for the object. Nothing is charged yet.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[allow(dead_code)] // 3b: lane R removes
 pub(crate) struct Prechecked {
     pub(crate) limits: E2eeEgressLimits,
     pub(crate) head: HeadAnswer,
@@ -523,7 +521,6 @@ async fn add_direct(
 /// total is at or over `alert_mark` (`direct_alert_bytes_per_day`). Called
 /// after the charge. It refuses nothing and returns nothing: a fault is
 /// logged and the link is signed all the same.
-#[allow(dead_code)] // 3b: lane R removes
 pub(crate) async fn count_direct(db: &Database, bytes: u64, now_secs: i64, alert_mark: u64) {
     if let Err(error) = add_direct(db, bytes, now_secs, alert_mark).await {
         tracing::error!("E2EE_DIRECT_COUNT_FAILED bytes={bytes} error={error:?}");
@@ -627,7 +624,6 @@ fn signing_time(local_now_secs: i64, offset_secs: i64) -> Result<SystemTime> {
 /// (`HeadAnswer::store_date_unix`) read at `local_now_secs`. An answer
 /// without a `Date` leaves the last offset as it is. It never refuses: the
 /// proxied GET notes the clock and serves whatever the skew.
-#[allow(dead_code)] // 3b: lane R removes
 pub(crate) fn note_store_clock(local_now_secs: i64, store_date_unix: Option<i64>) {
     if let Some(store_date) = store_date_of(store_date_unix) {
         with_store_clock(|clock| clock.note(local_now_secs, store_date));
@@ -638,7 +634,6 @@ pub(crate) fn note_store_clock(local_now_secs: i64, store_date_unix: Option<i64>
 /// noted offset while that is younger than ten minutes, else the local
 /// clock. A recent offset over 30 s is the 500 of `signing_time`. Reads
 /// only; call it before the intent is written.
-#[allow(dead_code)] // 3b: lane R removes
 pub(crate) fn store_now(local_now_secs: i64) -> Result<SystemTime> {
     let offset = with_store_clock(|clock| clock.recent_offset(local_now_secs));
 
@@ -650,7 +645,6 @@ pub(crate) fn store_now(local_now_secs: i64) -> Result<SystemTime> {
 /// does. An answer without a `Date` leaves the clock unknown and is a 500
 /// too, logged `E2EE_LINK_CLOCK_UNKNOWN`. Called after the precheck and
 /// before the charge, so a refusal here charges nothing.
-#[allow(dead_code)] // 3b: lane R removes
 pub(crate) fn link_store_now(
     local_now_secs: i64,
     store_date_unix: Option<i64>,

@@ -99,7 +99,6 @@ const LINK_MAX_RANGE: u64 = 33_554_432;
 const LINK_MIN_RANGE: u64 = 1_048_576;
 
 /// Body limit for the download link route (two numbers)
-#[allow(dead_code)] // 3b: lane R removes
 pub const PROTECTED_BLOB_LINK_BODY_LIMIT: usize = 1024;
 
 /// Upload body, for the API schema only: the handler reads the multipart
@@ -1331,7 +1330,6 @@ pub async fn fetch_protected_blob(
     request_body(content_type = "application/json", content = ProtectedBlobLinkPayload),
     security(("session_token" = []))
 )]
-#[allow(dead_code)] // 3b: lane R removes
 pub async fn link_protected_blob(
     State(db): State<Database>,
     user: User,
