@@ -171,23 +171,32 @@ pub(crate) enum ListingVerdict {
     Match,
     /// A whole listing that is not the recorded parts
     Mismatch,
-    /// No listing: the store failed, or knows no such upload
+    /// No listing: the store knows no such upload (aborted, or assembled)
+    Gone,
+    /// No listing: the store failed
     Unavailable,
 }
 
 /// Compare a raw-kind session's recorded parts with what the store holds
 /// for its multipart upload. `Match` needs a whole listing with as many
 /// parts as the record and, part by part, the recorded size and ETag (both
-/// sides through `normalize_etag`). The caller has checked that the part
-/// set is complete, and calls this while the session is still `Pending`.
+/// sides through `normalize_etag`). Called on a fresh `Pending` row whose
+/// part set the caller has found complete.
 ///
-/// A store failure and an upload the store does not know are both
-/// `Unavailable`: the caller reads the session again to tell an abort or a
-/// winning complete from a fault. The only error is a plaintext session,
-/// whose records hold plaintext sizes over sealed parts.
+/// An upload the store does not know is `Gone` and a store failure is
+/// `Unavailable`; on either the caller reads the session again before it
+/// answers. An error means the call should not have been made: a plaintext
+/// session (its records hold plaintext sizes over sealed parts), or a part
+/// set that is not complete.
 #[allow(dead_code)] // 3b: lane R removes
 pub(crate) async fn compare_listing(session: &UploadSession) -> Result<ListingVerdict> {
     if session.kind == UploadSessionKind::Attachment {
+        return Err(create_error!(InternalError));
+    }
+
+    // Before any listing, a forced one included
+    let part_set_complete = session.is_part_set_complete();
+    if !part_set_complete {
         return Err(create_error!(InternalError));
     }
 
@@ -204,8 +213,9 @@ pub(crate) async fn compare_listing(session: &UploadSession) -> Result<ListingVe
     .await;
     match listed {
         Ok(revolt_files::ListedParts::Parts(parts)) => Ok(listing_verdict(session, &parts)),
+        Ok(revolt_files::ListedParts::NoSuchUpload) => Ok(ListingVerdict::Gone),
         // A store error was reported where it was raised
-        Ok(revolt_files::ListedParts::NoSuchUpload) | Err(_) => Ok(ListingVerdict::Unavailable),
+        Err(_) => Ok(ListingVerdict::Unavailable),
     }
 }
 
@@ -1038,6 +1048,8 @@ pub(crate) mod tests {
         Unavailable,
         /// `compare_listing` answers `Mismatch`
         Mismatch,
+        /// `compare_listing` answers `Gone`
+        Gone,
         /// `stored_size` answers this; `None` is no object at the path
         Size(Option<u64>),
     }
@@ -1068,6 +1080,10 @@ pub(crate) mod tests {
             }
             StoreFault::Mismatch => {
                 LISTING_FAULT.with(|slot| slot.set(Some(ListingVerdict::Mismatch)));
+                StoreFaultGuard { listing: true }
+            }
+            StoreFault::Gone => {
+                LISTING_FAULT.with(|slot| slot.set(Some(ListingVerdict::Gone)));
                 StoreFaultGuard { listing: true }
             }
             StoreFault::Size(size) => {
@@ -1931,6 +1947,24 @@ pub(crate) mod tests {
         )
     }
 
+    /// `raw_row(100, 40)` with its three parts recorded. Nothing is in the
+    /// store.
+    fn recorded_row() -> UploadSession {
+        let mut session = raw_row(100, 40);
+        for (part_number, size) in [(1, 40), (2, 40), (3, 20)] {
+            session.parts.insert(
+                UploadSession::part_key(part_number),
+                UploadPartRecord {
+                    size,
+                    etag: format!("etag-{part_number}"),
+                    sha256: String::new(),
+                },
+            );
+        }
+        assert!(session.is_part_set_complete(), "setup: every part recorded");
+        session
+    }
+
     /// `raw_row` inserted, over a live multipart upload in the scratch
     /// bucket. The parts are far below the store's minimum, which only an
     /// assembly of more than one part would meet.
@@ -2526,20 +2560,100 @@ pub(crate) mod tests {
                 "{case}"
             );
         }
+    }
 
-        // Nothing recorded and nothing listed is a match; the caller has
-        // refused an incomplete part set before it asks
+    /// `compare_listing` refuses a part set that is not complete, before
+    /// any listing, a forced one included. The control: the forced answer
+    /// does come back for a complete one.
+    #[tokio::test]
+    async fn compare_listing_refuses_an_incomplete_part_set() {
+        let _fault = store_fault(StoreFault::Mismatch);
+        let before = listings();
+
         assert_eq!(
-            listing_verdict(&raw_row(100, 40), &[]),
-            ListingVerdict::Match
+            compare_listing(&recorded_row()).await.unwrap(),
+            ListingVerdict::Mismatch
         );
+        assert_eq!(listings(), before + 1);
+
+        let mut short = recorded_row();
+        short.parts.remove("2");
+        let mut resized = recorded_row();
+        resized.parts.get_mut("3").unwrap().size = 19;
+        let mut over = recorded_row();
+        let extra = over.parts["3"].clone();
+        over.parts.insert("4".to_string(), extra);
+
+        for (case, incomplete) in [
+            ("nothing recorded", raw_row(100, 40)),
+            ("a part short", short),
+            ("a size that breaks the total", resized),
+            ("a part over", over),
+        ] {
+            match compare_listing(&incomplete).await {
+                Err(error) => assert!(
+                    matches!(error.error_type, ErrorType::InternalError),
+                    "{case}"
+                ),
+                Ok(verdict) => panic!("{case}: an incomplete part set was compared: {verdict:?}"),
+            }
+        }
+        assert_eq!(listings(), before + 1, "a refused compare makes no listing");
+    }
+
+    /// A store error and an upload the store does not know are different
+    /// answers: the listing of a bucket the store does not have fails
+    /// (`Unavailable`), an aborted upload is `Gone`. The control: the same
+    /// record matches while the upload is there.
+    #[tokio::test]
+    async fn compare_listing_tells_a_store_error_from_a_gone_upload() {
+        with_db(true, |db| async move {
+            let session = raw_session(&db, 100, 100).await;
+            put_raw(&db, &session.id, 1, &pseudo_random(100, 121))
+                .await
+                .unwrap();
+            let recorded = stored_session(&db, &session.id).await;
+            assert_eq!(
+                compare_listing(&recorded).await.unwrap(),
+                ListingVerdict::Match
+            );
+
+            let mut elsewhere = recorded.clone();
+            elsewhere.bucket_id = "autumn-upload-tests-no-such-bucket".to_string();
+            assert_eq!(
+                compare_listing(&elsewhere).await.unwrap(),
+                ListingVerdict::Unavailable
+            );
+            // The failure was the store's: the upload is still there
+            assert_eq!(
+                compare_listing(&recorded).await.unwrap(),
+                ListingVerdict::Match
+            );
+
+            revolt_files::abort_multipart_in_s3(
+                &session.bucket_id,
+                &session.path,
+                &session.s3_upload_id,
+            )
+            .await
+            .unwrap();
+            assert_eq!(
+                compare_listing(&recorded).await.unwrap(),
+                ListingVerdict::Gone
+            );
+            assert_eq!(
+                compare_listing(&elsewhere).await.unwrap(),
+                ListingVerdict::Unavailable
+            );
+        })
+        .await;
     }
 
     /// `compare_listing` against the real store: parts written through the
-    /// proxied PUT match their records; other bytes, another size, a part
-    /// the record lacks and a record the store lacks are each a mismatch;
-    /// an upload the store no longer knows is `Unavailable`, never a
-    /// mismatch.
+    /// proxied PUT match their records; another ETag, other bytes, another
+    /// size and a part the record lacks are each a mismatch; a part set
+    /// that is not complete is refused; an upload the store no longer knows
+    /// is `Gone`, never a mismatch.
     #[tokio::test]
     async fn compare_listing_follows_the_store() {
         with_db(true, |db| async move {
@@ -2579,13 +2693,7 @@ pub(crate) mod tests {
                 ListingVerdict::Match
             );
 
-            // A record that says another size, or another ETag
-            let mut resized = recorded.clone();
-            resized.parts.get_mut("3").unwrap().size = 21;
-            assert_eq!(
-                compare_listing(&resized).await.unwrap(),
-                ListingVerdict::Mismatch
-            );
+            // A record that says another ETag
             let mut retagged = recorded.clone();
             retagged.parts.get_mut("2").unwrap().etag = md5_hex(b"other");
             assert_eq!(
@@ -2593,19 +2701,50 @@ pub(crate) mod tests {
                 ListingVerdict::Mismatch
             );
 
-            // A record the store has no part for, and a part with no record
+            // A part set that is not complete is refused, not compared: a
+            // record over, a record short, a size that breaks the total
             let mut over = recorded.clone();
             over.parts
                 .insert("4".to_string(), recorded.parts["3"].clone());
-            assert_eq!(
-                compare_listing(&over).await.unwrap(),
-                ListingVerdict::Mismatch
-            );
             let mut short = recorded.clone();
             short.parts.remove("3");
+            let mut resized = recorded.clone();
+            resized.parts.get_mut("3").unwrap().size = 21;
+            let asked = listings();
+            for incomplete in [&over, &short, &resized] {
+                let Err(error) = compare_listing(incomplete).await else {
+                    panic!("an incomplete part set was compared");
+                };
+                assert!(matches!(error.error_type, ErrorType::InternalError));
+            }
+            assert_eq!(listings(), asked, "a refused compare makes no listing");
+
+            // Another size in the store, under a record that still adds up
+            revolt_files::upload_part_to_s3(
+                &session.bucket_id,
+                &session.path,
+                &session.s3_upload_id,
+                3,
+                pseudo_random(21, 106),
+            )
+            .await
+            .unwrap();
             assert_eq!(
-                compare_listing(&short).await.unwrap(),
+                compare_listing(&recorded).await.unwrap(),
                 ListingVerdict::Mismatch
+            );
+            revolt_files::upload_part_to_s3(
+                &session.bucket_id,
+                &session.path,
+                &session.s3_upload_id,
+                3,
+                bodies[2].clone(),
+            )
+            .await
+            .unwrap();
+            assert_eq!(
+                compare_listing(&recorded).await.unwrap(),
+                ListingVerdict::Match
             );
 
             // Other bytes of the same size written over part 2 in the store
@@ -2637,7 +2776,22 @@ pub(crate) mod tests {
                 ListingVerdict::Match
             );
 
-            // The upload dropped (an abort): no listing, and not a mismatch
+            // A part in the store that the record does not have
+            revolt_files::upload_part_to_s3(
+                &session.bucket_id,
+                &session.path,
+                &session.s3_upload_id,
+                4,
+                pseudo_random(20, 107),
+            )
+            .await
+            .unwrap();
+            assert_eq!(
+                compare_listing(&recorded).await.unwrap(),
+                ListingVerdict::Mismatch
+            );
+
+            // The upload dropped (an abort): gone, and not a mismatch
             revolt_files::abort_multipart_in_s3(
                 &session.bucket_id,
                 &session.path,
@@ -2647,7 +2801,7 @@ pub(crate) mod tests {
             .unwrap();
             assert_eq!(
                 compare_listing(&recorded).await.unwrap(),
-                ListingVerdict::Unavailable
+                ListingVerdict::Gone
             );
 
             // A plaintext session is never compared
@@ -2661,8 +2815,8 @@ pub(crate) mod tests {
     }
 
     /// `stored_size` is the size of the assembled object, `None` before
-    /// there is one. Once assembled the upload is gone, so a listing is
-    /// `Unavailable`.
+    /// there is one. Once assembled the store no longer knows the upload,
+    /// so a listing is `Gone`.
     #[tokio::test]
     async fn stored_size_reads_the_assembled_object() {
         with_db(true, |db| async move {
@@ -2683,7 +2837,7 @@ pub(crate) mod tests {
             assert_eq!(stored_size(&recorded).await.unwrap(), Some(100));
             assert_eq!(
                 compare_listing(&recorded).await.unwrap(),
-                ListingVerdict::Unavailable
+                ListingVerdict::Gone
             );
 
             let _ = revolt_files::delete_from_s3(&recorded.bucket_id, &recorded.path).await;
@@ -2697,7 +2851,7 @@ pub(crate) mod tests {
     /// Nothing here reaches the store.
     #[tokio::test]
     async fn store_fault_forces_a_verdict_or_a_size() {
-        let session = raw_row(100, 40);
+        let session = recorded_row();
         let before = listings();
 
         {
@@ -2705,6 +2859,15 @@ pub(crate) mod tests {
             assert_eq!(
                 compare_listing(&session).await.unwrap(),
                 ListingVerdict::Unavailable
+            );
+        }
+        assert!(LISTING_FAULT.with(Cell::get).is_none());
+
+        {
+            let _fault = store_fault(StoreFault::Gone);
+            assert_eq!(
+                compare_listing(&session).await.unwrap(),
+                ListingVerdict::Gone
             );
         }
         assert!(LISTING_FAULT.with(Cell::get).is_none());
@@ -2720,7 +2883,7 @@ pub(crate) mod tests {
         }
         assert!(LISTING_FAULT.with(Cell::get).is_none());
         assert!(SIZE_FAULT.with(Cell::get).is_none());
-        assert_eq!(listings(), before + 2);
+        assert_eq!(listings(), before + 3);
 
         {
             let _fault = store_fault(StoreFault::Size(None));

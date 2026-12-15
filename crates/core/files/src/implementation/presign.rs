@@ -18,6 +18,9 @@ use revolt_result::{create_error, Error, Result};
 /// Longest lifetime a link may be signed for, in seconds
 pub const MAX_LINK_TTL_SECS: u32 = 300;
 
+/// Most bytes one link serves or accepts: a full part (32 MiB)
+pub const MAX_LINK_BYTES: u64 = 33_554_432;
+
 /// S3 part numbers run from 1 to this
 const MAX_PART_NUMBER: i32 = 10_000;
 
@@ -144,6 +147,7 @@ pub fn canonical_e2ee_path(route: &LinkRoute<'_>, id: &str) -> Option<String> {
 /// - `Part`: signed headers `content-length;content-md5;host;x-amz-content-sha256`
 ///   with exactly the given values, payload line `UNSIGNED-PAYLOAD`.
 ///
+/// A range or a part is 1 to [`MAX_LINK_BYTES`] bytes.
 /// `ttl_secs` is 1 to [`MAX_LINK_TTL_SECS`]; the lifetime starts at `now`.
 /// Every refusal and every signing failure is `InternalError`.
 #[allow(clippy::too_many_arguments)]
@@ -185,6 +189,10 @@ pub fn sign_e2ee_link(
             if start > end_inclusive {
                 return Err(refused("the range is reversed"));
             }
+            // The length is one more than this; `end - start + 1` could overflow
+            if end_inclusive - start >= MAX_LINK_BYTES {
+                return Err(refused("the range is too long"));
+            }
 
             let range = format!("bytes={start}-{end_inclusive}");
             let url = format!(
@@ -212,6 +220,9 @@ pub fn sign_e2ee_link(
             }
             if size == 0 {
                 return Err(refused("the part is empty"));
+            }
+            if size > MAX_LINK_BYTES {
+                return Err(refused("the part is too large"));
             }
             if !upload_id_ok(upload_id) {
                 return Err(refused("the upload id is not valid"));

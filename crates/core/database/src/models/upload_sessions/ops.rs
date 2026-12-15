@@ -77,7 +77,8 @@ pub trait AbstractUploadSessions: Sync + Send {
     /// ATOMICALLY declare the hashes (lowercase hex) of a part that will be
     /// sent straight to the store, and return the post-write session.
     ///
-    /// Succeeds only while the session is `Pending`, the part is not
+    /// Succeeds only on a raw (E2EE) kind, never a plaintext session, and
+    /// only while the session is `Pending`, the part is not
     /// recorded, it has no claim fresher than `claim_cutoff`, it has no
     /// intent with other hashes, and either it already holds an intent or
     /// fewer than [`crate::UPLOAD_PART_INTENT_CAP`] parts do. Declaring the
@@ -97,7 +98,8 @@ pub trait AbstractUploadSessions: Sync + Send {
     /// of its intent and of any claim left on it (a stale claim would block
     /// [`Self::begin_upload_session_complete`]).
     ///
-    /// Succeeds only while the session is `Pending`, the part is not
+    /// Succeeds only on a raw (E2EE) kind, never a plaintext session, and
+    /// only while the session is `Pending`, the part is not
     /// recorded and its intent declared exactly `md5` and `sha256`. Returns
     /// whether the write happened.
     async fn commit_upload_part(
@@ -171,8 +173,8 @@ pub trait AbstractUploadSessions: Sync + Send {
 mod tests {
     use super::AbstractUploadSessions;
     use crate::{
-        Database, E2EEBlobRecipient, UploadPartRecord, UploadSession, UploadSessionKind,
-        UploadSessionState,
+        Database, E2EEBlobRecipient, UploadPartIntent, UploadPartRecord, UploadSession,
+        UploadSessionKind, UploadSessionState,
     };
     use iso8601_timestamp::{Duration, Timestamp};
 
@@ -1055,6 +1057,21 @@ mod tests {
             .unwrap()
     }
 
+    /// `row` holding an intent for the hashes of `digit` on `part`, put in
+    /// the row itself: no op writes one on a plaintext session
+    fn with_intent(mut row: UploadSession, part: i32, digit: char) -> UploadSession {
+        let (md5, sha256) = hashes(digit);
+        row.intents.insert(
+            UploadSession::part_key(part),
+            UploadPartIntent {
+                md5,
+                sha256,
+                issued_at: t0(),
+            },
+        );
+        row
+    }
+
     /// Store `row` as a build from before `intents` existed wrote it
     async fn put_without_intents(db: &Database, row: &UploadSession) {
         let mut value = serde_json::to_value(row).unwrap();
@@ -1703,7 +1720,9 @@ mod tests {
     #[tokio::test]
     async fn plaintext_part_path_unchanged() {
         database_test!(|db| async move {
-            let row = session(USER);
+            // No op writes an intent on a plaintext session; the row is
+            // stored with one on part 2 to show that nothing here reads it
+            let row = with_intent(session(USER), 2, 'a');
             db.insert_upload_session(&row).await.unwrap();
             let now = t0();
             let cutoff = cutoff_at(now);
@@ -1733,10 +1752,9 @@ mod tests {
             assert_eq!(fetched.parts["1"], record(40, "uno"));
             assert_eq!(fetched.head_b64, "aGVhZA==");
             assert!(fetched.in_flight.is_empty());
-            assert!(fetched.intents.is_empty());
+            assert_eq!(fetched.intents, row.intents);
 
-            // An intent (no plaintext route writes one) changes nothing here
-            assert!(declare(&db, &row.id, 2, 'a', now).await.is_some());
+            // The part that holds the intent: claimed and recorded all the same
             assert!(db
                 .try_claim_upload_part(&row.id, "2", now, cutoff, None)
                 .await
@@ -1752,9 +1770,77 @@ mod tests {
             assert_eq!(fetched.parts["2"], record(40, "dos"));
             assert!(fetched.in_flight.is_empty());
             assert_eq!(fetched.intents.len(), 1);
-            assert_eq!(fetched.intents["2"].issued_at, now);
+            assert_eq!(fetched.intents, row.intents);
             // Recorded, so not listed as open
             assert!(fetched.open_intents().is_empty());
+        });
+    }
+
+    /// A plaintext session takes no intent, whether its row says
+    /// `Attachment` or was written before `kind` existed; a raw kind does
+    #[tokio::test]
+    async fn intent_refused_on_plaintext_session() {
+        database_test!(|db| async move {
+            let plain = session(USER);
+            db.insert_upload_session(&plain).await.unwrap();
+            let old = session(USER);
+            put_without_kind(&db, &old).await;
+
+            for row in [&plain, &old] {
+                assert!(declare(&db, &row.id, 1, 'a', t0()).await.is_none());
+                let fetched = db.fetch_upload_session(&row.id).await.unwrap();
+                assert_eq!(fetched.kind, UploadSessionKind::Attachment);
+                assert_eq!(fetched.state, UploadSessionState::Pending);
+                assert!(fetched.intents.is_empty());
+            }
+
+            // The same call on each raw kind is accepted
+            for kind in [e2ee_kind(), protected_kind()] {
+                let raw = e2ee_session(USER, kind);
+                db.insert_upload_session(&raw).await.unwrap();
+                let after = declare(&db, &raw.id, 1, 'a', t0())
+                    .await
+                    .expect("a raw kind takes the intent");
+                assert_eq!(after.open_intents(), vec![1]);
+            }
+        });
+    }
+
+    /// A plaintext session takes no commit record, even with a matching
+    /// intent in its row; a raw kind with the same intent does
+    #[tokio::test]
+    async fn commit_refused_on_plaintext_session() {
+        database_test!(|db| async move {
+            let a = hashes('a');
+            let plain = with_intent(session(USER), 1, 'a');
+            db.insert_upload_session(&plain).await.unwrap();
+            let old = with_intent(session(USER), 1, 'a');
+            put_without_kind(&db, &old).await;
+
+            for row in [&plain, &old] {
+                assert!(!db
+                    .commit_upload_part(&row.id, 1, &a.0, &a.1, &record(40, "direct"))
+                    .await
+                    .unwrap());
+                let fetched = db.fetch_upload_session(&row.id).await.unwrap();
+                assert_eq!(fetched.kind, UploadSessionKind::Attachment);
+                assert_eq!(fetched.state, UploadSessionState::Pending);
+                assert!(fetched.parts.is_empty());
+                assert_eq!(fetched.intents, row.intents);
+            }
+
+            // The same call on each raw kind, the intent stored the same way
+            for kind in [e2ee_kind(), protected_kind()] {
+                let raw = with_intent(e2ee_session(USER, kind), 1, 'a');
+                db.insert_upload_session(&raw).await.unwrap();
+                assert!(db
+                    .commit_upload_part(&raw.id, 1, &a.0, &a.1, &record(40, "direct"))
+                    .await
+                    .unwrap());
+                let fetched = db.fetch_upload_session(&raw.id).await.unwrap();
+                assert_eq!(fetched.parts["1"], record(40, "direct"));
+                assert!(fetched.intents.is_empty());
+            }
         });
     }
 

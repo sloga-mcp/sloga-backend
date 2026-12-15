@@ -91,6 +91,11 @@ impl AbstractUploadSessions for ReferenceDb {
         let Some(row) = rows.get_mut(id) else {
             return Ok(None);
         };
+        // A plaintext session never takes an intent
+        let plaintext_intent = matches!(row.kind, UploadSessionKind::Attachment);
+        if plaintext_intent {
+            return Ok(None);
+        }
         let part_key = UploadSession::part_key(part_number);
         if !matches!(row.state, UploadSessionState::Pending) || row.parts.contains_key(&part_key) {
             return Ok(None);
@@ -134,6 +139,11 @@ impl AbstractUploadSessions for ReferenceDb {
             return Ok(false);
         };
         if !matches!(row.state, UploadSessionState::Pending) {
+            return Ok(false);
+        }
+        // A plaintext session never takes a commit record
+        let plaintext_commit = matches!(row.kind, UploadSessionKind::Attachment);
+        if plaintext_commit {
             return Ok(false);
         }
         let part_key = UploadSession::part_key(part_number);

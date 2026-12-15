@@ -11,11 +11,11 @@ use axum::{
     body::Body,
     extract::{Multipart, Path, State},
     http::{header, HeaderMap, Method, StatusCode},
-    response::Response,
+    response::{IntoResponse, Response},
     Json,
 };
 use futures::{Stream, StreamExt};
-use revolt_config::{config, report_internal_error};
+use revolt_config::{config, report_internal_error, E2eeAttachmentFeatures, TransferMode};
 use revolt_database::{
     iso8601_timestamp::{Duration, Timestamp},
     protected_slot_allowance,
@@ -24,17 +24,21 @@ use revolt_database::{
     ProtectedBlobState, ProtectedChannelBlob, Session, User,
 };
 use revolt_files::{
-    delete_from_s3, fetch_range_from_s3, fetch_stream_from_s3, object_exists_in_s3,
-    upload_raw_stream_to_s3,
+    canonical_e2ee_path, delete_from_s3, fetch_range_from_s3, fetch_stream_from_s3,
+    head_object_in_s3, sign_e2ee_link, upload_raw_stream_to_s3, LinkOp, LinkRoute, LinkSigner,
 };
 use revolt_permissions::{calculate_channel_permissions, ChannelPermission};
 use revolt_result::{create_error, Error, ErrorType, Result};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::time::Duration as StdDuration;
 use tokio::time::Instant;
 use utoipa::ToSchema;
 
-use crate::e2ee_egress::{check_fleet_chunked, count_fleet_one_shot, limits_for, meter_fleet};
+use crate::e2ee_egress::{
+    check_fleet_chunked, count_direct, count_fleet_one_shot, limits_for, link_store_now,
+    meter_fleet, note_store_clock, FleetStep, Prechecked,
+};
+use crate::e2ee_upload::e2ee_attachments;
 
 /// Largest plaintext of a channel file in this slice (S3a). Equals the
 /// native `MAX_ATTACHMENT_PLAINTEXT`; the two move together.
@@ -87,6 +91,17 @@ fn upload_total_timeout() -> StdDuration {
 
 const SECONDS_PER_DAY: i64 = 86_400;
 
+/// Longest byte range one download link is signed for
+const LINK_MAX_RANGE: u64 = 33_554_432;
+
+/// Shortest byte range one download link is signed for, unless less than
+/// this is left of the object from the start of the range
+const LINK_MIN_RANGE: u64 = 1_048_576;
+
+/// Body limit for the download link route (two numbers)
+#[allow(dead_code)] // 3b: lane R removes
+pub const PROTECTED_BLOB_LINK_BODY_LIMIT: usize = 1024;
+
 /// Upload body, for the API schema only: the handler reads the multipart
 /// stream itself
 #[derive(ToSchema)]
@@ -104,11 +119,33 @@ pub struct ProtectedBlobUploadResponse {
     pub(crate) id: String,
 }
 
+/// Body of a download link request: one inclusive byte range
+#[derive(Deserialize, ToSchema)]
+pub struct ProtectedBlobLinkPayload {
+    /// First byte of the range
+    pub start: u64,
+    /// Last byte of the range, inclusive
+    pub end: u64,
+}
+
+/// A signed download link. The link is a bearer credential until it
+/// expires: this type has no `Debug` and is never logged.
+#[derive(Serialize, ToSchema)]
+pub struct ProtectedBlobLinkResponse {
+    /// Where to GET the range, with the header `Range: bytes={start}-{end}`
+    pub(crate) url: String,
+    /// Seconds until the link expires
+    pub(crate) expires_in: u32,
+}
+
 /// What the routes read from the config
 pub(crate) struct Settings {
     pub(crate) e2ee_enabled: bool,
     pub(crate) attachments: bool,
     pub(crate) bucket_id: String,
+    /// The bucket of new chunked objects, and the only one a download link
+    /// is signed for. A one-shot row keeps `bucket_id`.
+    pub(crate) chunked_bucket_id: String,
     pub(crate) storage_per_slot_bytes: i64,
     pub(crate) storage_max_share_pct: u8,
     pub(crate) egress_bytes_per_day: i64,
@@ -124,10 +161,12 @@ impl Settings {
 
         let config = config().await;
         let protected = &config.features.protected_channels;
+        let block = e2ee_attachments().await.for_autumn();
         Settings {
             e2ee_enabled: config.features.e2ee_enabled,
             attachments: protected.attachments,
             bucket_id: config.files.s3.default_bucket.clone(),
+            chunked_bucket_id: block.chunked_bucket(&config.files.s3).to_string(),
             storage_per_slot_bytes: protected.storage_per_slot_bytes,
             storage_max_share_pct: protected.storage_max_share_pct,
             egress_bytes_per_day: protected.channel_egress_bytes_per_day,
@@ -866,6 +905,69 @@ pub(crate) fn blob_response() -> axum::http::response::Builder {
         .header(header::ACCEPT_RANGES, "bytes")
 }
 
+/// Fetch steps 7b and 8 up to the store's answer for the object, shared by
+/// the fetch and the download link: whether `length` bytes still fit the
+/// caller's share and the channel's budget, then (`FleetStep::Check`, a
+/// chunked blob only) whether the day's fleet total is under its cap, then
+/// the object's HeadObject. A row without its object is the access 404 and
+/// a store that fails is a 500. Reads only: nothing is counted, and with
+/// `FleetStep::Skip` the fleet counter is neither read nor written. A
+/// one-shot blob is never held to the fleet cap.
+pub(crate) async fn precheck_channel_range(
+    db: &Database,
+    blob: &ProtectedChannelBlob,
+    user_id: &str,
+    length: u64,
+    now_secs: i64,
+    settings: &Settings,
+    fleet: FleetStep,
+) -> Result<Prechecked> {
+    // 7b. The budget is asked before the store: a caller over it is refused
+    // here and costs no store call.
+    check_channel_egress(
+        db,
+        &blob.channel_id,
+        user_id,
+        length,
+        now_secs,
+        settings.egress_bytes_per_day,
+        settings.egress_user_share_pct,
+    )
+    .await?;
+
+    // OD-R5-13, after the channel's own check: a chunked blob is refused
+    // once the day's fleet total is at its cap. Read only; a counter fault
+    // serves nothing.
+    let limits = limits_for("").await;
+    if blob.chunked && fleet == FleetStep::Check {
+        check_fleet_chunked(db, length, now_secs, limits.fleet_bytes_per_day).await?;
+    }
+
+    // 8. The object, at the row's bucket and path
+    let head = head_object_in_s3(&blob.bucket_id, &blob.path)
+        .await?
+        .ok_or_else(not_found)?;
+
+    Ok(Prechecked { limits, head })
+}
+
+/// This process's clock, in unix seconds, read when a HeadObject answer has
+/// just arrived. The store's `Date` is compared with this read and not with
+/// the request's `now`, which is older by the checks and the store call.
+fn clock_after_head(request_now_secs: i64) -> i64 {
+    #[cfg(test)]
+    {
+        tests::clock_after_head(request_now_secs)
+    }
+    #[cfg(not(test))]
+    {
+        let _ = request_now_secs;
+        Timestamp::now_utc()
+            .duration_since(Timestamp::UNIX_EPOCH)
+            .whole_seconds()
+    }
+}
+
 /// Fetch steps 7b and 8: ask whether the bytes this response serves still
 /// fit the budget, open the object at the row's path, charge the bytes, then
 /// stream them. A `HEAD` and a 416 serve nothing, are neither checked nor
@@ -908,40 +1010,28 @@ async fn serve_blob(
         return report_internal_error!(builder.body(Body::empty()));
     }
 
-    // 7b. The budget is asked before the store: a caller over it is refused
-    // here and costs no store call. Nothing is counted yet.
-    check_channel_egress(
-        db,
-        &blob.channel_id,
-        user_id,
-        length,
-        now_secs,
-        settings.egress_bytes_per_day,
-        settings.egress_user_share_pct,
-    )
-    .await?;
+    // 7b and the first half of 8: the budget, the fleet and the object, in
+    // that order. The bytes are streamed by this process, so the fleet is
+    // asked. Nothing is counted yet.
+    let fleet = FleetStep::Check;
+    let checked =
+        precheck_channel_range(db, blob, user_id, length, now_secs, settings, fleet).await?;
+    // The store's clock is noted for the link routes. A fetch is never
+    // refused on it.
+    let head_at = clock_after_head(now_secs);
+    note_store_clock(head_at, checked.head.store_date_unix);
+    let fleet_cap = blob.chunked.then_some(checked.limits.fleet_bytes_per_day);
 
-    // OD-R5-13, after the channel's own check: a chunked blob is refused
-    // once the day's fleet total is at its cap. Read only; a counter fault
-    // serves nothing. A one-shot blob is never held to the fleet cap.
-    let fleet_cap = if blob.chunked {
-        let cap = limits_for("").await.fleet_bytes_per_day;
-        check_fleet_chunked(db, length, now_secs, cap).await?;
-        Some(cap)
-    } else {
-        None
-    };
-
-    // 8. The object comes before the charge. A row without one is a miss
-    // like any other, and a store that fails is a 500; neither is charged.
-    if !object_exists_in_s3(&blob.bucket_id, &blob.path).await? {
-        return Err(not_found());
-    }
+    // 8. The object is opened before the charge: one that does not open is
+    // a 500 and is not charged.
     let object = if status == StatusCode::PARTIAL_CONTENT {
         fetch_range_from_s3(&blob.bucket_id, &blob.path, start, end).await?
     } else {
         fetch_stream_from_s3(&blob.bucket_id, &blob.path).await?
     };
+
+    #[cfg(test)]
+    tests::racing_request(db).await;
 
     // 7b. Charged before the first byte and never refunded. The one atomic
     // add decides: a fetch that passed the check above can still lose here.
@@ -974,6 +1064,32 @@ async fn serve_blob(
     report_internal_error!(builder.body(Body::from_stream(stream)))
 }
 
+/// Fetch steps 1 to 7, shared by the fetch and the download link: the
+/// flags, the calling device's live access, the entitlement and the row
+/// under the path's channel. Nothing here reaches the store, a counter or
+/// the link signer.
+pub(crate) async fn admit_channel_blob(
+    db: &Database,
+    user: &User,
+    session: &Session,
+    channel_id: &str,
+    blob_id: &str,
+    settings: &Settings,
+) -> Result<ProtectedChannelBlob> {
+    // 1, 1b
+    flag_gate(settings.e2ee_enabled, settings.attachments)?;
+
+    // 2 to 5
+    let (device_id, access) = authorize(db, user, session, channel_id).await?;
+
+    // 6
+    let entitlement = db.fetch_channel_entitlement(access.channel.id()).await?;
+    entitlement_allows_files(entitlement.as_ref())?;
+
+    // 7
+    visible_blob(db, access.channel.id(), blob_id, &user.id, &device_id).await
+}
+
 /// The fetch route behind its extractors
 #[allow(clippy::too_many_arguments)]
 async fn fetch(
@@ -987,22 +1103,163 @@ async fn fetch(
     now: Timestamp,
     settings: &Settings,
 ) -> Result<Response> {
-    // 1, 1b
-    flag_gate(settings.e2ee_enabled, settings.attachments)?;
-
-    // 2 to 5
-    let (device_id, access) = authorize(db, user, session, channel_id).await?;
-
-    // 6
-    let entitlement = db.fetch_channel_entitlement(access.channel.id()).await?;
-    entitlement_allows_files(entitlement.as_ref())?;
-
-    // 7
-    let blob = visible_blob(db, access.channel.id(), blob_id, &user.id, &device_id).await?;
+    // 1 to 7
+    let blob = admit_channel_blob(db, user, session, channel_id, blob_id, settings).await?;
 
     // 7b, 8
     let now_secs = now.duration_since(Timestamp::UNIX_EPOCH).whole_seconds();
     serve_blob(db, &blob, &user.id, head, range, now_secs, settings).await
+}
+
+/// What a download link answers while links are off, and for a row no link
+/// is signed for. The client uses the fetch route instead.
+fn direct_disabled() -> Error {
+    create_error!(FeatureDisabled {
+        feature: "e2ee_direct".to_string()
+    })
+}
+
+/// Link step 1c: direct downloads are on. `block` is the block as autumn
+/// reads it (`for_autumn`), so a switch at `direct` without its signing
+/// credential reads as off.
+fn require_direct_download(block: &E2eeAttachmentFeatures) -> Result<()> {
+    if block.is_enabled() && block.download_transfer == TransferMode::Direct {
+        Ok(())
+    } else {
+        Err(direct_disabled())
+    }
+}
+
+/// Link step 3: the length of the range `start..=end` of an object of `size`
+/// bytes, when a link may be signed for it. The range lies inside the
+/// object, is at most `LINK_MAX_RANGE` long and at least `LINK_MIN_RANGE`,
+/// or runs to the object's end when less than that is left.
+fn link_range_len(start: u64, end: u64, size: u64) -> Result<u64> {
+    if start > end || end >= size {
+        return Err(create_error!(InvalidOperation));
+    }
+    let signed_len = end - start + 1;
+    if signed_len > LINK_MAX_RANGE {
+        return Err(create_error!(InvalidOperation));
+    }
+    if signed_len < LINK_MIN_RANGE.min(size - start) {
+        return Err(create_error!(InvalidOperation));
+    }
+
+    Ok(signed_len)
+}
+
+/// The download link route behind its extractors. The link is charged like
+/// the fetch it replaces, by the length of its range, before it is signed.
+/// Its bytes never pass through this process: the fleet counter is neither
+/// asked nor moved, and the bytes are added to the day's direct counter.
+#[allow(clippy::too_many_arguments)]
+async fn link(
+    db: &Database,
+    user: &User,
+    session: &Session,
+    channel_id: &str,
+    blob_id: &str,
+    start: u64,
+    end: u64,
+    now: Timestamp,
+    settings: &Settings,
+) -> Result<ProtectedBlobLinkResponse> {
+    // 1, 1b, then 1c: all three before any lookup
+    flag_gate(settings.e2ee_enabled, settings.attachments)?;
+    let block = e2ee_attachments().await.for_autumn();
+    require_direct_download(&block)?;
+
+    // 1 to 7, as the fetch. Only a chunked blob has links; a one-shot blob
+    // is a miss like any other.
+    let blob = admit_channel_blob(db, user, session, channel_id, blob_id, settings).await?;
+    if !blob.chunked {
+        return Err(not_found());
+    }
+
+    // Only an admitted caller gets this far. A row in another bucket than
+    // the one links are signed for, or at another key than its own, is left
+    // to the fetch route.
+    if blob.bucket_id != settings.chunked_bucket_id {
+        return Err(direct_disabled());
+    }
+    let route = LinkRoute::Channel(&blob.channel_id);
+    if canonical_e2ee_path(&route, &blob.id).as_deref() != Some(blob.path.as_str()) {
+        tracing::error!("E2EE_LINK_PATH_NOT_CANONICAL blob_id={}", blob.id);
+        return Err(direct_disabled());
+    }
+
+    // 3. The range. A refusal has read nothing and charged nothing.
+    let size = u64::try_from(blob.size)
+        .ok()
+        .filter(|size| *size > 0)
+        .ok_or_else(|| create_error!(InternalError))?;
+    let length = link_range_len(start, end, size)?;
+    let now_secs = now.duration_since(Timestamp::UNIX_EPOCH).whole_seconds();
+
+    // 7b and the first half of 8, as the fetch, without the fleet: the
+    // bytes of a link are not streamed by this process.
+    let fleet = FleetStep::Skip;
+    let checked =
+        precheck_channel_range(db, &blob, &user.id, length, now_secs, settings, fleet).await?;
+
+    // The link is signed on the store's clock. A clock more than 30 s from
+    // this one, or an answer without a `Date`, is a 500 before any charge.
+    let head_at = clock_after_head(now_secs);
+    let signed_at = link_store_now(head_at, checked.head.store_date_unix)?;
+
+    #[cfg(test)]
+    tests::racing_request(db).await;
+
+    // 7b. Charged by the length of the signed range, before the link exists,
+    // and never refunded. The one atomic add decides.
+    let charge = charge_channel_egress(
+        db,
+        &blob.channel_id,
+        &user.id,
+        length,
+        now_secs,
+        settings.egress_bytes_per_day,
+        settings.egress_user_share_pct,
+    );
+    charge.await?;
+
+    // Past every refusal. Counted, never refused.
+    count_direct(db, length, now_secs, block.direct_alert_bytes_per_day).await;
+
+    // Signed for the bucket links are made for, never the row's own word.
+    // A signing fault is a 500 and the range stays charged.
+    let config = config().await;
+    let signer = LinkSigner::new(
+        config.files.s3.endpoint.clone(),
+        config.files.s3.region.clone(),
+        block.download_signing_key_id.clone(),
+        block.download_signing_secret.clone(),
+    );
+    let op = LinkOp::Get {
+        start,
+        end_inclusive: end,
+    };
+    let signed = sign_e2ee_link(
+        &signer,
+        &settings.chunked_bucket_id,
+        route,
+        &blob.id,
+        &blob.path,
+        op,
+        block.link_ttl_secs,
+        signed_at,
+    )?;
+
+    Ok(ProtectedBlobLinkResponse {
+        url: signed.expose().to_string(),
+        expires_in: block.link_ttl_secs,
+    })
+}
+
+/// The answer of the link route: never cached, never stored
+fn link_response(answer: ProtectedBlobLinkResponse) -> Response {
+    ([(header::CACHE_CONTROL, "private, no-store")], Json(answer)).into_response()
 }
 
 /// Fetch a channel file
@@ -1053,12 +1310,61 @@ pub async fn fetch_protected_blob(
     .await
 }
 
+/// Get a download link for a range of a chunked channel file
+///
+/// Answers a short-lived link to one byte range of the ciphertext, to be
+/// fetched from the object store with `Range: bytes={start}-{end}`. The
+/// range is at most 32 MiB and at least 1 MiB, or runs to the end of the
+/// file. The caller must hold a seat in the channel and call from a device
+/// in its text group. The range counts against the channel's daily budget
+/// and against the caller's share of it when the link is made.
+#[utoipa::path(
+    post,
+    path = "/protected/{channel_id}/blobs/{blob_id}/link",
+    responses(
+        (status = 200, description = "A signed link for the range", body = ProtectedBlobLinkResponse)
+    ),
+    params(
+        ("channel_id" = String, Path, description = "Protected channel"),
+        ("blob_id" = String, Path, description = "Blob identifier")
+    ),
+    request_body(content_type = "application/json", content = ProtectedBlobLinkPayload),
+    security(("session_token" = []))
+)]
+#[allow(dead_code)] // 3b: lane R removes
+pub async fn link_protected_blob(
+    State(db): State<Database>,
+    user: User,
+    session: Session,
+    Path((channel_id, blob_id)): Path<(String, String)>,
+    Json(payload): Json<ProtectedBlobLinkPayload>,
+) -> Result<Response> {
+    let settings = Settings::load().await;
+
+    let answer = link(
+        &db,
+        &user,
+        &session,
+        &channel_id,
+        &blob_id,
+        payload.start,
+        payload.end,
+        Timestamp::now_utc(),
+        &settings,
+    )
+    .await?;
+
+    Ok(link_response(answer))
+}
+
 // Crate-visible: the router tests in `api.rs` seed and read through it
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+    use crate::e2ee_egress::tests::override_store_date;
     use crate::e2ee_upload::tests::{override_block, switched_on};
     use axum::{extract::FromRequest, response::IntoResponse};
+    use futures::future::BoxFuture;
     use revolt_config::E2eeAttachmentFeatures;
     use revolt_database::{release_day, DatabaseInfo, E2eeDayScope};
     use revolt_database::{
@@ -1172,6 +1478,70 @@ pub(crate) mod tests {
             const { std::cell::RefCell::new(Vec::new()) };
     }
 
+    type Race = Box<dyn FnOnce(Database) -> BoxFuture<'static, ()> + Send>;
+
+    thread_local! {
+        /// Seconds a HeadObject answer takes on this thread, as
+        /// `clock_after_head` reads the clock
+        static HEAD_DELAY: std::cell::Cell<i64> = const { std::cell::Cell::new(0) };
+
+        /// What the next fetch or link of this thread finds done between
+        /// its check and its charge: the request that raced it
+        static RACE: std::cell::RefCell<Option<Race>> =
+            const { std::cell::RefCell::new(None) };
+    }
+
+    /// Called by `clock_after_head` (`#[cfg(test)]` only): the request's own
+    /// clock, later by what `delay_head` set
+    pub(super) fn clock_after_head(request_now_secs: i64) -> i64 {
+        request_now_secs + HEAD_DELAY.get()
+    }
+
+    /// Ends the delay when dropped
+    struct HeadDelay(());
+
+    impl Drop for HeadDelay {
+        fn drop(&mut self) {
+            HEAD_DELAY.set(0);
+        }
+    }
+
+    /// On this thread the store's answer for the object arrives `secs`
+    /// after the request's clock was read, until the guard is dropped
+    fn delay_head(secs: i64) -> HeadDelay {
+        HEAD_DELAY.set(secs);
+        HeadDelay(())
+    }
+
+    /// Called by `serve_blob` and `link` between the check and the charge
+    /// (`#[cfg(test)]` only). Fires once per staged race.
+    pub(super) async fn racing_request(db: &Database) {
+        let race = RACE.with(|slot| slot.borrow_mut().take());
+        if let Some(race) = race {
+            race(db.clone()).await;
+        }
+    }
+
+    fn stage_race<F, Fut>(race: F)
+    where
+        F: FnOnce(Database) -> Fut + Send + 'static,
+        Fut: std::future::Future<Output = ()> + Send + 'static,
+    {
+        let race: Race =
+            Box::new(move |db: Database| -> BoxFuture<'static, ()> { Box::pin(race(db)) });
+        RACE.with(|slot| *slot.borrow_mut() = Some(race));
+    }
+
+    /// Whether a staged race is still waiting: the request never got as far
+    /// as its charge
+    fn race_pending() -> bool {
+        RACE.with(|slot| slot.borrow().is_some())
+    }
+
+    fn forget_race() {
+        RACE.with(|slot| *slot.borrow_mut() = None);
+    }
+
     /// Called by `upload_total_timeout` (`#[cfg(test)]` only)
     pub(super) fn total_timeout_override() -> Option<StdDuration> {
         TOTAL_TIMEOUT_OVERRIDE.get()
@@ -1238,6 +1608,7 @@ pub(crate) mod tests {
             e2ee_enabled: true,
             attachments: true,
             bucket_id: TEST_BUCKET.to_string(),
+            chunked_bucket_id: TEST_BUCKET.to_string(),
             storage_per_slot_bytes: 1_000,
             storage_max_share_pct: 100,
             egress_bytes_per_day: 10_000,
@@ -2023,6 +2394,13 @@ pub(crate) mod tests {
         assert_eq!(loaded.e2ee_enabled, config.features.e2ee_enabled);
         assert_eq!(loaded.attachments, protected.attachments);
         assert_eq!(loaded.bucket_id, config.files.s3.default_bucket);
+        assert_eq!(
+            loaded.chunked_bucket_id,
+            config
+                .features
+                .e2ee_attachments
+                .chunked_bucket(&config.files.s3)
+        );
         assert_eq!(
             loaded.storage_per_slot_bytes,
             protected.storage_per_slot_bytes
@@ -4455,5 +4833,1615 @@ pub(crate) mod tests {
             }
         })
         .await;
+    }
+
+    // -----------------------------------------------------------------
+    // Download links (slice 3b). On the driver `TEST_DB` names, except
+    // where a test edits rows no driver method writes (`world`). The link
+    // routes run at `NOW_SECS`; a test that expects a link puts the store
+    // on that clock with `override_store_date`.
+    // -----------------------------------------------------------------
+
+    const LINK_KEY_ID: &str = "link-test-key-id";
+    const LINK_SECRET: &str = "link-test-secret-never-in-a-link";
+
+    /// The block switched on with direct downloads and their credential
+    fn direct_block() -> E2eeAttachmentFeatures {
+        let mut block = switched_on();
+        block.download_transfer = TransferMode::Direct;
+        block.chunked_bucket = TEST_BUCKET.to_string();
+        block.download_signing_key_id = LINK_KEY_ID.to_string();
+        block.download_signing_secret = LINK_SECRET.to_string();
+        assert!(block.signing_faults().is_empty());
+        assert!(block.is_enabled(), "{}", block.startup_report());
+        block
+    }
+
+    /// `settings` with a budget no test range reaches
+    fn settings_roomy() -> Settings {
+        Settings {
+            egress_bytes_per_day: 1 << 40,
+            ..settings()
+        }
+    }
+
+    /// The bytes of the 100-byte rows below
+    fn link_data() -> Vec<u8> {
+        (0..100u8).collect()
+    }
+
+    /// A link request at `NOW_SECS`
+    #[allow(clippy::too_many_arguments)]
+    async fn link_as(
+        db: &Database,
+        user_id: &str,
+        session_id: &str,
+        channel_id: &str,
+        blob_id: &str,
+        start: u64,
+        end: u64,
+        settings: &Settings,
+    ) -> Result<ProtectedBlobLinkResponse> {
+        link(
+            db,
+            &user(user_id),
+            &session(session_id, user_id),
+            channel_id,
+            blob_id,
+            start,
+            end,
+            at(NOW_SECS),
+            settings,
+        )
+        .await
+    }
+
+    /// `MEMBER`'s link request from `DEVICE` for a blob of `CHANNEL`
+    async fn member_link(
+        db: &Database,
+        blob_id: &str,
+        start: u64,
+        end: u64,
+        settings: &Settings,
+    ) -> Result<ProtectedBlobLinkResponse> {
+        link_as(db, MEMBER, SESSION, CHANNEL, blob_id, start, end, settings).await
+    }
+
+    impl World {
+        async fn link(
+            &self,
+            blob_id: &str,
+            start: u64,
+            end: u64,
+            settings: &Settings,
+        ) -> Result<ProtectedBlobLinkResponse> {
+            link(
+                &self.db,
+                &self.user,
+                &self.session,
+                CHANNEL,
+                blob_id,
+                start,
+                end,
+                at(NOW_SECS),
+                settings,
+            )
+            .await
+        }
+    }
+
+    /// The link the route must answer for `start..=end` of `blob`: signed
+    /// with the test credential for `TEST_BUCKET` at `signed_secs`
+    async fn expected_url(
+        blob: &ProtectedChannelBlob,
+        start: u64,
+        end: u64,
+        ttl_secs: u32,
+        signed_secs: i64,
+    ) -> String {
+        let s3 = config().await.files.s3;
+        let signer = LinkSigner::new(s3.endpoint, s3.region, LINK_KEY_ID, LINK_SECRET);
+        let op = LinkOp::Get {
+            start,
+            end_inclusive: end,
+        };
+        let signed_at =
+            std::time::UNIX_EPOCH + StdDuration::from_secs(u64::try_from(signed_secs).unwrap());
+        sign_e2ee_link(
+            &signer,
+            TEST_BUCKET,
+            LinkRoute::Channel(&blob.channel_id),
+            &blob.id,
+            &blob.path,
+            op,
+            ttl_secs,
+            signed_at,
+        )
+        .unwrap()
+        .expose()
+        .to_string()
+    }
+
+    async fn direct_bytes(db: &Database, day: i32) -> i64 {
+        db.fetch_e2ee_day_bytes(E2eeDayScope::Direct, None, day)
+            .await
+            .unwrap()
+    }
+
+    /// What a link answers while links are off, as a client receives it
+    async fn direct_off() -> (u16, serde_json::Value) {
+        wire(direct_disabled()).await
+    }
+
+    #[track_caller]
+    fn assert_direct_disabled(error: &Error, what: &str) {
+        match &error.error_type {
+            ErrorType::FeatureDisabled { feature } => assert_eq!(feature, "e2ee_direct", "{what}"),
+            other => panic!("{what}: {other:?}"),
+        }
+    }
+
+    /// A chunked `Attached` row of `CHANNEL` that says `size` bytes and has
+    /// no object, for `World::put_row`
+    fn sized_row(size: u64) -> ProtectedChannelBlob {
+        let mut row = blob_row(
+            &ulid::Ulid::new().to_string(),
+            CHANNEL,
+            ProtectedBlobState::Attached,
+        );
+        row.chunked = true;
+        row.size = i64::try_from(size).unwrap();
+        row
+    }
+
+    /// Gate 4: the key a channel link is signed for is the key the row is
+    /// stored at
+    #[test]
+    fn signer_path_equals_database_path() {
+        for channel_id in [CHANNEL, OTHER_CHANNEL] {
+            let id = ulid::Ulid::new().to_string();
+            assert_eq!(
+                canonical_e2ee_path(&LinkRoute::Channel(channel_id), &id),
+                Some(ProtectedChannelBlob::object_path(channel_id, &id))
+            );
+            let row = blob_row(&id, channel_id, ProtectedBlobState::Attached);
+            assert_eq!(
+                canonical_e2ee_path(&LinkRoute::Channel(&row.channel_id), &row.id).as_deref(),
+                Some(row.path.as_str())
+            );
+            // The DM key of the same id is another key
+            assert_ne!(
+                canonical_e2ee_path(&LinkRoute::Dm, &id).as_deref(),
+                Some(row.path.as_str())
+            );
+        }
+    }
+
+    /// The answer is never cached and holds the link and its lifetime only
+    #[tokio::test]
+    async fn link_answer_is_never_cached() {
+        let response = link_response(ProtectedBlobLinkResponse {
+            url: "https://store.example/bucket/key?X-Amz-Signature=0".to_string(),
+            expires_in: 60,
+        });
+        assert_eq!(response.status(), 200);
+        assert_eq!(
+            header_of(&response, header::CACHE_CONTROL).as_deref(),
+            Some("private, no-store")
+        );
+        let body: serde_json::Value = serde_json::from_slice(&body_of(response).await).unwrap();
+        assert_eq!(
+            body,
+            serde_json::json!({
+                "url": "https://store.example/bucket/key?X-Amz-Signature=0",
+                "expires_in": 60,
+            })
+        );
+    }
+
+    /// Gate 1, mutation 2: a link is charged the length of the range it is
+    /// signed for, to the channel and to the direct counter, and no byte of
+    /// it passes through this process
+    #[tokio::test]
+    async fn link_charges_by_signed_range() {
+        with_seeded_db(|db| async move {
+            let _block = override_block(direct_block());
+            let _date = override_store_date(Some(NOW_SECS));
+            let plain = settings();
+            let data = link_data();
+            let chunked = fleet_row(&db, true, Some(&data)).await;
+            forget_store_reads();
+
+            // The last 90 bytes: 90 signed, 90 charged
+            let answer = member_link(&db, &chunked.id, 10, 99, &plain).await.unwrap();
+            assert_eq!(answer.expires_in, 60);
+            assert_eq!(
+                answer.url,
+                expected_url(&chunked, 10, 99, 60, NOW_SECS).await
+            );
+            // The comparison tells one range from another
+            assert_ne!(
+                answer.url,
+                expected_url(&chunked, 0, 99, 60, NOW_SECS).await
+            );
+            assert!(
+                answer
+                    .url
+                    .contains(&format!("/{TEST_BUCKET}/e2ee_pc/{CHANNEL}/{}?", chunked.id)),
+                "not path-style at the row's key"
+            );
+            assert!(answer.url.contains("X-Amz-Expires=60"));
+            assert!(!answer.url.contains(LINK_SECRET));
+            assert_eq!(channel_egress(&db).await, 90);
+            assert_eq!(direct_bytes(&db, TODAY).await, 90);
+
+            // The whole object
+            let answer = member_link(&db, &chunked.id, 0, 99, &plain).await.unwrap();
+            assert_eq!(
+                answer.url,
+                expected_url(&chunked, 0, 99, 60, NOW_SECS).await
+            );
+            assert_eq!(channel_egress(&db).await, 190);
+            assert_eq!(direct_bytes(&db, TODAY).await, 190);
+
+            // Nothing was streamed and the fleet was not counted
+            assert!(store_reads().is_empty(), "{:?}", store_reads());
+            assert_no_fleet_counter(&db, TODAY).await;
+
+            // The fetch of the same range is charged alike, streams its
+            // bytes and counts them to the fleet, not to the direct counter
+            let response = member_fetch(
+                &db,
+                &chunked.id,
+                false,
+                Some("bytes=10-99"),
+                NOW_SECS,
+                &plain,
+            )
+            .await
+            .unwrap();
+            assert_eq!(body_of(response).await, data[10..].to_vec());
+            assert_eq!(store_reads(), vec![90]);
+            assert_eq!(channel_egress(&db).await, 280);
+            fleet_settles_at(&db, TODAY, 90).await;
+            assert_eq!(direct_bytes(&db, TODAY).await, 190);
+
+            let _ = delete_from_s3(&chunked.bucket_id, &chunked.path).await;
+        })
+        .await;
+    }
+
+    /// Gate 1, mutation 1 (channel kind): a device that left the group, a
+    /// released seat and a session bound to no device get from the link what
+    /// they get from the fetch, and nothing is charged
+    #[tokio::test]
+    async fn link_released_device_404() {
+        ensure_bucket().await;
+        let world = world().await;
+        let _block = override_block(direct_block());
+        let _date = override_store_date(Some(NOW_SECS));
+        let plain = settings();
+        let data = link_data();
+        let chunked = fleet_row(&world.db, true, Some(&data)).await;
+        let miss = wire(not_found()).await;
+
+        // Seated, with the device in the group: a link
+        world.link(&chunked.id, 0, 99, &plain).await.unwrap();
+        assert_eq!(world.egress().await, 100);
+        assert_eq!(direct_bytes(&world.db, TODAY).await, 100);
+
+        // The device is no longer in the group
+        reference!(world.db)
+            .mls_groups
+            .lock()
+            .await
+            .insert(GROUP.to_string(), group(&[(OWNER, OTHER_DEVICE)]));
+        let refusal = refused(world.link(&chunked.id, 0, 99, &plain).await);
+        assert_eq!(wire(refusal).await, miss);
+        let fetched = refused(world.fetch(&chunked.id, false, None).await);
+        assert_eq!(wire(fetched).await, miss);
+
+        // Back in the group: a link again, so the refusals below are the
+        // seat's and the session's
+        reference!(world.db)
+            .mls_groups
+            .lock()
+            .await
+            .insert(GROUP.to_string(), group(&[(MEMBER, DEVICE)]));
+        world.link(&chunked.id, 0, 99, &plain).await.unwrap();
+        assert_eq!(world.egress().await, 200);
+
+        // A session bound to no device
+        let web = session(WEB_SESSION, MEMBER);
+        let refusal = refused(
+            link(
+                &world.db,
+                &world.user,
+                &web,
+                CHANNEL,
+                &chunked.id,
+                0,
+                99,
+                at(NOW_SECS),
+                &plain,
+            )
+            .await,
+        );
+        let fetched = refused(
+            world
+                .fetch_as(&world.user, &web, &chunked.id, None, &plain)
+                .await,
+        );
+        assert!(
+            matches!(refusal.error_type, ErrorType::NotAuthenticated),
+            "{refusal:?}"
+        );
+        assert_eq!(wire(refusal).await, wire(fetched).await);
+
+        // The seat is released
+        reference!(world.db)
+            .channel_seats
+            .lock()
+            .await
+            .get_mut(&ChannelSeat::composite_id(CHANNEL, MEMBER))
+            .unwrap()
+            .released_at = Some(Timestamp::now_utc());
+        let refusal = refused(world.link(&chunked.id, 0, 99, &plain).await);
+        assert_eq!(wire(refusal).await, miss);
+        let fetched = refused(world.fetch(&chunked.id, false, None).await);
+        assert_eq!(wire(fetched).await, miss);
+
+        // No refusal charged anything
+        assert_eq!(world.egress().await, 200);
+        assert_eq!(world.user_egress(MEMBER).await, 200);
+        assert_eq!(direct_bytes(&world.db, TODAY).await, 200);
+
+        let _ = delete_from_s3(&chunked.bucket_id, &chunked.path).await;
+    }
+
+    /// Gate 1: a caller without access, a row the caller may not see, an
+    /// unknown row or channel and a one-shot row are the one 404 of the
+    /// fetch route, before the store, the counters and the signer
+    #[tokio::test]
+    async fn link_outsider_and_one_shot_404() {
+        with_seeded_db(|db| async move {
+            let _block = override_block(direct_block());
+            let _date = override_store_date(Some(NOW_SECS));
+            let plain = settings();
+            let data = link_data();
+            let chunked = fleet_row(&db, true, Some(&data)).await;
+            let one_shot = fleet_row(&db, false, Some(&data)).await;
+            let unknown = ulid::Ulid::new().to_string();
+            let miss = wire(not_found()).await;
+
+            // No membership; and a seated member the `Uploaded` row is not
+            // visible to
+            for (who, user_id, session_id) in [
+                ("outsider", OUTSIDER, OUTSIDER_SESSION),
+                ("another member", SECOND, SECOND_SESSION),
+            ] {
+                let refusal = refused(
+                    link_as(
+                        &db,
+                        user_id,
+                        session_id,
+                        CHANNEL,
+                        &chunked.id,
+                        0,
+                        99,
+                        &plain,
+                    )
+                    .await,
+                );
+                assert_eq!(wire(refusal).await, miss, "{who}");
+            }
+
+            // Ids that name nothing, and ids no link could be signed for:
+            // the signer is never reached, so none of them is its 500
+            for (channel_id, blob_id) in [
+                (CHANNEL, unknown.as_str()),
+                (UNKNOWN_CHANNEL, chunked.id.as_str()),
+                (CHANNEL, "not-a-ulid"),
+                ("not-a-ulid", chunked.id.as_str()),
+                (CHANNEL, "../e2ee_chunked/x"),
+            ] {
+                let refusal = refused(
+                    link_as(&db, MEMBER, SESSION, channel_id, blob_id, 0, 99, &plain).await,
+                );
+                assert_eq!(wire(refusal).await, miss, "{channel_id} {blob_id}");
+            }
+
+            // A one-shot row has no links
+            let refusal = refused(member_link(&db, &one_shot.id, 0, 99, &plain).await);
+            assert_eq!(wire(refusal).await, miss);
+
+            assert_eq!(channel_egress(&db).await, 0);
+            assert_eq!(day_counters(&db).await, 0);
+
+            // The member's own chunked row gets a link, and it is counted:
+            // the reads above look where a charge would be
+            member_link(&db, &chunked.id, 0, 99, &plain).await.unwrap();
+            assert_eq!(channel_egress(&db).await, 100);
+            assert_eq!(day_counters(&db).await, 1);
+            assert_eq!(direct_bytes(&db, TODAY).await, 100);
+
+            for row in [&chunked, &one_shot] {
+                let _ = delete_from_s3(&row.bucket_id, &row.path).await;
+            }
+        })
+        .await;
+    }
+
+    /// Gate 4, mutation 11: a one-shot channel file is served by the fetch
+    /// route and has no link, whatever range is asked
+    #[tokio::test]
+    async fn channel_link_one_shot_404() {
+        with_seeded_db(|db| async move {
+            let _block = override_block(direct_block());
+            let _date = override_store_date(Some(NOW_SECS));
+            let plain = settings();
+            let data = link_data();
+            let one_shot = fleet_row(&db, false, Some(&data)).await;
+            let miss = wire(not_found()).await;
+
+            // The caller is admitted to this row: the fetch serves it
+            let response = member_fetch(&db, &one_shot.id, false, None, NOW_SECS, &plain)
+                .await
+                .unwrap();
+            assert_eq!(body_of(response).await, data);
+            assert_eq!(channel_egress(&db).await, 100);
+
+            for (start, end) in [(0, 99), (10, 99), (0, 0), (5, 4)] {
+                let refusal = refused(member_link(&db, &one_shot.id, start, end, &plain).await);
+                assert_eq!(wire(refusal).await, miss, "{start}-{end}");
+            }
+            assert_eq!(channel_egress(&db).await, 100);
+            assert_eq!(direct_bytes(&db, TODAY).await, 0);
+
+            let _ = delete_from_s3(&one_shot.bucket_id, &one_shot.path).await;
+        })
+        .await;
+    }
+
+    /// Gate 1, mutation 3 (channel kind): a link is held to the channel's
+    /// budget and to the member's share of it by its own charge; over either
+    /// it is the fetch's 429 and nothing moves
+    #[tokio::test]
+    async fn link_429_at_budget_and_member_share() {
+        with_seeded_db(|db| async move {
+            let _block = override_block(direct_block());
+            let _date = override_store_date(Some(NOW_SECS));
+            let plain = settings();
+            let data = link_data();
+            let chunked = fleet_row(&db, true, Some(&data)).await;
+
+            // 150 bytes are left of the channel's 10 000
+            charge_channel_egress(&db, CHANNEL, SECOND, 9_850, NOW_SECS, 10_000, 100)
+                .await
+                .unwrap();
+            member_link(&db, &chunked.id, 0, 99, &plain).await.unwrap();
+            assert_eq!(channel_egress(&db).await, 9_950);
+            assert_eq!(direct_bytes(&db, TODAY).await, 100);
+
+            // 50 are left: a link of 100 is refused whole
+            let refusal = refused(member_link(&db, &chunked.id, 0, 99, &plain).await);
+            match &refusal.error_type {
+                ErrorType::InSlowmode { retry_after } => assert_eq!(*retry_after, TO_MIDNIGHT),
+                other => panic!("{other:?}"),
+            }
+            assert_eq!(wire(refusal).await.0, 429);
+            assert_eq!(channel_egress(&db).await, 9_950);
+            assert_eq!(direct_bytes(&db, TODAY).await, 100);
+
+            // What is left still gets a link
+            member_link(&db, &chunked.id, 50, 99, &plain).await.unwrap();
+            assert_eq!(channel_egress(&db).await, 10_000);
+            assert_eq!(direct_bytes(&db, TODAY).await, 150);
+
+            // The member's own share (1 % of 1 000 000) refuses the same
+            // way, the channel's budget far from spent
+            let shared = Settings {
+                egress_bytes_per_day: 1_000_000,
+                egress_user_share_pct: 1,
+                ..settings()
+            };
+            charge_channel_egress(&db, CHANNEL, MEMBER, 9_800, NOW_SECS, 1_000_000, 1)
+                .await
+                .unwrap();
+            assert_eq!(channel_egress(&db).await, 19_800);
+            assert_eq!(
+                retry_after_of(member_link(&db, &chunked.id, 0, 99, &shared).await),
+                TO_MIDNIGHT
+            );
+            assert_eq!(channel_egress(&db).await, 19_800);
+            assert_eq!(direct_bytes(&db, TODAY).await, 150);
+            member_link(&db, &chunked.id, 50, 99, &shared)
+                .await
+                .unwrap();
+            assert_eq!(channel_egress(&db).await, 19_850);
+            assert_eq!(direct_bytes(&db, TODAY).await, 200);
+
+            let _ = delete_from_s3(&chunked.bucket_id, &chunked.path).await;
+        })
+        .await;
+    }
+
+    /// Gate 1: a row without its object is the access 404, and nothing is
+    /// charged or counted
+    #[tokio::test]
+    async fn link_missing_object_404_uncharged() {
+        with_seeded_db(|db| async move {
+            let _block = override_block(direct_block());
+            let _date = override_store_date(Some(NOW_SECS));
+            let plain = settings();
+            let data = link_data();
+            let missing = fleet_row(&db, true, None).await;
+            let stored = fleet_row(&db, true, Some(&data)).await;
+
+            stage_race(|_db| async {});
+            for (start, end) in [(0, 99), (10, 99)] {
+                let refusal = refused(member_link(&db, &missing.id, start, end, &plain).await);
+                assert!(
+                    matches!(refusal.error_type, ErrorType::NotFound),
+                    "{refusal:?}"
+                );
+                assert_eq!(wire(refusal).await, wire(not_found()).await);
+            }
+            // Refused before the charge
+            assert!(race_pending());
+            assert_eq!(channel_egress(&db).await, 0);
+            assert_eq!(day_counters(&db).await, 0);
+
+            // A row with its object goes on to the charge
+            member_link(&db, &stored.id, 0, 99, &plain).await.unwrap();
+            assert!(!race_pending());
+            assert_eq!(channel_egress(&db).await, 100);
+            assert_eq!(day_counters(&db).await, 1);
+
+            let _ = delete_from_s3(&stored.bucket_id, &stored.path).await;
+        })
+        .await;
+    }
+
+    /// Gate 1 (channel kind): the charge decides, not the check before it.
+    /// A link whose budget is spent between the two is the 429, is not
+    /// counted and is not signed.
+    #[tokio::test]
+    async fn link_budget_spent_between_check_and_charge_429() {
+        with_seeded_db(|db| async move {
+            let _block = override_block(direct_block());
+            let _date = override_store_date(Some(NOW_SECS));
+            let plain = settings();
+            let data = link_data();
+            let chunked = fleet_row(&db, true, Some(&data)).await;
+
+            // Nothing racing: a link
+            member_link(&db, &chunked.id, 0, 99, &plain).await.unwrap();
+            assert_eq!(channel_egress(&db).await, 100);
+            assert_eq!(direct_bytes(&db, TODAY).await, 100);
+
+            // Another member takes all but 50 bytes of the day after this
+            // link's check
+            stage_race(|db| async move {
+                charge_channel_egress(&db, CHANNEL, SECOND, 9_850, NOW_SECS, 10_000, 100)
+                    .await
+                    .unwrap();
+            });
+            let refusal = refused(member_link(&db, &chunked.id, 0, 99, &plain).await);
+            assert!(!race_pending(), "the link never reached its charge");
+            match &refusal.error_type {
+                ErrorType::InSlowmode { retry_after } => assert_eq!(*retry_after, TO_MIDNIGHT),
+                other => panic!("{other:?}"),
+            }
+            assert_eq!(channel_egress(&db).await, 9_950);
+            assert_eq!(direct_bytes(&db, TODAY).await, 100);
+
+            // The next one is refused by the check, before the store
+            stage_race(|_db| async {});
+            assert_eq!(
+                retry_after_of(member_link(&db, &chunked.id, 0, 99, &plain).await),
+                TO_MIDNIGHT
+            );
+            assert!(race_pending());
+            forget_race();
+            assert_eq!(channel_egress(&db).await, 9_950);
+
+            let _ = delete_from_s3(&chunked.bucket_id, &chunked.path).await;
+        })
+        .await;
+    }
+
+    /// Gate 2, mutation 4: a range that is reversed, runs past the object or
+    /// is longer than 32 MiB is a 400 that read nothing and charged nothing.
+    /// The body has no open range.
+    #[tokio::test]
+    async fn link_refuses_open_long_or_outside_range_uncharged() {
+        const SIZE: u64 = 64 * 1024 * 1024;
+
+        for (start, end, size) in [
+            (5, 4, SIZE),
+            (0, SIZE, SIZE),
+            (SIZE, SIZE, SIZE),
+            (SIZE - 1, SIZE, SIZE),
+            (0, u64::MAX, SIZE),
+            (u64::MAX, u64::MAX, SIZE),
+            (0, LINK_MAX_RANGE, SIZE),
+            (0, SIZE - 1, SIZE),
+            (0, 0, 0),
+        ] {
+            assert!(
+                matches!(
+                    kind(link_range_len(start, end, size)),
+                    ErrorType::InvalidOperation
+                ),
+                "{start}-{end} of {size}"
+            );
+        }
+        assert_eq!(
+            link_range_len(0, LINK_MAX_RANGE - 1, SIZE).unwrap(),
+            LINK_MAX_RANGE
+        );
+        assert_eq!(
+            link_range_len(SIZE - LINK_MAX_RANGE, SIZE - 1, SIZE).unwrap(),
+            LINK_MAX_RANGE
+        );
+        assert_eq!(LINK_MAX_RANGE, 32 * 1024 * 1024);
+
+        // Both ends are required, as numbers
+        for body in [
+            r#"{"start":0}"#,
+            r#"{"end":5}"#,
+            r#"{}"#,
+            r#"{"start":-1,"end":5}"#,
+            r#"{"start":"0","end":5}"#,
+            r#"{"start":0,"end":null}"#,
+        ] {
+            assert!(
+                serde_json::from_str::<ProtectedBlobLinkPayload>(body).is_err(),
+                "{body}"
+            );
+        }
+        let body: ProtectedBlobLinkPayload =
+            serde_json::from_str(r#"{"start":3,"end":5}"#).unwrap();
+        assert_eq!((body.start, body.end), (3, 5));
+
+        // Through the route: the row says 64 MiB and has no object
+        ensure_bucket().await;
+        let world = world().await;
+        let _block = override_block(direct_block());
+        let _date = override_store_date(Some(NOW_SECS));
+        let plain = settings();
+        let roomy = settings_roomy();
+        let row = sized_row(SIZE);
+        world.put_row(row.clone()).await;
+
+        for (start, end) in [
+            (5, 4),
+            (0, SIZE),
+            (SIZE, SIZE),
+            (SIZE - 1, SIZE),
+            (0, u64::MAX),
+            (0, LINK_MAX_RANGE),
+            (0, SIZE - 1),
+        ] {
+            // Refused before the budget is asked: the 400, never the 429 of
+            // a budget of 10 000
+            for settings in [&plain, &roomy] {
+                let refusal = refused(world.link(&row.id, start, end, settings).await);
+                assert!(
+                    matches!(refusal.error_type, ErrorType::InvalidOperation),
+                    "{start}-{end}: {refusal:?}"
+                );
+                assert_eq!(wire(refusal).await.0, 400, "{start}-{end}");
+            }
+        }
+        assert_eq!(world.egress().await, 0);
+        assert_eq!(day_counters(&world.db).await, 0);
+
+        // 32 MiB exactly passes the rule: it goes on to the budget, and
+        // with room there to the store, which has no object
+        for (start, end) in [(0, LINK_MAX_RANGE - 1), (SIZE - LINK_MAX_RANGE, SIZE - 1)] {
+            assert!(
+                matches!(
+                    kind(world.link(&row.id, start, end, &plain).await),
+                    ErrorType::InSlowmode { .. }
+                ),
+                "{start}-{end}"
+            );
+            assert!(
+                matches!(
+                    kind(world.link(&row.id, start, end, &roomy).await),
+                    ErrorType::NotFound
+                ),
+                "{start}-{end}"
+            );
+        }
+        assert_eq!(world.egress().await, 0);
+    }
+
+    /// Gate 2, mutation 4: a range under 1 MiB is a 400 that read nothing
+    /// and charged nothing, unless it runs to the end of the object
+    #[tokio::test]
+    async fn link_refuses_sub_minimum_range_uncharged() {
+        const SIZE: u64 = 64 * 1024 * 1024;
+
+        for (start, end, size) in [
+            (0, 0, SIZE),
+            (0, LINK_MIN_RANGE - 2, SIZE),
+            (7, LINK_MIN_RANGE + 5, SIZE),
+            // Less than 1 MiB is left, and the range stops short of the end
+            (SIZE - 100, SIZE - 2, SIZE),
+            (SIZE - LINK_MIN_RANGE, SIZE - 2, SIZE),
+            (0, 50, 100),
+            (99, 98, 100),
+        ] {
+            assert!(
+                matches!(
+                    kind(link_range_len(start, end, size)),
+                    ErrorType::InvalidOperation
+                ),
+                "{start}-{end} of {size}"
+            );
+        }
+        for (start, end, size, length) in [
+            (0, LINK_MIN_RANGE - 1, SIZE, LINK_MIN_RANGE),
+            (7, LINK_MIN_RANGE + 6, SIZE, LINK_MIN_RANGE),
+            (SIZE - 100, SIZE - 1, SIZE, 100),
+            (SIZE - 1, SIZE - 1, SIZE, 1),
+            (0, 99, 100, 100),
+            (10, 99, 100, 90),
+            (99, 99, 100, 1),
+        ] {
+            assert_eq!(
+                link_range_len(start, end, size).unwrap(),
+                length,
+                "{start}-{end} of {size}"
+            );
+        }
+        assert_eq!(LINK_MIN_RANGE, 1024 * 1024);
+
+        // Through the route: the row says 64 MiB and has no object
+        ensure_bucket().await;
+        let world = world().await;
+        let _block = override_block(direct_block());
+        let _date = override_store_date(Some(NOW_SECS));
+        let plain = settings();
+        let roomy = settings_roomy();
+        let row = sized_row(SIZE);
+        world.put_row(row.clone()).await;
+
+        for (start, end) in [(0, 0), (0, LINK_MIN_RANGE - 2), (SIZE - 100, SIZE - 2)] {
+            for settings in [&plain, &roomy] {
+                let refusal = refused(world.link(&row.id, start, end, settings).await);
+                assert!(
+                    matches!(refusal.error_type, ErrorType::InvalidOperation),
+                    "{start}-{end}: {refusal:?}"
+                );
+                assert_eq!(wire(refusal).await.0, 400, "{start}-{end}");
+            }
+        }
+        assert_eq!(world.egress().await, 0);
+        assert_eq!(day_counters(&world.db).await, 0);
+
+        // 1 MiB exactly, and a shorter tail, pass the rule and reach the
+        // store, which has no object
+        for (start, end) in [(0, LINK_MIN_RANGE - 1), (SIZE - 100, SIZE - 1)] {
+            assert!(
+                matches!(
+                    kind(world.link(&row.id, start, end, &roomy).await),
+                    ErrorType::NotFound
+                ),
+                "{start}-{end}"
+            );
+        }
+        assert_eq!(world.egress().await, 0);
+    }
+
+    /// Gate 3, mutation 5: a link is signed with the fleet counter absent,
+    /// under its cap and at its cap alike, and never creates it, adds to it
+    /// or claims its alert
+    #[tokio::test]
+    async fn link_never_reads_or_writes_fleet() {
+        with_seeded_db(|db| async move {
+            const CAP: i64 = 1_000;
+            let mut block = direct_block();
+            block.e2ee_egress_bytes_per_day = CAP as u64;
+            assert!(block.is_enabled(), "{}", block.startup_report());
+            let _block = override_block(block);
+            let _date = override_store_date(Some(NOW_SECS));
+            let plain = settings();
+            let data = link_data();
+            let chunked = fleet_row(&db, true, Some(&data)).await;
+
+            // No fleet counter: the link does not create one. The direct
+            // counter is the only day counter it writes.
+            member_link(&db, &chunked.id, 0, 99, &plain).await.unwrap();
+            assert_no_fleet_counter(&db, TODAY).await;
+            assert_eq!(day_counters(&db).await, 1);
+            assert_eq!(direct_bytes(&db, TODAY).await, 100);
+
+            // The fleet counter at its cap: links are signed all the same,
+            // the counter does not move and its cap alert stays unclaimed
+            fill_fleet(&db, TODAY, CAP).await;
+            for total in [200, 300] {
+                member_link(&db, &chunked.id, 0, 99, &plain).await.unwrap();
+                assert_eq!(direct_bytes(&db, TODAY).await, total);
+            }
+            assert_eq!(fleet_bytes(&db, TODAY).await, CAP);
+            assert_eq!(channel_egress(&db).await, 300);
+            assert!(
+                db.claim_e2ee_fleet_alert(TODAY, true, 0).await.unwrap(),
+                "a link claimed the fleet's cap alert"
+            );
+
+            // The fetch of the same blob at the same cap is refused and
+            // does claim the alert: the reads above look at a live counter
+            let tomorrow = NOW_SECS + TO_MIDNIGHT as i64;
+            fill_fleet(&db, TOMORROW, CAP).await;
+            assert_eq!(
+                retry_after_of(member_fetch(&db, &chunked.id, false, None, tomorrow, &plain).await),
+                86_400
+            );
+            assert!(
+                !db.claim_e2ee_fleet_alert(TOMORROW, true, 0).await.unwrap(),
+                "the fetch did not claim the fleet's cap alert"
+            );
+
+            let _ = delete_from_s3(&chunked.bucket_id, &chunked.path).await;
+        })
+        .await;
+    }
+
+    /// Gate 3, mutation 5: with direct downloads on, the fetch route still
+    /// asks the fleet counter for a chunked blob and still counts what it
+    /// streams
+    #[tokio::test]
+    async fn proxied_get_still_checks_fleet() {
+        with_seeded_db(|db| async move {
+            const CAP: i64 = 1_000;
+            let mut block = direct_block();
+            block.e2ee_egress_bytes_per_day = CAP as u64;
+            assert!(block.is_enabled(), "{}", block.startup_report());
+            let _block = override_block(block);
+            let _date = override_store_date(Some(NOW_SECS));
+            let plain = settings();
+            let data = link_data();
+            let chunked = fleet_row(&db, true, Some(&data)).await;
+            let one_shot = fleet_row(&db, false, Some(&data)).await;
+
+            // Under the cap: served, and counted to the fleet
+            let response = member_fetch(&db, &chunked.id, false, None, NOW_SECS, &plain)
+                .await
+                .unwrap();
+            assert_eq!(body_of(response).await, data);
+            fleet_settles_at(&db, TODAY, 100).await;
+            assert_eq!(channel_egress(&db).await, 100);
+
+            // At the cap: the 429 until midnight, before the store and the
+            // charge, and the cap alert is claimed
+            fill_fleet(&db, TODAY, CAP).await;
+            forget_store_reads();
+            for range in [None, Some("bytes=0-0")] {
+                let refusal =
+                    refused(member_fetch(&db, &chunked.id, false, range, NOW_SECS, &plain).await);
+                match &refusal.error_type {
+                    ErrorType::InSlowmode { retry_after } => {
+                        assert_eq!(*retry_after, TO_MIDNIGHT, "{range:?}")
+                    }
+                    other => panic!("{range:?}: {other:?}"),
+                }
+                assert_eq!(wire(refusal).await.0, 429, "{range:?}");
+            }
+            assert!(store_reads().is_empty(), "{:?}", store_reads());
+            assert_eq!(channel_egress(&db).await, 100);
+            assert_eq!(fleet_bytes(&db, TODAY).await, CAP);
+            assert!(!db.claim_e2ee_fleet_alert(TODAY, true, 0).await.unwrap());
+
+            // A one-shot blob is not held to the cap, and a link is not
+            // either: the refusal above is the fetch route's own
+            let response = member_fetch(&db, &one_shot.id, false, None, NOW_SECS, &plain)
+                .await
+                .unwrap();
+            assert_eq!(body_of(response).await, data);
+            assert_eq!(fleet_bytes(&db, TODAY).await, CAP + 100);
+            member_link(&db, &chunked.id, 0, 99, &plain).await.unwrap();
+            assert_eq!(fleet_bytes(&db, TODAY).await, CAP + 100);
+            assert_eq!(channel_egress(&db).await, 300);
+
+            for row in [&chunked, &one_shot] {
+                let _ = delete_from_s3(&row.bucket_id, &row.path).await;
+            }
+        })
+        .await;
+    }
+
+    /// A 100-byte chunked `Uploaded` row of `MEMBER`'s `DEVICE` in
+    /// `OTHER_CHANNEL` holding `bytes`, put through the driver
+    async fn other_channel_row(db: &Database, bytes: &[u8]) -> ProtectedChannelBlob {
+        let mut row = blob_row(
+            &ulid::Ulid::new().to_string(),
+            OTHER_CHANNEL,
+            ProtectedBlobState::Reserved,
+        );
+        row.chunked = true;
+        row.reserved_until = Some(at(NOW_SECS + 7_200));
+        db.insert_protected_blob_reserved(&row, 10_000, 100)
+            .await
+            .unwrap();
+        db.mark_protected_blob_uploaded(&row.id).await.unwrap();
+
+        assert_eq!(bytes.len() as i64, row.size);
+        let body = futures::stream::iter(vec![Ok::<Vec<u8>, Error>(bytes.to_vec())]);
+        upload_raw_stream_to_s3(&row.bucket_id, &row.path, body, bytes.len() as u64, 100)
+            .await
+            .unwrap();
+
+        db.fetch_protected_blob(OTHER_CHANNEL, &row.id)
+            .await
+            .unwrap()
+    }
+
+    /// Gate 4: a member of two channels gets a link to a blob only under
+    /// the channel it belongs to, and each link names that channel's key
+    #[tokio::test]
+    async fn channel_link_never_signs_another_channel() {
+        with_seeded_db(|db| async move {
+            seed_other_channel(&db).await;
+            let _block = override_block(direct_block());
+            let _date = override_store_date(Some(NOW_SECS));
+            let plain = settings();
+            let data = link_data();
+            let here = fleet_row(&db, true, Some(&data)).await;
+            let there = other_channel_row(&db, &data).await;
+            let miss = wire(not_found()).await;
+
+            // Each blob asked for under the other channel
+            for (channel_id, blob_id) in [(OTHER_CHANNEL, &here.id), (CHANNEL, &there.id)] {
+                let refusal = refused(
+                    link_as(&db, MEMBER, SESSION, channel_id, blob_id, 0, 99, &plain).await,
+                );
+                assert_eq!(wire(refusal).await, miss, "{channel_id}");
+            }
+            assert_eq!(day_counters(&db).await, 0);
+
+            // Under its own channel each gets a link, to its own key
+            let own = member_link(&db, &here.id, 0, 99, &plain).await.unwrap();
+            assert_eq!(own.url, expected_url(&here, 0, 99, 60, NOW_SECS).await);
+            assert!(own
+                .url
+                .contains(&format!("/e2ee_pc/{CHANNEL}/{}?", here.id)));
+            assert!(!own.url.contains(OTHER_CHANNEL) && !own.url.contains(&there.id));
+
+            let other = link_as(
+                &db,
+                MEMBER,
+                SESSION,
+                OTHER_CHANNEL,
+                &there.id,
+                0,
+                99,
+                &plain,
+            )
+            .await
+            .unwrap();
+            assert_eq!(other.url, expected_url(&there, 0, 99, 60, NOW_SECS).await);
+            assert!(other
+                .url
+                .contains(&format!("/e2ee_pc/{OTHER_CHANNEL}/{}?", there.id)));
+            assert!(!other.url.contains(CHANNEL) && !other.url.contains(&here.id));
+
+            // Charged to the channel of the path only
+            assert_eq!(channel_egress(&db).await, 100);
+            assert_eq!(direct_bytes(&db, TODAY).await, 200);
+
+            for row in [&here, &there] {
+                let _ = delete_from_s3(&row.bucket_id, &row.path).await;
+            }
+        })
+        .await;
+    }
+
+    /// Gate 4: for an admitted caller, a row in another bucket than the one
+    /// links are signed for, or stored at another key than its own, is
+    /// `FeatureDisabled`: the fetch route serves it, nothing is charged, and
+    /// the signer is not asked. A caller without access still gets the 404.
+    #[tokio::test]
+    async fn row_in_other_bucket_is_feature_disabled() {
+        ensure_bucket().await;
+        let world = world().await;
+        let _block = override_block(direct_block());
+        let _date = override_store_date(Some(NOW_SECS));
+        let plain = settings();
+        let data = link_data();
+        let off = direct_off().await;
+
+        // The row is in the test bucket; links are signed for another one
+        let elsewhere = Settings {
+            chunked_bucket_id: "autumn-chunked-elsewhere".to_string(),
+            ..settings()
+        };
+        let stored = fleet_row(&world.db, true, Some(&data)).await;
+        let refusal = refused(world.link(&stored.id, 0, 99, &elsewhere).await);
+        assert_direct_disabled(&refusal, "other bucket");
+        assert_eq!(wire(refusal).await, off);
+
+        // The row's own word for its bucket is never what a link is signed
+        // for: a row that names the other bucket is refused under the
+        // settings that sign for the test bucket
+        let mut foreign = sized_row(100);
+        foreign.bucket_id = "autumn-chunked-elsewhere".to_string();
+        world.put_row(foreign.clone()).await;
+        let refusal = refused(world.link(&foreign.id, 0, 99, &plain).await);
+        assert_direct_disabled(&refusal, "row names another bucket");
+
+        // Stored at another channel's key, at the DM key and at the legacy
+        // one-shot key
+        let id = ulid::Ulid::new().to_string();
+        for path in [
+            ProtectedChannelBlob::object_path(OTHER_CHANNEL, &id),
+            format!("e2ee_chunked/{id}"),
+            format!("e2ee_{id}"),
+            format!("e2ee_pc/{CHANNEL}/{id}/x"),
+        ] {
+            let mut row = sized_row(100);
+            row.id = id.clone();
+            row.path = path.clone();
+            world.put_row(row).await;
+            let refusal = refused(world.link(&id, 0, 99, &plain).await);
+            assert_direct_disabled(&refusal, &path);
+            assert_eq!(wire(refusal).await, off, "{path}");
+        }
+
+        // Not an oracle: a seated member the `Uploaded` row is not visible
+        // to gets the 404 as ever
+        let (second, second_session) = world.seat_second().await;
+        let refusal = refused(
+            link(
+                &world.db,
+                &second,
+                &second_session,
+                CHANNEL,
+                &stored.id,
+                0,
+                99,
+                at(NOW_SECS),
+                &elsewhere,
+            )
+            .await,
+        );
+        assert_eq!(wire(refusal).await, wire(not_found()).await);
+
+        assert_eq!(world.egress().await, 0);
+        assert_eq!(day_counters(&world.db).await, 0);
+
+        // The fetch route serves the row whatever bucket links are for, and
+        // under the settings that sign for its bucket it gets a link
+        let response = world
+            .fetch_as(&world.user, &world.session, &stored.id, None, &elsewhere)
+            .await
+            .unwrap();
+        assert_eq!(body_of(response).await, data);
+        assert_eq!(world.egress().await, 100);
+        world.link(&stored.id, 0, 99, &plain).await.unwrap();
+        assert_eq!(world.egress().await, 200);
+
+        let _ = delete_from_s3(&stored.bucket_id, &stored.path).await;
+    }
+
+    /// Gate 5, mutation 10: with the block absent, off, invalid or at
+    /// `proxied`, every caller gets `FeatureDisabled` whatever is asked for:
+    /// the gate comes before every lookup. The kind's own flags come first.
+    #[tokio::test]
+    async fn link_gated_off_is_feature_disabled_before_lookup() {
+        with_seeded_db(|db| async move {
+            let _date = override_store_date(Some(NOW_SECS));
+            let plain = settings();
+            let data = link_data();
+            let chunked = fleet_row(&db, true, Some(&data)).await;
+            let unknown = ulid::Ulid::new().to_string();
+            let off = direct_off().await;
+
+            let mut switched_off = direct_block();
+            switched_off.enabled = false;
+            let mut invalid = direct_block();
+            invalid.default_budget_bytes = 1;
+            assert!(!invalid.is_enabled() && invalid.has_faults());
+            let mut upload_only = direct_block();
+            upload_only.download_transfer = TransferMode::Proxied;
+            upload_only.upload_transfer = TransferMode::Direct;
+            upload_only.upload_signing_key_id = LINK_KEY_ID.to_string();
+            upload_only.upload_signing_secret = LINK_SECRET.to_string();
+            assert!(upload_only.is_enabled() && upload_only.signing_faults().is_empty());
+
+            // (who, user, session, channel, blob)
+            let callers = [
+                ("member", MEMBER, SESSION, CHANNEL, chunked.id.as_str()),
+                (
+                    "outsider",
+                    OUTSIDER,
+                    OUTSIDER_SESSION,
+                    CHANNEL,
+                    chunked.id.as_str(),
+                ),
+                ("unknown blob", MEMBER, SESSION, CHANNEL, unknown.as_str()),
+                (
+                    "unknown channel",
+                    MEMBER,
+                    SESSION,
+                    UNKNOWN_CHANNEL,
+                    chunked.id.as_str(),
+                ),
+                (
+                    "no device",
+                    MEMBER,
+                    WEB_SESSION,
+                    CHANNEL,
+                    chunked.id.as_str(),
+                ),
+            ];
+
+            for (case, block) in [
+                ("absent", E2eeAttachmentFeatures::default()),
+                ("off", switched_off),
+                ("invalid", invalid),
+                ("proxied", switched_on()),
+                ("direct uploads only", upload_only),
+            ] {
+                let _block = override_block(block);
+                for (who, user_id, session_id, channel_id, blob_id) in callers {
+                    // A range no link is signed for is not looked at either
+                    for (start, end) in [(0, 99), (5, 4)] {
+                        let refusal = refused(
+                            link_as(
+                                &db, user_id, session_id, channel_id, blob_id, start, end, &plain,
+                            )
+                            .await,
+                        );
+                        assert_direct_disabled(&refusal, &format!("{case}, {who}"));
+                        assert_eq!(wire(refusal).await, off, "{case}, {who}");
+                    }
+                }
+            }
+            assert_eq!(off.0, 400);
+            assert_eq!(channel_egress(&db).await, 0);
+            assert_eq!(day_counters(&db).await, 0);
+
+            // The kind's own flags answer first, with direct downloads on
+            let _block = override_block(direct_block());
+            let no_e2ee = Settings {
+                e2ee_enabled: false,
+                ..settings()
+            };
+            let no_files = settings_off();
+            for (settings, feature) in [(&no_e2ee, "e2ee"), (&no_files, "protected_attachments")] {
+                for (who, user_id, session_id, channel_id, blob_id) in callers {
+                    let refusal = refused(
+                        link_as(
+                            &db, user_id, session_id, channel_id, blob_id, 0, 99, settings,
+                        )
+                        .await,
+                    );
+                    match &refusal.error_type {
+                        ErrorType::FeatureDisabled { feature: named } => {
+                            assert_eq!(named, feature, "{who}")
+                        }
+                        other => panic!("{feature}, {who}: {other:?}"),
+                    }
+                }
+            }
+            assert_eq!(day_counters(&db).await, 0);
+
+            // With every gate open the lookups run: the member gets a link
+            // and every other caller its own answer
+            member_link(&db, &chunked.id, 0, 99, &plain).await.unwrap();
+            for (who, user_id, session_id, channel_id, blob_id) in &callers[1..4] {
+                let refusal = refused(
+                    link_as(&db, user_id, session_id, channel_id, blob_id, 0, 99, &plain).await,
+                );
+                assert_eq!(wire(refusal).await, wire(not_found()).await, "{who}");
+            }
+            let (_, user_id, session_id, channel_id, blob_id) = callers[4];
+            assert!(matches!(
+                kind(link_as(&db, user_id, session_id, channel_id, blob_id, 0, 99, &plain).await),
+                ErrorType::NotAuthenticated
+            ));
+
+            let _ = delete_from_s3(&chunked.bucket_id, &chunked.path).await;
+        })
+        .await;
+    }
+
+    /// Gate 5: with the block absent, off or at `proxied` the fetch route
+    /// serves chunked and one-shot files and charges them as before, the
+    /// link route is off, and no direct counter is written
+    #[tokio::test]
+    async fn flag_off_matrix_unchanged() {
+        with_seeded_db(|db| async move {
+            let plain = settings();
+            let data = link_data();
+            let chunked = fleet_row(&db, true, Some(&data)).await;
+            let one_shot = fleet_row(&db, false, Some(&data)).await;
+            let off = direct_off().await;
+
+            let mut switched_off = switched_on();
+            switched_off.enabled = false;
+
+            let mut charged = 0;
+            let mut streamed = 0;
+            for (case, block) in [
+                ("absent", E2eeAttachmentFeatures::default()),
+                ("off", switched_off),
+                ("proxied", switched_on()),
+            ] {
+                // A one-shot fetch is counted to the fleet only while the
+                // block is on
+                let counted = block.is_enabled();
+                let _block = override_block(block);
+
+                for row in [&chunked, &one_shot] {
+                    let response = member_fetch(&db, &row.id, false, None, NOW_SECS, &plain)
+                        .await
+                        .unwrap();
+                    assert_eq!(response.status(), 200, "{case}");
+                    assert_eq!(body_of(response).await, data, "{case}");
+                    let response =
+                        member_fetch(&db, &row.id, false, Some("bytes=10-19"), NOW_SECS, &plain)
+                            .await
+                            .unwrap();
+                    assert_eq!(response.status(), 206, "{case}");
+                    assert_eq!(body_of(response).await, data[10..=19].to_vec(), "{case}");
+                    let response = member_fetch(&db, &row.id, true, None, NOW_SECS, &plain)
+                        .await
+                        .unwrap();
+                    assert_eq!(response.status(), 200, "{case}");
+                    let response =
+                        member_fetch(&db, &row.id, false, Some("bytes=100-"), NOW_SECS, &plain)
+                            .await
+                            .unwrap();
+                    assert_eq!(response.status(), 416, "{case}");
+
+                    let refusal = refused(member_link(&db, &row.id, 0, 99, &plain).await);
+                    assert_eq!(wire(refusal).await, off, "{case}");
+                }
+
+                charged += 220;
+                streamed += if counted { 220 } else { 110 };
+                assert_eq!(channel_egress(&db).await, charged, "{case}");
+                fleet_settles_at(&db, TODAY, streamed).await;
+                assert_eq!(direct_bytes(&db, TODAY).await, 0, "{case}");
+            }
+
+            // With direct downloads on, the fetch route answers the same and
+            // the link route is live: the reads above look at a live counter
+            let _block = override_block(direct_block());
+            let _date = override_store_date(Some(NOW_SECS));
+            let response = member_fetch(
+                &db,
+                &chunked.id,
+                false,
+                Some("bytes=10-19"),
+                NOW_SECS,
+                &plain,
+            )
+            .await
+            .unwrap();
+            assert_eq!(response.status(), 206);
+            assert_eq!(body_of(response).await, data[10..=19].to_vec());
+            member_link(&db, &chunked.id, 0, 99, &plain).await.unwrap();
+            assert_eq!(channel_egress(&db).await, charged + 110);
+            assert_eq!(direct_bytes(&db, TODAY).await, 100);
+
+            for row in [&chunked, &one_shot] {
+                let _ = delete_from_s3(&row.bucket_id, &row.path).await;
+            }
+        })
+        .await;
+    }
+
+    /// Gate 5 (10.2): `direct` without the download signing credential
+    /// reads as the feature being off on this route: no link is signed with
+    /// an empty key, for any caller
+    #[tokio::test]
+    async fn channel_link_direct_without_signing_credentials_is_feature_off() {
+        with_seeded_db(|db| async move {
+            let _date = override_store_date(Some(NOW_SECS));
+            let plain = settings();
+            let data = link_data();
+            let chunked = fleet_row(&db, true, Some(&data)).await;
+            let off = direct_off().await;
+
+            let mut no_credential = direct_block();
+            no_credential.download_signing_key_id = String::new();
+            no_credential.download_signing_secret = String::new();
+            let mut no_secret = direct_block();
+            no_secret.download_signing_secret = String::new();
+            let mut no_key_id = direct_block();
+            no_key_id.download_signing_key_id = String::new();
+
+            for (case, block) in [
+                ("neither", no_credential),
+                ("no secret", no_secret),
+                ("no key id", no_key_id),
+            ] {
+                // The shared rules pass: only autumn's own rule refuses
+                assert!(block.validate().is_ok(), "{case}");
+                assert!(!block.signing_faults().is_empty(), "{case}");
+                let _block = override_block(block);
+
+                for (who, user_id, session_id) in [
+                    ("member", MEMBER, SESSION),
+                    ("outsider", OUTSIDER, OUTSIDER_SESSION),
+                ] {
+                    let refusal = refused(
+                        link_as(
+                            &db,
+                            user_id,
+                            session_id,
+                            CHANNEL,
+                            &chunked.id,
+                            0,
+                            99,
+                            &plain,
+                        )
+                        .await,
+                    );
+                    assert_direct_disabled(&refusal, &format!("{case}, {who}"));
+                    assert_eq!(wire(refusal).await, off, "{case}, {who}");
+                }
+            }
+            assert_eq!(channel_egress(&db).await, 0);
+            assert_eq!(day_counters(&db).await, 0);
+
+            // With the credential the same request gets a link
+            let _block = override_block(direct_block());
+            member_link(&db, &chunked.id, 0, 99, &plain).await.unwrap();
+            assert_eq!(channel_egress(&db).await, 100);
+
+            let _ = delete_from_s3(&chunked.bucket_id, &chunked.path).await;
+        })
+        .await;
+    }
+
+    /// Gate 12, mutation 22: a store clock more than 30 s from this one, or
+    /// a store answer without a `Date`, is a 500 that charged nothing and
+    /// counted nothing. Within 30 s the link is signed at the store's time.
+    #[tokio::test]
+    async fn link_clock_skew_500_uncharged() {
+        with_seeded_db(|db| async move {
+            let _block = override_block(direct_block());
+            let plain = settings();
+            let data = link_data();
+            let chunked = fleet_row(&db, true, Some(&data)).await;
+            let fault = (500, serde_json::json!({ "type": "InternalError" }));
+
+            for (case, store_date) in [
+                ("ahead", Some(NOW_SECS + 31)),
+                ("behind", Some(NOW_SECS - 31)),
+                ("far off", Some(0)),
+                ("no Date", None),
+            ] {
+                let _date = override_store_date(store_date);
+                stage_race(|_db| async {});
+                let refusal = refused(member_link(&db, &chunked.id, 0, 99, &plain).await);
+                assert_eq!(wire(refusal).await, fault, "{case}");
+                // Refused before the charge
+                assert!(race_pending(), "{case}");
+                forget_race();
+                assert_eq!(channel_egress(&db).await, 0, "{case}");
+                assert_eq!(day_counters(&db).await, 0, "{case}");
+            }
+
+            // Within 30 s: charged, and signed on the store's clock
+            for (store_date, total) in [(NOW_SECS + 30, 100), (NOW_SECS - 30, 200), (NOW_SECS, 300)]
+            {
+                let _date = override_store_date(Some(store_date));
+                let answer = member_link(&db, &chunked.id, 0, 99, &plain).await.unwrap();
+                assert_eq!(
+                    answer.url,
+                    expected_url(&chunked, 0, 99, 60, store_date).await,
+                    "{store_date}"
+                );
+                assert_eq!(channel_egress(&db).await, total);
+                assert_eq!(direct_bytes(&db, TODAY).await, total);
+            }
+            assert_ne!(
+                expected_url(&chunked, 0, 99, 60, NOW_SECS).await,
+                expected_url(&chunked, 0, 99, 60, NOW_SECS + 30).await
+            );
+
+            // Each link is judged by its own answer, not by the last good one
+            let _date = override_store_date(Some(NOW_SECS + 31));
+            let refusal = refused(member_link(&db, &chunked.id, 0, 99, &plain).await);
+            assert_eq!(wire(refusal).await, fault);
+            assert_eq!(channel_egress(&db).await, 300);
+            assert_eq!(direct_bytes(&db, TODAY).await, 300);
+
+            let _ = delete_from_s3(&chunked.bucket_id, &chunked.path).await;
+        })
+        .await;
+    }
+
+    /// The store's `Date` is compared with this process's clock as read when
+    /// the answer arrived, not with the clock the request started on
+    #[tokio::test]
+    async fn link_reads_the_clock_after_the_head() {
+        with_seeded_db(|db| async move {
+            let _block = override_block(direct_block());
+            let plain = settings();
+            let data = link_data();
+            let chunked = fleet_row(&db, true, Some(&data)).await;
+            // The store answers 40 s after the request's clock
+            let _date = override_store_date(Some(NOW_SECS + 40));
+
+            // Read with no delay, that is 40 s of skew
+            assert!(matches!(
+                kind(member_link(&db, &chunked.id, 0, 99, &plain).await),
+                ErrorType::InternalError
+            ));
+            assert_eq!(channel_egress(&db).await, 0);
+
+            // The answer took 40 s to arrive: the two clocks agree. The
+            // charge is still made on the request's clock.
+            let delay = delay_head(40);
+            let answer = member_link(&db, &chunked.id, 0, 99, &plain).await.unwrap();
+            assert_eq!(
+                answer.url,
+                expected_url(&chunked, 0, 99, 60, NOW_SECS + 40).await
+            );
+            assert_eq!(channel_egress(&db).await, 100);
+            assert_eq!(direct_bytes(&db, TODAY).await, 100);
+            drop(delay);
+
+            let _ = delete_from_s3(&chunked.bucket_id, &chunked.path).await;
+        })
+        .await;
+    }
+
+    /// 10.1, mutation 25: the fetch route notes the store's clock and
+    /// serves whatever it says; the same clock refuses a link
+    #[tokio::test]
+    async fn proxied_get_ignores_clock_skew() {
+        with_seeded_db(|db| async move {
+            let _block = override_block(direct_block());
+            let plain = settings();
+            let data = link_data();
+            let chunked = fleet_row(&db, true, Some(&data)).await;
+            let one_shot = fleet_row(&db, false, Some(&data)).await;
+
+            let mut charged = 0;
+            for store_date in [
+                Some(NOW_SECS + 3_600),
+                Some(NOW_SECS - 3_600),
+                Some(0),
+                None,
+            ] {
+                let _date = override_store_date(store_date);
+                for row in [&chunked, &one_shot] {
+                    let response = member_fetch(&db, &row.id, false, None, NOW_SECS, &plain)
+                        .await
+                        .unwrap();
+                    assert_eq!(response.status(), 200, "{store_date:?}");
+                    assert_eq!(body_of(response).await, data, "{store_date:?}");
+                    let response =
+                        member_fetch(&db, &row.id, false, Some("bytes=10-19"), NOW_SECS, &plain)
+                            .await
+                            .unwrap();
+                    assert_eq!(response.status(), 206, "{store_date:?}");
+                    assert_eq!(body_of(response).await, data[10..=19].to_vec());
+                    charged += 110;
+                }
+                assert_eq!(channel_egress(&db).await, charged, "{store_date:?}");
+
+                // The same answer refuses a link, and charges nothing
+                assert!(
+                    matches!(
+                        kind(member_link(&db, &chunked.id, 0, 99, &plain).await),
+                        ErrorType::InternalError
+                    ),
+                    "{store_date:?}"
+                );
+                assert_eq!(channel_egress(&db).await, charged, "{store_date:?}");
+            }
+            assert_eq!(direct_bytes(&db, TODAY).await, 0);
+
+            for row in [&chunked, &one_shot] {
+                let _ = delete_from_s3(&row.bucket_id, &row.path).await;
+            }
+        })
+        .await;
+    }
+
+    /// 10.1, mutation 25: the fetch route opens the object before it
+    /// charges. An object that does not open is a 500 that charged nothing,
+    /// for a one-shot and for a chunked file alike.
+    #[tokio::test]
+    async fn proxied_get_store_fault_on_open_uncharged() {
+        ensure_bucket().await;
+        let world = world().await;
+        let _block = override_block(switched_on());
+        let fault = (500, serde_json::json!({ "type": "InternalError" }));
+
+        let mut charged = 0;
+        let mut streamed = 0;
+        for chunked in [false, true] {
+            // The row says 100 bytes and the object holds 10: it is there,
+            // but the store refuses a range past its end
+            let id = ulid::Ulid::new().to_string();
+            let mut row = blob_row(&id, CHANNEL, ProtectedBlobState::Attached);
+            row.chunked = chunked;
+            let body = futures::stream::iter(vec![Ok::<Vec<u8>, Error>(vec![7u8; 10])]);
+            upload_raw_stream_to_s3(&row.bucket_id, &row.path, body, 10, 100)
+                .await
+                .unwrap();
+            assert!(object_exists(&row).await);
+            world.put_row(row.clone()).await;
+
+            stage_race(|_db| async {});
+            let refusal = refused(world.fetch(&id, false, Some("bytes=50-59")).await);
+            assert_eq!(wire(refusal).await, fault, "chunked={chunked}");
+            // The fetch stopped at the open, before the charge
+            assert!(race_pending(), "chunked={chunked}");
+            assert_eq!(world.egress().await, charged, "chunked={chunked}");
+            assert_eq!(
+                world.user_egress(MEMBER).await,
+                charged,
+                "chunked={chunked}"
+            );
+            assert_eq!(fleet_bytes(&world.db, TODAY).await, streamed);
+
+            // The bytes it does hold are served and charged, past the same
+            // point
+            let response = world.fetch(&id, false, Some("bytes=0-9")).await.unwrap();
+            assert_eq!(response.status(), 206);
+            assert_eq!(body_of(response).await, vec![7u8; 10]);
+            assert!(!race_pending(), "chunked={chunked}");
+            charged += 10;
+            streamed += 10;
+            assert_eq!(world.egress().await, charged, "chunked={chunked}");
+            fleet_settles_at(&world.db, TODAY, streamed).await;
+
+            let _ = delete_from_s3(&row.bucket_id, &row.path).await;
+        }
+    }
+
+    /// 10.4: a one-shot upload is stored in the default bucket whatever the
+    /// bucket of chunked objects is
+    #[tokio::test]
+    async fn create_uses_chunked_bucket_one_shot_keeps_default() {
+        ensure_bucket().await;
+        let world = world().await;
+        let elsewhere = Settings {
+            chunked_bucket_id: "autumn-chunked-elsewhere".to_string(),
+            ..settings()
+        };
+        assert_ne!(elsewhere.chunked_bucket_id, elsewhere.bucket_id);
+        let data = [5u8; 50];
+
+        let id = upload(
+            &world.db,
+            &world.user,
+            &world.session,
+            CHANNEL,
+            Some("50"),
+            multipart(BLOB_FIELD_NAME, &data).await,
+            &elsewhere,
+        )
+        .await
+        .unwrap();
+
+        let row = world.row(&id).await.expect("the row");
+        assert!(!row.chunked);
+        assert_eq!(row.bucket_id, TEST_BUCKET);
+        assert_eq!(row.bucket_id, elsewhere.bucket_id);
+        assert!(object_exists(&row).await);
+
+        // And it is served from there
+        let response = world
+            .fetch_as(&world.user, &world.session, &id, None, &elsewhere)
+            .await
+            .unwrap();
+        assert_eq!(body_of(response).await, data.to_vec());
+
+        let _ = delete_from_s3(&row.bucket_id, &row.path).await;
     }
 }

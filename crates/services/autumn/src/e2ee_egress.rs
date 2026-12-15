@@ -2127,7 +2127,7 @@ pub(crate) mod tests {
     /// Gate 12: a store clock more than 30 s from this one, or a store
     /// answer without a `Date`, is a 500 that charged nothing
     #[tokio::test]
-    async fn link_clock_skew_500_uncharged() {
+    async fn link_clock_helpers_refuse_before_charge() {
         with_db(true, |db| async move {
             let blob = chunked_blob(&[(BOB, 1)], None);
             db.insert_e2ee_blob(&blob).await.unwrap();

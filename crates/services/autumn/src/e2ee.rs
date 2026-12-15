@@ -18,6 +18,12 @@
 //! releases it with an ack (or DELETE) once the whole ciphertext is verified,
 //! and is refused afterwards. Every chunked GET is metered before its first
 //! byte (`e2ee_egress.rs`).
+//!
+//! A recipient device may also ask for a download link (slice 3b): a
+//! short-lived signed link to one range of a chunked blob in the object
+//! store. It is admitted and charged like the GET of that range, and the
+//! bytes then go from the store to the device without passing through this
+//! process.
 
 use axum::{
     body::Body,
@@ -27,27 +33,30 @@ use axum::{
     Json,
 };
 use axum_typed_multipart::{FieldData, TryFromMultipart, TypedMultipart};
-use revolt_config::{config, report_internal_error};
+use revolt_config::{config, report_internal_error, TransferMode};
 use revolt_database::{
     iso8601_timestamp::Timestamp, Database, E2EEBlob, E2EEBlobRecipient, Session, User,
     E2EE_MAX_BLOB_RECIPIENTS,
 };
 use revolt_files::{
-    delete_from_s3, fetch_from_s3, fetch_range_from_s3, fetch_stream_from_s3, object_exists_in_s3,
-    upload_to_s3, FileKeyring,
+    canonical_e2ee_path, delete_from_s3, fetch_from_s3, fetch_range_from_s3, fetch_stream_from_s3,
+    head_object_in_s3, sign_e2ee_link, upload_to_s3, FileKeyring, LinkOp, LinkRoute, LinkSigner,
 };
 use revolt_permissions::{calculate_user_permissions, UserPermission};
-use revolt_result::{create_error, Result};
+use revolt_result::{create_error, Error, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::io::Read;
+use std::time::Instant;
 use tempfile::NamedTempFile;
 use utoipa::ToSchema;
 
 use revolt_database::util::permissions::DatabasePermissionQuery;
 
 use crate::e2ee_egress::{
-    charge_dm_chunked, check_dm_chunked, count_fleet_one_shot, limits_for, meter_fleet,
+    charge_dm_chunked, check_dm_chunked, check_dm_chunked_budgets, count_direct,
+    count_fleet_one_shot, limits_for, link_store_now, meter_fleet, note_store_clock, FleetStep,
+    Prechecked,
 };
 use crate::protected_blobs::{blob_response, parse_blob_range, BlobRange};
 
@@ -441,6 +450,32 @@ fn unix_seconds(now: &Timestamp) -> i64 {
     now.duration_since(Timestamp::UNIX_EPOCH).whole_seconds()
 }
 
+/// A request's clock: the wall clock it was read at, and the monotonic
+/// clock at that moment
+#[derive(Clone, Copy)]
+struct RequestClock {
+    now: Timestamp,
+    started: Instant,
+}
+
+impl RequestClock {
+    fn starting_at(now: Timestamp) -> Self {
+        Self {
+            now,
+            started: Instant::now(),
+        }
+    }
+
+    /// This process's clock at the moment of the call, in Unix seconds: the
+    /// request clock moved on by the monotonic time since it was read. A
+    /// store answer's `Date` is compared with this, read right after the
+    /// answer, never with the clock the request began at.
+    fn local_secs(&self) -> i64 {
+        let elapsed = i64::try_from(self.started.elapsed().as_secs()).unwrap_or(i64::MAX);
+        unix_seconds(&self.now).saturating_add(elapsed)
+    }
+}
+
 /// The fetch route behind its extractors, at the clock `now`
 async fn fetch_blob_at(
     db: &Database,
@@ -451,6 +486,8 @@ async fn fetch_blob_at(
     range: Option<&str>,
     now: Timestamp,
 ) -> Result<Response> {
+    let clock = RequestClock::starting_at(now);
+
     require_e2ee_enabled().await?;
 
     let device_id = require_bound_device_id(db, user, session).await?;
@@ -471,7 +508,7 @@ async fn fetch_blob_at(
         if !blob.authorizes_chunked_fetch(&user.id, &device_id) {
             return Err(create_error!(NotFound));
         }
-        return serve_chunked(db, &blob, &user.id, &device_id, head, range, now).await;
+        return serve_chunked(db, &blob, &user.id, &device_id, head, range, clock).await;
     }
 
     // No shared in-memory cache for blobs: each is fetched approximately
@@ -505,6 +542,38 @@ async fn fetch_blob_at(
         .into_response())
 }
 
+/// What a range of a chunked blob is asked before anything is charged, by
+/// the GET and by the link alike: the day limits, this device's budgets,
+/// the fleet when `fleet` says so, then the store, in that order. A caller
+/// over a limit costs no store call. A row without its object is a miss
+/// like any other, and a store that fails is a 500. Reads only: the caller
+/// charges.
+async fn precheck_dm_range(
+    db: &Database,
+    blob: &E2EEBlob,
+    user_id: &str,
+    device_id: &str,
+    length: u64,
+    now: Timestamp,
+    fleet: FleetStep,
+) -> Result<Prechecked> {
+    let limits = limits_for(&blob.uploader_user_id).await;
+    match fleet {
+        FleetStep::Check => {
+            check_dm_chunked(db, blob, user_id, device_id, length, now, &limits).await?
+        }
+        FleetStep::Skip => {
+            check_dm_chunked_budgets(db, blob, user_id, device_id, length, now, &limits).await?
+        }
+    }
+
+    let head = head_object_in_s3(&blob.bucket_id, &blob.object_path())
+        .await?
+        .ok_or_else(|| create_error!(NotFound))?;
+
+    Ok(Prechecked { limits, head })
+}
+
 /// Serve a chunked blob: raw at the row's path, whole or as one strict
 /// range, streamed and never buffered. It marks nothing (F13).
 ///
@@ -521,8 +590,9 @@ async fn serve_chunked(
     device_id: &str,
     head: bool,
     range: Option<&str>,
-    now: Timestamp,
+    clock: RequestClock,
 ) -> Result<Response> {
+    let now = clock.now;
     let size = u64::try_from(blob.size)
         .ok()
         .filter(|size| *size > 0)
@@ -552,16 +622,21 @@ async fn serve_chunked(
     }
 
     // Asked before the store: a caller over a limit costs no store call.
-    // Reads only; any counter fault ends the fetch here.
-    let limits = limits_for(&blob.uploader_user_id).await;
-    check_dm_chunked(db, blob, user_id, device_id, length, now, &limits).await?;
+    // Reads only; any counter fault ends the fetch here. The bytes of a GET
+    // pass through this process, so the fleet is asked too.
+    let fleet = FleetStep::Check;
+    let Prechecked {
+        limits,
+        head: stored,
+    } = precheck_dm_range(db, blob, user_id, device_id, length, now, fleet).await?;
+
+    // The store's clock is noted for the links signed on it. A GET is
+    // served whatever the two clocks say.
+    note_store_clock(clock.local_secs(), stored.store_date_unix);
 
     // The object comes before the charge. A row without its object is a miss
     // like any other, and a store that fails is a 500; neither is charged.
     let path = blob.object_path();
-    if !object_exists_in_s3(&blob.bucket_id, &path).await? {
-        return Err(create_error!(NotFound));
-    }
     let object = if status == StatusCode::PARTIAL_CONTENT {
         fetch_range_from_s3(&blob.bucket_id, &path, start, end).await?
     } else {
@@ -584,6 +659,248 @@ async fn serve_chunked(
     let stream = meter_fleet(stream, db.clone(), unix_seconds(&now), fleet_cap);
 
     report_internal_error!(builder.body(Body::from_stream(stream)))
+}
+
+/// Largest range one download link is signed for, in bytes
+pub(crate) const LINK_MAX_RANGE_BYTES: u64 = 33_554_432;
+
+/// Smallest range one download link is signed for, in bytes, unless the
+/// object ends sooner
+pub(crate) const LINK_MIN_RANGE_BYTES: u64 = 1_048_576;
+
+/// The feature a refused direct transfer names
+pub(crate) const DIRECT_FEATURE: &str = "e2ee_direct";
+
+/// The answer while a direct transfer is not on offer: the client uses the
+/// proxied route
+pub(crate) fn direct_disabled() -> Error {
+    create_error!(FeatureDisabled {
+        feature: DIRECT_FEATURE.to_string()
+    })
+}
+
+/// The range rule of a download link into an object of `size` bytes: one
+/// inclusive range inside the object, no longer than `LINK_MAX_RANGE_BYTES`
+/// and no shorter than `LINK_MIN_RANGE_BYTES`, or than what is left of the
+/// object from `start` when that is less. Returns the length of the range.
+pub(crate) fn check_link_range(start: u64, end: u64, size: u64) -> Result<u64> {
+    if start > end || end >= size {
+        return Err(create_error!(InvalidOperation));
+    }
+
+    let length = end - start + 1;
+    if length > LINK_MAX_RANGE_BYTES {
+        return Err(create_error!(InvalidOperation));
+    }
+    if length < LINK_MIN_RANGE_BYTES.min(size - start) {
+        return Err(create_error!(InvalidOperation));
+    }
+
+    Ok(length)
+}
+
+/// Request body for a download link: one inclusive byte range of the blob
+#[derive(Deserialize, ToSchema)]
+pub struct BlobLinkRequest {
+    /// First byte of the range
+    pub start: u64,
+    /// Last byte of the range, inclusive
+    pub end: u64,
+}
+
+/// A download link. It is a bearer credential until it expires, so the type
+/// has no `Debug`: it is never logged.
+#[derive(Serialize, ToSchema)]
+pub struct BlobLinkResponse {
+    /// GET this with the header `Range: bytes={start}-{end}`, exactly the
+    /// range that was asked for
+    pub url: String,
+    /// Seconds until the link expires
+    pub expires_in: u32,
+}
+
+/// Admit a caller to a chunked blob: a device-bound session whose device is
+/// a declared recipient of the blob and has not released it. Returns the
+/// blob and the caller's device id. Everyone else, a missing blob and every
+/// one-shot blob get the same 404.
+async fn admit_dm_chunked(
+    db: &Database,
+    user: &User,
+    session: &Session,
+    blob_id: &str,
+) -> Result<(E2EEBlob, String)> {
+    let device_id = require_bound_device_id(db, user, session).await?;
+
+    let blob = db.fetch_e2ee_blob(blob_id).await?;
+
+    // NotFound (not Forbidden), as in `fetch_blob`
+    if !blob.authorizes_fetch(&user.id, &device_id) {
+        return Err(create_error!(NotFound));
+    }
+
+    // A one-shot blob has no link; its GET serves and releases it
+    let one_shot = !blob.chunked;
+    // A device that released the blob is refused like one never listed
+    let released = !blob.authorizes_chunked_fetch(&user.id, &device_id);
+    if one_shot || released {
+        return Err(create_error!(NotFound));
+    }
+
+    Ok((blob, device_id))
+}
+
+/// Get a download link for a range of a chunked E2EE attachment blob
+///
+/// Answers a short-lived signed link to the object store for exactly the
+/// inclusive byte range asked for. The caller GETs it with the header
+/// `Range: bytes={start}-{end}`; any other range, and any other request, is
+/// refused by the store. Only chunked blobs have links, and only while
+/// direct download is switched on: otherwise the answer is `FeatureDisabled`
+/// and the client fetches the range from `/e2ee/{blob_id}` instead.
+///
+/// The range must lie inside the blob, be at most 32 MiB long and at least
+/// 1 MiB, or reach the end of the blob. The link is admitted and charged
+/// like the GET of the same range: a caller that is not a recipient device,
+/// a device that released the blob and a blob that is gone get the same
+/// 404, and a caller over one of its limits a 429. The bytes are charged
+/// when the link is made, whether or not it is used. Requires a
+/// device-bound session.
+#[utoipa::path(
+    post,
+    path = "/e2ee/{blob_id}/link",
+    responses(
+        (status = 200, description = "A signed link to the range", body = BlobLinkResponse)
+    ),
+    params(
+        ("blob_id" = String, Path, description = "Blob identifier")
+    ),
+    request_body(content_type = "application/json", content = BlobLinkRequest),
+    security(("session_token" = []))
+)]
+#[allow(dead_code)] // 3b: lane R removes
+pub async fn link_blob(
+    State(db): State<Database>,
+    user: User,
+    session: Session,
+    Path(blob_id): Path<String>,
+    Json(range): Json<BlobLinkRequest>,
+) -> Result<Response> {
+    let BlobLinkRequest { start, end } = range;
+    let now = Timestamp::now_utc();
+
+    let link = link_blob_at(&db, &user, &session, &blob_id, start, end, now).await?;
+
+    // The answer carries a credential: never cached, never stored
+    Ok((
+        [(header::CACHE_CONTROL, "private, no-store".to_owned())],
+        Json(link),
+    )
+        .into_response())
+}
+
+/// The link route behind its extractors, at the clock `now`.
+///
+/// Order: the two gates, admit, the row's bucket and path, the range rule,
+/// the budgets and the store (`precheck_dm_range`, without the fleet), the
+/// store's clock, the charge, the direct count, the signature. Nothing
+/// before the charge writes, and nothing but the signature comes after it.
+async fn link_blob_at(
+    db: &Database,
+    user: &User,
+    session: &Session,
+    blob_id: &str,
+    start: u64,
+    end: u64,
+    now: Timestamp,
+) -> Result<BlobLinkResponse> {
+    let clock = RequestClock::starting_at(now);
+
+    // Both gates come before any lookup: while direct download is off, a
+    // blob that exists answers like one that does not
+    require_e2ee_enabled().await?;
+    let block = crate::e2ee_upload::e2ee_attachments().await.for_autumn();
+    let gated = !block.is_enabled() || block.download_transfer != TransferMode::Direct;
+    if gated {
+        return Err(direct_disabled());
+    }
+
+    let (blob, device_id) = admit_dm_chunked(db, user, session, blob_id).await?;
+
+    // Past admit, so only a recipient device learns it: a blob stored
+    // before the chunked bucket was set, or at a key links are not signed
+    // for, is fetched through the proxied route
+    let files = config().await.files.s3;
+    let bucket = block.chunked_bucket(&files);
+    let stored_path = blob.object_path();
+    if blob.bucket_id != bucket {
+        return Err(direct_disabled());
+    }
+    if canonical_e2ee_path(&LinkRoute::Dm, &blob.id).as_deref() != Some(stored_path.as_str()) {
+        tracing::error!("E2EE_LINK_PATH_NOT_CANONICAL blob={}", blob.id);
+        return Err(direct_disabled());
+    }
+
+    // The range rule reads the row only. A refusal reads no counter and no
+    // store, and charges nothing.
+    let size = u64::try_from(blob.size)
+        .ok()
+        .filter(|size| *size > 0)
+        .ok_or_else(|| create_error!(InternalError))?;
+    let length = check_link_range(start, end, size)?;
+
+    // The bytes of a link never pass through this process: the fleet
+    // counter is neither asked nor moved
+    let fleet = FleetStep::Skip;
+    let Prechecked {
+        limits,
+        head: stored,
+    } = precheck_dm_range(db, &blob, &user.id, &device_id, length, now, fleet).await?;
+
+    // The link is signed on the store's clock. More than 30 s between that
+    // clock and this one, or an answer without a `Date`, is a 500 here,
+    // before anything is charged.
+    let signed_at = link_store_now(clock.local_secs(), stored.store_date_unix)?;
+
+    #[cfg(test)]
+    tests::racing_request(db).await;
+
+    // Charged by the length of the signed range, like the GET of it, and
+    // never refunded: the atomic adds decide, and a device that released the
+    // blob meanwhile is a miss
+    charge_dm_chunked(db, &blob, &user.id, &device_id, length, now, &limits).await?;
+
+    // Counted for the day's alert only; it refuses nothing
+    let alert_mark = block.direct_alert_bytes_per_day;
+    count_direct(db, length, unix_seconds(&now), alert_mark).await;
+
+    // Signed for the chunked bucket, never for a bucket a row names. A
+    // signing failure is a 500 and the range stays charged.
+    let signer = LinkSigner::new(
+        files.endpoint.as_str(),
+        files.region.as_str(),
+        block.download_signing_key_id.as_str(),
+        block.download_signing_secret.as_str(),
+    );
+    let range = LinkOp::Get {
+        start,
+        end_inclusive: end,
+    };
+    let ttl_secs = block.link_ttl_secs;
+    let link = sign_e2ee_link(
+        &signer,
+        bucket,
+        LinkRoute::Dm,
+        &blob.id,
+        &stored_path,
+        range,
+        ttl_secs,
+        signed_at,
+    )?;
+
+    Ok(BlobLinkResponse {
+        url: link.expose().to_owned(),
+        expires_in: ttl_secs,
+    })
 }
 
 /// Acknowledge a chunked E2EE attachment blob
@@ -708,6 +1025,7 @@ pub async fn delete_blob(
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+    use crate::e2ee_egress::tests::override_store_date;
     use crate::e2ee_upload::tests::{override_block, switched_on};
     use crate::{ratelimits::AutumnRatelimits, AppState};
     use axum::middleware::from_fn_with_state;
@@ -3459,6 +3777,1793 @@ pub(crate) mod tests {
             assert!(head.contains("content-range: bytes */1000"), "{head}");
 
             server.abort();
+            discard(&blob).await;
+        })
+        .await;
+    }
+
+    // -----------------------------------------------------------------
+    // Phase 4 slice 3b: the download link, and the proxied GET beside it.
+    // Every seam here is thread-local, and `with_db` runs the body on the
+    // test's own current-thread runtime. A link on the fixed clock holds
+    // `override_store_date`, which puts the store on that clock too.
+    // -----------------------------------------------------------------
+
+    const MIB: u64 = 1_048_576;
+
+    /// A bucket name no row of these tests is stored in
+    const OTHER_BUCKET: &str = "autumn-e2ee-chunked-elsewhere";
+
+    /// The block switched on with direct download. Links are signed for the
+    /// scratch bucket with the dev store's own credential, so the store
+    /// accepts them.
+    async fn direct_block() -> E2eeAttachmentFeatures {
+        let s3 = config().await.files.s3;
+        let mut block = switched_on();
+        block.download_transfer = TransferMode::Direct;
+        block.chunked_bucket = TEST_BUCKET.to_string();
+        block.download_signing_key_id = s3.access_key_id;
+        block.download_signing_secret = s3.secret_access_key;
+        assert!(block.signing_faults().is_empty());
+        assert!(block.is_enabled(), "{}", block.startup_report());
+        assert_eq!(block.link_ttl_secs, 60);
+        block
+    }
+
+    /// `direct_block` with the recipient day budget and the fleet cap given
+    async fn direct_block_with(recipient: u64, fleet: u64) -> E2eeAttachmentFeatures {
+        let mut block = direct_block().await;
+        block.recipient_egress_bytes_per_day = recipient;
+        block.e2ee_egress_bytes_per_day = fleet;
+        assert!(block.is_enabled(), "{}", block.startup_report());
+        block
+    }
+
+    /// A link answer a test may print: never the link itself
+    struct Linked {
+        url: String,
+        expires_in: u32,
+    }
+
+    impl std::fmt::Debug for Linked {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("Linked(<redacted>)")
+        }
+    }
+
+    /// The link route at `now_secs`, for the inclusive range `start..=end`
+    async fn link_at(
+        db: &Database,
+        (user, session): &(User, Session),
+        blob_id: &str,
+        start: u64,
+        end: u64,
+        now_secs: i64,
+    ) -> Result<Linked> {
+        let BlobLinkResponse { url, expires_in } =
+            link_blob_at(db, user, session, blob_id, start, end, at(now_secs)).await?;
+
+        Ok(Linked { url, expires_in })
+    }
+
+    /// The value of one query parameter of a link, as it is written there
+    fn link_param<'a>(url: &'a str, name: &str) -> Option<&'a str> {
+        let (_, query) = url.split_once('?')?;
+        query
+            .split('&')
+            .filter_map(|pair| pair.split_once('='))
+            .find(|(key, _)| *key == name)
+            .map(|(_, value)| value)
+    }
+
+    async fn direct_bytes(db: &Database, day: i32) -> i64 {
+        db.fetch_e2ee_day_bytes(E2eeDayScope::Direct, None, day)
+            .await
+            .unwrap()
+    }
+
+    #[track_caller]
+    fn assert_direct_disabled<T: std::fmt::Debug>(result: Result<T>) {
+        match result {
+            Err(error)
+                if matches!(
+                    &error.error_type,
+                    ErrorType::FeatureDisabled { feature } if feature == "e2ee_direct"
+                ) => {}
+            other => panic!("expected FeatureDisabled e2ee_direct, got {other:?}"),
+        }
+    }
+
+    #[track_caller]
+    fn assert_invalid_operation<T: std::fmt::Debug>(result: Result<T>) {
+        match result {
+            Err(error) if matches!(error.error_type, ErrorType::InvalidOperation) => {}
+            other => panic!("expected InvalidOperation, got {other:?}"),
+        }
+    }
+
+    #[track_caller]
+    fn assert_not_authenticated<T: std::fmt::Debug>(result: Result<T>) {
+        match result {
+            Err(error) if matches!(error.error_type, ErrorType::NotAuthenticated) => {}
+            other => panic!("expected NotAuthenticated, got {other:?}"),
+        }
+    }
+
+    /// Take back a staged race nothing reached; whether there was one
+    fn unstage_race() -> bool {
+        RACE.with(|slot| slot.borrow_mut().take().is_some())
+    }
+
+    /// Stage a race that does nothing: `race_pending()` then tells whether
+    /// a request got as far as the hook in front of its charge
+    fn stage_marker() {
+        stage_race(|_db| async move {});
+    }
+
+    /// A chunked row of Alice's device 1 that says it holds `size` bytes,
+    /// at its canonical key, over a small stand-in object. The link route
+    /// reads the size from the row and asks the store only whether the
+    /// object is there, so a test of the range rule or of the charges needs
+    /// no object of that size. Never fetch through a link made for one.
+    async fn sized_row(db: &Database, size: u64, recipients: &[(&str, u32)]) -> E2EEBlob {
+        let mut blob = blob(TEST_BUCKET, recipients);
+        blob.size = size as i64;
+        blob.path = Some(format!("e2ee_chunked/{}", blob.id));
+        blob.chunked = true;
+        put_raw_object(&blob.object_path(), b"stand-in object").await;
+        db.insert_e2ee_blob(&blob).await.unwrap();
+        blob
+    }
+
+    /// A chunked row at its canonical key in `bucket_id`, with no object
+    async fn row_without_object(
+        db: &Database,
+        bucket_id: &str,
+        size: u64,
+        recipients: &[(&str, u32)],
+    ) -> E2EEBlob {
+        let mut blob = blob(bucket_id, recipients);
+        blob.size = size as i64;
+        blob.path = Some(format!("e2ee_chunked/{}", blob.id));
+        blob.chunked = true;
+        db.insert_e2ee_blob(&blob).await.unwrap();
+        blob
+    }
+
+    /// (this device's served, the sender's day, the recipient's own day,
+    /// the direct day) on `DAY`, for a blob of Alice's
+    async fn charged(
+        db: &Database,
+        blob: &E2EEBlob,
+        user_id: &str,
+        n: u32,
+    ) -> (i64, i64, i64, i64) {
+        (
+            served(db, blob, user_id, n).await,
+            sender_bytes(db, ALICE, DAY).await,
+            recipient_bytes(db, user_id, DAY).await,
+            direct_bytes(db, DAY).await,
+        )
+    }
+
+    /// One GET of a store link over a plain socket: (status, lowercased
+    /// head, body)
+    async fn store_get(url: &str, range: Option<&str>) -> (u16, String, Vec<u8>) {
+        let rest = url
+            .strip_prefix("http://")
+            .expect("setup: the dev store is reached over plain http");
+        let (authority, path) = rest.split_once('/').expect("a path");
+
+        let mut request =
+            format!("GET /{path} HTTP/1.1\r\nHost: {authority}\r\nConnection: close\r\n");
+        if let Some(range) = range {
+            request.push_str(&format!("Range: {range}\r\n"));
+        }
+        request.push_str("\r\n");
+
+        let mut stream = tokio::net::TcpStream::connect(authority).await.unwrap();
+        stream.write_all(request.as_bytes()).await.unwrap();
+        let mut raw = Vec::new();
+        stream.read_to_end(&mut raw).await.unwrap();
+
+        let split = raw
+            .windows(4)
+            .position(|window| window == b"\r\n\r\n")
+            .expect("a response head");
+        let head = String::from_utf8_lossy(&raw[..split]).to_lowercase();
+        let status = head.split(' ').nth(1).unwrap().parse().unwrap();
+        (status, head, raw[split + 4..].to_vec())
+    }
+
+    #[test]
+    fn link_range_rule() {
+        assert_eq!(LINK_MAX_RANGE_BYTES, 33_554_432);
+        assert_eq!(LINK_MIN_RANGE_BYTES, 1_048_576);
+        let size = 100 * MIB;
+
+        // (start, end) -> the length
+        for (start, end, length) in [
+            (0, MIB - 1, MIB),
+            (0, 32 * MIB - 1, 32 * MIB),
+            (5, MIB + 4, MIB),
+            (68 * MIB, size - 1, 32 * MIB),
+            // What is left of the object is under the minimum
+            (size - 1, size - 1, 1),
+            (size - MIB + 1, size - 1, MIB - 1),
+        ] {
+            assert_eq!(
+                check_link_range(start, end, size).unwrap(),
+                length,
+                "{start}-{end}"
+            );
+        }
+
+        for (start, end) in [
+            // Reversed, past the end, starting at the end
+            (5, 2),
+            (0, size),
+            (size, size),
+            (size, size + MIB),
+            (0, u64::MAX),
+            (u64::MAX, u64::MAX),
+            // One byte over the cap, and the whole object
+            (0, 32 * MIB),
+            (0, size - 1),
+            // Under the minimum while more of the object is left
+            (0, 0),
+            (0, MIB - 2),
+            (size - MIB, size - 2),
+            (size - 100, size - 2),
+        ] {
+            assert_invalid_operation(check_link_range(start, end, size));
+        }
+
+        // An object under the minimum is linked to its end, from anywhere
+        assert_eq!(check_link_range(0, 999, 1_000).unwrap(), 1_000);
+        assert_eq!(check_link_range(500, 999, 1_000).unwrap(), 500);
+        assert_invalid_operation(check_link_range(0, 998, 1_000));
+        assert_invalid_operation(check_link_range(0, 1_000, 1_000));
+        // No object has no range
+        assert_invalid_operation(check_link_range(0, 0, 0));
+    }
+
+    /// Gate 1: a link is charged by its signed range, `end - start + 1`, to
+    /// the device, the sender's day and, for bytes the device was served
+    /// before, the recipient's own day, and it is counted on the direct
+    /// day. The answer is a link to the blob's own object, signed for the
+    /// `range` header at the store's time, for `link_ttl_secs`.
+    #[tokio::test]
+    async fn link_charges_by_signed_range() {
+        with_db(true, |db| async move {
+            let _block = override_block(direct_block().await);
+            let _date = override_store_date(Some(NOW_SECS));
+            let bob = sign_in(&db, BOB, &device(1)).await;
+            let size = 3 * MIB + 17;
+            let blob = sized_row(&db, size, &[(BOB, 1)]).await;
+            let whole = size as i64;
+            let mib = MIB as i64;
+
+            let endpoint = config().await.files.s3.endpoint;
+            let object = format!(
+                "{}/{TEST_BUCKET}/e2ee_chunked/{}?",
+                endpoint.trim_end_matches('/'),
+                blob.id
+            );
+
+            // (start, end, served, sender, recipient): direct equals served
+            for (start, end, served_after, sender, recipient) in [
+                // The shortest link there is while more is left
+                (0, MIB - 1, mib, mib, 0),
+                (MIB, 3 * MIB - 1, 3 * mib, 3 * mib, 0),
+                // The tail: 17 bytes, not a megabyte and not the size
+                (3 * MIB, size - 1, whole, whole, 0),
+                // Asked again: the recipient's own
+                (7, MIB + 6, whole + mib, whole, mib),
+            ] {
+                let linked = link_at(&db, &bob, &blob.id, start, end, NOW_SECS)
+                    .await
+                    .unwrap();
+                assert_eq!(
+                    charged(&db, &blob, BOB, 1).await,
+                    (served_after, sender, recipient, served_after),
+                    "{start}-{end}"
+                );
+
+                assert_eq!(linked.expires_in, 60);
+                assert!(linked.url.starts_with(&object), "{start}-{end}");
+                assert_eq!(link_param(&linked.url, "X-Amz-Expires"), Some("60"));
+                assert_eq!(
+                    link_param(&linked.url, "X-Amz-SignedHeaders"),
+                    Some("host%3Brange")
+                );
+                // Signed at the store's time
+                assert_eq!(
+                    link_param(&linked.url, "X-Amz-Date"),
+                    Some("20261201T120000Z")
+                );
+                assert_eq!(
+                    link_param(&linked.url, "X-Amz-Signature").map(str::len),
+                    Some(64)
+                );
+            }
+
+            // Nothing lands on another day, on the sender as a recipient,
+            // or on the fleet
+            assert_eq!(sender_bytes(&db, ALICE, DAY + 1).await, 0);
+            assert_eq!(recipient_bytes(&db, ALICE, DAY).await, 0);
+            assert_eq!(direct_bytes(&db, DAY + 1).await, 0);
+            assert_no_fleet_counter(&db, DAY).await;
+
+            discard(&blob).await;
+        })
+        .await;
+    }
+
+    /// Gate 1, against the dev store on the real clock: the route's answer
+    /// is `private, no-store`, and the store serves the link's own range
+    /// and refuses every other request made with it
+    #[tokio::test]
+    async fn link_serves_exactly_the_signed_range() {
+        with_db(true, |db| async move {
+            let _block = override_block(direct_block().await);
+            let bob = sign_in(&db, BOB, &device(1)).await;
+            let bytes = pseudo_random(2 * MIB as usize + 17, 43);
+            let blob = chunked_blob(&db, &bytes, &[(BOB, 1)]).await;
+            let (start, end) = (MIB - 5, 2 * MIB + 9);
+
+            let response = link_blob(
+                State(db.clone()),
+                bob.0.clone(),
+                bob.1.clone(),
+                Path(blob.id.clone()),
+                Json(BlobLinkRequest { start, end }),
+            )
+            .await
+            .unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+            assert_eq!(
+                response
+                    .headers()
+                    .get(header::CACHE_CONTROL)
+                    .map(|value| value.to_str().unwrap()),
+                Some("private, no-store")
+            );
+            let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            let answer: serde_json::Value = serde_json::from_slice(&body).unwrap();
+            let fields = answer.as_object().expect("an object");
+            assert_eq!(fields.len(), 2, "url and expires_in only");
+            assert_eq!(answer["expires_in"], 60);
+            let url = answer["url"].as_str().expect("a link").to_string();
+            assert_eq!(served(&db, &blob, BOB, 1).await, (end - start + 1) as i64);
+
+            // The signed range, and only it
+            let range = format!("bytes={start}-{end}");
+            let (status, head, body) = store_get(&url, Some(&range)).await;
+            assert_eq!(status, 206, "the store refused the link's own range");
+            assert!(body[..] == bytes[start as usize..=end as usize]);
+            assert!(head.contains("cache-control: no-store"), "{head}");
+            assert!(
+                head.contains("content-type: application/octet-stream"),
+                "{head}"
+            );
+            assert!(head.contains("content-disposition: attachment"), "{head}");
+
+            // Another range, the whole object, and no range at all
+            for other in [
+                Some(format!("bytes={start}-{}", end + 1)),
+                Some("bytes=0-9".to_string()),
+                Some(format!("bytes=0-{}", bytes.len() - 1)),
+                None,
+            ] {
+                let (status, _, body) = store_get(&url, other.as_deref()).await;
+                assert!((400..500).contains(&status), "{other:?}: {status}");
+                assert!(
+                    !body.windows(64).any(|window| *window == bytes[..64]),
+                    "{other:?}"
+                );
+            }
+
+            discard(&blob).await;
+        })
+        .await;
+    }
+
+    /// Gate 1 (mutation 1): a device that released the blob gets the 404
+    /// of a missing blob from the link route, before the range rule, the
+    /// bucket answer, the budgets and the store, while the same user's
+    /// other device is still given links
+    #[tokio::test]
+    async fn link_released_device_404() {
+        with_db(true, |db| async move {
+            let _block = override_block(direct_block().await);
+            let _date = override_store_date(Some(NOW_SECS));
+            let bob_1 = sign_in(&db, BOB, &device(1)).await;
+            let bob_2 = sign_in(&db, BOB, &device(2)).await;
+            let size = 2 * MIB;
+            let blob = sized_row(&db, size, &[(BOB, 1), (BOB, 2)]).await;
+            let mib = MIB as i64;
+
+            // Control: before its release the device is given a link
+            link_at(&db, &bob_1, &blob.id, 0, MIB - 1, NOW_SECS)
+                .await
+                .unwrap();
+            assert_eq!(charged(&db, &blob, BOB, 1).await, (mib, mib, 0, mib));
+            assert_eq!(
+                ack(&db, &bob_1, &blob.id).await.unwrap(),
+                StatusCode::NO_CONTENT
+            );
+
+            stage_marker();
+            for (start, end) in [(0, MIB - 1), (MIB, size - 1), (size - 1, size - 1)] {
+                assert_not_found(link_at(&db, &bob_1, &blob.id, start, end, NOW_SECS).await);
+            }
+            // Not even the range rule: these are a 400 to a device that has
+            // not released, and tell the size apart
+            for (start, end) in [(5, 2), (0, size), (0, 9), (size + 5, size + 9)] {
+                assert_not_found(link_at(&db, &bob_1, &blob.id, start, end, NOW_SECS).await);
+                assert_invalid_operation(
+                    link_at(&db, &bob_2, &blob.id, start, end, NOW_SECS).await,
+                );
+            }
+            {
+                // Nor the bucket answer an admitted device gets
+                let mut elsewhere = direct_block().await;
+                elsewhere.chunked_bucket = OTHER_BUCKET.to_string();
+                let _elsewhere = override_block(elsewhere);
+                assert_not_found(link_at(&db, &bob_1, &blob.id, 0, MIB - 1, NOW_SECS).await);
+                assert_direct_disabled(link_at(&db, &bob_2, &blob.id, 0, MIB - 1, NOW_SECS).await);
+            }
+            let _block = override_block(direct_block().await);
+
+            // None of it was charged or got as far as the charge
+            assert!(unstage_race(), "a refused link reached its charge");
+            assert_eq!(charged(&db, &blob, BOB, 1).await, (mib, mib, 0, mib));
+            assert_eq!(served(&db, &blob, BOB, 2).await, 0);
+
+            // The device that has not released is still given links
+            link_at(&db, &bob_2, &blob.id, MIB, size - 1, NOW_SECS)
+                .await
+                .unwrap();
+            assert_eq!(served(&db, &blob, BOB, 2).await, mib);
+            assert_eq!(direct_bytes(&db, DAY).await, 2 * mib);
+
+            discard(&blob).await;
+        })
+        .await;
+    }
+
+    /// Gate 1: an outsider, a recipient's unlisted device, a missing blob
+    /// and every one-shot blob get the same 404 from the link route, and a
+    /// session bound to no device is refused before the lookup. Nothing is
+    /// charged, marked or counted.
+    #[tokio::test]
+    async fn link_outsider_and_one_shot_404() {
+        with_db(true, |db| async move {
+            let _block = override_block(direct_block().await);
+            let _date = override_store_date(Some(NOW_SECS));
+            // Mallory's device id is one Bob has listed
+            let mallory = sign_in(&db, MALLORY, &device(1)).await;
+            let bob = sign_in(&db, BOB, &device(1)).await;
+            let bob_unlisted = sign_in(&db, BOB, &device(2)).await;
+            let alice = sign_in(&db, ALICE, &device(1)).await;
+            let chunked = sized_row(&db, 2 * MIB, &[(BOB, 1)]).await;
+            let one_shot = stored_blob(&db, &[(BOB, 1)]).await;
+            let missing = ulid::Ulid::new().to_string();
+            let last = CIPHERTEXT.len() as u64 - 1;
+
+            stage_marker();
+            // The uploader is no recipient device either
+            for caller in [&mallory, &bob_unlisted, &alice] {
+                for (id, end) in [(&chunked.id, MIB - 1), (&one_shot.id, last), (&missing, 0)] {
+                    assert_not_found(link_at(&db, caller, id, 0, end, NOW_SECS).await);
+                    // The same 404 whatever the range
+                    assert_not_found(link_at(&db, caller, id, 5, 2, NOW_SECS).await);
+                }
+            }
+            // A listed device of a one-shot blob, and a blob that is gone
+            assert_not_found(link_at(&db, &bob, &one_shot.id, 0, last, NOW_SECS).await);
+            assert_not_found(link_at(&db, &bob, &missing, 0, MIB - 1, NOW_SECS).await);
+
+            let web = (alice.0.clone(), session(ALICE, "web"));
+            let borrowed = (mallory.0.clone(), alice.1.clone());
+            for caller in [&web, &borrowed] {
+                for id in [&chunked.id, &one_shot.id, &missing] {
+                    assert_not_authenticated(link_at(&db, caller, id, 0, MIB - 1, NOW_SECS).await);
+                }
+            }
+
+            assert!(unstage_race(), "a refused link reached its charge");
+            for blob in [&chunked, &one_shot] {
+                assert!(fetched_by(&db, blob).await.is_empty());
+                assert!(object_exists(blob).await);
+                assert_eq!(served(&db, blob, BOB, 1).await, 0);
+            }
+            assert_eq!(sender_bytes(&db, ALICE, DAY).await, 0);
+            assert_eq!(direct_bytes(&db, DAY).await, 0);
+
+            // Control: the listed device is given a link to the chunked
+            // blob, and the one-shot blob is still served by its GET
+            link_at(&db, &bob, &chunked.id, 0, MIB - 1, NOW_SECS)
+                .await
+                .unwrap();
+            assert_eq!(direct_bytes(&db, DAY).await, MIB as i64);
+            assert_eq!(fetch(&db, &bob, &one_shot.id).await.unwrap(), CIPHERTEXT);
+            assert_gone(&db, &one_shot).await;
+
+            discard(&chunked).await;
+        })
+        .await;
+    }
+
+    /// Gate 4 (mutation 11): a one-shot blob has no link, for its own
+    /// recipient device and whatever its row says about its path. The
+    /// answer is the 404 of a missing blob, not the proxied-route hint an
+    /// odd path would get, and the blob is neither marked nor charged.
+    #[tokio::test]
+    async fn dm_link_one_shot_404() {
+        with_db(true, |db| async move {
+            let _block = override_block(direct_block().await);
+            let _date = override_store_date(Some(NOW_SECS));
+            let bob = sign_in(&db, BOB, &device(1)).await;
+            let last = CIPHERTEXT.len() as u64 - 1;
+
+            // As the one-shot route stores it: at the legacy key
+            let one_shot = stored_blob(&db, &[(BOB, 1)]).await;
+            assert!(!one_shot.chunked && one_shot.path.is_none());
+            assert_eq!(one_shot.bucket_id, TEST_BUCKET);
+
+            // A row that is not chunked but sits at a chunked key, object
+            // and all: only the `chunked` flag stands between it and a link
+            let mut at_chunked_key = blob(TEST_BUCKET, &[(BOB, 1)]);
+            at_chunked_key.size = 2 * MIB as i64;
+            at_chunked_key.path = Some(format!("e2ee_chunked/{}", at_chunked_key.id));
+            put_raw_object(&at_chunked_key.object_path(), b"stand-in object").await;
+            db.insert_e2ee_blob(&at_chunked_key).await.unwrap();
+
+            stage_marker();
+            for (start, end) in [(0, last), (0, 0), (5, 2)] {
+                assert_not_found(link_at(&db, &bob, &one_shot.id, start, end, NOW_SECS).await);
+            }
+            for (start, end) in [(0, MIB - 1), (MIB, 2 * MIB - 1), (5, 2)] {
+                assert_not_found(
+                    link_at(&db, &bob, &at_chunked_key.id, start, end, NOW_SECS).await,
+                );
+            }
+            assert!(unstage_race(), "a refused link reached its charge");
+            for row in [&one_shot, &at_chunked_key] {
+                assert!(fetched_by(&db, row).await.is_empty());
+                assert!(object_exists(row).await);
+                assert_eq!(served(&db, row, BOB, 1).await, 0);
+            }
+            assert_eq!(sender_bytes(&db, ALICE, DAY).await, 0);
+            assert_eq!(direct_bytes(&db, DAY).await, 0);
+
+            // Control: the same device is given a link to a chunked blob,
+            // and the one-shot blob is served and released by its GET
+            let chunked = sized_row(&db, 2 * MIB, &[(BOB, 1)]).await;
+            link_at(&db, &bob, &chunked.id, 0, MIB - 1, NOW_SECS)
+                .await
+                .unwrap();
+            assert_eq!(direct_bytes(&db, DAY).await, MIB as i64);
+            assert_eq!(fetch(&db, &bob, &one_shot.id).await.unwrap(), CIPHERTEXT);
+            assert_gone(&db, &one_shot).await;
+
+            for left in [&at_chunked_key, &chunked] {
+                discard(left).await;
+            }
+        })
+        .await;
+    }
+
+    /// Gate 1 (F15, mutation 3): links count toward the device's four
+    /// passes like GETs do. Past them the answer is the GET's 429, nothing
+    /// more is charged or counted, and the user's other device has a count
+    /// of its own. A link that passed the check can still lose at the
+    /// charge.
+    #[tokio::test]
+    async fn link_429_at_4x_served() {
+        with_db(true, |db| async move {
+            let _block = override_block(direct_block().await);
+            let _date = override_store_date(Some(NOW_SECS));
+            let bob_1 = sign_in(&db, BOB, &device(1)).await;
+            let bob_2 = sign_in(&db, BOB, &device(2)).await;
+            let size = 2 * MIB;
+            let whole = size as i64;
+
+            let mut blob = blob(TEST_BUCKET, &[(BOB, 1), (BOB, 2)]);
+            blob.size = whole;
+            blob.path = Some(format!("e2ee_chunked/{}", blob.id));
+            blob.chunked = true;
+            blob.expires_at = Some(at(NOW_SECS + 3_600));
+            put_raw_object(&blob.object_path(), b"stand-in object").await;
+            db.insert_e2ee_blob(&blob).await.unwrap();
+            assert_eq!(blob.served_cap(), 4 * whole);
+
+            for pass in 1..=4 {
+                link_at(&db, &bob_1, &blob.id, 0, size - 1, NOW_SECS)
+                    .await
+                    .unwrap();
+                assert_eq!(
+                    served(&db, &blob, BOB, 1).await,
+                    pass * whole,
+                    "pass {pass}"
+                );
+                assert_eq!(direct_bytes(&db, DAY).await, pass * whole, "pass {pass}");
+            }
+
+            // The fifth pass, a megabyte of one, and its last byte
+            for (start, end) in [(0, size - 1), (0, MIB - 1), (size - 1, size - 1)] {
+                let refused = link_at(&db, &bob_1, &blob.id, start, end, NOW_SECS).await;
+                assert_eq!(retry_after_of(refused), 3_600, "{start}-{end}");
+            }
+            // The proxied GET says the same
+            let refused = get_at(&db, &bob_1, &blob.id, Some("bytes=0-0"), NOW_SECS).await;
+            assert_eq!(retry_after_of(refused), 3_600);
+            assert_eq!(served(&db, &blob, BOB, 1).await, 4 * whole);
+            assert_eq!(direct_bytes(&db, DAY).await, 4 * whole);
+
+            // The other device counts for itself, to the byte
+            for _ in 0..3 {
+                link_at(&db, &bob_2, &blob.id, 0, size - 1, NOW_SECS)
+                    .await
+                    .unwrap();
+            }
+            link_at(&db, &bob_2, &blob.id, 0, size - 2, NOW_SECS)
+                .await
+                .unwrap();
+            assert_eq!(served(&db, &blob, BOB, 2).await, 4 * whole - 1);
+            let refused = link_at(&db, &bob_2, &blob.id, 0, MIB - 1, NOW_SECS).await;
+            assert_eq!(retry_after_of(refused), 3_600);
+            link_at(&db, &bob_2, &blob.id, size - 1, size - 1, NOW_SECS)
+                .await
+                .unwrap();
+            assert_eq!(served(&db, &blob, BOB, 2).await, 4 * whole);
+            assert_eq!(direct_bytes(&db, DAY).await, 8 * whole);
+
+            // The charge decides: the check sees room for the last pass,
+            // another request of the same device takes it first, and this
+            // link is refused with nothing counted
+            let plain = sized_row(&db, size, &[(BOB, 1)]).await;
+            for _ in 0..3 {
+                link_at(&db, &bob_1, &plain.id, 0, size - 1, NOW_SECS)
+                    .await
+                    .unwrap();
+            }
+            stage_race({
+                let id = plain.id.clone();
+                move |db| async move {
+                    db.charge_e2ee_blob_served(&id, BOB, &device(1), whole, 4 * whole)
+                        .await
+                        .unwrap();
+                }
+            });
+            let refused = link_at(&db, &bob_1, &plain.id, 0, size - 1, NOW_SECS).await;
+            assert_eq!(retry_after_of(refused), 86_400);
+            assert!(!race_pending(), "the link never reached its charge");
+            assert_eq!(served(&db, &plain, BOB, 1).await, 4 * whole);
+            assert_eq!(direct_bytes(&db, DAY).await, 11 * whole);
+
+            for left in [&blob, &plain] {
+                discard(left).await;
+            }
+        })
+        .await;
+    }
+
+    /// Gate 1 (M6): the bytes a device is linked to again are its own
+    /// user's, not the sender's, and stop at that user's day budget, for
+    /// links and GETs together, while an honest recipient is still given
+    /// links to the same blob
+    #[tokio::test]
+    async fn link_m6_split() {
+        with_db(true, |db| async move {
+            let own_budget = 2 * MIB + MIB / 2;
+            let _block = override_block(direct_block_with(own_budget, 1_000_000_000_000).await);
+            let _date = override_store_date(Some(NOW_SECS));
+            let hostile = [
+                sign_in(&db, MALLORY, &device(1)).await,
+                sign_in(&db, MALLORY, &device(2)).await,
+            ];
+            let honest = sign_in(&db, BOB, &device(1)).await;
+            let size = MIB;
+            let whole = size as i64;
+            let own_budget = own_budget as i64;
+            let blob = sized_row(&db, size, &[(MALLORY, 1), (MALLORY, 2), (BOB, 1)]).await;
+
+            // Each device's first megabyte is the sender's
+            for (n, device) in hostile.iter().enumerate() {
+                link_at(&db, device, &blob.id, 0, size - 1, NOW_SECS)
+                    .await
+                    .unwrap();
+                assert_eq!(sender_bytes(&db, ALICE, DAY).await, (n as i64 + 1) * whole);
+                assert_eq!(recipient_bytes(&db, MALLORY, DAY).await, 0);
+            }
+
+            // Everything after that is the hostile user's own
+            for (n, device) in hostile.iter().enumerate() {
+                link_at(&db, device, &blob.id, 0, size - 1, NOW_SECS)
+                    .await
+                    .unwrap();
+                assert_eq!(sender_bytes(&db, ALICE, DAY).await, 2 * whole);
+                assert_eq!(
+                    recipient_bytes(&db, MALLORY, DAY).await,
+                    (n as i64 + 1) * whole
+                );
+            }
+            // Two of two and a half megabytes used: another does not fit
+            let refused = link_at(&db, &hostile[0], &blob.id, 0, size - 1, NOW_SECS).await;
+            assert_eq!(retry_after_of(refused), TO_MIDNIGHT);
+            assert_eq!(served(&db, &blob, MALLORY, 1).await, 2 * whole);
+            // The half that is left does, to the byte, and then nothing
+            link_at(&db, &hostile[0], &blob.id, MIB / 2, size - 1, NOW_SECS)
+                .await
+                .unwrap();
+            assert_eq!(recipient_bytes(&db, MALLORY, DAY).await, own_budget);
+            for device in &hostile {
+                let refused = link_at(&db, device, &blob.id, size - 1, size - 1, NOW_SECS).await;
+                assert_eq!(retry_after_of(refused), TO_MIDNIGHT);
+                // One budget for both routes
+                let refused = get_at(&db, device, &blob.id, Some("bytes=0-0"), NOW_SECS).await;
+                assert_eq!(retry_after_of(refused), TO_MIDNIGHT);
+            }
+            assert_eq!(recipient_bytes(&db, MALLORY, DAY).await, own_budget);
+            assert_eq!(sender_bytes(&db, ALICE, DAY).await, 2 * whole);
+            let linked = 4 * whole + whole / 2;
+            assert_eq!(direct_bytes(&db, DAY).await, linked);
+
+            // The honest recipient is not held back, first pass or repeat
+            link_at(&db, &honest, &blob.id, 0, size - 1, NOW_SECS)
+                .await
+                .unwrap();
+            assert_eq!(sender_bytes(&db, ALICE, DAY).await, 3 * whole);
+            assert_eq!(recipient_bytes(&db, BOB, DAY).await, 0);
+            link_at(&db, &honest, &blob.id, size - 100, size - 1, NOW_SECS)
+                .await
+                .unwrap();
+            assert_eq!(recipient_bytes(&db, BOB, DAY).await, 100);
+            assert_eq!(sender_bytes(&db, ALICE, DAY).await, 3 * whole);
+            assert_eq!(recipient_bytes(&db, MALLORY, DAY).await, own_budget);
+            assert_eq!(direct_bytes(&db, DAY).await, linked + whole + 100);
+
+            discard(&blob).await;
+        })
+        .await;
+    }
+
+    /// Gate 1: a row whose object is missing is the 404 of a missing blob,
+    /// and nothing is charged or counted for it
+    #[tokio::test]
+    async fn link_missing_object_404_uncharged() {
+        with_db(true, |db| async move {
+            let _block = override_block(direct_block().await);
+            let _date = override_store_date(Some(NOW_SECS));
+            ensure_bucket().await;
+            let bob = sign_in(&db, BOB, &device(1)).await;
+            let size = 2 * MIB;
+            let orphan = row_without_object(&db, TEST_BUCKET, size, &[(BOB, 1)]).await;
+            assert!(!object_exists(&orphan).await, "setup: no object");
+
+            stage_marker();
+            for (start, end) in [(0, MIB - 1), (0, size - 1), (size - 1, size - 1)] {
+                assert_not_found(link_at(&db, &bob, &orphan.id, start, end, NOW_SECS).await);
+            }
+            assert!(unstage_race(), "a refused link reached its charge");
+            assert_eq!(charged(&db, &orphan, BOB, 1).await, (0, 0, 0, 0));
+            // The row is still there for the sweep
+            assert!(db.fetch_e2ee_blob(&orphan.id).await.is_ok());
+
+            // Control: the same request for a row with its object is
+            // charged
+            let stored = sized_row(&db, size, &[(BOB, 1)]).await;
+            link_at(&db, &bob, &stored.id, 0, MIB - 1, NOW_SECS)
+                .await
+                .unwrap();
+            let mib = MIB as i64;
+            assert_eq!(charged(&db, &stored, BOB, 1).await, (mib, mib, 0, mib));
+
+            db.delete_e2ee_blob(&orphan.id).await.unwrap();
+            discard(&stored).await;
+        })
+        .await;
+    }
+
+    /// Gate 1: a release that lands between a link's check and its charge
+    /// is the 404 of a missing blob. Nothing is charged or counted, and
+    /// the other device is unaffected.
+    #[tokio::test]
+    async fn link_device_released_between_check_and_charge_404() {
+        with_db(true, |db| async move {
+            let _block = override_block(direct_block().await);
+            let _date = override_store_date(Some(NOW_SECS));
+            let bob_2 = sign_in(&db, BOB, &device(2)).await;
+            let bob_3 = sign_in(&db, BOB, &device(3)).await;
+            let size = 2 * MIB;
+            let raced = sized_row(&db, size, &[(BOB, 2), (BOB, 3)]).await;
+
+            stage_race({
+                let id = raced.id.clone();
+                move |db| async move {
+                    db.mark_e2ee_blob_fetched(&id, BOB, &device(2))
+                        .await
+                        .unwrap();
+                }
+            });
+            assert_not_found(link_at(&db, &bob_2, &raced.id, 0, MIB - 1, NOW_SECS).await);
+            assert!(!race_pending(), "the link never reached its charge");
+            assert_eq!(charged(&db, &raced, BOB, 2).await, (0, 0, 0, 0));
+            assert_eq!(
+                fetched_by(&db, &raced).await,
+                vec![(BOB.to_string(), device(2))]
+            );
+
+            // Control: with no release in between the same request is
+            // charged, for the device that is still listed
+            stage_marker();
+            link_at(&db, &bob_3, &raced.id, 0, MIB - 1, NOW_SECS)
+                .await
+                .unwrap();
+            assert!(!race_pending(), "the hook sits in front of the charge");
+            let mib = MIB as i64;
+            assert_eq!(charged(&db, &raced, BOB, 3).await, (mib, mib, 0, mib));
+
+            discard(&raced).await;
+        })
+        .await;
+    }
+
+    /// Gate 2 (mutation 4): a range that is reversed, open, outside the
+    /// blob or longer than 32 MiB is a 400. It reads no counter and no
+    /// store, and charges nothing.
+    #[tokio::test]
+    async fn link_refuses_open_long_or_outside_range_uncharged() {
+        with_db(true, |db| async move {
+            let _block = override_block(direct_block().await);
+            let _date = override_store_date(Some(NOW_SECS));
+            ensure_bucket().await;
+            let bob = sign_in(&db, BOB, &device(1)).await;
+            let size = 40 * MIB;
+            let cap = 32 * MIB;
+            let blob = sized_row(&db, size, &[(BOB, 1)]).await;
+            // No object: any store call for this row is a 404
+            let orphan = row_without_object(&db, TEST_BUCKET, size, &[(BOB, 1)]).await;
+            // The sender's day is spent: any budget check is a 429
+            let spent = limits_for(ALICE).await.sender_bytes_per_day;
+            fill_day(&db, E2eeDayScope::Sender, ALICE, DAY + 1, spent).await;
+            let tomorrow = NOW_SECS + 86_400;
+
+            stage_marker();
+            for (start, end) in [
+                // Reversed
+                (5, 2),
+                (size - 1, 0),
+                // Outside the blob
+                (size - MIB, size),
+                (size, size),
+                (size, size + MIB - 1),
+                // Open-ended
+                (0, u64::MAX),
+                (size - MIB, u64::MAX),
+                // Long: one byte over the cap, and the whole blob
+                (0, cap),
+                (MIB, MIB + cap),
+                (0, size - 1),
+            ] {
+                for row in [&blob, &orphan] {
+                    for now_secs in [NOW_SECS, tomorrow] {
+                        assert_invalid_operation(
+                            link_at(&db, &bob, &row.id, start, end, now_secs).await,
+                        );
+                    }
+                }
+            }
+            assert!(unstage_race(), "a refused link reached its charge");
+            for row in [&blob, &orphan] {
+                assert_eq!(charged(&db, row, BOB, 1).await, (0, 0, 0, 0));
+            }
+            assert_eq!(direct_bytes(&db, DAY + 1).await, 0);
+
+            // Control: the same rows do reach the store and the budgets
+            // with a range inside the rule
+            assert_not_found(link_at(&db, &bob, &orphan.id, 0, cap - 1, NOW_SECS).await);
+            let refused = link_at(&db, &bob, &blob.id, 0, cap - 1, tomorrow).await;
+            assert_eq!(retry_after_of(refused), TO_MIDNIGHT);
+
+            // Control: exactly the cap is signed and charged, from the
+            // start and to the end of the blob
+            let cap_bytes = cap as i64;
+            link_at(&db, &bob, &blob.id, 0, cap - 1, NOW_SECS)
+                .await
+                .unwrap();
+            assert_eq!(
+                charged(&db, &blob, BOB, 1).await,
+                (cap_bytes, cap_bytes, 0, cap_bytes)
+            );
+            link_at(&db, &bob, &blob.id, size - cap, size - 1, NOW_SECS)
+                .await
+                .unwrap();
+            assert_eq!(served(&db, &blob, BOB, 1).await, 2 * cap_bytes);
+
+            db.delete_e2ee_blob(&orphan.id).await.unwrap();
+            discard(&blob).await;
+        })
+        .await;
+    }
+
+    /// Gate 2 (mutation 4): a range under 1 MiB is a 400 unless it runs to
+    /// the end of the blob. It reads no counter and no store, and charges
+    /// nothing.
+    #[tokio::test]
+    async fn link_refuses_sub_minimum_range_uncharged() {
+        with_db(true, |db| async move {
+            let _block = override_block(direct_block().await);
+            let _date = override_store_date(Some(NOW_SECS));
+            ensure_bucket().await;
+            let bob = sign_in(&db, BOB, &device(1)).await;
+            let size = 3 * MIB + 17;
+            let blob = sized_row(&db, size, &[(BOB, 1)]).await;
+            let orphan = row_without_object(&db, TEST_BUCKET, size, &[(BOB, 1)]).await;
+            let small = sized_row(&db, 1_000, &[(BOB, 1)]).await;
+
+            stage_marker();
+            for (start, end) in [
+                (0, 0),
+                (0, 99),
+                (0, MIB - 2),
+                (MIB, 2 * MIB - 2),
+                // Near the end, but not to it
+                (size - 100, size - 2),
+                (3 * MIB, size - 2),
+                (size - 2, size - 2),
+            ] {
+                for row in [&blob, &orphan] {
+                    assert_invalid_operation(
+                        link_at(&db, &bob, &row.id, start, end, NOW_SECS).await,
+                    );
+                }
+            }
+            // A blob under the minimum: only a range to its end
+            for (start, end) in [(0, 0), (0, 998), (500, 998)] {
+                assert_invalid_operation(link_at(&db, &bob, &small.id, start, end, NOW_SECS).await);
+            }
+            assert!(unstage_race(), "a refused link reached its charge");
+            for row in [&blob, &orphan, &small] {
+                assert_eq!(charged(&db, row, BOB, 1).await, (0, 0, 0, 0));
+            }
+
+            // Control: the same row does reach the store with a range
+            // inside the rule
+            assert_not_found(link_at(&db, &bob, &orphan.id, 0, MIB - 1, NOW_SECS).await);
+
+            // Control: exactly the minimum, and anything that runs to the
+            // end, is signed and charged by its own length
+            let mut total = 0;
+            for (start, end) in [
+                (0, MIB - 1),
+                (MIB + 3, 2 * MIB + 2),
+                (size - 100, size - 1),
+                (size - 1, size - 1),
+            ] {
+                link_at(&db, &bob, &blob.id, start, end, NOW_SECS)
+                    .await
+                    .unwrap();
+                total += (end - start + 1) as i64;
+                assert_eq!(served(&db, &blob, BOB, 1).await, total, "{start}-{end}");
+            }
+            assert_eq!(total, 2 * MIB as i64 + 101);
+            for (start, end, total) in [(0, 999, 1_000), (500, 999, 1_500), (999, 999, 1_501)] {
+                link_at(&db, &bob, &small.id, start, end, NOW_SECS)
+                    .await
+                    .unwrap();
+                assert_eq!(served(&db, &small, BOB, 1).await, total, "{start}-{end}");
+            }
+
+            db.delete_e2ee_blob(&orphan.id).await.unwrap();
+            for left in [&blob, &small] {
+                discard(left).await;
+            }
+        })
+        .await;
+    }
+
+    /// Gate 3 (mutation 5): a link neither writes the fleet counter nor
+    /// asks it. With the fleet at its cap a link is still signed and the
+    /// cap alert is not claimed, while the proxied GET of the same blob is
+    /// refused by that counter.
+    #[tokio::test]
+    async fn link_never_reads_or_writes_fleet() {
+        with_db(true, |db| async move {
+            let cap: i64 = 1_000;
+            let _block = override_block(direct_block_with(50_000_000_000, cap as u64).await);
+            let bob = sign_in(&db, BOB, &device(1)).await;
+            let size = 2 * MIB;
+            let mib = MIB as i64;
+            let blob = sized_row(&db, size, &[(BOB, 1)]).await;
+
+            // Never written: a day of links leaves no fleet counter
+            {
+                let _date = override_store_date(Some(NOW_SECS));
+                for (start, end) in [(0, MIB - 1), (MIB, size - 1), (0, size - 1)] {
+                    link_at(&db, &bob, &blob.id, start, end, NOW_SECS)
+                        .await
+                        .unwrap();
+                }
+            }
+            assert_no_fleet_counter(&db, DAY).await;
+            // Control: those links were counted, on the direct day
+            assert_eq!(direct_bytes(&db, DAY).await, 4 * mib);
+            assert_eq!(served(&db, &blob, BOB, 1).await, 4 * mib);
+
+            // Never asked: the next day the fleet is over its cap
+            let tomorrow = NOW_SECS + 86_400;
+            db.add_e2ee_day_bytes(E2eeDayScope::Fleet, None, DAY + 1, cap + 1, None)
+                .await
+                .unwrap();
+            {
+                let _date = override_store_date(Some(tomorrow));
+                link_at(&db, &bob, &blob.id, 0, MIB - 1, tomorrow)
+                    .await
+                    .unwrap();
+            }
+            assert_eq!(served(&db, &blob, BOB, 1).await, 5 * mib);
+            assert_eq!(direct_bytes(&db, DAY + 1).await, mib);
+            assert_eq!(fleet_bytes(&db, DAY + 1).await, cap + 1);
+            // The link did not raise the cap alert: it is still there to
+            // be claimed
+            assert!(
+                db.claim_e2ee_fleet_alert(DAY + 1, true, 0).await.unwrap(),
+                "the link claimed the fleet alert"
+            );
+
+            // Control: that counter does refuse the proxied GET
+            let refused = get_at(&db, &bob, &blob.id, Some("bytes=0-0"), tomorrow).await;
+            assert_eq!(retry_after_of(refused), TO_MIDNIGHT);
+            assert_eq!(served(&db, &blob, BOB, 1).await, 5 * mib);
+
+            discard(&blob).await;
+        })
+        .await;
+    }
+
+    /// Gate 3 (mutation 5): the proxied GET still asks the fleet counter,
+    /// whatever the download switch says. At the cap it is a 429 that
+    /// charges nothing, while a link to the same blob is signed.
+    #[tokio::test]
+    async fn proxied_get_still_checks_fleet() {
+        with_db(true, |db| async move {
+            let cap = 2 * SIZE as i64;
+            let bob = sign_in(&db, BOB, &device(1)).await;
+            let bytes = pseudo_random(SIZE, 44);
+            let size = SIZE as i64;
+
+            let proxied = block_with(50_000_000_000, cap as u64);
+            assert_eq!(proxied.download_transfer, TransferMode::Proxied);
+            let direct = direct_block_with(50_000_000_000, cap as u64).await;
+            for (n, block) in [proxied, direct].into_iter().enumerate() {
+                let links = block.download_transfer == TransferMode::Direct;
+                let _block = override_block(block);
+                // Two days of its own for each block
+                let day = DAY + 2 * n as i32;
+                let now_secs = NOW_SECS + 2 * n as i64 * 86_400;
+                let _date = override_store_date(Some(now_secs));
+                let blob = chunked_blob(&db, &bytes, &[(BOB, 1)]).await;
+
+                // Under the cap the GET is served and counted as sent
+                let (status, body) = get_at(&db, &bob, &blob.id, None, now_secs).await.unwrap();
+                assert_eq!(status, StatusCode::OK);
+                assert!(body == bytes);
+                assert_eq!(fleet_bytes(&db, day).await, size);
+                let (status, _) = get_at(&db, &bob, &blob.id, None, now_secs).await.unwrap();
+                assert_eq!(status, StatusCode::OK);
+                assert_eq!(fleet_bytes(&db, day).await, cap);
+                assert_eq!(served(&db, &blob, BOB, 1).await, 2 * size);
+
+                // At the cap: refused, whole or one byte, nothing charged
+                for range in [None, Some("bytes=0-0"), Some("bytes=10-109")] {
+                    let refused = get_at(&db, &bob, &blob.id, range, now_secs).await;
+                    assert_eq!(retry_after_of(refused), TO_MIDNIGHT, "{range:?}");
+                }
+                assert_eq!(served(&db, &blob, BOB, 1).await, 2 * size);
+                assert_eq!(recipient_bytes(&db, BOB, day).await, size);
+                assert_eq!(fleet_bytes(&db, day).await, cap);
+
+                // Control: the next day the same requests are served again
+                let (status, _) = get_at(&db, &bob, &blob.id, Some("bytes=0-0"), now_secs + 86_400)
+                    .await
+                    .unwrap();
+                assert_eq!(status, StatusCode::PARTIAL_CONTENT);
+                assert_eq!(served(&db, &blob, BOB, 1).await, 2 * size + 1);
+
+                // Control: a link to the same blob is not held back by it
+                if links {
+                    link_at(&db, &bob, &blob.id, 0, SIZE as u64 - 1, now_secs)
+                        .await
+                        .unwrap();
+                    assert_eq!(served(&db, &blob, BOB, 1).await, 3 * size + 1);
+                    assert_eq!(fleet_bytes(&db, day).await, cap);
+                    assert_eq!(direct_bytes(&db, day).await, size);
+                }
+
+                discard(&blob).await;
+            }
+        })
+        .await;
+    }
+
+    /// Gate 4: a blob whose row names another bucket than the chunked one,
+    /// or a key links are not signed for, answers `FeatureDisabled` to its
+    /// recipient device and the missing blob's 404 to everyone else. It
+    /// is not charged, and the proxied GET still serves it.
+    #[tokio::test]
+    async fn row_in_other_bucket_is_feature_disabled() {
+        with_db(true, |db| async move {
+            let _date = override_store_date(Some(NOW_SECS));
+            let bob = sign_in(&db, BOB, &device(1)).await;
+            let mallory = sign_in(&db, MALLORY, &device(1)).await;
+            let bytes = pseudo_random(2 * MIB as usize, 45);
+            let size = bytes.len() as u64;
+            let mib = MIB as i64;
+
+            // Stored in the scratch bucket, as every blob here is
+            let blob = chunked_blob(&db, &bytes, &[(BOB, 1)]).await;
+            // The same, at a key that is not `e2ee_chunked/{id}`
+            let mut odd = blob.clone();
+            odd.id = ulid::Ulid::new().to_string();
+            odd.path = Some(format!("e2ee_chunked/{}", blob.id));
+            db.insert_e2ee_blob(&odd).await.unwrap();
+
+            {
+                // New chunked blobs now go to another bucket
+                let mut elsewhere = direct_block().await;
+                elsewhere.chunked_bucket = OTHER_BUCKET.to_string();
+                assert!(elsewhere.is_enabled(), "{}", elsewhere.startup_report());
+                let _block = override_block(elsewhere);
+
+                stage_marker();
+                for (start, end) in [(0, MIB - 1), (0, size - 1), (5, 2), (0, u64::MAX)] {
+                    assert_direct_disabled(
+                        link_at(&db, &bob, &blob.id, start, end, NOW_SECS).await,
+                    );
+                    // No oracle: an outsider learns nothing of the row
+                    assert_not_found(link_at(&db, &mallory, &blob.id, start, end, NOW_SECS).await);
+                }
+                assert!(unstage_race(), "a refused link reached its charge");
+                assert_eq!(charged(&db, &blob, BOB, 1).await, (0, 0, 0, 0));
+
+                // The proxied route serves it from the row's own bucket
+                let range = Some("bytes=0-99");
+                let (status, body) = get_at(&db, &bob, &blob.id, range, NOW_SECS).await.unwrap();
+                assert_eq!(status, StatusCode::PARTIAL_CONTENT);
+                assert!(body[..] == bytes[..100]);
+                assert_eq!(charged(&db, &blob, BOB, 1).await, (100, 100, 0, 0));
+            }
+
+            let _block = override_block(direct_block().await);
+
+            // The right bucket, the wrong key
+            stage_marker();
+            for (start, end) in [(0, MIB - 1), (5, 2)] {
+                assert_direct_disabled(link_at(&db, &bob, &odd.id, start, end, NOW_SECS).await);
+                assert_not_found(link_at(&db, &mallory, &odd.id, start, end, NOW_SECS).await);
+            }
+            assert!(unstage_race(), "a refused link reached its charge");
+            assert_eq!(served(&db, &odd, BOB, 1).await, 0);
+            assert_eq!(direct_bytes(&db, DAY).await, 0);
+
+            // Control: with the row's bucket the chunked one, and the key
+            // its own, the link is signed for that bucket and charged
+            let linked = link_at(&db, &bob, &blob.id, 0, MIB - 1, NOW_SECS)
+                .await
+                .unwrap();
+            assert!(linked
+                .url
+                .contains(&format!("/{TEST_BUCKET}/e2ee_chunked/{}?", blob.id)));
+            assert!(!linked.url.contains(OTHER_BUCKET));
+            assert_eq!(
+                charged(&db, &blob, BOB, 1).await,
+                (100 + mib, 100 + mib, 0, mib)
+            );
+
+            db.delete_e2ee_blob(&odd.id).await.unwrap();
+            discard(&blob).await;
+        })
+        .await;
+    }
+
+    /// The block switched on with direct upload only: its signing
+    /// credential is set, the download switch still says `proxied`
+    async fn upload_only_block() -> E2eeAttachmentFeatures {
+        let s3 = config().await.files.s3;
+        let mut block = switched_on();
+        block.upload_transfer = TransferMode::Direct;
+        block.chunked_bucket = TEST_BUCKET.to_string();
+        block.upload_signing_key_id = s3.access_key_id;
+        block.upload_signing_secret = s3.secret_access_key;
+        assert!(block.signing_faults().is_empty());
+        assert!(block.is_enabled(), "{}", block.startup_report());
+        assert_eq!(block.download_transfer, TransferMode::Proxied);
+        block
+    }
+
+    /// Gate 5 (mutation 10): with the block off or invalid, or the download
+    /// switch at `proxied`, the link route answers `FeatureDisabled` before
+    /// any lookup: the same answer for a recipient device, an outsider, a
+    /// session with no device and a blob that does not exist
+    #[tokio::test]
+    async fn link_gated_off_is_feature_disabled_before_lookup() {
+        with_db(true, |db| async move {
+            let _date = override_store_date(Some(NOW_SECS));
+            let bob = sign_in(&db, BOB, &device(1)).await;
+            let mallory = sign_in(&db, MALLORY, &device(1)).await;
+            let web = (bob.0.clone(), session(BOB, "web"));
+            let size = 2 * MIB;
+            let blob = sized_row(&db, size, &[(BOB, 1)]).await;
+            let one_shot = stored_blob(&db, &[(BOB, 1)]).await;
+            let missing = ulid::Ulid::new().to_string();
+
+            for (label, off) in [
+                ("no block", E2eeAttachmentFeatures::default()),
+                ("invalid block", invalid_block()),
+                ("both proxied", switched_on()),
+                ("upload only", upload_only_block().await),
+            ] {
+                let _block = override_block(off);
+
+                stage_marker();
+                for caller in [&bob, &mallory, &web] {
+                    for id in [&blob.id, &one_shot.id, &missing] {
+                        for (start, end) in [(0, MIB - 1), (5, 2)] {
+                            assert_direct_disabled(
+                                link_at(&db, caller, id, start, end, NOW_SECS).await,
+                            );
+                        }
+                    }
+                }
+                assert!(unstage_race(), "{label}: a refused link reached its charge");
+                assert_eq!(charged(&db, &blob, BOB, 1).await, (0, 0, 0, 0), "{label}");
+            }
+
+            // Control: with direct download on, each of them gets the
+            // answer its own lookup gives
+            let _block = override_block(direct_block().await);
+            assert_not_found(link_at(&db, &bob, &missing, 0, MIB - 1, NOW_SECS).await);
+            assert_not_found(link_at(&db, &bob, &one_shot.id, 0, MIB - 1, NOW_SECS).await);
+            assert_not_found(link_at(&db, &mallory, &blob.id, 0, MIB - 1, NOW_SECS).await);
+            assert_not_authenticated(link_at(&db, &web, &blob.id, 0, MIB - 1, NOW_SECS).await);
+            assert_invalid_operation(link_at(&db, &bob, &blob.id, 5, 2, NOW_SECS).await);
+            link_at(&db, &bob, &blob.id, 0, MIB - 1, NOW_SECS)
+                .await
+                .unwrap();
+            let mib = MIB as i64;
+            assert_eq!(charged(&db, &blob, BOB, 1).await, (mib, mib, 0, mib));
+
+            discard(&blob).await;
+            discard(&one_shot).await;
+        })
+        .await;
+    }
+
+    /// The link route is behind the operator's E2EE flag like every blob
+    /// route, before the transfer gate and any lookup
+    #[tokio::test]
+    async fn link_is_behind_the_e2ee_flag() {
+        with_db(false, |db| async move {
+            let _block = override_block(direct_block().await);
+            let _date = override_store_date(Some(NOW_SECS));
+            let bob = sign_in(&db, BOB, &device(1)).await;
+            let web = (bob.0.clone(), session(BOB, "web"));
+            let blob = row_without_object(&db, MISSING_BUCKET, 2 * MIB, &[(BOB, 1)]).await;
+
+            for caller in [&bob, &web] {
+                for id in [blob.id.clone(), ulid::Ulid::new().to_string()] {
+                    let error = link_at(&db, caller, &id, 0, MIB - 1, NOW_SECS)
+                        .await
+                        .unwrap_err();
+                    assert!(
+                        matches!(
+                            &error.error_type,
+                            ErrorType::FeatureDisabled { feature } if feature == "e2ee"
+                        ),
+                        "{error:?}"
+                    );
+                }
+            }
+            assert_eq!(served(&db, &blob, BOB, 1).await, 0);
+        })
+        .await;
+    }
+
+    /// Gate 5 (the DM download half of 2.12): in every state of the block
+    /// the proxied routes do what they did. The GET of a chunked blob is
+    /// served and charged, a one-shot blob is served and released by its
+    /// GET, an ack releases. Only the link route follows the download
+    /// switch.
+    #[tokio::test]
+    async fn flag_off_matrix_unchanged() {
+        with_db(true, |db| async move {
+            let bob = sign_in(&db, BOB, &device(1)).await;
+            let bytes = pseudo_random(2 * MIB as usize, 46);
+            let size = bytes.len() as u64;
+            let mib = MIB as i64;
+
+            for (n, (label, block, links)) in [
+                ("no block", E2eeAttachmentFeatures::default(), false),
+                ("invalid block", invalid_block(), false),
+                ("both proxied", switched_on(), false),
+                ("upload only", upload_only_block().await, false),
+                ("download direct", direct_block().await, true),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                // A day and a clock of its own for each state
+                let day = DAY + n as i32;
+                let now_secs = NOW_SECS + n as i64 * 86_400;
+                let fleet_counted = block.is_enabled();
+                let _block = override_block(block);
+                let _date = override_store_date(Some(now_secs));
+                let blob = chunked_blob(&db, &bytes, &[(BOB, 1)]).await;
+                let one_shot = stored_blob(&db, &[(BOB, 1)]).await;
+
+                // The link route
+                let linked = link_at(&db, &bob, &blob.id, 0, MIB - 1, now_secs).await;
+                if links {
+                    linked.unwrap();
+                    assert_eq!(served(&db, &blob, BOB, 1).await, mib, "{label}");
+                    assert_eq!(direct_bytes(&db, day).await, mib, "{label}");
+                } else {
+                    assert_direct_disabled(linked);
+                    assert_eq!(served(&db, &blob, BOB, 1).await, 0, "{label}");
+                    assert_eq!(direct_bytes(&db, day).await, 0, "{label}");
+                }
+                let linked = if links { mib } else { 0 };
+
+                // The chunked GET: whole, ranged, HEAD and 416, as before
+                let (status, body) = get_at(&db, &bob, &blob.id, None, now_secs).await.unwrap();
+                assert_eq!(status, StatusCode::OK, "{label}");
+                assert!(body == bytes, "{label}");
+                let (status, body) = get_at(&db, &bob, &blob.id, Some("bytes=10-109"), now_secs)
+                    .await
+                    .unwrap();
+                assert_eq!(status, StatusCode::PARTIAL_CONTENT, "{label}");
+                assert!(body[..] == bytes[10..110], "{label}");
+                assert_eq!(
+                    head_at(&db, &bob, &blob.id, None, now_secs).await.unwrap(),
+                    (StatusCode::OK, Some(size.to_string()), None),
+                    "{label}"
+                );
+                let (status, _) = get_at(&db, &bob, &blob.id, Some("bytes=abc"), now_secs)
+                    .await
+                    .unwrap();
+                assert_eq!(status, StatusCode::RANGE_NOT_SATISFIABLE, "{label}");
+                let got = size as i64 + 100;
+                assert_eq!(served(&db, &blob, BOB, 1).await, linked + got, "{label}");
+                assert_eq!(sender_bytes(&db, ALICE, day).await, size as i64, "{label}");
+                assert_eq!(
+                    recipient_bytes(&db, BOB, day).await,
+                    linked + got - size as i64,
+                    "{label}"
+                );
+                // The bytes of the GETs, never those of the link
+                assert_eq!(fleet_bytes(&db, day).await, got, "{label}");
+                assert_eq!(direct_bytes(&db, day).await, linked, "{label}");
+                assert!(fetched_by(&db, &blob).await.is_empty(), "{label}");
+
+                // The one-shot GET serves and releases; it is counted on
+                // the fleet only while the block is on
+                let (status, body) = get_at(&db, &bob, &one_shot.id, None, now_secs)
+                    .await
+                    .unwrap();
+                assert_eq!(status, StatusCode::OK, "{label}");
+                assert_eq!(body, CIPHERTEXT, "{label}");
+                assert_gone(&db, &one_shot).await;
+                let one_shot_counted = if fleet_counted {
+                    CIPHERTEXT.len() as i64
+                } else {
+                    0
+                };
+                assert_eq!(
+                    fleet_bytes(&db, day).await,
+                    got + one_shot_counted,
+                    "{label}"
+                );
+
+                // The ack releases the chunked blob, object and row
+                assert_eq!(
+                    ack(&db, &bob, &blob.id).await.unwrap(),
+                    StatusCode::NO_CONTENT,
+                    "{label}"
+                );
+                assert_gone(&db, &blob).await;
+            }
+        })
+        .await;
+    }
+
+    /// Gate 5: a block that says `direct` without the download signing
+    /// credential is the feature being off. The link route answers
+    /// `FeatureDisabled` before any lookup and the signer is never
+    /// reached.
+    #[tokio::test]
+    async fn direct_without_signing_credentials_is_feature_off() {
+        with_db(true, |db| async move {
+            let _date = override_store_date(Some(NOW_SECS));
+            let bob = sign_in(&db, BOB, &device(1)).await;
+            let web = (bob.0.clone(), session(BOB, "web"));
+            let size = 2 * MIB;
+            let blob = sized_row(&db, size, &[(BOB, 1)]).await;
+            let missing = ulid::Ulid::new().to_string();
+
+            let complete = direct_block().await;
+            for (label, key_id, secret) in [
+                ("neither", false, false),
+                ("no secret", true, false),
+                ("no key id", false, true),
+            ] {
+                let mut block = complete.clone();
+                if !key_id {
+                    block.download_signing_key_id = String::new();
+                }
+                if !secret {
+                    block.download_signing_secret = String::new();
+                }
+                // The shared rules do not know the signing rule; autumn's
+                // reading of the block does
+                assert!(!block.signing_faults().is_empty(), "{label}");
+                assert!(!block.clone().for_autumn().is_enabled(), "{label}");
+                let _block = override_block(block);
+
+                stage_marker();
+                for caller in [&bob, &web] {
+                    for id in [&blob.id, &missing] {
+                        assert_direct_disabled(
+                            link_at(&db, caller, id, 0, MIB - 1, NOW_SECS).await,
+                        );
+                    }
+                }
+                assert!(unstage_race(), "{label}: a refused link reached its charge");
+                assert_eq!(charged(&db, &blob, BOB, 1).await, (0, 0, 0, 0), "{label}");
+            }
+
+            // Control: with both set the same request is signed
+            let _block = override_block(complete);
+            link_at(&db, &bob, &blob.id, 0, MIB - 1, NOW_SECS)
+                .await
+                .unwrap();
+            let mib = MIB as i64;
+            assert_eq!(charged(&db, &blob, BOB, 1).await, (mib, mib, 0, mib));
+
+            discard(&blob).await;
+        })
+        .await;
+    }
+
+    /// Gate 12 (mutation 22): a store clock far from this one, or a store
+    /// answer without a `Date`, is a 500 from the link route before the
+    /// charge. Nothing is charged, counted or signed. (The 30 s edge
+    /// itself is `e2ee_egress`'s `signing_time_refuses_past_thirty_seconds`.)
+    #[tokio::test]
+    async fn link_clock_skew_500_uncharged() {
+        with_db(true, |db| async move {
+            let _block = override_block(direct_block().await);
+            let bob = sign_in(&db, BOB, &device(1)).await;
+            let size = 2 * MIB;
+            let mib = MIB as i64;
+            let blob = sized_row(&db, size, &[(BOB, 1)]).await;
+
+            for store_date in [
+                Some(NOW_SECS + 120),
+                Some(NOW_SECS - 120),
+                Some(NOW_SECS + 86_400),
+                Some(0),
+                // The store sent no `Date`
+                None,
+            ] {
+                let _date = override_store_date(store_date);
+                stage_marker();
+                assert_internal_error(link_at(&db, &bob, &blob.id, 0, MIB - 1, NOW_SECS).await);
+                assert!(
+                    unstage_race(),
+                    "{store_date:?}: the refused link reached its charge"
+                );
+                assert_eq!(
+                    charged(&db, &blob, BOB, 1).await,
+                    (0, 0, 0, 0),
+                    "{store_date:?}"
+                );
+            }
+
+            // Control: a few seconds either way the same request is
+            // charged, and signed at the store's time
+            for (store_date, signed_at, total) in [
+                (NOW_SECS + 10, "20261201T120010Z", mib),
+                (NOW_SECS - 10, "20261201T115950Z", 2 * mib),
+            ] {
+                let _date = override_store_date(Some(store_date));
+                stage_marker();
+                let linked = link_at(&db, &bob, &blob.id, 0, MIB - 1, NOW_SECS)
+                    .await
+                    .unwrap();
+                assert!(!race_pending(), "the hook sits in front of the charge");
+                assert_eq!(link_param(&linked.url, "X-Amz-Date"), Some(signed_at));
+                assert_eq!(charged(&db, &blob, BOB, 1).await, (total, total, 0, total));
+            }
+
+            // Each link is judged by its own answer, not the last good one
+            let _date = override_store_date(Some(NOW_SECS + 120));
+            assert_internal_error(link_at(&db, &bob, &blob.id, MIB, size - 1, NOW_SECS).await);
+            assert_eq!(
+                charged(&db, &blob, BOB, 1).await,
+                (2 * mib, 2 * mib, 0, 2 * mib)
+            );
+
+            discard(&blob).await;
+        })
+        .await;
+    }
+
+    /// 10.1 (mutation 25): the proxied GET notes the store's clock and
+    /// never refuses on it. Under a skew, and under a store answer with no
+    /// `Date`, that makes the link route a 500, the GET is served and
+    /// charged as ever.
+    #[tokio::test]
+    async fn proxied_get_ignores_clock_skew() {
+        with_db(true, |db| async move {
+            let _block = override_block(direct_block().await);
+            let bob = sign_in(&db, BOB, &device(1)).await;
+            let bytes = pseudo_random(2 * MIB as usize, 47);
+            let size = bytes.len() as i64;
+            let blob = chunked_blob(&db, &bytes, &[(BOB, 1)]).await;
+
+            let mut total = 0;
+            for store_date in [
+                Some(NOW_SECS + 3_600),
+                Some(NOW_SECS - 3_600),
+                Some(0),
+                None,
+            ] {
+                let _date = override_store_date(store_date);
+
+                // Control: this clock does refuse a link
+                assert_internal_error(link_at(&db, &bob, &blob.id, 0, MIB - 1, NOW_SECS).await);
+                assert_eq!(served(&db, &blob, BOB, 1).await, total, "{store_date:?}");
+
+                let (status, body) = get_at(&db, &bob, &blob.id, Some("bytes=0-99"), NOW_SECS)
+                    .await
+                    .unwrap();
+                assert_eq!(status, StatusCode::PARTIAL_CONTENT, "{store_date:?}");
+                assert!(body[..] == bytes[..100], "{store_date:?}");
+                total += 100;
+                assert_eq!(served(&db, &blob, BOB, 1).await, total, "{store_date:?}");
+            }
+
+            // The whole blob too, and the bytes were metered
+            let _date = override_store_date(Some(NOW_SECS - 3_600));
+            let (status, body) = get_at(&db, &bob, &blob.id, None, NOW_SECS).await.unwrap();
+            assert_eq!(status, StatusCode::OK);
+            assert!(body == bytes);
+            assert_eq!(served(&db, &blob, BOB, 1).await, total + size);
+            assert_eq!(fleet_bytes(&db, DAY).await, total + size);
+            assert_eq!(direct_bytes(&db, DAY).await, 0);
+
+            discard(&blob).await;
+        })
+        .await;
+    }
+
+    /// 10.1 (mutation 25): the proxied GET opens the object before it
+    /// charges. A store that answers the HEAD and then refuses the open is
+    /// a 500 that charged nothing and never got as far as the charge.
+    #[tokio::test]
+    async fn proxied_get_store_fault_on_open_uncharged() {
+        with_db(true, |db| async move {
+            let bob = sign_in(&db, BOB, &device(1)).await;
+            let bytes = pseudo_random(SIZE, 48);
+
+            for (n, block) in [switched_on(), direct_block().await]
+                .into_iter()
+                .enumerate()
+            {
+                let _block = override_block(block);
+                // A day of its own for each block
+                let day = DAY + n as i32;
+                let now_secs = NOW_SECS + n as i64 * 86_400;
+                let _date = override_store_date(Some(now_secs));
+
+                // The row says twice what the object holds: the store has
+                // the object, and no byte of the second half of the row
+                let mut blob = blob(TEST_BUCKET, &[(BOB, 1)]);
+                blob.size = 2 * SIZE as i64;
+                blob.path = Some(format!("e2ee_chunked/{}", blob.id));
+                blob.chunked = true;
+                put_raw_object(&blob.object_path(), &bytes).await;
+                db.insert_e2ee_blob(&blob).await.unwrap();
+
+                stage_marker();
+                for range in ["bytes=1500-1999", "bytes=1000-1000", "bytes=1000-"] {
+                    assert_internal_error(get_at(&db, &bob, &blob.id, Some(range), now_secs).await);
+                }
+                assert!(
+                    unstage_race(),
+                    "a GET that could not open reached its charge"
+                );
+                assert_eq!(served(&db, &blob, BOB, 1).await, 0);
+                assert_eq!(sender_bytes(&db, ALICE, day).await, 0);
+                assert_eq!(recipient_bytes(&db, BOB, day).await, 0);
+                assert_no_fleet_counter(&db, day).await;
+
+                // Control: a range the store does hold is opened, charged
+                // and metered, through the same hook
+                stage_marker();
+                let (status, body) = get_at(&db, &bob, &blob.id, Some("bytes=0-99"), now_secs)
+                    .await
+                    .unwrap();
+                assert!(!race_pending(), "the hook sits in front of the charge");
+                assert_eq!(status, StatusCode::PARTIAL_CONTENT);
+                assert!(body[..] == bytes[..100]);
+                assert_eq!(served(&db, &blob, BOB, 1).await, 100);
+                assert_eq!(sender_bytes(&db, ALICE, day).await, 100);
+                assert_eq!(fleet_bytes(&db, day).await, 100);
+
+                discard(&blob).await;
+            }
+        })
+        .await;
+    }
+
+    trait NotPrintable {
+        const HAS_DEBUG: bool = false;
+        const HAS_DISPLAY: bool = false;
+    }
+
+    impl<T> NotPrintable for T {}
+
+    /// `Printable::<T>::HAS_DEBUG` is the inherent `true` only when
+    /// `T: Debug`, and `HAS_DISPLAY` only when `T: Display`
+    struct Printable<T>(std::marker::PhantomData<T>);
+
+    impl<T: std::fmt::Debug> Printable<T> {
+        const HAS_DEBUG: bool = true;
+    }
+
+    impl<T: std::fmt::Display> Printable<T> {
+        const HAS_DISPLAY: bool = true;
+    }
+
+    /// What the log holds, shared with the subscriber that writes it
+    #[derive(Clone, Default)]
+    struct LogBuffer(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+
+    impl std::io::Write for LogBuffer {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl LogBuffer {
+        fn text(&self) -> String {
+            String::from_utf8_lossy(&self.0.lock().unwrap()).to_string()
+        }
+    }
+
+    /// Gate 12, this route's half: the link answer cannot be printed, and
+    /// neither a signed link nor a refused one leaves any part of the link
+    /// or of the signing secret in the log or in an error
+    #[tokio::test]
+    async fn no_link_in_logs_or_debug() {
+        use tracing::instrument::WithSubscriber;
+
+        // The answer type has no `Debug` and no `Display`; the probe can
+        // tell
+        let _probes = (
+            Printable::<String>(std::marker::PhantomData),
+            Printable::<BlobLinkResponse>(std::marker::PhantomData),
+        );
+        let printable = [
+            Printable::<String>::HAS_DEBUG,
+            Printable::<String>::HAS_DISPLAY,
+            Printable::<BlobLinkResponse>::HAS_DEBUG,
+            Printable::<BlobLinkResponse>::HAS_DISPLAY,
+        ];
+        assert_eq!(printable, [true, true, false, false]);
+
+        with_db(true, |db| async move {
+            let block = direct_block().await;
+            let secret = block.download_signing_secret.clone();
+            let _block = override_block(block);
+            let bob = sign_in(&db, BOB, &device(1)).await;
+            let size = 2 * MIB;
+            let blob = sized_row(&db, size, &[(BOB, 1)]).await;
+            // A row at a key links are not signed for: its refusal is logged
+            let mut odd = blob.clone();
+            odd.id = ulid::Ulid::new().to_string();
+            db.insert_e2ee_blob(&odd).await.unwrap();
+
+            let log = LogBuffer::default();
+            let writer = log.clone();
+            let subscriber = tracing_subscriber::fmt()
+                .with_writer(move || writer.clone())
+                .with_ansi(false)
+                .with_max_level(tracing::Level::INFO)
+                .finish();
+            let dispatch = tracing::Dispatch::new(subscriber);
+
+            // A link that is signed
+            let linked = {
+                let _date = override_store_date(Some(NOW_SECS));
+                link_at(&db, &bob, &blob.id, 0, MIB - 1, NOW_SECS)
+                    .with_subscriber(dispatch.clone())
+                    .await
+                    .unwrap()
+            };
+            let signature = link_param(&linked.url, "X-Amz-Signature")
+                .expect("a signature")
+                .to_string();
+            let credential = link_param(&linked.url, "X-Amz-Credential")
+                .expect("a credential")
+                .to_string();
+            assert_eq!(format!("{linked:?}"), "Linked(<redacted>)");
+
+            // Links that are refused, each with its own log line
+            let mut errors = Vec::new();
+            {
+                let _date = override_store_date(Some(NOW_SECS + 3_600));
+                let refused = link_at(&db, &bob, &blob.id, 0, MIB - 1, NOW_SECS)
+                    .with_subscriber(dispatch.clone())
+                    .await;
+                errors.push(format!("{:?}", refused.unwrap_err()));
+            }
+            {
+                let _date = override_store_date(None);
+                let refused = link_at(&db, &bob, &blob.id, 0, MIB - 1, NOW_SECS)
+                    .with_subscriber(dispatch.clone())
+                    .await;
+                errors.push(format!("{:?}", refused.unwrap_err()));
+            }
+            {
+                let _date = override_store_date(Some(NOW_SECS));
+                let refused = link_at(&db, &bob, &odd.id, 0, MIB - 1, NOW_SECS)
+                    .with_subscriber(dispatch.clone())
+                    .await;
+                errors.push(format!("{:?}", refused.unwrap_err()));
+                let refused = link_at(&db, &bob, &blob.id, 5, 2, NOW_SECS)
+                    .with_subscriber(dispatch.clone())
+                    .await;
+                errors.push(format!("{:?}", refused.unwrap_err()));
+            }
+
+            // Control: the log was being captured
+            let text = log.text();
+            for line in [
+                "E2EE_LINK_CLOCK_SKEW",
+                "E2EE_LINK_CLOCK_UNKNOWN",
+                "E2EE_LINK_PATH_NOT_CANONICAL",
+            ] {
+                assert!(text.contains(line), "{line} was not logged");
+            }
+
+            let (object, _) = linked.url.split_once('?').expect("a query");
+            for printed in errors.iter().chain([&text]) {
+                for (what, leaked) in [
+                    ("the signature", signature.as_str()),
+                    ("the credential", credential.as_str()),
+                    ("the secret", secret.as_str()),
+                    ("the link", linked.url.as_str()),
+                    ("the object address", object),
+                    ("a signing parameter", "X-Amz-"),
+                ] {
+                    assert!(!printed.contains(leaked), "{what} was printed");
+                }
+            }
+
+            db.delete_e2ee_blob(&odd.id).await.unwrap();
             discard(&blob).await;
         })
         .await;

@@ -25,7 +25,7 @@ use revolt_config::FilesS3;
 use revolt_files::{
     canonical_e2ee_path, head_object_in_s3, list_all_parts_in_s3, list_part_in_s3, normalize_etag,
     sign_e2ee_link, EncryptionKey, FileStorageRepository, LinkOp, LinkRoute, LinkSigner,
-    ListedPart, ListedParts, S3Storage, SignedLink, MAX_LINK_TTL_SECS,
+    ListedPart, ListedParts, S3Storage, SignedLink, MAX_LINK_BYTES, MAX_LINK_TTL_SECS,
 };
 use revolt_result::ErrorType;
 use sha2::{Digest, Sha256};
@@ -518,6 +518,78 @@ fn signer_refuses_bad_arguments() {
 }
 
 #[test]
+fn signer_refuses_oversize_range() {
+    let dm = dm_path();
+    let ranged = |start: u64, end_inclusive: u64| {
+        let op = LinkOp::Get {
+            start,
+            end_inclusive,
+        };
+        sign_e2ee_link(&signer(), BUCKET, LinkRoute::Dm, BLOB, &dm, op, TTL, at())
+    };
+
+    assert_eq!(MAX_LINK_BYTES, 33_554_432);
+
+    // exactly the cap signs, wherever the range starts
+    ranged(0, MAX_LINK_BYTES - 1).expect("a range of the cap from 0");
+    ranged(RANGE_START, RANGE_START + MAX_LINK_BYTES - 1).expect("a range of the cap");
+    ranged(u64::MAX - (MAX_LINK_BYTES - 1), u64::MAX).expect("a range of the cap at the top");
+
+    // one byte more does not
+    assert_refused(ranged(0, MAX_LINK_BYTES), "a range one byte over from 0");
+    assert_refused(
+        ranged(RANGE_START, RANGE_START + MAX_LINK_BYTES),
+        "a range one byte over",
+    );
+    assert_refused(
+        ranged(u64::MAX - MAX_LINK_BYTES, u64::MAX),
+        "a range one byte over at the top",
+    );
+    // a length that does not fit in a u64
+    assert_refused(ranged(0, u64::MAX), "every byte there could be");
+}
+
+#[test]
+fn signer_refuses_oversize_part() {
+    let dm = dm_path();
+    let sized = |size: u64| {
+        let op = LinkOp::Part {
+            upload_id: UPLOAD_ID,
+            part_number: PART_NUMBER,
+            size,
+            md5_b64: MD5_B64,
+            sha256_hex: SHA256_HEX,
+        };
+        sign_e2ee_link(&signer(), BUCKET, LinkRoute::Dm, BLOB, &dm, op, TTL, at())
+    };
+
+    // a full part is never refused
+    assert!(MAX_LINK_BYTES >= revolt_files::CHUNK_SIZE as u64);
+
+    // exactly the cap signs, and for that length
+    let link = sized(MAX_LINK_BYTES).expect("a part of the cap");
+    let (path, pairs) = split(&link, ENDPOINT);
+    let length = MAX_LINK_BYTES.to_string();
+    assert_eq!(
+        signature(&pairs),
+        store_signature(
+            SECRET,
+            REGION,
+            "PUT",
+            &path,
+            &pairs,
+            &part_headers(&length, MD5_B64, SHA256_HEX)
+        )
+    );
+    sized(1).expect("a part of one byte");
+
+    // one byte more does not
+    assert_refused(sized(MAX_LINK_BYTES + 1), "a part one byte over");
+    assert_refused(sized(u64::MAX), "the largest part there could be");
+    assert_refused(sized(0), "an empty part");
+}
+
+#[test]
 fn get_link_signs_range() {
     let link = sign_dm(GET);
     let (path, pairs) = split(&link, ENDPOINT);
@@ -735,7 +807,7 @@ fn part_link_signs_exact_length_md5_and_sha256() {
             SHA256_HEX,
         ),
         part(UPLOAD_ID, PART_NUMBER + 1, PART_SIZE, MD5_B64, SHA256_HEX),
-        part(UPLOAD_ID, PART_NUMBER, PART_SIZE + 1, MD5_B64, SHA256_HEX),
+        part(UPLOAD_ID, PART_NUMBER, PART_SIZE - 1, MD5_B64, SHA256_HEX),
         part(UPLOAD_ID, PART_NUMBER, PART_SIZE, OTHER_MD5_B64, SHA256_HEX),
         part(UPLOAD_ID, PART_NUMBER, PART_SIZE, MD5_B64, OTHER_SHA256_HEX),
     ] {

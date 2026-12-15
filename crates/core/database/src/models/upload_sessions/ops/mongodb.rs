@@ -5,7 +5,10 @@ use mongodb::options::{FindOneAndUpdateOptions, ReturnDocument};
 use revolt_result::Result;
 
 use crate::MongoDb;
-use crate::{UploadPartRecord, UploadSession, UploadSessionState, UPLOAD_PART_INTENT_CAP};
+use crate::{
+    UploadPartRecord, UploadSession, UploadSessionKind, UploadSessionState,
+    UPLOAD_PART_INTENT_CAP,
+};
 
 use super::AbstractUploadSessions;
 
@@ -36,6 +39,13 @@ fn part_record_document(record: &UploadPartRecord) -> Document {
         "etag": &record.etag,
         "sha256": &record.sha256,
     }
+}
+
+/// What `kind` holds on a raw (E2EE) session: present and not the plaintext
+/// kind. A plaintext row stores the string `"Attachment"`, or has no `kind`
+/// if it was written before the field existed.
+fn raw_kind_only() -> Document {
+    doc! { "$exists": true, "$ne": UploadSessionKind::Attachment.as_variant_str() }
 }
 
 /// No claim on the part, or one older than `stale_cutoff`
@@ -149,6 +159,7 @@ impl AbstractUploadSessions for MongoDb {
         let part_field = format!("parts.{part_key}");
         let intent_field = format!("intents.{part_key}");
         let cap = UPLOAD_PART_INTENT_CAP as i32;
+        let intent_kind = raw_kind_only();
 
         let unclaimed = part_unclaimed_or_stale(&part_key, &claim_cutoff);
         let same_intent = intent_absent_or_same(&part_key, md5, sha256);
@@ -168,6 +179,8 @@ impl AbstractUploadSessions for MongoDb {
                 doc! {
                     "_id": id,
                     "state": UploadSessionState::Pending.as_variant_str(),
+                    // A plaintext session never takes an intent
+                    "kind": intent_kind,
                     &part_field: { "$exists": false },
                     "$and": [unclaimed, same_intent, under_cap],
                 },
@@ -198,12 +211,15 @@ impl AbstractUploadSessions for MongoDb {
     ) -> Result<bool> {
         let part_key = UploadSession::part_key(part_number);
         let intent_field = format!("intents.{part_key}");
+        let commit_kind = raw_kind_only();
 
         self.col::<UploadSession>(COL)
             .update_one(
                 doc! {
                     "_id": id,
                     "state": UploadSessionState::Pending.as_variant_str(),
+                    // A plaintext session never takes a commit record
+                    "kind": commit_kind,
                     format!("parts.{part_key}"): { "$exists": false },
                     format!("{intent_field}.md5"): md5,
                     format!("{intent_field}.sha256"): sha256,

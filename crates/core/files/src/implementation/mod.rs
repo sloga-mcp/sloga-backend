@@ -11,7 +11,7 @@ pub use encryption_impl::EncryptionKey;
 pub use keyring::{FileKeyring, COMMITTED_DEFAULT_KEY_FP, LEGACY_KEY_ID};
 pub use media_impl::MediaImpl;
 pub use presign::{
-    canonical_e2ee_path, sign_e2ee_link, LinkOp, LinkRoute, LinkSigner, SignedLink,
+    canonical_e2ee_path, sign_e2ee_link, LinkOp, LinkRoute, LinkSigner, SignedLink, MAX_LINK_BYTES,
     MAX_LINK_TTL_SECS,
 };
 pub use s3_impl::{S3Storage, LIFECYCLE_ABORT_DAYS};
