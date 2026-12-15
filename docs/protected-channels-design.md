@@ -8539,7 +8539,8 @@ Known and accepted in this round, not fixed. Each names what would close it.
   an unfinished multipart upload is neither. The backstop is the store's own stale-upload
   expiry. **DECISION (B4), #367 (closes B2's "B4 decides"): no app-side sweep of unfinished
   multipart uploads.** At start autumn's `ensure_bucket_lifecycle` asks the store for ONE
-  bucket-wide rule (empty prefix, so `e2ee_pc/` too): abort an incomplete multipart upload 3
+  bucket-wide rule per bucket, the default bucket and, when it is another one, the chunked
+  bucket of 7.7.19 (empty prefix, so `e2ee_pc/` too): abort an incomplete multipart upload 3
   days after it began. Only a store that takes the rule has it. MinIO rejects it, which
   autumn logs and treats as success; MinIO's own `stale_uploads_expiry` (72 h) applies
   instead. Cloudflare R2, which is production, rejects it too (7.7.10), and autumn starts
@@ -9044,6 +9045,8 @@ ceiling. It is never the plaintext `max_bytes` that `limits` answers.
   (wave-3 audit).
 - The multipart sweep: under `e2ee_chunked/` and `e2ee_pc/` only, an upload that began more
   than 2 h ago (a constant, never config) and that no session names is aborted (7.7.13).
+  Since slice 3b it lists both prefixes in the default bucket and, when it is another one,
+  in the chunked bucket (7.7.19).
 - The access pass (arm (a2) of `prune_protected_blobs`): a chunked reservation whose uploader
   fails steps 3 to 5 (`chunked_uploader_keeps_access`) is released `Aborted`, charged, since
   slice 3 on the second tick that sees the loss (7.7.18). A read error keeps the row.
@@ -9368,8 +9371,9 @@ keeps the row for the next sweep.
    row, so a store that refuses every delete ends it until the next tick. A fully fetched row
    whose object delete failed at the last ack is taken here too.
 3. **Backstop.** Every blob, chunked or not, 30 days after upload.
-4. **Orphan objects.** One listing of `e2ee_chunked/` in the default bucket, and no other
-   prefix. An object is deleted only when all of this holds:
+4. **Orphan objects.** One listing of `e2ee_chunked/` per swept bucket (the default bucket
+   and, when it is another one, the chunked bucket, 7.7.19), and no other prefix. An object
+   is deleted only when all of this holds:
    - its key is under `e2ee_chunked/`;
    - the store gives it a `LastModified`, and that is more than 24 h before the sweep;
    - no upload session is stored at that path, in any state;
@@ -9394,9 +9398,9 @@ keeps the row for the next sweep.
   deletes every `e2ee_chunked/` object older than 24 h that the CONNECTED database does not
   know. Both halves follow:
   - No crond with another database (dev, staging, build box) may run against the production
-    bucket. It would delete live files.
+    bucket, default or chunked. It would delete live files.
   - No other environment's autumn may write `e2ee_chunked/` objects into the production
-    bucket. The production crond would delete them.
+    bucket, default or chunked. The production crond would delete them.
 - Passes 1 to 3 read stored fields only, never the config block. Pass 4 reads one value of it,
   the chunked bucket's name, through the `chunked_bucket()` helper, whatever the switches and
   the block's faults say (7.7.19). The sweep runs with the feature off, so
@@ -9467,10 +9471,10 @@ and indexes. No document is written or changed, and there is no backfill.
 | chunked DM `GET`, chunked channel fetch | metered, with the limits of a valid block or the defaults; such rows exist only if the flag was once on |
 | `POST /e2ee/{id}/ack` | answers; the 404 for every blob that is not chunked |
 | `/e2ee/upload/*`, `/protected/{c}/uploads*` | 404 as in slice 2; both aborts still answer (m7) and count the self-abort, which can only hit sessions created while the flag was on |
-| crond | the sweeps above, on stored fields only |
+| crond | the sweeps above, on stored fields; pass 4 and the multipart sweep also read `chunked_bucket` to pick their buckets (no block: the default bucket only) |
 
 **New with the block absent**, on a system that never had the flag on. This is the whole
-list:
+list for slice 3; slice 3b adds the list in 7.7.19:
 
 - Crond, hourly: one `ListObjectsV2` of `e2ee_chunked/`, and the delete of any object there
   older than 24 h that the connected database does not own.
@@ -9589,8 +9593,12 @@ config `E2eeAttachmentFeatures`; database `models/upload_sessions/`, `models/e2e
   The fault names the key, never a value. Crond never applies the rule: it holds no signing
   credential, reads the same block, and keeps sweeping. With both switches at `proxied`, empty
   credentials are valid.
-- The rule sees an EMPTY credential only. A wrong one is not detected by autumn: the store
-  refuses its links with a 403 and the client falls back (below).
+- **The rule sees an EMPTY credential only. A wrong but non-empty signing credential is not
+  detected at startup.** The first real link of each direction after the credentials are
+  set is the only check: the store refuses it with a 403. Until then a mistyped download
+  secret costs a client up to three charges for its first range (a link, the 403 at the
+  store, a second link, then the proxied GET). It fails closed: a bad link serves no byte,
+  and the counters over-count only.
 - Secrets print as `<redacted>` and key ids as `<set>` or `<empty>`.
 - `GET /e2ee/upload/limits` gains `transfer: { download, upload }`, each `proxied` or
   `direct`, for both kinds: the block's values while it is on as autumn reads it, else both
@@ -9797,6 +9805,14 @@ uploads get them too. The rest of 7.7.17 is unchanged.
   A listing that fails for one bucket is logged and counted, and the other is still listed.
   Crond reads the bucket through the plain helper, whatever the switches and the block's
   faults say. Arm (c) and the reaper use each row's stored bucket, as before.
+- **The startup lifecycle call runs for the chunked bucket too**, when it is another bucket,
+  with the tolerance it has for the default one (7.7.13): a store that refuses it is logged
+  at WARN and autumn starts. **Deploy caveat:** a store that accepts the call REPLACES the
+  bucket's lifecycle rules with that single rule, abort an incomplete multipart upload 3
+  days after it began. That undercuts the store's own 7-day multipart expiry, which
+  `store_multipart_expiry_hours = 168` assumes, and a session can live 144 h. So the main
+  store credential must stay object-scoped, with no right to write lifecycle configuration,
+  on both buckets.
 - The one-database-per-bucket rule of 7.7.18 holds for the chunked bucket as for the default
   one.
 
@@ -9850,6 +9866,30 @@ lifetime, a link signed on a clock that runs behind is dead on arrival.
 | `upload_transfer = "direct"` | part links answer | open | the same |
 | A switch `direct`, its signing credential empty | as the first row | as the first row | autumn: feature off, as an invalid block; crond: unchanged |
 
+**New with the block absent, or with the block on and both switches `proxied`.** This is
+the whole list for this slice. No migration and no index.
+
+- The six POST routes resolve. Block absent: the download links answer `FeatureDisabled`,
+  the part links and the commits the kind's 404, all before any lookup. Block on, both
+  switches `proxied`: every link route answers `FeatureDisabled` before any lookup, and the
+  commits are open. GET, PUT and DELETE on those paths answer 405.
+- Three rate bucket names: `e2ee_link`, `upload_part_link`, `upload_part_commit`.
+- `GET /e2ee/upload/limits` gains `transfer`, both `proxied`.
+- Every new upload-session row, of every kind, stores an empty `intents` map. The status
+  answers of both E2EE kinds gain `intents`.
+- The chunked DM GET and the channel fetch read a HeadObject answer where they asked only
+  whether the object exists, and note the store clock in memory. Order, charges and answers
+  are unchanged.
+- Block on: a raw-kind part PUT also computes the body's MD5, and a claim or a record that
+  is refused is answered by the recorded-part rule (the same SHA-256 200, another 409, an
+  aborted session the 404).
+- Block on: a raw-kind complete adds one part listing and one HEAD.
+- Autumn logs one more line at start: `e2ee_attachments: transfer in effect:
+  download=proxied, upload=proxied`. Its lifecycle call still names the default bucket only.
+- Crond: the listing-failure lines of both sweeps (`E2EE_CHUNKED_ORPHAN_LIST_FAILED`,
+  `E2EE_MULTIPART_LIST_FAILED`) gain `bucket=<name>`. Both sweeps list the default bucket
+  once, as before.
+
 **Deploy order, floors and rollback.** None of it is done or approved here.
 
 - **Order.** Crond first, then autumn, from this slice's build, WITH NO NEW KEY SET. Only when
@@ -9859,10 +9899,11 @@ lifetime, a link signed on a clock that runs behind is dead on arrival.
   gate, `download_transfer = "direct"`; after a watch period, `upload_transfer = "direct"`.
 - **New floor, from the first time either switch is set to `direct`: no autumn replica and no
   crond below this slice**, until the switch is back at `proxied` AND every upload session
-  created before the flip back has been reaped (`expires_at` plus the grace, at most 144 h).
-  The steward records the first flip. Why: an older autumn has no commit route, ignores
-  intents on its part PUT and completes without the listing compare and the size check; an
-  older crond does not sweep the chunked bucket.
+  created before the flip back has been reaped (`expires_at` plus the grace: at most 145 h
+  at the defaults, the developer tier's 144 h session and the 1 h grace, then the reaper's
+  next hourly tick). The steward records the first flip. Why: an older autumn has no commit
+  route, ignores intents on its part PUT and completes without the listing compare and the
+  size check; an older crond does not sweep the chunked bucket.
 - **Rollback of the feature is the switch and a restart of autumn, never a downgrade.** Links
   already issued die within the lifetime. Sessions go on through the proxied PUT, and commit
   stays open for parts already sent.
@@ -9873,10 +9914,14 @@ lifetime, a link signed on a clock that runs behind is dead on arrival.
   routes still serve stored rows from their stored bucket, but nothing sweeps that bucket's
   orphans and abandoned multipart uploads.
 - The floors of 7.7.15, 7.7.17 and 7.7.18 still hold.
-- **Owed before a switch can be set to `direct`:** the chunked bucket and the two signing
-  credentials (owner, at the store); the existing store credential extended to the chunked
-  bucket; the alert on the store's read operations; one run of the R2-only part link tests;
-  a read of the production MongoDB version (the intent update uses `$expr` with
+- **Must be true before `chunked_bucket` is set, whatever the switches say:** the bucket
+  exists; autumn's existing store credential reaches it; crond's store credential can list
+  it. Create writes to the `chunked_bucket()` bucket as soon as the key is set. With the key
+  set, the block on and the credential not widened, every chunked create answers 500 while
+  both switches are still `proxied`.
+- **Owed before a switch can be set to `direct`:** the two signing credentials (owner, at
+  the store); the alert on the store's read operations; one run of the R2-only part link
+  tests; a read of the production MongoDB version (the intent update uses `$expr` with
   `$objectToArray`).
 
 **What the client engine must do (slices 4 and 5; not built).** Fail closed on every line:
