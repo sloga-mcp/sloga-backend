@@ -313,9 +313,7 @@ mod test {
         ) -> (Status, Option<(String, String)>) {
             let response = TestHarness::with_session(
                 session.clone(),
-                harness
-                    .client
-                    .post(format!("/channels/{channel}/invites")),
+                harness.client.post(format!("/channels/{channel}/invites")),
             )
             .await;
             let status = response.status();
