@@ -1,6 +1,6 @@
 use revolt_database::{util::reference::Reference, Channel, Database, Invite};
 use revolt_models::v0;
-use revolt_result::Result;
+use revolt_result::{create_error, Result};
 use rocket::{serde::json::Json, State};
 
 use crate::util::guest;
@@ -18,8 +18,19 @@ pub async fn fetch(db: &State<Database>, target: Reference<'_>) -> Result<Json<v
             let channel = db.fetch_channel(&channel).await?;
             let user = db.fetch_user(&creator).await?;
 
+            // An invite is made on a text channel or a forum (a thread's
+            // goes to its parent), and the id of a discoverable server
+            // answers for its first channel, which can be a forum. Any other
+            // kind is a row no route writes: not found, never a panic.
             match channel {
                 Channel::TextChannel {
+                    id,
+                    server,
+                    name,
+                    description,
+                    ..
+                }
+                | Channel::Forum {
                     id,
                     server,
                     name,
@@ -50,7 +61,7 @@ pub async fn fetch(db: &State<Database>, target: Reference<'_>) -> Result<Json<v
                         guests_allowed,
                     }
                 }
-                _ => unreachable!(),
+                _ => return Err(create_error!(NotFound)),
             }
         }
         Invite::Group {
@@ -73,7 +84,7 @@ pub async fn fetch(db: &State<Database>, target: Reference<'_>) -> Result<Json<v
                     user_name: user.username,
                     user_avatar: user.avatar.map(|f| f.into()),
                 },
-                _ => unreachable!(),
+                _ => return Err(create_error!(NotFound)),
             }
         }
     }))
@@ -262,6 +273,230 @@ mod test {
             }
             _ => unreachable!(),
         };
+    }
+
+    mod forum_and_thread {
+        //! Invites made on a forum or a thread (cactusstreaming, 2026-12-06:
+        //! both were refused with `InvalidOperation`), and the preview of a
+        //! server invite whose channel is a forum (a panic before).
+        use revolt_database::{Channel, PartialServer, Server, Session, User};
+        use revolt_models::v0::{
+            DataCreateServerChannel, DataCreateThread, Invite, InviteResponse,
+            LegacyServerChannelType,
+        };
+        use rocket::http::Status;
+
+        use crate::util::test::{rt, TestHarness};
+
+        async fn new_forum(harness: &TestHarness, server: &Server) -> Channel {
+            Channel::create_server_channel(
+                &harness.db,
+                &mut server.clone(),
+                DataCreateServerChannel {
+                    channel_type: LegacyServerChannelType::Forum,
+                    name: "help forum".to_string(),
+                    description: Some("ask here".to_string()),
+                    ..Default::default()
+                },
+                true,
+            )
+            .await
+            .expect("a forum")
+        }
+
+        /// `POST /channels/<channel>/invites`: the status, and the channel
+        /// the invite points to when one was made
+        async fn create(
+            harness: &TestHarness,
+            session: &Session,
+            channel: &str,
+        ) -> (Status, Option<(String, String)>) {
+            let response = TestHarness::with_session(
+                session.clone(),
+                harness
+                    .client
+                    .post(format!("/channels/{channel}/invites")),
+            )
+            .await;
+            let status = response.status();
+            if status != Status::Ok {
+                return (status, None);
+            }
+
+            match response.into_json::<Invite>().await.expect("`Invite`") {
+                Invite::Server { code, channel, .. } => (status, Some((code, channel))),
+                Invite::Group { .. } => panic!("a group invite for a server channel"),
+            }
+        }
+
+        /// `GET /invites/<target>`: the status, and the channel id and name
+        /// a server invite preview shows
+        async fn preview(
+            harness: &TestHarness,
+            target: &str,
+        ) -> (Status, Option<(String, String, Option<String>)>) {
+            let response = harness
+                .client
+                .get(format!("/invites/{target}"))
+                .dispatch()
+                .await;
+            let status = response.status();
+            if status != Status::Ok {
+                return (status, None);
+            }
+
+            match response
+                .into_json::<InviteResponse>()
+                .await
+                .expect("`InviteResponse`")
+            {
+                InviteResponse::Server {
+                    channel_id,
+                    channel_name,
+                    channel_description,
+                    ..
+                } => (
+                    status,
+                    Some((channel_id, channel_name, channel_description)),
+                ),
+                InviteResponse::Group { .. } => panic!("a group preview for a server invite"),
+            }
+        }
+
+        async fn owner_with_server(harness: &TestHarness) -> (Session, User, Server) {
+            let (_, session, user) = harness.new_user().await;
+            let (server, _) = harness.new_server(&user).await;
+            (session, user, server)
+        }
+
+        #[test]
+        fn forum_invites_to_itself() {
+            rt().block_on(forum_invites_to_itself_case())
+        }
+
+        async fn forum_invites_to_itself_case() {
+            let harness = TestHarness::new().await;
+            let (session, _, server) = owner_with_server(&harness).await;
+            let forum = new_forum(&harness, &server).await;
+
+            let (status, made) = create(&harness, &session, forum.id()).await;
+            assert_eq!(status, Status::Ok, "an invite on a forum");
+            let (code, channel) = made.expect("an invite");
+            assert_eq!(channel, forum.id());
+
+            assert_eq!(
+                preview(&harness, &code).await,
+                (
+                    Status::Ok,
+                    Some((
+                        forum.id().to_string(),
+                        "help forum".to_string(),
+                        Some("ask here".to_string())
+                    ))
+                )
+            );
+        }
+
+        #[test]
+        fn thread_invites_to_its_text_channel() {
+            rt().block_on(thread_invites_to_its_text_channel_case())
+        }
+
+        async fn thread_invites_to_its_text_channel_case() {
+            let harness = TestHarness::new().await;
+            let (session, user, server) = owner_with_server(&harness).await;
+            let parent = harness.new_channel(&server).await;
+            let thread = Channel::create_thread(
+                &harness.db,
+                &parent,
+                &user,
+                None,
+                DataCreateThread {
+                    name: "a thread".to_string(),
+                    auto_archive_minutes: None,
+                },
+            )
+            .await
+            .expect("a thread");
+
+            let (status, made) = create(&harness, &session, thread.id()).await;
+            assert_eq!(status, Status::Ok, "an invite on a thread");
+            let (code, channel) = made.expect("an invite");
+            assert_eq!(channel, parent.id(), "the thread's parent");
+
+            let (status, shown) = preview(&harness, &code).await;
+            assert_eq!(status, Status::Ok);
+            assert_eq!(shown.expect("a preview").0, parent.id());
+        }
+
+        #[test]
+        fn forum_post_invites_to_its_forum() {
+            rt().block_on(forum_post_invites_to_its_forum_case())
+        }
+
+        async fn forum_post_invites_to_its_forum_case() {
+            let harness = TestHarness::new().await;
+            let (session, user, server) = owner_with_server(&harness).await;
+            let forum = new_forum(&harness, &server).await;
+            let post = Channel::create_forum_post(
+                &harness.db,
+                &forum,
+                &user,
+                "a post".to_string(),
+                vec![],
+                None,
+            )
+            .await
+            .expect("a forum post");
+
+            let (status, made) = create(&harness, &session, post.id()).await;
+            assert_eq!(status, Status::Ok, "an invite on a forum post");
+            let (code, channel) = made.expect("an invite");
+            assert_eq!(channel, forum.id(), "the post's forum");
+
+            let (status, shown) = preview(&harness, &code).await;
+            assert_eq!(status, Status::Ok);
+            assert_eq!(shown.expect("a preview").0, forum.id());
+        }
+
+        #[test]
+        fn discoverable_server_led_by_a_forum_previews() {
+            rt().block_on(discoverable_server_led_by_a_forum_previews_case())
+        }
+
+        /// The id of a discoverable server answers as an invite to its first
+        /// channel; with a forum first that preview panicked
+        async fn discoverable_server_led_by_a_forum_previews_case() {
+            let harness = TestHarness::new().await;
+            let (_, _, server) = owner_with_server(&harness).await;
+            let forum = new_forum(&harness, &server).await;
+
+            let mut channels = vec![forum.id().to_string()];
+            channels.extend(
+                server
+                    .channels
+                    .iter()
+                    .filter(|id| id.as_str() != forum.id())
+                    .cloned(),
+            );
+            harness
+                .db
+                .update_server(
+                    &server.id,
+                    &PartialServer {
+                        discoverable: Some(true),
+                        channels: Some(channels),
+                        ..Default::default()
+                    },
+                    vec![],
+                )
+                .await
+                .expect("the server row");
+
+            let (status, shown) = preview(&harness, &server.id).await;
+            assert_eq!(status, Status::Ok, "the discoverable server's preview");
+            assert_eq!(shown.expect("a preview").0, forum.id());
+        }
     }
 
     mod guests_allowed {

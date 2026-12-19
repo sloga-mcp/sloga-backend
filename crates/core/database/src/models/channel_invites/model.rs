@@ -63,25 +63,49 @@ impl Invite {
         channel: &Channel,
     ) -> Result<Invite> {
         let code = nanoid::nanoid!(8, &ALPHABET);
-        let invite = match &channel {
+        let invite = Invite::for_channel(code, &creator.id, channel)?;
+
+        db.insert_invite(&invite).await?;
+        Ok(invite)
+    }
+
+    /// The invite `channel` takes, with `code`, from `creator`. Writes
+    /// nothing.
+    ///
+    /// A group, a text channel (voice ones included) and a forum get an
+    /// invite to themselves. A thread gets an invite to its parent channel:
+    /// the permission to invite is the parent's, the parent outlives the
+    /// thread, and the invite preview, which anyone can read, never names a
+    /// thread. Saved Notes and direct messages take no invite.
+    fn for_channel(code: String, creator: &str, channel: &Channel) -> Result<Invite> {
+        match channel {
             Channel::Group { id, .. } => Ok(Invite::Group {
                 code,
-                creator: creator.id.clone(),
+                creator: creator.to_string(),
                 channel: id.clone(),
             }),
-            Channel::TextChannel { id, server, .. } => {
+            Channel::TextChannel { id, server, .. } | Channel::Forum { id, server, .. } => {
                 Ok(Invite::Server {
                     code,
-                    creator: creator.id.clone(),
+                    creator: creator.to_string(),
                     server: server.clone(),
                     channel: id.clone(),
                 })
             }
-            _ => Err(create_error!(InvalidOperation)),
-        }?;
-
-        db.insert_invite(&invite).await?;
-        Ok(invite)
+            Channel::Thread {
+                server,
+                parent_channel,
+                ..
+            } => Ok(Invite::Server {
+                code,
+                creator: creator.to_string(),
+                server: server.clone(),
+                channel: parent_channel.clone(),
+            }),
+            Channel::SavedMessages { .. } | Channel::DirectMessage { .. } => {
+                Err(create_error!(InvalidOperation))
+            }
+        }
     }
 
     /// Resolve an invite by its ID or by a public server ID
@@ -102,5 +126,105 @@ impl Invite {
         }
 
         Err(create_error!(NotFound))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    //! Which channel an invite made on each kind of channel points to.
+    use serde_json::json;
+
+    use super::Invite;
+    use crate::Channel;
+
+    /// A channel as its stored row reads, with only the required fields
+    fn channel(row: serde_json::Value) -> Channel {
+        serde_json::from_value(row).expect("a channel row")
+    }
+
+    fn invite_for(row: serde_json::Value) -> revolt_result::Result<Invite> {
+        Invite::for_channel("CODE".to_string(), "creator", &channel(row))
+    }
+
+    fn server_invite(server: &str, channel: &str) -> Invite {
+        Invite::Server {
+            code: "CODE".to_string(),
+            server: server.to_string(),
+            creator: "creator".to_string(),
+            channel: channel.to_string(),
+        }
+    }
+
+    fn assert_invalid_operation(result: revolt_result::Result<Invite>) {
+        let error = result.expect_err("no invite");
+        assert!(
+            matches!(error.error_type, revolt_result::ErrorType::InvalidOperation),
+            "expected InvalidOperation, got {error:?}"
+        );
+    }
+
+    #[test]
+    fn text_channel_invites_to_itself() {
+        let invite = invite_for(json!({
+            "channel_type": "TextChannel", "_id": "text", "server": "srv", "name": "general",
+        }));
+        assert_eq!(invite.expect("an invite"), server_invite("srv", "text"));
+    }
+
+    #[test]
+    fn voice_channel_invites_to_itself() {
+        let invite = invite_for(json!({
+            "channel_type": "TextChannel", "_id": "voice", "server": "srv", "name": "Voice",
+            "voice": {},
+        }));
+        assert_eq!(invite.expect("an invite"), server_invite("srv", "voice"));
+    }
+
+    #[test]
+    fn forum_invites_to_itself() {
+        let invite = invite_for(json!({
+            "channel_type": "Forum", "_id": "forum", "server": "srv", "name": "help",
+        }));
+        assert_eq!(invite.expect("an invite"), server_invite("srv", "forum"));
+    }
+
+    #[test]
+    fn thread_invites_to_its_parent() {
+        let invite = invite_for(json!({
+            "channel_type": "Thread", "_id": "thread", "server": "srv",
+            "parent_channel": "parent", "name": "a thread", "creator": "someone",
+        }));
+        assert_eq!(invite.expect("an invite"), server_invite("srv", "parent"));
+    }
+
+    #[test]
+    fn group_invites_to_itself() {
+        let invite = invite_for(json!({
+            "channel_type": "Group", "_id": "group", "name": "friends", "owner": "owner",
+            "recipients": ["owner"],
+        }));
+        assert_eq!(
+            invite.expect("an invite"),
+            Invite::Group {
+                code: "CODE".to_string(),
+                creator: "creator".to_string(),
+                channel: "group".to_string(),
+            }
+        );
+    }
+
+    #[test]
+    fn saved_messages_take_no_invite() {
+        assert_invalid_operation(invite_for(json!({
+            "channel_type": "SavedMessages", "_id": "notes", "user": "me",
+        })));
+    }
+
+    #[test]
+    fn direct_messages_take_no_invite() {
+        assert_invalid_operation(invite_for(json!({
+            "channel_type": "DirectMessage", "_id": "dm", "active": true,
+            "recipients": ["a", "b"],
+        })));
     }
 }

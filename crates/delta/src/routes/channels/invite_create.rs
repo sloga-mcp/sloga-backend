@@ -12,7 +12,8 @@ use rocket::{serde::json::Json, State};
 ///
 /// Creates an invite to this channel.
 ///
-/// Channel must be a `TextChannel`.
+/// Channel must be a group, a server text channel or a forum. An invite
+/// asked for on a thread points to the thread's parent channel.
 #[openapi(tag = "Channel Invites")]
 #[post("/<target>/invites")]
 pub async fn create_invite(
