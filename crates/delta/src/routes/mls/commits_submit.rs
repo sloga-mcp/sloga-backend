@@ -4,11 +4,11 @@ use iso8601_timestamp::{Duration, Timestamp};
 use revolt_database::{
     events::client::EventV1, is_valid_device_id, mls_text_enforced_device_cap,
     mls_text_rejoin_window_seconds, retain_member_pending_device_removals,
-    seat_list_history_visible, Channel, ChannelEntitlement, Database, E2EEContentType,
-    E2EEEnvelope, MlsAddedProtocol, MlsCommit, MlsCommitOutcome, MlsEnvelopeRejoinIntent, MlsGroup,
-    MlsJoinIntent, MlsMemberDevice, SeatList, SeatListBody, Session, User, E2EE_PROTOCOL_VERSION,
-    MAX_MLS_GROUP_MEMBERS, MAX_MLS_TEXT_GROUP_MEMBERS, MIN_TEXT_PROTOCOL_V2,
-    PROTECTED_SCOPE_TEXT_GROUP,
+    seat_list_history_visible, util::protected_access::barred_privileged, Channel,
+    ChannelEntitlement, Database, E2EEContentType, E2EEEnvelope, MlsAddedProtocol, MlsCommit,
+    MlsCommitOutcome, MlsEnvelopeRejoinIntent, MlsGroup, MlsJoinIntent, MlsMemberDevice, SeatList,
+    SeatListBody, Server, Session, User, E2EE_PROTOCOL_VERSION, MAX_MLS_GROUP_MEMBERS,
+    MAX_MLS_TEXT_GROUP_MEMBERS, MIN_TEXT_PROTOCOL_V2, PROTECTED_SCOPE_TEXT_GROUP,
 };
 use revolt_models::v0;
 use revolt_result::{create_error, ErrorType, Result};
@@ -504,8 +504,19 @@ async fn submit_text_commit(
     .await?;
 
     if !added.is_empty() {
+        // The staff-owner rule reads the server (its owner and creator
+        // flag): one read for the whole commit, never one per target. A
+        // missing server leaves every target unseated.
+        let server = match channel.server() {
+            Some(server_id) => match db.fetch_server(server_id).await {
+                Ok(server) => Some(server),
+                Err(error) if matches!(error.error_type, ErrorType::NotFound) => None,
+                Err(error) => return Err(error),
+            },
+            None => None,
+        };
         for target in &added {
-            check_add_target(db, &channel, target).await?;
+            check_add_target(db, &channel, server.as_ref(), target).await?;
         }
 
         let roster: Vec<&MlsMemberDevice> = group
@@ -950,12 +961,16 @@ async fn check_removals(
 
 /// One ADDED device (design §6.1 "Commit with `added`", decision 7 (W2)): a
 /// registered E2EE device (else `FailedValidation`) of a user who is not a
-/// bot or staff, is a member of the channel's server, can view the channel
-/// and holds an active seat (else `NotSeated`). The Call path's friend/DM
-/// eligibility does not apply, and blocked pairs are not checked.
+/// bot or staff (the server's owner in a server it created excepted,
+/// `barred_privileged`, S1 amendment 2026-11), is a member of the
+/// channel's server, can view the channel and holds an active seat (else
+/// `NotSeated`). The Call path's friend/DM eligibility does not apply, and
+/// blocked pairs are not checked. `server` is the channel's server, read
+/// once by the caller (`None`: not found).
 async fn check_add_target(
     db: &Database,
     channel: &Channel,
+    server: Option<&Server>,
     target: &MlsMemberDevice,
 ) -> Result<()> {
     if db
@@ -973,7 +988,10 @@ async fn check_add_target(
         }
         Err(error) => return Err(error),
     };
-    if user.bot.is_some() || user.privileged {
+    let Some(server) = server else {
+        return Err(create_error!(NotSeated));
+    };
+    if user.bot.is_some() || barred_privileged(&user, server) {
         return Err(create_error!(NotSeated));
     }
 
@@ -2688,6 +2706,79 @@ mod tests {
             )
             .await,
             "a seated member",
+        );
+    }
+
+    /// Staff owner (S1 amendment 2026-11): the privileged owner's second
+    /// device is Added in a server it created, and is `NotSeated` while the
+    /// creator flag is cleared (an owner change). Controls: the old
+    /// `privileged` rule (the creator Add is refused); the flag read as
+    /// `!= Some(false)` (the cleared Add wins).
+    #[test]
+    fn a_privileged_owners_device_is_added_only_in_a_server_it_created() {
+        crate::util::test::rt()
+            .block_on(a_privileged_owners_device_is_added_only_in_a_server_it_created_case())
+    }
+
+    async fn a_privileged_owners_device_is_added_only_in_a_server_it_created_case() {
+        let setup = setup(0).await;
+        let db = setup.db();
+        let server_id = setup.protected.server.id.clone();
+        assert_eq!(
+            db.fetch_server(&server_id)
+                .await
+                .expect("the server")
+                .owner_is_creator,
+            Some(true),
+            "harness servers come from Server::create"
+        );
+        db.update_user(
+            &setup.owner.user.id,
+            &PartialUser {
+                privileged: Some(true),
+                ..Default::default()
+            },
+            vec![],
+        )
+        .await
+        .expect("make the owner staff");
+
+        let second_session = setup
+            .owner_account
+            .create_session(db, String::new())
+            .await
+            .expect("a second session");
+        let second = setup
+            .harness
+            .new_e2ee_device(&setup.owner.user, &second_session.id, 0x50)
+            .await;
+        let second = device_of(&setup.owner.user, &second.device_id);
+
+        async fn set_flag(db: &Database, server_id: &str, flag: bool) {
+            db.update_server(
+                server_id,
+                &revolt_database::PartialServer {
+                    owner_is_creator: Some(flag),
+                    ..Default::default()
+                },
+                vec![],
+            )
+            .await
+            .expect("the creator flag");
+        }
+        set_flag(db, &server_id, false).await;
+        let error = refusal(
+            commit_next(&setup, &setup.owner, vec![second.clone()], vec![]).await,
+            "staff owner, flag cleared",
+        );
+        assert_not_seated(&error, "staff owner, flag cleared");
+        assert_route_refusal(&error, "staff owner, flag cleared");
+
+        // No route sets it back; the test does, to show the creator case
+        set_flag(db, &server_id, true).await;
+        assert_won(
+            commit_next(&setup, &setup.owner, vec![second], vec![]).await,
+            "a staff creator owner's second device",
         );
     }
 

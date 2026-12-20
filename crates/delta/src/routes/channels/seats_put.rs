@@ -61,8 +61,9 @@ pub async fn put_seats(
     let reason = reason.validated()?;
 
     // 4.3 steps 1 to 3, 3b, 4c, 5, 6 and 8; the signer is always seated
-    // (4.1), so a privileged (staff) owner is refused at step 5 with
-    // `InvalidOperation`
+    // (4.1), so a privileged (staff) owner of a server it did not create is
+    // refused at step 5 with `InvalidOperation` (`barred_privileged`, S1
+    // amendment 2026-11 "staff owner")
     let validated = validate_seat_list_put(db, &channel, &server, &user, &session, &data).await?;
 
     // Decisions 4 and 5 (W2): with the growth flag off the driver still
@@ -1815,7 +1816,19 @@ mod test {
         .await;
         assert_error(&answer, "InvalidOperation", "unprotected channel");
 
-        // A privileged (staff) owner, last: it changes the owner
+        // A privileged (staff) owner of a server it did not create, last:
+        // it changes the owner (S1 amendment 2026-11: the creator flag is
+        // cleared as an owner change does; a creator is the next test)
+        db.update_server(
+            world.channel.server().expect("a server channel"),
+            &revolt_database::PartialServer {
+                owner_is_creator: Some(false),
+                ..Default::default()
+            },
+            vec![],
+        )
+        .await
+        .expect("clear the creator flag");
         db.update_user(
             &world.owner.id,
             &PartialUser {
@@ -1843,6 +1856,49 @@ mod test {
 
         assert_eq!(world.stored().await.version, 1);
         assert!(!world.is_seated(&world.newcomer).await);
+    }
+
+    /// S1 amendment 2026-11 ("staff owner"): a privileged owner of a server
+    /// it created PUTs its next list like any owner, and the newcomer is
+    /// seated. Control: the old `privileged` rule at step 5
+    /// (InvalidOperation, version stays 1).
+    #[test]
+    fn a_privileged_creator_owner_puts_its_list() {
+        crate::util::test::rt().block_on(Box::pin(a_privileged_creator_owner_puts_its_list_case()))
+    }
+
+    async fn a_privileged_creator_owner_puts_its_list_case() {
+        let world = Box::pin(world()).await;
+        let db = &world.harness.db;
+        assert_eq!(
+            db.fetch_server(world.channel.server().expect("a server channel"))
+                .await
+                .expect("the server")
+                .owner_is_creator,
+            Some(true),
+            "harness servers come from Server::create"
+        );
+        db.update_user(
+            &world.owner.id,
+            &PartialUser {
+                privileged: Some(true),
+                ..Default::default()
+            },
+            vec![],
+        )
+        .await
+        .expect("make the owner staff");
+
+        let answer = put(
+            &world.harness,
+            &world.owner_session,
+            world.channel.id(),
+            &world.growth(),
+        )
+        .await;
+        assert_eq!(answer.0, Status::Ok, "{:?}", answer);
+        assert_eq!(world.stored().await.version, 2);
+        assert!(world.is_seated(&world.newcomer).await);
     }
 
     /// Design 4.3 step 4: two different version + 1 lists PUT at once:

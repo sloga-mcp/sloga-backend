@@ -1,8 +1,11 @@
 use iso8601_timestamp::Timestamp;
 use revolt_database::{
-    events::client::EventV1, seat_list_channel_server, util::reference::Reference, AuditLogAction,
-    AuditLogChange, AuditLogDraft, AuditLogEntry, AuditValue, Channel, Database, Poll,
-    ScheduledMessage, SeatListBody, SeatListPreHistory, Session, SoftResSheet, User,
+    events::client::EventV1,
+    seat_list_channel_server,
+    util::{protected_access::barred_privileged, reference::Reference},
+    AuditLogAction, AuditLogChange, AuditLogDraft, AuditLogEntry, AuditValue, Channel,
+    ChannelEntitlementSource, Database, Poll, ScheduledMessage, SeatListBody, SeatListPreHistory,
+    Session, SoftResSheet, User,
 };
 use revolt_models::v0;
 use revolt_result::{create_error, Error, ErrorType, Result};
@@ -19,7 +22,8 @@ use crate::util::softres::publish_sheet_update;
 ///
 /// Protect a server text channel with its genesis seat list
 /// (protected-channels design 7.2). Only the server owner may protect a
-/// channel, and never a privileged (staff) owner.
+/// channel, and a privileged (staff) owner only in a server it created
+/// (2.3, S1 amendment 2026-11 "staff owner").
 ///
 /// S4 (7.2 "S4"): a v2 genesis may carry a history boundary B, so a channel
 /// with messages can be protected; `wipe_history`, when present, must agree
@@ -68,11 +72,26 @@ pub async fn protect_channel(
     // inside its transaction; a request it does not answer `unchanged`
     // meets every protect rule there.
     if !validated.retry {
-        // 2.3 (W0-fix): a privileged account can never be seated, so it can
-        // never own a protected channel. A hard check on the caller (the
-        // owner, by now), not the permission calculus, which grants
-        // privileged accounts everything first.
-        if user.privileged {
+        // 2.3 (W0-fix, S1 amendment 2026-11 "staff owner"): a privileged
+        // account is seated, and so may own a protected channel, only as
+        // the owner of a server it created. A hard check on the caller (the
+        // owner, by now) with the same rule as step 5's seat check, not the
+        // permission calculus, which grants privileged accounts everything
+        // first.
+        if barred_privileged(&user, &server) {
+            return Err(create_error!(InvalidOperation));
+        }
+        // D5 (O3): a staff owner protects on Sloga's own grant only. An
+        // entitlement members fund (a crowdfunded launch from before the
+        // owner was staff) would move their held pledges into a staff-owned
+        // server when the protect lands (`on_protect_landed`); refused, so
+        // the goal runs out and the pledges go back.
+        if user.privileged
+            && db
+                .fetch_channel_entitlement(channel.id())
+                .await?
+                .is_some_and(|row| !matches!(row.source, ChannelEntitlementSource::AdminGrant))
+        {
             return Err(create_error!(InvalidOperation));
         }
         require_protected_growth().await?;
@@ -1181,7 +1200,39 @@ mod test {
             .await;
     }
 
-    /// MUST CLOSE 5, 2.3 (W0-fix): a privileged owner cannot protect
+    /// Set the server's `owner_is_creator` as an owner change would (false)
+    /// or as `Server::create` does (true); no route ever sets it back
+    async fn set_creator(harness: &TestHarness, server_id: &str, flag: bool) {
+        harness
+            .db
+            .update_server(
+                server_id,
+                &revolt_database::PartialServer {
+                    owner_is_creator: Some(flag),
+                    ..Default::default()
+                },
+                vec![],
+            )
+            .await
+            .expect("the creator flag");
+    }
+
+    async fn server_of(harness: &TestHarness, channel_id: &str) -> String {
+        harness
+            .db
+            .fetch_channel(channel_id)
+            .await
+            .expect("the channel")
+            .server()
+            .expect("a server channel")
+            .to_string()
+    }
+
+    /// MUST CLOSE 5, 2.3 (W0-fix, S1 amendment 2026-11 "staff owner"): a
+    /// privileged owner of a server it did NOT create (an owner change
+    /// cleared the creator flag) cannot protect. Controls: the route check
+    /// and step 5's check both dropped (it lands); the flag read as
+    /// `!= Some(false)`.
     #[test]
     fn a_privileged_owner_is_refused() {
         crate::util::test::rt().block_on(Box::pin(a_privileged_owner_is_refused_case()))
@@ -1191,6 +1242,12 @@ mod test {
         let setup = setup().await;
         let channel_id = setup.channel_id();
         make_privileged(&setup.harness, &setup.owner).await;
+        set_creator(
+            &setup.harness,
+            &server_of(&setup.harness, &channel_id).await,
+            false,
+        )
+        .await;
 
         let answer = protect(
             &setup.harness,
@@ -1210,9 +1267,52 @@ mod test {
         );
     }
 
+    /// S1 amendment 2026-11 ("staff owner", owner option 1): a privileged
+    /// owner of a server it created protects like any owner, and is seated.
+    /// Control: the old `user.privileged` refusal (InvalidOperation).
+    #[test]
+    fn a_privileged_owner_of_a_server_they_created_protects() {
+        crate::util::test::rt().block_on(Box::pin(a_privileged_creator_protects_case()))
+    }
+
+    async fn a_privileged_creator_protects_case() {
+        let setup = setup().await;
+        let channel_id = setup.channel_id();
+        let server_id = server_of(&setup.harness, &channel_id).await;
+        assert_eq!(
+            setup
+                .harness
+                .db
+                .fetch_server(&server_id)
+                .await
+                .expect("the server")
+                .owner_is_creator,
+            Some(true),
+            "harness servers come from Server::create"
+        );
+        make_privileged(&setup.harness, &setup.owner).await;
+
+        let answer = protect(
+            &setup.harness,
+            &setup.owner_session,
+            &channel_id,
+            &setup.genesis(),
+        )
+        .await;
+        assert_protected_answer(&setup.harness, &answer, &channel_id).await;
+        assert!(setup
+            .harness
+            .db
+            .fetch_channel_seats(&channel_id)
+            .await
+            .expect("seats")
+            .iter()
+            .any(|seat| seat.user_id == setup.owner.id && seat.is_active()));
+    }
+
     /// #128 orders N3 BEFORE the staff-owner refusal: an owner who protected,
-    /// then became privileged, still gets the stored success for the same
-    /// bytes, and nothing is written
+    /// then became privileged in a server it did not create, still gets the
+    /// stored success for the same bytes, and nothing is written
     #[test]
     fn a_privileged_owners_identical_retry_is_the_stored_success() {
         crate::util::test::rt().block_on(Box::pin(a_privileged_owners_retry_case()))
@@ -1225,6 +1325,12 @@ mod test {
         setup.harness.protect_with_db(&setup.channel, &data).await;
         let before = written(&setup.harness, &channel_id).await;
         make_privileged(&setup.harness, &setup.owner).await;
+        set_creator(
+            &setup.harness,
+            &server_of(&setup.harness, &channel_id).await,
+            false,
+        )
+        .await;
 
         let answer = protect(&setup.harness, &setup.owner_session, &channel_id, &data).await;
         assert_protected_answer(&setup.harness, &answer, &channel_id).await;
@@ -2216,6 +2322,59 @@ mod test {
         .await;
         assert_protected_answer(&setup.harness, &answer, &channel_id).await;
         assert_captured(&setup.harness, &channel_id, &goal, &pledge).await;
+    }
+
+    /// D5 (O3): the creator of a server who launched a crowdfunded goal and
+    /// was made staff after cannot protect onto it: the members' held
+    /// pledges never move into a staff-owned server (InvalidOperation,
+    /// nothing written, the tank stays Launching and the pledge Held).
+    /// Control: drop the entitlement-source refusal in the route (the
+    /// protect lands and captures, as `protect_captures_the_launch_pledges`).
+    #[test]
+    fn a_staff_owner_cannot_protect_onto_member_pledges() {
+        crate::util::test::rt().block_on(Box::pin(a_staff_owner_member_pledges_case()))
+    }
+
+    async fn a_staff_owner_member_pledges_case() {
+        let (setup, goal, pledge) = crowdfunded_setup().await;
+        let channel_id = setup.channel_id();
+        make_privileged(&setup.harness, &setup.owner).await;
+
+        let answer = protect(
+            &setup.harness,
+            &setup.owner_session,
+            &channel_id,
+            &setup.genesis(),
+        )
+        .await;
+        assert_refused(
+            &answer,
+            Status::BadRequest,
+            json!({ "type": "InvalidOperation" }),
+        );
+        assert_eq!(
+            written(&setup.harness, &channel_id).await,
+            Written::nothing()
+        );
+        let db = &setup.harness.db;
+        let tank = db
+            .fetch_prot_tank_by_channel(&channel_id)
+            .await
+            .expect("read the tank")
+            .expect("the tank");
+        assert_eq!(tank.stage, v0::ProtTankStage::Launching);
+        let goal = db
+            .fetch_prot_goal(&goal)
+            .await
+            .expect("read the goal")
+            .expect("the goal");
+        assert_ne!(goal.state, v0::ProtGoalState::Launched);
+        let pledge = db
+            .fetch_prot_pledge(&pledge)
+            .await
+            .expect("read the pledge")
+            .expect("the pledge");
+        assert_eq!(pledge.state, v0::ProtPledgeState::Held, "{:?}", pledge);
     }
 
     /// S5b 6.7 on N3: a protect that landed without its answer (through the

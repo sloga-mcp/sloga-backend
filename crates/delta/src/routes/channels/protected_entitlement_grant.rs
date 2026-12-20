@@ -1,7 +1,9 @@
 use iso8601_timestamp::Timestamp;
 use revolt_database::{
-    seat_list_channel_server, util::reference::Reference, ChannelEntitlement,
-    ChannelEntitlementSource, ChannelEntitlementState, Database, User,
+    seat_list_channel_server,
+    util::{protected_access::barred_privileged, reference::Reference},
+    ChannelEntitlement, ChannelEntitlementSource, ChannelEntitlementState, Database, User,
+    ValidatedTicket,
 };
 use revolt_models::v0;
 use revolt_result::{create_error, Result};
@@ -15,12 +17,14 @@ use crate::routes::mls::require_protected_growth;
 /// # Grant Channel Entitlement
 ///
 /// Grant (or update) the entitlement that lets a server channel be
-/// protected. Requires a privileged account.
+/// protected. Requires a privileged account, and a validated MFA ticket
+/// unless the caller owns the channel's server and created it.
 #[openapi(tag = "E2EE")]
 #[put("/<target>/protected_entitlement", data = "<data>")]
 pub async fn grant_entitlement(
     db: &State<Database>,
     user: User,
+    validated_ticket: Option<ValidatedTicket>,
     target: Reference<'_>,
     data: Json<v0::DataGrantChannelEntitlement>,
 ) -> Result<Json<v0::ChannelEntitlement>> {
@@ -49,8 +53,26 @@ pub async fn grant_entitlement(
         return Err(create_error!(InvalidOperation));
     };
 
+    // S1 amendment 2026-11 ("staff owner", O2): the in-app one-click grant
+    // is a staff account's grant into a server it owns AND created, the
+    // only servers where it can then protect and be seated
+    // (`barred_privileged`), and needs no ticket. Every other grant (into
+    // another owner's server, or a server the staff owner did not create)
+    // is staff support work through the API and needs a validated MFA
+    // ticket of the caller's own account, refused before anything is
+    // written, so no free row is left behind for a protect that would be
+    // refused anyway.
+    let server = db.fetch_server(server_id).await?;
+    if barred_privileged(&user, &server) && validated_ticket.is_none() {
+        return Err(create_error!(InvalidCredentials));
+    }
+
     // An existing row keeps its id, server, source, state and `created_at`
-    // and takes the new caps and `granted_by`. The driver re-checks the
+    // and takes the new caps and `granted_by`: a Grace, Frozen or Deleted
+    // row is not revived, so a client reads `state` from this answer
+    // before it signs anything. A `Prot` or `Crowdfund` row is refused
+    // with `InvalidOperation` inside the driver and left as it is (D4).
+    // The driver re-checks the
     // `1..=100` range (`FailedValidation`) and refuses a `slot_cap` below
     // the seats in use (`SeatCapReached`) under the same lock or
     // transaction as the write, so a racing seat claim cannot slip between
@@ -205,24 +227,223 @@ mod test {
         .expect("a forum")
     }
 
+    /// PUT as `session`, with a fresh validated MFA ticket of the
+    /// session's own account (a grant outside a server the caller created
+    /// needs one, S1 amendment 2026-11)
     async fn grant(
         harness: &TestHarness,
         session: &Session,
         channel_id: &str,
         body: Value,
     ) -> (Status, Value) {
-        let response = TestHarness::with_session(
-            session.clone(),
-            harness
-                .client
-                .put(format!("/channels/{channel_id}/protected_entitlement"))
-                .header(ContentType::JSON)
-                .body(body.to_string()),
-        )
-        .await;
+        let ticket = revolt_database::MFATicket::new(session.user_id.clone(), true);
+        ticket.save(&harness.db).await.expect("`MFATicket`");
+        grant_with(harness, session, channel_id, body, Some(&ticket.token)).await
+    }
+
+    async fn grant_with(
+        harness: &TestHarness,
+        session: &Session,
+        channel_id: &str,
+        body: Value,
+        ticket: Option<&str>,
+    ) -> (Status, Value) {
+        let mut request = harness
+            .client
+            .put(format!("/channels/{channel_id}/protected_entitlement"))
+            .header(ContentType::JSON)
+            .body(body.to_string());
+        if let Some(ticket) = ticket {
+            request = request.header(rocket::http::Header::new(
+                "x-mfa-ticket",
+                ticket.to_string(),
+            ));
+        }
+        let response = TestHarness::with_session(session.clone(), request).await;
         let status = response.status();
         let body = response.into_json::<Value>().await.expect("a JSON body");
         (status, body)
+    }
+
+    async fn set_creator(harness: &TestHarness, server_id: &str, flag: bool) {
+        harness
+            .db
+            .update_server(
+                server_id,
+                &revolt_database::PartialServer {
+                    owner_is_creator: Some(flag),
+                    ..Default::default()
+                },
+                vec![],
+            )
+            .await
+            .expect("the creator flag");
+    }
+
+    /// S1 amendment 2026-11 (O2, audit M3): only a staff owner of a server
+    /// it created grants without an MFA ticket. Staff granting into another
+    /// owner's server, and a staff owner of a server it did not create, get
+    /// 401 `InvalidCredentials` and nothing is written. Controls: the
+    /// ticket rule dropped (every ticketless arm lands); the rule keyed on
+    /// ownership alone (the not-creator owner lands).
+    #[test]
+    fn only_a_creator_owner_grants_without_a_ticket() {
+        crate::util::test::rt()
+            .block_on(Box::pin(only_a_creator_owner_grants_without_a_ticket_case()))
+    }
+
+    async fn only_a_creator_owner_grants_without_a_ticket_case() {
+        let world = Box::pin(world()).await;
+        let harness = &world.harness;
+
+        let answer = grant_with(
+            harness,
+            &world.staff.session,
+            world.channel.id(),
+            json!({ "slot_cap": 100 }),
+            None,
+        )
+        .await;
+        assert_refused(
+            &answer,
+            Status::Unauthorized,
+            "InvalidCredentials",
+            "another owner's server, no ticket",
+        );
+        assert!(stored(harness, world.channel.id()).await.is_none());
+
+        let (_, staff_session, staff) = harness.new_user().await;
+        let staff = make_staff(harness, &staff).await;
+        let (server, channel) = harness.new_protectable_channel(&staff).await;
+        assert_eq!(server.owner_is_creator, Some(true));
+
+        set_creator(harness, &server.id, false).await;
+        let answer = grant_with(
+            harness,
+            &staff_session,
+            channel.id(),
+            json!({ "slot_cap": 100 }),
+            None,
+        )
+        .await;
+        assert_refused(
+            &answer,
+            Status::Unauthorized,
+            "InvalidCredentials",
+            "a staff owner of a server it did not create, no ticket",
+        );
+        assert!(stored(harness, channel.id()).await.is_none());
+
+        set_creator(harness, &server.id, true).await;
+        let answer = grant_with(
+            harness,
+            &staff_session,
+            channel.id(),
+            json!({ "slot_cap": 100 }),
+            None,
+        )
+        .await;
+        assert_eq!(answer.0, Status::Ok, "{:?}", answer);
+        assert_eq!(answer.1["source"], "AdminGrant");
+        assert_eq!(answer.1["state"], "Active");
+        assert_eq!(answer.1["slot_cap"], 100);
+        assert_eq!(answer.1["granted_by"], staff.id);
+        assert_eq!(answer.1, stored_json(harness, channel.id()).await);
+    }
+
+    /// D4: a grant over a `Prot` or `Crowdfund` row is `InvalidOperation`
+    /// and the row is left as it is (the drivers enforce it; this pins the
+    /// route's answer). Control: the driver's source check dropped (the
+    /// grant overwrites the caps).
+    #[test]
+    fn a_grant_over_a_paid_entitlement_is_refused() {
+        crate::util::test::rt()
+            .block_on(Box::pin(a_grant_over_a_paid_entitlement_is_refused_case()))
+    }
+
+    async fn a_grant_over_a_paid_entitlement_is_refused_case() {
+        let world = Box::pin(world()).await;
+        let harness = &world.harness;
+        for source in [
+            revolt_database::ChannelEntitlementSource::Prot,
+            revolt_database::ChannelEntitlementSource::Crowdfund,
+        ] {
+            let channel = harness.new_channel(&world.server).await;
+            let now = iso8601_timestamp::Timestamp::now_utc();
+            harness
+                .db
+                .upsert_channel_entitlement(
+                    &ChannelEntitlement {
+                        id: ulid::Ulid::new().to_string(),
+                        channel_id: channel.id().to_string(),
+                        server_id: world.server.id.clone(),
+                        source,
+                        slot_cap: 5,
+                        device_cap: None,
+                        state: revolt_database::ChannelEntitlementState::Active,
+                        granted_by: "sys:tank".to_string(),
+                        created_at: now,
+                    },
+                    now,
+                )
+                .await
+                .expect("a paid entitlement");
+            let before = stored_json(harness, channel.id()).await;
+
+            let answer = grant(
+                harness,
+                &world.staff.session,
+                channel.id(),
+                json!({ "slot_cap": 100 }),
+            )
+            .await;
+            assert_refused(&answer, Status::BadRequest, "InvalidOperation", "paid row");
+            assert_eq!(stored_json(harness, channel.id()).await, before);
+        }
+    }
+
+    /// Audit M2: a re-grant keeps an existing row's state, so a Frozen row
+    /// stays Frozen with the new caps, and the client must read `state`
+    /// from the answer before it signs. Control: the driver reviving the
+    /// row (`state: Active`).
+    #[test]
+    fn a_regrant_keeps_the_rows_state() {
+        crate::util::test::rt().block_on(Box::pin(a_regrant_keeps_the_rows_state_case()))
+    }
+
+    async fn a_regrant_keeps_the_rows_state_case() {
+        let world = Box::pin(world()).await;
+        let harness = &world.harness;
+        let now = iso8601_timestamp::Timestamp::now_utc();
+        harness
+            .db
+            .upsert_channel_entitlement(
+                &ChannelEntitlement {
+                    id: ulid::Ulid::new().to_string(),
+                    channel_id: world.channel.id().to_string(),
+                    server_id: world.server.id.clone(),
+                    source: revolt_database::ChannelEntitlementSource::AdminGrant,
+                    slot_cap: 5,
+                    device_cap: None,
+                    state: revolt_database::ChannelEntitlementState::Frozen,
+                    granted_by: "admin".to_string(),
+                    created_at: now,
+                },
+                now,
+            )
+            .await
+            .expect("a frozen grant");
+
+        let answer = grant(
+            harness,
+            &world.staff.session,
+            world.channel.id(),
+            json!({ "slot_cap": 100 }),
+        )
+        .await;
+        assert_eq!(answer.0, Status::Ok, "{:?}", answer);
+        assert_eq!(answer.1["state"], "Frozen");
+        assert_eq!(answer.1["slot_cap"], 100);
     }
 
     async fn stored(harness: &TestHarness, channel_id: &str) -> Option<ChannelEntitlement> {

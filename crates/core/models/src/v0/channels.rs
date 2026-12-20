@@ -1177,6 +1177,15 @@ auto_derived!(
             serde(default, skip_serializing_if = "Vec::is_empty")
         )]
         pub revoked_owner_devices: Vec<String>,
+        /// Owner caller only (S1 amendment 2026-11 "staff owner"): where the
+        /// channel's entitlement came from, so the owner's client can tell a
+        /// free (`AdminGrant`) channel from a paid one; absent for everyone
+        /// else and without an entitlement
+        #[cfg_attr(
+            feature = "serde",
+            serde(default, skip_serializing_if = "Option::is_none")
+        )]
+        pub entitlement_source: Option<ChannelEntitlementSource>,
     }
 
     /// File storage of a protected channel, in bytes

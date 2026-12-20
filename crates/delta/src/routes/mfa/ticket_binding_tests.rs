@@ -67,6 +67,10 @@ const TICKET_ROUTES: &[(&str, &str)] = &[
     ("admin/takedown_holds.rs", "foreign_ticket_takedown_holds"),
     ("admin/takedown_remove.rs", "foreign_ticket_takedown_remove"),
     ("admin/takedown_review.rs", "foreign_ticket_takedown_review"),
+    (
+        "channels/protected_entitlement_grant.rs",
+        "foreign_ticket_protected_entitlement_grant",
+    ),
     ("e2ee/delete_backup.rs", "foreign_ticket_delete_backup"),
     ("e2ee/dm_marks.rs", "foreign_ticket_clear_dm_mark"),
     ("e2ee/get_backup.rs", "foreign_ticket_get_backup"),
@@ -957,6 +961,62 @@ async fn foreign_ticket_server_edit_case() {
     );
     pair.assert_unchanged("server_edit", &before).await;
     pair.assert_ticket_kept("server_edit").await;
+}
+
+#[test]
+fn foreign_ticket_protected_entitlement_grant() {
+    rt().block_on(foreign_ticket_protected_entitlement_grant_case())
+}
+
+/// PUT /channels/:id/protected_entitlement would grant a free entitlement
+/// into another owner's server as the victim (staff). Outside a server the
+/// caller created the route takes `Option<ValidatedTicket>`; with none it
+/// is InvalidCredentials (401). The victim is promoted and the body is
+/// valid, so the refusal can only come from the binding.
+async fn foreign_ticket_protected_entitlement_grant_case() {
+    let mut pair = pair().await;
+    pair.victim_user
+        .update(
+            &pair.harness.db,
+            PartialUser {
+                privileged: Some(true),
+                ..Default::default()
+            },
+            vec![],
+        )
+        .await
+        .expect("promote the victim");
+    let (_, channel) = pair
+        .harness
+        .new_protectable_channel(&pair.attacker_user)
+        .await;
+    let before = victim_state(&pair).await;
+
+    let status = pair
+        .forged(
+            pair.harness
+                .client
+                .put(format!("/channels/{}/protected_entitlement", channel.id()))
+                .header(ContentType::JSON)
+                .body(json!({ "slot_cap": 100 }).to_string()),
+        )
+        .dispatch()
+        .await
+        .status();
+
+    assert_eq!(status, Status::Unauthorized, "protected_entitlement_grant");
+    assert!(
+        pair.harness
+            .db
+            .fetch_channel_entitlement(channel.id())
+            .await
+            .expect("entitlement read")
+            .is_none(),
+        "protected_entitlement_grant: the forged grant was written"
+    );
+    pair.assert_unchanged("protected_entitlement_grant", &before)
+        .await;
+    pair.assert_ticket_kept("protected_entitlement_grant").await;
 }
 
 #[test]

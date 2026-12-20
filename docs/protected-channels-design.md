@@ -132,6 +132,31 @@ question of 7.7.10 (OD-R5-1). Text it changes is marked "Phase 4 slice 2"; the a
 7.7.1, 7.7.3, 7.7.5, 7.7.9, 7.7.10, 7.7.13, 7.7.14 and 7.7.16. `[features.e2ee_attachments]`
 ships with `enabled = false`.
 
+**S1 amendment 2026-11 (staff owner), built 2026-12.** By the owner's decisions O1 to O5, a
+privileged (staff) account may own a protected channel, but only in a server it CREATED.
+`Server` gains `owner_is_creator: Option<bool>` (serde default, no migration): `Some(true)`
+at `Server::create`, `Some(false)` on any change of owner, never set back; `None` (servers
+older than this change) counts as not the creator, so it fails closed. One helper,
+`protected_access::barred_privileged(user, server)` = `user.privileged` and NOT (`user` is
+the owner and `owner_is_creator == Some(true)`), replaces the plain `privileged` check in:
+4.3 step 5, predicate C (`seat_holder_lacks_access`, so S3 blob access and the reconcilers
+follow), the MLS Add target and KeyPackage claim (6), protect, the history wipe and the
+admin grant's ticket rule (7.2). Other staff stay barred everywhere. The admin grant needs a
+validated MFA ticket unless the caller passes that same test (7.2). `GET .../seats` gives
+the owner `entitlement_source` (7.2). Staff-owned servers run no Prot tank (D5; the
+payments engine). Welcome to Sloga becomes eligible only by a one-time, owner-conditional
+write of `owner_is_creator: true` by the merge steward on the owner's go. Text it changes is
+marked "Staff owner".
+
+**Rule for every future owner writer (Staff owner).** Any code that changes `Server.owner`
+(today only `server_edit.rs`; later S2b transfer and S2-D23 succession) MUST set
+`owner_is_creator = Some(false)` in the same write. S2b MUST refuse a privileged recipient
+of a server that has a protected channel (S2-D25), and S2-D23 succession keeps "never staff".
+S9 (D7, recorded, not built): a staff owner removing a member of its own channel acts as
+owner (the 14-day cooldown applies; the staff "free the seat at once" path refuses the actor's
+own server); a staff owner recuses on reports from its own server, so reporter identity never
+reaches the server owner; a staff account may not set or clear a legal hold on a server it owns.
+
 How to read it:
 
 - **MUST / MUST NOT / SHOULD** are normative.
@@ -980,6 +1005,10 @@ Type name `ChannelSeat`.
   protect route refuses a privileged owner (`InvalidOperation`). The live leg therefore needs a
   NON-privileged account as the server owner; the privileged account is only the one that
   grants the entitlement.
+  **Staff owner (S1 amendment 2026-11):** "staff" above now means `barred_privileged`: a
+  privileged account that owns the server AND created it (`owner_is_creator == Some(true)`)
+  is seated, signs and protects like any owner. Every other privileged account is still
+  refused `InvalidOperation`.
 
 **S2 additions (S2-W0, #201, #205; plan S2-D10, S2-D21).** `ChannelSeat` gains two optional
 fields (serde default, omitted when `None`; no data migration):
@@ -5903,7 +5932,8 @@ intent.
 `protected_access::seat_holder_lacks_access(user, member, channel, server)` (NEW
 `crates/core/database/src/util/protected_access.rs`): true for a non-member, a missing user,
 a bot, a privileged (staff) account, or no ViewChannel. Suspended or disabled accounts are
-NOT in it (R17). `GET .../seats` computes `seated_without_access` from it, so the owner UI
+NOT in it (R17). **Staff owner:** "privileged" here is `barred_privileged(user, server)`, so a
+staff account that created and still owns the server does not lack access. `GET .../seats` computes `seated_without_access` from it, so the owner UI
 and the reconciler agree on every holder except the list signer user, whom the reconciler
 keeps (below, #222). Because the predicate counts bots and staff, a bot or staff holder is
 flagged too, which S1's ViewChannel-only flag never did (6.4).
@@ -6486,6 +6516,11 @@ Request `DataGrantChannelEntitlement { slot_cap: u32 (1..=100), device_cap: Opti
 Response `ChannelEntitlement` (v0). Caller `privileged` (`NotPrivileged`); channel is a server
 `TextChannel`; growth gate. Upsert: an existing entitlement's caps are updated; lowering
 `slot_cap` below the seats in use is `SeatCapReached { max }`. Logs an `AUDIT` line.
+**Staff owner:** a caller who is `barred_privileged` for the channel's server (anyone but its
+staff creator-owner) must send a validated MFA ticket (`x-mfa-ticket`), else
+`InvalidCredentials`; the creator-owner grants its own channels without one. The answer's
+`state` and `source` are what the client checks before it protects (`Active`, `AdminGrant`).
+`GET .../seats` adds `entitlement_source` to the owner's view only.
 
 **Protect.** `PUT /channels/:channel_id/protect`. Request
 `DataProtectChannel { seat_list: DataSeatList }`. Response: the v0 `Channel` with
@@ -6496,7 +6531,10 @@ with no `voice` and not an announcement channel (else `InvalidOperation`); chann
 messages, `last_message_id == None` (**DECISION (W0)**: protecting a channel with history is
 S4; else `InvalidOperation`); already protected is `InvalidOperation` (except the
 byte-identical retry below); a privileged (staff)
-owner is `InvalidOperation` (2.3, **DECISION (W0-fix)**). The seat list is the
+owner is `InvalidOperation` (2.3, **DECISION (W0-fix)**) unless it created the server
+(Staff owner, `barred_privileged`); a staff creator-owner whose channel holds an entitlement
+other than `AdminGrant` (members' money, e.g. a crowdfunded launch from before the owner was
+staff) is `InvalidOperation` too, so no pledge is captured into a staff-owned server (D5). The seat list is the
 genesis list (`version: 1`), validated per 4.3, stored, seats claimed, all atomically with
 setting the flag.
 **Added in W2 (DECISION (W2), #143 and #151),** all inside the protect transaction: the
@@ -7011,6 +7049,8 @@ messages, roll, poll and softres, and the read paths of 7.5.
   `ChannelProtected` (no new variant, no field); the client knows the context is a transfer
   and shows "Ownership can't be transferred while this server has protected channels."
   Deleting the protected channels first lifts the refusal. Succession is S2.
+  **Staff owner:** a changed `owner` also writes `owner_is_creator = Some(false)` in the same
+  update; every future owner writer MUST do the same (see the Staff owner rule at the top).
   **DECISION (W2), #144:** `server_edit` refuses a CHANGED `owner` with `ChannelProtected`
   while any channel of the server is protected. It checks each of the server's channel ids
   and tolerates a dangling id (a missing channel is not protected). Its race with protect

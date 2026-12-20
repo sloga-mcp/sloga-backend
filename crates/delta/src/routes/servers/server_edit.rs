@@ -351,6 +351,16 @@ pub async fn edit(
             return Err(create_error!(GuestNotAllowed));
         }
 
+        // S1 amendment 2026-11 ("staff owner"): a different owner is never
+        // the server's creator, so the creator flag is cleared for good in
+        // this same write (a privileged new owner stays barred from
+        // protected channels here). A write of the current owner changes
+        // nothing and keeps it. `None` in a partial is a no-op and a
+        // `FieldsServer` remove would reach members, so it is `Some(false)`.
+        if owner != server.owner {
+            partial.owner_is_creator = Some(false);
+            server.owner_is_creator = Some(false);
+        }
         server.owner = owner;
         partial.owner = Some(server.owner.clone());
     }
@@ -1719,6 +1729,146 @@ mod test {
         );
     }
 
+    async fn creator_flag(harness: &TestHarness, server_id: &str) -> Option<bool> {
+        harness
+            .db
+            .fetch_server(server_id)
+            .await
+            .expect("the server")
+            .owner_is_creator
+    }
+
+    /// S1 amendment 2026-11 ("staff owner"): a server starts with
+    /// `owner_is_creator: Some(true)`, and every change to a different
+    /// owner stores `Some(false)` in the same write, whoever makes it: the
+    /// owner handing over, a staff takeover, or staff naming another staff
+    /// account. A write of the current owner keeps it. Controls: the clear
+    /// dropped (the handover arm keeps `Some(true)`); the clear made
+    /// unconditional (the same-owner arm loses it).
+    #[test]
+    fn every_change_of_owner_clears_the_creator_flag() {
+        crate::util::test::rt().block_on(every_change_of_owner_clears_the_creator_flag_case())
+    }
+
+    async fn every_change_of_owner_clears_the_creator_flag_case() {
+        let harness = TestHarness::new().await;
+        let (owner_account, owner_session, owner) = harness.new_user().await;
+        let (staff_a_account, staff_a_session, mut staff_a) = harness.new_user().await;
+        let (_, _, mut staff_b) = harness.new_user().await;
+        for staff in [&mut staff_a, &mut staff_b] {
+            staff
+                .update(
+                    &harness.db,
+                    PartialUser {
+                        privileged: Some(true),
+                        ..Default::default()
+                    },
+                    vec![],
+                )
+                .await
+                .expect("staff");
+        }
+
+        // The owner names itself: nothing changes, the flag stays
+        let (server, _) = harness.new_server(&owner).await;
+        Member::create(&harness.db, &server, &owner, None)
+            .await
+            .expect("`Member`");
+        assert_eq!(server.owner_is_creator, Some(true), "Server::create");
+        assert_eq!(creator_flag(&harness, &server.id).await, Some(true));
+        let ticket = mfa_ticket(&harness, &owner_account.id).await;
+        let (status, body) = edit_with_headers(
+            &harness,
+            &server.id,
+            &owner_session,
+            json!({ "owner": owner.id }),
+            None,
+            Some(ticket.as_str()),
+        )
+        .await;
+        assert_eq!(status, Status::Ok, "{body}");
+        assert_eq!(
+            creator_flag(&harness, &server.id).await,
+            Some(true),
+            "same owner"
+        );
+
+        // The owner hands the server to a staff member
+        Member::create(&harness.db, &server, &staff_a, None)
+            .await
+            .expect("`Member`");
+        let ticket = mfa_ticket(&harness, &owner_account.id).await;
+        let (status, body) = edit_with_headers(
+            &harness,
+            &server.id,
+            &owner_session,
+            json!({ "owner": staff_a.id }),
+            None,
+            Some(ticket.as_str()),
+        )
+        .await;
+        assert_eq!(status, Status::Ok, "{body}");
+        let stored = harness.db.fetch_server(&server.id).await.unwrap();
+        assert_eq!(stored.owner, staff_a.id);
+        assert_eq!(stored.owner_is_creator, Some(false), "owner handover");
+
+        // ... and the new owner naming itself again keeps it cleared
+        let ticket = mfa_ticket(&harness, &staff_a_account.id).await;
+        let (status, body) = edit_with_headers(
+            &harness,
+            &server.id,
+            &staff_a_session,
+            json!({ "owner": staff_a.id }),
+            None,
+            Some(ticket.as_str()),
+        )
+        .await;
+        assert_eq!(status, Status::Ok, "{body}");
+        assert_eq!(creator_flag(&harness, &server.id).await, Some(false));
+
+        // A staff takeover of another owner's server
+        let (taken, _) = harness.new_server(&owner).await;
+        Member::create(&harness.db, &taken, &staff_a, None)
+            .await
+            .expect("`Member`");
+        let ticket = mfa_ticket(&harness, &staff_a_account.id).await;
+        let (status, body) = edit_with_headers(
+            &harness,
+            &taken.id,
+            &staff_a_session,
+            json!({ "owner": staff_a.id }),
+            None,
+            Some(ticket.as_str()),
+        )
+        .await;
+        assert_eq!(status, Status::Ok, "{body}");
+        assert_eq!(
+            creator_flag(&harness, &taken.id).await,
+            Some(false),
+            "takeover"
+        );
+
+        // Staff A names staff B the owner of a server neither created
+        let (handed, _) = harness.new_server(&owner).await;
+        Member::create(&harness.db, &handed, &staff_b, None)
+            .await
+            .expect("`Member`");
+        let ticket = mfa_ticket(&harness, &staff_a_account.id).await;
+        let (status, body) = edit_with_headers(
+            &harness,
+            &handed.id,
+            &staff_a_session,
+            json!({ "owner": staff_b.id }),
+            None,
+            Some(ticket.as_str()),
+        )
+        .await;
+        assert_eq!(status, Status::Ok, "{body}");
+        let stored = harness.db.fetch_server(&handed.id).await.unwrap();
+        assert_eq!(stored.owner, staff_b.id);
+        assert_eq!(stored.owner_is_creator, Some(false), "staff A to staff B");
+    }
+
     // ---- ownership transfer with a protected channel (W2 decision 14) ----
 
     /// PATCH `body` as `session`, carrying a fresh validated MFA ticket for
@@ -2648,9 +2798,11 @@ mod test {
     // ---- guest access: a guest never owns a server -------------------------
 
     /// The whole transfer block, word for word: the target must be a member,
-    /// then not a bot, then not a guest, and only then is the owner written
-    /// into `server` and the partial. That one in-place write is the only
-    /// one in the route, and the block sits ahead of the update.
+    /// then not a bot, then not a guest, and only then is the creator flag
+    /// cleared (a different owner only) and the owner written into `server`
+    /// and the partial. That one in-place owner write is the only one in
+    /// the route, the creator flag is only ever cleared, and the block sits
+    /// ahead of the update.
     #[test]
     fn the_transfer_refuses_a_guest_right_after_the_bot_check() {
         let body = route_body();
@@ -2662,6 +2814,9 @@ mod test {
              return Err(create_error!(InvalidOperation)); \u{7d} \
              if owner_user.is_guest() \u{7b} \
              return Err(create_error!(GuestNotAllowed)); \u{7d} \
+             if owner != server.owner \u{7b} \
+             partial.owner_is_creator = Some(false); \
+             server.owner_is_creator = Some(false); \u{7d} \
              server.owner = owner; \
              partial.owner = Some(server.owner.clone()); \u{7d}";
 
@@ -2672,6 +2827,12 @@ mod test {
         );
         assert_eq!(body.matches("server.owner = ").count(), 1, "{body}");
         assert_eq!(body.matches("owner_user.is_guest()").count(), 1, "{body}");
+        assert_eq!(body.matches("owner_is_creator").count(), 2, "{body}");
+        assert_eq!(
+            body.matches("owner_is_creator = Some(true)").count(),
+            0,
+            "{body}"
+        );
 
         let transfer = body.find(TRANSFER).expect("counted above");
         let update = body

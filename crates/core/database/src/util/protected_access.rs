@@ -46,11 +46,26 @@ use crate::{
     MlsGroupKind, ProtectedChannelBlob, SeatReleaseCause, Server, User, PROTECTED_SCOPE_SEATS,
 };
 
+/// Whether `user` is a privileged (staff) account that protected channels
+/// bar in `server` (2.3, S1 amendment 2026-11 "staff owner"): every staff
+/// account, except the server's owner when that owner created the server
+/// (`owner_is_creator == Some(true)`). A staff owner of a server it did not
+/// create (the field absent, or cleared by an owner change) stays barred,
+/// and so does every other staff account in a staff owner's server.
+///
+/// The one rule behind seat validation, [`seat_holder_lacks_access`], MLS
+/// Add targets and KeyPackage claims, so they can never disagree. A pure
+/// read of the two rows: callers pass the server they already hold.
+pub fn barred_privileged(user: &User, server: &Server) -> bool {
+    user.privileged && !(user.id == server.owner && server.owner_is_creator == Some(true))
+}
+
 /// Whether the holder of an active seat in `channel` lacks access to it
 /// (6.3 "Reconciler"): true for a missing user (`user` is `None`), a
-/// non-member (`member` is `None`), a bot, a privileged (staff) account, or
-/// a member without ViewChannel on `channel`. A suspended or disabled
-/// account is NOT in it (R17): nothing but the account's flags changes.
+/// non-member (`member` is `None`), a bot, a privileged (staff) account
+/// that [`barred_privileged`] bars in `server`, or a member without
+/// ViewChannel on `channel`. A suspended or disabled account is NOT in it
+/// (R17): nothing but the account's flags changes.
 ///
 /// Callers batch-read the rows (`fetch_users`, `fetch_members`) and pass
 /// `None` for an id the read did not return. `member` must be `user`'s
@@ -59,7 +74,9 @@ use crate::{
 ///
 /// The bot and privileged checks come before the permission calculus,
 /// which grants everything to a privileged account before it reads any
-/// override (`GrantAllSafe`). Timeouts keep ViewChannel (`ALLOW_IN_TIMEOUT`).
+/// override (`GrantAllSafe`). The one staff account let through is the
+/// server's creator owner, whom the calculus grants everything as owner
+/// anyway. Timeouts keep ViewChannel (`ALLOW_IN_TIMEOUT`).
 pub async fn seat_holder_lacks_access(
     db: &Database,
     user: Option<&User>,
@@ -70,7 +87,7 @@ pub async fn seat_holder_lacks_access(
     let (Some(user), Some(member)) = (user, member) else {
         return true;
     };
-    if user.bot.is_some() || user.privileged {
+    if user.bot.is_some() || barred_privileged(user, server) {
         return true;
     }
     if member.id.user != user.id
@@ -478,9 +495,9 @@ mod tests {
     use revolt_permissions::{ChannelPermission, OverrideField, DEFAULT_PERMISSION_SERVER};
 
     use super::{
-        apply_release_plan, chunked_uploader_keeps_access, plan_channel, reconcile_channel_at,
-        reconcile_member_in_server_at, reconcile_server_at, seat_holder_lacks_access,
-        seat_release_cause_name, Changed,
+        apply_release_plan, barred_privileged, chunked_uploader_keeps_access, plan_channel,
+        reconcile_channel_at, reconcile_member_in_server_at, reconcile_server_at,
+        seat_holder_lacks_access, seat_release_cause_name, Changed,
     };
     use crate::{
         AuditLogAction, AuditLogChange, AuditValue, BotInformation, Channel, ChannelEntitlement,
@@ -837,8 +854,54 @@ mod tests {
             let mut staff = user(USER_C);
             staff.privileged = true;
             assert!(
-                lacks(Some(staff), plain(), target.clone()).await,
+                lacks(Some(staff.clone()), plain(), target.clone()).await,
                 "privileged"
+            );
+
+            // Staff owner (S1 amendment 2026-11): the owner is let through
+            // only when it created the server. The fixture is built from
+            // JSON, so its flag is absent: a staff owner there is barred.
+            assert_eq!(server.owner_is_creator, None);
+            let mut staff_owner = user(USER_A);
+            staff_owner.privileged = true;
+            let owner_member = || Some(member(SERVER, USER_A, &[ROLE_BLIND]));
+            assert!(
+                lacks(Some(staff_owner.clone()), owner_member(), target.clone()).await,
+                "a staff owner of a server it did not create"
+            );
+            let created = |flag: Option<bool>| {
+                let mut server = server.clone();
+                server.owner_is_creator = flag;
+                server
+            };
+            for (flag, lacks_access, case) in [
+                (Some(true), false, "a staff owner who created the server"),
+                (Some(false), true, "a staff owner after an owner change"),
+                (None, true, "a staff owner of an older server"),
+            ] {
+                assert_eq!(
+                    seat_holder_lacks_access(
+                        &db,
+                        Some(&staff_owner),
+                        owner_member().as_ref(),
+                        &target,
+                        &created(flag),
+                    )
+                    .await,
+                    lacks_access,
+                    "{case}"
+                );
+            }
+            assert!(
+                seat_holder_lacks_access(
+                    &db,
+                    Some(&staff),
+                    plain().as_ref(),
+                    &target,
+                    &created(Some(true)),
+                )
+                .await,
+                "another staff account in a staff creator's server"
             );
             assert!(
                 lacks(
@@ -984,11 +1047,60 @@ mod tests {
         });
     }
 
+    /// The staff-owner rule on its own (S1 amendment 2026-11): only the
+    /// owner, and only with `owner_is_creator == Some(true)`, escapes it.
+    /// Controls: drop the owner comparison (every staff account in a
+    /// creator's server passes); read the flag as `!= Some(false)` (an
+    /// older server's staff owner passes).
+    #[test]
+    fn barred_privileged_matrix() {
+        let base = server();
+        for (privileged, id, flag, barred, case) in [
+            (false, USER_C, None, false, "a plain member"),
+            (false, USER_A, None, false, "a plain owner, older server"),
+            (
+                false,
+                USER_A,
+                Some(false),
+                false,
+                "a plain owner after a handover",
+            ),
+            (
+                true,
+                USER_C,
+                Some(true),
+                true,
+                "other staff in a creator's server",
+            ),
+            (true, USER_C, None, true, "staff non-owner"),
+            (true, USER_A, Some(true), false, "staff creator owner"),
+            (
+                true,
+                USER_A,
+                Some(false),
+                true,
+                "staff owner after a handover",
+            ),
+            (true, USER_A, None, true, "staff owner of an older server"),
+        ] {
+            let mut who = user(id);
+            who.privileged = privileged;
+            let mut of = base.clone();
+            of.owner_is_creator = flag;
+            assert_eq!(barred_privileged(&who, &of), barred, "{case}");
+        }
+    }
+
     /// #222: the list signer is never released, even when they match the
     /// predicate (a staff flag set on the owner after protect); the others
     /// still are. Control: no signer skip.
     #[tokio::test]
     async fn reconcile_never_releases_the_list_signer() {
+        // The trigger is a staff owner of a server it did not create: the
+        // JSON fixture has no `owner_is_creator`, so the owner matches the
+        // predicate. If the fixture ever gains the flag this test would go
+        // vacuous, so pin it.
+        assert_eq!(server().owner_is_creator, None);
         database_test!(|db| async move {
             world(&db, &[USER_A, USER_B, USER_C]).await;
             edit_user(

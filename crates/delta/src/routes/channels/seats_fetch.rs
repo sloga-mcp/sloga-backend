@@ -215,8 +215,8 @@ fn owner_devices_not_in_directory(
 ///
 /// `as_of_generation` comes from the same snapshot's group as `as_of_epoch`
 /// and `as_of_group_id` (S2-D33). `owner` is `Some` exactly for the server
-/// owner: it alone carries `seated_without_access`, the cooling `cause` and
-/// `revoked_owner_devices`.
+/// owner: it alone carries `seated_without_access`, the cooling `cause`,
+/// `revoked_owner_devices` and `entitlement_source`.
 fn project_seats(
     snapshot: SeatListSnapshot,
     entitlement: Option<&ChannelEntitlement>,
@@ -273,6 +273,10 @@ fn project_seats(
         revoked_owner_devices: owner
             .map(|owner| owner.revoked_owner_devices.clone())
             .unwrap_or_default(),
+        // S1 amendment 2026-11: the owner alone learns the source
+        entitlement_source: owner
+            .and(entitlement)
+            .map(|entitlement| entitlement.source.clone().into()),
     })
 }
 
@@ -650,7 +654,7 @@ mod tests {
         assert_eq!((seats.len(), cooling.len()), (4, 1));
         assert!(list.authority.is_none());
 
-        json!({
+        let mut expected = json!({
             "list": v0::ChannelSeatListInfo::from(list),
             "as_of_epoch": 0,
             "as_of_group_id": text_group_id(channel_id, 0),
@@ -661,7 +665,12 @@ mod tests {
             "seats_used": 5,
             "seats": seats,
             "cooling": cooling,
-        })
+        });
+        // S1 amendment 2026-11: the owner alone is told the source
+        if owner_view {
+            expected["entitlement_source"] = json!("AdminGrant");
+        }
+        expected
     }
 
     /// 6.4 / 7.2: the owner gets `seated_without_access` on every active
@@ -1119,7 +1128,10 @@ mod tests {
 
     /// #222: the reconciler keeps a privileged list signer's seat; the
     /// owner view still reads the bare predicate and flags it, so the owner
-    /// sees the state the reconciler declined to repair
+    /// sees the state the reconciler declined to repair. S1 amendment
+    /// 2026-11: that is a staff owner of a server it did not create (the
+    /// creator flag cleared, as an owner change does); a staff owner of a
+    /// server it created is not flagged at all.
     async fn a_privileged_signer_is_flagged_but_kept_case() {
         let harness = TestHarness::new().await;
         let db = &harness.db;
@@ -1130,6 +1142,42 @@ mod tests {
             .await;
         let channel_id = protected.channel.id();
         let owner = make_privileged(&harness, &owner).await;
+
+        let creator_flags = |owner_flag: bool| {
+            let mut expected = vec![
+                (owner.id.clone(), json!(owner_flag)),
+                (member.id.clone(), json!(false)),
+            ];
+            expected.sort_by(|a, b| a.0.cmp(&b.0));
+            expected
+        };
+        let answer = get(&harness, &owner_session, channel_id).await;
+        assert_eq!(answer.0, Status::Ok, "{:?}", answer);
+        let seats = body(&answer)["seats"].clone();
+        let mut flagged: Vec<(String, Value)> = seats
+            .as_array()
+            .expect("seats")
+            .iter()
+            .map(|seat| {
+                (
+                    seat["user_id"].as_str().expect("user_id").to_string(),
+                    seat["seated_without_access"].clone(),
+                )
+            })
+            .collect();
+        flagged.sort_by(|a, b| a.0.cmp(&b.0));
+        assert_eq!(flagged, creator_flags(false), "a staff creator owner");
+
+        db.update_server(
+            &protected.server.id,
+            &revolt_database::PartialServer {
+                owner_is_creator: Some(false),
+                ..Default::default()
+            },
+            vec![],
+        )
+        .await
+        .expect("clear the creator flag");
 
         let flags = |value: &Value| -> Vec<(String, Value)> {
             let mut flags: Vec<(String, Value)> = value["seats"]
@@ -1467,7 +1515,9 @@ mod tests {
 
     /// #152: a channel that is not protected answers with a `null` list and
     /// `null` caps, to the owner and members alike; an entitlement fills
-    /// its two caps while `device_cap` stays `null` until a list exists
+    /// its two caps while `device_cap` stays `null` until a list exists.
+    /// The owner also reads where the entitlement came from (staff owner,
+    /// `entitlement_source`)
     async fn an_unprotected_channel_has_a_null_list_and_null_caps_case() {
         let harness = TestHarness::new().await;
         let (_, owner_session, owner) = harness.new_user().await;
@@ -1498,6 +1548,7 @@ mod tests {
                 "seats_used": 0,
                 "seats": [],
                 "cooling": [],
+                "entitlement_source": "AdminGrant",
             })
         );
     }

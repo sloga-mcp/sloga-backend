@@ -28,7 +28,7 @@ use revolt_database::{
     check_seat_list_authority, check_seat_list_format, check_seat_list_history_lines,
     events::client::EventV1,
     is_genesis_reprotect, seat_list_channel_server, seat_list_removed_users,
-    util::protected_access::{reconcile_channel, seat_holder_lacks_access},
+    util::protected_access::{barred_privileged, reconcile_channel, seat_holder_lacks_access},
     AuditLogAction, AuditLogChange, AuditLogDraft, AuditLogEntry, AuditValue, Channel,
     ChannelAuthorityChange, Database, E2EEIdentity, HandoverBody, SeatListBody, SeatListSubmission,
     SeatListWriteKind, SeatListWriteOutcome, Server, Session, SignedAuthority, User,
@@ -286,7 +286,9 @@ async fn registered_device(
 }
 
 /// 4.3 step 5 with decision 6 (W2): every listed user exists, is not a bot,
-/// is not staff and is a member of the server; a NEWLY claimed user (no
+/// is not staff (except the server's owner in a server it created,
+/// `barred_privileged`, S1 amendment 2026-11) and is a member of the
+/// server; a NEWLY claimed user (no
 /// active seat yet) must also have access by the shared predicate
 /// `seat_holder_lacks_access` (S2, 6.4), so this rule and the reconciler
 /// never disagree. An existing seat that lost access is not refused here;
@@ -313,7 +315,7 @@ async fn check_seat_eligibility(
     if users.iter().any(|user| user.bot.is_some()) {
         return Err(create_error!(IsBot));
     }
-    if users.iter().any(|user| user.privileged) {
+    if users.iter().any(|user| barred_privileged(user, server)) {
         return Err(create_error!(InvalidOperation));
     }
 
@@ -1184,6 +1186,61 @@ mod tests {
             |error| matches!(error, ErrorType::InvalidOperation),
             "privileged",
         );
+    }
+
+    #[test]
+    fn a_privileged_owner_is_accepted_only_in_a_server_it_created() {
+        crate::util::test::rt()
+            .block_on(a_privileged_owner_is_accepted_only_in_a_server_it_created_case())
+    }
+
+    /// Staff owner (S1 amendment 2026-11): the owner on its own list passes
+    /// step 5 only in a server it created; another staff member on that
+    /// list is refused there too. Controls: the old `any(privileged)` rule
+    /// (the creator case is refused); the rule dropped (the staff member
+    /// passes); the flag read as `!= Some(false)` (the older server passes).
+    async fn a_privileged_owner_is_accepted_only_in_a_server_it_created_case() {
+        let mut world = world().await;
+        world
+            .harness
+            .db
+            .update_user(
+                OWNER,
+                &revolt_database::PartialUser {
+                    privileged: Some(true),
+                    ..Default::default()
+                },
+                vec![],
+            )
+            .await
+            .expect("make the owner staff");
+        world.owner.privileged = true;
+        user(&world.harness, STAFF, |user| user.privileged = true).await;
+        join(&world.harness, STAFF, &[]).await;
+        seat(&world, &[OWNER]).await;
+        let data = ListSpec::owner(2, &[OWNER, MEMBER]).signed();
+        let with_staff = ListSpec::owner(2, &[OWNER, STAFF]).signed();
+
+        // An older server (no flag) and a server whose owner changed
+        for (flag, case) in [(None, "older server"), (Some(false), "owner changed")] {
+            world.server.owner_is_creator = flag;
+            assert_refused(
+                put(&world, &data).await,
+                |error| matches!(error, ErrorType::InvalidOperation),
+                case,
+            );
+        }
+
+        world.server.owner_is_creator = Some(true);
+        assert_refused(
+            put(&world, &with_staff).await,
+            |error| matches!(error, ErrorType::InvalidOperation),
+            "other staff in a creator's server",
+        );
+        let validated = put(&world, &data)
+            .await
+            .expect("a staff owner in a server it created");
+        assert_eq!(validated.submission, SeatListSubmission::from(data));
     }
 
     #[test]

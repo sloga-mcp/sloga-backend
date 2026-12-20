@@ -1476,6 +1476,9 @@ impl From<Server> for crate::Server {
             afk_channel_id: value.afk_channel_id,
             afk_timeout: value.afk_timeout,
             guest_voice_channel: value.guest_voice_channel,
+            // Never taken from a v0 object: a client can't claim to be a
+            // server's creator (absent = not the creator)
+            owner_is_creator: None,
         }
     }
 }
@@ -1544,6 +1547,8 @@ impl From<PartialServer> for crate::PartialServer {
             afk_channel_id: value.afk_channel_id,
             afk_timeout: value.afk_timeout,
             guest_voice_channel: value.guest_voice_channel,
+            // Not in the v0 partial: no client edit ever writes it
+            owner_is_creator: None,
         }
     }
 }

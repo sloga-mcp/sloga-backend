@@ -1,9 +1,10 @@
 use std::time::Duration;
 
 use revolt_database::{
-    is_valid_device_id, is_valid_group_id, util::reference::Reference, Channel, ChannelEntitlement,
-    Database, MlsGroup, RatelimitEvent, RatelimitEventType, SeatList, Session, User,
-    MAX_MLS_GROUP_MEMBERS,
+    is_valid_device_id, is_valid_group_id,
+    util::{protected_access::barred_privileged, reference::Reference},
+    Channel, ChannelEntitlement, Database, MlsGroup, RatelimitEvent, RatelimitEventType, SeatList,
+    Server, Session, User, MAX_MLS_GROUP_MEMBERS,
 };
 use revolt_models::v0;
 use revolt_result::{create_error, ErrorType, Result};
@@ -315,6 +316,18 @@ async fn claim_for_text_group(
 
     let mut results = Vec::with_capacity(data.targets.len());
 
+    // The staff-owner rule reads the server (its owner and creator flag):
+    // one read for the whole claim, never one per target. A missing server
+    // makes every target ineligible.
+    let server = match channel.server() {
+        Some(server_id) => match db.fetch_server(server_id).await {
+            Ok(server) => Some(server),
+            Err(error) if matches!(error.error_type, ErrorType::NotFound) => None,
+            Err(error) => return Err(error),
+        },
+        None => None,
+    };
+
     for target in data.targets {
         // The Call route's per-pair rate limit, counted before eligibility
         // as there
@@ -334,7 +347,8 @@ async fn claim_for_text_group(
 
         // NotFound covers an ineligible target AND an unknown device, so a
         // claim is no probe for who is seated or which devices exist
-        let status = if text_target_eligible(db, &channel, &target.user_id).await? {
+        let status = if text_target_eligible(db, &channel, server.as_ref(), &target.user_id).await?
+        {
             claim_text_target(db, &target).await?
         } else {
             v0::MlsClaimStatus::NotFound
@@ -459,16 +473,23 @@ fn allows_text_traffic(entitlement: Option<&ChannelEntitlement>) -> bool {
 }
 
 /// Whether a Text group of `channel` may admit `target_user_id`: seated and
-/// ViewChannel (design 6.1), a server member, neither a bot nor `privileged`
-/// (decision 7 (W2)). The claimer's own devices take the same rule. A read
-/// that fails for any reason other than "not found" is an error, never an
-/// eligible target.
+/// ViewChannel (design 6.1), a server member, neither a bot nor a
+/// `privileged` account that `barred_privileged` bars (decision 7 (W2); the
+/// server's owner in a server it created is let through, S1 amendment
+/// 2026-11). The claimer's own devices take the same rule. A read that
+/// fails for any reason other than "not found" is an error, never an
+/// eligible target. `server` is the channel's server, read once by the
+/// caller (`None`: not found).
 async fn text_target_eligible(
     db: &Database,
     channel: &Channel,
+    server: Option<&Server>,
     target_user_id: &str,
 ) -> Result<bool> {
     let Some(server_id) = channel.server() else {
+        return Ok(false);
+    };
+    let Some(server) = server else {
         return Ok(false);
     };
 
@@ -477,7 +498,7 @@ async fn text_target_eligible(
         Err(error) if matches!(error.error_type, ErrorType::NotFound) => return Ok(false),
         Err(error) => return Err(error),
     };
-    if target.bot.is_some() || target.privileged {
+    if target.bot.is_some() || barred_privileged(&target, server) {
         return Ok(false);
     }
 
@@ -1235,6 +1256,65 @@ mod tests {
             "{:?}",
             statuses
         );
+    }
+
+    /// Staff owner (S1 amendment 2026-11): the privileged owner's own second
+    /// device is a claimable target in a server it created and reports
+    /// `NotFound` while the creator flag is cleared (an owner change).
+    /// Controls: the old `privileged` rule (the creator claim is
+    /// `NotFound`); the flag read as `!= Some(false)` (the cleared claim is
+    /// `Claimed`).
+    #[test]
+    fn a_privileged_owners_device_is_claimable_only_in_a_server_it_created() {
+        crate::util::test::rt()
+            .block_on(a_privileged_owners_device_is_claimable_only_in_a_server_it_created_case())
+    }
+
+    async fn a_privileged_owners_device_is_claimable_only_in_a_server_it_created_case() {
+        let harness = TestHarness::new().await;
+        let db = &harness.db;
+        let (_, owner_session, owner) = harness.new_user().await;
+        let protected = harness
+            .new_protected_channel(&owner, &owner_session, &[])
+            .await;
+        let group = harness
+            .new_text_group(&protected.channel, &protected.owner_device, 0, None)
+            .await;
+        let second = harness
+            .new_e2ee_device(&owner, &Ulid::new().to_string(), 0x40)
+            .await;
+        publish(db, &second, "one", false).await;
+        publish(db, &second, "two", false).await;
+        db.update_user(
+            &owner.id,
+            &PartialUser {
+                privileged: Some(true),
+                ..Default::default()
+            },
+            vec![],
+        )
+        .await
+        .expect("make the owner staff");
+
+        let targets = [(owner.id.as_str(), second.device_id.as_str())];
+        let body = claim_body(&protected.owner_device.device_id, &group.id, &targets);
+        for (flag, expected, case) in [
+            (false, "NotFound", "staff owner, flag cleared"),
+            (true, "Claimed", "staff creator owner"),
+        ] {
+            db.update_server(
+                &protected.server.id,
+                &revolt_database::PartialServer {
+                    owner_is_creator: Some(flag),
+                    ..Default::default()
+                },
+                vec![],
+            )
+            .await
+            .expect("the creator flag");
+            let (status, response) = claim_http(&harness, &owner_session, &body).await;
+            assert_eq!(tags(&served(status, &response, case)), [expected], "{case}");
+        }
     }
 
     #[test]

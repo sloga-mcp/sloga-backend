@@ -110,6 +110,18 @@ auto_derived_partial!(
         /// the AFK channel), so every reader must resolve-then-check.
         #[serde(skip_serializing_if = "Option::is_none")]
         pub guest_voice_channel: Option<String>,
+
+        /// Whether the current owner is the account that created this
+        /// server: `Some(true)` from `Server::create`, `Some(false)` once the
+        /// owner changes to a different user (every owner write must do
+        /// that in the same update), and never set back to true by any
+        /// route. Absent on servers created before the field existed, which
+        /// counts as "not the creator". Read only for a privileged owner:
+        /// a staff account may protect channels and be seated only in a
+        /// server it created (`protected_access::barred_privileged`).
+        /// Internal: never part of the v0 server object.
+        #[serde(skip_serializing_if = "Option::is_none", default)]
+        pub owner_is_creator: Option<bool>,
     },
     "PartialServer"
 );
@@ -228,6 +240,9 @@ impl Server {
             afk_channel_id: None,
             afk_timeout: None,
             guest_voice_channel: None,
+            // Every server is born here (imports included), so the account
+            // that creates it is its creator owner
+            owner_is_creator: Some(true),
         };
 
         let channels: Vec<Channel> = if create_default_channels {

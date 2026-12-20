@@ -2381,6 +2381,7 @@ mod tests {
                 afk_channel_id: None,
                 afk_timeout: None,
                 guest_voice_channel: None,
+                owner_is_creator: None,
             },
         );
         state.cache.members.insert(

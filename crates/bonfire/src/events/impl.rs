@@ -1271,6 +1271,7 @@ mod tests {
             afk_channel_id: None,
             afk_timeout: None,
             guest_voice_channel: None,
+            owner_is_creator: None,
         };
 
         // Hidden: channel override denies ViewChannel for everyone.
@@ -1397,6 +1398,7 @@ mod tests {
             afk_channel_id: None,
             afk_timeout: None,
             guest_voice_channel: None,
+            owner_is_creator: None,
         }
     }
 

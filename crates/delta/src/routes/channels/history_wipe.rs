@@ -1,8 +1,11 @@
 use iso8601_timestamp::Timestamp;
 use revolt_database::{
-    check_seat_list_authority, events::client::EventV1, seat_list_channel_server,
-    util::reference::Reference, AuditLogAction, AuditLogDraft, AuditLogEntry, Channel, Database,
-    SeatListBody, SeatListSubmission, Session, User, PROTECTED_SCOPE_SEATS,
+    check_seat_list_authority,
+    events::client::EventV1,
+    seat_list_channel_server,
+    util::{protected_access::barred_privileged, reference::Reference},
+    AuditLogAction, AuditLogDraft, AuditLogEntry, Channel, Database, SeatListBody,
+    SeatListSubmission, Session, User, PROTECTED_SCOPE_SEATS,
 };
 use revolt_models::v0;
 use revolt_result::{create_error, Error, ErrorType, Result};
@@ -17,8 +20,9 @@ use crate::routes::mls::{require_channel_access, require_protected_available};
 /// Request the wipe of a protected channel's pre-protect plaintext history
 /// (protected-channels design 7.2 "History wipe", S4-D20). The body is the
 /// owner's next v2 seat list, identical to the stored one except
-/// `pre_history:wiped`. Only the server owner may request it, never a
-/// privileged (staff) owner. From the request on the rows at or below the
+/// `pre_history:wiped`. Only the server owner may request it, and a
+/// privileged (staff) owner only in a server it created (S1 amendment
+/// 2026-11 "staff owner"). From the request on the rows at or below the
 /// boundary are no longer served; the `history_wipes` job deletes them.
 #[openapi(tag = "E2EE")]
 #[post("/<target>/history_wipe", data = "<data>")]
@@ -44,15 +48,16 @@ pub async fn wipe_history(
 
     // The hard owner check: the caller owns the channel's server (not the
     // permission calculus, which grants the owner and privileged accounts
-    // everything first), and is not privileged (2.3: a privileged account is
-    // never seated, so it never signs a list), as protect
+    // everything first), and is not a barred privileged account (2.3, S1
+    // amendment 2026-11: staff sign lists only as the owner of a server
+    // they created), as protect
     let server_id =
         seat_list_channel_server(&channel).ok_or_else(|| create_error!(InvalidOperation))?;
     let server = db.fetch_server(server_id).await?;
     if user.id != server.owner {
         return Err(create_error!(NotOwner));
     }
-    if user.privileged {
+    if barred_privileged(&user, &server) {
         return Err(create_error!(InvalidOperation));
     }
 
@@ -635,6 +640,30 @@ mod test {
             .await;
     }
 
+    /// The server's `owner_is_creator`: `Some(false)` as after an owner
+    /// change, `Some(true)` as `Server::create` writes it
+    async fn set_creator(world: &World, flag: bool) {
+        let db = &world.harness.db;
+        assert!(
+            db.fetch_server(&world.server.id)
+                .await
+                .expect("the server")
+                .owner_is_creator
+                .is_some(),
+            "harness servers come from Server::create"
+        );
+        db.update_server(
+            &world.server.id,
+            &revolt_database::PartialServer {
+                owner_is_creator: Some(flag),
+                ..Default::default()
+            },
+            vec![],
+        )
+        .await
+        .expect("the creator flag");
+    }
+
     async fn set_privileged(world: &World, privileged: bool) {
         world
             .harness
@@ -836,7 +865,10 @@ mod test {
         }
         world.assert_untouched("a moderator").await;
 
+        // A privileged owner of a server it did not create (S1 amendment
+        // 2026-11: the creator flag cleared by an owner change)
         set_privileged(&world, true).await;
+        set_creator(&world, false).await;
         for (case, data) in [
             ("privileged owner", world.wipe()),
             ("privileged owner, garbage", garbage(&world.owner_device)),
@@ -846,6 +878,7 @@ mod test {
         }
         world.assert_untouched("a privileged owner").await;
 
+        set_creator(&world, true).await;
         set_privileged(&world, false).await;
         world.assert_wipe_lands("the owner").await;
     }
@@ -1225,9 +1258,15 @@ mod test {
         let answer = post(harness, &world.owner_session, channel_id, &garbage(device)).await;
         assert_feature_disabled(&answer, "protected_history", "a legal hold");
 
+        // S1 amendment 2026-11: a privileged owner of a server it created
+        // passes the owner checks and meets the gate; one whose server
+        // changed owner is refused before it
         set_privileged(&world, true).await;
         let answer = post(harness, &world.owner_session, channel_id, &wipe).await;
-        assert_invalid_operation(&answer, "a privileged owner");
+        assert_feature_disabled(&answer, "protected_history", "a privileged creator owner");
+        set_creator(&world, false).await;
+        let answer = post(harness, &world.owner_session, channel_id, &wipe).await;
+        assert_invalid_operation(&answer, "a privileged owner after an owner change");
 
         world.assert_untouched("history_setting off").await;
     }

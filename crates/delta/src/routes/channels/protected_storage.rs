@@ -716,6 +716,23 @@ mod tests {
                 .expect("a second session")
         }
 
+        /// The server's `owner_is_creator`, as an owner change (false) or
+        /// `Server::create` (true) writes it
+        async fn set_creator(&self, flag: bool) {
+            self.harness
+                .db
+                .update_server(
+                    &self.protected.server.id,
+                    &revolt_database::PartialServer {
+                        owner_is_creator: Some(flag),
+                        ..Default::default()
+                    },
+                    vec![],
+                )
+                .await
+                .expect("the creator flag");
+        }
+
         async fn set_privileged(&self, user: &User, privileged: bool) {
             self.harness
                 .db
@@ -1439,9 +1456,13 @@ mod tests {
         );
     }
 
-    /// Staff who own the server get the 404 on both routes like any staff
-    /// (B5 audit F3): the owner check compares ids only, so it is the
-    /// access predicate that keeps staff out, and it comes first
+    /// Staff who own a server they did not create get the 404 on both
+    /// routes like any staff (B5 audit F3): the owner check compares ids
+    /// only, so it is the access predicate that keeps staff out, and it
+    /// comes first. S1 amendment 2026-11 ("staff owner"): a staff owner of
+    /// a server it created passes the predicate and reads like any owner.
+    /// Controls: the old `privileged` predicate (the creator gets the 404);
+    /// the flag read as `!= Some(false)` (the cleared owner reads).
     #[test]
     fn a_staff_owner_gets_the_404() {
         crate::util::test::rt().block_on(Box::pin(a_staff_owner_gets_the_404_case()))
@@ -1457,10 +1478,16 @@ mod tests {
         assert_eq!(members.0, Status::Ok, "{:?}", members);
 
         fixture.set_privileged(&fixture.owner, true).await;
+        let members = fixture
+            .get(&fixture.owner_session, &fixture.members_path())
+            .await;
+        assert_eq!(members.0, Status::Ok, "staff creator owner: {:?}", members);
+
+        fixture.set_creator(false).await;
         for path in [fixture.members_path(), fixture.storage_path()] {
             assert_miss(
                 &fixture.get(&fixture.owner_session, &path).await,
-                "staff owner",
+                "staff owner of a server it did not create",
             );
         }
 
@@ -1661,6 +1688,9 @@ mod tests {
             assert_miss(&fixture.post(session, &path).await, case);
         }
 
+        // A staff owner of a server it did not create (S1 amendment
+        // 2026-11: the creator flag cleared, as an owner change does)
+        fixture.set_creator(false).await;
         fixture.set_privileged(&fixture.owner, true).await;
         assert_miss(
             &fixture.post(&fixture.owner_session, &path).await,

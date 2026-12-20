@@ -138,7 +138,7 @@ fn refuse_bot(user: &User) -> Result<()> {
 }
 
 /// 8.0: goal create/launch/cancel and tier changes need self-serve, for
-/// every caller (staff included: S1 refuses a privileged protect)
+/// every caller, staff included
 fn refuse_without_self_serve(rules: &ProtTankRules) -> Result<()> {
     if !rules.self_serve {
         return Err(create_error!(ProtDisabled));
@@ -151,6 +151,18 @@ fn refuse_without_self_serve(rules: &ProtTankRules) -> Result<()> {
 fn require_owner(server: &Server, user: &User) -> Result<()> {
     if server.owner != user.id {
         return Err(create_error!(NotOwner));
+    }
+    Ok(())
+}
+
+/// D5 (O3): a server owned by a privileged account runs no Prot tank. Staff
+/// get protected channels by an admin grant, so no member money may flow
+/// into one (and a tank-funded row would block that grant). Checked after
+/// the self-serve and owner checks, so their answers come first. Cancel and
+/// withdraw stay open, so money already in a goal can still leave.
+async fn refuse_staff_owned(db: &Database, server: &Server) -> Result<()> {
+    if db.fetch_user(&server.owner).await?.privileged {
+        return Err(create_error!(InvalidOperation));
     }
     Ok(())
 }
@@ -834,6 +846,7 @@ pub async fn contribute_prot(
     let tank = tank_of_channel(db, channel_id).await?;
     let tank_id = tank.id.clone();
     prot_eligibility(db, user, &viewed.server, viewed.channel.as_ref()).await?;
+    refuse_staff_owned(db, &viewed.server).await?;
     check_contribution_amount(data.amount, rules)?;
     check_nonce(&data.nonce)?;
 
@@ -912,6 +925,7 @@ pub async fn change_prot_tier(
     let tank = tank_of_channel(db, channel_id).await?;
     refuse_without_self_serve(rules)?;
     require_owner(&viewed.server, user)?;
+    refuse_staff_owned(db, &viewed.server).await?;
     check_nonce(&data.nonce)?;
     if !PROT_SLOT_TIERS.contains(&data.slots) {
         return Err(invalid("slots must be 10, 25, 50 or 100"));
@@ -948,6 +962,7 @@ pub async fn create_prot_upgrade_goal(
     let tank = tank_of_channel(db, channel_id).await?;
     refuse_without_self_serve(rules)?;
     require_owner(&viewed.server, user)?;
+    refuse_staff_owned(db, &viewed.server).await?;
     check_nonce(&data.nonce)?;
     let Some(new_cost) = rules.daily_cost(data.slots) else {
         return Err(invalid("slots must be 10, 25, 50 or 100"));
@@ -1031,6 +1046,7 @@ pub async fn create_prot_launch_goal(
     let viewed = visible_server(db, user, server_id).await?;
     refuse_without_self_serve(rules)?;
     require_owner(&viewed.server, user)?;
+    refuse_staff_owned(db, &viewed.server).await?;
     check_nonce(&data.nonce)?;
     let Some(daily_cost) = rules.daily_cost(data.slots) else {
         return Err(invalid("slots must be 10, 25, 50 or 100"));
@@ -1119,6 +1135,7 @@ pub async fn pledge_prot(
         .ok_or_else(|| create_error!(NotFound))?;
     let viewed = visible_goal(db, user, &goal).await?;
     prot_eligibility(db, user, &viewed.server, viewed.channel.as_ref()).await?;
+    refuse_staff_owned(db, &viewed.server).await?;
     check_pledge_amount(data.amount)?;
     check_nonce(&data.nonce)?;
 
@@ -1245,6 +1262,7 @@ pub async fn launch_prot_goal(
     let viewed = visible_goal(db, user, &goal).await?;
     refuse_without_self_serve(rules)?;
     require_owner(&viewed.server, user)?;
+    refuse_staff_owned(db, &viewed.server).await?;
     if goal.kind != v0::ProtGoalKind::Launch {
         return Err(create_error!(InvalidOperation));
     }
@@ -2498,7 +2516,7 @@ mod tests {
     use revolt_database::{
         prot_key_admin, prot_key_burn, prot_key_forfeit_tank, prot_key_purchase, prot_key_tier,
         prot_key_writeoff, BotInformation, ChannelEntitlementState, DatabaseInfo, EncryptedPayload,
-        MemberCompositeKey, Message, ProtAmount, ProtPosting, ProtRef, SeatListBody,
+        MemberCompositeKey, Message, PartialUser, ProtAmount, ProtPosting, ProtRef, SeatListBody,
         SeatListSubmission, PROT_ACTOR_PAYMENTS, PROT_SYS_ADJUST, PROT_SYS_ISSUED,
     };
 
@@ -2663,6 +2681,21 @@ mod tests {
 
     async fn live(db: &Database) -> User {
         person(db, |_| {}).await
+    }
+
+    /// Makes an account staff after it already owns a tank or goal (D5)
+    async fn make_staff(db: &Database, user: &mut User) {
+        db.update_user(
+            &user.id,
+            &PartialUser {
+                privileged: Some(true),
+                ..Default::default()
+            },
+            vec![],
+        )
+        .await
+        .expect("make staff");
+        user.privileged = true;
     }
 
     async fn join(db: &Database, server_id: &str, user_id: &str, timeout: Option<Timestamp>) {
@@ -3512,9 +3545,12 @@ mod tests {
     /// 8.0 (N2): with self-serve off, goal create (both kinds), launch,
     /// cancel and tier changes answer `ProtDisabled` and write nothing, for
     /// an owner and a privileged owner alike; pledges and contributions into
-    /// what exists still work. Control: drop the self-serve check in
-    /// `create_prot_launch_goal` -> the open second goal answers
-    /// `ProtGoalClosed` instead.
+    /// what exists still work. A staff-owned server opens no goal (D5), so
+    /// the privileged arm builds its tank first and makes the owner staff
+    /// after; its pledges and contributions are then refused (D5) while the
+    /// self-serve answer still comes first for the owner's writes. Control:
+    /// drop the self-serve check in `create_prot_launch_goal` -> the open
+    /// second goal answers `ProtGoalClosed` instead.
     #[tokio::test]
     async fn goal_and_tier_writes_refused_while_self_serve_is_off() {
         let db = test_db().await;
@@ -3524,8 +3560,8 @@ mod tests {
             ..rules()
         };
         for privileged in [false, true] {
-            let owner = person(&db, |user| user.privileged = privileged).await;
-            let w = world_owned_by(&db, owner).await;
+            let owner = live(&db).await;
+            let mut w = world_owned_by(&db, owner).await;
             let launched = active_tank(&db, &w, &on, at(0, 0)).await;
             let upgrade = create_prot_upgrade_goal(
                 &db,
@@ -3567,6 +3603,9 @@ mod tests {
             .await
             .expect("pledge");
             let other_channel = add_channel(&db, &w.server).await;
+            if privileged {
+                make_staff(&db, &mut w.owner).await;
+            }
 
             let tank_before = tank(&db, &launched.id).await;
             let goals_before = db.fetch_open_prot_goals_by_server(&w.server).await.unwrap();
@@ -3650,8 +3689,30 @@ mod tests {
                 .is_none());
 
             // The clock and the sweep keep running, and so does funding
-            // what already exists
+            // what already exists (not into a staff-owned server, D5)
             fund(&db, &w.backer.id, 500, now).await;
+            if privileged {
+                assert!(matches!(
+                    error_type(
+                        pledge_prot(&db, &w.backer, &upgrade.id, contribution(100), &off, now)
+                            .await
+                    ),
+                    ErrorType::InvalidOperation
+                ));
+                assert!(matches!(
+                    error_type(
+                        contribute_prot(&db, &w.backer, &w.channel, contribution(100), &off, now)
+                            .await
+                    ),
+                    ErrorType::InvalidOperation
+                ));
+                assert_eq!(tank(&db, &launched.id).await, tank_before);
+                assert_eq!(
+                    db.fetch_open_prot_goals_by_server(&w.server).await.unwrap(),
+                    goals_before
+                );
+                continue;
+            }
             let pledged = pledge_prot(&db, &w.backer, &upgrade.id, contribution(100), &off, now)
                 .await
                 .expect("pledge with self-serve off");
@@ -3661,6 +3722,196 @@ mod tests {
                 .expect("contribution with self-serve off");
             assert_eq!(topped.tank.balance, 1_260);
         }
+        drop_db(&db).await;
+    }
+
+    /// D5 (O3): with self-serve on, a server owned by staff opens no goal,
+    /// launches none, changes no tier and takes no pledge or contribution
+    /// (`InvalidOperation`, nothing written), whether the owner was staff
+    /// from the start or became staff after the tank was running. Cancel
+    /// stays open so pledged money can leave. Control: drop the
+    /// `refuse_staff_owned` call in `create_prot_launch_goal` -> the first
+    /// assert sees a created goal.
+    #[tokio::test]
+    async fn a_staff_owned_server_runs_no_tank() {
+        let db = test_db().await;
+        let on = rules();
+
+        // Staff from the start: no goal opens
+        let staff = person(&db, |user| user.privileged = true).await;
+        let fresh = world_owned_by(&db, staff).await;
+        let opened = create_prot_launch_goal(
+            &db,
+            &fresh.owner,
+            &fresh.server,
+            v0::DataProtLaunchGoal {
+                slots: 10,
+                days: 30,
+                nonce: Ulid::new().to_string(),
+            },
+            &on,
+            at(0, 0),
+        )
+        .await;
+        assert!(
+            matches!(error_type(opened), ErrorType::InvalidOperation),
+            "a staff owner opened a launch goal"
+        );
+        assert!(db
+            .fetch_open_prot_goals_by_server(&fresh.server)
+            .await
+            .unwrap()
+            .is_empty());
+
+        // Staff after the tank was running
+        let owner = live(&db).await;
+        let mut w = world_owned_by(&db, owner).await;
+        let launched = active_tank(&db, &w, &on, at(0, 0)).await;
+        let open = create_prot_launch_goal(
+            &db,
+            &w.owner,
+            &w.server,
+            v0::DataProtLaunchGoal {
+                slots: 10,
+                days: 30,
+                nonce: Ulid::new().to_string(),
+            },
+            &on,
+            at(0, 1),
+        )
+        .await
+        .expect("second launch goal");
+        fund(&db, &w.backer.id, 1_500, at(0, 1)).await;
+        let held = pledge_prot(&db, &w.backer, &open.id, contribution(100), &on, at(0, 1))
+            .await
+            .expect("pledge before the owner is staff");
+        pledge_prot(&db, &w.backer, &open.id, contribution(100), &on, at(0, 1))
+            .await
+            .expect("a second pledge before the owner is staff");
+        let other_channel = add_channel(&db, &w.server).await;
+        make_staff(&db, &mut w.owner).await;
+
+        let tank_before = tank(&db, &launched.id).await;
+        let goals_before = db.fetch_open_prot_goals_by_server(&w.server).await.unwrap();
+        let now = at(0, 2);
+        let refusals = [
+            error_type(
+                create_prot_launch_goal(
+                    &db,
+                    &w.owner,
+                    &w.server,
+                    v0::DataProtLaunchGoal {
+                        slots: 10,
+                        days: 30,
+                        nonce: Ulid::new().to_string(),
+                    },
+                    &on,
+                    now,
+                )
+                .await,
+            ),
+            error_type(
+                create_prot_upgrade_goal(
+                    &db,
+                    &w.owner,
+                    &w.channel,
+                    v0::DataProtUpgradeGoal {
+                        slots: 25,
+                        nonce: Ulid::new().to_string(),
+                    },
+                    &on,
+                    now,
+                )
+                .await,
+            ),
+            error_type(
+                launch_prot_goal(
+                    &db,
+                    &w.owner,
+                    &open.id,
+                    v0::DataProtGoalLaunch {
+                        channel_id: other_channel.clone(),
+                    },
+                    &on,
+                    now,
+                )
+                .await,
+            ),
+            error_type(
+                change_prot_tier(
+                    &db,
+                    &w.owner,
+                    &w.channel,
+                    v0::DataProtTier {
+                        slots: 25,
+                        nonce: Ulid::new().to_string(),
+                    },
+                    &on,
+                    now,
+                )
+                .await,
+            ),
+            error_type(pledge_prot(&db, &w.backer, &open.id, contribution(100), &on, now).await),
+            error_type(
+                contribute_prot(&db, &w.backer, &w.channel, contribution(100), &on, now).await,
+            ),
+        ];
+        for (index, refusal) in refusals.iter().enumerate() {
+            assert!(
+                matches!(refusal, ErrorType::InvalidOperation),
+                "staff-owned write {index}: {refusal:?}"
+            );
+        }
+        assert_eq!(tank(&db, &launched.id).await, tank_before);
+        assert_eq!(
+            db.fetch_open_prot_goals_by_server(&w.server).await.unwrap(),
+            goals_before
+        );
+        assert!(db
+            .fetch_prot_tank_by_channel(&other_channel)
+            .await
+            .unwrap()
+            .is_none());
+
+        // The pledged money can still leave: a member withdraws, the owner
+        // cancels
+        withdraw_prot_pledge(&db, &w.backer, &open.id, &held.pledge.id, &on, now)
+            .await
+            .expect("withdraw stays open in a staff-owned server");
+
+        // Control, same fixture: the same owner made plain again opens an
+        // upgrade goal, changes the tier and takes a contribution, so each
+        // refusal above was the staff rule and not another one
+        db.update_user(
+            &w.owner.id,
+            &PartialUser {
+                privileged: Some(false),
+                ..Default::default()
+            },
+            vec![],
+        )
+        .await
+        .expect("make plain");
+        w.owner.privileged = false;
+        create_prot_upgrade_goal(
+            &db,
+            &w.owner,
+            &w.channel,
+            v0::DataProtUpgradeGoal {
+                slots: 25,
+                nonce: Ulid::new().to_string(),
+            },
+            &on,
+            now,
+        )
+        .await
+        .expect("upgrade goal once the owner is plain");
+        contribute_prot(&db, &w.backer, &w.channel, contribution(100), &on, now)
+            .await
+            .expect("contribution once the owner is plain");
+        cancel_prot_goal(&db, &w.owner, &open.id, &on, now)
+            .await
+            .expect("cancel");
         drop_db(&db).await;
     }
 
