@@ -358,6 +358,15 @@ pub async fn edit(
         // nothing and keeps it. `None` in a partial is a no-op and a
         // `FieldsServer` remove would reach members, so it is `Some(false)`.
         if owner != server.owner {
+            // Final audit 1 (S1 amendment 2026-12): the first pass at the
+            // old creator-owner's unused grants, before the owner write.
+            // The next owner can protect only once that write lands (protect
+            // claims the server filtered on its owner), so it never meets one
+            // of them; a failure here refuses the edit with nothing written.
+            // The pass after the write catches a grant racing this transfer.
+            if server.owner_is_creator == Some(true) {
+                end_unused_grants(db, &server.id, &server.owner).await?;
+            }
             partial.owner_is_creator = Some(false);
             server.owner_is_creator = Some(false);
         }
@@ -373,6 +382,25 @@ pub async fn edit(
     // below: that sync can still return an error, which must not lose the
     // record of an edit that has already landed.
     record_audit_entries(db, &user, &server_before_edit, &server, reason).await;
+
+    // S1 amendment 2026-12 ("staff owner", final audit 1): the grants a
+    // creator-owner gave itself and never used stay behind (only a creator-
+    // owner grants without a ticket). Without this, its one-click grant on a
+    // channel it did not go on to protect would let the next owner protect
+    // that channel for free. This second pass runs after the owner write
+    // (the first ran before it, step 5): a ticketless grant racing this
+    // transfer either wrote its row before this read (deleted here) or
+    // re-reads the server after its own write and deletes the row itself.
+    // The error is kept and answered after the re-sync, like the guest
+    // removal below; it is logged as an AUDIT failure, since a retry of the
+    // same edit no longer changes the owner and does not run this again.
+    let grants_ended = if server_before_edit.owner != server.owner
+        && server_before_edit.owner_is_creator == Some(true)
+    {
+        end_unused_grants(db, &server.id, &server_before_edit.owner).await
+    } else {
+        Ok(())
+    };
 
     // Turning guest access off removes the guests already in the server:
     // every one of them stops being accepted at once, and their accounts
@@ -410,6 +438,7 @@ pub async fn edit(
     )
     .await?;
 
+    grants_ended?;
     guests_removed?;
 
     Ok(Json(server.into()))
@@ -605,6 +634,34 @@ fn server_update_changes(before: &Server, after: &Server) -> Vec<AuditLogChange>
     );
 
     changes
+}
+
+/// Delete `old_owner`'s unused `AdminGrant` entitlements of the server after
+/// an ownership transfer (final audit 1), with an audit line naming the
+/// channels; a failure is logged and returned
+async fn end_unused_grants(db: &Database, server_id: &str, old_owner: &str) -> Result<()> {
+    match db.delete_unused_admin_grants(server_id, old_owner).await {
+        Ok(channels) => {
+            if !channels.is_empty() {
+                log::info!(
+                    "AUDIT protected_entitlement_end: server={} granted_by={} channels={:?} cause=owner_change",
+                    server_id,
+                    old_owner,
+                    channels
+                );
+            }
+            Ok(())
+        }
+        Err(error) => {
+            log::error!(
+                "AUDIT protected_entitlement_end failed: server={} granted_by={} cause=owner_change: {:?}",
+                server_id,
+                old_owner,
+                error
+            );
+            Err(error)
+        }
+    }
 }
 
 /// `ChannelProtected` if any channel of `server` is protected: every id
@@ -1738,6 +1795,138 @@ mod test {
             .owner_is_creator
     }
 
+    /// An Active `AdminGrant` row on `channel` of `server_id`, granted by
+    /// `granted_by`
+    async fn grant_by(
+        harness: &TestHarness,
+        channel: &revolt_database::Channel,
+        server_id: &str,
+        granted_by: &str,
+    ) {
+        let now = iso8601_timestamp::Timestamp::now_utc();
+        harness
+            .db
+            .upsert_channel_entitlement(
+                &revolt_database::ChannelEntitlement {
+                    id: ulid::Ulid::new().to_string(),
+                    channel_id: channel.id().to_string(),
+                    server_id: server_id.to_string(),
+                    source: revolt_database::ChannelEntitlementSource::AdminGrant,
+                    slot_cap: 10,
+                    device_cap: None,
+                    state: revolt_database::ChannelEntitlementState::Active,
+                    granted_by: granted_by.to_string(),
+                    created_at: now,
+                },
+                now,
+            )
+            .await
+            .expect("`ChannelEntitlement`");
+    }
+
+    /// Who granted `channel`'s entitlement, `None` without one
+    async fn granted_by(
+        harness: &TestHarness,
+        channel: &revolt_database::Channel,
+    ) -> Option<String> {
+        harness
+            .db
+            .fetch_channel_entitlement(channel.id())
+            .await
+            .expect("the entitlement read")
+            .map(|row| row.granted_by)
+    }
+
+    /// Final audit 1 (S1 amendment 2026-12, "staff owner"): when the server
+    /// changes owner, the grants its creator-owner gave itself and never
+    /// used are deleted, so the next owner cannot protect those channels for
+    /// free. Another account's grant on the same server stays, and naming
+    /// the current owner again deletes nothing. Controls: both passes
+    /// dropped from `edit` (the creator's grant survives the handover); the
+    /// driver's granter filter dropped (the support grant goes too).
+    #[test]
+    fn a_transfer_deletes_the_old_owners_unused_grants() {
+        crate::util::test::rt().block_on(a_transfer_deletes_the_old_owners_unused_grants_case())
+    }
+
+    async fn a_transfer_deletes_the_old_owners_unused_grants_case() {
+        const SUPPORT: &str = "01HZXSUPPORTSUPPORTSUPPORT";
+        let harness = TestHarness::new().await;
+        let (staff_account, staff_session, mut staff) = harness.new_user().await;
+        staff
+            .update(
+                &harness.db,
+                PartialUser {
+                    privileged: Some(true),
+                    ..Default::default()
+                },
+                vec![],
+            )
+            .await
+            .expect("staff");
+        let (_, _, heir) = harness.new_user().await;
+        let (server, _) = harness.new_server(&staff).await;
+        assert_eq!(server.owner_is_creator, Some(true));
+        for user in [&staff, &heir] {
+            Member::create(&harness.db, &server, user, None)
+                .await
+                .expect("`Member`");
+        }
+        let own = harness.new_channel(&server).await;
+        let support = harness.new_channel(&server).await;
+        grant_by(&harness, &own, &server.id, &staff.id).await;
+        grant_by(&harness, &support, &server.id, SUPPORT).await;
+
+        // The owner names itself: nothing is deleted
+        let ticket = mfa_ticket(&harness, &staff_account.id).await;
+        let (status, body) = edit_with_headers(
+            &harness,
+            &server.id,
+            &staff_session,
+            json!({ "owner": staff.id }),
+            None,
+            Some(ticket.as_str()),
+        )
+        .await;
+        assert_eq!(status, Status::Ok, "{body}");
+        assert_eq!(
+            granted_by(&harness, &own).await,
+            Some(staff.id.clone()),
+            "same owner"
+        );
+        assert_eq!(
+            granted_by(&harness, &support).await,
+            Some(SUPPORT.to_string())
+        );
+
+        // The handover deletes the creator's own unused grant only
+        let ticket = mfa_ticket(&harness, &staff_account.id).await;
+        let (status, body) = edit_with_headers(
+            &harness,
+            &server.id,
+            &staff_session,
+            json!({ "owner": heir.id }),
+            None,
+            Some(ticket.as_str()),
+        )
+        .await;
+        assert_eq!(status, Status::Ok, "{body}");
+        assert_eq!(
+            harness.db.fetch_server(&server.id).await.unwrap().owner,
+            heir.id
+        );
+        assert_eq!(
+            granted_by(&harness, &own).await,
+            None,
+            "the old owner's grant"
+        );
+        assert_eq!(
+            granted_by(&harness, &support).await,
+            Some(SUPPORT.to_string()),
+            "another account's grant"
+        );
+    }
+
     /// S1 amendment 2026-11 ("staff owner"): a server starts with
     /// `owner_is_creator: Some(true)`, and every change to a different
     /// owner stores `Some(false)` in the same write, whoever makes it: the
@@ -2815,6 +3004,8 @@ mod test {
              if owner_user.is_guest() \u{7b} \
              return Err(create_error!(GuestNotAllowed)); \u{7d} \
              if owner != server.owner \u{7b} \
+             if server.owner_is_creator == Some(true) \u{7b} \
+             end_unused_grants(db, &server.id, &server.owner).await?; \u{7d} \
              partial.owner_is_creator = Some(false); \
              server.owner_is_creator = Some(false); \u{7d} \
              server.owner = owner; \
@@ -2827,7 +3018,9 @@ mod test {
         );
         assert_eq!(body.matches("server.owner = ").count(), 1, "{body}");
         assert_eq!(body.matches("owner_user.is_guest()").count(), 1, "{body}");
-        assert_eq!(body.matches("owner_is_creator").count(), 2, "{body}");
+        // Two writes of the flag, and the two checks that the old owner
+        // created the server (before and after the owner write).
+        assert_eq!(body.matches("owner_is_creator").count(), 4, "{body}");
         assert_eq!(
             body.matches("owner_is_creator = Some(true)").count(),
             0,

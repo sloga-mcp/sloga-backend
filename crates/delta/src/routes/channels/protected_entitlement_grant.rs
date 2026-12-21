@@ -105,7 +105,37 @@ pub async fn grant_entitlement(
         stored.device_cap
     );
 
+    // Final audit 1 (S1 amendment 2026-12): a ticketless grant re-reads the
+    // server after its write. A transfer that wrote the new owner before
+    // this read may have deleted the old owner's unused grants before this
+    // row existed; the row is deleted here instead, and the grant gets the
+    // answer it would have got had the transfer come first.
+    if validated_ticket.is_none() {
+        undo_if_no_longer_creator(db, &user, server_id).await?;
+    }
+
     Ok(Json(stored.into()))
+}
+
+/// The ticketless grant's re-check after its write (final audit 1): while
+/// `user` still owns the server and created it, nothing happens; otherwise
+/// `user`'s unused grants of the server are deleted
+/// (`delete_unused_admin_grants`) and the grant is refused with
+/// `InvalidCredentials`
+async fn undo_if_no_longer_creator(db: &Database, user: &User, server_id: &str) -> Result<()> {
+    let server = db.fetch_server(server_id).await?;
+    if !barred_privileged(user, &server) {
+        return Ok(());
+    }
+
+    let channels = db.delete_unused_admin_grants(server_id, &user.id).await?;
+    log::info!(
+        "AUDIT protected_entitlement_end: server={} granted_by={} channels={:?} cause=grant_after_owner_change",
+        server_id,
+        user.id,
+        channels
+    );
+    Err(create_error!(InvalidCredentials))
 }
 
 #[cfg(test)]
@@ -830,6 +860,125 @@ mod test {
             ))
             .await
         })
+    }
+
+    /// Final audit 1 (S1 amendment 2026-12): the ticketless grant's
+    /// re-check after its write. While the staff account still owns the
+    /// server it created, its row stays; once the server has another owner
+    /// (a transfer whose owner write came before the re-read), its unused
+    /// grants there are deleted and the grant is refused with
+    /// `InvalidCredentials`, the answer a transfer that lands first gives.
+    /// Control: the delete dropped from `undo_if_no_longer_creator` (the row
+    /// survives).
+    #[test]
+    fn a_grant_that_loses_the_race_with_a_transfer_is_undone() {
+        crate::util::test::rt().block_on(Box::pin(
+            a_grant_that_loses_the_race_with_a_transfer_is_undone_case(),
+        ))
+    }
+
+    async fn a_grant_that_loses_the_race_with_a_transfer_is_undone_case() {
+        let harness = TestHarness::new().await;
+        let (_, _, staff) = harness.new_user().await;
+        let staff = make_staff(&harness, &staff).await;
+        let (server, channel) = harness.new_protectable_channel(&staff).await;
+        assert_eq!(server.owner_is_creator, Some(true));
+        let (_, _, heir) = harness.new_user().await;
+        harness.join_server(&server, &heir).await;
+
+        let now = iso8601_timestamp::Timestamp::now_utc();
+        harness
+            .db
+            .upsert_channel_entitlement(
+                &ChannelEntitlement {
+                    id: ulid::Ulid::new().to_string(),
+                    channel_id: channel.id().to_string(),
+                    server_id: server.id.clone(),
+                    source: revolt_database::ChannelEntitlementSource::AdminGrant,
+                    slot_cap: FIXTURE_SLOT_CAP,
+                    device_cap: None,
+                    state: revolt_database::ChannelEntitlementState::Active,
+                    granted_by: staff.id.clone(),
+                    created_at: now,
+                },
+                now,
+            )
+            .await
+            .expect("the staff owner's grant");
+
+        super::undo_if_no_longer_creator(&harness.db, &staff, &server.id)
+            .await
+            .expect("the creator owner keeps its grant");
+        assert!(harness
+            .db
+            .fetch_channel_entitlement(channel.id())
+            .await
+            .unwrap()
+            .is_some());
+
+        harness
+            .db
+            .update_server(
+                &server.id,
+                &revolt_database::PartialServer {
+                    owner: Some(heir.id.clone()),
+                    owner_is_creator: Some(false),
+                    ..Default::default()
+                },
+                vec![],
+            )
+            .await
+            .expect("the transfer's owner write");
+        let error = super::undo_if_no_longer_creator(&harness.db, &staff, &server.id)
+            .await
+            .expect_err("no longer the creator owner");
+        assert!(
+            matches!(
+                error.error_type,
+                revolt_result::ErrorType::InvalidCredentials
+            ),
+            "{error:?}"
+        );
+        assert!(harness
+            .db
+            .fetch_channel_entitlement(channel.id())
+            .await
+            .unwrap()
+            .is_none());
+    }
+
+    /// Where the re-check sits in the route: after the upsert, for a
+    /// ticketless grant only, its error returned. Controls: the call
+    /// dropped, moved above the upsert, or run for every grant.
+    #[test]
+    fn the_route_rechecks_a_ticketless_grant_after_its_write() {
+        const SOURCE: &str = include_str!("protected_entitlement_grant.rs");
+        const RECHECK: &str = concat!(
+            "if validated_ticket.is_none() { ",
+            "undo_if_no_longer_creator(db, &user, server_id).await?; }"
+        );
+        let route = &SOURCE[SOURCE
+            .find("pub async fn grant_entitlement(")
+            .expect("the route")
+            ..SOURCE
+                .find("async fn undo_if_no_longer_creator(")
+                .expect("the re-check")];
+        let body = route
+            .lines()
+            .filter(|line| !line.trim_start().starts_with("//"))
+            .map(str::trim)
+            .collect::<Vec<_>>()
+            .join(" ");
+        assert_eq!(
+            body.matches("undo_if_no_longer_creator(").count(),
+            1,
+            "{body}"
+        );
+        let recheck = body.find(RECHECK).unwrap_or_else(|| panic!("{body}"));
+        let upsert = body
+            .find(".upsert_channel_entitlement(")
+            .expect("the upsert");
+        assert!(upsert < recheck, "the re-check follows the write: {body}");
     }
 
     #[test]

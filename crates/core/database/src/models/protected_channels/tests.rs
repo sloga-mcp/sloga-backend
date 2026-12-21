@@ -1482,6 +1482,111 @@ async fn forced_release_releases_the_seat_and_adds_one_pending_removal() {
     });
 }
 
+/// Final audit 1 (S1 amendment 2026-12, "staff owner"):
+/// `delete_unused_admin_grants` deletes the granter's `AdminGrant` rows of
+/// the server whose channel is unprotected or gone, and returns their
+/// channel ids; the protected channel's row, another granter's row, a `Prot`
+/// row and another server's row stay, and a second call finds nothing.
+/// Controls: the protected-channel skip dropped (the protected row goes);
+/// the granter filter dropped (the other granter's row goes).
+#[tokio::test]
+async fn unused_admin_grants_of_one_granter_are_deleted() {
+    database_test!(|db| async move {
+        const OTHER_SERVER: &str = "01HZXOTHEROTHEROTHEROTHERX";
+        server_ready(&db).await;
+        insert_server(&db, OTHER_SERVER, USER_A).await;
+
+        // `CHANNEL` protected on a grant that `USER_A` then rewrites as its own
+        protected_in(&db, CHANNEL, 5).await;
+        let mut regrant = entitlement(5);
+        regrant.granted_by = USER_A.to_string();
+        db.upsert_channel_entitlement(&regrant, at(0))
+            .await
+            .unwrap();
+
+        let unused = race_channel(901);
+        let other_granter = race_channel(902);
+        let paid = race_channel(903);
+        let elsewhere = race_channel(904);
+        let gone = race_channel(905);
+        for (channel_id, server_id, granted_by, source, with_channel) in [
+            (
+                &unused,
+                SERVER,
+                USER_A,
+                ChannelEntitlementSource::AdminGrant,
+                true,
+            ),
+            (
+                &other_granter,
+                SERVER,
+                "admin",
+                ChannelEntitlementSource::AdminGrant,
+                true,
+            ),
+            (&paid, SERVER, USER_A, ChannelEntitlementSource::Prot, true),
+            (
+                &elsewhere,
+                OTHER_SERVER,
+                USER_A,
+                ChannelEntitlementSource::AdminGrant,
+                true,
+            ),
+            (
+                &gone,
+                SERVER,
+                USER_A,
+                ChannelEntitlementSource::AdminGrant,
+                false,
+            ),
+        ] {
+            if with_channel {
+                let mut channel = text_channel(None);
+                if let Channel::TextChannel { id, server, .. } = &mut channel {
+                    *id = channel_id.clone();
+                    *server = server_id.to_string();
+                }
+                db.insert_channel(&channel).await.unwrap();
+            }
+            let mut grant = entitlement(5);
+            grant.channel_id = channel_id.clone();
+            grant.server_id = server_id.to_string();
+            grant.granted_by = granted_by.to_string();
+            grant.source = source;
+            db.upsert_channel_entitlement(&grant, at(0)).await.unwrap();
+        }
+
+        let mut expected = vec![unused.clone(), gone.clone()];
+        expected.sort();
+        assert_eq!(
+            db.delete_unused_admin_grants(SERVER, USER_A).await.unwrap(),
+            expected
+        );
+        for (channel_id, kept) in [
+            (CHANNEL.to_string(), true),
+            (unused, false),
+            (other_granter, true),
+            (paid, true),
+            (elsewhere, true),
+            (gone, false),
+        ] {
+            assert_eq!(
+                db.fetch_channel_entitlement(&channel_id)
+                    .await
+                    .unwrap()
+                    .is_some(),
+                kept,
+                "{channel_id}"
+            );
+        }
+        assert!(db
+            .delete_unused_admin_grants(SERVER, USER_A)
+            .await
+            .unwrap()
+            .is_empty());
+    });
+}
+
 #[tokio::test]
 async fn entitlement_upsert_refuses_a_cap_below_the_seats_in_use() {
     database_test!(|db| async move {

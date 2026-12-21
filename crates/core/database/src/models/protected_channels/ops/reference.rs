@@ -252,6 +252,35 @@ impl AbstractProtectedChannels for ReferenceDb {
         Ok(channel_ids.into_iter().collect())
     }
 
+    async fn delete_unused_admin_grants(
+        &self,
+        server_id: &str,
+        granted_by: &str,
+    ) -> Result<Vec<String>> {
+        let channels = self.channels.lock().await;
+        let mut entitlements = self.channel_entitlements.lock().await;
+
+        let unused: Vec<(String, String)> = entitlements
+            .values()
+            .filter(|row| {
+                row.server_id == server_id
+                    && row.granted_by == granted_by
+                    && row.source == crate::ChannelEntitlementSource::AdminGrant
+                    && !channels
+                        .get(&row.channel_id)
+                        .is_some_and(Channel::is_protected)
+            })
+            .map(|row| (row.id.clone(), row.channel_id.clone()))
+            .collect();
+
+        let mut channel_ids = BTreeSet::new();
+        for (id, channel_id) in unused {
+            entitlements.remove(&id);
+            channel_ids.insert(channel_id);
+        }
+        Ok(channel_ids.into_iter().collect())
+    }
+
     async fn fetch_channel_seats(&self, channel_id: &str) -> Result<Vec<ChannelSeat>> {
         let seats = self.channel_seats.lock().await;
         let mut rows: Vec<ChannelSeat> = seats

@@ -99,6 +99,27 @@ pub trait AbstractProtectedChannels: Sync + Send {
     /// neither left behind nor transferable.
     async fn fetch_entitled_channel_ids(&self, server_id: &str) -> Result<Vec<String>>;
 
+    /// Delete every `AdminGrant` entitlement of `server_id` that
+    /// `granted_by` granted and no protect has used (its channel is not
+    /// protected, or is gone), and return their channel ids, sorted and
+    /// unique. S1 amendment 2026-12 ("staff owner", final audit 1): an
+    /// ownership transfer calls it for the old owner after the owner write,
+    /// so a grant a staff creator-owner gave itself never reaches the next
+    /// owner as free protection, and a ticketless grant calls it for its
+    /// own account when the server it re-reads after its write is no longer
+    /// one it created (`protected_entitlement_grant`). The channels are
+    /// read under the same lock (Reference, `channels` before
+    /// `channel_entitlements`) or in the same transaction, which writes each
+    /// unprotected channel whose row it deletes (Mongo, `touch`): a protect
+    /// that commits first keeps its row, and one that commits after finds
+    /// none. `Prot` and `Crowdfund` rows and other accounts' grants are never
+    /// touched.
+    async fn delete_unused_admin_grants(
+        &self,
+        server_id: &str,
+        granted_by: &str,
+    ) -> Result<Vec<String>>;
+
     /// Every seat row of a channel (active, cooling and expired)
     async fn fetch_channel_seats(&self, channel_id: &str) -> Result<Vec<ChannelSeat>>;
 

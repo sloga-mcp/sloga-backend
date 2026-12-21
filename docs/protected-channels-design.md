@@ -150,7 +150,15 @@ marked "Staff owner".
 
 **Rule for every future owner writer (Staff owner).** Any code that changes `Server.owner`
 (today only `server_edit.rs`; later S2b transfer and S2-D23 succession) MUST set
-`owner_is_creator = Some(false)` in the same write. S2b MUST refuse a privileged recipient
+`owner_is_creator = Some(false)` in the same write, and, when the old owner created the
+server, MUST call `delete_unused_admin_grants(server, old owner)` both just before that write
+(so the next owner, who can protect only once it lands, never meets one) and after it
+(final audit 1, 2026-12): an `AdminGrant`
+the old owner gave and no protect used (channel unprotected or gone) is deleted, so a staff
+creator-owner's one-click grant never becomes free protection for the next owner. Grants by
+other accounts and paid rows stay. A ticketless grant re-reads the server after its write and,
+if its caller is no longer the creator-owner, deletes its own unused grants there and answers
+`InvalidCredentials`, so a grant racing the transfer cannot survive it. S2b MUST refuse a privileged recipient
 of a server that has a protected channel (S2-D25), and S2-D23 succession keeps "never staff".
 S9 (D7, recorded, not built): a staff owner removing a member of its own channel acts as
 owner (the 14-day cooldown applies; the staff "free the seat at once" path refuses the actor's

@@ -740,6 +740,58 @@ impl MongoDb {
         }
     }
 
+    /// `delete_unused_admin_grants`: the granter's `AdminGrant` rows of the
+    /// server, each deleted unless its channel is protected. An unprotected
+    /// channel is written (`touch`) before its row goes, so a protect that
+    /// commits after this transaction's snapshot write-conflicts it and the
+    /// retry sees the channel protected. The delete is filtered on the
+    /// granter and the source too, so a grant rewritten in between (another
+    /// account's upsert also write-conflicts here) is not deleted.
+    async fn delete_unused_admin_grants_attempt(
+        &self,
+        session: &mut ClientSession,
+        server_id: &str,
+        granted_by: &str,
+    ) -> Attempt<Vec<String>> {
+        let rows: Vec<ChannelEntitlement> = find_all(
+            &self.col(COL_ENTITLEMENTS),
+            doc! {
+                "server_id": server_id,
+                "granted_by": granted_by,
+                "source": "AdminGrant"
+            },
+            session,
+            COL_ENTITLEMENTS,
+        )
+        .await?;
+
+        let mut channel_ids = BTreeSet::new();
+        for row in rows {
+            match self.find_channel(session, &row.channel_id).await? {
+                Some(channel) if channel.is_protected() => continue,
+                Some(_) => {
+                    self.touch(session, COL_CHANNELS, doc! { "_id": &row.channel_id })
+                        .await?
+                }
+                None => {}
+            }
+            let deleted = self
+                .col::<Document>(COL_ENTITLEMENTS)
+                .delete_one(doc! {
+                    "_id": &row.id,
+                    "granted_by": granted_by,
+                    "source": "AdminGrant"
+                })
+                .session(&mut *session)
+                .await
+                .map_err(db_err("delete_one", COL_ENTITLEMENTS))?;
+            if deleted.deleted_count == 1 {
+                channel_ids.insert(row.channel_id);
+            }
+        }
+        Ok(channel_ids.into_iter().collect())
+    }
+
     async fn snapshot_attempt(
         &self,
         session: &mut ClientSession,
@@ -1854,6 +1906,18 @@ impl AbstractProtectedChannels for MongoDb {
             channel_ids.insert(channel_id.to_string());
         }
         Ok(channel_ids.into_iter().collect())
+    }
+
+    async fn delete_unused_admin_grants(
+        &self,
+        server_id: &str,
+        granted_by: &str,
+    ) -> Result<Vec<String>> {
+        run_transaction!(self, |session| self.delete_unused_admin_grants_attempt(
+            &mut session,
+            server_id,
+            granted_by
+        ))
     }
 
     async fn fetch_channel_seats(&self, channel_id: &str) -> Result<Vec<ChannelSeat>> {
