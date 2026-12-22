@@ -2575,6 +2575,124 @@ mod tests {
         })
     }
 
+    /// R24 (S2-D1b, 3.1.1, #190): what a Call create at the ids anyone can
+    /// compute from a channel id says about a hidden channel. `v2` picks the
+    /// hidden protected channel's list format. The channel has two Text
+    /// generations; the prober cannot view it. For each target and
+    /// generation, the answers of a Call create AT the public id and of one
+    /// that SUPERSEDES it, each in a fresh voice channel of the prober's.
+    async fn guessed_id_probes(v2: bool) -> Vec<(&'static str, Vec<String>)> {
+        let fixture = fixture().await;
+        let harness = &fixture.harness;
+        let db = fixture.db();
+        let channel_id = fixture.channel_id();
+
+        // Two stored generations, under the format's own ids
+        let salt = salt_of(0x5a);
+        if v2 {
+            make_v2(db, channel_id, &salt).await;
+        }
+        let id = |generation| {
+            if v2 {
+                v2_group_id(channel_id, generation, &salt)
+            } else {
+                text_group_id(channel_id, generation)
+            }
+        };
+        for (generation, supersedes) in [(0, None), (1, Some(id(0)))] {
+            let request = v0::DataCreateMlsGroup {
+                group_id: id(generation),
+                ..fixture.owner_request_p2(Some(generation), supersedes.as_deref())
+            };
+            assert_created(fixture.create_as_owner(request).await, "the text group");
+        }
+
+        let (_, session, prober) = harness.new_user().await;
+        harness
+            .join_server(&fixture.protected.server, &prober)
+            .await;
+        let device = harness.new_e2ee_device(&prober, &session.id, 0x41).await;
+        hide(db, &fixture.protected.channel).await;
+        let hidden = db.fetch_channel(channel_id).await.expect("the channel");
+        assert!(require_channel_access(db, &prober, &hidden).await.is_err());
+        let unprotected = harness.new_channel(&fixture.protected.server).await;
+        hide(db, &unprotected).await;
+
+        let mut answers = vec![];
+        for (target, target_id) in [
+            ("hidden protected", channel_id.to_string()),
+            ("hidden unprotected", unprotected.id().to_string()),
+            ("never existed", Ulid::new().to_string()),
+        ] {
+            let mut seen = vec![];
+            for generation in [1, 2] {
+                let guess = text_group_id(&target_id, generation);
+                for (group_id, supersedes) in
+                    [(random_group_id(), Some(guess.clone())), (guess, None)]
+                {
+                    let voice = voice_channel(harness, &fixture.protected, &prober).await;
+                    let request = v0::DataCreateMlsGroup {
+                        group_id,
+                        channel_id: voice.id().to_string(),
+                        device_id: device.device_id.clone(),
+                        supersedes,
+                        kind: Some(v0::MlsGroupKind::Call),
+                        generation: None,
+                        protocol: None,
+                    };
+                    seen.push(match create(harness, &prober, &session, request).await {
+                        Ok((conflict, body)) => format!("{conflict} {body:?}"),
+                        Err(error) => serde_json::to_string(&error).expect("an error body"),
+                    });
+                }
+            }
+            answers.push((target, seen));
+        }
+        answers
+    }
+
+    /// R24 closed: on a v2 channel the probes read the same as on a hidden
+    /// unprotected channel and on one that never existed
+    #[test]
+    fn a_call_create_at_a_guessed_id_tells_nothing_about_a_hidden_v2_channel() {
+        on_a_roomy_stack(|| {
+            crate::util::test::rt().block_on(Box::pin(async {
+                let answers = guessed_id_probes(true).await;
+                for (target, seen) in &answers {
+                    assert_eq!(seen, &answers[1].1, "{target}: {answers:#?}");
+                }
+                // The probes ran: every create at a guessed id was served
+                for created in answers[0].1.iter().skip(1).step_by(2) {
+                    assert_eq!(created, "false Created", "{answers:#?}");
+                }
+            }))
+        })
+    }
+
+    /// The control: the same probes DO tell a hidden v1 channel apart, at the
+    /// generation it has and not at the next one. A channel is v1 only
+    /// when it was protected with `formats_v2` off, so that flag goes on
+    /// together with `enabled`
+    #[test]
+    fn a_call_create_at_a_guessed_id_reveals_a_hidden_v1_channel() {
+        on_a_roomy_stack(|| {
+            crate::util::test::rt().block_on(Box::pin(async {
+                let answers = guessed_id_probes(false).await;
+                assert_eq!(answers[1].1, answers[2].1, "{answers:#?}");
+                for (probe, (protected, unprotected)) in
+                    answers[0].1.iter().zip(&answers[1].1).enumerate()
+                {
+                    let stored = probe < 2;
+                    assert_eq!(
+                        protected != unprotected,
+                        stored,
+                        "probe {probe}: {answers:#?}"
+                    );
+                }
+            }))
+        })
+    }
+
     /// The stored `history_visible_at_create` of `group_id`
     async fn visible_at_create(db: &Database, group_id: &str) -> Option<bool> {
         db.fetch_mls_group(group_id)
