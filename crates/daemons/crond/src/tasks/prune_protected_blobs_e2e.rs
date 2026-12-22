@@ -917,7 +917,8 @@ async fn a_purge_destroys_the_channels_files() {
         .db
         .purge_protected_channel_content(&place.channel)
         .await
-        .expect("purge");
+        .expect("purge")
+        .expect("no legal hold");
     assert_eq!((counts.messages, counts.blobs), (2, 3));
 
     world

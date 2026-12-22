@@ -92,8 +92,8 @@ pub const PROT_PUSH_FREEZE: &str =
     "A Protected channel you're in is frozen. Messages can't be sent until it's topped up.";
 /// Push text of the Deleted notice (expiry only)
 pub const PROT_PUSH_DELETED: &str = concat!(
-    "A Protected channel you were in was deleted from Sloga's servers ",
-    "because it ran out of Prot."
+    "The protected messages in a channel you were in were deleted from ",
+    "Sloga's servers because the channel ran out of Prot."
 );
 
 /// Every contribution publishes through this, per process (12.1)
@@ -1720,7 +1720,8 @@ async fn land_or_abandon(
 /// 26). A delete cut short is finished by its retry; a file whose send landed
 /// after the mark is the reconciler's. Any other channel is purged behind its
 /// Deleted tombstone; the purge refuses without one, and the pass is not
-/// counted.
+/// counted. Nor is it while the server is under a legal hold: nothing goes,
+/// and every tick asks again until the hold is cleared.
 async fn purge_tank_content(db: &Database, tank: &ProtTank, now_ms: i64) -> Result<()> {
     if let Some(channel_id) = tank_channel(tank) {
         let channel_gone = match db.fetch_channel(channel_id).await {
@@ -1742,7 +1743,14 @@ async fn purge_tank_content(db: &Database, tank: &ProtTank, now_ms: i64) -> Resu
                 tank.purge_passes + 1
             );
         } else {
-            let counts = db.purge_protected_channel_content(channel_id).await?;
+            let Some(counts) = db.purge_protected_channel_content(channel_id).await? else {
+                log::info!(
+                    "PROT_PURGE_HELD tank={} channel={channel_id}: the server is under a legal \
+                     hold; the pass waits",
+                    tank.id
+                );
+                return Ok(());
+            };
             log::info!(
                 "prot: tank {} purge pass {}: {} messages, {} groups, {} commits, {} join \
                  intents, {} envelopes, {} blobs",
@@ -3061,8 +3069,8 @@ mod tests {
             ),
             (
                 ProtNoticeKind::Deleted,
-                "A Protected channel you were in was deleted from Sloga's servers because it ran \
-                 out of Prot.",
+                "The protected messages in a channel you were in were deleted from Sloga's \
+                 servers because the channel ran out of Prot.",
             ),
         ];
         for (kind, text) in expected {
@@ -3402,6 +3410,48 @@ mod tests {
         // Never twice
         run_clock(&db, &rec, &rules, at(70, 2)).await;
         assert!(rec.take_bodies().is_empty());
+        drop_db(&db).await;
+    }
+
+    /// 6.5 (owner decision 2026-12-22): while the server is under a legal hold
+    /// the clock deletes nothing and counts no purge pass, however often it
+    /// runs; the first tick after the hold is cleared purges. Control: the
+    /// held purge counted as a pass (the message is then never deleted).
+    #[tokio::test]
+    async fn the_clock_waits_for_a_legal_hold_and_then_purges() {
+        let db = test_db().await;
+        let rules = rules();
+        let w = world(&db).await;
+        let launched = active_tank(&db, &w, &rules, at(0, 0)).await;
+        let message = ciphertext_message(&db, &w.channel, &w.owner.id).await;
+        let rec = Recorder::default();
+        run_clock(&db, &rec, &rules, at(40, 1)).await;
+        db.begin_prot_settlement(&launched.id, ProtSettleCause::Expiry, at(70, 0))
+            .await
+            .unwrap()
+            .expect("begun");
+        db.settle_prot_tank(&launched.id, at(70, 0)).await.unwrap();
+        db.set_server_legal_hold(&revolt_database::ServerLegalHold {
+            id: w.server.clone(),
+            set_at: timestamp_of(at(69, 0)),
+            set_by: "01ADMIN0000000000000000000".to_string(),
+            note: None,
+        })
+        .await
+        .unwrap();
+
+        for hour in [1, 3, 5] {
+            run_clock(&db, &rec, &rules, at(70, hour)).await;
+            assert_eq!(tank(&db, &launched.id).await.purge_passes, 0);
+            assert!(message_exists(&db, &message).await);
+        }
+
+        db.clear_server_legal_hold(&w.server).await.unwrap();
+        run_clock(&db, &rec, &rules, at(70, 6)).await;
+        assert_eq!(tank(&db, &launched.id).await.purge_passes, 1);
+        assert!(!message_exists(&db, &message).await);
+        run_clock(&db, &rec, &rules, at(70, 8)).await;
+        assert_eq!(tank(&db, &launched.id).await.purge_passes, 2);
         drop_db(&db).await;
     }
 

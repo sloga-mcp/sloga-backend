@@ -106,13 +106,14 @@ const FINAL: ProtEmailTemplate = ProtEmailTemplate {
 };
 
 const DELETED: ProtEmailTemplate = ProtEmailTemplate {
-    subject: "Your Protected channel was deleted",
-    text: "Protected servers and channels on Sloga run on Prot. One of your Protected channels \
-           was deleted from Sloga's servers{{#if date}} on {{date}}{{/if}} because it ran out of \
-           Prot.",
-    html: "<p>Protected servers and channels on Sloga run on Prot. One of your Protected channels \
-           was deleted from Sloga's servers{{#if date}} on {{date}}{{/if}} because it ran out of \
-           Prot.</p>",
+    subject: "Your Protected channel's messages were deleted",
+    text: "Protected servers and channels on Sloga run on Prot. The protected messages in one of \
+           your channels were deleted from Sloga's servers{{#if date}} on {{date}}{{/if}} because \
+           the channel ran out of Prot.",
+    html:
+        "<p>Protected servers and channels on Sloga run on Prot. The protected messages in one of \
+           your channels were deleted from Sloga's servers{{#if date}} on {{date}}{{/if}} because \
+           the channel ran out of Prot.</p>",
     link: "Open Sloga",
 };
 
@@ -834,7 +835,7 @@ mod tests {
         );
         assert_eq!(
             render(ProtEmailKind::Deleted, Some(DATE), true).subject,
-            "Your Protected channel was deleted"
+            "Your Protected channel's messages were deleted"
         );
     }
 
@@ -895,7 +896,7 @@ mod tests {
 
         let deleted = render(ProtEmailKind::Deleted, Some(DATE), true).text;
         assert!(deleted.contains(&format!(
-            "was deleted from Sloga's servers on {DATE_TEXT} because it ran out of Prot."
+            "were deleted from Sloga's servers on {DATE_TEXT} because the channel ran out of Prot."
         )));
     }
 

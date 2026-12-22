@@ -23,16 +23,16 @@ use crate::{
     prot_hours_left, prot_key_burn, prot_key_contrib, prot_key_forfeit_tank,
     prot_key_launch_return, prot_key_pledge, prot_key_pledge_capture, prot_key_pledge_return,
     prot_key_pledge_withdraw, prot_key_settle, prot_key_tier, prot_key_writeoff, prot_next_day,
-    prot_notice_key, prot_payload_hash, prot_pro_rata, prot_tank_account, prot_tank_target_key,
-    prot_user_account, prot_utc_day, seat_list_channel_server, Channel, ChannelEntitlement,
-    ChannelEntitlementSource, ChannelEntitlementState, ChannelSeat, MlsGroupKind, ProtAccount,
-    ProtAmount, ProtBurnOutcome, ProtContributeInput, ProtContributeOutcome, ProtContributorPref,
-    ProtDayPlan, ProtGoal, ProtGoalCloseOutcome, ProtLaunchInput, ProtLedgerEntry, ProtLot,
-    ProtNotice, ProtNoticeKind, ProtPledge, ProtPledgeInput, ProtPledgeOutcome, ProtPosting,
-    ProtPurgeCounts, ProtRef, ProtRuntime, ProtSettleCause, ProtSettlement, ProtTank,
-    ProtTankRules, ProtTankTarget, ProtTermination, ProtTierChangeInput, ReferenceDb,
-    PROT_ACTOR_CLOCK, PROT_ACTOR_GOALS, PROT_ACTOR_SETTLEMENT, PROT_OPEN_GOAL_STATES,
-    PROT_RUNTIME_ID, PROT_SYS_BURNED, PROT_SYS_FORFEITED, PROT_SYS_WRITEOFF,
+    prot_notice_key, prot_payload_hash, prot_pro_rata, prot_purge_kept_boundary, prot_tank_account,
+    prot_tank_target_key, prot_user_account, prot_utc_day, seat_list_channel_server, Channel,
+    ChannelEntitlement, ChannelEntitlementSource, ChannelEntitlementState, ChannelSeat,
+    MlsGroupKind, ProtAccount, ProtAmount, ProtBurnOutcome, ProtContributeInput,
+    ProtContributeOutcome, ProtContributorPref, ProtDayPlan, ProtGoal, ProtGoalCloseOutcome,
+    ProtLaunchInput, ProtLedgerEntry, ProtLot, ProtNotice, ProtNoticeKind, ProtPledge,
+    ProtPledgeInput, ProtPledgeOutcome, ProtPosting, ProtPurgeCounts, ProtRef, ProtRuntime,
+    ProtSettleCause, ProtSettlement, ProtTank, ProtTankRules, ProtTankTarget, ProtTermination,
+    ProtTierChangeInput, ReferenceDb, PROT_ACTOR_CLOCK, PROT_ACTOR_GOALS, PROT_ACTOR_SETTLEMENT,
+    PROT_OPEN_GOAL_STATES, PROT_RUNTIME_ID, PROT_SYS_BURNED, PROT_SYS_FORFEITED, PROT_SYS_WRITEOFF,
 };
 
 use super::super::ops::reference::{
@@ -1552,6 +1552,14 @@ impl AbstractProtTanks for ReferenceDb {
             .get(&input.channel_id)
             .filter(|channel| seat_list_channel_server(channel) == Some(goal.server_id.as_str()))
             .ok_or_else(|| create_error!(NotFound))?;
+        // A channel with threads can never be protected (S1 decision 13), so a
+        // launch on it would only time out and return the pledges
+        if channels.values().any(|other| {
+            matches!(other, Channel::Thread { parent_channel, .. }
+                if *parent_channel == input.channel_id)
+        }) {
+            return Err(create_error!(ProtChannelHasThreads));
+        }
         // With `history_setting` off a launch needs an empty channel, as a
         // direct protect does (S1); on, history is fine (owner 2026-11-26) and
         // the protect step writes B and the keep/delete line (7.2 "S4")
@@ -2641,24 +2649,46 @@ impl AbstractProtTanks for ReferenceDb {
         })
     }
 
-    async fn purge_protected_channel_content(&self, channel_id: &str) -> Result<ProtPurgeCounts> {
+    async fn purge_protected_channel_content(
+        &self,
+        channel_id: &str,
+    ) -> Result<Option<ProtPurgeCounts>> {
         use crate::{AbstractProtectedChannelBlobs, ProtectedBlobDeletedReason};
 
         // The tombstone is checked on its own lock first, so a refused purge
         // marks nothing; it is checked again below under the purge's locks
-        let tombstoned = self
+        let tombstone = self
             .channel_entitlements
             .lock()
             .await
             .values()
-            .any(|entitlement| {
+            .find(|entitlement| {
                 entitlement.channel_id == channel_id
                     && entitlement.state == ChannelEntitlementState::Deleted
-            });
-        if !tombstoned {
+            })
+            .cloned();
+        let Some(tombstone) = tombstone else {
             log::error!("PROT_PURGE_REFUSED channel={channel_id} (no Deleted entitlement)");
             return Err(create_error!(InvalidOperation));
+        };
+
+        // A legal hold on the server stops the whole purge
+        if self
+            .fetch_server_legal_hold_majority(&tombstone.server_id)
+            .await?
+            .is_some()
+        {
+            return Ok(None);
         }
+
+        // The earlier plaintext the owner chose to keep stays
+        let kept_boundary = self
+            .channels
+            .lock()
+            .await
+            .get(channel_id)
+            .and_then(prot_purge_kept_boundary)
+            .map(str::to_string);
 
         // The blobs go before the messages (S3), as on Mongo. The mark takes
         // its own locks, so it runs before the purge's (no trait method is
@@ -2674,6 +2704,15 @@ impl AbstractProtTanks for ReferenceDb {
         let blobs = self
             .mark_protected_blobs_deleted_for_channel(channel_id, reason)
             .await?;
+
+        // Asked again right before the rows go, as on Mongo
+        if self
+            .fetch_server_legal_hold_majority(&tombstone.server_id)
+            .await?
+            .is_some()
+        {
+            return Ok(None);
+        }
 
         let mut messages = self.messages.lock().await;
         let entitlements = self.channel_entitlements.lock().await;
@@ -2693,7 +2732,13 @@ impl AbstractProtTanks for ReferenceDb {
         }
 
         let before = messages.len();
-        messages.retain(|_, message| message.channel != channel_id);
+        messages.retain(|_, message| {
+            message.channel != channel_id
+                || (message.encrypted.is_none()
+                    && kept_boundary
+                        .as_ref()
+                        .is_some_and(|boundary| message.id <= *boundary))
+        });
         let message_count = before - messages.len();
 
         // The Text plane only; the entitlement tombstone, the seats, the seat
@@ -2719,14 +2764,14 @@ impl AbstractProtTanks for ReferenceDb {
         let envelope_count = before - queue.len();
         groups.retain(|id, _| !text_group_ids.contains(id));
 
-        Ok(ProtPurgeCounts {
+        Ok(Some(ProtPurgeCounts {
             messages: message_count as u64,
             groups: text_group_ids.len() as u64,
             commits: commit_count as u64,
             join_intents: intent_count as u64,
             envelopes: envelope_count as u64,
             blobs,
-        })
+        }))
     }
 
     async fn mark_prot_tank_purged(&self, tank_id: &str, now: i64) -> Result<()> {

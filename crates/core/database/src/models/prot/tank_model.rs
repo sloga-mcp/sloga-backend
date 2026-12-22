@@ -12,7 +12,7 @@ use chrono::{DateTime, NaiveDate, NaiveTime, Utc};
 use revolt_models::v0;
 use revolt_result::Result;
 
-use crate::{ChannelEntitlementState, ProtAccount, ProtLedgerEntry};
+use crate::{Channel, ChannelEntitlementState, HistoryWipe, ProtAccount, ProtLedgerEntry};
 
 // Private on purpose: the crate root already exports a `DAY_MS` (referrals),
 // and a second glob export of the same name would make `crate::DAY_MS` ambiguous
@@ -597,6 +597,19 @@ pub struct ProtTermination {
     pub forfeit: Option<ProtLedgerEntry>,
     pub writeoff: Option<ProtLedgerEntry>,
     pub closed_goals: Vec<ProtGoalCloseOutcome>,
+}
+
+/// The history boundary B whose plaintext a purge keeps (6.5): the owner chose
+/// to keep the earlier messages when they protected the channel. `None` when
+/// there is no such history or its wipe was requested: everything goes.
+pub fn prot_purge_kept_boundary(channel: &Channel) -> Option<&str> {
+    match channel {
+        Channel::TextChannel {
+            protected_history: Some(history),
+            ..
+        } if matches!(history.wipe, HistoryWipe::None) => Some(history.boundary.as_str()),
+        _ => None,
+    }
 }
 
 /// `purge_protected_channel_content` (6.5)

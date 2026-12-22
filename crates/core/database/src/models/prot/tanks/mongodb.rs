@@ -37,16 +37,17 @@ use crate::{
     prot_hours_left, prot_key_burn, prot_key_contrib, prot_key_forfeit_tank,
     prot_key_launch_return, prot_key_pledge, prot_key_pledge_capture, prot_key_pledge_return,
     prot_key_pledge_withdraw, prot_key_settle, prot_key_tier, prot_key_writeoff, prot_next_day,
-    prot_notice_key, prot_payload_hash, prot_pro_rata, prot_tank_account, prot_tank_target_key,
-    prot_user_account, prot_utc_day, seat_list_channel_server, AbstractProtLedger, Channel,
-    ChannelEntitlement, ChannelEntitlementSource, ChannelEntitlementState, ChannelSeat, MongoDb,
-    ProtAccount, ProtAmount, ProtBurnOutcome, ProtContributeInput, ProtContributeOutcome,
-    ProtContributorPref, ProtDayPlan, ProtGoal, ProtGoalCloseOutcome, ProtLaunchInput,
-    ProtLedgerEntry, ProtLot, ProtNotice, ProtNoticeKind, ProtPledge, ProtPledgeInput,
-    ProtPledgeOutcome, ProtPosting, ProtPurgeCounts, ProtRef, ProtRuntime, ProtSettleCause,
-    ProtSettlement, ProtTank, ProtTankRules, ProtTankTarget, ProtTermination, ProtTierChangeInput,
-    PROT_ACTOR_CLOCK, PROT_ACTOR_GOALS, PROT_ACTOR_SETTLEMENT, PROT_OPEN_GOAL_STATES,
-    PROT_RUNTIME_ID, PROT_SLOT_TIERS, PROT_SYS_BURNED, PROT_SYS_FORFEITED, PROT_SYS_WRITEOFF,
+    prot_notice_key, prot_payload_hash, prot_pro_rata, prot_purge_kept_boundary, prot_tank_account,
+    prot_tank_target_key, prot_user_account, prot_utc_day, seat_list_channel_server,
+    AbstractProtLedger, Channel, ChannelEntitlement, ChannelEntitlementSource,
+    ChannelEntitlementState, ChannelSeat, MongoDb, ProtAccount, ProtAmount, ProtBurnOutcome,
+    ProtContributeInput, ProtContributeOutcome, ProtContributorPref, ProtDayPlan, ProtGoal,
+    ProtGoalCloseOutcome, ProtLaunchInput, ProtLedgerEntry, ProtLot, ProtNotice, ProtNoticeKind,
+    ProtPledge, ProtPledgeInput, ProtPledgeOutcome, ProtPosting, ProtPurgeCounts, ProtRef,
+    ProtRuntime, ProtSettleCause, ProtSettlement, ProtTank, ProtTankRules, ProtTankTarget,
+    ProtTermination, ProtTierChangeInput, PROT_ACTOR_CLOCK, PROT_ACTOR_GOALS,
+    PROT_ACTOR_SETTLEMENT, PROT_OPEN_GOAL_STATES, PROT_RUNTIME_ID, PROT_SLOT_TIERS,
+    PROT_SYS_BURNED, PROT_SYS_FORFEITED, PROT_SYS_WRITEOFF,
 };
 
 use super::super::ops::mongodb::{
@@ -1248,6 +1249,18 @@ impl ProtTxnBody for LaunchBody {
                     seat_list_channel_server(channel) == Some(goal.server_id.as_str())
                 })
                 .ok_or_else(|| refuse(create_error!(NotFound)))?;
+        // A channel with threads can never be protected (S1 decision 13), so a
+        // launch on it would only time out and return the pledges
+        let thread: Option<Document> = find_one_in(
+            db,
+            session,
+            CHANNELS,
+            doc! { "channel_type": "Thread", "parent_channel": &input.channel_id },
+        )
+        .await?;
+        if thread.is_some() {
+            return Err(refuse(create_error!(ProtChannelHasThreads)));
+        }
         // With `history_setting` off a launch needs an empty channel, as a
         // direct protect does (S1); on, history is fine (owner 2026-11-26) and
         // the protect step writes B and the keep/delete line (7.2 "S4")
@@ -3572,13 +3585,16 @@ impl AbstractProtTanks for MongoDb {
         })
     }
 
-    async fn purge_protected_channel_content(&self, channel_id: &str) -> Result<ProtPurgeCounts> {
+    async fn purge_protected_channel_content(
+        &self,
+        channel_id: &str,
+    ) -> Result<Option<ProtPurgeCounts>> {
         use crate::{AbstractProtectedChannelBlobs, ProtectedBlobDeletedReason};
 
         // NOT a transaction (a channel can hold 10^5 messages); idempotent.
         // Only behind a Deleted tombstone: a purge never touches a channel
         // that can still carry traffic.
-        let tombstone: Option<Document> = read_one(
+        let tombstone: Option<ChannelEntitlement> = read_one(
             self,
             ENTITLEMENTS,
             doc! {
@@ -3587,9 +3603,34 @@ impl AbstractProtTanks for MongoDb {
             },
         )
         .await?;
-        if tombstone.is_none() {
+        let Some(tombstone) = tombstone else {
             log::error!("PROT_PURGE_REFUSED channel={channel_id} (no Deleted entitlement)");
             return Err(create_error!(InvalidOperation));
+        };
+
+        // A legal hold on the server stops the whole purge; a hold that cannot
+        // be read stops it too
+        if self
+            .fetch_server_legal_hold_majority(&tombstone.server_id)
+            .await?
+            .is_some()
+        {
+            return Ok(None);
+        }
+
+        // The earlier plaintext the owner chose to keep stays. A channel that
+        // cannot be read stops the purge; a missing one has nothing to keep.
+        let channel: Option<Channel> = read_one(self, CHANNELS, doc! { "_id": channel_id }).await?;
+        let mut doomed = doc! { "channel": channel_id };
+        if let Some(boundary) = channel.as_ref().and_then(prot_purge_kept_boundary) {
+            // The complement of `fetch_history_wipe_batch`'s rows
+            doomed.insert(
+                "$or",
+                vec![
+                    doc! { "_id": { "$gt": boundary } },
+                    doc! { "encrypted": { "$ne": null } },
+                ],
+            );
         }
 
         // The blobs go before the messages (S3), so a purge cut short has
@@ -3606,9 +3647,18 @@ impl AbstractProtTanks for MongoDb {
             .mark_protected_blobs_deleted_for_channel(channel_id, reason)
             .await?;
 
+        // Asked again right before the rows go. The marked blobs keep their
+        // objects under a hold: the reconciler's sweep asks for it as well.
+        if self
+            .fetch_server_legal_hold_majority(&tombstone.server_id)
+            .await?
+            .is_some()
+        {
+            return Ok(None);
+        }
         let messages = self
             .col::<Document>(MESSAGES)
-            .delete_many(doc! { "channel": channel_id })
+            .delete_many(doomed)
             .await
             .map_err(|_| create_database_error!("delete_many", MESSAGES))?
             .deleted_count;
@@ -3628,14 +3678,14 @@ impl AbstractProtTanks for MongoDb {
         .filter_map(|mut group| group.remove("_id"))
         .collect();
         if group_ids.is_empty() {
-            return Ok(ProtPurgeCounts {
+            return Ok(Some(ProtPurgeCounts {
                 messages,
                 groups: 0,
                 commits: 0,
                 join_intents: 0,
                 envelopes: 0,
                 blobs,
-            });
+            }));
         }
 
         let by_group = doc! { "group_id": { "$in": &group_ids } };
@@ -3664,14 +3714,14 @@ impl AbstractProtTanks for MongoDb {
             .map_err(|_| create_database_error!("delete_many", GROUPS))?
             .deleted_count;
 
-        Ok(ProtPurgeCounts {
+        Ok(Some(ProtPurgeCounts {
             messages,
             groups,
             commits,
             join_intents,
             envelopes,
             blobs,
-        })
+        }))
     }
 
     async fn mark_prot_tank_purged(&self, tank_id: &str, now: i64) -> Result<()> {
@@ -4470,7 +4520,10 @@ mod tests {
                 .await
                 .unwrap();
             assert_eq!(
-                db.purge_protected_channel_content(&channel).await.unwrap(),
+                db.purge_protected_channel_content(&channel)
+                    .await
+                    .unwrap()
+                    .expect("no legal hold"),
                 ProtPurgeCounts {
                     messages: 2,
                     groups: 1,
@@ -4501,7 +4554,10 @@ mod tests {
             );
 
             assert_eq!(
-                db.purge_protected_channel_content(&channel).await.unwrap(),
+                db.purge_protected_channel_content(&channel)
+                    .await
+                    .unwrap()
+                    .expect("no legal hold"),
                 ProtPurgeCounts {
                     messages: 0,
                     groups: 0,

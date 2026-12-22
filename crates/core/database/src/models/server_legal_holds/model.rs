@@ -3,7 +3,7 @@ use iso8601_timestamp::Timestamp;
 auto_derived!(
     /// A legal hold on a server (design 2.9; the stub until S9). A hold is
     /// set while a row exists; it blocks every history wipe of the server's
-    /// protected channels. Admin-only: no client route writes it.
+    /// protected channels and every purge of an ended tank's channel. Admin-only: no client route writes it.
     pub struct ServerLegalHold {
         /// The server id
         #[serde(rename = "_id")]

@@ -503,6 +503,9 @@ pub enum ErrorType {
     ProtTankFrozen,
     /// The goal no longer takes pledges
     ProtGoalClosed,
+    /// The channel has threads, so it could never be protected: a launch goal
+    /// cannot be put onto it
+    ProtChannelHasThreads,
     /// The caller cannot do this with Prot right now (for example a checkout
     /// while a payment dispute is open)
     ProtNotEligible,

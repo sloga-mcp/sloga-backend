@@ -204,6 +204,7 @@ impl IntoResponse for Error {
             ErrorType::ProtHeldPurchase => StatusCode::FORBIDDEN,
             ErrorType::ProtTankFrozen => StatusCode::FORBIDDEN,
             ErrorType::ProtGoalClosed => StatusCode::CONFLICT,
+            ErrorType::ProtChannelHasThreads => StatusCode::BAD_REQUEST,
             ErrorType::ProtNotEligible => StatusCode::FORBIDDEN,
             ErrorType::ProtTierBelowSeats => StatusCode::CONFLICT,
             ErrorType::ProtIdempotencyConflict => StatusCode::CONFLICT,
@@ -433,7 +434,7 @@ mod tests {
     /// Pins the Prot errors' statuses; `rocket.rs` pins the same table
     #[test]
     fn prot_error_statuses() {
-        let cases: [(Error, u16); 13] = [
+        let cases: [(Error, u16); 14] = [
             (
                 create_error!(InsufficientProt {
                     needed: 500,
@@ -448,6 +449,7 @@ mod tests {
             (create_error!(ProtHeldPurchase), 403),
             (create_error!(ProtTankFrozen), 403),
             (create_error!(ProtGoalClosed), 409),
+            (create_error!(ProtChannelHasThreads), 400),
             (create_error!(ProtNotEligible), 403),
             (create_error!(ProtTierBelowSeats), 409),
             (create_error!(ProtIdempotencyConflict), 409),
