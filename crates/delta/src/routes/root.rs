@@ -112,7 +112,8 @@ pub struct ProtTankFeature {
     pub min_launch_goal_days: u32,
     pub max_launch_goal_days: u32,
     pub launch_goal_deadline_days: u32,
-    /// Days after a launch until contributors without a seat get their Prot back
+    /// Days after a launch until contributors who were never let in get their
+    /// Prot back
     pub launch_seat_window_days: u32,
     pub withdraw_cutoff_hours: u32,
     /// Prot bought in the last this many hours can't go into a tank or a pledge

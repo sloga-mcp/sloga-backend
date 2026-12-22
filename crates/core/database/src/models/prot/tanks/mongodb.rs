@@ -1502,7 +1502,8 @@ impl ProtTxnBody for UnseatedBody {
             return Ok(Vec::new());
         };
 
-        // The owner is exempt; everyone else needs an ACTIVE seat now
+        // The owner is exempt, and so is everyone who was ever let in: reading
+        // the channel and leaving before the check returns nothing
         let owner = server_owner_in(db, session, &goal.server_id).await?;
         let seats: Vec<ChannelSeat> = find_all_in(
             db,
@@ -1512,9 +1513,9 @@ impl ProtTxnBody for UnseatedBody {
             doc! { "_id": 1_i32 },
         )
         .await?;
-        let seated: HashSet<&str> = seats
+        let let_in: HashSet<&str> = seats
             .iter()
-            .filter(|seat| seat.is_active())
+            .filter(|seat| seat.had_access())
             .map(|seat| seat.user_id.as_str())
             .collect();
         let captured: Vec<ProtPledge> =
@@ -1525,7 +1526,7 @@ impl ProtTxnBody for UnseatedBody {
                     pledge.kind == v0::ProtGoalKind::Launch
                         && pledge.captured > 0
                         && owner.as_deref() != Some(pledge.user_id.as_str())
-                        && !seated.contains(pledge.user_id.as_str())
+                        && !let_in.contains(pledge.user_id.as_str())
                 })
                 .collect();
         let due: Vec<(String, i64)> = captured

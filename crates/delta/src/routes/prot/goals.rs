@@ -207,8 +207,8 @@ mod tests {
     use ulid::Ulid;
 
     use super::super::tests::{
-        balance, call, db_pledge, goal, new_launch_goal, ok_json, refused, tank, wallet, Caller,
-        World, FUNDS, TARGET,
+        balance, call, db_pledge, goal, launch_flags, new_launch_goal, ok_json, refused, tank,
+        wallet, Caller, World, FUNDS, TARGET,
     };
 
     fn goal_view(body: Value) -> v0::ProtGoalView {
@@ -230,8 +230,8 @@ mod tests {
     }
 
     async fn launch_goal_through_the_routes_case() {
-        let w = World::new().await;
         launch_flags(true, false).await;
+        let w = World::new().await;
         let h = &w.harness;
         let goals = w.server_path("goals");
         let nonce = Ulid::new().to_string();
@@ -378,19 +378,6 @@ mod tests {
         refused(response, Status::NotFound, "NotFound").await;
     }
 
-    /// `formats_v2`, which every launch needs, and S4's `history_setting`,
-    /// which a launch onto a channel with history follows exactly like a
-    /// direct protect. Once per test process (`overwrite_config`, nextest
-    /// only), after `World::new`, which protects with a v1 genesis.
-    async fn launch_flags(formats_v2: bool, history_setting: bool) {
-        revolt_config::overwrite_config(|settings| {
-            let flags = &mut settings.features.protected_channels;
-            flags.formats_v2 = formats_v2;
-            flags.history_setting = history_setting;
-        })
-        .await;
-    }
-
     /// With `formats_v2` off nothing launches: the channel would be protected
     /// with the old, guessable group ids (R24). The owner's POST launch of a
     /// funded goal onto an empty channel answers `ProtDisabled`, the goal
@@ -399,8 +386,8 @@ mod tests {
     #[test]
     fn a_launch_needs_formats_v2() {
         crate::util::test::rt().block_on(async {
-            let w = World::new().await;
             launch_flags(false, false).await;
+            let w = World::new().await;
             let h = &w.harness;
             let created = new_launch_goal(h, &w.server, &w.owner.user, 10).await;
             db_pledge(h, &w.member.user.id, &created.id, TARGET).await;
@@ -451,8 +438,8 @@ mod tests {
     }
 
     async fn a_launch_takes_a_text_channel_with_history_case() {
-        let w = World::new().await;
         launch_flags(true, true).await;
+        let w = World::new().await;
         let h = &w.harness;
         let (channel, message_id, goal_id) = busy_channel_and_funded_goal(&w).await;
         let channel_id = channel.id();
@@ -492,8 +479,8 @@ mod tests {
     }
 
     async fn with_history_setting_off_case() {
-        let w = World::new().await;
         launch_flags(true, false).await;
+        let w = World::new().await;
         let h = &w.harness;
         let (channel, message_id, goal_id) = busy_channel_and_funded_goal(&w).await;
         let channel_id = channel.id();

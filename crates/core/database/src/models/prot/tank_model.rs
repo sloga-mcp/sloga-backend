@@ -830,7 +830,12 @@ pub fn prot_tank_summary(
     v0::ProtTankSummary {
         tank_id: tank.id.clone(),
         channel_id,
-        stage: tank.stage,
+        // Still closing until the content is really gone (a legal hold can
+        // delay the purge): the apps say "deleted" for `Deleted`
+        stage: match tank.stage {
+            v0::ProtTankStage::Deleted if tank.purge_passes == 0 => v0::ProtTankStage::Settling,
+            stage => stage,
+        },
         slot_tier: tank.slot_tier,
         pending_slot_tier: tank.pending_slot_tier,
         daily_cost: tank.daily_cost,
@@ -1017,7 +1022,8 @@ pub fn plan_unseated_returns(due: &[(String, i64)], tank_balance: i64) -> Vec<(S
 /// The notices due for a tank now (12.2), least severe first:
 /// Active -> `Warn(n)` for the smallest n in warn_days with floor(balance / daily_cost) <= n;
 /// Grace -> `Grace`; Frozen -> `Freeze`, plus `Final` once now >= exhausted_at + final_warning_day days and ONLY
-/// while deletion is enabled; Deleted -> `Deleted` only for an Expiry that ended in the last 24 h. The caller
+/// while deletion is enabled; Deleted -> `Deleted` only for an Expiry whose content was purged in the last 24 h
+/// (a legal hold delays the purge, and the notice with it). The caller
 /// delivers the most severe (`max()`) and records the rest undelivered.
 pub fn prot_notice_due(
     tank: &ProtTank,
@@ -1053,10 +1059,11 @@ pub fn prot_notice_due(
         }
         v0::ProtTankStage::Deleted => {
             let expired = tank.settle_cause == Some(ProtSettleCause::Expiry);
-            let recent = tank
-                .ended_at
-                .is_some_and(|ended| ended >= now_ms.saturating_sub(DAY_MS));
-            if expired && recent {
+            let purged = tank.purge_passes > 0
+                && tank
+                    .purged_at
+                    .is_some_and(|at| at >= now_ms.saturating_sub(DAY_MS));
+            if expired && purged {
                 vec![ProtNoticeKind::Deleted]
             } else {
                 Vec::new()
@@ -1765,17 +1772,24 @@ mod tests {
             [ProtNoticeKind::Freeze]
         );
 
-        // Deleted: an Expiry of the last 24 h only
+        // Deleted: an Expiry purged in the last 24 h only, however long ago
+        // the tank ended
         let mut deleted = tank(v0::ProtTankStage::Deleted);
         deleted.settle_cause = Some(ProtSettleCause::Expiry);
-        deleted.ended_at = Some(now - days(1));
+        deleted.ended_at = Some(now);
+        deleted.purge_passes = 0;
+        deleted.purged_at = None;
+        assert!(prot_notice_due(&deleted, 0, &rules, now).is_empty());
+        deleted.ended_at = Some(now - days(40));
+        deleted.purge_passes = 1;
+        deleted.purged_at = Some(now - days(1));
         assert_eq!(
             prot_notice_due(&deleted, 0, &rules, now),
             [ProtNoticeKind::Deleted]
         );
-        deleted.ended_at = Some(now - days(1) - 1);
+        deleted.purged_at = Some(now - days(1) - 1);
         assert!(prot_notice_due(&deleted, 0, &rules, now).is_empty());
-        deleted.ended_at = Some(now);
+        deleted.purged_at = Some(now);
         for cause in [ProtSettleCause::OwnerDelete, ProtSettleCause::Termination] {
             deleted.settle_cause = Some(cause);
             assert!(prot_notice_due(&deleted, 0, &rules, now).is_empty());
@@ -1788,6 +1802,26 @@ mod tests {
         ] {
             assert!(prot_notice_due(&tank(stage), -200, &rules, now).is_empty());
         }
+    }
+
+    /// The apps say "deleted" for `Deleted`, so a tank whose content is still
+    /// there (a legal hold) is shown as closing. Control: the summary's stage
+    /// taken from the tank as it is.
+    #[test]
+    fn a_tank_is_shown_deleted_only_once_purged() {
+        let rules = rules();
+        let now = at(15, 20);
+        let mut ended = tank(v0::ProtTankStage::Deleted);
+        ended.purge_passes = 0;
+        assert_eq!(
+            prot_tank_summary(&ended, None, &rules, now).stage,
+            v0::ProtTankStage::Settling
+        );
+        ended.purge_passes = 1;
+        assert_eq!(
+            prot_tank_summary(&ended, None, &rules, now).stage,
+            v0::ProtTankStage::Deleted
+        );
     }
 
     #[test]

@@ -110,6 +110,26 @@ mod tests {
     /// The actor of the tests' own wallet credits
     const FUNDER: &str = "01PROTROUTESTESTFUNDER0000";
 
+    /// `formats_v2`, which every launch needs, and S4's `history_setting`,
+    /// which a launch onto a channel with history follows exactly like a
+    /// direct protect. Once per test process (`overwrite_config`, nextest
+    /// only) and FIRST, before `World::new`: `config()` keeps what it read for
+    /// 30 seconds.
+    pub(super) async fn launch_flags(formats_v2: bool, history_setting: bool) {
+        revolt_config::overwrite_config(|settings| {
+            let flags = &mut settings.features.protected_channels;
+            flags.formats_v2 = formats_v2;
+            flags.history_setting = history_setting;
+        })
+        .await;
+        let flags = revolt_config::config().await.features.protected_channels;
+        assert_eq!(
+            (flags.formats_v2, flags.history_setting),
+            (formats_v2, history_setting),
+            "call it before anything reads the config"
+        );
+    }
+
     /// Self-serve on and no burn (the test config's switches): a launched
     /// tank holds exactly its pledges
     pub(super) fn rules() -> ProtTankRules {
@@ -628,6 +648,7 @@ mod tests {
     }
 
     async fn non_viewer_gets_not_found_case() {
+        launch_flags(true, false).await;
         let w = World::new().await;
         let h = &w.harness;
 

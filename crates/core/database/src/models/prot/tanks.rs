@@ -2668,7 +2668,7 @@ mod tests {
                 &seat_list(CHANNEL, 3, &[OWNER, A], at(7, 2)),
                 true,
                 timestamp(at(7, 2)),
-                None,
+                Some("left the test"),
             )
             .await
             .unwrap();
@@ -2678,6 +2678,65 @@ mod tests {
                 .unwrap()
                 .is_empty());
             assert_eq!(balance(&db, &prot_tank_account(&tank.id)).await, before);
+        });
+    }
+
+    /// Owner decision 2026-12-22: nobody reads the channel and then gets their
+    /// Prot back. C was let in and is out again before the check: nothing for
+    /// C. B had a seat but never received the keys: the Prot goes back.
+    /// Control: the check asks for an ACTIVE seat instead (C is paid too).
+    #[tokio::test]
+    async fn seven_day_return_pays_nobody_who_was_let_in() {
+        database_test!(|db| async move {
+            setup(&db).await;
+            let rules = rules();
+            insert_server(&db, SERVER).await;
+            let (goal, tank) = launched(
+                &db,
+                SERVER,
+                CHANNEL,
+                10,
+                &[(OWNER, 600), (B, 400), (C, 200)],
+                at(0, 0),
+                &rules,
+            )
+            .await;
+            db.put_seat_list(
+                CHANNEL,
+                &seat_list(CHANNEL, 2, &[OWNER, B, C], at(0, 1)),
+                true,
+                timestamp(at(0, 1)),
+                None,
+            )
+            .await
+            .unwrap();
+            stamp_keys_received(&db, CHANNEL, C, at(0, 2)).await;
+            db.put_seat_list(
+                CHANNEL,
+                &seat_list(CHANNEL, 3, &[OWNER], at(6, 0)),
+                true,
+                timestamp(at(6, 0)),
+                Some("out before the check"),
+            )
+            .await
+            .unwrap();
+            for seat in db.fetch_channel_seats(CHANNEL).await.unwrap() {
+                assert_eq!(seat.is_active(), seat.user_id == OWNER, "{seat:?}");
+            }
+
+            let returned = db
+                .return_unseated_launch_pledges(&goal.id, at(7, 1))
+                .await
+                .unwrap();
+            let paid: Vec<(String, i64)> = returned
+                .iter()
+                .map(|row| (row.credit.clone(), row.amount))
+                .collect();
+            assert_eq!(paid, vec![(prot_user_account(B), 400)]);
+            assert_eq!(
+                balance(&db, &prot_tank_account(&tank.id)).await,
+                1_160 - 400
+            );
         });
     }
 

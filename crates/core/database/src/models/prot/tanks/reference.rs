@@ -1715,7 +1715,8 @@ impl AbstractProtTanks for ReferenceDb {
             return Ok(Vec::new());
         };
 
-        // The owner is exempt; everyone else needs an ACTIVE seat now
+        // The owner is exempt, and so is everyone who was ever let in: reading
+        // the channel and leaving before the check returns nothing
         let owner = servers
             .get(&goal.server_id)
             .map(|server| server.owner.clone());
@@ -1729,7 +1730,7 @@ impl AbstractProtTanks for ReferenceDb {
                     && owner.as_deref() != Some(pledge.user_id.as_str())
                     && !seats
                         .get(&ChannelSeat::composite_id(&channel_id, &pledge.user_id))
-                        .is_some_and(|seat| seat.is_active())
+                        .is_some_and(|seat| seat.had_access())
             })
             .collect();
         captured.sort_by(|a, b| a.id.cmp(&b.id));

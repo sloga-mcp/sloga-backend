@@ -350,6 +350,13 @@ impl ChannelSeat {
         self.keys_received_at.is_some() || in_text_group
     }
 
+    /// Whether the user was ever let into the channel: seated now, or
+    /// released after their keys were received (only that release cools). The
+    /// 7-day launch return pays nobody who was (owner decision 2026-12-22).
+    pub fn had_access(&self) -> bool {
+        self.is_active() || self.keys_received_at.is_some() || self.cooldown_until.is_some()
+    }
+
     /// Release this seat at `now` for `cause` (2.3). A seat whose user never
     /// received the keys (`keys_received`) frees at once (S2-D21): the cause
     /// becomes `DeviceNeverJoined` and no cooldown starts. Otherwise the
