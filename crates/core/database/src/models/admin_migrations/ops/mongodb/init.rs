@@ -2,10 +2,10 @@ use super::scripts::{
     create_e2ee_retention_indexes, create_guest_indexes, create_payment_indexes,
     create_prot_indexes, create_prot_store_indexes, create_prot_tank_indexes,
     create_protected_blob_indexes, create_protected_egress_indexes,
-    create_protected_upload_release_indexes, create_upload_session_indexes,
+    create_protected_upload_release_indexes, create_tv_indexes, create_upload_session_indexes,
     seed_cipher_numbers_table, E2EE_DAY_COUNTERS_COLLECTION, LATEST_REVISION, PAYMENT_COLLECTIONS,
     PROTECTED_BLOB_COLLECTIONS, PROTECTED_UPLOAD_RELEASES_COLLECTION, PROT_COLLECTIONS,
-    PROT_STORE_COLLECTIONS, PROT_TANK_COLLECTIONS,
+    PROT_STORE_COLLECTIONS, PROT_TANK_COLLECTIONS, TV_COLLECTIONS,
 };
 
 use crate::mongodb::bson::doc;
@@ -494,6 +494,12 @@ pub async fn create_database(db: &MongoDb) {
     db.create_collection(E2EE_DAY_COUNTERS_COLLECTION)
         .await
         .expect("Failed to create e2ee_day_counters collection.");
+    // Sloga TV (revision 90).
+    for collection in TV_COLLECTIONS {
+        db.create_collection(collection)
+            .await
+            .unwrap_or_else(|error| panic!("Failed to create {collection} collection: {error}"));
+    }
 
     db.run_command(doc! {
         "createIndexes": "users",
@@ -1709,6 +1715,11 @@ pub async fn create_database(db: &MongoDb) {
     create_guest_indexes(&db)
         .await
         .expect("Failed to create guest indexes.");
+
+    // Sloga TV (revision 90). The same helper the migration runs.
+    create_tv_indexes(&db)
+        .await
+        .expect("Failed to create Sloga TV indexes.");
 
     info!("Created database.");
 }

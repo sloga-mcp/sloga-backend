@@ -1,0 +1,71 @@
+[package]
+name = "revolt-tv"
+version = "0.13.7"
+edition = "2021"
+license = "AGPL-3.0-or-later"
+authors = ["Sloga Technologies LLC <sloga@sloga.gg>"]
+description = "Revolt Backend: Sloga TV (home media servers)"
+publish = false
+
+# See more keys and their definitions at https://doc.rust-lang.org/cargo/reference/manifest.html
+
+[features]
+# A home server for tests (`sim`). Only ever enabled from `[dev-dependencies]`,
+# which the v3 resolver keeps out of every non-test build
+simulator = [
+    "dep:rcgen",
+    "dep:tokio-rustls",
+    "tokio/io-util",
+    "tokio/net",
+    "tokio/rt",
+]
+
+[dependencies]
+# Core
+revolt-config = { workspace = true }
+revolt-database = { workspace = true }
+revolt-models = { workspace = true }
+revolt-result = { workspace = true }
+
+# Async
+async-trait = { workspace = true }
+tokio = { workspace = true, features = ["time"] }
+
+# Web Requests (address records, the outside check)
+reqwest = { workspace = true, features = ["json", "query"] }
+
+# Certificates. `time` is what renewal windows (ARI) need
+instant-acme = { workspace = true, features = ["time"] }
+x509-parser = { workspace = true }
+# The default client of instant-acme panics when no TLS provider was chosen for
+# the process: this workspace links both, so one has to be installed first.
+# aws-lc-rs is the one reqwest uses
+rustls = { version = "0.23.41", default-features = false, features = ["aws-lc-rs", "std"] }
+
+# Keys and signatures. The p256 generation revolt-payments links
+p256 = { version = "=0.13.2", features = ["ecdsa", "pkcs8"] }
+
+# Security
+hmac = { workspace = true }
+sha2 = { workspace = true }
+rand = { workspace = true }
+base64 = { workspace = true }
+
+# Serialisation
+serde = { workspace = true }
+serde_json = { workspace = true }
+
+# Logging
+log = { workspace = true }
+
+# Simulator
+rcgen = { version = "=0.14.7", default-features = false, features = ["ring"], optional = true }
+tokio-rustls = { version = "0.26.4", default-features = false, features = ["ring", "tls12"], optional = true }
+
+[dev-dependencies]
+# This crate's own tests cover the simulator
+revolt-tv = { path = ".", features = ["simulator"] }
+# Drops the throwaway Mongo test databases even when a test panics
+revolt-database = { workspace = true, features = ["test-teardown"] }
+iso8601-timestamp = { workspace = true }
+tokio = { workspace = true, features = ["rt", "macros", "time"] }

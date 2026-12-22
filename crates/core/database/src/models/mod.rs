@@ -58,6 +58,7 @@ mod cipher_numbers;
 mod cipher_memberships;
 mod prot;
 mod prot_store;
+mod tv;
 
 pub use admin_migrations::*;
 pub use application_commands::*;
@@ -122,6 +123,7 @@ pub use cipher_numbers::*;
 pub use cipher_memberships::*;
 pub use prot::*;
 pub use prot_store::*;
+pub use tv::*;
 
 use crate::{Database, ReferenceDb};
 
@@ -192,6 +194,7 @@ pub trait AbstractDatabase:
     + prot::AbstractProtLedger
     + prot::AbstractProtTanks
     + prot_store::AbstractProtStore
+    + tv::AbstractTv
 {
 }
 

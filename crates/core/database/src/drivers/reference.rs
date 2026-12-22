@@ -29,6 +29,7 @@ use crate::{
 };
 use crate::{StaffAuditEntry, TakedownRequest, UploadHashBlock};
 use crate::E2EEDmMark;
+use crate::{TvCertificate, TvDevice, TvPairing, TvRequest, TvServer, TvShare, TvShareKey};
 
 database_derived!(
     /// Reference implementation
@@ -156,5 +157,13 @@ database_derived!(
         pub prot_store_purchases: Arc<Mutex<HashMap<String, ProtStorePurchase>>>,
         /// Keyed by `_id` (`apple-history` / `play-voided`)
         pub prot_store_cursors: Arc<Mutex<HashMap<String, ProtStoreCursor>>>,
+        // Sloga TV; lock order: models/tv/ops/reference.rs
+        pub tv_servers: Arc<Mutex<HashMap<String, TvServer>>>,
+        pub tv_shares: Arc<Mutex<HashMap<TvShareKey, TvShare>>>,
+        pub tv_requests: Arc<Mutex<HashMap<String, TvRequest>>>,
+        pub tv_pairings: Arc<Mutex<HashMap<String, TvPairing>>>,
+        pub tv_devices: Arc<Mutex<HashMap<String, TvDevice>>>,
+        /// Keyed by server id
+        pub tv_certificates: Arc<Mutex<HashMap<String, TvCertificate>>>,
     }
 );

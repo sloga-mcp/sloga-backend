@@ -3883,8 +3883,165 @@ impl std::fmt::Debug for FeaturesTakedown {
     }
 }
 
-/// `reviewers`, `staff_alert_emails` and the passkey `origins` from a list,
-/// or from one comma-separated string (an environment variable cannot carry a list).
+/// `[features.tv]`: Sloga TV (home media servers linked to an account, their
+/// addresses and certificates, and who may watch).
+///
+/// Ships OFF. Prod sets it in Revolt.overrides.toml under an explicit
+/// `[features.tv]` header (env form `REVOLT__FEATURES__TV__...`, double
+/// underscores; `code_key`, `dns_api_token` and `acme_credentials` belong
+/// there or in the environment, never in a committed file), then RESTARTS
+/// delta AND crond: config sources are frozen into each process at first
+/// access. Without a valid `code_key` the feature stays off (`active()`).
+///
+/// `Default` is hand-written for the numbers and addresses, and `Debug` is
+/// hand-written so `init()`'s config dump never prints the three secrets.
+#[derive(Deserialize, Clone, PartialEq)]
+#[serde(default)]
+pub struct FeaturesTv {
+    /// Master switch; also needs a valid `code_key`
+    pub enabled: bool,
+    /// User ids that may use Sloga TV; empty = nobody, `"*"` = everyone. A
+    /// TOML list, or one comma-separated string (the environment form)
+    #[serde(deserialize_with = "takedown_list")]
+    pub allowed_users: Vec<String>,
+    /// Key for hashing pairing codes and network addresses: 64 hex
+    /// characters. Empty = off
+    pub code_key: String,
+    /// Domain the home servers get their host names under
+    pub domain: String,
+    /// Most home servers this instance links
+    pub max_servers: u64,
+    /// Oldest home-server software accepted; empty = any
+    pub min_helper_version: String,
+    /// Days without a check-in after which an address is withdrawn
+    pub stale_after_days: u64,
+    /// Withdrawals for missing check-ins stop when more than this many
+    /// servers AND more than `sweep_hold_pct` percent are due at once
+    pub sweep_hold_min: u64,
+    /// See `sweep_hold_min`
+    pub sweep_hold_pct: u64,
+    /// Address of the DNS provider's API
+    pub dns_api_url: String,
+    /// Token for that API; empty = no addresses are published
+    pub dns_api_token: String,
+    /// Zone holding `domain`; empty = no addresses are published
+    pub dns_zone_id: String,
+    /// Seconds to wait after a DNS change before relying on it
+    pub dns_settle_secs: u64,
+    /// ACME directory certificates are requested from; empty = none
+    pub acme_directory: String,
+    /// ACME account credentials (JSON); empty = no certificates
+    pub acme_credentials: String,
+    /// Most first certificates requested in seven days
+    pub certs_per_week: u64,
+}
+
+impl Default for FeaturesTv {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            allowed_users: Vec::new(),
+            code_key: String::new(),
+            domain: "sloga.tv".to_string(),
+            max_servers: 150,
+            min_helper_version: String::new(),
+            stale_after_days: 7,
+            sweep_hold_min: 3,
+            sweep_hold_pct: 20,
+            dns_api_url: "https://api.cloudflare.com/client/v4".to_string(),
+            dns_api_token: String::new(),
+            dns_zone_id: String::new(),
+            dns_settle_secs: 15,
+            acme_directory: String::new(),
+            acme_credentials: String::new(),
+            certs_per_week: 45,
+        }
+    }
+}
+
+impl FeaturesTv {
+    /// On, with a key that is 64 hex characters
+    pub fn active(&self) -> bool {
+        self.enabled
+            && self.code_key.len() == 64
+            && self.code_key.bytes().all(|b| b.is_ascii_hexdigit())
+    }
+
+    /// Whether this user is on the allow-list. Says nothing about `active()`
+    pub fn allows(&self, user_id: &str) -> bool {
+        self.allowed_users
+            .iter()
+            .any(|entry| entry == "*" || entry == user_id)
+    }
+
+    /// Whether addresses can be published
+    pub fn dns_configured(&self) -> bool {
+        !self.dns_api_token.is_empty() && !self.dns_zone_id.is_empty()
+    }
+
+    /// Whether certificates can be requested
+    pub fn acme_configured(&self) -> bool {
+        !self.acme_directory.is_empty() && !self.acme_credentials.is_empty()
+    }
+}
+
+impl std::fmt::Debug for FeaturesTv {
+    /// Same output as the derive, except `code_key`, `dns_api_token` and
+    /// `acme_credentials` print as `"<redacted>"` (or `"<unset>"` when empty)
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        fn redact(secret: &str) -> &'static str {
+            if secret.is_empty() {
+                "<unset>"
+            } else {
+                "<redacted>"
+            }
+        }
+
+        // Exhaustive destructure: a new field fails to compile until it is
+        // either printed or deliberately redacted here
+        let FeaturesTv {
+            enabled,
+            allowed_users,
+            code_key,
+            domain,
+            max_servers,
+            min_helper_version,
+            stale_after_days,
+            sweep_hold_min,
+            sweep_hold_pct,
+            dns_api_url,
+            dns_api_token,
+            dns_zone_id,
+            dns_settle_secs,
+            acme_directory,
+            acme_credentials,
+            certs_per_week,
+        } = self;
+
+        f.debug_struct("FeaturesTv")
+            .field("enabled", enabled)
+            .field("allowed_users", allowed_users)
+            .field("code_key", &redact(code_key))
+            .field("domain", domain)
+            .field("max_servers", max_servers)
+            .field("min_helper_version", min_helper_version)
+            .field("stale_after_days", stale_after_days)
+            .field("sweep_hold_min", sweep_hold_min)
+            .field("sweep_hold_pct", sweep_hold_pct)
+            .field("dns_api_url", dns_api_url)
+            .field("dns_api_token", &redact(dns_api_token))
+            .field("dns_zone_id", dns_zone_id)
+            .field("dns_settle_secs", dns_settle_secs)
+            .field("acme_directory", acme_directory)
+            .field("acme_credentials", &redact(acme_credentials))
+            .field("certs_per_week", certs_per_week)
+            .finish()
+    }
+}
+
+/// `reviewers`, `staff_alert_emails`, the passkey `origins` and the Sloga TV
+/// `allowed_users` from a list, or from one comma-separated string (an
+/// environment variable cannot carry a list).
 /// Entries are trimmed and empty ones dropped, so an empty string is an empty
 /// list.
 fn takedown_list<'de, D: serde::Deserializer<'de>>(
@@ -4194,6 +4351,11 @@ pub struct Features {
     /// as `payments`
     #[serde(default)]
     pub takedown: Box<FeaturesTakedown>,
+
+    /// Sloga TV (ships off; see FeaturesTv docs); a missing table keeps every
+    /// default. Boxed for the same stack reason as `payments`
+    #[serde(default)]
+    pub tv: Box<FeaturesTv>,
 
     /// Guest access (ships off; see FeaturesGuests docs); a missing table
     /// keeps every default
@@ -8929,6 +9091,245 @@ mod takedown_config_tests {
         assert!(printed.contains("staff_alert_emails: 1"));
         assert!(printed.contains("auto_hide_hour: 44"));
         assert!(format!("{:?}", FeaturesTakedown::default()).contains("data_key: \"<unset>\""));
+    }
+}
+
+// Built from in-process sources only, never the cached `config()`, so no
+// local Revolt.overrides.toml or environment variable can skew the result.
+#[cfg(test)]
+mod tv_config_tests {
+    use config::{Config, Environment, File, FileFormat};
+
+    use super::{FeaturesTv, Settings};
+
+    const EMBEDDED: &str = include_str!("../Revolt.toml");
+    const TABLE: &str = "[features.tv]\n";
+    const HEX_KEY: &str = "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f";
+
+    fn build(toml: &[&str], env: &[(&str, &str)]) -> Settings {
+        let mut builder = Config::builder();
+        for source in toml {
+            builder = builder.add_source(File::from_str(source, FileFormat::Toml));
+        }
+        builder
+            .add_source(
+                Environment::with_prefix("REVOLT")
+                    .separator("__")
+                    .source(Some(
+                        env.iter()
+                            .map(|(key, value)| (key.to_string(), value.to_string()))
+                            .collect(),
+                    )),
+            )
+            .build()
+            .expect("the config builds")
+            .try_deserialize()
+            .expect("the config deserializes")
+    }
+
+    /// The embedded `[features.tv]` table, up to the next table header
+    fn embedded_table() -> &'static str {
+        let start = EMBEDDED.find(TABLE).expect("the embedded table");
+        let end = EMBEDDED[start + TABLE.len()..]
+            .find("\n[")
+            .map_or(EMBEDDED.len(), |at| start + TABLE.len() + at + 1);
+        &EMBEDDED[start..end]
+    }
+
+    fn embedded_without_the_table() -> String {
+        let cut = EMBEDDED.replace(embedded_table(), "");
+        assert!(!cut.contains("code_key"), "the cut left the table behind");
+        cut
+    }
+
+    #[test]
+    fn hand_written_default_has_the_planned_values() {
+        let tv = FeaturesTv::default();
+        assert!(!tv.enabled);
+        assert!(tv.allowed_users.is_empty());
+        assert_eq!(tv.code_key, "");
+        assert_eq!(tv.domain, "sloga.tv");
+        assert_eq!(tv.max_servers, 150);
+        assert_eq!(tv.min_helper_version, "");
+        assert_eq!(tv.stale_after_days, 7);
+        assert_eq!(tv.sweep_hold_min, 3);
+        assert_eq!(tv.sweep_hold_pct, 20);
+        assert_eq!(tv.dns_api_url, "https://api.cloudflare.com/client/v4");
+        assert_eq!(tv.dns_api_token, "");
+        assert_eq!(tv.dns_zone_id, "");
+        assert_eq!(tv.dns_settle_secs, 15);
+        assert_eq!(tv.acme_directory, "");
+        assert_eq!(tv.acme_credentials, "");
+        assert_eq!(tv.certs_per_week, 45);
+        assert!(!tv.active());
+        assert!(!tv.dns_configured());
+        assert!(!tv.acme_configured());
+    }
+
+    /// The embedded table holds every key, with the code default's value
+    #[test]
+    fn embedded_table_matches_the_code_default() {
+        let settings = build(&[EMBEDDED], &[]);
+        assert_eq!(*settings.features.tv, FeaturesTv::default());
+
+        for key in [
+            "enabled",
+            "allowed_users",
+            "code_key",
+            "domain",
+            "max_servers",
+            "min_helper_version",
+            "stale_after_days",
+            "sweep_hold_min",
+            "sweep_hold_pct",
+            "dns_api_url",
+            "dns_api_token",
+            "dns_zone_id",
+            "dns_settle_secs",
+            "acme_directory",
+            "acme_credentials",
+            "certs_per_week",
+        ] {
+            let assignment = format!("{key} = ");
+            assert!(
+                embedded_table()
+                    .lines()
+                    .any(|line| line.starts_with(&assignment)),
+                "{key} is not in the embedded table"
+            );
+        }
+    }
+
+    #[test]
+    fn missing_table_takes_the_defaults() {
+        let settings = build(&[&embedded_without_the_table()], &[]);
+        assert_eq!(*settings.features.tv, FeaturesTv::default());
+    }
+
+    /// A partial table (what an overrides file holds) keeps every other default
+    #[test]
+    fn partial_table_keeps_the_other_defaults() {
+        let settings = build(
+            &[
+                &embedded_without_the_table(),
+                "[features.tv]\nenabled = true\nallowed_users = [\" 01ABC \", \"\"]\n",
+            ],
+            &[],
+        );
+        assert_eq!(
+            *settings.features.tv,
+            FeaturesTv {
+                enabled: true,
+                allowed_users: vec!["01ABC".to_string()],
+                ..Default::default()
+            }
+        );
+        // No key yet, so still off
+        assert!(!settings.features.tv.active());
+    }
+
+    #[test]
+    fn environment_form_sets_the_key_and_the_comma_list() {
+        let settings = build(
+            &[EMBEDDED],
+            &[
+                ("REVOLT__FEATURES__TV__ENABLED", "true"),
+                ("REVOLT__FEATURES__TV__CODE_KEY", HEX_KEY),
+                ("REVOLT__FEATURES__TV__ALLOWED_USERS", "01AAA, 01BBB,,"),
+                ("REVOLT__FEATURES__TV__MAX_SERVERS", "5"),
+            ],
+        );
+        let tv = &settings.features.tv;
+        assert!(tv.active());
+        assert_eq!(tv.allowed_users, ["01AAA", "01BBB"]);
+        assert_eq!(tv.max_servers, 5);
+
+        let emptied = build(&[EMBEDDED], &[("REVOLT__FEATURES__TV__ALLOWED_USERS", "")]);
+        assert!(emptied.features.tv.allowed_users.is_empty());
+    }
+
+    #[test]
+    fn active_needs_the_switch_and_a_64_hex_key() {
+        let with = |enabled: bool, key: &str| FeaturesTv {
+            enabled,
+            code_key: key.to_string(),
+            allowed_users: vec!["*".to_string()],
+            ..Default::default()
+        };
+
+        assert!(with(true, HEX_KEY).active());
+        assert!(with(true, &HEX_KEY.to_uppercase()).active());
+        assert!(!with(false, HEX_KEY).active());
+        assert!(!with(true, "").active());
+        assert!(!with(true, &HEX_KEY[..63]).active());
+        assert!(!with(true, &format!("{HEX_KEY}0")).active());
+        assert!(!with(true, &format!("{}zz", &HEX_KEY[..62])).active());
+    }
+
+    #[test]
+    fn an_empty_allow_list_allows_nobody() {
+        let with = |entries: &[&str]| FeaturesTv {
+            enabled: true,
+            code_key: HEX_KEY.to_string(),
+            allowed_users: entries.iter().map(|entry| entry.to_string()).collect(),
+            ..Default::default()
+        };
+
+        assert!(!with(&[]).allows("01AAA"));
+        assert!(!with(&[]).allows(""));
+        assert!(!with(&[]).allows("*"));
+        assert!(with(&["01AAA", "01BBB"]).allows("01BBB"));
+        assert!(!with(&["01AAA", "01BBB"]).allows("01CCC"));
+        assert!(!with(&["01AAA"]).allows("01AA"));
+        assert!(!with(&["01AAA"]).allows("01aaa"));
+        assert!(with(&["*"]).allows("01CCC"));
+        assert!(with(&["01AAA", "*"]).allows("01CCC"));
+        assert!(!with(&["01*"]).allows("01CCC"));
+    }
+
+    #[test]
+    fn dns_and_certificates_each_need_both_halves() {
+        let dns = |token: &str, zone: &str| {
+            FeaturesTv {
+                dns_api_token: token.to_string(),
+                dns_zone_id: zone.to_string(),
+                ..Default::default()
+            }
+            .dns_configured()
+        };
+        assert!(dns("token", "zone"));
+        assert!(!dns("token", ""));
+        assert!(!dns("", "zone"));
+
+        let acme = |directory: &str, credentials: &str| {
+            FeaturesTv {
+                acme_directory: directory.to_string(),
+                acme_credentials: credentials.to_string(),
+                ..Default::default()
+            }
+            .acme_configured()
+        };
+        assert!(acme("https://acme.example/directory", "{}"));
+        assert!(!acme("https://acme.example/directory", ""));
+        assert!(!acme("", "{}"));
+    }
+
+    #[test]
+    fn debug_never_prints_the_secrets() {
+        let tv = FeaturesTv {
+            code_key: HEX_KEY.to_string(),
+            dns_api_token: "dns-token-marker".to_string(),
+            acme_credentials: "acme-credentials-marker".to_string(),
+            ..Default::default()
+        };
+        let printed = format!("{tv:?}");
+        assert!(!printed.contains(HEX_KEY));
+        assert!(!printed.contains("marker"));
+        assert!(printed.contains("code_key: \"<redacted>\""));
+        assert!(printed.contains("dns_api_token: \"<redacted>\""));
+        assert!(printed.contains("acme_credentials: \"<redacted>\""));
+        assert!(printed.contains("certs_per_week: 45"));
+        assert!(format!("{:?}", FeaturesTv::default()).contains("code_key: \"<unset>\""));
     }
 }
 

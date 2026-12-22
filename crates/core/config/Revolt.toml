@@ -832,6 +832,35 @@ retention_adult_days = 30           # days after close that removed adult images
 retention_requester_days = 365      # days after close before requester details are purged
 restore_enabled = false
 
+[features.tv]
+# Sloga TV: home media servers linked to an account. Ships OFF; prod sets it in Revolt.overrides.toml
+# under an explicit [features.tv] header, then restarts delta AND crond. It stays off until code_key
+# is 64 hex characters (openssl rand -hex 32). Keep code_key, dns_api_token and acme_credentials in
+# the overrides file or the environment (REVOLT__FEATURES__TV__CODE_KEY and so on), never in a
+# committed file. Turning it off again withdraws the published addresses, so leave the DNS keys set.
+enabled = false
+# User ids that may use it; [] = nobody, ["*"] = everyone. A list, or one comma-separated string in
+# the environment form.
+allowed_users = []
+code_key = ""
+domain = "sloga.tv"                 # home servers get their host names under this domain
+max_servers = 150                   # most home servers linked on this instance
+min_helper_version = ""             # oldest home-server software accepted; empty = any
+stale_after_days = 7                # days without a check-in before the address is withdrawn
+# Those withdrawals stop when more than sweep_hold_min servers AND more than sweep_hold_pct percent
+# of the published ones are due at once.
+sweep_hold_min = 3
+sweep_hold_pct = 20
+dns_api_url = "https://api.cloudflare.com/client/v4"
+# Both empty = no address is published
+dns_api_token = ""
+dns_zone_id = ""
+dns_settle_secs = 15                # wait after a DNS change before relying on it
+# ACME directory URL and account credentials (JSON); either one empty = no certificates
+acme_directory = ""
+acme_credentials = ""
+certs_per_week = 45                 # most first certificates requested in seven days
+
 # --- Protected channels (protected-channels design §7.1) ---
 # The feature ships DARK: all keys below default in code to the values shown,
 # with enabled = false. To turn it on, put the block in Revolt.overrides.toml
