@@ -100,6 +100,9 @@ mod tests {
     use serde_json::{json, Value};
     use ulid::Ulid;
 
+    use crate::routes::channels::protected_seat_validation::v2_fixtures::{
+        authority, V2List, SALT,
+    };
     use crate::util::test::{TestHarness, FIXTURE_DEVICE_CAP, OWNER_DEVICE_SEED};
 
     pub(super) const DAY: i64 = 86_400_000;
@@ -114,7 +117,7 @@ mod tests {
     /// which a launch onto a channel with history follows exactly like a
     /// direct protect. Once per test process (`overwrite_config`, nextest
     /// only) and FIRST, before `World::new`: `config()` keeps what it read for
-    /// 30 seconds.
+    /// 30 seconds. `World::new` protects with the format the flag asks for.
     pub(super) async fn launch_flags(formats_v2: bool, history_setting: bool) {
         revolt_config::overwrite_config(|settings| {
             let flags = &mut settings.features.protected_channels;
@@ -426,7 +429,39 @@ mod tests {
                 .new_e2ee_device(&owner.user, &owner_session.id, OWNER_DEVICE_SEED)
                 .await;
             let seats = [owner.user.id.clone()];
-            let request = device.protect_request(channel.id(), FIXTURE_DEVICE_CAP, &seats);
+            // Protect takes a v2 genesis while `formats_v2` is on (what
+            // `launch_flags` turns on) and a v1 genesis while it is off (#218)
+            let formats_v2 = revolt_config::config()
+                .await
+                .features
+                .protected_channels
+                .formats_v2;
+            let request = if formats_v2 {
+                let first = authority(
+                    channel.id(),
+                    &owner.user.id,
+                    &device.device_id,
+                    &[(device.device_id.as_str(), &device.signing_key)],
+                    None,
+                    &device.signing_key,
+                );
+                v0::DataProtectChannel {
+                    seat_list: V2List {
+                        channel_id: channel.id(),
+                        version: 1,
+                        signer_user_id: &owner.user.id,
+                        signer_device_id: &device.device_id,
+                        key: &device.signing_key,
+                        seats: &[owner.user.id.as_str()],
+                        salt: SALT,
+                        authority: &first,
+                    }
+                    .signed(),
+                    wipe_history: None,
+                }
+            } else {
+                device.protect_request(channel.id(), FIXTURE_DEVICE_CAP, &seats)
+            };
             harness.protect_with_db(&channel, &request).await;
             let tank = harness
                 .db
