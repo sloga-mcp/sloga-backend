@@ -171,5 +171,7 @@ pub fn server(id: &str, owner: &str) -> TvServer {
         probe: None,
         dns_claimed_at: None,
         notices: vec![],
+        problem: None,
+        high_port_changed_at: None,
     }
 }

@@ -9143,7 +9143,7 @@ mod tv_config_tests {
     }
 
     #[test]
-    fn hand_written_default_has_the_planned_values() {
+    fn hand_written_default_has_the_expected_values() {
         let tv = FeaturesTv::default();
         assert!(!tv.enabled);
         assert!(tv.allowed_users.is_empty());

@@ -1,6 +1,6 @@
-//! Whether the public address of a server should be in DNS
+//! Whether a server should have a public address and a certificate
 //!
-//! Pure rules; the worker that keeps DNS in step applies them.
+//! Pure rules; the worker that keeps both in step applies them.
 
 use revolt_config::FeaturesTv;
 use revolt_database::{TvServer, TvServerState};
@@ -19,6 +19,19 @@ pub fn address_wanted(
     owner_standing: TvStanding,
     now: i64,
 ) -> bool {
+    certificate_wanted(cfg, server, owner_standing, now) && !outdated(cfg, &server.version)
+}
+
+/// Whether this server should have a certificate at `now` (unix ms)
+///
+/// It is of use at home too, so a server that cannot be reached from outside
+/// or runs old software still gets one.
+pub fn certificate_wanted(
+    cfg: &FeaturesTv,
+    server: &TvServer,
+    owner_standing: TvStanding,
+    now: i64,
+) -> bool {
     let allowed_state = match server.state {
         TvServerState::Pending | TvServerState::Active => true,
         TvServerState::Suspended | TvServerState::Deleting => false,
@@ -29,6 +42,39 @@ pub fn address_wanted(
         && cfg.allows(&server.owner_id)
         && owner_standing == TvStanding::Ok
         && !is_stale(cfg, server, now)
+}
+
+/// Whether software of this version is older than `min_helper_version`
+///
+/// With a minimum set, a version that cannot be read counts as too old. A
+/// minimum that cannot be read counts as none.
+pub fn outdated(cfg: &FeaturesTv, version: &str) -> bool {
+    match (
+        version_parts(&cfg.min_helper_version),
+        version_parts(version),
+    ) {
+        (None, _) => false,
+        (Some(_), None) => true,
+        (Some(oldest), Some(version)) => version < oldest,
+    }
+}
+
+/// The numbers of a dotted version, without zeros at the end: `1.2` and
+/// `1.2.0` are the same. `None` if a part is not a plain number.
+fn version_parts(version: &str) -> Option<Vec<u64>> {
+    let mut parts = version
+        .split('.')
+        .map(|part| {
+            part.bytes()
+                .all(|b| b.is_ascii_digit())
+                .then(|| part.parse().ok())
+                .flatten()
+        })
+        .collect::<Option<Vec<u64>>>()?;
+    while parts.last() == Some(&0) {
+        parts.pop();
+    }
+    Some(parts)
 }
 
 /// Whether the server has not checked in for longer than `stale_after_days`,
@@ -57,6 +103,8 @@ pub fn hold_stale_sweep(cfg: &FeaturesTv, published: usize, stale: usize) -> boo
 
 #[cfg(test)]
 mod tests {
+    use revolt_database::TvProbe;
+
     use super::*;
     use crate::testing::{config, server, OWNER, SERVER};
 
@@ -76,8 +124,11 @@ mod tests {
     fn every_reason_alone_withdraws_the_address() {
         let cfg = config();
         let recent = seen(Some(NOW - 30_000));
-        let wanted = |cfg: &FeaturesTv, server: &TvServer, standing| {
-            address_wanted(cfg, server, standing, NOW)
+        // The certificate goes for the same reasons
+        let wanted = |cfg: &FeaturesTv, server: &TvServer, standing: TvStanding| {
+            let address = address_wanted(cfg, server, standing, NOW);
+            assert_eq!(address, certificate_wanted(cfg, server, standing, NOW));
+            address
         };
         assert!(wanted(&cfg, &recent, TvStanding::Ok), "the control");
 
@@ -117,6 +168,83 @@ mod tests {
         ] {
             assert!(!wanted(&cfg, &recent, TvStanding::Ok), "{cfg:?}");
         }
+    }
+
+    /// Fails if: versions are compared as text or by their first numbers only,
+    /// or what cannot be read counts the wrong way.
+    #[test]
+    fn versions_are_compared_by_number() {
+        for (min, version, old) in [
+            ("1.2.3", "1.2.3", false),
+            ("1.2.3", "1.2.2", true),
+            ("1.2.3", "1.2.4", false),
+            ("1.2.3", "1.10.0", false),
+            ("1.10", "1.9.9", true),
+            ("2", "1.99", true),
+            ("1.2", "1.2.0", false),
+            ("1.2.0", "1.2", false),
+            ("1.2.1", "1.2", true),
+            ("1.2", "1.2.0.1", false),
+            ("1.2", "0.9", true),
+            // Cannot be read
+            ("1.2", "", true),
+            ("1.2", "1.3-beta", true),
+            ("1.2", "v1.3", true),
+            ("1.2", "1..3", true),
+            ("1.2", "+2", true),
+            ("1.2", "99999999999999999999", true),
+            // No minimum
+            ("", "0.1", false),
+            ("", "", false),
+            ("newest", "0.1", false),
+        ] {
+            let cfg = FeaturesTv {
+                min_helper_version: min.to_string(),
+                ..config()
+            };
+            assert_eq!(outdated(&cfg, version), old, "{version:?} for {min:?}");
+        }
+    }
+
+    /// Fails if: a server with old software keeps its address, or loses its
+    /// certificate.
+    #[test]
+    fn old_software_costs_the_address_only() {
+        let cfg = FeaturesTv {
+            min_helper_version: "1.2.0".to_string(),
+            ..config()
+        };
+        for (version, address) in [("1.1.9", false), ("1.2.0", true)] {
+            let server = TvServer {
+                version: version.to_string(),
+                ..seen(Some(NOW))
+            };
+            assert_eq!(
+                address_wanted(&cfg, &server, TvStanding::Ok, NOW),
+                address,
+                "{version}"
+            );
+            assert!(
+                certificate_wanted(&cfg, &server, TvStanding::Ok, NOW),
+                "{version}"
+            );
+        }
+    }
+
+    /// Fails if: a server nobody can reach from outside gets no certificate.
+    #[test]
+    fn a_certificate_does_not_wait_for_the_outside_check() {
+        let mut server = seen(Some(NOW));
+        assert!(certificate_wanted(&config(), &server, TvStanding::Ok, NOW));
+        server.probe = Some(TvProbe {
+            ip: "9.8.7.6".to_string(),
+            port: 443,
+            ok: false,
+            checked_at: NOW,
+            failures: 9,
+            next_at: NOW + DAY_MS,
+        });
+        assert!(certificate_wanted(&config(), &server, TvStanding::Ok, NOW));
     }
 
     /// Fails if: an address goes before the last allowed day is over, or

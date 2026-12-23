@@ -2,15 +2,15 @@ use bson::{to_bson, to_document, Bson, Document};
 use futures::TryStreamExt;
 use mongodb::options::{ReturnDocument, UpdateModifications};
 use revolt_result::Result;
-use serde::{de::DeserializeOwned, Serialize};
+use serde::{de::DeserializeOwned, Deserialize, Serialize};
 
 use crate::{
-    now_ms, MongoDb, TvCertificate, TvCheckInRecord, TvDevice, TvNotice, TvPairing, TvPairingKind,
-    TvPairingState, TvProbe, TvRequest, TvRequestOutcome, TvServer, TvServerState, TvSessionInfo,
-    TvShare, TvShareState,
+    now_ms, MongoDb, TvCertState, TvCertificate, TvCertificateRequest, TvCheckInRecord, TvDevice,
+    TvLibrary, TvNotice, TvPairing, TvPairingKind, TvPairingState, TvProbe, TvRequest,
+    TvRequestOutcome, TvServer, TvServerState, TvSessionInfo, TvShare, TvShareKey, TvShareState,
 };
 
-use super::AbstractTv;
+use super::{AbstractTv, CHECK_SPACING_MS};
 
 static SERVERS: &str = "tv_servers";
 static SHARES: &str = "tv_shares";
@@ -57,6 +57,14 @@ fn literal(value: impl Into<Bson>) -> Document {
     doc! { "$literal": value.into() }
 }
 
+/// A field of a pipeline update: the value, or no field for `None`
+fn optional<T: Serialize>(value: &Option<T>) -> Result<Bson> {
+    Ok(match value {
+        Some(value) => Bson::Document(literal(stored(value)?)),
+        None => Bson::String("$$REMOVE".to_string()),
+    })
+}
+
 fn share_id(server_id: &str, user_id: &str) -> Document {
     doc! { "server": server_id, "user": user_id }
 }
@@ -95,6 +103,48 @@ async fn find_rows<T: DeserializeOwned + Unpin + Send + Sync>(
         .try_collect()
         .await
         .map_err(|_| create_database_error!("find", col))
+}
+
+/// Every row of a collection that decodes. Of the others only the id is
+/// logged, so that one bad row does not stop the work on all the rest.
+async fn find_readable<T: DeserializeOwned>(db: &MongoDb, col: &'static str) -> Result<Vec<T>> {
+    let rows: Vec<Document> = find_rows(db, col, doc! {}).await?;
+    Ok(rows
+        .into_iter()
+        .filter_map(|row| {
+            let id = row.get_str("_id").unwrap_or("without an id").to_string();
+            let row = bson::from_document(row).ok();
+            if row.is_none() {
+                log::error!("Could not read a row of {col}: {id}");
+            }
+            row
+        })
+        .collect())
+}
+
+/// The `_id` of every row that matches, whether or not the rest decodes
+async fn find_ids<T: DeserializeOwned + Unpin + Send + Sync>(
+    db: &MongoDb,
+    col: &'static str,
+    filter: Document,
+) -> Result<Vec<T>> {
+    #[derive(Deserialize)]
+    struct Id<T> {
+        #[serde(rename = "_id")]
+        id: T,
+    }
+
+    let rows: Vec<Id<T>> = db
+        .col::<Id<T>>(col)
+        .find(filter)
+        .projection(doc! { "_id": 1_i32 })
+        .sort(doc! { "created_at": 1_i32, "_id": 1_i32 })
+        .await
+        .map_err(|_| create_database_error!("find", col))?
+        .try_collect()
+        .await
+        .map_err(|_| create_database_error!("find", col))?;
+    Ok(rows.into_iter().map(|row| row.id).collect())
 }
 
 /// Insert, or false when a unique value is taken
@@ -172,16 +222,24 @@ impl AbstractTv for MongoDb {
         find_rows(self, SERVERS, doc! { "owner_id": user_id }).await
     }
 
+    async fn fetch_tv_server_ids_by_owner(&self, user_id: &str) -> Result<Vec<String>> {
+        find_ids(self, SERVERS, doc! { "owner_id": user_id }).await
+    }
+
     async fn fetch_tv_servers(&self, ids: &[String]) -> Result<Vec<TvServer>> {
         find_rows(self, SERVERS, doc! { "_id": { "$in": ids } }).await
     }
 
     async fn fetch_all_tv_servers(&self) -> Result<Vec<TvServer>> {
-        find_rows(self, SERVERS, doc! {}).await
+        find_readable(self, SERVERS).await
     }
 
     async fn count_tv_servers(&self) -> Result<u64> {
-        count_rows(self, SERVERS, doc! {}).await
+        let withdrawn = doc! {
+            "state": stored(&TvServerState::Deleting)?,
+            "applied_ip": Bson::Null,
+        };
+        count_rows(self, SERVERS, doc! { "$nor": [withdrawn] }).await
     }
 
     async fn set_tv_server_name(&self, id: &str, name: &str) -> Result<()> {
@@ -201,6 +259,9 @@ impl AbstractTv for MongoDb {
         from: &[TvServerState],
         to: TvServerState,
     ) -> Result<Option<TvServer>> {
+        if to == TvServerState::Deleting {
+            return Err(create_error!(InvalidOperation));
+        }
         change_row(
             self,
             SERVERS,
@@ -210,36 +271,92 @@ impl AbstractTv for MongoDb {
         .await
     }
 
-    /// A pipeline update, so that `acked_version` is worked out from the row
-    /// as it is at the moment of the write
+    async fn unlink_tv_server(&self, id: &str) -> Result<bool> {
+        let deleting = stored(&TvServerState::Deleting)?;
+        update_row(
+            self,
+            SERVERS,
+            doc! { "_id": id, "state": { "$ne": deleting.clone() } },
+            doc! {
+                "$set": { "state": deleting, "desired_digest": "" },
+                "$inc": { "desired_version": 1_i64 },
+                "$unset": { "desired_ip": "", "probe": "" },
+            },
+        )
+        .await
+    }
+
+    /// A pipeline update, so that the versions are worked out from the row as
+    /// it is at the moment of the write. They stay in one `$set`: every
+    /// expression in it reads the row as it was before any of them.
     async fn record_tv_checkin(
         &self,
         id: &str,
         record: &TvCheckInRecord,
     ) -> Result<Option<TvServer>> {
+        let ahead = doc! { "$gt": [record.applied_version, "$desired_version"] };
         let mut set = doc! {
             "last_seen": record.now,
             "version": literal(&record.version),
-            "acked_version": { "$max": [
+            "acked_version": { "$cond": [
+                ahead.clone(),
                 "$acked_version",
-                { "$min": [record.applied_version, "$desired_version"] },
+                { "$max": ["$acked_version", record.applied_version] },
+            ] },
+            "desired_version": { "$cond": [
+                ahead,
+                record.applied_version.saturating_add(1),
+                "$desired_version",
             ] },
         };
         if let Some(ip) = &record.observed_ip {
             set.insert("desired_ip", literal(ip));
         }
-        // A pipeline removes the field that is set to `$$REMOVE`
-        set.insert(
-            "port",
-            record
-                .port
-                .map_or(Bson::String("$$REMOVE".to_string()), Bson::Int32),
-        );
+        set.insert("port", optional(&record.port)?);
+        set.insert("problem", optional(&record.problem)?);
+        if record.check_now {
+            let soonest = doc! { "$add": ["$probe.checked_at", CHECK_SPACING_MS] };
+            set.insert(
+                "probe",
+                doc! { "$cond": [
+                    { "$eq": [{ "$type": "$probe" }, "object"] },
+                    { "$mergeObjects": [
+                        "$probe",
+                        { "next_at": { "$min": ["$probe.next_at", soonest] } },
+                    ] },
+                    "$$REMOVE",
+                ] },
+            );
+        }
         change_row(
             self,
             SERVERS,
             doc! { "_id": id },
             vec![doc! { "$set": set }],
+        )
+        .await
+    }
+
+    async fn change_tv_high_port(
+        &self,
+        id: &str,
+        from: i32,
+        to: i32,
+        now: i64,
+        changed_before: i64,
+    ) -> Result<bool> {
+        update_row(
+            self,
+            SERVERS,
+            doc! {
+                "_id": id,
+                "high_port": from,
+                "$or": [
+                    { "high_port_changed_at": Bson::Null },
+                    { "high_port_changed_at": { "$lt": changed_before } },
+                ],
+            },
+            doc! { "$set": { "high_port": to, "high_port_changed_at": now } },
         )
         .await
     }
@@ -347,11 +464,17 @@ impl AbstractTv for MongoDb {
         .map(|_| ())
     }
 
-    async fn set_tv_server_key(&self, id: &str, spki: &str, fingerprint: &str) -> Result<bool> {
+    async fn set_tv_server_key(
+        &self,
+        id: &str,
+        expected_fingerprint: &str,
+        spki: &str,
+        fingerprint: &str,
+    ) -> Result<bool> {
         update_row(
             self,
             SERVERS,
-            doc! { "_id": id },
+            doc! { "_id": id, "key_fingerprint": expected_fingerprint },
             doc! { "$set": { "public_key": spki, "key_fingerprint": fingerprint } },
         )
         .await
@@ -376,6 +499,10 @@ impl AbstractTv for MongoDb {
 
     async fn fetch_tv_shares_by_user(&self, user_id: &str) -> Result<Vec<TvShare>> {
         find_rows(self, SHARES, doc! { "_id.user": user_id }).await
+    }
+
+    async fn fetch_tv_share_keys_by_user(&self, user_id: &str) -> Result<Vec<TvShareKey>> {
+        find_ids(self, SHARES, doc! { "_id.user": user_id }).await
     }
 
     /// One filtered upsert: it replaces a removed row or inserts. While a
@@ -447,17 +574,17 @@ impl AbstractTv for MongoDb {
     async fn end_tv_share(&self, server_id: &str, user_id: &str) -> Result<bool> {
         let id = share_id(server_id, user_id);
         let pending = stored(&TvShareState::Pending)?;
-        let accepted = stored(&TvShareState::Accepted)?;
         let removed = stored(&TvShareState::Removed)?;
 
         for _ in 0..ATTEMPTS {
+            // A state this version does not know is ended like an accepted one
             if update_row(
                 self,
                 SHARES,
                 doc! {
                     "_id": id.clone(),
                     "$or": [
-                        { "state": accepted.clone() },
+                        { "state": { "$nin": [pending.clone(), removed.clone()] } },
                         { "state": pending.clone(), "owes_removal": true },
                     ],
                 },
@@ -486,10 +613,11 @@ impl AbstractTv for MongoDb {
             }
 
             // Nothing matched: there is nothing to end, or the share changed
-            // between the two statements
-            match self.fetch_tv_share(server_id, user_id).await? {
-                Some(share) if share.state != TvShareState::Removed => continue,
-                _ => return Ok(false),
+            // between the two statements. Counted, so that a row that cannot
+            // be read does not get in the way.
+            let live = doc! { "_id": id.clone(), "state": { "$ne": removed.clone() } };
+            if count_rows(self, SHARES, live).await? == 0 {
+                return Ok(false);
             }
         }
         Err(create_database_error!("update_one", SHARES))
@@ -596,18 +724,23 @@ impl AbstractTv for MongoDb {
         id: &str,
         outcome: TvRequestOutcome,
         sessions: Option<Vec<TvSessionInfo>>,
+        libraries: Option<Vec<TvLibrary>>,
     ) -> Result<bool> {
-        let mut update = doc! {};
         let mut set = doc! { "outcome": stored(&outcome)? };
+        let mut unset = doc! {};
         match &sessions {
-            Some(sessions) => {
-                set.insert("sessions", stored(sessions)?);
-            }
-            None => {
-                update.insert("$unset", doc! { "sessions": "" });
-            }
+            Some(sessions) => set.insert("sessions", stored(sessions)?),
+            None => unset.insert("sessions", ""),
+        };
+        match &libraries {
+            Some(libraries) => set.insert("libraries", stored(libraries)?),
+            None => unset.insert("libraries", ""),
+        };
+        let mut update = doc! { "$set": set };
+        // An empty `$unset` is an error on older servers
+        if !unset.is_empty() {
+            update.insert("$unset", unset);
         }
-        update.insert("$set", set);
         update_row(
             self,
             REQUESTS,
@@ -695,10 +828,6 @@ impl AbstractTv for MongoDb {
         } else {
             TvPairingState::Denied
         };
-        let text = |value: Option<&str>| match value {
-            Some(value) => Bson::Document(literal(value)),
-            None => Bson::String("$$REMOVE".to_string()),
-        };
         change_row(
             self,
             PAIRINGS,
@@ -709,8 +838,8 @@ impl AbstractTv for MongoDb {
             },
             vec![doc! { "$set": {
                 "state": literal(stored(&state)?),
-                "approved_by": text(approved_by),
-                "name": text(name),
+                "approved_by": optional(&approved_by)?,
+                "name": optional(&name)?,
                 "code_hash": { "$concat": ["used:", "$_id"] },
             } }],
         )
@@ -792,25 +921,42 @@ impl AbstractTv for MongoDb {
         find_row(self, CERTIFICATES, doc! { "_id": server_id }).await
     }
 
-    async fn save_tv_certificate(&self, certificate: &TvCertificate) -> Result<()> {
-        for _ in 0..ATTEMPTS {
-            let result = self
-                .col::<TvCertificate>(CERTIFICATES)
-                .replace_one(doc! { "_id": &certificate.id }, certificate)
-                .upsert(true)
-                .await;
-            match result {
-                Ok(_) => return Ok(()),
-                // Another first save got in between; replace it
-                Err(error) if is_duplicate_key(&error) => continue,
-                Err(_) => break,
+    async fn insert_tv_certificate(&self, certificate: &TvCertificate) -> Result<bool> {
+        insert_row(self, CERTIFICATES, document(certificate)?).await
+    }
+
+    async fn request_tv_certificate(
+        &self,
+        server_id: &str,
+        expected_fingerprint: &str,
+        request: &TvCertificateRequest,
+    ) -> Result<bool> {
+        let mut set = doc! {
+            "state": literal(stored(&request.state)?),
+            "csr": literal(&request.csr),
+            "key_fingerprint": literal(&request.key_fingerprint),
+            "pending_csr": optional(&request.pending_csr)?,
+            "pending_key": optional(&request.pending_key)?,
+            "pending_fingerprint": optional(&request.pending_fingerprint)?,
+            "attempts": request.attempts,
+            "next_attempt_at": request.next_attempt_at,
+        };
+        if request.key_fingerprint != expected_fingerprint {
+            for field in ["chain_pem", "serial", "not_after", "renew_at", "issued_at"] {
+                set.insert(field, "$$REMOVE");
             }
         }
-        Err(create_database_error!("replace_one", CERTIFICATES))
+        update_row(
+            self,
+            CERTIFICATES,
+            doc! { "_id": server_id, "key_fingerprint": expected_fingerprint },
+            vec![doc! { "$set": set }],
+        )
+        .await
     }
 
     async fn fetch_all_tv_certificates(&self) -> Result<Vec<TvCertificate>> {
-        find_rows(self, CERTIFICATES, doc! {}).await
+        find_readable(self, CERTIFICATES).await
     }
 
     async fn claim_tv_certificate(
@@ -828,23 +974,60 @@ impl AbstractTv for MongoDb {
         .await
     }
 
+    /// One pipeline update for every case: whether the claim is still held and
+    /// the key still fits is decided from the row as it is at the moment of the
+    /// write
     async fn finish_tv_certificate(
         &self,
         claimed_at: i64,
+        key_fingerprint: &str,
         certificate: &TvCertificate,
     ) -> Result<bool> {
-        let row = TvCertificate {
-            claimed_at: None,
-            ..certificate.clone()
+        let held = doc! { "$eq": ["$claimed_at", claimed_at] };
+        let fits = doc! { "$and": [
+            held.clone(),
+            { "$eq": ["$key_fingerprint", literal(key_fingerprint)] },
+        ] };
+        let mut set = doc! {
+            "claimed_at": { "$cond": [held, "$$REMOVE", "$claimed_at"] },
         };
-        self.col::<TvCertificate>(CERTIFICATES)
-            .replace_one(
-                doc! { "_id": &certificate.id, "claimed_at": claimed_at },
-                &row,
-            )
+        for (field, value) in [
+            ("chain_pem", optional(&certificate.chain_pem)?),
+            ("serial", optional(&certificate.serial)?),
+            ("not_after", optional(&certificate.not_after)?),
+            ("renew_at", optional(&certificate.renew_at)?),
+            ("issued_at", optional(&certificate.issued_at)?),
+            ("attempts", certificate.attempts.into()),
+            ("next_attempt_at", certificate.next_attempt_at.into()),
+        ] {
+            let current = format!("${field}");
+            set.insert(field, doc! { "$cond": [fits.clone(), value, current] });
+        }
+        let waiting = literal(stored(&TvCertState::WaitingOwner)?);
+        set.insert(
+            "state",
+            doc! { "$cond": [
+                { "$and": [fits, { "$ne": ["$state", waiting] }] },
+                literal(stored(&certificate.state)?),
+                "$state",
+            ] },
+        );
+        if let Some(counted_at) = certificate.counted_at {
+            set.insert("counted_at", doc! { "$max": ["$counted_at", counted_at] });
+        }
+        // The row as it was before, which is what the update compared
+        let row = self
+            .col::<Document>(CERTIFICATES)
+            .find_one_and_update(doc! { "_id": &certificate.id }, vec![doc! { "$set": set }])
+            .return_document(ReturnDocument::Before)
             .await
-            .map(|result| result.matched_count == 1)
-            .map_err(|_| create_database_error!("replace_one", CERTIFICATES))
+            .map_err(|_| create_database_error!("find_one_and_update", CERTIFICATES))?;
+        Ok(row.is_some_and(|row| {
+            row.get_i64("claimed_at").is_ok_and(|at| at == claimed_at)
+                && row
+                    .get_str("key_fingerprint")
+                    .is_ok_and(|key| key == key_fingerprint)
+        }))
     }
 
     async fn count_tv_certificates_since(&self, since: i64) -> Result<u64> {

@@ -1,13 +1,18 @@
 use revolt_result::Result;
 
 use crate::{
-    TvCertificate, TvCheckInRecord, TvDevice, TvNotice, TvPairing, TvPairingKind, TvProbe,
-    TvRequest, TvRequestOutcome, TvServer, TvServerState, TvSessionInfo, TvShare,
+    TvCertificate, TvCertificateRequest, TvCheckInRecord, TvDevice, TvLibrary, TvNotice, TvPairing,
+    TvPairingKind, TvProbe, TvRequest, TvRequestOutcome, TvServer, TvServerState, TvSessionInfo,
+    TvShare, TvShareKey,
 };
 
 #[cfg(feature = "mongodb")]
 mod mongodb;
 mod reference;
+
+/// Least time between two outside checks of a server, also when it asks for
+/// one
+const CHECK_SPACING_MS: i64 = 30_000;
 
 /// Storage for Sloga TV.
 ///
@@ -32,18 +37,25 @@ pub trait AbstractTv: Sync + Send {
 
     async fn fetch_tv_servers_by_owner(&self, user_id: &str) -> Result<Vec<TvServer>>;
 
+    /// The ids alone, so that a row that cannot be read is in the list too
+    async fn fetch_tv_server_ids_by_owner(&self, user_id: &str) -> Result<Vec<String>>;
+
     /// The servers that exist among `ids`
     async fn fetch_tv_servers(&self, ids: &[String]) -> Result<Vec<TvServer>>;
 
+    /// Every server whose row can be read. The ids of the others are logged:
+    /// a server missing here may still exist.
     async fn fetch_all_tv_servers(&self) -> Result<Vec<TvServer>>;
 
+    /// Count the servers, without the unlinked ones whose address is withdrawn
     async fn count_tv_servers(&self) -> Result<u64>;
 
     /// Does nothing when the server is gone
     async fn set_tv_server_name(&self, id: &str, name: &str) -> Result<()>;
 
     /// Move a server to `to` if it is in one of the `from` states. Returns
-    /// the updated row, or `None` when nothing matched.
+    /// the updated row, or `None` when nothing matched. `Deleting` is refused
+    /// as a target; that is `unlink_tv_server`.
     async fn set_tv_server_state(
         &self,
         id: &str,
@@ -51,15 +63,37 @@ pub trait AbstractTv: Sync + Send {
         to: TvServerState,
     ) -> Result<Option<TvServer>>;
 
+    /// Move a server to `Deleting` from any other state, also when the rest of
+    /// its row cannot be read. True if this call did it.
+    ///
+    /// Raises `desired_version`, clears `desired_digest`, and removes
+    /// `desired_ip` and `probe`.
+    async fn unlink_tv_server(&self, id: &str) -> Result<bool>;
+
     /// Record a check-in and return the updated row (`None`: no such server).
     ///
     /// `acked_version` only rises, and never above the stored
-    /// `desired_version`.
+    /// `desired_version`. An `applied_version` above it acknowledges nothing;
+    /// `desired_version` then moves past it, so that the next answer is newer
+    /// than what the server has. `check_now` brings the next outside check
+    /// forward, to no sooner than 30 seconds after the last one.
     async fn record_tv_checkin(
         &self,
         id: &str,
         record: &TvCheckInRecord,
     ) -> Result<Option<TvServer>>;
+
+    /// Replace the port `from` with `to` at `now`, only while `from` is still
+    /// the stored one and was not itself chosen at `changed_before` or later.
+    /// True if written.
+    async fn change_tv_high_port(
+        &self,
+        id: &str,
+        from: i32,
+        to: i32,
+        now: i64,
+        changed_before: i64,
+    ) -> Result<bool>;
 
     /// Raise `desired_version` by one and store the digest, only while the
     /// stored version is still `expected_version`. Returns the updated row.
@@ -90,8 +124,15 @@ pub trait AbstractTv: Sync + Send {
 
     async fn clear_tv_notices(&self, id: &str) -> Result<()>;
 
-    /// Replace the public key of a server; false when the server is gone
-    async fn set_tv_server_key(&self, id: &str, spki: &str, fingerprint: &str) -> Result<bool>;
+    /// Replace the public key of a server, only while the fingerprint of the
+    /// stored one is `expected_fingerprint`. True if written.
+    async fn set_tv_server_key(
+        &self,
+        id: &str,
+        expected_fingerprint: &str,
+        spki: &str,
+        fingerprint: &str,
+    ) -> Result<bool>;
 
     /// Delete a server with its shares and requests. Its certificate row
     /// stays. Safe to repeat.
@@ -104,6 +145,9 @@ pub trait AbstractTv: Sync + Send {
     async fn fetch_tv_shares_by_server(&self, server_id: &str) -> Result<Vec<TvShare>>;
 
     async fn fetch_tv_shares_by_user(&self, user_id: &str) -> Result<Vec<TvShare>>;
+
+    /// The keys alone, so that a row that cannot be read is in the list too
+    async fn fetch_tv_share_keys_by_user(&self, user_id: &str) -> Result<Vec<TvShareKey>>;
 
     /// Store an invite. A removed share is replaced, and the new row then
     /// owes that removal. False when a pending or accepted share exists.
@@ -124,7 +168,7 @@ pub trait AbstractTv: Sync + Send {
     ///
     /// An accepted share, or a pending one that still owes a removal, stays
     /// as a removed row until the server confirms. Any other pending share is
-    /// deleted.
+    /// deleted. Works on a row that cannot be read too.
     async fn end_tv_share(&self, server_id: &str, user_id: &str) -> Result<bool>;
 
     /// Note on removed shares, given as `(user id, grant id)`, that settings
@@ -160,6 +204,7 @@ pub trait AbstractTv: Sync + Send {
         id: &str,
         outcome: TvRequestOutcome,
         sessions: Option<Vec<TvSessionInfo>>,
+        libraries: Option<Vec<TvLibrary>>,
     ) -> Result<bool>;
 
     async fn delete_tv_requests_for_device(&self, device_id: &str) -> Result<()>;
@@ -237,9 +282,21 @@ pub trait AbstractTv: Sync + Send {
 
     async fn fetch_tv_certificate(&self, server_id: &str) -> Result<Option<TvCertificate>>;
 
-    /// Insert or replace the whole row, claim included
-    async fn save_tv_certificate(&self, certificate: &TvCertificate) -> Result<()>;
+    /// Insert a certificate row; false when the server has one
+    async fn insert_tv_certificate(&self, certificate: &TvCertificate) -> Result<bool>;
 
+    /// Write a new request into the row, only while its `key_fingerprint` is
+    /// `expected_fingerprint`. A claim and the counted issue are left alone,
+    /// and so is the certificate, unless the request is for another key: then
+    /// it is removed. True if written.
+    async fn request_tv_certificate(
+        &self,
+        server_id: &str,
+        expected_fingerprint: &str,
+        request: &TvCertificateRequest,
+    ) -> Result<bool>;
+
+    /// Every certificate whose row can be read, as in `fetch_all_tv_servers`
     async fn fetch_all_tv_certificates(&self) -> Result<Vec<TvCertificate>>;
 
     /// Claim a certificate at `now`. True when nobody held it, or the holder
@@ -251,11 +308,17 @@ pub trait AbstractTv: Sync + Send {
         stale_before: i64,
     ) -> Result<bool>;
 
-    /// Replace the row and let go of the claim, only while the claim made at
-    /// `claimed_at` is held
+    /// Store the outcome of work on a certificate and let go of the claim, only
+    /// while the claim made at `claimed_at` is held. True if stored.
+    ///
+    /// `key_fingerprint` is the key the work was done for. If the row has
+    /// another one by now, or the claim was lost, only `counted_at` is stored.
+    /// It never goes down, and `None` keeps it. The key and the requests are
+    /// never written, and `WaitingOwner` stays.
     async fn finish_tv_certificate(
         &self,
         claimed_at: i64,
+        key_fingerprint: &str,
         certificate: &TvCertificate,
     ) -> Result<bool>;
 
@@ -271,10 +334,11 @@ mod tests {
     use revolt_result::ErrorType;
 
     use crate::{
-        now_ms, Database, TvCertState, TvCertificate, TvCheckInRecord, TvDevice, TvDeviceKind,
-        TvNotice, TvNoticeKind, TvPairing, TvPairingKind, TvPairingState, TvProbe, TvRequest,
-        TvRequestKind, TvRequestOutcome, TvServer, TvServerState, TvSessionInfo, TvShare,
-        TvShareKey, TvShareState,
+        now_ms, Database, TvCertState, TvCertificate, TvCertificateRequest, TvCheckInRecord,
+        TvDevice, TvDeviceKind, TvHomeProblem, TvLibrary, TvLibraryKind, TvNotice, TvNoticeKind,
+        TvPairing, TvPairingKind, TvPairingState, TvProbe, TvRequest, TvRequestKind,
+        TvRequestOutcome, TvServer, TvServerState, TvSessionInfo, TvShare, TvShareKey,
+        TvShareState,
     };
 
     /// Install the real indexes on MongoDB. The reference driver has its
@@ -314,6 +378,8 @@ mod tests {
             probe: None,
             dns_claimed_at: None,
             notices: vec![],
+            problem: None,
+            high_port_changed_at: None,
         }
     }
 
@@ -324,6 +390,8 @@ mod tests {
             observed_ip: Some("203.0.113.7".to_string()),
             port: Some(443),
             applied_version,
+            check_now: false,
+            problem: None,
         }
     }
 
@@ -357,6 +425,7 @@ mod tests {
             secret_hash: "secret".to_string(),
             outcome: None,
             sessions: None,
+            libraries: None,
             created_at: now,
             expires_at: now + 600_000,
         }
@@ -459,6 +528,8 @@ mod tests {
                 kind: TvNoticeKind::NetworkChanged,
                 at: 4,
             }];
+            second.problem = Some(TvHomeProblem::ApplyFailed);
+            second.high_port_changed_at = Some(11);
             let third = server(3, "bob");
             // Out of order: lists still come back oldest first
             for row in [&third, &second, &first] {
@@ -477,12 +548,41 @@ mod tests {
 
             let rows = db.fetch_tv_servers_by_owner("alice").await.unwrap();
             assert_eq!(server_ids(&rows), ["server-1", "server-2"]);
+            let ids = db.fetch_tv_server_ids_by_owner("alice").await.unwrap();
+            assert_eq!(ids, ["server-1", "server-2"]);
             let ids = strings(&["server-3", "server-1", "server-9", "server-1"]);
             let rows = db.fetch_tv_servers(&ids).await.unwrap();
             assert_eq!(server_ids(&rows), ["server-1", "server-3"]);
             assert!(db.fetch_tv_servers(&[]).await.unwrap().is_empty());
             let rows = db.fetch_all_tv_servers().await.unwrap();
             assert_eq!(server_ids(&rows), ["server-1", "server-2", "server-3"]);
+            assert_eq!(db.count_tv_servers().await.unwrap(), 3);
+        });
+    }
+
+    #[tokio::test]
+    async fn an_unlinked_server_counts_until_its_address_is_gone() {
+        database_test!(|db| async move {
+            use TvServerState::*;
+            let address = Some("203.0.113.7".to_string());
+            for (n, state, applied_ip, count) in [
+                (1, Active, None, 1),
+                (2, Pending, None, 2),
+                (3, Suspended, address.clone(), 3),
+                (4, Deleting, address, 4),
+                (5, Deleting, None, 4),
+            ] {
+                let row = TvServer {
+                    state,
+                    applied_ip,
+                    ..server(n, "alice")
+                };
+                db.insert_tv_server(&row).await.unwrap();
+                assert_eq!(db.count_tv_servers().await.unwrap(), count, "{n}");
+            }
+
+            assert!(db.claim_tv_dns("server-4", 5, 0).await.unwrap());
+            assert!(db.set_tv_applied_ip("server-4", 5, None).await.unwrap());
             assert_eq!(db.count_tv_servers().await.unwrap(), 3);
         });
     }
@@ -518,10 +618,14 @@ mod tests {
             db.set_tv_server_name("server-1", "$name").await.unwrap();
             db.set_tv_server_name("server-9", "Nobody").await.unwrap();
             assert!(db
-                .set_tv_server_key("server-1", "new-key", "new-fingerprint")
+                .set_tv_server_key("server-1", "fingerprint-1", "new-key", "new-fingerprint")
                 .await
                 .unwrap());
-            assert!(!db.set_tv_server_key("server-9", "a", "b").await.unwrap());
+            // The key it was decided for is not the stored one anymore
+            for (id, expected) in [("server-1", "fingerprint-1"), ("server-9", "fingerprint-9")] {
+                let changed = db.set_tv_server_key(id, expected, "a", "b").await;
+                assert!(!changed.unwrap(), "{id}");
+            }
 
             let mut expected = server(1, "alice");
             expected.name = "$name".to_string();
@@ -537,29 +641,81 @@ mod tests {
             use TvServerState::*;
             db.insert_tv_server(&server(1, "alice")).await.unwrap();
 
-            let row = db
-                .set_tv_server_state("server-1", &[Pending, Suspended], Deleting)
-                .await;
-            assert_eq!(row.unwrap(), None);
-            let row = db.set_tv_server_state("server-1", &[], Deleting).await;
-            assert_eq!(row.unwrap(), None);
+            for (id, from) in [
+                ("server-1", &[Pending, Suspended][..]),
+                ("server-1", &[]),
+                ("server-9", &[Active]),
+            ] {
+                let row = db.set_tv_server_state(id, from, Suspended).await;
+                assert_eq!(row.unwrap(), None, "{id} {from:?}");
+            }
+            let suspended = TvServer {
+                state: Suspended,
+                ..server(1, "alice")
+            };
             let row = db
                 .set_tv_server_state("server-1", &[Pending, Active], Suspended)
                 .await;
-            assert_eq!(row.unwrap().unwrap().state, Suspended);
-            let row = db
-                .set_tv_server_state("server-9", &[Active], Deleting)
-                .await;
-            assert_eq!(row.unwrap(), None);
+            assert_eq!(row.unwrap(), Some(suspended.clone()));
 
-            let moves = join_all(
-                (0..8).map(|_| db.set_tv_server_state("server-1", &[Suspended], Deleting)),
-            )
-            .await;
+            // Unlinking has an operation of its own
+            let refused = db
+                .set_tv_server_state("server-1", &[Suspended], Deleting)
+                .await
+                .unwrap_err();
+            assert!(matches!(refused.error_type, ErrorType::InvalidOperation));
+            assert_eq!(db.fetch_tv_server("server-1").await.unwrap(), suspended);
+
+            let moves =
+                join_all((0..8).map(|_| db.set_tv_server_state("server-1", &[Suspended], Active)))
+                    .await;
             let won = moves.iter().filter(|row| row.as_ref().unwrap().is_some());
             assert_eq!(won.count(), 1);
             let row = db.fetch_tv_server("server-1").await.unwrap();
-            assert_eq!(row.state, Deleting);
+            assert_eq!(row, server(1, "alice"));
+        });
+    }
+
+    /// A server that has acknowledged everything still has to be told
+    #[tokio::test]
+    async fn unlinking_needs_a_new_acknowledgement() {
+        database_test!(|db| async move {
+            use TvServerState::*;
+            assert!(!db.unlink_tv_server("server-1").await.unwrap());
+            for (n, state) in [(1, Pending), (2, Active), (3, Suspended)] {
+                let row = TvServer {
+                    state,
+                    acked_version: 5,
+                    desired_ip: Some("203.0.113.7".to_string()),
+                    applied_ip: Some("203.0.113.7".to_string()),
+                    probe: Some(TvProbe {
+                        ip: "203.0.113.7".to_string(),
+                        port: 443,
+                        ok: true,
+                        checked_at: 1,
+                        failures: 0,
+                        next_at: 2,
+                    }),
+                    ..server(n, "alice")
+                };
+                db.insert_tv_server(&row).await.unwrap();
+
+                let unlinks = join_all((0..8).map(|_| db.unlink_tv_server(&row.id))).await;
+                let won = unlinks.iter().filter(|won| *won.as_ref().unwrap());
+                assert_eq!(won.count(), 1, "{state:?}");
+
+                let expected = TvServer {
+                    state: Deleting,
+                    desired_version: 6,
+                    desired_digest: String::new(),
+                    desired_ip: None,
+                    probe: None,
+                    ..row
+                };
+                assert!(expected.acked_version < expected.desired_version);
+                let stored = db.fetch_tv_server(&expected.id).await.unwrap();
+                assert_eq!(stored, expected);
+            }
         });
     }
 
@@ -578,7 +734,16 @@ mod tests {
             assert_eq!(row.unwrap(), Some(expected.clone()));
             assert_eq!(db.fetch_tv_server("server-1").await.unwrap(), expected);
 
-            // No address leaves the stored one; no port clears it
+            let record = TvCheckInRecord {
+                problem: Some(TvHomeProblem::MediaServerDown),
+                ..check_in(55, 4)
+            };
+            let row = db.record_tv_checkin("server-1", &record).await.unwrap();
+            let problem = row.and_then(|row| row.problem);
+            assert_eq!(problem, Some(TvHomeProblem::MediaServerDown));
+
+            // No address leaves the stored one; no port and no problem clear
+            // theirs
             let record = TvCheckInRecord {
                 version: "$label".to_string(),
                 observed_ip: None,
@@ -602,13 +767,14 @@ mod tests {
         database_test!(|db| async move {
             db.insert_tv_server(&server(1, "alice")).await.unwrap();
             // Desired 5, acknowledged 2
-            for (applied, acked) in [(1, 2), (3, 3), (-4, 3), (900, 5), (4, 5)] {
+            for (applied, acked) in [(1, 2), (3, 3), (-4, 3), (5, 5), (4, 5)] {
                 let row = db
                     .record_tv_checkin("server-1", &check_in(50, applied))
                     .await
                     .unwrap()
                     .unwrap();
                 assert_eq!(row.acked_version, acked, "applied {applied}");
+                assert_eq!(row.desired_version, 5, "applied {applied}");
             }
 
             // Of check-ins that arrive together the highest one counts
@@ -627,6 +793,121 @@ mod tests {
             .await;
             let row = db.fetch_tv_server("server-2").await.unwrap();
             assert_eq!(row.acked_version, 20);
+        });
+    }
+
+    /// As when the database was restored from a backup and the server is ahead
+    /// of it
+    #[tokio::test]
+    async fn a_version_above_the_desired_one_acknowledges_nothing() {
+        database_test!(|db| async move {
+            db.insert_tv_server(&server(1, "alice")).await.unwrap();
+            let report = |applied| {
+                let db = db.clone();
+                async move {
+                    let row = db
+                        .record_tv_checkin("server-1", &check_in(50, applied))
+                        .await
+                        .unwrap()
+                        .unwrap();
+                    assert_eq!(db.fetch_tv_server("server-1").await.unwrap(), row);
+                    assert_eq!(row.desired_digest, "digest-5");
+                    (row.acked_version, row.desired_version)
+                }
+            };
+
+            // Desired 5, acknowledged 2
+            assert_eq!(report(6).await, (2, 7));
+            assert_eq!(report(9).await, (2, 10));
+            // No longer above the desired one
+            assert_eq!(report(9).await, (9, 10));
+            assert_eq!(report(10).await, (10, 10));
+            assert_eq!(report(i64::MAX).await, (10, i64::MAX));
+
+            // The same report several times at once moves the version once
+            db.insert_tv_server(&server(2, "alice")).await.unwrap();
+            let record = check_in(50, 9);
+            join_all((0..8).map(|_| db.record_tv_checkin("server-2", &record))).await;
+            let row = db.fetch_tv_server("server-2").await.unwrap();
+            assert_eq!(row.desired_version, 10);
+        });
+    }
+
+    #[tokio::test]
+    async fn a_server_can_ask_for_an_earlier_check() {
+        database_test!(|db| async move {
+            let ask = |check_now| TvCheckInRecord {
+                check_now,
+                ..check_in(50, 2)
+            };
+            db.insert_tv_server(&server(1, "alice")).await.unwrap();
+            // Not checked yet: there is nothing to bring forward
+            let row = db.record_tv_checkin("server-1", &ask(true)).await.unwrap();
+            assert_eq!(row.unwrap().probe, None);
+
+            let mut probe = TvProbe {
+                ip: "203.0.113.7".to_string(),
+                port: 443,
+                ok: false,
+                checked_at: 1_000,
+                failures: 6,
+                next_at: 3_601_000,
+            };
+            assert!(db.claim_tv_dns("server-1", 5, 0).await.unwrap());
+            assert!(db.set_tv_probe("server-1", 5, &probe).await.unwrap());
+            for (check_now, next_at) in [(false, 3_601_000), (true, 31_000), (true, 31_000)] {
+                probe.next_at = next_at;
+                let row = db
+                    .record_tv_checkin("server-1", &ask(check_now))
+                    .await
+                    .unwrap();
+                assert!(row.unwrap().probe == Some(probe.clone()), "{next_at}");
+                let row = db.fetch_tv_server("server-1").await.unwrap();
+                assert!(row.probe == Some(probe.clone()), "{next_at}");
+            }
+
+            // Due sooner already: it stays
+            probe.next_at = 20_000;
+            assert!(db.set_tv_probe("server-1", 5, &probe).await.unwrap());
+            let row = db.record_tv_checkin("server-1", &ask(true)).await.unwrap();
+            assert!(row.unwrap().probe == Some(probe));
+        });
+    }
+
+    #[tokio::test]
+    async fn the_high_port_changes_once_in_a_while() {
+        database_test!(|db| async move {
+            // High port 20001
+            db.insert_tv_server(&server(1, "alice")).await.unwrap();
+            let change = |from, to, now, before| {
+                let db = db.clone();
+                async move {
+                    db.change_tv_high_port("server-1", from, to, now, before)
+                        .await
+                        .unwrap()
+                }
+            };
+            assert!(!change(20_002, 30_000, 100, 0).await, "not the stored one");
+            let wrong = db
+                .change_tv_high_port("server-9", 20_009, 30_000, 100, 0)
+                .await;
+            assert!(!wrong.unwrap());
+            assert_eq!(
+                db.fetch_tv_server("server-1").await.unwrap(),
+                server(1, "alice")
+            );
+
+            let changes = join_all((0..8).map(|n| change(20_001, 30_000 + n, 100, 0))).await;
+            assert_eq!(changes.iter().filter(|changed| **changed).count(), 1);
+            let row = db.fetch_tv_server("server-1").await.unwrap();
+            assert_eq!(row.high_port_changed_at, Some(100));
+
+            assert!(!change(row.high_port, 40_000, 200, 100).await, "too soon");
+            assert!(change(row.high_port, 40_000, 200, 101).await);
+            let mut expected = server(1, "alice");
+            expected.high_port = 40_000;
+            expected.high_port_changed_at = Some(200);
+            assert_eq!(db.fetch_tv_server("server-1").await.unwrap(), expected);
         });
     }
 
@@ -764,7 +1045,7 @@ mod tests {
             for n in [1, 2] {
                 let id = format!("server-{n}");
                 db.insert_tv_server(&server(n, "alice")).await.unwrap();
-                db.save_tv_certificate(&certificate(n)).await.unwrap();
+                assert!(db.insert_tv_certificate(&certificate(n)).await.unwrap());
                 db.invite_tv_share(&invite(&id, "bob", "g")).await.unwrap();
                 db.invite_tv_share(&invite(&id, "carol", "g"))
                     .await
@@ -834,6 +1115,11 @@ mod tests {
                 .map(|row| row.id.server)
                 .collect();
             assert_eq!(servers, ["server-1", "server-2"]);
+            let keys = db.fetch_tv_share_keys_by_user("bob").await.unwrap();
+            assert_eq!(
+                keys,
+                ["server-1", "server-2"].map(|server| invite(server, "bob", "").id)
+            );
         });
     }
 
@@ -1120,7 +1406,7 @@ mod tests {
             assert_eq!(db.fetch_tv_request("request-1").await.unwrap(), None);
             let outcome = TvRequestOutcome::Approved;
             assert!(!db
-                .finish_tv_request("server-1", "request-1", outcome, None)
+                .finish_tv_request("server-1", "request-1", outcome, None, None)
                 .await
                 .unwrap());
             let open = |now| db.fetch_open_tv_requests("server-1", now);
@@ -1154,11 +1440,11 @@ mod tests {
 
             // Only the server that was asked may answer
             assert!(!db
-                .finish_tv_request("server-2", "request-1", Approved, None)
+                .finish_tv_request("server-2", "request-1", Approved, None, None)
                 .await
                 .unwrap());
             assert!(!db
-                .finish_tv_request("server-1", "request-9", Approved, None)
+                .finish_tv_request("server-1", "request-9", Approved, None, None)
                 .await
                 .unwrap());
 
@@ -1169,11 +1455,17 @@ mod tests {
                 last_seen: 5,
             }];
             assert!(db
-                .finish_tv_request("server-1", "request-1", Failed, Some(sessions.clone()))
+                .finish_tv_request(
+                    "server-1",
+                    "request-1",
+                    Failed,
+                    Some(sessions.clone()),
+                    None
+                )
                 .await
                 .unwrap());
             assert!(!db
-                .finish_tv_request("server-1", "request-1", Approved, None)
+                .finish_tv_request("server-1", "request-1", Approved, None, None)
                 .await
                 .unwrap());
             first.outcome = Some(Failed);
@@ -1185,11 +1477,58 @@ mod tests {
 
             let answers = join_all((0..8).map(|n| {
                 let outcome = if n % 2 == 0 { Mismatch } else { Expired };
-                db.finish_tv_request("server-1", "request-2", outcome, None)
+                db.finish_tv_request("server-1", "request-2", outcome, None, None)
             }))
             .await;
             let won = answers.iter().filter(|won| *won.as_ref().unwrap());
             assert_eq!(won.count(), 1);
+        });
+    }
+
+    #[tokio::test]
+    async fn libraries_are_kept_with_their_request() {
+        database_test!(|db| async move {
+            let mut row = request("request-1", "server-1", "alice", "");
+            row.kind = TvRequestKind::ListLibraries;
+            db.insert_tv_request(&row).await.unwrap();
+            let library = |id: &str, name: &str, kind| TvLibrary {
+                id: id.to_string(),
+                name: name.to_string(),
+                kind,
+            };
+            let libraries = vec![
+                library("lib-1", "$films", TvLibraryKind::Films),
+                library("lib-2", "Shows", TvLibraryKind::Shows),
+                library("lib-3", "Music", TvLibraryKind::Music),
+                library("lib-4", "Photos", TvLibraryKind::Other),
+            ];
+            let outcome = TvRequestOutcome::Approved;
+            assert!(db
+                .finish_tv_request(
+                    "server-1",
+                    "request-1",
+                    outcome,
+                    None,
+                    Some(libraries.clone())
+                )
+                .await
+                .unwrap());
+            row.outcome = Some(outcome);
+            row.libraries = Some(libraries);
+            let stored = db.fetch_tv_request("request-1").await.unwrap();
+            assert!(stored == Some(row));
+
+            // Both lists at once are stored too
+            db.insert_tv_request(&request("request-2", "server-1", "alice", ""))
+                .await
+                .unwrap();
+            assert!(db
+                .finish_tv_request("server-1", "request-2", outcome, Some(vec![]), Some(vec![]))
+                .await
+                .unwrap());
+            let stored = db.fetch_tv_request("request-2").await.unwrap().unwrap();
+            assert_eq!(stored.sessions, Some(vec![]));
+            assert_eq!(stored.libraries, Some(vec![]));
         });
     }
 
@@ -1503,34 +1842,35 @@ mod tests {
     // Certificates
 
     #[tokio::test]
-    async fn certificates_are_saved_replaced_and_counted() {
+    async fn certificates_are_stored_and_counted() {
         database_test!(|db| async move {
             install_indexes(&db).await;
             assert_eq!(db.fetch_tv_certificate("server-1").await.unwrap(), None);
-            let mut first = certificate(1);
-            first.pending_csr = Some("new csr".to_string());
-            first.pending_key = Some("new key".to_string());
-            first.pending_fingerprint = Some("new fingerprint".to_string());
-            db.save_tv_certificate(&first).await.unwrap();
+            let first = TvCertificate {
+                state: TvCertState::Issued,
+                pending_csr: Some("new csr".to_string()),
+                pending_key: Some("new key".to_string()),
+                pending_fingerprint: Some("new fingerprint".to_string()),
+                chain_pem: Some("chain".to_string()),
+                serial: Some("01".to_string()),
+                not_after: Some(5_000),
+                renew_at: Some(4_000),
+                issued_at: Some(1_000),
+                counted_at: Some(1_000),
+                ..certificate(1)
+            };
+            assert!(db.insert_tv_certificate(&first).await.unwrap());
+            assert!(!db.insert_tv_certificate(&certificate(1)).await.unwrap());
             let stored = db.fetch_tv_certificate("server-1").await.unwrap();
-            assert_eq!(stored, Some(first));
+            assert_eq!(stored, Some(first.clone()));
 
-            // The whole row is replaced, so fields can be cleared
-            let mut first = certificate(1);
-            first.state = TvCertState::Issued;
-            first.chain_pem = Some("chain".to_string());
-            first.serial = Some("01".to_string());
-            first.not_after = Some(5_000);
-            first.renew_at = Some(4_000);
-            first.issued_at = Some(1_000);
-            first.counted_at = Some(1_000);
-            db.save_tv_certificate(&first).await.unwrap();
             let second = TvCertificate {
                 counted_at: Some(2_000),
                 ..certificate(2)
             };
-            db.save_tv_certificate(&second).await.unwrap();
-            db.save_tv_certificate(&certificate(3)).await.unwrap();
+            for row in [&certificate(3), &second] {
+                assert!(db.insert_tv_certificate(row).await.unwrap());
+            }
             assert_eq!(
                 db.fetch_all_tv_certificates().await.unwrap(),
                 [first, second, certificate(3)]
@@ -1546,10 +1886,10 @@ mod tests {
             assert_eq!(db.fetch_tv_certificate("server-1").await.unwrap(), None);
             assert_eq!(db.fetch_all_tv_certificates().await.unwrap().len(), 2);
 
-            // First saves that arrive together all succeed
             let row = certificate(4);
-            let saves = join_all((0..8).map(|_| db.save_tv_certificate(&row))).await;
-            assert!(saves.iter().all(|saved| saved.is_ok()));
+            let inserts = join_all((0..8).map(|_| db.insert_tv_certificate(&row))).await;
+            let won = inserts.iter().filter(|won| *won.as_ref().unwrap());
+            assert_eq!(won.count(), 1);
         });
     }
 
@@ -1557,7 +1897,7 @@ mod tests {
     async fn a_certificate_is_claimed_and_finished_by_one_worker() {
         database_test!(|db| async move {
             assert!(!db.claim_tv_certificate("server-1", 100, 50).await.unwrap());
-            db.save_tv_certificate(&certificate(1)).await.unwrap();
+            db.insert_tv_certificate(&certificate(1)).await.unwrap();
             let claims =
                 join_all((0..8).map(|n| db.claim_tv_certificate("server-1", 100 + n, 50))).await;
             let won = claims.iter().filter(|claim| *claim.as_ref().unwrap());
@@ -1574,28 +1914,412 @@ mod tests {
                 .await
                 .unwrap());
 
-            // The first worker is too late
-            let mut done = row;
-            done.state = TvCertState::Issued;
-            done.serial = Some("01".to_string());
-            assert!(!db.finish_tv_certificate(held, &done).await.unwrap());
-            let stored = db.fetch_tv_certificate("server-1").await.unwrap().unwrap();
-            assert_eq!(stored.state, TvCertState::Queued);
-            assert_eq!(stored.claimed_at, Some(300));
+            // The first worker is too late. What it had issued still counts,
+            // and an older count does not take that back
+            let mut done = issued(row);
+            let key = "fingerprint-1";
+            let earlier = TvCertificate {
+                counted_at: Some(900),
+                ..done.clone()
+            };
+            let counted = TvCertificate {
+                counted_at: Some(1_000),
+                claimed_at: Some(300),
+                ..certificate(1)
+            };
+            for late in [&done, &earlier] {
+                assert!(!db.finish_tv_certificate(held, key, late).await.unwrap());
+                let stored = db.fetch_tv_certificate("server-1").await.unwrap();
+                assert_eq!(stored, Some(counted.clone()));
+            }
 
             // Finishing lets go of the claim, whatever the row passed in says
-            assert!(db.finish_tv_certificate(300, &done).await.unwrap());
+            assert!(db.finish_tv_certificate(300, key, &done).await.unwrap());
             done.claimed_at = None;
             let stored = db.fetch_tv_certificate("server-1").await.unwrap();
             assert_eq!(stored, Some(done.clone()));
-            assert!(!db.finish_tv_certificate(300, &done).await.unwrap());
+            assert!(!db.finish_tv_certificate(300, key, &done).await.unwrap());
+
+            // A failed renewal: absent values clear theirs, the count stays
+            assert!(db.claim_tv_certificate("server-1", 400, 0).await.unwrap());
+            let failed = TvCertificate {
+                state: TvCertState::Failed,
+                attempts: 1,
+                next_attempt_at: 9_000,
+                ..certificate(1)
+            };
+            assert!(db.finish_tv_certificate(400, key, &failed).await.unwrap());
+            let expected = TvCertificate {
+                counted_at: done.counted_at,
+                ..failed
+            };
+            let stored = db.fetch_tv_certificate("server-1").await.unwrap();
+            assert_eq!(stored, Some(expected));
 
             // Deleted while claimed: finishing does not bring it back
             assert!(db.claim_tv_certificate("server-1", 400, 0).await.unwrap());
             db.delete_tv_certificate("server-1").await.unwrap();
-            assert!(!db.finish_tv_certificate(400, &done).await.unwrap());
+            assert!(!db.finish_tv_certificate(400, key, &done).await.unwrap());
             assert_eq!(db.fetch_tv_certificate("server-1").await.unwrap(), None);
         });
+    }
+
+    /// What a worker makes of a row once the certificate was issued
+    fn issued(row: TvCertificate) -> TvCertificate {
+        TvCertificate {
+            state: TvCertState::Issued,
+            chain_pem: Some("chain".to_string()),
+            serial: Some("01".to_string()),
+            not_after: Some(5_000),
+            renew_at: Some(4_000),
+            issued_at: Some(1_000),
+            counted_at: Some(1_000),
+            attempts: 0,
+            next_attempt_at: 2_000,
+            ..row
+        }
+    }
+
+    fn certificate_request(csr: &str, fingerprint: &str) -> TvCertificateRequest {
+        TvCertificateRequest {
+            state: TvCertState::Queued,
+            csr: csr.to_string(),
+            key_fingerprint: fingerprint.to_string(),
+            pending_csr: None,
+            pending_key: None,
+            pending_fingerprint: None,
+            attempts: 0,
+            next_attempt_at: 700,
+        }
+    }
+
+    #[tokio::test]
+    async fn a_certificate_request_leaves_the_rest_of_the_row_alone() {
+        database_test!(|db| async move {
+            let ask = |server: &'static str, expected: &'static str, request| {
+                let db = db.clone();
+                async move {
+                    db.request_tv_certificate(server, expected, &request)
+                        .await
+                        .unwrap()
+                }
+            };
+            let mut row = issued(certificate(1));
+            row.pending_csr = Some("old pending".to_string());
+            row.attempts = 3;
+            db.insert_tv_certificate(&row).await.unwrap();
+            assert!(db.claim_tv_certificate("server-1", 100, 0).await.unwrap());
+            row.claimed_at = Some(100);
+
+            let request = certificate_request("$csr", "fingerprint-1");
+            assert!(!ask("server-1", "another", request.clone()).await);
+            assert!(!ask("server-9", "fingerprint-1", request.clone()).await);
+            let stored = db.fetch_tv_certificate("server-1").await.unwrap();
+            assert_eq!(stored, Some(row.clone()));
+
+            // While a worker holds the claim
+            assert!(ask("server-1", "fingerprint-1", request).await);
+            row.state = TvCertState::Queued;
+            row.csr = "$csr".to_string();
+            row.pending_csr = None;
+            row.attempts = 0;
+            row.next_attempt_at = 700;
+            let stored = db.fetch_tv_certificate("server-1").await.unwrap();
+            assert!(stored == Some(row.clone()));
+            assert!(!db.claim_tv_certificate("server-1", 101, 50).await.unwrap());
+
+            // The worker still gets to store its result, and not its old
+            // request with it
+            let done = issued(TvCertificate {
+                csr: "csr".to_string(),
+                pending_csr: Some("old pending".to_string()),
+                ..row.clone()
+            });
+            assert!(db
+                .finish_tv_certificate(100, "fingerprint-1", &done)
+                .await
+                .unwrap());
+            row = issued(row);
+            row.claimed_at = None;
+            let stored = db.fetch_tv_certificate("server-1").await.unwrap();
+            assert!(stored == Some(row.clone()));
+
+            // A new key that waits for the owner goes on waiting
+            let waiting = TvCertificateRequest {
+                state: TvCertState::WaitingOwner,
+                pending_csr: Some("new csr".to_string()),
+                pending_key: Some("new key".to_string()),
+                pending_fingerprint: Some("new print".to_string()),
+                ..certificate_request("$csr", "fingerprint-1")
+            };
+            assert!(db.claim_tv_certificate("server-1", 200, 0).await.unwrap());
+            assert!(ask("server-1", "fingerprint-1", waiting).await);
+            assert!(db
+                .finish_tv_certificate(200, "fingerprint-1", &done)
+                .await
+                .unwrap());
+            row.state = TvCertState::WaitingOwner;
+            row.pending_csr = Some("new csr".to_string());
+            row.pending_key = Some("new key".to_string());
+            row.pending_fingerprint = Some("new print".to_string());
+            let stored = db.fetch_tv_certificate("server-1").await.unwrap();
+            assert!(stored == Some(row));
+        });
+    }
+
+    #[tokio::test]
+    async fn a_certificate_for_a_replaced_key_is_counted_and_dropped() {
+        database_test!(|db| async move {
+            let old = issued(certificate(1));
+            db.insert_tv_certificate(&old).await.unwrap();
+            assert!(db.claim_tv_certificate("server-1", 100, 0).await.unwrap());
+            let done = TvCertificate {
+                counted_at: Some(1_500),
+                ..old
+            };
+            let request = certificate_request("new csr", "new print");
+            assert!(db
+                .request_tv_certificate("server-1", "fingerprint-1", &request)
+                .await
+                .unwrap());
+
+            // The certificate of the old key goes, the count and the claim stay
+            let mut expected = TvCertificate {
+                csr: "new csr".to_string(),
+                key_fingerprint: "new print".to_string(),
+                next_attempt_at: 700,
+                counted_at: Some(1_000),
+                claimed_at: Some(100),
+                ..certificate(1)
+            };
+            let stored = db.fetch_tv_certificate("server-1").await.unwrap();
+            assert_eq!(stored, Some(expected.clone()));
+
+            assert!(!db
+                .finish_tv_certificate(100, "fingerprint-1", &done)
+                .await
+                .unwrap());
+            expected.counted_at = Some(1_500);
+            expected.claimed_at = None;
+            let stored = db.fetch_tv_certificate("server-1").await.unwrap();
+            assert_eq!(stored, Some(expected));
+        });
+    }
+
+    /// A row that does not decode stops the reads that are about it, not the
+    /// ones that go over everything or only need ids, and none of the writes
+    /// that clean up
+    #[cfg(feature = "mongodb")]
+    #[tokio::test]
+    async fn an_unreadable_row_does_not_hide_the_others() {
+        database_test!(|db| async move {
+            let Database::MongoDb(mongo) = &db else {
+                return;
+            };
+            for n in [1, 2] {
+                db.insert_tv_server(&server(n, "alice")).await.unwrap();
+                db.insert_tv_certificate(&certificate(n)).await.unwrap();
+                let share = invite(&format!("server-{n}"), "bob", "g");
+                db.invite_tv_share(&share).await.unwrap();
+                db.accept_tv_share(&share.id.server, "bob").await.unwrap();
+            }
+            for (col, id, field) in [
+                ("tv_servers", bson::Bson::from("server-1"), "high_port"),
+                ("tv_certificates", bson::Bson::from("server-1"), "attempts"),
+                (
+                    "tv_shares",
+                    bson::Bson::from(doc! { "server": "server-1", "user": "bob" }),
+                    "created_at",
+                ),
+            ] {
+                let result = mongo
+                    .col::<bson::Document>(col)
+                    .update_one(doc! { "_id": id }, doc! { "$set": { field: 1.5_f64 } })
+                    .await
+                    .unwrap();
+                assert_eq!(result.modified_count, 1, "{col}");
+            }
+
+            assert!(db.fetch_tv_server("server-1").await.is_err());
+            assert!(db.fetch_tv_servers_by_owner("alice").await.is_err());
+            assert!(db.fetch_tv_shares_by_user("bob").await.is_err());
+            assert!(db.fetch_tv_certificate("server-1").await.is_err());
+
+            let rows = db.fetch_all_tv_servers().await.unwrap();
+            assert_eq!(server_ids(&rows), ["server-2"]);
+            assert_eq!(
+                db.fetch_all_tv_certificates().await.unwrap(),
+                [certificate(2)]
+            );
+            let ids = db.fetch_tv_server_ids_by_owner("alice").await.unwrap();
+            assert_eq!(ids, ["server-1", "server-2"]);
+            let keys = db.fetch_tv_share_keys_by_user("bob").await.unwrap();
+            assert_eq!(keys.len(), 2);
+
+            let state = |col: &'static str, id: bson::Bson| async move {
+                let row = mongo
+                    .col::<bson::Document>(col)
+                    .find_one(doc! { "_id": id })
+                    .await
+                    .unwrap()
+                    .unwrap();
+                row.get_str("state").unwrap().to_string()
+            };
+            assert!(db.end_tv_share("server-1", "bob").await.unwrap());
+            let share = doc! { "server": "server-1", "user": "bob" };
+            assert_eq!(state("tv_shares", share.into()).await, "removed");
+            assert!(!db.end_tv_share("server-1", "bob").await.unwrap());
+            assert!(db.fetch_tv_share("server-1", "bob").await.is_err());
+
+            // A share in a state this version does not know is ended as well
+            db.invite_tv_share(&invite("server-1", "carol", "g"))
+                .await
+                .unwrap();
+            let share = doc! { "server": "server-1", "user": "carol" };
+            let result = mongo
+                .col::<bson::Document>("tv_shares")
+                .update_one(
+                    doc! { "_id": share.clone() },
+                    doc! { "$set": { "state": "added_later" } },
+                )
+                .await
+                .unwrap();
+            assert_eq!(result.modified_count, 1);
+            assert!(db.fetch_tv_share("server-1", "carol").await.is_err());
+            assert!(db.end_tv_share("server-1", "carol").await.unwrap());
+            assert_eq!(state("tv_shares", share.into()).await, "removed");
+            assert!(!db.end_tv_share("server-1", "carol").await.unwrap());
+
+            assert!(db.unlink_tv_server("server-1").await.unwrap());
+            assert_eq!(state("tv_servers", "server-1".into()).await, "deleting");
+            assert!(!db.unlink_tv_server("server-1").await.unwrap());
+            assert!(db.fetch_tv_server("server-1").await.is_err());
+
+            let done = issued(certificate(1));
+            let key = "fingerprint-1";
+            assert!(db.claim_tv_certificate("server-1", 100, 0).await.unwrap());
+            assert!(!db.finish_tv_certificate(99, key, &done).await.unwrap());
+            assert_eq!(db.count_tv_certificates_since(1_000).await.unwrap(), 1);
+            assert!(db.fetch_tv_certificate("server-1").await.is_err());
+            assert!(db.finish_tv_certificate(100, key, &done).await.unwrap());
+
+            db.delete_tv_server("server-1").await.unwrap();
+            let ids = db.fetch_tv_server_ids_by_owner("alice").await.unwrap();
+            assert_eq!(ids, ["server-2"]);
+            let keys = db.fetch_tv_share_keys_by_user("bob").await.unwrap();
+            assert_eq!(keys.len(), 1);
+        });
+    }
+
+    /// The wire has its own copy of these types, with the same names
+    #[test]
+    fn conversions_keep_the_value() {
+        use revolt_models::v0;
+        use serde_json::json;
+
+        for kind in [
+            TvLibraryKind::Films,
+            TvLibraryKind::Shows,
+            TvLibraryKind::Music,
+            TvLibraryKind::Other,
+        ] {
+            let row = TvLibrary {
+                id: "lib-1".to_string(),
+                name: "Name".to_string(),
+                kind,
+            };
+            let wire = v0::TvLibrary::from(row.clone());
+            assert_eq!(json!(wire), json!(row));
+            assert!(TvLibrary::from(wire) == row, "{kind:?}");
+        }
+        for problem in [TvHomeProblem::MediaServerDown, TvHomeProblem::ApplyFailed] {
+            let wire = v0::TvHomeProblem::from(problem);
+            assert_eq!(json!(wire), json!(problem));
+            assert_eq!(TvHomeProblem::from(wire), problem);
+        }
+    }
+
+    /// The rows and the check-in print no code, hash, address, key request or
+    /// library name
+    #[test]
+    fn debug_keeps_sensitive_values_out() {
+        const MARKER: &str = "SECRET-MARKER";
+        let marker = || MARKER.to_string();
+        let probe = TvProbe {
+            ip: marker(),
+            port: 443,
+            ok: true,
+            checked_at: 1,
+            failures: 0,
+            next_at: 2,
+        };
+        let library = TvLibrary {
+            id: "lib-1".to_string(),
+            name: marker(),
+            kind: TvLibraryKind::Films,
+        };
+        let printed = [
+            format!("{probe:?}"),
+            format!("{library:?}"),
+            format!(
+                "{:?}",
+                TvServer {
+                    credential_hash: marker(),
+                    desired_ip: Some(marker()),
+                    applied_ip: Some(marker()),
+                    probe: Some(probe),
+                    ..server(1, "alice")
+                }
+            ),
+            format!(
+                "{:?}",
+                TvCheckInRecord {
+                    observed_ip: Some(marker()),
+                    ..check_in(1, 1)
+                }
+            ),
+            format!(
+                "{:?}",
+                TvRequest {
+                    code: marker(),
+                    secret_hash: marker(),
+                    libraries: Some(vec![library]),
+                    ..request("request-1", "server-1", "bob", "device-1")
+                }
+            ),
+            format!(
+                "{:?}",
+                TvPairing {
+                    code_hash: marker(),
+                    poll_secret_hash: marker(),
+                    ip_hash: marker(),
+                    ..pairing(1, TvPairingKind::Tv)
+                }
+            ),
+            format!("{:?}", device(1, "alice", Some(MARKER), None)),
+            format!(
+                "{:?}",
+                TvCertificate {
+                    csr: marker(),
+                    pending_csr: Some(marker()),
+                    ..certificate(1)
+                }
+            ),
+            format!(
+                "{:?}",
+                TvCertificateRequest {
+                    pending_csr: Some(marker()),
+                    ..certificate_request(MARKER, "print")
+                }
+            ),
+        ];
+        for text in printed {
+            assert!(!text.contains(MARKER), "{text}");
+            assert!(text.contains("<redacted>"), "{text}");
+        }
+
+        // An absent value prints as absent
+        assert!(format!("{:?}", server(1, "alice")).contains("applied_ip: None"));
     }
 
     /// What the indexes rely on: a date to expire by, and no field at all
@@ -1651,13 +2375,14 @@ mod tests {
                 .unwrap();
             let record = TvCheckInRecord {
                 port: None,
+                check_now: true,
                 ..check_in(6, 1)
             };
             db.record_tv_checkin("server-1", &record).await.unwrap();
             db.set_tv_applied_ip("server-1", 5, None).await.unwrap();
             db.release_tv_dns("server-1", 5).await.unwrap();
             let stored = raw("tv_servers").await;
-            for field in ["applied_ip", "port", "dns_claimed_at"] {
+            for field in ["applied_ip", "port", "dns_claimed_at", "problem", "probe"] {
                 assert!(!stored.contains_key(field), "{field}");
             }
         });

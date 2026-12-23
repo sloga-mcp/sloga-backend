@@ -41,6 +41,10 @@ struct Content {
     state: TvHomeState,
     serve: bool,
     viewers: Vec<TvHomeViewer>,
+    /// People who are not listed because of a block although their share is
+    /// accepted
+    #[serde(skip)]
+    blocked: Vec<String>,
 }
 
 impl Content {
@@ -53,16 +57,29 @@ impl Content {
 /// Work out what a home server should be doing, and record it
 ///
 /// Moves the server to a new version if the answer changed, and marks removed
-/// shares with the first version that is without them. A database error is
-/// returned; it never turns into an answer.
+/// shares with the first version that is without them. A share that stands
+/// against a block is ended, so it does not come back when the block is
+/// lifted. A database error is returned; it never turns into an answer.
 pub async fn desired_state(db: &Database, cfg: &FeaturesTv, server_id: &str) -> Result<Desired> {
     for _ in 0..ATTEMPTS {
         // The server first: whoever moves it to a new version from this row
         // is then sure to have read the shares after the version before it
         let server = db.fetch_tv_server(server_id).await?;
-        let shares = db.fetch_tv_shares_by_server(server_id).await?;
+        // Nobody is listed on a server that is being unlinked, and its shares
+        // go with its row
+        let shares = if server.state == TvServerState::Deleting {
+            vec![]
+        } else {
+            db.fetch_tv_shares_by_server(server_id).await?
+        };
 
         let content = content(db, cfg, &server, &shares).await?;
+        if !content.blocked.is_empty() {
+            for user_id in &content.blocked {
+                db.end_tv_share(server_id, user_id).await?;
+            }
+            continue;
+        }
         if let Some(server) = settle(db, server, &shares, &content).await? {
             return Ok(Desired {
                 server,
@@ -88,6 +105,7 @@ async fn content(
             state: TvHomeState::Deleting,
             serve: false,
             viewers: vec![],
+            blocked: vec![],
         });
     }
 
@@ -112,6 +130,7 @@ async fn content(
         && cfg.allows(&server.owner_id)
         && owner_standing == TvStanding::Ok;
 
+    let mut blocked = vec![];
     let mut viewers = Vec::with_capacity(accepted.len() + 1);
     if let Some(owner) = owner {
         viewers.push(TvHomeViewer {
@@ -130,6 +149,7 @@ async fn content(
             continue;
         };
         if blocks(user, &server.owner_id) || owner.is_some_and(|owner| blocks(owner, &user.id)) {
+            blocked.push(user.id.clone());
             continue;
         }
 
@@ -156,6 +176,7 @@ async fn content(
         },
         serve,
         viewers,
+        blocked,
     })
 }
 
@@ -291,8 +312,18 @@ async fn has_session(db: &Database, device: &TvDevice) -> Result<bool> {
 
 #[cfg(test)]
 mod tests {
+    use std::{
+        future::{poll_fn, Future},
+        pin::Pin,
+        task::Poll,
+        time::Duration,
+    };
+
     use iso8601_timestamp::Timestamp;
-    use revolt_database::{DeletionInfo, Session};
+    use revolt_database::{
+        mongodb::bson::{doc, Document},
+        DeletionInfo, Session, TvCheckInRecord,
+    };
     use revolt_models::v0::UserFlags;
 
     use super::*;
@@ -310,6 +341,21 @@ mod tests {
 
     async fn state(db: &TestDb) -> Desired {
         desired_state(db, &config(), SERVER).await.unwrap()
+    }
+
+    /// The server checks in and says it applied this version
+    async fn report(db: &TestDb, applied_version: i64) -> TvServer {
+        let record = TvCheckInRecord {
+            now: 1,
+            version: "1.0.0".to_string(),
+            observed_ip: None,
+            port: None,
+            applied_version,
+            check_now: false,
+            problem: None,
+        };
+        let row = db.record_tv_checkin(SERVER, &record).await.unwrap();
+        row.unwrap()
     }
 
     /// Grant and pause mark of every viewer
@@ -416,6 +462,7 @@ mod tests {
                 state,
                 serve,
                 viewers: viewers.to_vec(),
+                blocked: vec![],
             }
             .digest()
             .unwrap()
@@ -442,8 +489,9 @@ mod tests {
         assert_eq!(digests.iter().collect::<HashSet<_>>().len(), digests.len());
     }
 
-    /// Fails if: a block in either direction leaves the viewer listed, or
-    /// only one of the two rows is looked at.
+    /// Fails if: a block in either direction leaves the viewer listed or only
+    /// hides them until it is lifted, only one of the two rows is looked at, or
+    /// it costs somebody else their access.
     #[tokio::test]
     async fn a_block_either_way_ends_the_listing() {
         for (from, to) in [(OWNER, FRIEND), (FRIEND, OWNER)] {
@@ -452,13 +500,28 @@ mod tests {
                 RelationshipStatus::BlockedOther,
             ] {
                 let db = shared().await;
+                db.person(OTHER).await;
+                db.share(OTHER, "g2", TvShareState::Accepted).await;
                 relate(&db, from, to, RelationshipStatus::Friend).await;
-                assert_eq!(listed(&state(&db).await).len(), 2, "the control");
+                assert_eq!(listed(&state(&db).await).len(), 3, "the control");
 
                 relate(&db, from, to, status.clone()).await;
                 assert_eq!(
                     listed(&state(&db).await),
-                    [(SERVER, false)],
+                    [(SERVER, false), ("g2", false)],
+                    "{from} {status:?}"
+                );
+                let share = db.fetch_tv_share(SERVER, FRIEND).await.unwrap().unwrap();
+                assert_eq!(share.state, TvShareState::Removed);
+                assert_eq!(share.removed_in, Some(2));
+                let other = db.fetch_tv_share(SERVER, OTHER).await.unwrap().unwrap();
+                assert_eq!(other.state, TvShareState::Accepted);
+
+                // Lifting the block does not bring the share back
+                relate(&db, from, to, RelationshipStatus::Friend).await;
+                assert_eq!(
+                    listed(&state(&db).await),
+                    [(SERVER, false), ("g2", false)],
                     "{from} {status:?}"
                 );
             }
@@ -582,21 +645,87 @@ mod tests {
     }
 
     /// Fails if: anyone, the owner included, is listed on a server that is
-    /// being unlinked.
+    /// being unlinked, or it is not told because it had acknowledged
+    /// everything before.
     #[tokio::test]
     async fn a_server_being_unlinked_lists_nobody() {
         let db = shared().await;
         assert_eq!(state(&db).await.viewers.len(), 2, "the control");
+        let row = report(&db, 1).await;
+        assert_eq!(row.acked_version, row.desired_version);
 
-        db.set_tv_server_state(SERVER, &[TvServerState::Active], TvServerState::Deleting)
-            .await
-            .unwrap()
-            .unwrap();
+        assert!(db.unlink_tv_server(SERVER).await.unwrap());
+        let row = db.fetch_tv_server(SERVER).await.unwrap();
+        assert!(row.acked_version < row.desired_version);
         let desired = state(&db).await;
         assert_eq!(desired.state, TvHomeState::Deleting);
         assert!(!desired.serve);
         assert!(desired.viewers.is_empty());
-        assert_eq!(desired.server.desired_version, 2);
+        assert!(desired.server.acked_version < desired.server.desired_version);
+        assert_eq!(state(&db).await, desired, "one answer from here on");
+    }
+
+    /// Fails if: the shares of a server that is being unlinked are looked at,
+    /// so that one that cannot be read keeps it from being told.
+    #[tokio::test]
+    async fn a_server_being_unlinked_needs_none_of_its_shares() {
+        let db = shared().await;
+        db.person(OTHER).await;
+        db.share(OTHER, "g2", TvShareState::Removed).await;
+        if let Database::MongoDb(mongo) = &*db {
+            let result = mongo
+                .col::<Document>("tv_shares")
+                .update_one(
+                    doc! { "_id.user": FRIEND },
+                    doc! { "$set": { "created_at": 1.5_f64 } },
+                )
+                .await
+                .unwrap();
+            assert_eq!(result.modified_count, 1);
+            let error = desired_state(&db, &config(), SERVER).await;
+            assert!(error.is_err(), "while it is linked they matter");
+        }
+
+        assert!(db.unlink_tv_server(SERVER).await.unwrap());
+        let desired = state(&db).await;
+        assert_eq!(desired.state, TvHomeState::Deleting);
+        assert!(desired.viewers.is_empty());
+        let share = db.fetch_tv_share(SERVER, OTHER).await.unwrap().unwrap();
+        assert_eq!(share.removed_in, None);
+        assert_eq!(state(&db).await, desired);
+    }
+
+    /// The database was restored from a backup made at version 5, while the
+    /// server had already applied version 6.
+    /// Fails if: that 6 passes for the acknowledgement of the unlinking, which
+    /// is version 6 here too, or the real one does not count.
+    #[tokio::test]
+    async fn only_an_unlinking_answer_confirms_the_clean_up() {
+        let db = test_db().await;
+        db.person(OWNER).await;
+        let row = TvServer {
+            desired_version: 5,
+            desired_digest: "from the backup".to_string(),
+            acked_version: 5,
+            ..server(SERVER, OWNER)
+        };
+        assert!(!row.clean_up_confirmed(), "it is linked");
+        assert!(db.insert_tv_server(&row).await.unwrap());
+
+        assert!(db.unlink_tv_server(SERVER).await.unwrap());
+        let row = report(&db, 6).await;
+        assert_eq!((row.desired_version, row.acked_version), (6, 6));
+        assert!(!row.clean_up_confirmed());
+
+        let answer = state(&db).await;
+        assert_eq!(answer.state, TvHomeState::Deleting);
+        assert_eq!(answer.server.desired_version, 7);
+        assert!(!answer.server.clean_up_confirmed());
+        // The answer did not get through
+        assert!(!report(&db, 6).await.clean_up_confirmed());
+        assert_eq!(state(&db).await.server.desired_version, 7);
+
+        assert!(report(&db, 7).await.clean_up_confirmed());
     }
 
     /// Fails if: a removed share is not marked with the version that is first
@@ -654,6 +783,54 @@ mod tests {
         assert_eq!(state(&db).await, after, "and only one");
     }
 
+    /// The database is older than what the server has applied, as after
+    /// restoring a backup.
+    /// Fails if: the server's version counts as an acknowledgement of a
+    /// removal, or the next answer is one it would ignore as old.
+    #[tokio::test]
+    async fn a_server_ahead_of_the_database_confirms_nothing() {
+        let db = test_db().await;
+        for id in [OWNER, FRIEND, OTHER] {
+            db.person(id).await;
+        }
+        let row = TvServer {
+            desired_version: 4,
+            acked_version: 4,
+            ..server(SERVER, OWNER)
+        };
+        assert!(db.insert_tv_server(&row).await.unwrap());
+        // One removal is in version 5 already, one is not in any yet
+        db.share(FRIEND, "g1", TvShareState::Removed).await;
+        assert_eq!(state(&db).await.server.desired_version, 5);
+        db.share(OTHER, "g2", TvShareState::Removed).await;
+
+        // What a check-in does, in its order
+        let check_in = |applied_version| {
+            let db = &db;
+            async move {
+                let row = report(db, applied_version).await;
+                let confirmed = db
+                    .confirm_tv_removed(SERVER, row.acked_version)
+                    .await
+                    .unwrap();
+                (confirmed, state(db).await)
+            }
+        };
+
+        let (confirmed, answer) = check_in(9).await;
+        assert_eq!(confirmed, 0);
+        let version = answer.server.desired_version;
+        assert!(version > 9, "{version}");
+        assert_eq!(listed(&answer), [(SERVER, false)]);
+        let shares = db.fetch_tv_shares_by_server(SERVER).await.unwrap();
+        assert_eq!(shares.len(), 2);
+
+        let (confirmed, answer) = check_in(version).await;
+        assert_eq!(confirmed, 2);
+        assert_eq!(answer.server.desired_version, version);
+        assert_eq!(answer.server.acked_version, version);
+    }
+
     /// Fails if: an answer made from an older row of the server is recorded,
     /// or marks a removal.
     #[tokio::test]
@@ -697,10 +874,12 @@ mod tests {
 
     /// Fails if: check-ins at the same moment break, or leave the server at
     /// more than one new version.
-    /// Only MongoDB runs them side by side; the other driver never waits.
     #[tokio::test]
     async fn simultaneous_answers_agree() {
         let db = shared().await;
+        if one_at_a_time(&db) {
+            return;
+        }
         let cfg = config();
         let ask = || desired_state(&db, &cfg, SERVER);
         let (a, b, c) = tokio::join!(ask(), ask(), ask());
@@ -708,6 +887,99 @@ mod tests {
         assert_eq!(a, b.unwrap());
         assert_eq!(a, c.unwrap());
         assert_eq!(a.server.desired_version, 1);
+    }
+
+    /// Whether this driver cannot run a race: the reference driver never waits,
+    /// so its calls only ever run one after the other
+    fn one_at_a_time(db: &TestDb) -> bool {
+        let reference = matches!(**db, Database::Reference(_));
+        if reference {
+            println!("skipped: the reference driver runs nothing side by side");
+        }
+        reference
+    }
+
+    /// Let a future make this many steps, each after what it waits for had
+    /// time to arrive. Its value if it finished.
+    async fn walk<F: Future>(mut future: Pin<&mut F>, steps: usize) -> Option<F::Output> {
+        for _ in 0..steps {
+            tokio::time::sleep(Duration::from_millis(2)).await;
+            let step = poll_fn(|cx| Poll::Ready(future.as_mut().poll(cx))).await;
+            if let Poll::Ready(value) = step {
+                return Some(value);
+            }
+        }
+        None
+    }
+
+    /// Stops an answer at each of its steps in turn. Meanwhile the share ends,
+    /// another answer records that, and the same person is invited again,
+    /// before the first answer goes on or after it.
+    /// Fails if: the ended grant is listed in a version after one that was
+    /// without it, or one version has two answers.
+    #[tokio::test]
+    async fn an_ended_grant_never_comes_back() {
+        let db = shared().await;
+        if one_at_a_time(&db) {
+            return;
+        }
+        let cfg = config();
+        let version = |answer: &Desired| answer.server.desired_version;
+        let mut round = 1;
+
+        for invited_first in [true, false] {
+            for steps in 0.. {
+                let (old, new) = (format!("g{round}"), format!("g{}", round + 1));
+                let lists =
+                    |answer: &Desired, grant: &str| listed(answer).contains(&(grant, false));
+                round += 1;
+                let mut answers = vec![state(&db).await];
+                assert!(lists(&answers[0], &old), "the control");
+                // Something for the answer to record
+                assert!(db
+                    .set_tv_share_libraries(SERVER, FRIEND, &[new.clone()])
+                    .await
+                    .unwrap());
+
+                let mut stopped = std::pin::pin!(desired_state(&db, &cfg, SERVER));
+                let finished = walk(stopped.as_mut(), steps).await;
+                let done = finished.is_some();
+
+                assert!(db.end_tv_share(SERVER, FRIEND).await.unwrap());
+                answers.push(state(&db).await);
+                if invited_first {
+                    db.share(FRIEND, &new, TvShareState::Accepted).await;
+                }
+                answers.push(match finished {
+                    Some(answer) => answer.unwrap(),
+                    None => stopped.await.unwrap(),
+                });
+                if !invited_first {
+                    db.share(FRIEND, &new, TvShareState::Accepted).await;
+                }
+                answers.push(state(&db).await);
+                assert!(lists(&answers[3], &new) && !lists(&answers[3], &old));
+
+                answers.sort_by_key(version);
+                for pair in answers.windows(2) {
+                    if version(&pair[0]) == version(&pair[1]) {
+                        assert_eq!(pair[0].viewers, pair[1].viewers, "after {steps} steps");
+                    }
+                }
+                let without = answers
+                    .iter()
+                    .position(|answer| !lists(answer, &old))
+                    .unwrap();
+                assert!(
+                    !answers[without..].iter().any(|answer| lists(answer, &old)),
+                    "after {steps} steps"
+                );
+                if done {
+                    assert!(steps > 5, "it was never stopped halfway");
+                    break;
+                }
+            }
+        }
     }
 
     /// Fails if: a server that does not exist has an answer.

@@ -56,8 +56,11 @@ pub fn check_message(server_id: &str, host: &str, address: SocketAddrV4, nonce: 
 }
 
 /// What a home server signs to finish linking
-pub fn link_message(pairing_id: &str, fingerprint: &str) -> String {
-    format!("sloga-tv-link-v1\n{pairing_id}\n{fingerprint}")
+///
+/// `credential_hash` is the hash of the credential the server made for
+/// itself, so nobody else can link the server with a credential of their own.
+pub fn link_message(pairing_id: &str, fingerprint: &str, credential_hash: &str) -> String {
+    format!("sloga-tv-link-v1\n{pairing_id}\n{fingerprint}\n{credential_hash}")
 }
 
 /// Whether `signature` (base64 of the DER form) is this key's signature over
@@ -105,12 +108,13 @@ mod tests {
     }
 
     /// `openssl ecparam -genkey -name prime256v1`, then `openssl pkey -pubout`
-    const OPENSSL_KEY: &str = "MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEfow57KpLiLC4Wlj/js0VWy3jbgZ/4ZyF8wwKS+wtwh44bq2qhUGGqKD6P+83tI0Or2LOg523r6HLOukVgAW4EA==";
+    const OPENSSL_KEY: &str = "MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAE5YOZj431YBZYCcPjGXt894+exBK2P6nYTO796bL0sLCEL5Go5xZ9pdP3GrIMEsFlx18A7ZtiCoxgb3gmne2IeQ==";
     /// SHA-256 of that DER, from `sha256sum`
     const OPENSSL_FINGERPRINT: &str =
-        "ebb2faf1d0ed37b188bb3ae37f57f6ecf0c8ffdbcbe03a99e0256427918f4e1b";
-    /// `openssl dgst -sha256 -sign` over `sloga-tv-link-v1\npairing\nprint`
-    const OPENSSL_SIGNATURE: &str = "MEUCIFb2rLU+5ADH4wnENzk4drTKcpAy7mBVJtm+WLFdcutvAiEA7oA1cRCvD2gXfYz44jvWvPv2BgFHd1IVVFa0ptAFZuo=";
+        "eaccee1386714177880f3f2f6a77501a4dcbdbcbf4c0cfccf37daf1aa3b06794";
+    /// `openssl dgst -sha256 -sign` over
+    /// `sloga-tv-link-v1\npairing\nprint\nhash`
+    const OPENSSL_SIGNATURE: &str = "MEUCIBiA3iAIPkIaxHjSsKXOfSIJnVXy/u47JfSEyNiqpwUeAiEA7kRqZViH0pXuaqfC+8oa/KiMFJHhsn5nNDAbREZ4AiU=";
 
     /// Fails if: a key, fingerprint or signature made by OpenSSL is not
     /// understood, or the hash is not over the DER bytes.
@@ -123,12 +127,12 @@ mod tests {
         );
         assert!(verify(
             OPENSSL_KEY,
-            &link_message("pairing", "print"),
+            &link_message("pairing", "print", "hash"),
             OPENSSL_SIGNATURE
         ));
         assert!(!verify(
             OPENSSL_KEY,
-            &link_message("pairing", "other"),
+            &link_message("pairing", "print", "other"),
             OPENSSL_SIGNATURE
         ));
     }
@@ -188,8 +192,8 @@ mod tests {
             "sloga-tv-check-v1\n01SERVER\nabc.sloga.tv\n9.8.7.6:8443\nnonce"
         );
         assert_eq!(
-            link_message("01PAIRING", "aabb"),
-            "sloga-tv-link-v1\n01PAIRING\naabb"
+            link_message("01PAIRING", "aabb", "ccdd"),
+            "sloga-tv-link-v1\n01PAIRING\naabb\nccdd"
         );
     }
 

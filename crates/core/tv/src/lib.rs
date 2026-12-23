@@ -8,7 +8,7 @@
 //! - [`standing`]: whether a person's account is in use, suspended or leaving
 //! - [`limits`]: how much an account may use
 //! - [`desired`]: who may watch on a server, and which devices are signed out
-//! - [`wanted`]: whether a server's address should be published
+//! - [`wanted`]: whether a server should have an address and a certificate
 //! - `sim` (feature `simulator`): a home server for tests
 
 pub mod address;

@@ -3,12 +3,12 @@ use std::collections::HashMap;
 use revolt_result::Result;
 
 use crate::{
-    now_ms, ReferenceDb, TvCertificate, TvCheckInRecord, TvDevice, TvNotice, TvPairing,
-    TvPairingKind, TvPairingState, TvProbe, TvRequest, TvRequestOutcome, TvServer, TvServerState,
-    TvSessionInfo, TvShare, TvShareKey, TvShareState,
+    now_ms, ReferenceDb, TvCertState, TvCertificate, TvCertificateRequest, TvCheckInRecord,
+    TvDevice, TvLibrary, TvNotice, TvPairing, TvPairingKind, TvPairingState, TvProbe, TvRequest,
+    TvRequestOutcome, TvServer, TvServerState, TvSessionInfo, TvShare, TvShareKey, TvShareState,
 };
 
-use super::AbstractTv;
+use super::{AbstractTv, CHECK_SPACING_MS};
 
 fn share_key(server_id: &str, user_id: &str) -> TvShareKey {
     TvShareKey {
@@ -102,6 +102,11 @@ impl AbstractTv for ReferenceDb {
         ))
     }
 
+    async fn fetch_tv_server_ids_by_owner(&self, user_id: &str) -> Result<Vec<String>> {
+        let servers = self.fetch_tv_servers_by_owner(user_id).await?;
+        Ok(servers.into_iter().map(|row| row.id).collect())
+    }
+
     async fn fetch_tv_servers(&self, ids: &[String]) -> Result<Vec<TvServer>> {
         let servers = self.tv_servers.lock().await;
         Ok(sorted(&servers, |row| ids.contains(&row.id), server_order))
@@ -113,7 +118,11 @@ impl AbstractTv for ReferenceDb {
     }
 
     async fn count_tv_servers(&self) -> Result<u64> {
-        Ok(self.tv_servers.lock().await.len() as u64)
+        let servers = self.tv_servers.lock().await;
+        Ok(servers
+            .values()
+            .filter(|row| row.state != TvServerState::Deleting || row.applied_ip.is_some())
+            .count() as u64)
     }
 
     async fn set_tv_server_name(&self, id: &str, name: &str) -> Result<()> {
@@ -129,6 +138,9 @@ impl AbstractTv for ReferenceDb {
         from: &[TvServerState],
         to: TvServerState,
     ) -> Result<Option<TvServer>> {
+        if to == TvServerState::Deleting {
+            return Err(create_error!(InvalidOperation));
+        }
         let mut servers = self.tv_servers.lock().await;
         Ok(match servers.get_mut(id) {
             Some(server) if from.contains(&server.state) => {
@@ -136,6 +148,21 @@ impl AbstractTv for ReferenceDb {
                 Some(server.clone())
             }
             _ => None,
+        })
+    }
+
+    async fn unlink_tv_server(&self, id: &str) -> Result<bool> {
+        let mut servers = self.tv_servers.lock().await;
+        Ok(match servers.get_mut(id) {
+            Some(server) if server.state != TvServerState::Deleting => {
+                server.state = TvServerState::Deleting;
+                server.desired_version += 1;
+                server.desired_digest.clear();
+                server.desired_ip = None;
+                server.probe = None;
+                true
+            }
+            _ => false,
         })
     }
 
@@ -154,9 +181,40 @@ impl AbstractTv for ReferenceDb {
         if let Some(ip) = &record.observed_ip {
             server.desired_ip = Some(ip.clone());
         }
-        let applied = record.applied_version.min(server.desired_version);
-        server.acked_version = server.acked_version.max(applied);
+        server.problem = record.problem;
+        if record.applied_version > server.desired_version {
+            server.desired_version = record.applied_version.saturating_add(1);
+        } else {
+            server.acked_version = server.acked_version.max(record.applied_version);
+        }
+        if let Some(probe) = server.probe.as_mut().filter(|_| record.check_now) {
+            probe.next_at = probe.next_at.min(probe.checked_at + CHECK_SPACING_MS);
+        }
         Ok(Some(server.clone()))
+    }
+
+    async fn change_tv_high_port(
+        &self,
+        id: &str,
+        from: i32,
+        to: i32,
+        now: i64,
+        changed_before: i64,
+    ) -> Result<bool> {
+        let mut servers = self.tv_servers.lock().await;
+        Ok(match servers.get_mut(id) {
+            Some(server)
+                if server.high_port == from
+                    && server
+                        .high_port_changed_at
+                        .map_or(true, |at| at < changed_before) =>
+            {
+                server.high_port = to;
+                server.high_port_changed_at = Some(now);
+                true
+            }
+            _ => false,
+        })
     }
 
     async fn advance_tv_desired(
@@ -236,14 +294,22 @@ impl AbstractTv for ReferenceDb {
         Ok(())
     }
 
-    async fn set_tv_server_key(&self, id: &str, spki: &str, fingerprint: &str) -> Result<bool> {
+    async fn set_tv_server_key(
+        &self,
+        id: &str,
+        expected_fingerprint: &str,
+        spki: &str,
+        fingerprint: &str,
+    ) -> Result<bool> {
         let mut servers = self.tv_servers.lock().await;
-        let Some(server) = servers.get_mut(id) else {
-            return Ok(false);
-        };
-        server.public_key = spki.to_string();
-        server.key_fingerprint = fingerprint.to_string();
-        Ok(true)
+        Ok(match servers.get_mut(id) {
+            Some(server) if server.key_fingerprint == expected_fingerprint => {
+                server.public_key = spki.to_string();
+                server.key_fingerprint = fingerprint.to_string();
+                true
+            }
+            _ => false,
+        })
     }
 
     async fn delete_tv_server(&self, id: &str) -> Result<()> {
@@ -277,6 +343,11 @@ impl AbstractTv for ReferenceDb {
     async fn fetch_tv_shares_by_user(&self, user_id: &str) -> Result<Vec<TvShare>> {
         let shares = self.tv_shares.lock().await;
         Ok(sorted(&shares, |row| row.id.user == user_id, share_order))
+    }
+
+    async fn fetch_tv_share_keys_by_user(&self, user_id: &str) -> Result<Vec<TvShareKey>> {
+        let shares = self.fetch_tv_shares_by_user(user_id).await?;
+        Ok(shares.into_iter().map(|row| row.id).collect())
     }
 
     async fn invite_tv_share(&self, share: &TvShare) -> Result<bool> {
@@ -409,6 +480,7 @@ impl AbstractTv for ReferenceDb {
         id: &str,
         outcome: TvRequestOutcome,
         sessions: Option<Vec<TvSessionInfo>>,
+        libraries: Option<Vec<TvLibrary>>,
     ) -> Result<bool> {
         let now = now_ms();
         let mut requests = self.tv_requests.lock().await;
@@ -418,6 +490,7 @@ impl AbstractTv for ReferenceDb {
             {
                 row.outcome = Some(outcome);
                 row.sessions = sessions;
+                row.libraries = libraries;
                 true
             }
             _ => false,
@@ -616,12 +689,44 @@ impl AbstractTv for ReferenceDb {
         Ok(self.tv_certificates.lock().await.get(server_id).cloned())
     }
 
-    async fn save_tv_certificate(&self, certificate: &TvCertificate) -> Result<()> {
-        self.tv_certificates
-            .lock()
-            .await
-            .insert(certificate.id.clone(), certificate.clone());
-        Ok(())
+    async fn insert_tv_certificate(&self, certificate: &TvCertificate) -> Result<bool> {
+        let mut certificates = self.tv_certificates.lock().await;
+        if certificates.contains_key(&certificate.id) {
+            return Ok(false);
+        }
+        certificates.insert(certificate.id.clone(), certificate.clone());
+        Ok(true)
+    }
+
+    async fn request_tv_certificate(
+        &self,
+        server_id: &str,
+        expected_fingerprint: &str,
+        request: &TvCertificateRequest,
+    ) -> Result<bool> {
+        let mut certificates = self.tv_certificates.lock().await;
+        Ok(match certificates.get_mut(server_id) {
+            Some(row) if row.key_fingerprint == expected_fingerprint => {
+                let request = request.clone();
+                row.state = request.state;
+                row.csr = request.csr;
+                if row.key_fingerprint != request.key_fingerprint {
+                    row.chain_pem = None;
+                    row.serial = None;
+                    row.not_after = None;
+                    row.renew_at = None;
+                    row.issued_at = None;
+                }
+                row.key_fingerprint = request.key_fingerprint;
+                row.pending_csr = request.pending_csr;
+                row.pending_key = request.pending_key;
+                row.pending_fingerprint = request.pending_fingerprint;
+                row.attempts = request.attempts;
+                row.next_attempt_at = request.next_attempt_at;
+                true
+            }
+            _ => false,
+        })
     }
 
     async fn fetch_all_tv_certificates(&self) -> Result<Vec<TvCertificate>> {
@@ -648,19 +753,32 @@ impl AbstractTv for ReferenceDb {
     async fn finish_tv_certificate(
         &self,
         claimed_at: i64,
+        key_fingerprint: &str,
         certificate: &TvCertificate,
     ) -> Result<bool> {
         let mut certificates = self.tv_certificates.lock().await;
-        Ok(match certificates.get_mut(&certificate.id) {
-            Some(row) if row.claimed_at == Some(claimed_at) => {
-                *row = TvCertificate {
-                    claimed_at: None,
-                    ..certificate.clone()
-                };
-                true
-            }
-            _ => false,
-        })
+        let Some(row) = certificates.get_mut(&certificate.id) else {
+            return Ok(false);
+        };
+        row.counted_at = row.counted_at.max(certificate.counted_at);
+        if row.claimed_at != Some(claimed_at) {
+            return Ok(false);
+        }
+        row.claimed_at = None;
+        if row.key_fingerprint != key_fingerprint {
+            return Ok(false);
+        }
+        if row.state != TvCertState::WaitingOwner {
+            row.state = certificate.state;
+        }
+        row.chain_pem = certificate.chain_pem.clone();
+        row.serial = certificate.serial.clone();
+        row.not_after = certificate.not_after;
+        row.renew_at = certificate.renew_at;
+        row.issued_at = certificate.issued_at;
+        row.attempts = certificate.attempts;
+        row.next_attempt_at = certificate.next_attempt_at;
+        Ok(true)
     }
 
     async fn count_tv_certificates_since(&self, since: i64) -> Result<u64> {

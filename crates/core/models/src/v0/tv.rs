@@ -5,11 +5,15 @@ use regex::Regex;
 #[cfg(feature = "validator")]
 use validator::{Validate, ValidationError};
 
-/// Names of servers and devices: no control characters and no zero-width
+/// Names of servers, devices and libraries: no control characters and no zero-width
 /// space, and at least one character that is not a space
 #[cfg(feature = "validator")]
 static RE_TV_NAME: Lazy<Regex> =
     Lazy::new(|| Regex::new(r"^[^\p{Cc}\u200B]*[^\p{Cc}\u200B\s][^\p{Cc}\u200B]*$").unwrap());
+
+/// Text a home server passes on: no control characters
+#[cfg(feature = "validator")]
+static RE_TV_TEXT: Lazy<Regex> = Lazy::new(|| Regex::new(r"^\P{Cc}*$").unwrap());
 
 /// A pairing code as people type it: any case, spaces and dashes allowed
 #[cfg(feature = "validator")]
@@ -83,6 +87,18 @@ fn validate_tv_sessions(sessions: &[TvHomeSession]) -> Result<(), ValidationErro
     Ok(())
 }
 
+/// Up to 100 libraries, each valid
+#[cfg(feature = "validator")]
+fn validate_tv_home_libraries(libraries: &[TvLibrary]) -> Result<(), ValidationError> {
+    if libraries.len() > 100 {
+        return Err(ValidationError::new("too_many_libraries"));
+    }
+    if libraries.iter().any(|library| library.validate().is_err()) {
+        return Err(ValidationError::new("library"));
+    }
+    Ok(())
+}
+
 auto_derived!(
     /// What an account may do; an absent number means unlimited
     #[derive(Default)]
@@ -129,6 +145,15 @@ auto_derived!(
         pub at: i64,
     }
 
+    /// What a home server says is wrong with it
+    #[cfg_attr(feature = "serde", serde(rename_all = "snake_case"))]
+    pub enum TvHomeProblem {
+        /// The media server on that computer does not answer
+        MediaServerDown,
+        /// The last answer from Sloga could not be applied
+        ApplyFailed,
+    }
+
     /// Home server as its owner or a viewer sees it
     pub struct TvServerView {
         pub id: String,
@@ -144,6 +169,13 @@ auto_derived!(
             serde(skip_serializing_if = "Option::is_none", default)
         )]
         pub last_seen: Option<i64>,
+        /// Host name of the server; absent while the server or the caller's
+        /// access is paused
+        #[cfg_attr(
+            feature = "serde",
+            serde(skip_serializing_if = "Option::is_none", default)
+        )]
+        pub host: Option<String>,
         /// Where to reach the server, once its address is published
         #[cfg_attr(
             feature = "serde",
@@ -156,8 +188,15 @@ auto_derived!(
             serde(skip_serializing_if = "Option::is_none", default)
         )]
         pub version: Option<String>,
-        /// Whether that software is too old and must be updated
+        /// Whether that software is too old and must be updated; only the
+        /// owner is told
         pub update_required: bool,
+        /// Owner only: what the server says is wrong with it
+        #[cfg_attr(
+            feature = "serde",
+            serde(skip_serializing_if = "Option::is_none", default)
+        )]
+        pub problem: Option<TvHomeProblem>,
         /// Owner only: removed people the server has not signed out yet
         #[cfg_attr(
             feature = "serde",
@@ -354,6 +393,29 @@ auto_derived!(
         pub sessions: Option<Vec<TvSessionView>>,
     }
 
+    /// Kind of a library on a home server
+    #[cfg_attr(feature = "serde", serde(rename_all = "snake_case"))]
+    pub enum TvLibraryKind {
+        Films,
+        Shows,
+        Music,
+        Other,
+    }
+
+    /// # Libraries of a Home Server
+    ///
+    /// Only for the owner of the server
+    pub struct TvLibraries {
+        pub request_id: String,
+        pub state: TvRequestState,
+        /// Set once `state` is `ready`
+        #[cfg_attr(
+            feature = "serde",
+            serde(skip_serializing_if = "Option::is_none", default)
+        )]
+        pub libraries: Option<Vec<TvLibrary>>,
+    }
+
     /// # Start Pairing
     #[cfg_attr(feature = "validator", derive(Validate))]
     pub struct DataTvCreatePairing {
@@ -412,9 +474,16 @@ auto_derived!(
         )]
         #[cfg_attr(feature = "validator", validate(regex = "RE_TV_ID"))]
         pub device_id: Option<String>,
-        #[cfg_attr(feature = "validator", validate(length(min = 1, max = 64)))]
+        #[cfg_attr(
+            feature = "validator",
+            validate(length(min = 1, max = 64), regex = "RE_TV_TEXT")
+        )]
         pub device_name: String,
-        /// Unix time in milliseconds
+        /// Unix time in milliseconds, at most 2^53
+        #[cfg_attr(
+            feature = "validator",
+            validate(range(min = 0, max = 9007199254740992.0))
+        )]
         pub last_seen: i64,
     }
 
@@ -432,16 +501,32 @@ auto_derived!(
         )]
         #[cfg_attr(feature = "validator", validate(custom = "validate_tv_sessions"))]
         pub sessions: Option<Vec<TvHomeSession>>,
+        /// Sent for `list_libraries` requests
+        #[cfg_attr(
+            feature = "serde",
+            serde(skip_serializing_if = "Option::is_none", default)
+        )]
+        #[cfg_attr(feature = "validator", validate(custom = "validate_tv_home_libraries"))]
+        pub libraries: Option<Vec<TvLibrary>>,
     }
 
     /// # Home Server Check-In
     #[cfg_attr(feature = "validator", derive(Validate))]
     pub struct DataTvCheckIn {
         /// Version of the desired state the server has applied; 0 = none yet
-        #[cfg_attr(feature = "validator", validate(range(min = 0)))]
+        ///
+        /// The upper limit is 2^53 - 1000, so that the versions after it are
+        /// still exact in JavaScript.
+        #[cfg_attr(
+            feature = "validator",
+            validate(range(min = 0, max = 9007199254739992.0))
+        )]
         pub applied_version: i64,
         /// Version of the software on the server
-        #[cfg_attr(feature = "validator", validate(length(min = 1, max = 32)))]
+        #[cfg_attr(
+            feature = "validator",
+            validate(length(min = 1, max = 32), regex = "RE_TV_TEXT")
+        )]
         pub helper_version: String,
         /// Port the server opened, if any
         #[cfg_attr(
@@ -466,13 +551,27 @@ auto_derived!(
         )]
         #[cfg_attr(feature = "validator", validate(length(min = 1, max = 64)))]
         pub certificate_serial: Option<String>,
+        /// Whether to check the address from outside again soon
+        #[cfg_attr(feature = "serde", serde(default))]
+        pub check_now: bool,
+        /// Whether something else on the computer uses the last of the ports
+        /// the server may use
+        #[cfg_attr(feature = "serde", serde(default))]
+        pub high_port_busy: bool,
+        /// What is wrong with the server, if anything
+        #[cfg_attr(
+            feature = "serde",
+            serde(skip_serializing_if = "Option::is_none", default)
+        )]
+        pub problem: Option<TvHomeProblem>,
     }
 
     /// What a home server should do
     #[cfg_attr(feature = "serde", serde(rename_all = "snake_case"))]
     pub enum TvHomeState {
         Active,
-        /// Serve nobody until told otherwise
+        /// Serve nobody outside the home until told otherwise. The owner can
+        /// still watch at home, nobody else can
         Paused,
         /// Unlinked: sign everyone out and forget them
         Deleting,
@@ -492,6 +591,9 @@ auto_derived!(
         pub name: String,
         pub role: TvViewerRole,
         /// Whether to keep the account but refuse to serve it
+        ///
+        /// With the role `owner` this means only from outside: the owner can
+        /// still watch at home. With any other role it means everywhere.
         pub paused: bool,
         /// Whether the viewer sees every library, whatever `libraries` says
         pub all_libraries: bool,
@@ -503,6 +605,7 @@ auto_derived!(
     pub enum TvRequestKind {
         ApproveCode,
         ListSessions,
+        ListLibraries,
     }
 
     /// State of a home server's address
@@ -517,15 +620,6 @@ auto_derived!(
         Unreachable,
         /// The server has no public IPv4 address
         NeedsIpv4,
-    }
-
-    /// Address of a home server
-    pub struct TvHomeAddress {
-        /// Host name of the server
-        pub host: String,
-        pub state: TvAddressState,
-        /// Ports the server may use, best first
-        pub ports: [i32; 3],
     }
 
     /// State of a certificate
@@ -566,7 +660,7 @@ auto_derived!(
         pub server_id: String,
         pub name: String,
         pub state: TvHomeState,
-        /// Whether the server may serve anyone
+        /// Whether the server may serve anyone outside the home
         pub serve: bool,
         /// Version of this state, reported back once applied
         pub version: i64,
@@ -604,6 +698,11 @@ auto_derived!(
         pub csr: String,
     }
 
+    /// # Home Server Linked
+    pub struct TvHomeLinked {
+        pub server_id: String,
+    }
+
     /// What changed, so that a client knows what to fetch again
     #[cfg_attr(feature = "serde", serde(rename_all = "snake_case"))]
     pub enum TvUpdateKind {
@@ -614,11 +713,84 @@ auto_derived!(
     }
 );
 
-// The types below carry codes, secrets, credentials or signatures. They
-// derive everything `auto_derived!` does except `Debug`, which is written by
-// hand and keeps those values out.
+// The types below carry codes, secrets, credentials, signatures, library
+// names or addresses. They derive everything `auto_derived!` does except
+// `Debug`, which is written by hand and keeps those values out.
 
 const REDACTED: &str = "<redacted>";
+
+/// A library on a home server
+#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
+#[cfg_attr(feature = "schemas", derive(JsonSchema))]
+#[cfg_attr(feature = "utoipa", derive(ToSchema))]
+#[cfg_attr(feature = "validator", derive(Validate))]
+#[derive(Clone, Eq, PartialEq)]
+pub struct TvLibrary {
+    /// Id the home server gave the library; stays when it is renamed
+    #[cfg_attr(feature = "validator", validate(regex = "RE_TV_ID"))]
+    pub id: String,
+
+    #[cfg_attr(
+        feature = "validator",
+        validate(length(min = 1, max = 64), regex = "RE_TV_NAME")
+    )]
+    pub name: String,
+
+    pub kind: TvLibraryKind,
+}
+
+impl std::fmt::Debug for TvLibrary {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // Destructured, so a new field has to be dealt with here
+        let TvLibrary { id, name: _, kind } = self;
+        f.debug_struct("TvLibrary")
+            .field("id", id)
+            .field("name", &REDACTED)
+            .field("kind", kind)
+            .finish()
+    }
+}
+
+/// Address of a home server
+#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
+#[cfg_attr(feature = "schemas", derive(JsonSchema))]
+#[cfg_attr(feature = "utoipa", derive(ToSchema))]
+#[derive(Clone, Eq, PartialEq)]
+pub struct TvHomeAddress {
+    /// Host name of the server
+    pub host: String,
+
+    pub state: TvAddressState,
+
+    /// Public IPv4 address this check-in came from, if it came from one. The
+    /// server answers the outside check only for this address
+    #[cfg_attr(
+        feature = "serde",
+        serde(skip_serializing_if = "Option::is_none", default)
+    )]
+    pub observed_ip: Option<String>,
+
+    /// Ports the server may use, best first
+    pub ports: [i32; 3],
+}
+
+impl std::fmt::Debug for TvHomeAddress {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // Destructured, so a new field has to be dealt with here
+        let TvHomeAddress {
+            host,
+            state,
+            observed_ip,
+            ports,
+        } = self;
+        f.debug_struct("TvHomeAddress")
+            .field("host", host)
+            .field("state", state)
+            .field("observed_ip", &observed_ip.as_ref().map(|_| REDACTED))
+            .field("ports", ports)
+            .finish()
+    }
+}
 
 /// # Pairing Code
 #[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
@@ -831,6 +1003,11 @@ pub struct DataTvPairingConfirm {
         validate(length(min = 1, max = 256), regex = "RE_TV_BASE64")
     )]
     pub signature: String,
+
+    /// SHA-256 (lowercase hex) of the credential the server made for itself.
+    /// The signature covers it.
+    #[cfg_attr(feature = "validator", validate(regex = "RE_TV_HASH"))]
+    pub credential_hash: String,
 }
 
 impl std::fmt::Debug for DataTvPairingConfirm {
@@ -839,43 +1016,20 @@ impl std::fmt::Debug for DataTvPairingConfirm {
         let DataTvPairingConfirm {
             secret: _,
             signature: _,
+            credential_hash: _,
         } = self;
         f.debug_struct("DataTvPairingConfirm")
             .field("secret", &REDACTED)
             .field("signature", &REDACTED)
-            .finish()
-    }
-}
-
-/// # Home Server Linked
-///
-/// The credential is handed out a single time
-#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
-#[cfg_attr(feature = "schemas", derive(JsonSchema))]
-#[cfg_attr(feature = "utoipa", derive(ToSchema))]
-#[derive(Clone, Eq, PartialEq)]
-pub struct TvHomeLinked {
-    pub server_id: String,
-    pub credential: String,
-}
-
-impl std::fmt::Debug for TvHomeLinked {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        // Destructured, so a new field has to be dealt with here
-        let TvHomeLinked {
-            server_id,
-            credential: _,
-        } = self;
-        f.debug_struct("TvHomeLinked")
-            .field("server_id", server_id)
-            .field("credential", &REDACTED)
+            .field("credential_hash", &REDACTED)
             .finish()
     }
 }
 
 /// Something a home server is asked to do
 ///
-/// Every field after `grant_id` is an empty string for `list_sessions`
+/// Every field after `grant_id` is an empty string for `list_sessions` and
+/// `list_libraries`
 #[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
 #[cfg_attr(feature = "schemas", derive(JsonSchema))]
 #[cfg_attr(feature = "utoipa", derive(ToSchema))]
@@ -933,8 +1087,8 @@ mod tests {
         MARKER.to_string()
     }
 
-    /// Fails if: one of these types prints a code, secret, credential or
-    /// signature through `Debug`
+    /// Fails if: one of these types prints a code, secret, credential,
+    /// signature, library name or address through `Debug`
     #[test]
     fn debug_keeps_codes_and_secrets_out() {
         let printed = [
@@ -977,13 +1131,24 @@ mod tests {
                 DataTvPairingConfirm {
                     secret: marker(),
                     signature: marker(),
+                    credential_hash: marker(),
                 }
             ),
             format!(
                 "{:?}",
-                TvHomeLinked {
-                    server_id: "01C".to_string(),
-                    credential: marker(),
+                TvLibrary {
+                    id: "01C".to_string(),
+                    name: marker(),
+                    kind: TvLibraryKind::Films,
+                }
+            ),
+            format!(
+                "{:?}",
+                TvHomeAddress {
+                    host: "abc.sloga.tv".to_string(),
+                    state: TvAddressState::Published,
+                    observed_ip: Some(marker()),
+                    ports: [443, 8443, 23456],
                 }
             ),
             format!(
@@ -1084,8 +1249,25 @@ mod tests {
             json!(["approved", "mismatch", "expired", "failed"])
         );
         assert_eq!(
-            json!([TvRequestKind::ApproveCode, TvRequestKind::ListSessions]),
-            json!(["approve_code", "list_sessions"])
+            json!([
+                TvRequestKind::ApproveCode,
+                TvRequestKind::ListSessions,
+                TvRequestKind::ListLibraries,
+            ]),
+            json!(["approve_code", "list_sessions", "list_libraries"])
+        );
+        assert_eq!(
+            json!([
+                TvLibraryKind::Films,
+                TvLibraryKind::Shows,
+                TvLibraryKind::Music,
+                TvLibraryKind::Other,
+            ]),
+            json!(["films", "shows", "music", "other"])
+        );
+        assert_eq!(
+            json!([TvHomeProblem::MediaServerDown, TvHomeProblem::ApplyFailed]),
+            json!(["media_server_down", "apply_failed"])
         );
         assert_eq!(
             json!([
@@ -1160,9 +1342,11 @@ mod tests {
             state: TvServerViewState::Active,
             online: true,
             last_seen: None,
+            host: None,
             url: None,
             version: None,
             update_required: false,
+            problem: None,
             removals_waiting: None,
             notices: None,
             key_waiting_fingerprint: None,
@@ -1193,8 +1377,8 @@ mod tests {
         );
     }
 
-    /// Fails if: a check-in without the optional fields is refused, or an
-    /// unknown field from a newer home server is
+    /// Fails if: a check-in without the optional fields is refused, or one
+    /// of them is not absent then
     #[test]
     fn a_minimal_check_in_reads() {
         let data: DataTvCheckIn = serde_json::from_value(json!({
@@ -1203,12 +1387,61 @@ mod tests {
             "devices": [],
             "results": [{ "id": "01A", "outcome": "approved" }],
             "waiting": 0,
-            "added_later": true,
         }))
         .unwrap();
         assert_eq!(data.port, None);
         assert_eq!(data.certificate_serial, None);
+        assert!(!data.check_now);
+        assert!(!data.high_port_busy);
+        assert_eq!(data.problem, None);
         assert_eq!(data.results[0].sessions, None);
+        assert_eq!(data.results[0].libraries, None);
+    }
+
+    /// Fails if: a check-in from a newer home server is refused because of a
+    /// field this version does not know, wherever in it that field is
+    #[test]
+    fn unknown_fields_in_a_check_in_are_ignored() {
+        let data: DataTvCheckIn = serde_json::from_value(json!({
+            "applied_version": 3,
+            "helper_version": "9.0.0",
+            "devices": [],
+            "results": [{
+                "id": "01A",
+                "outcome": "approved",
+                "added_later": 1,
+                "sessions": [{
+                    "grant_id": "01B",
+                    "device_name": "Den",
+                    "last_seen": 1,
+                    "added_later": [],
+                }],
+                "libraries": [{
+                    "id": "lib1",
+                    "name": "Films",
+                    "kind": "films",
+                    "added_later": null,
+                }],
+            }],
+            "waiting": 0,
+            "check_now": true,
+            "high_port_busy": true,
+            "problem": "apply_failed",
+            "added_later": { "a": true },
+        }))
+        .unwrap();
+        assert_eq!(data.applied_version, 3);
+        assert!(data.check_now && data.high_port_busy);
+        assert_eq!(data.problem, Some(TvHomeProblem::ApplyFailed));
+        assert_eq!(data.results[0].sessions.as_ref().unwrap().len(), 1);
+        assert_eq!(
+            data.results[0].libraries,
+            Some(vec![TvLibrary {
+                id: "lib1".to_string(),
+                name: "Films".to_string(),
+                kind: TvLibraryKind::Films,
+            }])
+        );
     }
 
     #[cfg(feature = "validator")]
@@ -1233,6 +1466,15 @@ mod tests {
                 id: "01C".to_string(),
                 outcome: TvRequestOutcome::Approved,
                 sessions,
+                libraries: None,
+            }
+        }
+
+        fn library(id: &str, name: &str) -> TvLibrary {
+            TvLibrary {
+                id: id.to_string(),
+                name: name.to_string(),
+                kind: TvLibraryKind::Films,
             }
         }
 
@@ -1245,6 +1487,9 @@ mod tests {
                 results: vec![result(Some(vec![session("Den")]))],
                 waiting: 0,
                 certificate_serial: Some("0a1b".to_string()),
+                check_now: false,
+                high_port_busy: false,
+                problem: None,
             }
         }
 
@@ -1382,10 +1627,25 @@ mod tests {
                 DataTvPairingConfirm {
                     secret: "s".repeat(secret),
                     signature: signature.to_string(),
+                    credential_hash: hash(),
                 }
                 .validate()
                 .is_ok()
             };
+            let confirm_hash = |credential_hash: String| {
+                DataTvPairingConfirm {
+                    secret: "s".to_string(),
+                    signature: "MEUC".to_string(),
+                    credential_hash,
+                }
+                .validate()
+                .is_ok()
+            };
+            assert!(confirm_hash(hash()));
+            assert!(!confirm_hash(String::new()));
+            assert!(!confirm_hash(hash()[1..].to_string()));
+            assert!(!confirm_hash(hash().to_uppercase()));
+
             assert!(confirm(50, "MEUC"));
             assert!(!confirm(0, "MEUC"));
             assert!(!confirm(129, "MEUC"));
@@ -1414,10 +1674,14 @@ mod tests {
             assert!(!ok(|d| d.port = Some(0)));
             assert!(!ok(|d| d.port = Some(65536)));
             assert!(!ok(|d| d.applied_version = -1));
+            assert!(ok(|d| d.applied_version = (1 << 53) - 1000));
+            assert!(!ok(|d| d.applied_version = (1 << 53) - 999));
+            assert!(!ok(|d| d.applied_version = i64::MAX));
             assert!(!ok(|d| d.waiting = -1));
             assert!(ok(|d| d.helper_version = "v".repeat(32)));
             assert!(!ok(|d| d.helper_version = "v".repeat(33)));
             assert!(!ok(|d| d.helper_version = String::new()));
+            assert!(!ok(|d| d.helper_version = "1.0\n2".to_string()));
             assert!(ok(|d| d.certificate_serial = Some("0".repeat(64))));
             assert!(!ok(|d| d.certificate_serial = Some("0".repeat(65))));
 
@@ -1449,6 +1713,11 @@ mod tests {
             assert!(refused(vec![result(None), long_name.clone()]));
             assert!(refused(vec![long_name; 51]));
 
+            assert!(!refused(vec![result(Some(vec![session("Sam's TV 📺")]))]));
+            for name in ["a\nb", "a\n", "\u{1b}[2J", "a\u{85}b"] {
+                assert!(refused(vec![result(Some(vec![session(name)]))]), "{name:?}");
+            }
+
             let mut bad_id = result(None);
             bad_id.id = "a b".to_string();
             assert!(refused(vec![bad_id]));
@@ -1460,6 +1729,45 @@ mod tests {
             let mut bad_device = session("Den");
             bad_device.device_id = Some("a/b".to_string());
             assert!(refused(vec![result(Some(vec![bad_device]))]));
+
+            for (last_seen, bad) in [
+                (0, false),
+                (1 << 53, false),
+                (-1, true),
+                ((1 << 53) + 2, true),
+                (i64::MIN, true),
+                (i64::MAX, true),
+            ] {
+                let mut seen = session("Den");
+                seen.last_seen = last_seen;
+                assert_eq!(refused(vec![result(Some(vec![seen]))]), bad, "{last_seen}");
+            }
+        }
+
+        /// Fails if: the number of libraries a server names, their ids or
+        /// their names stop being checked
+        #[test]
+        fn reported_libraries() {
+            let ok = |libraries: Vec<TvLibrary>| {
+                let mut data = check_in();
+                data.results[0].libraries = Some(libraries);
+                data.validate().is_ok()
+            };
+            assert!(ok(vec![]));
+            assert!(ok(vec![library("lib-1", "Kids' films"); 100]));
+            assert!(!ok(vec![library("lib-1", "Films"); 101]));
+            assert!(ok(vec![library("a", &"é".repeat(64))]));
+            for (id, name) in [
+                ("a", String::new()),
+                ("a", " ".to_string()),
+                ("a", "a\nb".to_string()),
+                ("a", "é".repeat(65)),
+                ("", "Films".to_string()),
+                ("a_b", "Films".to_string()),
+            ] {
+                let libraries = vec![library("b", "Shows"), library(id, &name)];
+                assert!(!ok(libraries), "{id:?} {name:?}");
+            }
         }
     }
 }
