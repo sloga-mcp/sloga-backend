@@ -10,6 +10,10 @@ pub const WATCH_RATE_NORMAL_PERMILLE: u32 = 1000;
 pub const WATCH_RATE_MIN_PERMILLE: u32 = 250;
 pub const WATCH_RATE_MAX_PERMILLE: u32 = 2000;
 
+/// `item_name` of every Sloga TV item. An app that does not know the provider
+/// shows this field as the title.
+pub const WATCH_TV_NOTICE: &str = "Update Sloga to watch this";
+
 auto_derived!(
     /// What a watch-together session is playing (watch-together plan §1).
     /// Provider-specific reference only — Sloga never hosts, proxies or
@@ -45,6 +49,22 @@ auto_derived!(
             item_kind: String,
             /// Runtime in milliseconds (ticks ÷ 10 000 at the API boundary)
             runtime_ms: u64,
+        },
+        /// An item on a home server linked to Sloga TV. It names the server
+        /// by its id: each viewer finds the address through their own access
+        /// to that server, and nobody gets it from here.
+        #[serde(rename = "sloga_tv")]
+        SlogaTv {
+            /// Id of the home server (`/tv/servers/<id>`)
+            server_id: String,
+            /// Id of the item on that server
+            item_id: String,
+            /// Runtime in milliseconds
+            runtime_ms: u64,
+            /// Always the same notice, never the title: whatever a client
+            /// sends here is replaced
+            #[serde(default)]
+            item_name: String,
         },
     }
 
@@ -123,6 +143,16 @@ auto_derived!(
     }
 );
 
+impl WatchMedia {
+    /// Bring the media into the form that is stored and sent: a Sloga TV item
+    /// never says what is being watched, only that an app needs an update
+    pub fn remove_tv_title(&mut self) {
+        if let WatchMedia::SlogaTv { item_name, .. } = self {
+            *item_name = WATCH_TV_NOTICE.to_string();
+        }
+    }
+}
+
 impl WatchSession {
     /// Advance the stored timeline to `now` — the server-side twin of the
     /// client's `expected_position` formula. Used by writes that mutate
@@ -177,6 +207,54 @@ mod tests {
         s.advance_to(1_010_000);
         assert_eq!(s.position_ms, 60_000);
         assert_eq!(s.position_at, 1_000_000);
+    }
+
+    /// Fails if: the wire format of a Sloga TV item changes, or a title is
+    /// left in it. A client need not send one, and anything else it sends
+    /// along, such as an address, is dropped.
+    #[test]
+    fn a_sloga_tv_item_on_the_wire() {
+        const WIRE: &str = concat!(
+            r#"{"provider":"sloga_tv","server_id":"01JTV","item_id":"abc123","#,
+            r#""runtime_ms":5400000,"item_name":"Update Sloga to watch this"}"#
+        );
+        for sent in [
+            r#"{"provider":"sloga_tv","server_id":"01JTV","item_id":"abc123","runtime_ms":5400000}"#,
+            concat!(
+                r#"{"provider":"sloga_tv","server_id":"01JTV","item_id":"abc123","runtime_ms":5400000,"#,
+                r#""item_name":"A Film","title":"A Film","server_url":"https://home.example"}"#
+            ),
+        ] {
+            let mut media: WatchMedia = serde_json::from_str(sent).expect("a Sloga TV item");
+            media.remove_tv_title();
+            assert_eq!(serde_json::to_string(&media).expect("json"), WIRE);
+        }
+        assert!(serde_json::from_str::<WatchMedia>(WIRE).is_ok());
+    }
+
+    /// Fails if: anything about the other two providers changes on the wire,
+    /// titles included.
+    #[test]
+    fn the_other_providers_on_the_wire() {
+        for wire in [
+            concat!(
+                r#"{"provider":"jellyfin","server_url":"https://home.example:8096","#,
+                r#""server_id":"s1","item_id":"i1","item_name":"A Film","item_kind":"Movie","#,
+                r#""runtime_ms":5400000}"#
+            ),
+            r#"{"provider":"youtube","video_id":"dQw4w9WgXcQ","title":"A Clip"}"#,
+            r#"{"provider":"youtube","video_id":"dQw4w9WgXcQ"}"#,
+        ] {
+            let mut media: WatchMedia = serde_json::from_str(wire).expect("an item");
+            media.remove_tv_title();
+            assert_eq!(serde_json::to_string(&media).expect("json"), wire);
+        }
+
+        // Every field of a Jellyfin item is required
+        assert!(serde_json::from_str::<WatchMedia>(
+            r#"{"provider":"jellyfin","server_id":"s1","item_id":"i1","item_kind":"Movie","runtime_ms":1}"#
+        )
+        .is_err());
     }
 
     #[test]

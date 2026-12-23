@@ -15,30 +15,39 @@
 //! bit (the remote-control table's reasoning: non-owners of existing groups
 //! hold only ViewChannel + ReadMessageHistory).
 //!
+//! A Sloga TV item names a home server by its id. Its host must have access
+//! to that server: checked when a party starts, changes to such an item or
+//! gets another host, and again on every host write and every read. A party
+//! whose host has lost it ends there.
+//!
 //! Every route requires the caller to be IN the call right now — you cannot
 //! drive, or read, a call you are not in.
 
-use revolt_config::config;
+use revolt_config::{config, FeaturesTv};
 use revolt_database::{
     events::client::EventV1,
     util::{e2ee_only, permissions::perms, reference::Reference},
     voice::{
         get_voice_state, is_in_voice_channel, update_voice_state,
         watch::{
-            clear_watching_flags, create_watch_session, delete_watch_session, fan_watch_end,
-            fan_watch_update, fetch_watch_session, now_ms, update_watch_session,
+            clear_watching_flags, create_watch_session, delete_watch_session,
+            end_watch_session_if_unchanged, fan_watch_end, fan_watch_update, fetch_watch_session,
+            now_ms, update_watch_session,
         },
         UserVoiceChannel,
     },
-    Channel, Database, Session, User,
+    Channel, Database, Session, TvServerState, User,
 };
 use revolt_models::v0;
 use revolt_permissions::{calculate_channel_permissions, ChannelPermission, PermissionValue};
-use revolt_result::{create_error, Result};
+use revolt_result::{create_error, ErrorType, Result};
+use revolt_tv::standing::{standing_of, TvStanding};
 
 use rocket::{serde::json::Json, State};
 use rocket_empty::EmptyResponse;
 use validator::Validate;
+
+use crate::util::tv::{self, TvBody};
 
 /// Shared guard: voice channel, `Connect`, caller currently in the call.
 /// Returns the permission set too, so callers can layer the start/control
@@ -89,6 +98,121 @@ async fn require_plain_media_allowed(
     e2ee_only::plain_write_allowed(db, &e2ee_config, user, channel, None, auth_session).await
 }
 
+/// The home server a Sloga TV item is on; `None` for any other provider
+fn tv_server(media: &v0::WatchMedia) -> Option<&str> {
+    match media {
+        v0::WatchMedia::SlogaTv { server_id, .. } => Some(server_id),
+        v0::WatchMedia::YouTube { .. } | v0::WatchMedia::Jellyfin { .. } => None,
+    }
+}
+
+/// Whether this person may show something from this home server: it is theirs
+/// or they accepted a share of it, and nobody switched off the server, its
+/// owner's account or theirs. False for a server that does not exist, so the
+/// two cannot be told apart.
+async fn may_host_from(
+    db: &Database,
+    cfg: &FeaturesTv,
+    server_id: &str,
+    host: &User,
+) -> Result<bool> {
+    if !cfg.allows(&host.id) {
+        return Ok(false);
+    }
+
+    let access = match tv::access(db, server_id, host).await {
+        Ok(access) => access,
+        Err(error) if matches!(error.error_type, ErrorType::NotFound) => return Ok(false),
+        Err(error) => return Err(error),
+    };
+
+    Ok(access.server.state != TvServerState::Suspended
+        && cfg.allows(&access.owner.id)
+        && standing_of(db, &access.owner).await? == TvStanding::Ok
+        && (access.share.is_none() || standing_of(db, host).await? == TvStanding::Ok))
+}
+
+/// A Sloga TV item may only be put on by someone with access to its server,
+/// in a party whose host has access too. Any other item passes.
+async fn require_tv_access(
+    db: &Database,
+    user: &User,
+    host_id: &str,
+    media: &v0::WatchMedia,
+) -> Result<()> {
+    let Some(server_id) = tv_server(media) else {
+        return Ok(());
+    };
+
+    let cfg = tv::gate(user).await?;
+    let mut allowed = may_host_from(db, &cfg, server_id, user).await?;
+    if allowed && host_id != user.id {
+        let host = db.fetch_user(host_id).await?;
+        allowed = may_host_from(db, &cfg, server_id, &host).await?;
+    }
+
+    if allowed {
+        Ok(())
+    } else {
+        Err(create_error!(TvNoAccess))
+    }
+}
+
+/// Whether a party may go on: one with a Sloga TV item only while the feature
+/// is on and its host has access to the server, any other always.
+async fn may_go_on(db: &Database, session: &v0::WatchSession) -> Result<bool> {
+    let Some(server_id) = tv_server(&session.media) else {
+        return Ok(true);
+    };
+
+    let cfg = config().await.features.tv;
+    Ok(cfg.active()
+        && match db.fetch_user(&session.host_id).await {
+            Ok(host) => may_host_from(db, &cfg, server_id, &host).await?,
+            Err(error) if matches!(error.error_type, ErrorType::NotFound) => false,
+            Err(error) => return Err(error),
+        })
+}
+
+/// The party that is running, given the one that was read. One that may not
+/// go on is ended for everyone here and the answer is `NotFound`, as for a
+/// party that is over. If it changed in the meantime, what is there now is
+/// looked at instead, once. A failed read ends nothing.
+async fn still_running(
+    db: &Database,
+    voice_channel: &UserVoiceChannel,
+    session: v0::WatchSession,
+) -> Result<v0::WatchSession> {
+    if may_go_on(db, &session).await? {
+        return Ok(session);
+    }
+
+    if !end_watch_session_if_unchanged(voice_channel, &session).await? {
+        if let Some(current) = fetch_watch_session(&voice_channel.id).await? {
+            if may_go_on(db, &current).await? {
+                return Ok(current);
+            }
+            end_watch_session_if_unchanged(voice_channel, &current).await?;
+        }
+    }
+    Err(create_error!(NotFound))
+}
+
+/// `still_running` for someone who is about to control the party: it may have
+/// another host than the one that was read, so their right to it is checked
+/// again.
+async fn still_controlled(
+    db: &Database,
+    voice_channel: &UserVoiceChannel,
+    user: &User,
+    permissions: &PermissionValue,
+    session: v0::WatchSession,
+) -> Result<v0::WatchSession> {
+    let session = still_running(db, voice_channel, session).await?;
+    require_control(user, &session, permissions)?;
+    Ok(session)
+}
+
 /// Host, or a channel manager (the moderation override).
 fn require_control(
     user: &User,
@@ -116,7 +240,8 @@ fn respond(session: v0::WatchSession) -> Json<v0::WatchSessionResponse> {
 /// Create this voice channel's watch-together session with the caller as
 /// host, paused at position 0. One session per channel: 409 if one exists
 /// (end it, or have the host swap the item with a PATCH). Requires being in
-/// the call and, in server channels, `UseWatchTogether`.
+/// the call and, in server channels, `UseWatchTogether`; for a Sloga TV item
+/// also access to its server (`TvNoAccess`).
 #[openapi(tag = "Voice")]
 #[post("/<target>/watch", data = "<data>")]
 pub async fn watch_create(
@@ -124,14 +249,15 @@ pub async fn watch_create(
     user: User,
     auth_session: Option<Session>,
     target: Reference<'_>,
-    data: Json<v0::DataWatchCreate>,
+    data: TvBody<v0::DataWatchCreate>,
 ) -> Result<Json<v0::WatchSessionResponse>> {
-    let data = data.into_inner();
+    let TvBody(data) = data;
     let channel = target.as_channel(db).await?;
     let (voice_channel, permissions) = require_call_participant(db, &user, &channel).await?;
     require_start_permission(&channel, &permissions)?;
     require_plain_media_allowed(db, &user, &channel, auth_session.as_ref()).await?;
     validate_media(&data.media)?;
+    require_tv_access(db, &user, &user.id, &data.media).await?;
 
     let session = create_watch_session(channel.id(), &user.id, data.media)
         .await?
@@ -148,7 +274,10 @@ pub async fn watch_create(
 /// stamps `position_at` with its own clock, mints a fresh monotonic `seq`,
 /// refreshes the session TTL and fans the complete session to the call.
 /// Returns the stamped session so the host adopts `seq`/`position_at`
-/// without waiting for its own event. Host or `ManageChannel` only.
+/// without waiting for its own event. Host or `ManageChannel` only. To change
+/// to a Sloga TV item, both the caller and the host need access to its server
+/// (`TvNoAccess`). A running Sloga TV party whose host has lost access ends
+/// with this write, which is then answered 404.
 #[openapi(tag = "Voice")]
 #[patch("/<target>/watch", data = "<data>")]
 pub async fn watch_update(
@@ -156,9 +285,9 @@ pub async fn watch_update(
     user: User,
     auth_session: Option<Session>,
     target: Reference<'_>,
-    data: Json<v0::DataWatchUpdate>,
+    data: TvBody<v0::DataWatchUpdate>,
 ) -> Result<Json<v0::WatchSessionResponse>> {
-    let data = data.into_inner();
+    let TvBody(data) = data;
     data.validate().map_err(|error| {
         create_error!(FailedValidation {
             error: error.to_string()
@@ -180,6 +309,12 @@ pub async fn watch_update(
     // control state alone and stays allowed.
     if data.media.is_some() {
         require_plain_media_allowed(db, &user, &channel, auth_session.as_ref()).await?;
+    }
+    match &data.media {
+        Some(media) => require_tv_access(db, &user, &existing.host_id, media).await?,
+        None => {
+            still_controlled(db, &voice_channel, &user, &permissions, existing).await?;
+        }
     }
 
     let session = update_watch_session(channel.id(), |session| {
@@ -207,7 +342,8 @@ pub async fn watch_update(
 /// `UseWatchTogether` themselves — a handoff must not launder the control
 /// permission (DMs / group DMs stay exempt, the start-permission table).
 /// The playing timeline is advanced to the server clock before the swap so
-/// the write rewinds nothing. Same-host handoff is an idempotent no-op.
+/// the write rewinds nothing. Same-host handoff is an idempotent no-op. A Sloga
+/// TV party only goes to someone with access to its server (`TvNoAccess`).
 #[openapi(tag = "Voice")]
 #[put("/<target>/watch/host", data = "<data>")]
 pub async fn watch_host(
@@ -220,11 +356,14 @@ pub async fn watch_host(
     let channel = target.as_channel(db).await?;
     let (voice_channel, permissions) = require_call_participant(db, &user, &channel).await?;
 
-    let existing = fetch_watch_session(channel.id())
+    let mut existing = fetch_watch_session(channel.id())
         .await?
         .ok_or_else(|| create_error!(NotFound))?;
     require_control(&user, &existing, &permissions)?;
 
+    if existing.host_id == data.user {
+        existing = still_controlled(db, &voice_channel, &user, &permissions, existing).await?;
+    }
     if existing.host_id == data.user {
         // Nothing to write — and no seq minted for a no-op.
         return Ok(respond(existing));
@@ -243,6 +382,12 @@ pub async fn watch_host(
     let mut target_query = perms(db, &new_host).channel(&channel);
     let target_permissions = calculate_channel_permissions(&mut target_query).await;
     require_start_permission(&channel, &target_permissions)?;
+    if let Some(server_id) = tv_server(&existing.media) {
+        let cfg = tv::gate_open().await?;
+        if !may_host_from(db, &cfg, server_id, &new_host).await? {
+            return Err(create_error!(TvNoAccess));
+        }
+    }
 
     let new_host_id = new_host.id.clone();
     let swap = |session: &mut v0::WatchSession| {
@@ -386,7 +531,8 @@ pub async fn watch_end(
 ///
 /// The channel's current session, for late joiners and reconnects (a WS
 /// reconnect fires no join event for self). 404 when none. Any current
-/// call participant with `Connect` — viewing is not gated on the bit.
+/// call participant with `Connect` — viewing is not gated on the bit. A Sloga
+/// TV party whose host has lost access to the server ends here, 404 as well.
 #[openapi(tag = "Voice")]
 #[get("/<target>/watch")]
 pub async fn watch_fetch(
@@ -395,13 +541,17 @@ pub async fn watch_fetch(
     target: Reference<'_>,
 ) -> Result<Json<v0::WatchSessionResponse>> {
     let channel = target.as_channel(db).await?;
-    require_call_participant(db, &user, &channel).await?;
+    let (voice_channel, _permissions) = require_call_participant(db, &user, &channel).await?;
 
     let session = fetch_watch_session(channel.id())
         .await?
         .ok_or_else(|| create_error!(NotFound))?;
+    let session = still_running(db, &voice_channel, session).await?;
     Ok(respond(session))
 }
+
+/// The largest whole number a JavaScript client reads exactly
+const MAX_RUNTIME_MS: u64 = 1 << 53;
 
 /// Provider-reference sanity the derive can't express. Rejected, not
 /// clamped: a client sending junk is a bug to surface.
@@ -452,6 +602,35 @@ fn validate_media(media: &v0::WatchMedia) -> Result<()> {
                 return fail("invalid Jellyfin item reference");
             }
             Ok(())
+        }
+        v0::WatchMedia::SlogaTv {
+            server_id,
+            item_id,
+            runtime_ms,
+            // Replaced before it is stored
+            item_name: _,
+        } => {
+            let is_id = |id: &str| {
+                (1..=64).contains(&id.len())
+                    && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+            };
+
+            // Name the fields, never repeat what was sent
+            let mut wrong = vec![];
+            if !is_id(server_id) {
+                wrong.push("server_id");
+            }
+            if !is_id(item_id) {
+                wrong.push("item_id");
+            }
+            if *runtime_ms > MAX_RUNTIME_MS {
+                wrong.push("runtime_ms");
+            }
+            if wrong.is_empty() {
+                Ok(())
+            } else {
+                fail(&wrong.join(", "))
+            }
         }
     }
 }
@@ -1785,5 +1964,964 @@ mod passkey_first_dm_mark_tests {
         delete_channel_voice_state(&uvc, &[author.id.clone(), peer.id.clone()])
             .await
             .expect("teardown");
+    }
+}
+
+/// Sloga TV parties: who may show something from a home server, what of it is
+/// stored and sent, and when a running party ends
+#[cfg(test)]
+mod tv_party_tests {
+    use iso8601_timestamp::Timestamp;
+    use redis_kiss::AsyncCommands;
+    use revolt_database::{
+        events::client::EventV1,
+        tv_unlink_server,
+        voice::{
+            create_voice_state, delete_channel_voice_state, get_voice_state, update_voice_state,
+            watch::{create_watch_session, delete_watch_session, fetch_watch_session},
+            UserVoiceChannel,
+        },
+        Database, Member, RelationshipStatus, TvServer, TvServerState, TvShareState, User,
+    };
+    use revolt_models::v0;
+    use revolt_result::ErrorType;
+    use rocket::http::{ContentType, Header, Method, Status};
+    use serde_json::{json, Value};
+
+    use super::{still_controlled, still_running, PermissionValue, MAX_RUNTIME_MS};
+    use crate::util::test::{rt, TestHarness};
+    use crate::util::tv::testing::*;
+
+    const TITLE: &str = "A Secret Film";
+    const ADDRESS: &str = "home.example";
+
+    struct Person {
+        user: User,
+        token: String,
+    }
+
+    /// A call in a server channel. `manager` owns the server and so may
+    /// control any party in it; `host` and `viewer` are plain members.
+    struct Call {
+        harness: TestHarness,
+        voice: UserVoiceChannel,
+        manager: Person,
+        host: Person,
+        viewer: Person,
+    }
+
+    async fn call() -> Call {
+        let harness = TestHarness::new().await;
+        let (_, manager_session, manager) = harness.new_user().await;
+        let (_, host_session, host) = harness.new_user().await;
+        let (_, viewer_session, viewer) = harness.new_user().await;
+        call_of(
+            harness,
+            Person {
+                user: manager,
+                token: manager_session.token,
+            },
+            Person {
+                user: host,
+                token: host_session.token,
+            },
+            Person {
+                user: viewer,
+                token: viewer_session.token,
+            },
+        )
+        .await
+    }
+
+    async fn call_of(harness: TestHarness, manager: Person, host: Person, viewer: Person) -> Call {
+        let (server, _) = harness.new_server(&manager.user).await;
+        let channel = harness.new_voice_channel(&server).await;
+        let voice = UserVoiceChannel::from_channel(&channel);
+        for member in [&host, &viewer] {
+            Member::create(&harness.db, &server, &member.user, None)
+                .await
+                .expect("a member");
+        }
+        for person in [&manager, &host, &viewer] {
+            create_voice_state(&voice, &person.user.id, Timestamp::now_utc())
+                .await
+                .expect("a voice state");
+        }
+        Call {
+            harness,
+            voice,
+            manager,
+            host,
+            viewer,
+        }
+    }
+
+    impl Call {
+        fn db(&self) -> &Database {
+            &self.harness.db
+        }
+
+        async fn send(
+            &self,
+            method: Method,
+            route: &str,
+            person: &Person,
+            body: Option<Value>,
+        ) -> (Status, String) {
+            let mut request = self
+                .harness
+                .client
+                .req(method, format!("/channels/{}/{}", self.voice.id, route))
+                .header(ContentType::JSON)
+                .header(Header::new("x-session-token", person.token.clone()));
+            if let Some(body) = body {
+                request = request.body(body.to_string());
+            }
+            let response = request.dispatch().await;
+            let status = response.status();
+            (status, response.into_string().await.unwrap_or_default())
+        }
+
+        async fn start(&self, person: &Person, media: Value) -> (Status, String) {
+            let body = json!({ "media": media });
+            self.send(Method::Post, "watch", person, Some(body)).await
+        }
+
+        async fn swap(&self, person: &Person, media: Value) -> (Status, String) {
+            let body = json!({
+                "playing": false,
+                "position_ms": 0,
+                "rate_permille": 1000,
+                "media": media
+            });
+            self.send(Method::Patch, "watch", person, Some(body)).await
+        }
+
+        async fn heartbeat(&self, person: &Person) -> (Status, String) {
+            let body = json!({ "playing": true, "position_ms": 5000, "rate_permille": 1000 });
+            self.send(Method::Patch, "watch", person, Some(body)).await
+        }
+
+        async fn hand_over(&self, person: &Person, to: &Person) -> (Status, String) {
+            let body = json!({ "user": to.user.id });
+            self.send(Method::Put, "watch/host", person, Some(body))
+                .await
+        }
+
+        async fn fetch(&self, person: &Person) -> (Status, String) {
+            self.send(Method::Get, "watch", person, None).await
+        }
+
+        async fn session(&self) -> Option<v0::WatchSession> {
+            fetch_watch_session(&self.voice.id).await.expect("a read")
+        }
+
+        /// The session as it is stored, byte for byte
+        async fn stored(&self) -> String {
+            let mut conn = redis_kiss::get_connection().await.expect("redis");
+            conn.get(format!("watch_session:{}", self.voice.id))
+                .await
+                .expect("a stored session")
+        }
+
+        /// Put a session in place of whatever is there, past the routes
+        async fn place(&self, host: &Person, media: v0::WatchMedia) -> v0::WatchSession {
+            delete_watch_session(&self.voice.id)
+                .await
+                .expect("a deletion");
+            create_watch_session(&self.voice.id, &host.user.id, media)
+                .await
+                .expect("an answer")
+                .expect("a session")
+        }
+
+        async fn hang_up(self) {
+            let people = [
+                self.manager.user.id.clone(),
+                self.host.user.id.clone(),
+                self.viewer.user.id.clone(),
+            ];
+            delete_channel_voice_state(&self.voice, &people)
+                .await
+                .expect("the end of the call");
+        }
+    }
+
+    /// What a client sends, with more in it than it should
+    fn film(server_id: &str) -> Value {
+        json!({
+            "provider": "sloga_tv",
+            "server_id": server_id,
+            "item_id": "0123456789abcdef0123456789abcdef",
+            "runtime_ms": 5400000,
+            "item_name": TITLE,
+            "server_url": format!("https://{}", ADDRESS)
+        })
+    }
+
+    fn film_media(server_id: &str) -> v0::WatchMedia {
+        serde_json::from_value(film(server_id)).expect("a Sloga TV item")
+    }
+
+    /// The same item as it is stored and sent
+    fn film_wire(server_id: &str) -> String {
+        format!(
+            concat!(
+                r#"{{"provider":"sloga_tv","server_id":"{}","#,
+                r#""item_id":"0123456789abcdef0123456789abcdef","runtime_ms":5400000,"#,
+                r#""item_name":"Update Sloga to watch this"}}"#
+            ),
+            server_id
+        )
+    }
+
+    fn clip() -> Value {
+        json!({ "provider": "youtube", "video_id": "dQw4w9WgXcQ" })
+    }
+
+    const JELLYFIN: &str = concat!(
+        r#"{"provider":"jellyfin","server_url":"https://home.example:8096","server_id":"s1","#,
+        r#""item_id":"i1","item_name":"A Film","item_kind":"Movie","runtime_ms":5400000}"#
+    );
+
+    /// A whole session with this item on the wire
+    fn session_wire(session: &v0::WatchSession, media: &str) -> String {
+        format!(
+            concat!(
+                r#"{{"id":"{}","channel_id":"{}","host_id":"{}","media":{},"playing":{},"#,
+                r#""position_ms":{},"position_at":{},"rate_permille":{},"seq":{},"started_at":{}}}"#
+            ),
+            session.id,
+            session.channel_id,
+            session.host_id,
+            media,
+            session.playing,
+            session.position_ms,
+            session.position_at,
+            session.rate_permille,
+            session.seq,
+            session.started_at
+        )
+    }
+
+    /// The session in a route's answer
+    fn answered(answer: &(Status, String)) -> v0::WatchSession {
+        assert_eq!(answer.0, Status::Ok, "{}", answer.1);
+        serde_json::from_str::<v0::WatchSessionResponse>(&answer.1)
+            .expect("a session")
+            .session
+    }
+
+    fn assert_refused(answer: &(Status, String), status: Status, error: &str) {
+        assert_eq!(answer.0, status, "{}", answer.1);
+        let body: Value = serde_json::from_str(&answer.1).expect("an error body");
+        assert_eq!(body["type"], error, "{}", answer.1);
+    }
+
+    fn assert_no_access(answer: &(Status, String)) {
+        assert_refused(answer, Status::Forbidden, "TvNoAccess");
+    }
+
+    /// A server of a new owner, shared with this person and accepted
+    async fn shared_with(db: &Database, viewer: &Person) -> TvServer {
+        let owner = person(db).await;
+        let server = stored_server(db, &owner.id, |_| {}).await;
+        share(db, &server.id, &viewer.user.id, TvShareState::Accepted).await;
+        server
+    }
+
+    /// Fails if: the title or the address a client sends along is stored,
+    /// answered or sent to the call; if either form differs from the one
+    /// written out here; or if a member of the call without access to the
+    /// server cannot read the party.
+    #[test]
+    fn a_tv_party_carries_ids_only() {
+        rt().block_on(async {
+            tv_on(|_| {}).await;
+            Box::pin(a_tv_party_carries_ids_only_case()).await
+        })
+    }
+
+    async fn a_tv_party_carries_ids_only_case() {
+        let mut call = call().await;
+        let first = shared_with(call.db(), &call.host).await;
+        let second = shared_with(call.db(), &call.host).await;
+
+        let answer = call.start(&call.host, film(&first.id)).await;
+        let session = answered(&answer);
+        let wire = session_wire(&session, &film_wire(&first.id));
+        assert_eq!(call.stored().await, wire);
+        assert!(
+            answer
+                .1
+                .starts_with(&format!(r#"{{"session":{},"server_now":"#, wire)),
+            "{}",
+            answer.1
+        );
+
+        let answer = call.swap(&call.host, film(&second.id)).await;
+        let session = answered(&answer);
+        let wire = session_wire(&session, &film_wire(&second.id));
+        assert_eq!(call.stored().await, wire);
+
+        let topic = format!("{}!", call.viewer.user.id);
+        let sent = call
+            .harness
+            .wait_for_event(&topic, |event| {
+                matches!(event, EventV1::WatchSessionUpdate { session: sent, .. }
+                    if sent.seq == session.seq)
+            })
+            .await;
+        assert_eq!(
+            serde_json::to_string(&sent).expect("json"),
+            format!(
+                r#"{{"type":"WatchSessionUpdate","channel_id":"{}","session":{}}}"#,
+                call.voice.id, wire
+            )
+        );
+
+        let read = call.fetch(&call.viewer).await;
+        assert_eq!(answered(&read), session);
+        for text in [&answer.1, &read.1, &wire] {
+            assert!(!text.contains(TITLE) && !text.contains(ADDRESS), "{}", text);
+        }
+
+        call.hang_up().await;
+    }
+
+    /// Fails if: a Jellyfin party is stored or sent in another form than the
+    /// one written out here, or asks for anything of Sloga TV, which is off.
+    #[test]
+    fn a_jellyfin_party_stays_as_it_was() {
+        rt().block_on(Box::pin(a_jellyfin_party_stays_as_it_was_case()))
+    }
+
+    async fn a_jellyfin_party_stays_as_it_was_case() {
+        let mut call = call().await;
+        assert!(!revolt_config::config().await.features.tv.active());
+        let media: Value = serde_json::from_str(JELLYFIN).expect("json");
+
+        let answer = call.start(&call.host, media.clone()).await;
+        let wire = session_wire(&answered(&answer), JELLYFIN);
+        assert_eq!(call.stored().await, wire);
+        assert!(
+            answer
+                .1
+                .starts_with(&format!(r#"{{"session":{},"server_now":"#, wire)),
+            "{}",
+            answer.1
+        );
+
+        answered(&call.heartbeat(&call.host).await);
+        answered(&call.swap(&call.manager, media).await);
+        answered(&call.hand_over(&call.host, &call.viewer).await);
+        let session = answered(&call.fetch(&call.host).await);
+        let wire = session_wire(&session, JELLYFIN);
+        assert_eq!(call.stored().await, wire);
+        assert_eq!(session.host_id, call.viewer.user.id);
+
+        let topic = format!("{}!", call.host.user.id);
+        let sent = call
+            .harness
+            .wait_for_event(&topic, |event| {
+                matches!(event, EventV1::WatchSessionUpdate { session: sent, .. }
+                    if sent.seq == session.seq)
+            })
+            .await;
+        assert_eq!(
+            serde_json::to_string(&sent).expect("json"),
+            format!(
+                r#"{{"type":"WatchSessionUpdate","channel_id":"{}","session":{}}}"#,
+                call.voice.id, wire
+            )
+        );
+
+        call.hang_up().await;
+    }
+
+    /// Fails if: someone who neither owns a server nor accepted a share of
+    /// it, or whose server is switched off, can start a party on it, or gets
+    /// another answer than for a server that does not exist.
+    #[test]
+    fn a_start_needs_access_to_the_server() {
+        rt().block_on(async {
+            tv_on(|_| {}).await;
+            Box::pin(a_start_needs_access_to_the_server_case()).await
+        })
+    }
+
+    async fn a_start_needs_access_to_the_server_case() {
+        let call = call().await;
+        let db = call.db();
+        let me = &call.host.user.id;
+
+        let missing = call.start(&call.host, film(&id())).await;
+        assert_no_access(&missing);
+
+        let stranger = person(db).await;
+        let foreign = stored_server(db, &stranger.id, |_| {}).await;
+
+        let invited = stored_server(db, &stranger.id, |_| {}).await;
+        share(db, &invited.id, me, TvShareState::Pending).await;
+
+        let removed = stored_server(db, &stranger.id, |_| {}).await;
+        share(db, &removed.id, me, TvShareState::Removed).await;
+
+        let blocked_me = shared_with(db, &call.host).await;
+        relate(db, &blocked_me.owner_id, me, RelationshipStatus::Blocked).await;
+
+        let blocked_by_me = shared_with(db, &call.host).await;
+        relate(db, me, &blocked_by_me.owner_id, RelationshipStatus::Blocked).await;
+
+        let unlinked = stored_server(db, me, |_| {}).await;
+        assert!(tv_unlink_server(db, &unlinked.id).await.expect("unlinked"));
+
+        let switched_off = stored_server(db, me, |server| {
+            server.state = TvServerState::Suspended;
+        })
+        .await;
+
+        let owner_suspended = shared_with(db, &call.host).await;
+        account(db, &owner_suspended.owner_id, true, None).await;
+
+        let ownerless = stored_server(db, &id(), |_| {}).await;
+        share(db, &ownerless.id, me, TvShareState::Accepted).await;
+
+        for (what, server) in [
+            ("somebody else's", &foreign),
+            ("an open invite", &invited),
+            ("a removed share", &removed),
+            ("blocked by the owner", &blocked_me),
+            ("the owner blocked", &blocked_by_me),
+            ("unlinked", &unlinked),
+            ("switched off", &switched_off),
+            ("the owner suspended", &owner_suspended),
+            ("no owner", &ownerless),
+        ]
+        .iter()
+        {
+            let answer = call.start(&call.host, film(&server.id)).await;
+            assert_eq!(answer, missing, "{}", what);
+        }
+        assert!(call.session().await.is_none());
+
+        // The same person may start with a server of their own and with one
+        // that is shared with them
+        let own = stored_server(db, me, |_| {}).await;
+        let shared = shared_with(db, &call.host).await;
+        for server in [&own, &shared] {
+            answered(&call.start(&call.host, film(&server.id)).await);
+            let ended = call.send(Method::Delete, "watch", &call.host, None).await;
+            assert_eq!(ended.0, Status::NoContent, "{}", ended.1);
+        }
+
+        call.hang_up().await;
+    }
+
+    /// Fails if: a running party can change to an item on a server that the
+    /// caller or the host has no access to, or a refused change is applied.
+    #[test]
+    fn a_change_of_item_needs_access_for_caller_and_host() {
+        rt().block_on(async {
+            tv_on(|_| {}).await;
+            Box::pin(a_change_of_item_needs_access_for_caller_and_host_case()).await
+        })
+    }
+
+    async fn a_change_of_item_needs_access_for_caller_and_host_case() {
+        let call = call().await;
+        let db = call.db();
+        answered(&call.start(&call.host, clip()).await);
+
+        let hosts = shared_with(db, &call.host).await;
+        let managers = shared_with(db, &call.manager).await;
+        let both = shared_with(db, &call.host).await;
+        share(db, &both.id, &call.manager.user.id, TvShareState::Accepted).await;
+
+        for (person, server) in [
+            // Not even the caller
+            (&call.host, &managers),
+            // The caller, but not the host
+            (&call.manager, &managers),
+            // The host, but not the caller
+            (&call.manager, &hosts),
+        ]
+        .iter()
+        {
+            assert_no_access(&call.swap(person, film(&server.id)).await);
+            let session = call.session().await.expect("the party goes on");
+            assert_eq!(serde_json::to_value(session.media).expect("json"), clip());
+        }
+
+        for (person, server) in [(&call.manager, &both), (&call.host, &hosts)].iter() {
+            let session = answered(&call.swap(person, film(&server.id)).await);
+            assert_eq!(
+                serde_json::to_string(&session.media).expect("json"),
+                film_wire(&server.id)
+            );
+            assert_eq!(session.host_id, call.host.user.id);
+        }
+
+        call.hang_up().await;
+    }
+
+    /// Fails if: a Sloga TV party can go to someone without access to its
+    /// server, or a refused handoff changes the host.
+    #[test]
+    fn a_new_host_needs_access() {
+        rt().block_on(async {
+            tv_on(|_| {}).await;
+            Box::pin(a_new_host_needs_access_case()).await
+        })
+    }
+
+    async fn a_new_host_needs_access_case() {
+        let call = call().await;
+        let db = call.db();
+        let server = shared_with(db, &call.host).await;
+        answered(&call.start(&call.host, film(&server.id)).await);
+
+        // By the host, and by a manager who takes over
+        assert_no_access(&call.hand_over(&call.host, &call.viewer).await);
+        assert_no_access(&call.hand_over(&call.manager, &call.manager).await);
+        share(db, &server.id, &call.viewer.user.id, TvShareState::Pending).await;
+        assert_no_access(&call.hand_over(&call.host, &call.viewer).await);
+        let session = call.session().await.expect("the party goes on");
+        assert_eq!(session.host_id, call.host.user.id);
+
+        db.accept_tv_share(&server.id, &call.viewer.user.id)
+            .await
+            .expect("an answer")
+            .expect("an accepted share");
+        for from in [&call.host, &call.viewer] {
+            let session = answered(&call.hand_over(from, &call.viewer).await);
+            assert_eq!(session.host_id, call.viewer.user.id);
+        }
+
+        // The party depends on its new host from here on
+        assert!(db
+            .end_tv_share(&server.id, &call.host.user.id)
+            .await
+            .expect("a removal"));
+        answered(&call.heartbeat(&call.viewer).await);
+        assert!(db
+            .end_tv_share(&server.id, &call.viewer.user.id)
+            .await
+            .expect("a removal"));
+        let answer = call.hand_over(&call.viewer, &call.viewer).await;
+        assert_refused(&answer, Status::NotFound, "NotFound");
+        assert!(call.session().await.is_none());
+
+        call.hang_up().await;
+    }
+
+    /// Fails if: a party goes on after its host lost access to the server,
+    /// whichever way, once the host writes or anyone in the call reads it; if
+    /// the call is not told; or if a `watching` flag stays.
+    #[test]
+    fn a_party_ends_when_its_host_loses_access() {
+        rt().block_on(async {
+            tv_on(|_| {}).await;
+            Box::pin(a_party_ends_when_its_host_loses_access_case()).await
+        })
+    }
+
+    async fn a_party_ends_when_its_host_loses_access_case() {
+        let mut call = call().await;
+        let topic = format!("{}!", call.viewer.user.id);
+
+        for loss in [
+            "share removed",
+            "blocked",
+            "switched off",
+            "unlinked",
+            "owner suspended",
+        ]
+        .iter()
+        {
+            for by_reading in [false, true].iter() {
+                let db = call.db();
+                let me = &call.host.user.id;
+                let server = shared_with(db, &call.host).await;
+                let session = call.place(&call.host, film_media(&server.id)).await;
+                update_voice_state(
+                    &call.voice,
+                    &call.viewer.user.id,
+                    &v0::PartialUserVoiceState {
+                        watching: Some(true),
+                        ..Default::default()
+                    },
+                )
+                .await
+                .expect("a flag");
+                answered(&call.heartbeat(&call.host).await);
+                answered(&call.fetch(&call.viewer).await);
+
+                match *loss {
+                    "share removed" => {
+                        assert!(db.end_tv_share(&server.id, me).await.expect("a removal"));
+                    }
+                    "blocked" => {
+                        relate(db, &server.owner_id, me, RelationshipStatus::Blocked).await;
+                    }
+                    "switched off" => {
+                        db.set_tv_server_state(
+                            &server.id,
+                            &[TvServerState::Active],
+                            TvServerState::Suspended,
+                        )
+                        .await
+                        .expect("an answer")
+                        .expect("a server");
+                    }
+                    "unlinked" => {
+                        assert!(tv_unlink_server(db, &server.id).await.expect("unlinked"));
+                    }
+                    "owner suspended" => account(db, &server.owner_id, true, None).await,
+                    other => panic!("{}", other),
+                }
+
+                let answer = if *by_reading {
+                    call.fetch(&call.viewer).await
+                } else {
+                    call.heartbeat(&call.host).await
+                };
+                assert_eq!(answer.0, Status::NotFound, "{}: {}", loss, answer.1);
+                assert!(call.session().await.is_none(), "{}", loss);
+                let flag = get_voice_state(&call.voice, &call.viewer.user.id)
+                    .await
+                    .expect("a read")
+                    .expect("a voice state");
+                assert!(!flag.watching, "{}", loss);
+                call.harness
+                    .wait_for_event(&topic, |event| {
+                        matches!(event, EventV1::WatchSessionEnd { id, .. } if *id == session.id)
+                    })
+                    .await;
+            }
+        }
+
+        // The host's own account is suspended, or gone altogether
+        let server = shared_with(call.db(), &call.host).await;
+        call.place(&call.host, film_media(&server.id)).await;
+        answered(&call.fetch(&call.viewer).await);
+        account(call.db(), &call.host.user.id, true, None).await;
+        let answer = call.fetch(&call.viewer).await;
+        assert_refused(&answer, Status::NotFound, "NotFound");
+        assert!(call.session().await.is_none());
+
+        let nobody = Person {
+            user: User {
+                id: id(),
+                ..Default::default()
+            },
+            token: String::new(),
+        };
+        call.place(&nobody, film_media(&server.id)).await;
+        let answer = call.fetch(&call.viewer).await;
+        assert_refused(&answer, Status::NotFound, "NotFound");
+        assert!(call.session().await.is_none());
+
+        call.hang_up().await;
+    }
+
+    /// Fails if: a party that changed after it was read is answered as over,
+    /// although it goes on; if its old host may still control it; or if one
+    /// that may not go on after the change either is let through.
+    ///
+    /// Each case hands a party that was read before the change to the check.
+    #[test]
+    fn a_change_during_the_check_is_looked_at() {
+        rt().block_on(async {
+            tv_on(|_| {}).await;
+            Box::pin(a_change_during_the_check_is_looked_at_case()).await
+        })
+    }
+
+    async fn a_change_during_the_check_is_looked_at_case() {
+        let call = call().await;
+        let db = call.db();
+        let none = PermissionValue::from(0_u64);
+        let lost = shared_with(db, &call.host).await;
+        share(db, &lost.id, &call.viewer.user.id, TvShareState::Accepted).await;
+
+        // Handed to someone with access
+        let read = call.place(&call.host, film_media(&lost.id)).await;
+        answered(&call.hand_over(&call.host, &call.viewer).await);
+        assert!(db
+            .end_tv_share(&lost.id, &call.host.user.id)
+            .await
+            .expect("a removal"));
+        let running = still_running(db, &call.voice, read.clone())
+            .await
+            .expect("the party goes on");
+        assert_eq!(running.host_id, call.viewer.user.id);
+        assert_eq!(call.session().await, Some(running));
+
+        let old_host =
+            still_controlled(db, &call.voice, &call.host.user, &none, read.clone()).await;
+        assert!(
+            matches!(&old_host, Err(error) if matches!(error.error_type, ErrorType::NotWatchHost)),
+            "{:?}",
+            old_host
+        );
+        still_controlled(db, &call.voice, &call.viewer.user, &none, read)
+            .await
+            .expect("the new host has control");
+
+        // Changed to another item
+        let read = call.place(&call.host, film_media(&lost.id)).await;
+        answered(&call.swap(&call.host, clip()).await);
+        let running = still_running(db, &call.voice, read)
+            .await
+            .expect("the party goes on");
+        assert_eq!(serde_json::to_value(running.media).expect("json"), clip());
+
+        // Replaced by one that may not go on either
+        let read = call.place(&call.host, film_media(&lost.id)).await;
+        call.place(&call.host, film_media(&lost.id)).await;
+        let over = still_running(db, &call.voice, read).await;
+        assert!(
+            matches!(&over, Err(error) if matches!(error.error_type, ErrorType::NotFound)),
+            "{:?}",
+            over
+        );
+        assert!(call.session().await.is_none());
+
+        call.hang_up().await;
+    }
+
+    /// Fails if: a viewer who loses access, or never had any, ends the party
+    /// of the others.
+    #[test]
+    fn a_viewer_without_access_ends_nothing() {
+        rt().block_on(async {
+            tv_on(|_| {}).await;
+            Box::pin(a_viewer_without_access_ends_nothing_case()).await
+        })
+    }
+
+    async fn a_viewer_without_access_ends_nothing_case() {
+        let call = call().await;
+        let db = call.db();
+        let server = shared_with(db, &call.host).await;
+        share(db, &server.id, &call.viewer.user.id, TvShareState::Removed).await;
+        answered(&call.start(&call.host, film(&server.id)).await);
+
+        for person in [&call.viewer, &call.manager] {
+            answered(&call.fetch(person).await);
+        }
+        // A manager without access may still pause
+        answered(&call.heartbeat(&call.manager).await);
+        answered(&call.heartbeat(&call.host).await);
+
+        call.hang_up().await;
+    }
+
+    /// Fails if: with Sloga TV off anyone can start such a party, change to
+    /// one or take one over, a running one goes on, or its host cannot change
+    /// to something else.
+    #[test]
+    fn with_the_switch_off_no_tv_party_runs() {
+        rt().block_on(async {
+            // Off is all that keeps people out here
+            revolt_config::overwrite_config(|settings| {
+                settings.features.tv.enabled = false;
+                settings.features.tv.allowed_users = vec!["*".to_string()];
+                settings.features.tv.code_key = "ab".repeat(32);
+            })
+            .await;
+            Box::pin(with_the_switch_off_no_tv_party_runs_case()).await
+        })
+    }
+
+    async fn with_the_switch_off_no_tv_party_runs_case() {
+        let call = call().await;
+        assert!(!revolt_config::config().await.features.tv.active());
+        let server = shared_with(call.db(), &call.host).await;
+        share(
+            call.db(),
+            &server.id,
+            &call.viewer.user.id,
+            TvShareState::Accepted,
+        )
+        .await;
+
+        let refused = call.start(&call.host, film(&server.id)).await;
+        assert_refused(&refused, Status::BadRequest, "FeatureDisabled");
+        assert!(call.session().await.is_none());
+
+        // Left over from before the switch went off
+        call.place(&call.host, film_media(&server.id)).await;
+        for refused in [
+            call.swap(&call.host, film(&server.id)).await,
+            call.hand_over(&call.host, &call.viewer).await,
+        ]
+        .iter()
+        {
+            assert_refused(refused, Status::BadRequest, "FeatureDisabled");
+        }
+        let session = answered(&call.swap(&call.host, clip()).await);
+        assert_eq!(serde_json::to_value(session.media).expect("json"), clip());
+
+        for by_reading in [false, true].iter() {
+            call.place(&call.host, film_media(&server.id)).await;
+            let answer = if *by_reading {
+                call.fetch(&call.viewer).await
+            } else {
+                call.heartbeat(&call.host).await
+            };
+            assert_refused(&answer, Status::NotFound, "NotFound");
+            assert!(call.session().await.is_none());
+        }
+
+        call.hang_up().await;
+    }
+
+    /// Fails if: someone who is not on the list of allowed people can start a
+    /// party or take one over, or the server of such a person can be used.
+    #[test]
+    fn a_tv_party_is_for_allowed_people() {
+        rt().block_on(Box::pin(a_tv_party_is_for_allowed_people_case()))
+    }
+
+    async fn a_tv_party_is_for_allowed_people_case() {
+        let (allowed_owner, host, viewer) = (id(), id(), id());
+        let allowed = vec![allowed_owner.clone(), host.clone()];
+        tv_on(|settings| settings.features.tv.allowed_users = allowed).await;
+
+        let harness = TestHarness::new().await;
+        let (_, manager_session, manager) = harness.new_user().await;
+        let mut members = vec![];
+        for id in [host, viewer].iter() {
+            let user = person_with(&harness.db, id.clone(), |_| {}).await;
+            let (_, session) = harness.account_from_user(id.clone()).await;
+            members.push(Person {
+                user,
+                token: session.token,
+            });
+        }
+        let viewer = members.pop().expect("a viewer");
+        let host = members.pop().expect("a host");
+        let manager = Person {
+            user: manager,
+            token: manager_session.token,
+        };
+        let call = call_of(harness, manager, host, viewer).await;
+        let db = call.db();
+
+        // The server of an owner who is not on the list
+        let closed = shared_with(db, &call.host).await;
+        assert_no_access(&call.start(&call.host, film(&closed.id)).await);
+
+        let owner = person_with(db, allowed_owner, |_| {}).await;
+        let server = stored_server(db, &owner.id, |_| {}).await;
+        for person in [&call.host, &call.viewer] {
+            share(db, &server.id, &person.user.id, TvShareState::Accepted).await;
+        }
+        let refused = call.start(&call.viewer, film(&server.id)).await;
+        assert_refused(&refused, Status::BadRequest, "FeatureDisabled");
+        answered(&call.start(&call.host, film(&server.id)).await);
+        assert_no_access(&call.hand_over(&call.host, &call.viewer).await);
+
+        call.hang_up().await;
+    }
+
+    /// Fails if: an item with a field out of bounds gets as far as the access
+    /// check, one just inside them does not, or the refusal says more than
+    /// the names of the fields.
+    #[test]
+    fn a_bad_item_is_refused_by_field() {
+        rt().block_on(async {
+            tv_on(|_| {}).await;
+            Box::pin(a_bad_item_is_refused_by_field_case()).await
+        })
+    }
+
+    async fn a_bad_item_is_refused_by_field_case() {
+        let call = call().await;
+        let item = |server_id: &str, item_id: &str, runtime_ms: u64| {
+            json!({
+                "provider": "sloga_tv",
+                "server_id": server_id,
+                "item_id": item_id,
+                "runtime_ms": runtime_ms
+            })
+        };
+        let long = "a".repeat(65);
+
+        for (media, fields) in [
+            (item("", "i1", 1), "server_id"),
+            (item(&long, "i1", 1), "server_id"),
+            (item("home.example", "i1", 1), "server_id"),
+            (item("s1", "", 1), "item_id"),
+            (item("s1", &long, 1), "item_id"),
+            (item("s1", "../i1", 1), "item_id"),
+            (item("s1", "i1", MAX_RUNTIME_MS + 1), "runtime_ms"),
+            (
+                item("s/1", "i/1", MAX_RUNTIME_MS + 1),
+                "server_id, item_id, runtime_ms",
+            ),
+        ]
+        .iter()
+        {
+            for answer in [
+                call.start(&call.host, media.clone()).await,
+                call.swap(&call.host, media.clone()).await,
+            ]
+            .iter()
+            {
+                assert_refused(answer, Status::BadRequest, "FailedValidation");
+                let body: Value = serde_json::from_str(&answer.1).expect("json");
+                assert_eq!(body["error"], *fields);
+            }
+        }
+
+        let edge = item(&long[..64], &long[..64], MAX_RUNTIME_MS);
+        assert_no_access(&call.start(&call.host, edge).await);
+
+        call.hang_up().await;
+    }
+
+    /// Fails if: a server that cannot be read counts as one without access,
+    /// so that the party ends or the caller is told so.
+    #[test]
+    fn a_failed_read_ends_no_party() {
+        rt().block_on(async {
+            tv_on(|_| {}).await;
+            Box::pin(a_failed_read_ends_no_party_case()).await
+        })
+    }
+
+    async fn a_failed_read_ends_no_party_case() {
+        use revolt_database::mongodb::bson::{doc, Document};
+
+        let call = call().await;
+        let server = shared_with(call.db(), &call.host).await;
+        answered(&call.start(&call.host, film(&server.id)).await);
+
+        // Only a stored document can be damaged
+        if let Database::MongoDb(mongo) = call.db() {
+            mongo
+                .col::<Document>("tv_servers")
+                .update_one(
+                    doc! { "_id": &server.id },
+                    doc! { "$set": { "state": "damaged" } },
+                )
+                .await
+                .expect("a damaged row");
+            for answer in [
+                call.heartbeat(&call.host).await,
+                call.fetch(&call.viewer).await,
+                call.swap(&call.host, film(&server.id)).await,
+            ]
+            .iter()
+            {
+                assert_eq!(answer.0, Status::InternalServerError, "{}", answer.1);
+            }
+        }
+        assert!(call.session().await.is_some());
+
+        call.hang_up().await;
     }
 }
