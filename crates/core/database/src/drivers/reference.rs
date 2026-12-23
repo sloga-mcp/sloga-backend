@@ -67,6 +67,8 @@ database_derived!(
         pub remote_control_audit: Arc<Mutex<HashMap<String, RemoteControlAuditEntry>>>,
         pub user_respect: Arc<Mutex<HashMap<String, Respect>>>,
         pub user_settings: Arc<Mutex<HashMap<String, UserSettings>>>,
+        /// Keyed by `_id` (the user id); its own lock, never held with another
+        pub notification_prefs: Arc<Mutex<HashMap<String, crate::NotificationPrefs>>>,
         pub users: Arc<Mutex<HashMap<String, User>>>,
         pub referrals: Arc<Mutex<HashMap<String, Referral>>>,
         pub referral_codes: Arc<Mutex<HashMap<String, ReferralCode>>>,

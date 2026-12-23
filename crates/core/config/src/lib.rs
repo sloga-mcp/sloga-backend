@@ -4145,6 +4145,18 @@ pub struct Features {
     #[serde(default = "default_push_session_scope")]
     pub push_session_scope: bool,
 
+    /// Push follows each user's synced notification setting: "All messages"
+    /// on a server or channel pushes every message, a mute or "none"
+    /// suppresses every push there, mentions included. OFF by default (the
+    /// embedded `Revolt.toml` and the serde default both say so): off, push
+    /// recipients are exactly what they were before the setting was read.
+    /// Turn it on with `REVOLT__FEATURES__PUSH_FOLLOWS_NOTIFY_SETTINGS=true`
+    /// or under `[features]` in `Revolt.overrides.toml`, then RESTART delta,
+    /// crond (both run the ack worker) and pushd (the @everyone and role
+    /// mention fan-out).
+    #[serde(default)]
+    pub push_follows_notify_settings: bool,
+
     /// Optional server id that every newly-onboarded user is automatically
     /// added to (a "Welcome" / landing-spot server). Empty/unset disables the
     /// behaviour. Existing users are unaffected (backfill separately).
@@ -5081,6 +5093,36 @@ mod call_ring_switch_tests {
             without_feature_key("push_session_scope")
                 .features
                 .push_session_scope
+        );
+    }
+
+    #[test]
+    fn push_follows_notify_settings_ships_off() {
+        assert!(
+            !settings(Config::builder().add_source(embedded()))
+                .features
+                .push_follows_notify_settings
+        );
+        assert!(
+            !without_feature_key("push_follows_notify_settings")
+                .features
+                .push_follows_notify_settings
+        );
+    }
+
+    #[test]
+    fn the_overrides_file_and_environment_turn_push_follows_notify_settings_on() {
+        let settings = settings(Config::builder().add_source(embedded()).add_source(
+            File::from_str(
+                "[features]\npush_follows_notify_settings = true\n",
+                FileFormat::Toml,
+            ),
+        ));
+        assert!(settings.features.push_follows_notify_settings);
+        assert!(
+            with_env("REVOLT__FEATURES__PUSH_FOLLOWS_NOTIFY_SETTINGS", "true")
+                .features
+                .push_follows_notify_settings
         );
     }
 

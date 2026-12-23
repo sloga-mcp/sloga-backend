@@ -121,6 +121,32 @@ pub(crate) fn e2ee_dm_marks_index() -> bson::Document {
     }
 }
 
+/// Collection of the server-side copies of each user's synced notification
+/// setting, one row per user keyed by the user id
+pub(crate) const NOTIFICATION_PREFS_COLLECTION: &str = "notification_prefs";
+
+/// The `notification_prefs` indexes: one multikey index per "all" list, so
+/// the push fan-out finds who wants every message from a server or channel
+/// (one `$or` branch each), as the "indexes" array of a `createIndexes`.
+///
+/// The one spec for this file and the notification-prefs migration block.
+pub(crate) fn notification_prefs_indexes() -> Vec<bson::Document> {
+    vec![
+        doc! {
+            "key": {
+                "all_servers": 1_i32
+            },
+            "name": "all_servers"
+        },
+        doc! {
+            "key": {
+                "all_channels": 1_i32
+            },
+            "name": "all_channels"
+        },
+    ]
+}
+
 /// Collection of WebAuthn passkeys, one row per credential
 pub(crate) const PASSKEYS_COLLECTION: &str = "passkeys";
 
@@ -325,6 +351,10 @@ pub async fn create_database(db: &MongoDb) {
     db.create_collection(E2EE_DM_MARKS_COLLECTION)
         .await
         .expect("Failed to create e2ee_dm_marks collection.");
+
+    db.create_collection(NOTIFICATION_PREFS_COLLECTION)
+        .await
+        .expect("Failed to create notification_prefs collection.");
 
     db.create_collection(PASSKEYS_COLLECTION)
         .await
@@ -1417,6 +1447,14 @@ pub async fn create_database(db: &MongoDb) {
     })
     .await
     .expect("Failed to create e2ee_dm_marks recipients index.");
+
+    // The same specs the notification-prefs migration block builds
+    db.run_command(doc! {
+        "createIndexes": NOTIFICATION_PREFS_COLLECTION,
+        "indexes": notification_prefs_indexes()
+    })
+    .await
+    .expect("Failed to create notification_prefs indexes.");
 
     // The same spec the passkeys migration block builds
     db.run_command(doc! {

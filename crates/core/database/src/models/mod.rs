@@ -44,6 +44,7 @@ mod protected_channels;
 mod protected_blobs;
 mod server_members;
 mod servers;
+mod notification_prefs;
 mod user_respect;
 mod user_settings;
 mod users;
@@ -108,6 +109,7 @@ pub use protected_channels::*;
 pub use protected_blobs::*;
 pub use server_members::*;
 pub use servers::*;
+pub use notification_prefs::*;
 pub use user_respect::*;
 pub use user_settings::*;
 pub use users::*;
@@ -177,6 +179,7 @@ pub trait AbstractDatabase:
     + protected_blobs::AbstractProtectedChannelBlobs
     + server_members::AbstractServerMembers
     + servers::AbstractServers
+    + notification_prefs::AbstractNotificationPrefs
     + user_respect::AbstractUserRespect
     + user_settings::AbstractUserSettings
     + users::AbstractUsers

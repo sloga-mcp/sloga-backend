@@ -234,6 +234,9 @@ impl AMQP {
         let recipients = (&recipients.into_iter().collect::<HashSet<String>>() - &online_ids)
             .into_iter()
             .collect::<Vec<String>>();
+        if recipients.is_empty() {
+            return Ok(());
+        }
 
         let payload = MessageSentPayload {
             notification: payload,

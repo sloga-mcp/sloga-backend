@@ -2011,11 +2011,20 @@ impl Message {
         // not just mentioned users.
         let is_thread = matches!(channel, Channel::Thread { .. });
 
+        // With push following the notification setting, every server text
+        // channel or thread message goes to the ack task, which adds the
+        // members who set "All messages" there (none named here).
+        let every_text_message = matches!(
+            channel,
+            Channel::TextChannel { .. } | Channel::Thread { .. }
+        ) && push_follows_notify_settings().await;
+
         // A silent message still takes this branch, marked `silenced`: the ack
         // task records its mentions and unreads (`send_without_notifications`
         // was told to leave that to us) and only skips the push.
         if is_dm_or_group
             || is_thread
+            || every_text_message
             || self.mentions.is_some()
             || self.contains_mass_push_mention()
         {
@@ -2060,7 +2069,8 @@ impl Message {
                 // mass mention — mass mentions have no explicit recipients but
                 // must still reach the ack worker, which fans them out to the
                 // server (mirrors the worker's own rejection predicate).
-                if !recipients.is_empty() || self.contains_mass_push_mention() {
+                if !recipients.is_empty() || self.contains_mass_push_mention() || every_text_message
+                {
                     tasks::ack::queue_message(
                         self.channel.to_string(),
                         AckEvent::ProcessMessage {
@@ -2772,6 +2782,24 @@ impl Message {
             FieldsMessage::Components => self.components = None,
         }
     }
+}
+
+#[cfg(test)]
+tokio::task_local! {
+    /// Stands in for `features.push_follows_notify_settings` inside a test's
+    /// `scope`, so both values of the switch can be sent through
+    pub(crate) static PUSH_FOLLOWS_NOTIFY_SETTINGS: bool;
+}
+
+/// Whether push follows each user's notification setting
+/// (`features.push_follows_notify_settings`)
+async fn push_follows_notify_settings() -> bool {
+    #[cfg(test)]
+    if let Ok(on) = PUSH_FOLLOWS_NOTIFY_SETTINGS.try_with(|on| *on) {
+        return on;
+    }
+
+    config().await.features.push_follows_notify_settings
 }
 
 /// Push recipients for a message in a thread: the thread's joined members and

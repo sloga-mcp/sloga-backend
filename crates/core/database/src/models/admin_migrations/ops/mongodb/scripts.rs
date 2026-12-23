@@ -26,7 +26,7 @@ struct MigrationInfo {
     revision: i32,
 }
 
-pub const LATEST_REVISION: i32 = 89; // MUST BE +1 to last migration
+pub const LATEST_REVISION: i32 = 90; // MUST BE +1 to last migration
 
 pub async fn migrate_database(db: &MongoDb) {
     let migrations = db.col::<Document>("migrations");
@@ -3455,8 +3455,126 @@ pub async fn run_migrations(db: &MongoDb, revision: i32) -> i32 {
             .expect("Failed to create the e2ee retention indexes.");
     }
 
+    // Push follows the notification setting. Its own top-level guard,
+    // numbered 89 (LATEST 90), after phase 4 slice 3's block 88. The number
+    // lives in this guard, LATEST_REVISION, the latest-revision pin and the
+    // literals in `notification_prefs_migration_tests`; renumbering is the
+    // steward's.
+    //
+    // This block creates the notification_prefs collection with its two
+    // indexes and builds a row from every stored `notifications` setting,
+    // nothing else. user_settings is only read.
+    if revision <= 89 {
+        info!("Running migration [revision 89 / 22-12-2026]: Create notification_prefs with its all_servers and all_channels indexes and build a row from every stored notifications setting");
+
+        // Every step is idempotent. A failed index or an unreadable
+        // user_settings cursor panics, so the revision is not advanced and
+        // the next boot re-runs the whole block. One row that fails to
+        // build or write is logged and skipped (the user's next settings
+        // write rebuilds it): a single bad setting must not stop delta from
+        // starting. A row is replaced, never merged, so a re-run writes the
+        // same rows. An earlier run may have created the collection, so
+        // only NamespaceExists is tolerated.
+        if let Err(error) = db
+            .db()
+            .create_collection(super::init::NOTIFICATION_PREFS_COLLECTION)
+            .await
+        {
+            // 48 = NamespaceExists.
+            let exists = matches!(
+                *error.kind,
+                crate::mongodb::error::ErrorKind::Command(ref command) if command.code == 48
+            );
+            if !exists {
+                panic!("Failed to create notification_prefs collection: {error}");
+            }
+        }
+
+        db.db()
+            .run_command(doc! {
+                "createIndexes": super::init::NOTIFICATION_PREFS_COLLECTION,
+                "indexes": super::init::notification_prefs_indexes()
+            })
+            .await
+            .expect("Failed to create notification_prefs indexes.");
+
+        let (written, skipped) = backfill_notification_prefs(db, crate::now_ms())
+            .await
+            .expect("Failed to read user_settings for notification_prefs.");
+        info!("notification_prefs: {written} rows written, {skipped} rows skipped");
+    }
+
     // Reminder to update LATEST_REVISION when adding new migrations.
     LATEST_REVISION.max(revision)
+}
+
+/// The row a stored `notifications` setting (`[timestamp, "<json>"]`)
+/// becomes: `None` when the value is not that shape, is not a JSON object,
+/// or holds nothing but defaults (no row is the same as all defaults)
+pub(crate) fn notification_prefs_row(
+    user_id: &str,
+    stored: &Bson,
+    now_ms: i64,
+) -> Option<crate::NotificationPrefs> {
+    let raw = stored.as_array()?.get(1)?.as_str()?;
+    crate::NotificationPrefs::from_settings_json(user_id, raw, now_ms)
+        .filter(|prefs| !prefs.is_default())
+}
+
+/// Build a notification_prefs row from every user_settings document that
+/// stores a `notifications` key (revision 89). Returns how many rows were
+/// written and how many failed to read or write (each logged and skipped).
+/// Only a failure to open the cursor is an error. Rows are replaced whole,
+/// so running it twice writes the same rows
+pub(crate) async fn backfill_notification_prefs(
+    db: &MongoDb,
+    now_ms: i64,
+) -> Result<(usize, usize), crate::mongodb::error::Error> {
+    let mut cursor = db
+        .col::<Document>("user_settings")
+        .find(doc! { "notifications": { "$exists": true } })
+        .projection(doc! { "notifications": 1_i32 })
+        .await?;
+
+    let prefs = db.col::<crate::NotificationPrefs>(super::init::NOTIFICATION_PREFS_COLLECTION);
+    let (mut written, mut skipped) = (0, 0);
+    while let Some(row) = cursor.next().await {
+        let row = match row {
+            Ok(row) => row,
+            Err(error) => {
+                warn!("notification_prefs backfill: unreadable user_settings row: {error}");
+                skipped += 1;
+                continue;
+            }
+        };
+        let Ok(user_id) = row.get_str("_id") else {
+            continue;
+        };
+        let Some(stored) = row.get("notifications") else {
+            continue;
+        };
+        let Some(built) = notification_prefs_row(user_id, stored, now_ms) else {
+            continue;
+        };
+
+        match prefs
+            .replace_one(doc! { "_id": user_id }, &built)
+            .with_options(
+                crate::mongodb::options::ReplaceOptions::builder()
+                    .upsert(true)
+                    .build(),
+            )
+            .await
+        {
+            Ok(_) => written += 1,
+            Err(error) => {
+                warn!("notification_prefs backfill: row for {user_id} not written: {error}");
+                skipped += 1;
+            }
+        }
+    }
+
+    Ok((written, skipped))
 }
 
 /// The payments + Cipher collections (revision 74). Created by both the
@@ -4703,8 +4821,8 @@ mod afk_backfill_tests {
     #[test]
     fn latest_revision_is_pinned() {
         assert_eq!(
-            LATEST_REVISION, 89,
-            "the AFK backfill is revision 72, the ViewAuditLog backfill 73, the payments collections 74, protected channels 75, the Prot collections 76, E2EE removal tombstones 77, protected channels S2 78, the Prot tanks (S5b) 79, protected channels S4 80, the Prot store (S6) 81, passkeys 82, protected channels S3 83, message_expiries 84, e2ee_dm_marks 85, guest accounts 86, phase 4 slice 2 chunked uploads 87, phase 4 slice 3 ack and retention 88"
+            LATEST_REVISION, 90,
+            "the AFK backfill is revision 72, the ViewAuditLog backfill 73, the payments collections 74, protected channels 75, the Prot collections 76, E2EE removal tombstones 77, protected channels S2 78, the Prot tanks (S5b) 79, protected channels S4 80, the Prot store (S6) 81, passkeys 82, protected channels S3 83, message_expiries 84, e2ee_dm_marks 85, guest accounts 86, phase 4 slice 2 chunked uploads 87, phase 4 slice 3 ack and retention 88, notification prefs 89"
         );
     }
 
@@ -4759,11 +4877,11 @@ mod afk_backfill_tests {
     /// revision 81 (the Prot store, S6), the passkeys block (82),
     /// protected channels S3 (83), message_expiries (84),
     /// e2ee_dm_marks (85), guest accounts (86) and phase 4 slice 2 chunked
-    /// uploads (87), and phase 4 slice 3 ack and retention (88) now is. The
-    /// 72 to 88 guards are pinned to exactly one block each, and the last
-    /// guard to `LATEST_REVISION - 1`.
+    /// uploads (87), phase 4 slice 3 ack and retention (88), and the
+    /// notification prefs (89) now is. The 72 to 89 guards are pinned to
+    /// exactly one block each, and the last guard to `LATEST_REVISION - 1`.
     #[test]
-    fn backfill_is_guarded_by_revision_72_and_revision_88_is_the_last_migration() {
+    fn backfill_is_guarded_by_revision_72_and_revision_89_is_the_last_migration() {
         let guards: Vec<i32> = shipping()
             .match_indices("if revision <= ")
             .map(|(at, needle)| {
@@ -4858,6 +4976,11 @@ mod afk_backfill_tests {
             guards.iter().filter(|guard| **guard == 88).count(),
             1,
             "exactly one `if revision <= 88` block"
+        );
+        assert_eq!(
+            guards.iter().filter(|guard| **guard == 89).count(),
+            1,
+            "exactly one `if revision <= 89` block"
         );
         assert_eq!(
             guards.iter().max(),
@@ -10940,6 +11063,222 @@ mod e2ee_dm_marks_migration_tests {
                 "a database at the latest revision runs nothing"
             );
             assert_eq!(flagged(&mongo).await, with_device);
+        }
+
+        db.drop_database().await;
+        guard.disarm();
+    }
+}
+
+/// The notification-prefs block (revision 89, LATEST 90). A renumber at land
+/// time changes the guard, the constant, the pin above and the `89` literals
+/// below.
+#[cfg(test)]
+mod notification_prefs_migration_tests {
+    use super::{backfill_notification_prefs, notification_prefs_row, LATEST_REVISION};
+    use crate::{
+        mongodb::bson::{doc, Bson, Document},
+        Database, NotifyLevel,
+    };
+
+    const SOURCE: &str = include_str!("scripts.rs");
+    const INIT: &str = include_str!("init.rs");
+    const OPEN: char = 0x7b_u8 as char;
+    const CLOSE: char = 0x7d_u8 as char;
+    const NOW: i64 = 1_766_000_000_000;
+
+    /// Everything above the first test module: the shipping source.
+    fn shipping(source: &'static str) -> &'static str {
+        let end = source.find("#[cfg(test)]").unwrap_or(source.len());
+        &source[..end]
+    }
+
+    /// Text from the brace at `open` through its matching close.
+    fn braced(text: &str, open: usize) -> &str {
+        let mut depth = 0i64;
+        for (i, ch) in text[open..].char_indices() {
+            if ch == OPEN {
+                depth += 1;
+            } else if ch == CLOSE {
+                depth -= 1;
+                if depth == 0 {
+                    return &text[open..=open + i];
+                }
+            }
+        }
+        panic!("unbalanced braces from byte {open}");
+    }
+
+    fn block() -> &'static str {
+        let needle = format!("if revision <= 89 {OPEN}");
+        let text = shipping(SOURCE);
+        assert_eq!(text.matches(&needle).count(), 1, "exactly one `{needle}`");
+        let at = text.find(&needle).expect("the guard");
+        braced(text, at + needle.len() - 1)
+    }
+
+    /// The block builds the collection and both indexes from the spec
+    /// init.rs uses, then runs the tested backfill. Controls: the index step
+    /// or the backfill removed from the block.
+    #[test]
+    fn the_notification_prefs_block_builds_the_shared_spec_then_backfills() {
+        assert_eq!(
+            LATEST_REVISION - 1,
+            89,
+            "the notification-prefs guard is the last"
+        );
+        let block = block();
+        let needles = [
+            ".create_collection(super::init::NOTIFICATION_PREFS_COLLECTION)",
+            "\"createIndexes\": super::init::NOTIFICATION_PREFS_COLLECTION",
+            "\"indexes\": super::init::notification_prefs_indexes()",
+            ".expect(\"Failed to create notification_prefs indexes.\")",
+            "backfill_notification_prefs(db, crate::now_ms())",
+        ];
+        let mut from = 0;
+        for needle in needles {
+            let at = block[from..].find(needle).unwrap_or_else(|| {
+                panic!("the notification-prefs block must contain, in order: {needle}")
+            });
+            from += at + needle.len();
+        }
+    }
+
+    /// Fresh databases skip the migrations, so init.rs builds the same
+    /// collection and indexes from the same spec.
+    #[test]
+    fn init_builds_the_notification_prefs_schema_from_the_shared_spec() {
+        let init = shipping(INIT);
+        for needle in [
+            "db.create_collection(NOTIFICATION_PREFS_COLLECTION)",
+            "\"createIndexes\": NOTIFICATION_PREFS_COLLECTION",
+            "\"indexes\": notification_prefs_indexes()",
+        ] {
+            assert!(init.contains(needle), "init.rs must contain {needle}");
+        }
+    }
+
+    fn stored(json: &str) -> Bson {
+        Bson::Array(vec![Bson::Int64(NOW), Bson::String(json.to_string())])
+    }
+
+    #[test]
+    fn a_row_is_built_only_from_a_stored_non_default_setting() {
+        let all = stored(r#"{"server":{"01MIGRATIONSERVER100000000":"all"}}"#);
+        let row = notification_prefs_row("U1", &all, NOW).expect("a row");
+        assert_eq!(
+            row.all_servers,
+            vec!["01MIGRATIONSERVER100000000".to_string()]
+        );
+
+        // Defaults, junk JSON and the wrong stored shape build nothing
+        assert!(notification_prefs_row("U1", &stored("{}"), NOW).is_none());
+        assert!(notification_prefs_row(
+            "U1",
+            &stored(r#"{"server":{},"channel":{},"server_mutes":{},"channel_mutes":{}}"#),
+            NOW
+        )
+        .is_none());
+        assert!(notification_prefs_row("U1", &stored("not json"), NOW).is_none());
+        assert!(notification_prefs_row("U1", &Bson::String("{}".to_string()), NOW).is_none());
+        assert!(notification_prefs_row(
+            "U1",
+            &Bson::Array(vec![Bson::Int64(NOW), Bson::Int32(1)]),
+            NOW
+        )
+        .is_none());
+    }
+
+    /// The backfill builds a row for each stored non-default setting and
+    /// nothing else, and a second run writes the same rows. Controls: the
+    /// `$exists` filter dropped (still no row for U-NONE: it has no key),
+    /// the default filter dropped (U-DEFAULT gets a row).
+    #[tokio::test]
+    async fn the_backfill_builds_rows_from_user_settings() {
+        let db = crate::DatabaseInfo::Test("migration_rev89_notify_prefs".to_string())
+            .connect()
+            .await
+            .expect("Database connection failed.");
+        db.drop_database().await;
+        let guard = crate::test_teardown::TestDatabaseGuard::arm(&db).await;
+
+        {
+            #[allow(irrefutable_let_patterns)]
+            let Database::MongoDb(mongo) = db.clone() else {
+                // The migration scripts are MongoDB-only.
+                db.drop_database().await;
+                guard.disarm();
+                return;
+            };
+
+            mongo
+                .col::<Document>("user_settings")
+                .insert_many(vec![
+                    doc! {
+                        "_id": "U-ALL",
+                        "notifications": [NOW, r#"{"server":{"01MIGRATIONSERVER100000000":"all"},"channel":{"01MIGRATIONCHANNEL10000000":"mention"}}"#],
+                        "theme": [NOW, "{}"],
+                    },
+                    doc! {
+                        "_id": "U-MUTED",
+                        "notifications": [NOW, r#"{"server_mutes":{"01MIGRATIONSERVER100000000":{}}}"#],
+                    },
+                    doc! { "_id": "U-DEFAULT", "notifications": [NOW, "{}"] },
+                    doc! { "_id": "U-JUNK", "notifications": [NOW, "{oops"] },
+                    doc! { "_id": "U-NONE", "theme": [NOW, "{}"] },
+                ])
+                .await
+                .expect("seed user_settings");
+
+            for _ in 0..2 {
+                let written = backfill_notification_prefs(&mongo, NOW)
+                    .await
+                    .expect("backfill");
+                assert_eq!(written, (2, 0), "U-ALL and U-MUTED only, nothing skipped");
+            }
+
+            let rows = db
+                .fetch_notification_prefs(&[
+                    "U-ALL".to_string(),
+                    "U-MUTED".to_string(),
+                    "U-DEFAULT".to_string(),
+                    "U-JUNK".to_string(),
+                    "U-NONE".to_string(),
+                ])
+                .await
+                .expect("fetch");
+            let mut ids: Vec<&str> = rows.iter().map(|row| row.id.as_str()).collect();
+            ids.sort_unstable();
+            assert_eq!(ids, ["U-ALL", "U-MUTED"]);
+
+            let all = rows.iter().find(|row| row.id == "U-ALL").expect("U-ALL");
+            assert_eq!(
+                all.all_servers,
+                vec!["01MIGRATIONSERVER100000000".to_string()]
+            );
+            assert_eq!(
+                all.channel.get("01MIGRATIONCHANNEL10000000"),
+                Some(&NotifyLevel::Mention)
+            );
+
+            let candidates = db
+                .fetch_notify_all_candidates(
+                    Some("01MIGRATIONSERVER100000000"),
+                    &["01MIGRATIONCHANNEL90000000".to_string()],
+                )
+                .await
+                .expect("candidates");
+            assert_eq!(candidates.len(), 1);
+            assert_eq!(candidates[0].id, "U-ALL");
+
+            assert_eq!(
+                mongo
+                    .col::<Document>("notification_prefs")
+                    .count_documents(doc! {})
+                    .await
+                    .expect("count"),
+                2
+            );
         }
 
         db.drop_database().await;
