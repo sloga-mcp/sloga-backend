@@ -557,6 +557,14 @@ impl<'a> RatelimitResolver<Request<'a>> for DeltaRatelimits {
                 // stay on "any". The admin routes sit under /admin and the
                 // wallet under /payments, so neither reaches this arm.
                 ("prot", _, method) if method != Method::Get => ("prot_write", None),
+                // Sloga TV. Pairing gets the tight one: starting, polling and
+                // deciding a pairing all count together. A TV and a home
+                // server carry no session, so both are keyed by address, and
+                // a household's devices share what they poll with.
+                ("tv", Some("pair"), _) => ("tv_pair", None),
+                ("tv", Some("device"), _) => ("tv_device", None),
+                ("tv", Some("home"), _) => ("tv_home", None),
+                ("tv", _, _) => ("tv", None),
                 _ => ("any", None),
             }
         } else {
@@ -774,6 +782,12 @@ impl<'a> RatelimitResolver<Request<'a>> for DeltaRatelimits {
             // Take It Down reviewers: the queue, a request's detail and an
             // action or two per request
             "admin_takedown" => 30,
+            // Sloga TV: the app; pairing; TVs; home servers. The counters in
+            // `util/tv.rs` are what bound guessing a code
+            "tv" => 20,
+            "tv_pair" => 10,
+            "tv_device" => 30,
+            "tv_home" => 30,
             _ => 20,
         }
     }
@@ -2755,5 +2769,103 @@ mod tests {
             client.post("/auth/passkey/login/start").dispatch().status(),
             Status::Ok
         );
+    }
+
+    #[rocket::post("/pair")]
+    fn tv_pair() {}
+
+    #[rocket::post("/pair/approve")]
+    fn tv_pair_approve() {}
+
+    #[rocket::get("/device/servers")]
+    fn tv_device_servers() {}
+
+    #[rocket::post("/home/checkin")]
+    fn tv_home_checkin() {}
+
+    #[rocket::delete("/devices/<_id>")]
+    fn tv_remove_device(_id: &str) {}
+
+    /// Fails if: a TV arm is dropped or falls behind the general one, a limit
+    /// changes, starting and deciding a pairing count apart, or an arm matches
+    /// a prefix instead of the whole segment.
+    #[test]
+    fn tv_routes_have_their_own_buckets() {
+        use revolt_ratelimits::ratelimiter::RatelimitResolver;
+
+        let rocket = rocket::build()
+            .manage(RatelimitStorage::new(DeltaRatelimits))
+            .attach(RatelimitFairing)
+            .mount("/", revolt_ratelimits::rocket::routes())
+            .mount(
+                "/tv",
+                rocket::routes![
+                    tv_pair,
+                    tv_pair_approve,
+                    tv_device_servers,
+                    tv_home_checkin,
+                    tv_remove_device
+                ],
+            );
+        let client = Client::untracked(rocket).expect("rocket builds without a database");
+
+        // The resolver, including the versioned prefix
+        for (method, path, expected) in [
+            ("GET", "/tv", "tv"),
+            ("GET", "/tv/servers/01ABC", "tv"),
+            ("POST", "/tv/servers/01ABC/sign_in", "tv"),
+            // A whole segment is matched, not a prefix
+            ("DELETE", "/tv/devices/01ABC", "tv"),
+            ("POST", "/tv/pair", "tv_pair"),
+            ("POST", "/tv/pair/01ABC/poll", "tv_pair"),
+            ("POST", "/tv/pair/approve", "tv_pair"),
+            ("DELETE", "/tv/device", "tv_device"),
+            ("GET", "/tv/device/servers", "tv_device"),
+            ("DELETE", "/tv/home", "tv_home"),
+            ("POST", "/tv/home/checkin", "tv_home"),
+        ] {
+            for prefix in ["", "/0.8"] {
+                let path = format!("{prefix}{path}");
+                let request = match method {
+                    "POST" => client.post(path.as_str()),
+                    "DELETE" => client.delete(path.as_str()),
+                    _ => client.get(path.as_str()),
+                };
+                assert_eq!(
+                    DeltaRatelimits.resolve_bucket(&*request),
+                    (expected, None),
+                    "{method} {path}"
+                );
+            }
+        }
+        for (bucket, limit) in [
+            ("tv", 20),
+            ("tv_pair", 10),
+            ("tv_device", 30),
+            ("tv_home", 30),
+        ] {
+            assert_eq!(DeltaRatelimits.resolve_bucket_limit(bucket), limit, "{bucket}");
+        }
+
+        // Through the fairing: four counters, and one for all of pairing
+        let pair = client.post("/tv/pair").dispatch();
+        assert_eq!(pair.status(), Status::Ok);
+        assert_eq!(limit(&pair), 10);
+        let approve = client.post("/tv/pair/approve").dispatch();
+        assert_eq!(bucket(&approve), bucket(&pair));
+        assert_eq!(
+            approve.headers().get_one("X-RateLimit-Remaining"),
+            Some("8")
+        );
+        let device = client.get("/tv/device/servers").dispatch();
+        assert_eq!(limit(&device), 30);
+        let home = client.post("/tv/home/checkin").dispatch();
+        assert_eq!(limit(&home), 30);
+        let app = client.delete("/tv/devices/01ABC").dispatch();
+        assert_eq!(limit(&app), 20);
+        let mut buckets = vec![bucket(&pair), bucket(&device), bucket(&home), bucket(&app)];
+        buckets.sort();
+        buckets.dedup();
+        assert_eq!(buckets.len(), 4);
     }
 }

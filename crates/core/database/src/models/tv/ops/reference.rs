@@ -4,8 +4,9 @@ use revolt_result::Result;
 
 use crate::{
     now_ms, ReferenceDb, TvCertState, TvCertificate, TvCertificateRequest, TvCheckInRecord,
-    TvDevice, TvLibrary, TvNotice, TvPairing, TvPairingKind, TvPairingState, TvProbe, TvRequest,
-    TvRequestOutcome, TvServer, TvServerState, TvSessionInfo, TvShare, TvShareKey, TvShareState,
+    TvDevice, TvLibrary, TvNotice, TvNoticeKind, TvPairing, TvPairingKind, TvPairingState, TvProbe,
+    TvRequest, TvRequestOutcome, TvServer, TvServerState, TvSessionInfo, TvShare, TvShareKey,
+    TvShareState, TV_ORDER_SPACING_MS,
 };
 
 use super::{AbstractTv, CHECK_SPACING_MS};
@@ -51,6 +52,15 @@ fn device_order(device: &TvDevice) -> (i64, String) {
 /// Nobody holds the claim, or it is stale
 fn claimable(claimed_at: Option<i64>, stale_before: i64) -> bool {
     claimed_at.map_or(true, |at| at < stale_before)
+}
+
+/// Store a notice in place of the one of its kind, unless that one is newer
+fn add_notice(server: &mut TvServer, notice: &TvNotice) {
+    let newer = |row: &TvNotice| row.kind == notice.kind && row.at > notice.at;
+    if !server.notices.iter().any(newer) {
+        server.notices.retain(|row| row.kind != notice.kind);
+        server.notices.push(notice.clone());
+    }
 }
 
 // Each collection has its own lock and every operation takes one, except
@@ -178,8 +188,16 @@ impl AbstractTv for ReferenceDb {
         server.last_seen = Some(record.now);
         server.version = record.version.clone();
         server.port = record.port;
-        if let Some(ip) = &record.observed_ip {
-            server.desired_ip = Some(ip.clone());
+        let linked = server.state != TvServerState::Deleting;
+        if let Some(ip) = record.observed_ip.as_ref().filter(|_| linked) {
+            let stored = server.desired_ip.replace(ip.clone());
+            if stored.is_some_and(|stored| stored != *ip) {
+                let notice = TvNotice {
+                    kind: TvNoticeKind::NetworkChanged,
+                    at: record.now,
+                };
+                add_notice(server, &notice);
+            }
         }
         server.problem = record.problem;
         if record.applied_version > server.desired_version {
@@ -257,7 +275,10 @@ impl AbstractTv for ReferenceDb {
     async fn set_tv_probe(&self, id: &str, claimed_at: i64, probe: &TvProbe) -> Result<bool> {
         let mut servers = self.tv_servers.lock().await;
         Ok(match servers.get_mut(id) {
-            Some(server) if server.dns_claimed_at == Some(claimed_at) => {
+            Some(server)
+                if server.dns_claimed_at == Some(claimed_at)
+                    && server.state != TvServerState::Deleting =>
+            {
                 server.probe = Some(probe.clone());
                 true
             }
@@ -278,11 +299,7 @@ impl AbstractTv for ReferenceDb {
 
     async fn put_tv_notice(&self, id: &str, notice: &TvNotice) -> Result<()> {
         if let Some(server) = self.tv_servers.lock().await.get_mut(id) {
-            let newer = |row: &TvNotice| row.kind == notice.kind && row.at > notice.at;
-            if !server.notices.iter().any(newer) {
-                server.notices.retain(|row| row.kind != notice.kind);
-                server.notices.push(notice.clone());
-            }
+            add_notice(server, notice);
         }
         Ok(())
     }
@@ -564,7 +581,7 @@ impl AbstractTv for ReferenceDb {
         &self,
         code_hash: &str,
         now: i64,
-        approved_by: Option<&str>,
+        approved_by: Option<(&str, &str)>,
         name: Option<&str>,
     ) -> Result<Option<TvPairing>> {
         let mut pairings = self.tv_pairings.lock().await;
@@ -580,7 +597,9 @@ impl AbstractTv for ReferenceDb {
         } else {
             TvPairingState::Denied
         };
+        let (approved_by, approved_session) = approved_by.unzip();
         row.approved_by = approved_by.map(str::to_string);
+        row.approved_session = approved_session.map(str::to_string);
         row.name = name.map(str::to_string);
         row.code_hash = format!("used:{}", row.id);
         Ok(Some(row.clone()))
@@ -710,7 +729,10 @@ impl AbstractTv for ReferenceDb {
                 let request = request.clone();
                 row.state = request.state;
                 row.csr = request.csr;
+                let mut current = row.next_attempt_at;
                 if row.key_fingerprint != request.key_fingerprint {
+                    current =
+                        current.min(request.next_attempt_at.saturating_add(TV_ORDER_SPACING_MS));
                     row.chain_pem = None;
                     row.serial = None;
                     row.not_after = None;
@@ -722,7 +744,7 @@ impl AbstractTv for ReferenceDb {
                 row.pending_key = request.pending_key;
                 row.pending_fingerprint = request.pending_fingerprint;
                 row.attempts = request.attempts;
-                row.next_attempt_at = request.next_attempt_at;
+                row.next_attempt_at = request.next_attempt_at.max(current);
                 true
             }
             _ => false,

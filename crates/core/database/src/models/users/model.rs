@@ -1159,6 +1159,9 @@ impl User {
                 )
                 .await?;
 
+                crate::tv_cascade("a block", crate::tv_on_block(db, &self.id, &target.id))
+                    .await
+                    .ok();
                 db.delete_respect_between(&self.id, &target.id).await
             }
             RelationshipStatus::None
@@ -1173,6 +1176,10 @@ impl User {
                     None,
                 )
                 .await?;
+
+                crate::tv_cascade("a block", crate::tv_on_block(db, &self.id, &target.id))
+                    .await
+                    .ok();
 
                 // A block is hostile: neither party's respect stays on the
                 // other's wall. (A plain unfriend keeps entries — friendly
@@ -1911,6 +1918,10 @@ impl User {
         // (best-effort) and delete here or they outlive the account and the
         // live poller keeps touching a deleted user.
         crate::StreamConnection::delete_all_for_user(db, &self.id, true).await?;
+
+        // Sloga TV: servers unlinked, shares ended, devices signed out. An
+        // error ends the deletion here, so that the next run does the rest.
+        crate::tv_cascade("a deletion", crate::tv_on_user_deleted(db, &self.id)).await?;
 
         self.mark_deleted(db).await?;
 

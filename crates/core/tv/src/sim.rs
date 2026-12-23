@@ -656,7 +656,7 @@ impl SimHome {
     }
 
     /// TLS settings with a certificate the server signed itself
-    fn tls(&self) -> ServerConfig {
+    pub(crate) fn tls(&self) -> ServerConfig {
         let host = self.host.as_deref().unwrap_or("localhost");
         let certificate = params(&[host]).self_signed(&self.rcgen_key()).unwrap();
         ServerConfig::builder_with_provider(Arc::new(ring::default_provider()))

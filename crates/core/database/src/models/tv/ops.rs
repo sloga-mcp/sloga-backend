@@ -77,6 +77,9 @@ pub trait AbstractTv: Sync + Send {
     /// `desired_version` then moves past it, so that the next answer is newer
     /// than what the server has. `check_now` brings the next outside check
     /// forward, to no sooner than 30 seconds after the last one.
+    ///
+    /// An address other than the stored one also leaves a `NetworkChanged`
+    /// notice. An unlinked server gets neither address nor notice.
     async fn record_tv_checkin(
         &self,
         id: &str,
@@ -111,7 +114,8 @@ pub trait AbstractTv: Sync + Send {
     /// Let go of a claim made at `claimed_at`; a later claim is left alone
     async fn release_tv_dns(&self, id: &str, claimed_at: i64) -> Result<()>;
 
-    /// True if written; false when the claim made at `claimed_at` is gone
+    /// True if written; false when the claim made at `claimed_at` is gone or
+    /// the server was unlinked
     async fn set_tv_probe(&self, id: &str, claimed_at: i64, probe: &TvProbe) -> Result<bool>;
 
     /// `None` clears the address. True if written; false when the claim made
@@ -229,14 +233,15 @@ pub trait AbstractTv: Sync + Send {
 
     async fn fetch_tv_pairing(&self, id: &str, now: i64) -> Result<Option<TvPairing>>;
 
-    /// Approve a waiting pairing for a user, or deny it with `approved_by:
+    /// Approve a waiting pairing for a user, given by the id of the user and
+    /// of the session they approve it with, or deny it with `approved_by:
     /// None`. The code stops working either way. `name` is stored as given.
     /// Returns the updated row; of several decisions only one gets it.
     async fn decide_tv_pairing(
         &self,
         code_hash: &str,
         now: i64,
-        approved_by: Option<&str>,
+        approved_by: Option<(&str, &str)>,
         name: Option<&str>,
     ) -> Result<Option<TvPairing>>;
 
@@ -289,6 +294,11 @@ pub trait AbstractTv: Sync + Send {
     /// `expected_fingerprint`. A claim and the counted issue are left alone,
     /// and so is the certificate, unless the request is for another key: then
     /// it is removed. True if written.
+    ///
+    /// `next_attempt_at` is not brought forward by a request for the same key.
+    /// For another key the row's own value holds too, for at most
+    /// `TV_ORDER_SPACING_MS` after the one in the request: however often the key
+    /// changes, two orders stay that far apart.
     async fn request_tv_certificate(
         &self,
         server_id: &str,
@@ -338,7 +348,7 @@ mod tests {
         TvDevice, TvDeviceKind, TvHomeProblem, TvLibrary, TvLibraryKind, TvNotice, TvNoticeKind,
         TvPairing, TvPairingKind, TvPairingState, TvProbe, TvRequest, TvRequestKind,
         TvRequestOutcome, TvServer, TvServerState, TvSessionInfo, TvShare, TvShareKey,
-        TvShareState,
+        TvShareState, TV_ORDER_SPACING_MS,
     };
 
     /// Install the real indexes on MongoDB. The reference driver has its
@@ -447,6 +457,7 @@ mod tests {
             public_key: None,
             name: None,
             approved_by: None,
+            approved_session: None,
             created_at: NOW,
             expires_at: NOW + 600_000,
         }
@@ -763,6 +774,52 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn an_address_is_recorded_until_the_unlink() {
+        database_test!(|db| async move {
+            db.insert_tv_server(&server(1, "alice")).await.unwrap();
+            let from = |now, applied_version, ip: Option<&str>| TvCheckInRecord {
+                observed_ip: ip.map(str::to_string),
+                ..check_in(now, applied_version)
+            };
+            let changed = |at| TvNotice {
+                kind: TvNoticeKind::NetworkChanged,
+                at,
+            };
+
+            // The first address is no change, nor is the same one or none
+            for (now, ip, stored, notices) in [
+                (50, Some("203.0.113.7"), "203.0.113.7", vec![]),
+                (51, Some("203.0.113.7"), "203.0.113.7", vec![]),
+                (52, None, "203.0.113.7", vec![]),
+                (53, Some("203.0.113.8"), "203.0.113.8", vec![changed(53)]),
+                (54, Some("203.0.113.8"), "203.0.113.8", vec![changed(53)]),
+                (55, Some("203.0.113.9"), "203.0.113.9", vec![changed(55)]),
+            ] {
+                let row = db.record_tv_checkin("server-1", &from(now, 4, ip)).await;
+                let row = row.unwrap().unwrap();
+                assert_eq!(row.desired_ip.as_deref(), Some(stored));
+                assert_eq!(row.notices, notices);
+            }
+
+            // Unlinked while a check-in is on its way. The rest of it counts.
+            let read = db.fetch_tv_server("server-1").await.unwrap();
+            assert!(db.unlink_tv_server("server-1").await.unwrap());
+            let mut expected = db.fetch_tv_server("server-1").await.unwrap();
+            assert!(expected.desired_version > read.desired_version);
+            for now in [60, 61] {
+                let record = from(now, expected.desired_version, Some("203.0.113.10"));
+                let row = db.record_tv_checkin("server-1", &record).await;
+                expected.last_seen = Some(now);
+                expected.acked_version = expected.desired_version;
+                assert_eq!(row.unwrap(), Some(expected.clone()));
+                assert_eq!(db.fetch_tv_server("server-1").await.unwrap(), expected);
+            }
+            assert_eq!(expected.desired_ip, None);
+            assert_eq!(expected.notices, [changed(55)]);
+        });
+    }
+
+    #[tokio::test]
     async fn the_acknowledged_version_only_rises_up_to_the_desired_one() {
         database_test!(|db| async move {
             db.insert_tv_server(&server(1, "alice")).await.unwrap();
@@ -990,6 +1047,32 @@ mod tests {
             assert_eq!(db.fetch_tv_server("server-1").await.unwrap(), expected);
             // Free again, however old the limit
             assert!(db.claim_tv_dns("server-1", 500, 0).await.unwrap());
+        });
+    }
+
+    #[tokio::test]
+    async fn an_unlinked_server_gets_no_check_result() {
+        database_test!(|db| async move {
+            db.insert_tv_server(&server(1, "alice")).await.unwrap();
+            assert!(db.claim_tv_dns("server-1", 100, 0).await.unwrap());
+            let ip = Some("203.0.113.7");
+            assert!(db.set_tv_applied_ip("server-1", 100, ip).await.unwrap());
+            let probe = TvProbe {
+                ip: "203.0.113.7".to_string(),
+                port: 443,
+                ok: true,
+                checked_at: 100,
+                failures: 0,
+                next_at: 200,
+            };
+            assert!(db.set_tv_probe("server-1", 100, &probe).await.unwrap());
+
+            // The claim is still held, and its address still has to go
+            assert!(db.unlink_tv_server("server-1").await.unwrap());
+            assert!(!db.set_tv_probe("server-1", 100, &probe).await.unwrap());
+            let row = db.fetch_tv_server("server-1").await.unwrap();
+            assert_eq!((row.probe, row.dns_claimed_at), (None, Some(100)));
+            assert!(db.set_tv_applied_ip("server-1", 100, None).await.unwrap());
         });
     }
 
@@ -1611,7 +1694,7 @@ mod tests {
             db.insert_tv_pairing(&pairing(3, TvPairingKind::Server))
                 .await
                 .unwrap();
-            db.decide_tv_pairing("code-2", NOW, Some("alice"), None)
+            db.decide_tv_pairing("code-2", NOW, Some(("alice", "session")), None)
                 .await
                 .unwrap();
 
@@ -1628,7 +1711,7 @@ mod tests {
             }
 
             let row = db
-                .decide_tv_pairing("code-1", end, Some("alice"), None)
+                .decide_tv_pairing("code-1", end, Some(("alice", "session")), None)
                 .await;
             assert_eq!(row.unwrap(), None);
             let row = db.claim_tv_pairing("pairing-2", "poll-2", end).await;
@@ -1644,10 +1727,11 @@ mod tests {
             let mut approved = pairing(1, TvPairingKind::Server);
             db.insert_tv_pairing(&approved).await.unwrap();
             let row = db
-                .decide_tv_pairing("code-1", NOW, Some("alice"), Some("$home"))
+                .decide_tv_pairing("code-1", NOW, Some(("alice", "$session")), Some("$home"))
                 .await;
             approved.state = TvPairingState::Approved;
             approved.approved_by = Some("alice".to_string());
+            approved.approved_session = Some("$session".to_string());
             approved.name = Some("$home".to_string());
             approved.code_hash = "used:pairing-1".to_string();
             assert_eq!(row.unwrap(), Some(approved.clone()));
@@ -1658,16 +1742,21 @@ mod tests {
             for code in ["code-1", "used:pairing-1"] {
                 let row = db.fetch_tv_pairing_by_code(code, NOW).await.unwrap();
                 assert_eq!(row, None);
-                let row = db.decide_tv_pairing(code, NOW, Some("mallory"), None).await;
+                let mallory = Some(("mallory", "session"));
+                let row = db.decide_tv_pairing(code, NOW, mallory, None).await;
                 assert_eq!(row.unwrap(), None);
             }
 
             let mut denied = pairing(2, TvPairingKind::Tv);
             denied.name = Some("Old name".to_string());
+            denied.approved_by = Some("alice".to_string());
+            denied.approved_session = Some("session".to_string());
             db.insert_tv_pairing(&denied).await.unwrap();
             let row = db.decide_tv_pairing("code-2", NOW, None, None).await;
             denied.state = TvPairingState::Denied;
             denied.name = None;
+            denied.approved_by = None;
+            denied.approved_session = None;
             denied.code_hash = "used:pairing-2".to_string();
             assert_eq!(row.unwrap(), Some(denied));
 
@@ -1676,7 +1765,7 @@ mod tests {
                 .unwrap();
             let users: Vec<_> = (0..8).map(|n| format!("user-{n}")).collect();
             let rows = join_all(users.iter().enumerate().map(|(n, user)| {
-                let user = (n % 2 == 0).then_some(user.as_str());
+                let user = (n % 2 == 0).then_some((user.as_str(), user.as_str()));
                 db.decide_tv_pairing("code-3", NOW, user, None)
             }))
             .await;
@@ -1698,7 +1787,7 @@ mod tests {
             db.decide_tv_pairing("code-2", NOW, None, None)
                 .await
                 .unwrap();
-            db.decide_tv_pairing("code-3", NOW, Some("alice"), None)
+            db.decide_tv_pairing("code-3", NOW, Some(("alice", "session")), None)
                 .await
                 .unwrap();
 
@@ -1718,6 +1807,7 @@ mod tests {
             let won: Vec<_> = claims.into_iter().filter_map(|row| row.unwrap()).collect();
             assert_eq!(won.len(), 1);
             assert_eq!(won[0].approved_by.as_deref(), Some("alice"));
+            assert_eq!(won[0].approved_session.as_deref(), Some("session"));
             assert_eq!(db.fetch_tv_pairing("pairing-3", NOW).await.unwrap(), None);
         });
     }
@@ -1731,7 +1821,7 @@ mod tests {
                     .unwrap();
             }
             for (code, user) in [("code-1", "alice"), ("code-2", "bob")] {
-                db.decide_tv_pairing(code, NOW, Some(user), None)
+                db.decide_tv_pairing(code, NOW, Some((user, "session")), None)
                     .await
                     .unwrap();
             }
@@ -2023,7 +2113,8 @@ mod tests {
             row.csr = "$csr".to_string();
             row.pending_csr = None;
             row.attempts = 0;
-            row.next_attempt_at = 700;
+            // The next order does not come any sooner
+            assert_eq!(row.next_attempt_at, 2_000);
             let stored = db.fetch_tv_certificate("server-1").await.unwrap();
             assert!(stored == Some(row.clone()));
             assert!(!db.claim_tv_certificate("server-1", 101, 50).await.unwrap());
@@ -2087,7 +2178,7 @@ mod tests {
             let mut expected = TvCertificate {
                 csr: "new csr".to_string(),
                 key_fingerprint: "new print".to_string(),
-                next_attempt_at: 700,
+                next_attempt_at: 2_000,
                 counted_at: Some(1_000),
                 claimed_at: Some(100),
                 ..certificate(1)
@@ -2103,6 +2194,47 @@ mod tests {
             expected.claimed_at = None;
             let stored = db.fetch_tv_certificate("server-1").await.unwrap();
             assert_eq!(stored, Some(expected));
+        });
+    }
+
+    #[tokio::test]
+    async fn a_new_key_does_not_bring_the_next_order_too_close() {
+        database_test!(|db| async move {
+            const SPACING: i64 = TV_ORDER_SPACING_MS;
+            // The time in the row, the time asked for, and what comes of them
+            // for the same key and for another one
+            for (n, stored, asked, same, other) in [
+                (1, 5, 700, 700, 700),
+                (2, 700 + SPACING - 1, 700, 699 + SPACING, 699 + SPACING),
+                (3, 700 + SPACING, 700, 700 + SPACING, 700 + SPACING),
+                (
+                    4,
+                    700 + 72 * SPACING,
+                    700,
+                    700 + 72 * SPACING,
+                    700 + SPACING,
+                ),
+            ] {
+                let id = format!("server-{n}");
+                let row = TvCertificate {
+                    next_attempt_at: stored,
+                    ..certificate(n)
+                };
+                assert!(db.insert_tv_certificate(&row).await.unwrap());
+                let print = row.key_fingerprint.as_str();
+                for (new, expected) in [(print, same), ("another", other)] {
+                    let request = TvCertificateRequest {
+                        next_attempt_at: asked,
+                        ..certificate_request("csr", new)
+                    };
+                    assert!(db
+                        .request_tv_certificate(&id, print, &request)
+                        .await
+                        .unwrap());
+                    let row = db.fetch_tv_certificate(&id).await.unwrap().unwrap();
+                    assert_eq!(row.next_attempt_at, expected, "{n} {new}");
+                }
+            }
         });
     }
 
@@ -2358,6 +2490,7 @@ mod tests {
             let ttl_at = stored.get_datetime("ttl_at").unwrap();
             assert_eq!(ttl_at.timestamp_millis(), row.expires_at);
             assert!(!stored.contains_key("approved_by"));
+            assert!(!stored.contains_key("approved_session"));
 
             db.insert_tv_device(&device(1, "alice", Some("credential-1"), None))
                 .await

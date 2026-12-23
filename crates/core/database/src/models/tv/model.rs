@@ -144,6 +144,9 @@ auto_derived!(
 // The rows below hold codes, hashes, addresses, key requests or library names.
 // `Debug` is written by hand for them and never prints one.
 
+/// Least time between two certificate orders for the same server
+pub const TV_ORDER_SPACING_MS: i64 = 10 * 60 * 1000;
+
 const REDACTED: &str = "<redacted>";
 
 /// Says whether there is a value, not which
@@ -458,6 +461,9 @@ pub struct TvPairing {
     pub name: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub approved_by: Option<String>,
+    /// The session the approval came from. The approval ends with it.
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub approved_session: Option<String>,
     pub created_at: i64,
     pub expires_at: i64,
 }
@@ -477,6 +483,7 @@ impl std::fmt::Debug for TvPairing {
             public_key,
             name,
             approved_by,
+            approved_session,
             created_at,
             expires_at,
         } = self;
@@ -493,6 +500,7 @@ impl std::fmt::Debug for TvPairing {
             .field("public_key", public_key)
             .field("name", name)
             .field("approved_by", approved_by)
+            .field("approved_session", approved_session)
             .field("created_at", created_at)
             .field("expires_at", expires_at)
             .finish()

@@ -17,6 +17,7 @@ ulid = { workspace = true }
 # Async
 tokio = { workspace = true }
 futures = { workspace = true }
+async-trait = { workspace = true }
 
 # Redis
 redis-kiss = { workspace = true, default-features = false, features = ["tokio-runtime"] }
@@ -66,6 +67,7 @@ revolt-permissions = { workspace = true }
 revolt-presence = { workspace = true }
 revolt-payments = { workspace = true }
 revolt-models = { workspace = true }
+revolt-tv = { workspace = true }
 
 [dev-dependencies]
 # The Stoat reconcile tests run on the driver TEST_DB names and drop their
@@ -80,3 +82,5 @@ tokio = { workspace = true, features = ["rt", "macros", "time"] }
 env_logger = "0.7"
 # `MockStripe` for the account-deletion payments cascade tests
 revolt-payments = { workspace = true, features = ["test-mock"] }
+# The fakes `tv_dns` is tested with
+revolt-tv = { workspace = true, features = ["simulator"] }

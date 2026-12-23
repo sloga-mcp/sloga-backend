@@ -5,7 +5,10 @@
 use std::collections::HashMap;
 
 use revolt_database::util::email::{email_templates, send_email_safe};
-use revolt_database::{Account, Database, DeletionInfo, EmailVerification, MfaPurpose, Passkey};
+use revolt_database::{
+    tv_cascade, tv_on_sign_out_everywhere, Account, Database, DeletionInfo, EmailVerification,
+    MfaPurpose, Passkey,
+};
 use revolt_models::v0;
 use revolt_result::{create_error, ErrorType, Result};
 use rocket::serde::json::Json;
@@ -201,7 +204,8 @@ async fn remove_other_passkeys(db: &Database, account_id: &str, keep: &str) -> R
 }
 
 /// The writes of a recovery, once its token is claimed: store the new
-/// passkey, then remove every session and every other passkey.
+/// passkey, then remove every session and every other passkey, and sign out
+/// every TV.
 ///
 /// The new passkey goes in first, so the account is never left with no way
 /// in. The sessions go before the old passkeys are listed: a passkey that a
@@ -231,6 +235,14 @@ async fn replace_passkeys(
     // Both are tried even when one fails; the first error is the answer
     let sessions_removed = account.delete_all_sessions(db, None).await;
     let passkeys_removed = remove_other_passkeys(db, &account.id, &stored.id).await;
+
+    // The TVs too, also when one of those failed
+    tv_cascade(
+        "a passkey recovery",
+        tv_on_sign_out_everywhere(db, &account.id),
+    )
+    .await
+    .ok();
 
     if let Err(error) = sessions_removed.and(passkeys_removed) {
         log::error!(
@@ -428,13 +440,17 @@ mod tests {
     use std::time::Instant;
 
     use iso8601_timestamp::{Duration, Timestamp};
-    use revolt_database::{Account, DeletionInfo, Lockout, Totp};
+    use revolt_database::{
+        mongodb::bson::{doc, Document},
+        Account, Database, DeletionInfo, Lockout, MongoDb, Totp, TvNoticeKind,
+    };
     use revolt_models::v0;
     use rocket::http::{ContentType, Status};
     use serde_json::Value;
 
     use super::super::fixtures::{keys, seed_passkey, switched_off_kind, STORED_CREDENTIAL_MARKER};
     use super::{Delivery, DELIVERIES};
+    use crate::routes::session::revoke_all::tv_tests;
     use crate::util::passkey;
     use crate::util::passkey_signup::{self, issue_recover_token, peek_recover_token};
     use crate::util::passkey_soft::{b64u, SoftPasskey};
@@ -724,6 +740,132 @@ mod tests {
                 "InvalidCredentials",
                 "the old passkey, after",
             );
+        })
+    }
+
+    /// Recover `account` with a fresh link; `before_finish` runs right before
+    /// the last request
+    async fn recover(
+        harness: &TestHarness,
+        account: &Account,
+        before_finish: impl std::future::Future<Output = ()>,
+    ) -> (Status, String) {
+        let token = token_for(account).await;
+        let started = start(harness, &token).await;
+        let credential = SoftPasskey::new().create(&started["options"], ORIGIN);
+        before_finish.await;
+        post(harness, FINISH, finish_body(&token, &started, &credential)).await
+    }
+
+    /// A recovery signs out every TV and app of the account. Its home server
+    /// stays linked and gets a notice; another account keeps everything.
+    #[test]
+    fn recovery_signs_out_the_tvs() {
+        rt().block_on(async {
+            let harness = harness_with_recovery_on().await;
+            let (account, _, _) = harness.new_user().await;
+            let (other, _, _) = harness.new_user().await;
+            for account in [&account, &other] {
+                registered_passkey(&harness, account).await;
+                tv_tests::link(&harness, &account.id).await;
+            }
+
+            let answer = recover(&harness, &account, async {
+                // Opening the link signs nothing out
+                let state = tv_tests::state(&harness, &account.id).await;
+                assert_eq!(state, (2, vec![]));
+            })
+            .await;
+            session_of(&answer, "recover/finish");
+
+            assert_eq!(
+                tv_tests::state(&harness, &account.id).await,
+                (0, vec![TvNoticeKind::SignedOutEverywhere])
+            );
+            assert_eq!(tv_tests::state(&harness, &other.id).await, (2, vec![]));
+        })
+    }
+
+    /// Recover `account` while passkeys can be stored but no longer removed.
+    ///
+    /// The new passkey is stored first and the sessions are removed next. An
+    /// open transaction on the sessions holds that second step until the
+    /// passkeys are read only.
+    async fn recover_with_read_only_passkeys(
+        harness: &TestHarness,
+        mongo: &MongoDb,
+        account: &Account,
+    ) -> (Status, String) {
+        let mut hold = mongo.start_session().await.unwrap();
+        hold.start_transaction().await.unwrap();
+        let held = mongo
+            .col::<Document>("sessions")
+            .update_many(
+                doc! { "user_id": &account.id },
+                doc! { "$set": { "held": true } },
+            )
+            .session(&mut hold)
+            .await
+            .unwrap();
+        assert_eq!(held.modified_count, 1);
+
+        let break_passkeys = async {
+            let stored = async {
+                while harness.db.count_passkeys(&account.id).await.unwrap() < 2 {
+                    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                }
+            };
+            tokio::time::timeout(std::time::Duration::from_secs(30), stored)
+                .await
+                .expect("the new passkey is stored");
+            tv_tests::make_read_only(mongo, "passkeys").await;
+            hold.abort_transaction().await.unwrap();
+        };
+        tokio::join!(recover(harness, account, async {}), break_passkeys).0
+    }
+
+    /// The TVs are signed out also when the older passkeys or the sessions
+    /// cannot be removed, and a recovery succeeds although the TVs cannot be.
+    /// MongoDB only, where these failures can be made.
+    #[test]
+    fn recovery_signs_out_the_tvs_whatever_else_fails() {
+        rt().block_on(async {
+            let harness = harness_with_recovery_on().await;
+            let Database::MongoDb(mongo) = &harness.db else {
+                return;
+            };
+            let notice = vec![TvNoticeKind::SignedOutEverywhere];
+
+            for (broken, status, devices) in [
+                ("passkeys", Status::InternalServerError, 0),
+                ("sessions", Status::InternalServerError, 0),
+                ("tv_devices", Status::Ok, 2),
+            ] {
+                let (account, _, _) = harness.new_user().await;
+                registered_passkey(&harness, &account).await;
+                tv_tests::link(&harness, &account.id).await;
+
+                let answer = if broken == "passkeys" {
+                    recover_with_read_only_passkeys(&harness, mongo, &account).await
+                } else {
+                    let break_it = tv_tests::make_read_only(mongo, broken);
+                    recover(&harness, &account, break_it).await
+                };
+
+                assert_eq!(answer.0, status, "{}: {}", broken, answer.1);
+                if status != Status::Ok {
+                    // It is this collection that failed
+                    let failed = format!("\"collection\":\"{}\"", broken);
+                    assert!(answer.1.contains(&failed), "{}: {}", broken, answer.1);
+                }
+                assert_eq!(
+                    tv_tests::state(&harness, &account.id).await,
+                    (devices, notice.clone()),
+                    "{}",
+                    broken
+                );
+                tv_tests::make_writable(mongo, broken).await;
+            }
         })
     }
 

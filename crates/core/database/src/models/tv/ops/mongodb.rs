@@ -6,8 +6,9 @@ use serde::{de::DeserializeOwned, Deserialize, Serialize};
 
 use crate::{
     now_ms, MongoDb, TvCertState, TvCertificate, TvCertificateRequest, TvCheckInRecord, TvDevice,
-    TvLibrary, TvNotice, TvPairing, TvPairingKind, TvPairingState, TvProbe, TvRequest,
-    TvRequestOutcome, TvServer, TvServerState, TvSessionInfo, TvShare, TvShareKey, TvShareState,
+    TvLibrary, TvNotice, TvNoticeKind, TvPairing, TvPairingKind, TvPairingState, TvProbe,
+    TvRequest, TvRequestOutcome, TvServer, TvServerState, TvSessionInfo, TvShare, TvShareKey,
+    TvShareState, TV_ORDER_SPACING_MS,
 };
 
 use super::{AbstractTv, CHECK_SPACING_MS};
@@ -63,6 +64,28 @@ fn optional<T: Serialize>(value: &Option<T>) -> Result<Bson> {
         Some(value) => Bson::Document(literal(stored(value)?)),
         None => Bson::String("$$REMOVE".to_string()),
     })
+}
+
+/// The notices of a server with this one in place of the one of its kind,
+/// unless that one is newer
+fn with_notice(notice: &TvNotice) -> Result<Document> {
+    let kind = stored(&notice.kind)?;
+    let same_kind = doc! { "$eq": ["$$row.kind", literal(kind.clone())] };
+    let newer = doc! { "$filter": {
+        "input": "$notices",
+        "as": "row",
+        "cond": { "$and": [same_kind, { "$gt": ["$$row.at", notice.at] }] },
+    } };
+    let others = doc! { "$filter": {
+        "input": "$notices",
+        "as": "row",
+        "cond": { "$ne": ["$$row.kind", literal(kind)] },
+    } };
+    Ok(doc! { "$cond": [
+        { "$gt": [{ "$size": newer }, 0_i32] },
+        "$notices",
+        { "$concatArrays": [others, [literal(stored(notice)?)]] },
+    ] })
 }
 
 fn share_id(server_id: &str, user_id: &str) -> Document {
@@ -310,7 +333,24 @@ impl AbstractTv for MongoDb {
             ] },
         };
         if let Some(ip) = &record.observed_ip {
-            set.insert("desired_ip", literal(ip));
+            let linked = doc! { "$ne": ["$state", stored(&TvServerState::Deleting)?] };
+            let changed = doc! { "$and": [
+                linked.clone(),
+                { "$eq": [{ "$type": "$desired_ip" }, "string"] },
+                { "$ne": ["$desired_ip", literal(ip)] },
+            ] };
+            let notice = TvNotice {
+                kind: TvNoticeKind::NetworkChanged,
+                at: record.now,
+            };
+            set.insert(
+                "desired_ip",
+                doc! { "$cond": [linked, literal(ip), "$desired_ip"] },
+            );
+            set.insert(
+                "notices",
+                doc! { "$cond": [changed, with_notice(&notice)?, "$notices"] },
+            );
         }
         set.insert("port", optional(&record.port)?);
         set.insert("problem", optional(&record.problem)?);
@@ -404,7 +444,11 @@ impl AbstractTv for MongoDb {
         update_row(
             self,
             SERVERS,
-            doc! { "_id": id, "dns_claimed_at": claimed_at },
+            doc! {
+                "_id": id,
+                "dns_claimed_at": claimed_at,
+                "state": { "$ne": stored(&TvServerState::Deleting)? },
+            },
             doc! { "$set": { "probe": stored(probe)? } },
         )
         .await
@@ -427,27 +471,11 @@ impl AbstractTv for MongoDb {
     /// A pipeline update: the old notice of this kind goes and the new one
     /// comes in one write, so two at once cannot leave two of a kind
     async fn put_tv_notice(&self, id: &str, notice: &TvNotice) -> Result<()> {
-        let kind = stored(&notice.kind)?;
-        let same_kind = doc! { "$eq": ["$$row.kind", literal(kind.clone())] };
-        let newer = doc! { "$filter": {
-            "input": "$notices",
-            "as": "row",
-            "cond": { "$and": [same_kind, { "$gt": ["$$row.at", notice.at] }] },
-        } };
-        let others = doc! { "$filter": {
-            "input": "$notices",
-            "as": "row",
-            "cond": { "$ne": ["$$row.kind", literal(kind)] },
-        } };
         update_row(
             self,
             SERVERS,
             doc! { "_id": id },
-            vec![doc! { "$set": { "notices": { "$cond": [
-                { "$gt": [{ "$size": newer }, 0_i32] },
-                "$notices",
-                { "$concatArrays": [others, [literal(stored(notice)?)]] },
-            ] } } }],
+            vec![doc! { "$set": { "notices": with_notice(notice)? } }],
         )
         .await
         .map(|_| ())
@@ -820,7 +848,7 @@ impl AbstractTv for MongoDb {
         &self,
         code_hash: &str,
         now: i64,
-        approved_by: Option<&str>,
+        approved_by: Option<(&str, &str)>,
         name: Option<&str>,
     ) -> Result<Option<TvPairing>> {
         let state = if approved_by.is_some() {
@@ -828,6 +856,7 @@ impl AbstractTv for MongoDb {
         } else {
             TvPairingState::Denied
         };
+        let (approved_by, approved_session) = approved_by.unzip();
         change_row(
             self,
             PAIRINGS,
@@ -839,6 +868,7 @@ impl AbstractTv for MongoDb {
             vec![doc! { "$set": {
                 "state": literal(stored(&state)?),
                 "approved_by": optional(&approved_by)?,
+                "approved_session": optional(&approved_session)?,
                 "name": optional(&name)?,
                 "code_hash": { "$concat": ["used:", "$_id"] },
             } }],
@@ -931,6 +961,13 @@ impl AbstractTv for MongoDb {
         expected_fingerprint: &str,
         request: &TvCertificateRequest,
     ) -> Result<bool> {
+        let same_key = request.key_fingerprint == expected_fingerprint;
+        let current: Bson = if same_key {
+            "$next_attempt_at".into()
+        } else {
+            let latest = request.next_attempt_at.saturating_add(TV_ORDER_SPACING_MS);
+            doc! { "$min": ["$next_attempt_at", latest] }.into()
+        };
         let mut set = doc! {
             "state": literal(stored(&request.state)?),
             "csr": literal(&request.csr),
@@ -939,9 +976,9 @@ impl AbstractTv for MongoDb {
             "pending_key": optional(&request.pending_key)?,
             "pending_fingerprint": optional(&request.pending_fingerprint)?,
             "attempts": request.attempts,
-            "next_attempt_at": request.next_attempt_at,
+            "next_attempt_at": { "$max": [request.next_attempt_at, current] },
         };
-        if request.key_fingerprint != expected_fingerprint {
+        if !same_key {
             for field in ["chain_pem", "serial", "not_after", "renew_at", "issued_at"] {
                 set.insert(field, "$$REMOVE");
             }

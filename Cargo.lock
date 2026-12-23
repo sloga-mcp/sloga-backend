@@ -7643,6 +7643,7 @@ dependencies = [
 name = "revolt-crond"
 version = "0.13.7"
 dependencies = [
+ "async-trait",
  "env_logger",
  "futures",
  "futures-lite",
@@ -7660,6 +7661,7 @@ dependencies = [
  "revolt-permissions",
  "revolt-presence",
  "revolt-result",
+ "revolt-tv",
  "revolt_optional_struct",
  "serde",
  "serde_json",
@@ -7774,6 +7776,7 @@ dependencies = [
  "revolt-presence",
  "revolt-ratelimits",
  "revolt-result",
+ "revolt-tv",
  "revolt_rocket_okapi",
  "rocket",
  "rocket_cors",
@@ -8051,7 +8054,9 @@ version = "0.13.7"
 dependencies = [
  "async-trait",
  "base64 0.21.7",
+ "bytes",
  "hmac 0.12.1",
+ "http 1.4.2",
  "instant-acme",
  "iso8601-timestamp",
  "log",
@@ -8064,7 +8069,6 @@ dependencies = [
  "revolt-models",
  "revolt-result",
  "revolt-tv",
- "rustls 0.23.41",
  "serde",
  "serde_json",
  "sha2 0.10.9",

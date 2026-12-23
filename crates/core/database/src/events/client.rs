@@ -1114,6 +1114,16 @@ pub enum EventV1 {
         #[serde(skip_serializing_if = "Option::is_none", default)]
         opened_to: Option<String>,
     },
+
+    /// Something about the user's Sloga TV servers, shares, devices or
+    /// requests changed: fetch it again. Published ONLY on the private topics
+    /// of the people concerned, and it never says what changed.
+    TvUpdate {
+        kind: v0::TvUpdateKind,
+        /// The server it is about, if it is about one
+        #[serde(skip_serializing_if = "Option::is_none", default)]
+        server_id: Option<String>,
+    },
 }
 
 /// Redis topic that reaches exactly one session's bonfire connection
@@ -1678,10 +1688,11 @@ mod call_tests {
     /// where it was added.
     ///
     /// Appending a newer event after this one is fine: move this pin to it.
-    /// (Moved from VoiceCallDeclined to ChannelStatus when that was appended;
-    /// VoiceCallDeclined must stay directly before it.)
+    /// (Moved from ChannelStatus to TvUpdate when that was appended;
+    /// VoiceCallDeclined and ChannelStatus must stay directly before it, in
+    /// that order.)
     #[test]
-    fn channel_status_is_the_last_event_variant() {
+    fn tv_update_is_the_last_event_variant() {
         let variants = event_variants_in_source_order();
 
         // The scan has to be reading the real enum, or "last" proves nothing.
@@ -1709,17 +1720,23 @@ mod call_tests {
             1,
             "{variants:?}"
         );
+        assert_eq!(
+            variants.iter().filter(|name| **name == "TvUpdate").count(),
+            1,
+            "{variants:?}"
+        );
 
         assert_eq!(
             variants.last(),
-            Some(&"ChannelStatus"),
-            "an EventV1 variant is declared after ChannelStatus, or it was moved up: \
+            Some(&"TvUpdate"),
+            "an EventV1 variant is declared after TvUpdate, or it was moved up: \
              {variants:?}"
         );
         assert_eq!(
-            variants.get(variants.len() - 2),
-            Some(&"VoiceCallDeclined"),
-            "VoiceCallDeclined moved from its place before ChannelStatus: {variants:?}"
+            &variants[variants.len() - 3..variants.len() - 1],
+            ["VoiceCallDeclined", "ChannelStatus"],
+            "VoiceCallDeclined and ChannelStatus moved from their place before TvUpdate: \
+             {variants:?}"
         );
     }
 
@@ -1774,6 +1791,42 @@ mod call_tests {
                 opened_to,
                 ..
             } => assert_eq!((enabled, delivered_to, opened_to), (false, None, None)),
+            other => panic!("deserialized to another event: {other:?}"),
+        }
+    }
+
+    /// The `TvUpdate` wire shape: a kind, the server when there is one, and
+    /// nothing else
+    #[test]
+    fn tv_update_wire_shape() {
+        use revolt_models::v0::TvUpdateKind;
+
+        let event = |kind, server_id: Option<&str>| EventV1::TvUpdate {
+            kind,
+            server_id: server_id.map(str::to_string),
+        };
+
+        assert_eq!(
+            serde_json::to_value(event(TvUpdateKind::Shares, Some("s"))).expect("serializes"),
+            serde_json::json!({ "type": "TvUpdate", "kind": "shares", "server_id": "s" })
+        );
+        for (kind, name) in [
+            (TvUpdateKind::Servers, "servers"),
+            (TvUpdateKind::Devices, "devices"),
+            (TvUpdateKind::Requests, "requests"),
+        ] {
+            assert_eq!(
+                serde_json::to_value(event(kind, None)).expect("serializes"),
+                serde_json::json!({ "type": "TvUpdate", "kind": name })
+            );
+        }
+
+        match serde_json::from_str::<EventV1>(r#"{"type":"TvUpdate","kind":"devices"}"#)
+            .expect("deserializes")
+        {
+            EventV1::TvUpdate { kind, server_id } => {
+                assert_eq!((kind, server_id), (TvUpdateKind::Devices, None))
+            }
             other => panic!("deserialized to another event: {other:?}"),
         }
     }

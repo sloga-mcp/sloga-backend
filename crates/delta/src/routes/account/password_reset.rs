@@ -4,7 +4,9 @@ use rocket::serde::json::Json;
 use rocket::State;
 use rocket_empty::EmptyResponse;
 use revolt_database::util::password::{hash_password, assert_safe};
-use revolt_database::{Database, EmailVerification};
+use revolt_database::{
+    tv_cascade, tv_on_password_changed, tv_on_sign_out_everywhere, Database, EmailVerification,
+};
 use revolt_models::v0;
 use revolt_result::{create_error, Result};
 
@@ -103,6 +105,17 @@ pub async fn password_reset(
     // also when one of them failed: the password is already changed, and
     // its owner must be able to sign in with it.
     let lockout_cleared = db.set_lockout(&account.id, None).await;
+
+    // Signs out the TVs too, or only leaves a notice on the home servers
+    if data.remove_sessions {
+        tv_cascade("a password reset", tv_on_sign_out_everywhere(db, &account.id))
+            .await
+            .ok();
+    } else {
+        tv_cascade("a password reset", tv_on_password_changed(db, &account.id))
+            .await
+            .ok();
+    }
 
     // The first error is the answer
     recover_tokens_removed
