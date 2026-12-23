@@ -36,13 +36,19 @@ pub trait AbstractUploadSessions: Sync + Send {
     /// Succeeds only while the session is `Pending` AND the index has no
     /// claim fresher than `stale_cutoff` (a crashed PUT's claim ages out and
     /// becomes stealable). Returns the post-claim session, or `None` when
-    /// the claim was refused — the caller re-fetches to distinguish "another
-    /// PUT is in flight" from "state changed" for its error message.
+    /// the claim was refused.
     ///
     /// `hashes` is `None` on the plaintext path, which is exactly the claim
-    /// above. A raw kind passes the body's `(md5, sha256)` as lowercase hex:
-    /// the claim is then also refused while the part holds an intent that
-    /// declared other hashes.
+    /// above, on a recorded part too. A raw kind passes the body's
+    /// `(md5, sha256)` as lowercase hex: the claim then also needs the part
+    /// unrecorded and no intent with other hashes. The caller's snapshot may
+    /// be older than the record, and a claim left on a recorded part would
+    /// block [`Self::begin_upload_session_complete`] for good: nothing takes
+    /// it over once it is stale.
+    ///
+    /// A `None` has two causes on the plaintext path (not `Pending` or gone,
+    /// a live claim) and four on a raw kind (those, already recorded,
+    /// other-hash intent); a raw caller re-reads to tell them apart.
     async fn try_claim_upload_part(
         &self,
         id: &str,
@@ -1438,6 +1444,178 @@ mod tests {
                 .is_none());
             assert!(db
                 .try_claim_upload_part(&row.id, "1", later, cutoff_at(later), pair(&a))
+                .await
+                .unwrap()
+                .is_some());
+        });
+    }
+
+    /// The proxied claim of a raw kind is refused on a recorded part, with
+    /// the recorded hashes or others, however the part was recorded. Nothing
+    /// is left in flight, so the session still completes.
+    #[tokio::test]
+    async fn raw_claim_refused_on_recorded_part() {
+        database_test!(|db| async move {
+            let a = hashes('a');
+            let b = hashes('b');
+            let now = t0();
+            let cutoff = cutoff_at(now);
+
+            for kind in [e2ee_kind(), protected_kind()] {
+                let mut row = e2ee_session(USER, kind);
+                row.total_size = 400;
+                db.insert_upload_session(&row).await.unwrap();
+
+                // Part 1 by a proxied PUT, part 2 by a direct commit
+                assert!(db
+                    .try_claim_upload_part(&row.id, "1", now, cutoff, pair(&a))
+                    .await
+                    .unwrap()
+                    .is_some());
+                assert!(db
+                    .record_upload_part(&row.id, "1", &record(40, "one"), None, pair(&a))
+                    .await
+                    .unwrap());
+                assert!(declare(&db, &row.id, 2, 'a', now).await.is_some());
+                assert!(db
+                    .commit_upload_part(&row.id, 2, &a.0, &a.1, &record(40, "two"))
+                    .await
+                    .unwrap());
+
+                // A PUT that read the session before the records
+                for part_key in ["1", "2"] {
+                    for body in [&a, &b] {
+                        assert!(db
+                            .try_claim_upload_part(&row.id, part_key, now, cutoff, pair(body))
+                            .await
+                            .unwrap()
+                            .is_none());
+                    }
+                }
+                let held = db.fetch_upload_session(&row.id).await.unwrap();
+                assert!(held.in_flight.is_empty());
+                assert_eq!(held.parts.len(), 2);
+                assert_eq!(held.parts["1"], record(40, "one"));
+                assert_eq!(held.parts["2"], record(40, "two"));
+
+                // An unrecorded part of the same session is still claimed
+                assert!(db
+                    .try_claim_upload_part(&row.id, "3", now, cutoff, pair(&b))
+                    .await
+                    .unwrap()
+                    .is_some());
+                db.release_upload_part_claim(&row.id, "3").await.unwrap();
+
+                let completing = db
+                    .begin_upload_session_complete(&row.id, "composite")
+                    .await
+                    .unwrap()
+                    .expect("no claim blocks the compare-and-set");
+                assert_eq!(completing.state, UploadSessionState::Completing);
+            }
+        });
+    }
+
+    /// The record of a part and stale PUTs of it run at once: a claim lands
+    /// before the record, which clears it, or is refused. A real race on
+    /// MongoDB only: on Reference a call finishes when it is first polled, so
+    /// there the rounds check the orders of the calls.
+    #[tokio::test]
+    async fn raw_claim_racing_the_record_leaves_nothing_in_flight() {
+        database_test!(|db| async move {
+            const ROUNDS: usize = 120;
+            const CLAIMS: usize = 6;
+            let a = hashes('a');
+            let b = hashes('b');
+            let now = t0();
+            let cutoff = cutoff_at(now);
+
+            // Counted over all rounds, so a failure says how often it happens
+            let mut claimed_after_record = 0;
+            let mut left_in_flight = 0;
+            for round in 0..ROUNDS {
+                let row = intent_session();
+                db.insert_upload_session(&row).await.unwrap();
+
+                // The record of a PUT that holds the claim, of one whose claim
+                // is gone, and a direct commit
+                let commits = round % 3 == 2;
+                if commits {
+                    assert!(declare(&db, &row.id, 1, 'a', now).await.is_some());
+                } else if round % 3 == 0 {
+                    assert!(db
+                        .try_claim_upload_part(&row.id, "1", now, cutoff, pair(&a))
+                        .await
+                        .unwrap()
+                        .is_some());
+                }
+
+                // The record starts first, last and everywhere between
+                let turn = (round / 3) % (CLAIMS + 1);
+                let (db, row, a, b) = (&db, &row, &a, &b);
+                let results = futures::future::join_all((0..=CLAIMS).map(|n| async move {
+                    if n != turn {
+                        let body = if n % 2 == 0 { a } else { b };
+                        return db
+                            .try_claim_upload_part(&row.id, "1", now, cutoff, pair(body))
+                            .await
+                            .unwrap();
+                    }
+                    let part = record(40, "one");
+                    let recorded = if commits {
+                        db.commit_upload_part(&row.id, 1, &a.0, &a.1, &part).await
+                    } else {
+                        db.record_upload_part(&row.id, "1", &part, None, pair(a))
+                            .await
+                    };
+                    assert!(recorded.unwrap(), "no claim refuses the record");
+                    None
+                }))
+                .await;
+
+                claimed_after_record += results
+                    .iter()
+                    .flatten()
+                    .filter(|claimed| claimed.parts.contains_key("1"))
+                    .count();
+                let after = db.fetch_upload_session(&row.id).await.unwrap();
+                assert_eq!(after.parts["1"], record(40, "one"));
+                left_in_flight += after.in_flight.len();
+            }
+            assert_eq!((claimed_after_record, left_in_flight), (0, 0));
+        });
+    }
+
+    /// The plaintext claim does not look at the record: the caller compares
+    /// the hashes under the claim and releases it
+    #[tokio::test]
+    async fn plaintext_claim_on_recorded_part_still_succeeds() {
+        database_test!(|db| async move {
+            let row = session(USER);
+            db.insert_upload_session(&row).await.unwrap();
+            let now = t0();
+            let cutoff = cutoff_at(now);
+            assert!(db
+                .record_upload_part(&row.id, "1", &record(40, "one"), None, None)
+                .await
+                .unwrap());
+
+            let claimed = db
+                .try_claim_upload_part(&row.id, "1", now, cutoff, None)
+                .await
+                .unwrap()
+                .expect("a recorded part is claimed");
+            assert_eq!(claimed.in_flight["1"], now);
+            assert_eq!(claimed.parts["1"], record(40, "one"));
+            assert!(db
+                .try_claim_upload_part(&row.id, "1", now, cutoff, None)
+                .await
+                .unwrap()
+                .is_none());
+
+            db.release_upload_part_claim(&row.id, "1").await.unwrap();
+            assert!(db
+                .begin_upload_session_complete(&row.id, "composite")
                 .await
                 .unwrap()
                 .is_some());

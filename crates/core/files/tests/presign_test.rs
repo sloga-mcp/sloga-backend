@@ -946,7 +946,7 @@ fn no_link_in_logs_or_debug() {
     let printed = format!("{creds:?} {creds:#?}");
     assert!(!printed.contains(SECRET), "the secret is in Debug");
     assert!(printed.contains("<redacted>"));
-    assert!(printed.contains(KEY_ID));
+    assert!(!printed.contains(KEY_ID));
 
     for op in [GET, PART] {
         let link = sign_dm(op);

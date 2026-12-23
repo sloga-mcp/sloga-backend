@@ -134,9 +134,11 @@ impl Modify for SecurityAddon {
 }
 
 /// The transfer modes in effect, for the startup log: the block's switches
-/// while the block is on, else `proxied` both ways, which is what
-/// `GET /e2ee/upload/limits` answers. `block` is the block as autumn reads
-/// it (`for_autumn`). Names no bucket, no key id and no secret.
+/// while the block is on, else `proxied` both ways, then who they are for:
+/// the audience word and the number of listed accounts. A caller outside
+/// the audience is `proxied` whatever the switches say (`transfer_for`).
+/// `block` is the block as autumn reads it (`for_autumn`). Names no
+/// account, no bucket, no key id and no secret.
 fn transfer_report(block: &E2eeAttachmentFeatures) -> String {
     let (download, upload) = if block.is_enabled() {
         (block.download_transfer, block.upload_transfer)
@@ -145,9 +147,12 @@ fn transfer_report(block: &E2eeAttachmentFeatures) -> String {
     };
 
     format!(
-        "e2ee_attachments: transfer in effect: download={}, upload={}",
+        "e2ee_attachments: transfer in effect: download={}, upload={}, audience={}, \
+         listed_ids={}",
         download.as_str(),
-        upload.as_str()
+        upload.as_str(),
+        block.direct_audience.as_str(),
+        block.direct_user_ids.len()
     )
 }
 
@@ -161,8 +166,8 @@ fn transfer_report(block: &E2eeAttachmentFeatures) -> String {
 /// A switch at `direct` without its signing credentials is such a fault.
 /// It gets an ERROR line of its own after the report, since it switches
 /// off the whole feature and not only the direct path. The last line is
-/// the transfer modes in effect. No line names a key id or a secret: a
-/// fault names the config key and never its value.
+/// the transfer modes in effect and the audience. No line names a key id, a
+/// secret or an account: a fault names the config key and never its value.
 fn report_e2ee_attachments_block(block: &E2eeAttachmentFeatures, capture: impl FnOnce(&str)) {
     let block = block.clone().for_autumn();
     let report = block.startup_report();
@@ -714,7 +719,7 @@ mod tests {
     use std::sync::{Arc, Mutex};
 
     use base64::{prelude::BASE64_STANDARD, Engine};
-    use revolt_config::{E2eeAttachmentFeatures, TransferMode};
+    use revolt_config::{DirectAudience, E2eeAttachmentFeatures, TransferMode};
     use revolt_database::mongodb::bson::{doc, Bson};
     use revolt_files::FileKeyring;
 
@@ -1150,12 +1155,90 @@ mod tests {
             assert!(lines[0].contains("INFO") && lines[0].contains("faults=[]"));
             assert!(lines[1].contains("INFO"), "{}", lines[1]);
             assert!(
-                lines[1].ends_with(&format!("transfer in effect: {modes}")),
+                lines[1].ends_with(&format!(
+                    "transfer in effect: {modes}, audience=listed, listed_ids=0"
+                )),
                 "{}",
                 lines[1]
             );
             assert!(!log.contains("ERROR"), "{log}");
             assert!(captured.is_empty(), "{captured:?}");
+            assert_names_no_credential(&log, &captured);
+        }
+    }
+
+    /// The report names the audience and counts the listed accounts,
+    /// whatever the switches say and with the block off. No line and no
+    /// capture holds an id, a mistyped one included.
+    #[test]
+    fn startup_report_names_the_audience_and_counts_ids() {
+        let ids = ["01AAAAAAAAAAAAAAAAAAAAAAAA", "01BBBBBBBBBBBBBBBBBBBBBBBB"];
+        let mistyped = "someone-by-name";
+
+        let mut listed = direct_block();
+        listed.direct_user_ids = ids.map(String::from).to_vec();
+        let mut one = listed.clone();
+        one.direct_user_ids.truncate(1);
+        let mut everyone = listed.clone();
+        everyone.direct_audience = DirectAudience::Everyone;
+        let mut proxied = proxied_block();
+        proxied.direct_audience = DirectAudience::Everyone;
+        let mut off = listed.clone();
+        off.enabled = false;
+        // One id that is no id switches the whole feature off
+        let mut faulty = listed.clone();
+        faulty.direct_user_ids.push(mistyped.to_string());
+
+        for (block, faults, expected) in [
+            (
+                listed,
+                false,
+                "download=direct, upload=direct, audience=listed, listed_ids=2",
+            ),
+            (
+                one,
+                false,
+                "download=direct, upload=direct, audience=listed, listed_ids=1",
+            ),
+            (
+                everyone,
+                false,
+                "download=direct, upload=direct, audience=everyone, listed_ids=2",
+            ),
+            (
+                proxied,
+                false,
+                "download=proxied, upload=proxied, audience=everyone, listed_ids=0",
+            ),
+            (
+                off,
+                false,
+                "download=proxied, upload=proxied, audience=listed, listed_ids=2",
+            ),
+            (
+                faulty,
+                true,
+                "download=proxied, upload=proxied, audience=listed, listed_ids=3",
+            ),
+        ] {
+            assert_eq!(block.has_faults(), faults, "{expected}");
+            let (log, captured) = logged(&block);
+            let lines = report_lines(&log);
+            assert_eq!(lines.len(), 2, "{log}");
+            assert!(
+                lines[1].ends_with(&format!("transfer in effect: {expected}")),
+                "{}",
+                lines[1]
+            );
+
+            // The fault names the position, and the capture is the report
+            assert_eq!(lines[0].contains("direct_user_ids[2]"), faults, "{log}");
+            assert_eq!(captured.len(), usize::from(faults));
+            for text in captured.iter().map(String::as_str).chain([log.as_str()]) {
+                for id in ids.into_iter().chain([mistyped]) {
+                    assert!(!text.contains(id), "an id is in {text:?}");
+                }
+            }
             assert_names_no_credential(&log, &captured);
         }
     }
@@ -1225,7 +1308,10 @@ mod tests {
                 // What is in effect is the proxied path, and it is off too
                 assert!(lines[2].contains("INFO"), "{}", lines[2]);
                 assert!(
-                    lines[2].ends_with("transfer in effect: download=proxied, upload=proxied"),
+                    lines[2].ends_with(
+                        "transfer in effect: download=proxied, upload=proxied, \
+                         audience=listed, listed_ids=0"
+                    ),
                     "{}",
                     lines[2]
                 );

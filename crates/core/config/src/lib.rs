@@ -2466,13 +2466,15 @@ pub const fn ae2a_ciphertext_len(plaintext_len: u64) -> u64 {
 /// works although it arrives as a string. A key that cannot be read, a key
 /// the block does not know, or a block that is not a table is recorded as a
 /// load fault; the block then reads `is_enabled() == false`, and
-/// `startup_report()` names the fault. `developer_user_ids` also takes one
-/// comma-separated string, the only form an environment variable can carry.
+/// `startup_report()` names the fault. `developer_user_ids` and
+/// `direct_user_ids` also take one comma-separated string, the only form an
+/// environment variable can carry.
 ///
 /// Callers read the tier through `tier_for` only after `is_enabled()`; crond
 /// reads `effective_complete_grace_secs()` and no tier field (§4.1.1 M4).
-/// Config sources are frozen into each process at first access: delta,
-/// autumn AND crond read this block, so a change needs a restart of all three.
+/// Config sources are frozen into each process at first access. autumn AND
+/// crond read this block (delta does not),
+/// so a change needs a restart of both.
 #[derive(Clone)]
 pub struct E2eeAttachmentFeatures {
     /// Master switch. Off (or invalid), every new upload route answers
@@ -2529,10 +2531,18 @@ pub struct E2eeAttachmentFeatures {
     pub store_multipart_expiry_hours: u32,
     /// How chunked E2EE bytes reach a recipient (slice 3b). `Proxied`:
     /// through autumn only. `Direct`: autumn also hands out signed links to
-    /// the object store
+    /// the object store. This is what the switch says; the mode of one
+    /// caller is `transfer_for`
     pub download_transfer: TransferMode,
-    /// The same for uploaded parts
+    /// The same for uploaded parts. A caller's mode is `transfer_for`
     pub upload_transfer: TransferMode,
+    /// Who gets signed links while a switch is at `Direct`
+    pub direct_audience: DirectAudience,
+    /// User ids (26-character ULIDs, never names) let in by
+    /// `DirectAudience::Listed`; empty means nobody. Not the developer list:
+    /// that one also raises limits. Never logged: `Debug` prints the count
+    /// only
+    pub direct_user_ids: Vec<String>,
     /// Lifetime of one signed link in seconds
     pub link_ttl_secs: u32,
     /// Bytes of signed download links per UTC day above which an alert is
@@ -2580,6 +2590,42 @@ impl TransferMode {
             _ => None,
         }
     }
+}
+
+/// Who may be handed direct links while a transfer switch says `direct`. In
+/// config, the words `listed` and `everyone`
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum DirectAudience {
+    #[default]
+    Listed,
+    Everyone,
+}
+
+impl DirectAudience {
+    /// The config word
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            DirectAudience::Listed => "listed",
+            DirectAudience::Everyone => "everyone",
+        }
+    }
+
+    /// Exactly `listed` or `everyone`; any other word is `None`
+    fn parse(word: &str) -> Option<Self> {
+        match word {
+            "listed" => Some(DirectAudience::Listed),
+            "everyone" => Some(DirectAudience::Everyone),
+            _ => None,
+        }
+    }
+}
+
+/// The transfer modes of one caller, resolved by
+/// `E2eeAttachmentFeatures::transfer_for`
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Transfer {
+    pub download: TransferMode,
+    pub upload: TransferMode,
 }
 
 /// Smallest and largest `link_ttl_secs`
@@ -2659,6 +2705,8 @@ impl Default for E2eeAttachmentFeatures {
             store_multipart_expiry_hours: 168,
             download_transfer: TransferMode::Proxied,
             upload_transfer: TransferMode::Proxied,
+            direct_audience: DirectAudience::Listed,
+            direct_user_ids: Vec::new(),
             link_ttl_secs: 60,
             direct_alert_bytes_per_day: 1_000_000_000_000,
             chunked_bucket: String::new(),
@@ -2671,7 +2719,7 @@ impl Default for E2eeAttachmentFeatures {
     }
 }
 
-/// Prints the developer id COUNT, never the ids: `init()` prints the whole
+/// Prints the COUNT of each id list, never the ids: `init()` prints the whole
 /// `Settings` with `{:?}`. A signing secret prints as `<redacted>` and a
 /// signing key id as `<set>` or `<empty>`
 impl std::fmt::Debug for E2eeAttachmentFeatures {
@@ -2718,6 +2766,11 @@ impl std::fmt::Debug for E2eeAttachmentFeatures {
             )
             .field("download_transfer", &self.download_transfer)
             .field("upload_transfer", &self.upload_transfer)
+            .field("direct_audience", &self.direct_audience)
+            .field(
+                "direct_user_ids",
+                &format_args!("<{} ids>", self.direct_user_ids.len()),
+            )
             .field("link_ttl_secs", &self.link_ttl_secs)
             .field("direct_alert_bytes_per_day", &self.direct_alert_bytes_per_day)
             .field("chunked_bucket", &self.chunked_bucket)
@@ -2792,6 +2845,19 @@ fn e2ee_attachments_read_string(value: config::Value, out: &mut String) -> bool 
     }
 }
 
+/// A string as it was written. `into_string` also turns a bare `false` or
+/// `123` into text, and those would pass for a bucket name. Environment
+/// values always arrive as strings
+fn e2ee_attachments_read_written_string(value: config::Value, out: &mut String) -> bool {
+    match value.kind {
+        config::ValueKind::String(read) => {
+            *out = read;
+            true
+        }
+        _ => false,
+    }
+}
+
 /// The word `proxied` or `direct`, as a string. Anything else is a fault
 fn e2ee_attachments_read_transfer(value: config::Value, out: &mut TransferMode) -> bool {
     let word = match value.kind {
@@ -2799,6 +2865,21 @@ fn e2ee_attachments_read_transfer(value: config::Value, out: &mut TransferMode) 
         _ => return false,
     };
     match TransferMode::parse(&word) {
+        Some(read) => {
+            *out = read;
+            true
+        }
+        None => false,
+    }
+}
+
+/// The word `listed` or `everyone`, as a string. Anything else is a fault
+fn e2ee_attachments_read_audience(value: config::Value, out: &mut DirectAudience) -> bool {
+    let word = match value.kind {
+        config::ValueKind::String(word) => word,
+        _ => return false,
+    };
+    match DirectAudience::parse(&word) {
         Some(read) => {
             *out = read;
             true
@@ -2853,6 +2934,45 @@ fn e2ee_attachments_is_ulid(id: &str) -> bool {
             );
             crockford && (at != 0 || byte <= b'7')
         })
+}
+
+/// Whether an unknown key is safe to name in a fault: lowercase letters and
+/// underscores only. No ULID is, since its first character is a digit
+fn e2ee_attachments_is_plain_key(key: &str) -> bool {
+    !key.is_empty()
+        && key
+            .bytes()
+            .all(|byte| byte.is_ascii_lowercase() || byte == b'_')
+}
+
+/// The faults of the user id list at `ids_key`: every entry a ULID, none
+/// twice. A fault names the position, never the id
+fn e2ee_attachments_id_faults(ids_key: &str, ids: &[String]) -> Vec<String> {
+    let mut faults = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for (at, id) in ids.iter().enumerate() {
+        if !e2ee_attachments_is_ulid(id) {
+            faults.push(format!(
+                "{ids_key}[{at}] is not a 26-character upper-case ULID"
+            ));
+        } else if !seen.insert(id.as_str()) {
+            faults.push(format!("{ids_key}[{at}] repeats an earlier entry"));
+        }
+    }
+    faults
+}
+
+/// A bucket name as Cloudflare R2 takes it. Dots, which other S3 stores
+/// allow, are out: the apps refuse a link to a bucket with one
+fn e2ee_attachments_is_bucket_name(name: &str) -> bool {
+    let letter_or_digit = |byte: &u8| byte.is_ascii_lowercase() || byte.is_ascii_digit();
+    let bytes = name.as_bytes();
+    (3..=63).contains(&bytes.len())
+        && bytes
+            .iter()
+            .all(|byte| letter_or_digit(byte) || *byte == b'-')
+        && bytes.first().is_some_and(letter_or_digit)
+        && bytes.last().is_some_and(letter_or_digit)
 }
 
 impl E2eeAttachmentFeatures {
@@ -2944,11 +3064,17 @@ impl E2eeAttachmentFeatures {
                 "upload_transfer" => {
                     e2ee_attachments_read_transfer(value, &mut block.upload_transfer)
                 }
+                "direct_audience" => {
+                    e2ee_attachments_read_audience(value, &mut block.direct_audience)
+                }
+                "direct_user_ids" => e2ee_attachments_read_ids(value, &mut block.direct_user_ids),
                 "link_ttl_secs" => e2ee_attachments_read_u32(value, &mut block.link_ttl_secs),
                 "direct_alert_bytes_per_day" => {
                     e2ee_attachments_read_u64(value, &mut block.direct_alert_bytes_per_day)
                 }
-                "chunked_bucket" => e2ee_attachments_read_string(value, &mut block.chunked_bucket),
+                "chunked_bucket" => {
+                    e2ee_attachments_read_written_string(value, &mut block.chunked_bucket)
+                }
                 "download_signing_key_id" => {
                     e2ee_attachments_read_string(value, &mut block.download_signing_key_id)
                 }
@@ -2962,8 +3088,14 @@ impl E2eeAttachmentFeatures {
                     e2ee_attachments_read_string(value, &mut block.upload_signing_secret)
                 }
                 _ => {
+                    // A user id or a secret may stand where a key belongs
+                    let shown = if e2ee_attachments_is_plain_key(&key) {
+                        key.as_str()
+                    } else {
+                        "<key not shown>"
+                    };
                     block.load_faults.push(format!(
-                        "features.e2ee_attachments.{key} is not a known setting"
+                        "features.e2ee_attachments.{shown} is not a known setting"
                     ));
                     continue;
                 }
@@ -2973,6 +3105,7 @@ impl E2eeAttachmentFeatures {
                 // Never the value: it may be a secret
                 let fault = match key.as_str() {
                     "download_transfer" | "upload_transfer" => "must be proxied or direct",
+                    "direct_audience" => "must be listed or everyone",
                     _ => "has the wrong type or is out of range",
                 };
                 block
@@ -3093,6 +3226,30 @@ impl E2eeAttachmentFeatures {
         self.tier(self.developer_user_ids.iter().any(|id| id == user_id))
     }
 
+    /// How the bytes of `user_id` travel. The two switches as they stand for
+    /// a caller in the audience, `Proxied` both ways for everybody else and
+    /// for everybody while the block is off or invalid. `Listed` is an exact
+    /// match in `direct_user_ids` and never looks at the developer list. A
+    /// missing signing credential reads as off only on a block that came
+    /// through `for_autumn()`
+    pub fn transfer_for(&self, user_id: &str) -> Transfer {
+        let admitted = match self.direct_audience {
+            DirectAudience::Everyone => true,
+            DirectAudience::Listed => self.direct_user_ids.iter().any(|id| id == user_id),
+        };
+        if admitted && self.is_enabled() {
+            Transfer {
+                download: self.download_transfer,
+                upload: self.upload_transfer,
+            }
+        } else {
+            Transfer {
+                download: TransferMode::Proxied,
+                upload: TransferMode::Proxied,
+            }
+        }
+    }
+
     /// The day egress budgets for a fetch of a file sent by
     /// `sender_user_id`. From a valid block, whatever `enabled` says: a
     /// chunked blob outlives a flag flip. From an invalid block, the
@@ -3120,7 +3277,7 @@ impl E2eeAttachmentFeatures {
     /// that fails. Each fault starts with `features.e2ee_attachments.<key>`
     /// and names, in the same full form, every key it compares against (a
     /// load fault about the whole block names the block). A fault never
-    /// quotes a developer id, only its position. Never panics, whatever the
+    /// quotes a user id, only its position. Never panics, whatever the
     /// values
     pub fn validate(&self) -> Result<(), Vec<String>> {
         let key = |name: &str| format!("{E2EE_ATTACHMENTS_BLOCK}.{name}");
@@ -3294,6 +3451,15 @@ impl E2eeAttachmentFeatures {
                 key("upload_transfer")
             ));
         }
+        // Checked with the switches at `proxied` too: new objects go to this
+        // bucket as soon as it is named
+        if !self.chunked_bucket.is_empty() && !e2ee_attachments_is_bucket_name(&self.chunked_bucket)
+        {
+            faults.push(format!(
+                "{} must be 3 to 63 lowercase letters, digits or hyphens, starting and ending with a letter or digit",
+                key("chunked_bucket")
+            ));
+        }
 
         if self.default_max_bytes > self.developer_max_bytes {
             faults.push(format!(
@@ -3329,16 +3495,11 @@ impl E2eeAttachmentFeatures {
             ));
         }
 
-        let ids_key = key("developer_user_ids");
-        let mut seen = std::collections::HashSet::new();
-        for (at, id) in self.developer_user_ids.iter().enumerate() {
-            if !e2ee_attachments_is_ulid(id) {
-                faults.push(format!(
-                    "{ids_key}[{at}] is not a 26-character upper-case ULID"
-                ));
-            } else if !seen.insert(id.as_str()) {
-                faults.push(format!("{ids_key}[{at}] repeats an earlier entry"));
-            }
+        for (name, ids) in [
+            ("developer_user_ids", &self.developer_user_ids),
+            ("direct_user_ids", &self.direct_user_ids),
+        ] {
+            faults.extend(e2ee_attachments_id_faults(&key(name), ids));
         }
 
         if faults.is_empty() {
@@ -3366,7 +3527,7 @@ impl E2eeAttachmentFeatures {
 
     /// One line for the service log at startup:
     /// `e2ee_attachments: enabled=<effective>, developers=<COUNT>, faults=[...]`.
-    /// Never names a developer id
+    /// Never names a user id
     pub fn startup_report(&self) -> String {
         let faults = self.validate().err().unwrap_or_default();
         if faults.is_empty() {
@@ -9529,9 +9690,9 @@ mod e2ee_attachments_config_tests {
     use config::{Config, Environment, File, FileFormat};
 
     use super::{
-        ae2a_ciphertext_len, E2eeAttachmentFeatures, E2eeAttachmentTier, E2eeEgressLimits, FilesS3,
-        Settings, TransferMode, E2EE_FREE_SELF_ABORTS_PER_DAY, E2EE_ONE_SHOT_PLAINTEXT_BOUNDARY,
-        E2EE_STREAMED_PLAINTEXT_CEILING,
+        ae2a_ciphertext_len, DirectAudience, E2eeAttachmentFeatures, E2eeAttachmentTier,
+        E2eeEgressLimits, FilesS3, Settings, Transfer, TransferMode, E2EE_FREE_SELF_ABORTS_PER_DAY,
+        E2EE_ONE_SHOT_PLAINTEXT_BOUNDARY, E2EE_STREAMED_PLAINTEXT_CEILING,
     };
 
     const EMBEDDED: &str = include_str!("../Revolt.toml");
@@ -10583,6 +10744,8 @@ mod e2ee_attachments_config_tests {
         let block = E2eeAttachmentFeatures::default();
         assert_eq!(block.download_transfer, TransferMode::Proxied);
         assert_eq!(block.upload_transfer, TransferMode::Proxied);
+        assert_eq!(block.direct_audience, DirectAudience::Listed);
+        assert!(block.direct_user_ids.is_empty());
         assert_eq!(block.link_ttl_secs, 60);
         assert_eq!(block.direct_alert_bytes_per_day, 1_000_000_000_000);
         assert!(block.chunked_bucket.is_empty());
@@ -10594,21 +10757,27 @@ mod e2ee_attachments_config_tests {
         assert_eq!(TransferMode::default(), TransferMode::Proxied);
         assert_eq!(TransferMode::Proxied.as_str(), "proxied");
         assert_eq!(TransferMode::Direct.as_str(), "direct");
+        assert_eq!(DirectAudience::default(), DirectAudience::Listed);
+        assert_eq!(DirectAudience::Listed.as_str(), "listed");
+        assert_eq!(DirectAudience::Everyone.as_str(), "everyone");
 
         // The first example stops before the new keys: uncommenting it on a
         // fleet that still has an older build sets none of them
         assert!(!uncommented_example().contains("_transfer"));
         assert!(!uncommented_example().contains("signing"));
+        assert!(!uncommented_example().contains("direct"));
 
         // The second example names every new key at its default
         let example = uncommented_direct_example();
         assert_eq!(
             example.lines().filter(|line| line.contains(" = ")).count(),
-            9
+            11
         );
         for key in [
             "download_transfer",
             "upload_transfer",
+            "direct_audience",
+            "direct_user_ids",
             "link_ttl_secs",
             "direct_alert_bytes_per_day",
             "chunked_bucket",
@@ -11210,6 +11379,8 @@ mod e2ee_attachments_config_tests {
         assert!(debug.contains("download_signing_key_id: <set>"), "{debug}");
         assert!(debug.contains("upload_signing_key_id: <set>"), "{debug}");
         assert!(debug.contains("download_transfer: Direct"), "{debug}");
+        assert!(debug.contains("direct_audience: Listed"), "{debug}");
+        assert!(debug.contains("direct_user_ids: <0 ids>"), "{debug}");
         assert!(debug.contains(&format!("chunked_bucket: {BUCKET:?}")), "{debug}");
         assert_no_signing_value("the report", &block.startup_report());
 
@@ -11286,6 +11457,727 @@ mod e2ee_attachments_config_tests {
                 assert_eq!(faults.len(), 3, "{faults:?}");
             }
         }
+    }
+
+    // Who may go direct
+
+    const PROXIED: Transfer = Transfer {
+        download: TransferMode::Proxied,
+        upload: TransferMode::Proxied,
+    };
+
+    const BUCKET_FAULT: &str = "features.e2ee_attachments.chunked_bucket must be 3 to 63 \
+                                lowercase letters, digits or hyphens, starting and ending with \
+                                a letter or digit";
+
+    /// Each direction alone at direct, then both, with every credential, and
+    /// what a caller in the audience gets
+    fn direct_switches() -> [(&'static str, E2eeAttachmentFeatures, Transfer); 3] {
+        let download = direct_download();
+        let mut upload = direct_both();
+        upload.download_transfer = TransferMode::Proxied;
+        [
+            (
+                "download",
+                download,
+                Transfer {
+                    download: TransferMode::Direct,
+                    upload: TransferMode::Proxied,
+                },
+            ),
+            (
+                "upload",
+                upload,
+                Transfer {
+                    download: TransferMode::Proxied,
+                    upload: TransferMode::Direct,
+                },
+            ),
+            (
+                "both",
+                direct_both(),
+                Transfer {
+                    download: TransferMode::Direct,
+                    upload: TransferMode::Direct,
+                },
+            ),
+        ]
+    }
+
+    #[test]
+    fn transfer_for_defaults_give_nobody_direct() {
+        assert_eq!(
+            E2eeAttachmentFeatures::default().transfer_for(DEV_A),
+            PROXIED
+        );
+        assert_eq!(switched_on().transfer_for(DEV_A), PROXIED);
+        for (switch, block, _) in direct_switches() {
+            assert_eq!(block.direct_audience, DirectAudience::Listed, "{switch}");
+            assert!(block.is_enabled(), "{switch}");
+            assert_eq!(block.transfer_for(DEV_A), PROXIED, "{switch}");
+        }
+
+        // Through the loader: switches alone, without either new key
+        let loaded = build(
+            &[
+                EMBEDDED,
+                "[features.e2ee_attachments]\nenabled = true\ndownload_transfer = \"direct\"\nupload_transfer = \"direct\"\nchunked_bucket = \"e2ee-chunked-test\"\n",
+            ],
+            &[],
+        )
+        .features
+        .e2ee_attachments;
+        assert!(loaded.is_enabled());
+        assert_eq!(loaded.direct_audience, DirectAudience::Listed);
+        assert!(loaded.direct_user_ids.is_empty());
+        assert_eq!(loaded.transfer_for(DEV_A), PROXIED);
+    }
+
+    #[test]
+    fn transfer_for_listed_caller_follows_each_switch() {
+        for (switch, mut block, expected) in direct_switches() {
+            block.direct_user_ids = vec![DEV_A.to_owned(), DEV_B.to_owned()];
+            assert_eq!(block.transfer_for(DEV_A), expected, "{switch}");
+            assert_eq!(block.transfer_for(DEV_B), expected, "{switch}");
+            // As autumn reads the block
+            let autumn = block.for_autumn();
+            assert_eq!(autumn.transfer_for(DEV_A), expected, "{switch}");
+        }
+
+        // Being listed is no switch of its own
+        let mut proxied = switched_on();
+        proxied.direct_user_ids = vec![DEV_A.to_owned()];
+        assert!(proxied.is_enabled());
+        assert_eq!(proxied.transfer_for(DEV_A), PROXIED);
+    }
+
+    #[test]
+    fn transfer_for_unlisted_caller_is_proxied() {
+        for (switch, mut block, expected) in direct_switches() {
+            block.direct_user_ids = vec![DEV_A.to_owned()];
+            // Control: the block does hand out direct to the listed caller
+            assert_eq!(block.transfer_for(DEV_A), expected, "{switch}");
+            assert_eq!(block.transfer_for(DEV_B), PROXIED, "{switch}");
+            assert_eq!(block.transfer_for(""), PROXIED, "{switch}");
+        }
+    }
+
+    #[test]
+    fn transfer_for_empty_list_is_nobody() {
+        for (switch, block, _) in direct_switches() {
+            assert!(block.direct_user_ids.is_empty());
+            // A valid block that is on, not a fault
+            assert_eq!(block.validate(), Ok(()), "{switch}");
+            assert!(block.is_enabled(), "{switch}");
+            for caller in [DEV_A, DEV_B, ""] {
+                assert_eq!(block.transfer_for(caller), PROXIED, "{switch}");
+            }
+        }
+    }
+
+    #[test]
+    fn transfer_for_everyone_admits_every_caller() {
+        for (switch, mut block, expected) in direct_switches() {
+            block.direct_audience = DirectAudience::Everyone;
+            assert_eq!(block.validate(), Ok(()), "{switch}");
+            assert_eq!(block.transfer_for(DEV_A), expected, "{switch}");
+            assert_eq!(block.transfer_for(DEV_B), expected, "{switch}");
+
+            // A list left in place narrows nothing
+            block.direct_user_ids = vec![DEV_A.to_owned()];
+            assert_eq!(block.transfer_for(DEV_B), expected, "{switch}");
+        }
+
+        // The switches still decide
+        let mut proxied = switched_on();
+        proxied.direct_audience = DirectAudience::Everyone;
+        assert!(proxied.is_enabled());
+        assert_eq!(proxied.transfer_for(DEV_A), PROXIED);
+    }
+
+    #[test]
+    fn transfer_for_disabled_block_is_proxied() {
+        for audience in [DirectAudience::Listed, DirectAudience::Everyone] {
+            for (switch, mut block, expected) in direct_switches() {
+                block.direct_audience = audience;
+                block.direct_user_ids = vec![DEV_A.to_owned()];
+                assert_eq!(block.transfer_for(DEV_A), expected, "{switch}");
+
+                block.enabled = false;
+                assert_eq!(block.validate(), Ok(()), "{switch}");
+                assert_eq!(block.transfer_for(DEV_A), PROXIED, "{switch} {audience:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn transfer_for_faulty_block_is_proxied() {
+        for audience in [DirectAudience::Listed, DirectAudience::Everyone] {
+            for (switch, mut base, expected) in direct_switches() {
+                base.direct_audience = audience;
+                base.direct_user_ids = vec![DEV_A.to_owned()];
+                assert_eq!(base.transfer_for(DEV_A), expected, "{switch}");
+
+                // A validator fault, of a key that has nothing to do with it
+                let mut invalid = base.clone();
+                invalid.default_budget_bytes = 1;
+                assert_eq!(
+                    invalid.transfer_for(DEV_A),
+                    PROXIED,
+                    "{switch} {audience:?}"
+                );
+
+                // Another entry of the list itself
+                let mut bad_list = base.clone();
+                bad_list.direct_user_ids.push(DEV_B.to_lowercase());
+                assert_eq!(
+                    bad_list.transfer_for(DEV_A),
+                    PROXIED,
+                    "{switch} {audience:?}"
+                );
+
+                // A missing signing secret, which only autumn's reading knows
+                let mut unsigned = base.clone();
+                unsigned.download_signing_secret.clear();
+                unsigned.upload_signing_secret.clear();
+                assert_eq!(
+                    unsigned.for_autumn().transfer_for(DEV_A),
+                    PROXIED,
+                    "{switch} {audience:?}"
+                );
+            }
+        }
+
+        // A load fault, through the loader
+        let good = "[features.e2ee_attachments]\nenabled = true\ndownload_transfer = \"direct\"\nupload_transfer = \"direct\"\nchunked_bucket = \"e2ee-chunked-test\"\ndirect_audience = \"everyone\"\n";
+        let loaded = build(&[EMBEDDED, good], &[]).features.e2ee_attachments;
+        assert_eq!(
+            loaded.transfer_for(DEV_A),
+            Transfer {
+                download: TransferMode::Direct,
+                upload: TransferMode::Direct,
+            }
+        );
+        let bad = format!("{good}not_a_setting = 1\n");
+        let loaded = build(&[EMBEDDED, bad.as_str()], &[])
+            .features
+            .e2ee_attachments;
+        assert_eq!(loaded.download_transfer, TransferMode::Direct);
+        assert_eq!(loaded.direct_audience, DirectAudience::Everyone);
+        assert_eq!(loaded.transfer_for(DEV_A), PROXIED);
+    }
+
+    #[test]
+    fn direct_list_and_developer_list_are_separate() {
+        for (switch, mut block, expected) in direct_switches() {
+            // The developer list alone gives nobody direct
+            block.developer_user_ids = vec![DEV_A.to_owned()];
+            assert!(block.is_enabled(), "{switch}");
+            assert!(block.tier_for(DEV_A).developer, "{switch}");
+            assert_eq!(block.transfer_for(DEV_A), PROXIED, "{switch}");
+
+            // And a listed caller stays on the default tier
+            block.direct_user_ids = vec![DEV_B.to_owned()];
+            assert_eq!(block.transfer_for(DEV_B), expected, "{switch}");
+            assert_eq!(block.transfer_for(DEV_A), PROXIED, "{switch}");
+            assert_eq!(block.tier_for(DEV_B), default_tier(), "{switch}");
+            assert_eq!(block.egress_limits_for(DEV_B), default_egress(), "{switch}");
+
+            // The same id may be on both lists
+            block.direct_user_ids.push(DEV_A.to_owned());
+            assert_eq!(block.validate(), Ok(()), "{switch}");
+            assert_eq!(block.transfer_for(DEV_A), expected, "{switch}");
+            assert!(block.tier_for(DEV_A).developer, "{switch}");
+        }
+    }
+
+    #[test]
+    fn transfer_for_matches_the_exact_id_only() {
+        let near = [
+            DEV_A.to_lowercase(),
+            format!(" {DEV_A}"),
+            format!("{DEV_A} "),
+            format!("{DEV_A}\n"),
+            DEV_A[..25].to_owned(),
+            format!("{DEV_A}0"),
+        ];
+        for (switch, mut block, expected) in direct_switches() {
+            block.direct_user_ids = vec![DEV_A.to_owned()];
+            assert_eq!(block.transfer_for(DEV_A), expected, "{switch}");
+            for caller in &near {
+                assert_eq!(block.transfer_for(caller), PROXIED, "{switch} {caller:?}");
+            }
+
+            // The other way round, a list entry that is not a plain id lets
+            // nobody in, the caller who sends the very same text included
+            for entry in &near {
+                block.direct_user_ids = vec![entry.clone()];
+                assert_eq!(block.transfer_for(DEV_A), PROXIED, "{switch} {entry:?}");
+                assert_eq!(block.transfer_for(entry), PROXIED, "{switch} {entry:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn both_id_lists_get_the_same_checks() {
+        type Set = fn(&mut E2eeAttachmentFeatures, Vec<String>);
+        let lists: &[(&str, Set)] = &[
+            ("developer_user_ids", |b, ids| b.developer_user_ids = ids),
+            ("direct_user_ids", |b, ids| b.direct_user_ids = ids),
+        ];
+        let not_a_ulid = "is not a 26-character upper-case ULID";
+        let repeats = "repeats an earlier entry";
+        let rows: &[(&str, Vec<String>, &[(usize, &str)])] = &[
+            ("good ids", vec![DEV_A.to_owned(), DEV_B.to_owned()], &[]),
+            ("an empty entry", vec![String::new()], &[(0, not_a_ulid)]),
+            (
+                "25 characters",
+                vec![DEV_A[..25].to_owned()],
+                &[(0, not_a_ulid)],
+            ),
+            (
+                "27 characters",
+                vec![format!("{DEV_A}0")],
+                &[(0, not_a_ulid)],
+            ),
+            (
+                "lower case, second",
+                vec![DEV_A.to_owned(), DEV_B.to_lowercase()],
+                &[(1, not_a_ulid)],
+            ),
+            ("padded", vec![format!(" {DEV_A}")], &[(0, not_a_ulid)]),
+            (
+                "outside Crockford base32",
+                vec![format!("{}U", &DEV_A[..25])],
+                &[(0, not_a_ulid)],
+            ),
+            (
+                "above 128 bits",
+                vec![format!("8{}", &DEV_A[1..])],
+                &[(0, not_a_ulid)],
+            ),
+            (
+                "a repeat, third",
+                vec![DEV_A.to_owned(), DEV_B.to_owned(), DEV_A.to_owned()],
+                &[(2, repeats)],
+            ),
+            (
+                "one of each",
+                vec![DEV_A.to_owned(), DEV_A.to_owned(), DEV_B[..25].to_owned()],
+                &[(1, repeats), (2, not_a_ulid)],
+            ),
+        ];
+
+        for (key, set) in lists {
+            for (rule, ids, expected) in rows {
+                let mut block = switched_on();
+                set(&mut block, ids.clone());
+                let expected: Vec<String> = expected
+                    .iter()
+                    .map(|(at, fault)| format!("features.e2ee_attachments.{key}[{at}] {fault}"))
+                    .collect();
+                assert_eq!(
+                    block.validate().err().unwrap_or_default(),
+                    expected,
+                    "{key}: {rule}"
+                );
+                assert_eq!(block.is_enabled(), expected.is_empty(), "{key}: {rule}");
+            }
+        }
+    }
+
+    #[test]
+    fn direct_ids_never_logged() {
+        let lower_b = DEV_B.to_lowercase();
+        let ids = [&DEV_A[..25], &DEV_B[..25], &lower_b[..25]];
+        let assert_no_id = |what: &str, text: &str| {
+            for id in ids {
+                assert!(!text.contains(id), "{what} names a listed id: {text}");
+            }
+        };
+
+        let mut block = direct_both();
+        block.direct_user_ids = vec![DEV_A.to_owned(), DEV_B.to_owned()];
+        assert!(block.is_enabled());
+        let debug = format!("{block:?}");
+        assert!(debug.contains("direct_user_ids: <2 ids>"), "{debug}");
+        assert!(debug.contains("direct_audience: Listed"), "{debug}");
+        assert_no_id("Debug", &debug);
+        assert_no_id("the report", &block.startup_report());
+        block.direct_audience = DirectAudience::Everyone;
+        let debug = format!("{block:?}");
+        assert!(debug.contains("direct_audience: Everyone"), "{debug}");
+
+        // Faults about ids name the position only
+        block.direct_user_ids = vec![
+            DEV_A.to_owned(),
+            DEV_A.to_owned(),
+            lower_b.clone(),
+            DEV_B[..25].to_owned(),
+        ];
+        let faults = block.validate().expect_err("bad ids are faults");
+        assert_eq!(faults.len(), 3, "{faults:?}");
+        assert_no_id("the faults", &faults.join("; "));
+        let report = block.startup_report();
+        assert!(
+            report.contains("features.e2ee_attachments.direct_user_ids[2] "),
+            "{report}"
+        );
+        assert_no_id("the faulty report", &report);
+        assert_no_id("the faulty Debug", &format!("{block:?}"));
+
+        // Through the loader: a good list, a list of the wrong shape, an id
+        // in the place of the audience word, and the env string with a bad id
+        type Source<'a> = (&'a str, &'a [(&'a str, &'a str)], bool);
+        let sources: &[Source] = &[
+            (
+                "[features.e2ee_attachments]\nenabled = true\ndirect_user_ids = [\"01ARZ3NDEKTSV4RRFFQ69G5FAV\", \"01BX5ZZKBKACTAV9WEVGEMMVRZ\"]\n",
+                &[],
+                true,
+            ),
+            (
+                "[features.e2ee_attachments]\nenabled = true\ndirect_user_ids = [[\"01ARZ3NDEKTSV4RRFFQ69G5FAV\"]]\n",
+                &[],
+                false,
+            ),
+            (
+                "[features.e2ee_attachments]\nenabled = true\ndirect_audience = \"01ARZ3NDEKTSV4RRFFQ69G5FAV\"\n",
+                &[],
+                false,
+            ),
+            (
+                "[features.e2ee_attachments]\nenabled = true\n",
+                &[(
+                    "REVOLT__FEATURES__E2EE_ATTACHMENTS__DIRECT_USER_IDS",
+                    "01ARZ3NDEKTSV4RRFFQ69G5FAV,01bx5zzkbkactav9wevgemmvrz",
+                )],
+                false,
+            ),
+        ];
+        for (toml, env, on) in sources {
+            let settings = build(&[EMBEDDED, *toml], env);
+            assert_no_id("the Settings Debug", &format!("{settings:?}"));
+            let block = &settings.features.e2ee_attachments;
+            assert_eq!(block.is_enabled(), *on, "{toml}");
+            assert_no_id("the loaded report", &block.startup_report());
+            assert_no_id(
+                "the loaded faults",
+                &block.validate().err().unwrap_or_default().join("; "),
+            );
+        }
+    }
+
+    #[test]
+    fn direct_audience_and_ids_load_from_file_and_env() {
+        let file = build(
+            &[
+                EMBEDDED,
+                "[features.e2ee_attachments]\nenabled = true\ndownload_transfer = \"direct\"\nchunked_bucket = \"e2ee-chunked-test\"\ndirect_audience = \"listed\"\ndirect_user_ids = [\"01ARZ3NDEKTSV4RRFFQ69G5FAV\", \"01BX5ZZKBKACTAV9WEVGEMMVRZ\"]\n",
+            ],
+            &[],
+        )
+        .features
+        .e2ee_attachments;
+        assert_eq!(file.validate(), Ok(()));
+        assert!(file.is_enabled());
+        assert_eq!(file.direct_audience, DirectAudience::Listed);
+        assert_eq!(file.direct_user_ids, vec![DEV_A, DEV_B]);
+        assert!(file.developer_user_ids.is_empty());
+        assert_eq!(file.transfer_for(DEV_B).download, TransferMode::Direct);
+
+        // One comma-separated string: spaces and a trailing comma are fine
+        let ids = format!("{DEV_A}, {DEV_B},");
+        let env = build(
+            &[EMBEDDED],
+            &[
+                ("REVOLT__FEATURES__E2EE_ATTACHMENTS__ENABLED", "true"),
+                (
+                    "REVOLT__FEATURES__E2EE_ATTACHMENTS__UPLOAD_TRANSFER",
+                    "direct",
+                ),
+                ("REVOLT__FEATURES__E2EE_ATTACHMENTS__CHUNKED_BUCKET", BUCKET),
+                (
+                    "REVOLT__FEATURES__E2EE_ATTACHMENTS__DIRECT_AUDIENCE",
+                    "listed",
+                ),
+                (
+                    "REVOLT__FEATURES__E2EE_ATTACHMENTS__DIRECT_USER_IDS",
+                    ids.as_str(),
+                ),
+            ],
+        )
+        .features
+        .e2ee_attachments;
+        assert_eq!(env.validate(), Ok(()));
+        assert!(env.is_enabled());
+        assert_eq!(env.direct_audience, DirectAudience::Listed);
+        assert_eq!(env.direct_user_ids, vec![DEV_A, DEV_B]);
+        assert_eq!(env.transfer_for(DEV_A).upload, TransferMode::Direct);
+
+        // The other word, in both forms; the environment wins over the file
+        let file = build(
+            &[
+                EMBEDDED,
+                "[features.e2ee_attachments]\nenabled = true\ndirect_audience = \"everyone\"\n",
+            ],
+            &[],
+        )
+        .features
+        .e2ee_attachments;
+        assert!(file.is_enabled());
+        assert_eq!(file.direct_audience, DirectAudience::Everyone);
+        let env = build(
+            &[
+                EMBEDDED,
+                "[features.e2ee_attachments]\nenabled = true\ndirect_audience = \"listed\"\n",
+            ],
+            &[(
+                "REVOLT__FEATURES__E2EE_ATTACHMENTS__DIRECT_AUDIENCE",
+                "everyone",
+            )],
+        )
+        .features
+        .e2ee_attachments;
+        assert!(env.is_enabled());
+        assert_eq!(env.direct_audience, DirectAudience::Everyone);
+    }
+
+    /// Each fault is asserted whole, so it cannot quote the value
+    #[test]
+    fn direct_audience_other_word_or_type_is_load_fault() {
+        let fault = "features.e2ee_attachments.direct_audience must be listed or everyone";
+        for value in [
+            "\"nobody\"",
+            "\"Everyone\"",
+            "\"LISTED\"",
+            "\" everyone\"",
+            "\"everyone \"",
+            "\"\"",
+            "true",
+            "1",
+            "[\"everyone\"]",
+            "{ everyone = true }",
+        ] {
+            let toml = format!(
+                "[features.e2ee_attachments]\nenabled = true\ndownload_transfer = \"direct\"\nchunked_bucket = \"e2ee-chunked-test\"\ndirect_audience = {value}\n"
+            );
+            let block = build(&[EMBEDDED, toml.as_str()], &[])
+                .features
+                .e2ee_attachments;
+            assert_eq!(block.validate(), Err(vec![fault.to_owned()]), "{toml}");
+            assert!(!block.is_enabled(), "{toml}");
+            assert_eq!(block.direct_audience, DirectAudience::Listed, "{toml}");
+            assert_eq!(block.transfer_for(DEV_A), PROXIED, "{toml}");
+            assert!(
+                block
+                    .startup_report()
+                    .ends_with(&format!("faults=[{fault}]")),
+                "{toml}"
+            );
+        }
+
+        let env = build(
+            &[EMBEDDED],
+            &[
+                ("REVOLT__FEATURES__E2EE_ATTACHMENTS__ENABLED", "true"),
+                ("REVOLT__FEATURES__E2EE_ATTACHMENTS__DIRECT_AUDIENCE", "all"),
+            ],
+        )
+        .features
+        .e2ee_attachments;
+        assert_eq!(env.validate(), Err(vec![fault.to_owned()]));
+        assert!(!env.is_enabled());
+    }
+
+    #[test]
+    fn direct_user_ids_wrong_type_is_load_fault() {
+        for value in [
+            "5",
+            "true",
+            "[1]",
+            "[[\"01ARZ3NDEKTSV4RRFFQ69G5FAV\"]]",
+            "{ a = 1 }",
+        ] {
+            let toml =
+                format!("[features.e2ee_attachments]\nenabled = true\ndirect_user_ids = {value}\n");
+            let block = build(&[EMBEDDED, toml.as_str()], &[])
+                .features
+                .e2ee_attachments;
+            assert_eq!(
+                block.validate(),
+                Err(vec![
+                    "features.e2ee_attachments.direct_user_ids has the wrong type or is out of range"
+                        .to_owned()
+                ]),
+                "{toml}"
+            );
+            assert!(!block.is_enabled(), "{toml}");
+            assert!(block.direct_user_ids.is_empty(), "{toml}");
+        }
+    }
+
+    #[test]
+    fn chunked_bucket_name_rule() {
+        let longest = "a".repeat(63);
+        let too_long = "a".repeat(64);
+        let good = [
+            "",
+            "abc",
+            "a-1",
+            "123",
+            "sloga-e2ee-files",
+            "a--b",
+            BUCKET,
+            longest.as_str(),
+        ];
+        let bad = [
+            "sloga.e2ee.files",
+            "Sloga-e2ee-files",
+            "sloga-E2ee-files",
+            "sloga_e2ee_files",
+            "ab",
+            "a",
+            too_long.as_str(),
+            "-sloga-e2ee-files",
+            "sloga-e2ee-files-",
+            "---",
+            " sloga-e2ee-files",
+            "sloga-e2ee-files\n",
+            "sloga/e2ee/files",
+            "sloga-e2ee-fil\u{e9}s",
+        ];
+
+        for name in good {
+            let mut block = switched_on();
+            block.chunked_bucket = name.to_owned();
+            assert_eq!(block.validate(), Ok(()), "{name:?}");
+            assert!(block.is_enabled(), "{name:?}");
+        }
+
+        for name in bad {
+            // With both switches at proxied, and with both at direct
+            for base in [switched_on(), direct_both()] {
+                let mut block = base;
+                assert!(block.is_enabled());
+                block.chunked_bucket = name.to_owned();
+                assert_eq!(
+                    block.validate(),
+                    Err(vec![BUCKET_FAULT.to_owned()]),
+                    "{name:?}"
+                );
+                assert!(!block.is_enabled(), "{name:?}");
+                let report = block.startup_report();
+                assert!(
+                    report.starts_with("e2ee_attachments: FEATURE OFF"),
+                    "{report}"
+                );
+                assert!(
+                    report.ends_with(&format!("faults=[{BUCKET_FAULT}]")),
+                    "{report}"
+                );
+            }
+        }
+
+        // Through the loader. Only a string is a name: a bare word or number
+        // is a fault, although its text would pass the rule
+        let wrong_type =
+            "features.e2ee_attachments.chunked_bucket has the wrong type or is out of range";
+        for (value, fault) in [
+            ("\"sloga-e2ee-files\"", None),
+            ("\"false\"", None),
+            ("\"123\"", None),
+            ("\"sloga.e2ee.files\"", Some(BUCKET_FAULT)),
+            ("true", Some(wrong_type)),
+            ("false", Some(wrong_type)),
+            ("123", Some(wrong_type)),
+            ("[\"sloga-e2ee-files\"]", Some(wrong_type)),
+        ] {
+            let toml =
+                format!("[features.e2ee_attachments]\nenabled = true\nchunked_bucket = {value}\n");
+            let block = build(&[EMBEDDED, toml.as_str()], &[])
+                .features
+                .e2ee_attachments;
+            let expected: Vec<String> = fault.iter().map(|fault| fault.to_string()).collect();
+            assert_eq!(
+                block.validate().err().unwrap_or_default(),
+                expected,
+                "{value}"
+            );
+            assert_eq!(block.is_enabled(), fault.is_none(), "{value}");
+        }
+
+        // An environment value is a string whatever it looks like, so a name
+        // of digits only stays usable there
+        for name in ["123", "false", "sloga-e2ee-files"] {
+            let block = build(
+                &[EMBEDDED, "[features.e2ee_attachments]\nenabled = true\n"],
+                &[("REVOLT__FEATURES__E2EE_ATTACHMENTS__CHUNKED_BUCKET", name)],
+            )
+            .features
+            .e2ee_attachments;
+            assert_eq!(block.validate(), Ok(()), "{name}");
+            assert_eq!(block.chunked_bucket, name);
+        }
+    }
+
+    /// An id or a secret in the place of a key must not reach the log
+    #[test]
+    fn unknown_key_is_named_only_when_it_is_a_plain_word() {
+        let hidden = "features.e2ee_attachments.<key not shown> is not a known setting";
+        let lower_a = DEV_A.to_lowercase();
+        for (key, fault) in [
+            (
+                "direct_user_idz",
+                "features.e2ee_attachments.direct_user_idz is not a known setting",
+            ),
+            (DEV_A, hidden),
+            (lower_a.as_str(), hidden),
+            ("k3y", hidden),
+            ("max-bytes", hidden),
+        ] {
+            let toml = format!("[features.e2ee_attachments]\nenabled = true\n\"{key}\" = true\n");
+            let settings = build(&[EMBEDDED, toml.as_str()], &[]);
+            let block = &settings.features.e2ee_attachments;
+            assert_eq!(block.validate(), Err(vec![fault.to_owned()]), "{key}");
+            assert!(!block.is_enabled(), "{key}");
+            if fault == hidden {
+                for text in [block.startup_report(), format!("{settings:?}")] {
+                    assert!(!text.contains(key), "{key} is quoted: {text}");
+                }
+            }
+        }
+
+        // The environment form of the same slip
+        let name = format!("REVOLT__FEATURES__E2EE_ATTACHMENTS__{DEV_A}");
+        let env = build(&[EMBEDDED], &[(name.as_str(), "true")])
+            .features
+            .e2ee_attachments;
+        assert_eq!(env.validate(), Err(vec![hidden.to_owned()]));
+    }
+
+    /// The operator notes in the embedded Revolt.toml name the order of the
+    /// steps back to an older build
+    #[test]
+    fn revolt_toml_documents_the_way_back() {
+        let notes: String = EMBEDDED
+            .lines()
+            .skip_while(|line| *line != EXAMPLE_HEADER)
+            .take_while(|line| line.starts_with('#'))
+            .map(|line| line.trim_start_matches('#'))
+            .collect();
+        let at = |text: &str| {
+            notes
+                .find(text)
+                .unwrap_or_else(|| panic!("the notes must say {text:?}"))
+        };
+        let proxied = at("first set both switches to \"proxied\"");
+        let remove = at("then remove these two keys");
+        let binary = at("then change the binary");
+        assert!(proxied < remove && remove < binary);
+        at("only once both crond and autumn run a build that knows them");
+        // The two ways back name their builds
+        at("before going back to a build older than slice 3b");
+        at("To go back to a slice 3b build without them, first set both switches");
     }
 
     #[test]

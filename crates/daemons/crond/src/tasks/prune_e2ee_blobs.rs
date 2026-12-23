@@ -16,7 +16,9 @@
 //! 2. Chunked: a chunked blob carries its own retention, `expires_at` (the
 //!    sender's tier: 48 hours or 6 days), and goes once that has passed. Read
 //!    in batches; the pass goes on only while a full batch lost a row, so a
-//!    store that refuses every delete ends it until the next tick.
+//!    store that refuses every delete ends it until the next tick. It logs
+//!    how many went, and how many of those a device had started to download
+//!    and never finished.
 //! 3. Backstop: every blob, chunked ones included, 30 days after upload.
 //! 4. Orphan objects (F2): the objects under `e2ee_chunked/` that neither an
 //!    upload session nor a blob row owns, in the default bucket and, when
@@ -134,6 +136,11 @@ trait Backend {
     async fn e2ee_blob(&self, id: &str) -> Result<Option<E2EEBlob>> {
         found(self.db().fetch_e2ee_blob(id).await)
     }
+
+    /// Passes 1 to 3: whether the row was there
+    async fn delete_row(&self, id: &str) -> Result<bool> {
+        self.db().delete_e2ee_blob(id).await
+    }
 }
 
 /// Production
@@ -250,33 +257,67 @@ fn unix_seconds(at: Timestamp) -> i64 {
     at.duration_since(Timestamp::UNIX_EPOCH).whole_seconds()
 }
 
+/// What became of one blob
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Removal {
+    /// The object and the row are deleted
+    Removed,
+    /// The object is deleted; the row was gone already (its last device
+    /// acked since the listing, or another replica took it)
+    AlreadyGone,
+    /// The store refused the delete; both stay for the next sweep
+    Kept,
+}
+
 /// Delete one blob: the object first, at `object_path()`, the row second.
-/// A failed store delete keeps the row for the next sweep (`false`).
-async fn remove<B: Backend>(backend: &B, blob: &E2EEBlob) -> Result<bool> {
+/// A failed store delete keeps the row for the next sweep.
+async fn remove<B: Backend>(backend: &B, blob: &E2EEBlob) -> Result<Removal> {
     match backend.delete(&blob.bucket_id, &blob.object_path()).await {
         Ok(()) => {
-            backend.db().delete_e2ee_blob(&blob.id).await?;
-            Ok(true)
+            if backend.delete_row(&blob.id).await? {
+                Ok(Removal::Removed)
+            } else {
+                Ok(Removal::AlreadyGone)
+            }
         }
         Err(error) => {
             error!(
-                "failed to delete expired E2EE blob {} from S3 (will retry next sweep): {error:?}",
-                blob.id
+                "failed to delete expired E2EE blob {} from S3 bucket={} (will retry next sweep): \
+                 {error:?}",
+                blob.id, blob.bucket_id
             );
-            Ok(false)
+            Ok(Removal::Kept)
         }
     }
 }
 
-/// Delete every blob of `due`; how many went
-async fn remove_all<B: Backend>(backend: &B, due: &[E2EEBlob]) -> Result<u64> {
-    let mut removed = 0;
+/// What `remove_all` did
+#[derive(Default)]
+struct RemovedAll<'a> {
+    /// How many blobs went, those whose row was gone already included
+    swept: u64,
+    /// The rows deleted here, as listed
+    rows: Vec<&'a E2EEBlob>,
+}
+
+/// Delete every blob of `due`, added to `all`. A failed row delete ends it;
+/// `all` then holds what went before it.
+async fn remove_all<'a, B: Backend>(
+    backend: &B,
+    due: &'a [E2EEBlob],
+    all: &mut RemovedAll<'a>,
+) -> Result<()> {
     for blob in due {
-        if remove(backend, blob).await? {
-            removed += 1;
+        match remove(backend, blob).await? {
+            Removal::Removed => {
+                all.swept += 1;
+                all.rows.push(blob);
+            }
+            Removal::AlreadyGone => all.swept += 1,
+            Removal::Kept => {}
         }
     }
-    Ok(removed)
+    Ok(())
 }
 
 /// Pass 1: the one-shot blobs over 10 MiB uploaded more than 24 hours ago
@@ -291,23 +332,82 @@ async fn sweep_large<B: Backend>(backend: &B, now: Timestamp) -> Result<u64> {
             LARGE_PASS_TAKES_CHUNKED,
         )
         .await?;
-    remove_all(backend, &due).await
+    let mut removed = RemovedAll::default();
+    remove_all(backend, &due, &mut removed).await?;
+    Ok(removed.swept)
 }
 
-/// Pass 2: the chunked blobs whose `expires_at` has passed, `limit` rows a
-/// read. Goes on while a read was full and lost a row; a full read that
-/// lost none (the store refuses the deletes) would come back unchanged.
+/// What pass 2 logs about the rows it removed
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+struct ExpiredCounts {
+    expired: u64,
+    /// Those that at least one device started to download and never finished
+    unfinished: u64,
+}
+
+impl ExpiredCounts {
+    fn of(removed: &[&E2EEBlob]) -> ExpiredCounts {
+        let unfinished = removed
+            .iter()
+            .filter(|blob| {
+                blob.recipients
+                    .iter()
+                    .any(|device| device.served > 0 && !device.fetched)
+            })
+            .count();
+        ExpiredCounts {
+            expired: removed.len() as u64,
+            unfinished: unfinished as u64,
+        }
+    }
+
+    fn add(&mut self, other: ExpiredCounts) {
+        self.expired += other.expired;
+        self.unfinished += other.unfinished;
+    }
+
+    /// The two totals, never an id
+    fn summary(&self) -> String {
+        format!(
+            "E2EE_CHUNKED_EXPIRED expired={} started_not_finished={}",
+            self.expired, self.unfinished
+        )
+    }
+}
+
+/// Pass 2: the chunked blobs whose `expires_at` has passed. The counts are
+/// logged when it fails as well: the rows it deleted by then are not listed
+/// again.
 async fn sweep_chunked<B: Backend>(backend: &B, now: Timestamp, limit: i64) -> Result<u64> {
+    let mut counts = ExpiredCounts::default();
+    let swept = expire_chunked(backend, now, limit, &mut counts).await;
+    info!("{}", counts.summary());
+    swept
+}
+
+/// Pass 2, `limit` rows a read: how many blobs went; the rows it deleted are
+/// added to `counts`, up to the error if there is one. Goes on while a read
+/// was full and lost a row; a full read that lost none (the store refuses
+/// the deletes) would come back unchanged.
+async fn expire_chunked<B: Backend>(
+    backend: &B,
+    now: Timestamp,
+    limit: i64,
+    counts: &mut ExpiredCounts,
+) -> Result<u64> {
     let db = backend.db();
     let mut swept = 0;
 
     loop {
         let batch = db.fetch_expired_chunked_e2ee_blobs(now, limit).await?;
         let full = batch.len() as i64 >= limit;
-        let removed = remove_all(backend, &batch).await?;
-        swept += removed;
+        let mut removed = RemovedAll::default();
+        let done = remove_all(backend, &batch, &mut removed).await;
+        counts.add(ExpiredCounts::of(&removed.rows));
+        done?;
+        swept += removed.swept;
 
-        if !full || removed == 0 {
+        if !full || removed.swept == 0 {
             return Ok(swept);
         }
     }
@@ -320,7 +420,9 @@ async fn sweep_backstop<B: Backend>(backend: &B, now: Timestamp) -> Result<u64> 
         .db()
         .fetch_expired_e2ee_blobs(&threshold, 0, None, true)
         .await?;
-    remove_all(backend, &due).await
+    let mut removed = RemovedAll::default();
+    remove_all(backend, &due, &mut removed).await?;
+    Ok(removed.swept)
 }
 
 /// Whether the object at `key` has an owner: the upload session at that
@@ -356,11 +458,20 @@ enum Verdict {
     Delete,
 }
 
-/// Whether pass 4 deletes `object`. Every doubt keeps it.
-async fn judge_object<B: Backend>(backend: &B, object: &S3ObjectInfo, now: Timestamp) -> Verdict {
+/// Whether pass 4 deletes `object`, listed in `bucket_id`. Every doubt keeps
+/// it.
+async fn judge_object<B: Backend>(
+    backend: &B,
+    bucket_id: &str,
+    object: &S3ObjectInfo,
+    now: Timestamp,
+) -> Verdict {
     // Never outside `e2ee_chunked/`, whatever the store was asked or answered
     let Some(id) = object.key.strip_prefix(E2EE_CHUNKED_PREFIX) else {
-        warn!("E2EE_CHUNKED_ORPHAN_OUTSIDE_PREFIX key={}: left alone", object.key);
+        warn!(
+            "E2EE_CHUNKED_ORPHAN_OUTSIDE_PREFIX key={} bucket={bucket_id}: left alone",
+            object.key
+        );
         return Verdict::Keep;
     };
     // The age is the store's; an object without one stays
@@ -381,7 +492,8 @@ async fn judge_object<B: Backend>(backend: &B, object: &S3ObjectInfo, now: Times
             Ok(true) => return Verdict::Keep,
             Err(error) => {
                 error!(
-                    "E2EE_CHUNKED_ORPHAN_KEPT key={}: ownership unreadable: {error:?}",
+                    "E2EE_CHUNKED_ORPHAN_KEPT key={} bucket={bucket_id}: ownership unreadable: \
+                     {error:?}",
                     object.key
                 );
                 return Verdict::Unreadable;
@@ -439,7 +551,7 @@ async fn sweep_orphans_in<B: Backend>(
 
     for object in objects {
         counts.listed += 1;
-        match judge_object(backend, &object, now).await {
+        match judge_object(backend, bucket_id, &object, now).await {
             Verdict::Keep => counts.kept += 1,
             Verdict::Young => counts.young += 1,
             Verdict::Unreadable => {
@@ -449,14 +561,17 @@ async fn sweep_orphans_in<B: Backend>(
             Verdict::Delete => match backend.delete(bucket_id, &object.key).await {
                 Ok(()) => {
                     counts.deleted += 1;
-                    info!("E2EE_CHUNKED_ORPHAN_DELETED key={}", object.key);
+                    info!(
+                        "E2EE_CHUNKED_ORPHAN_DELETED key={} bucket={bucket_id}",
+                        object.key
+                    );
                 }
                 Err(error) => {
                     counts.kept += 1;
                     counts.failed += 1;
                     error!(
-                        "E2EE_CHUNKED_ORPHAN_KEPT key={}: delete failed, retrying next sweep: \
-                         {error:?}",
+                        "E2EE_CHUNKED_ORPHAN_KEPT key={} bucket={bucket_id}: delete failed, \
+                         retrying next sweep: {error:?}",
                         object.key
                     );
                 }
@@ -477,6 +592,7 @@ mod tests {
     use std::{
         cell::{Cell, RefCell},
         collections::{BTreeMap, BTreeSet, HashSet},
+        sync::Once,
     };
 
     use revolt_config::TransferMode;
@@ -603,7 +719,8 @@ mod tests {
         /// Every store call, in order, as `<call>:<key>`
         calls: RefCell<Vec<String>>,
         /// Calls that fail, as `<call>:<key>`; `session:<key>` and
-        /// `blob:<id>` fail those database reads
+        /// `blob:<id>` fail those database reads, `row:<id>` a blob row's
+        /// delete
         bad: RefCell<HashSet<String>>,
         every_delete_fails: Cell<bool>,
         /// The store answers a listing with every object it holds
@@ -616,6 +733,9 @@ mod tests {
         /// read of the session's path or of its blob: the row is minted
         /// and the session removed
         handoff: RefCell<Option<(UploadSession, E2EEBlob)>>,
+        /// A blob whose row goes while the store deletes its object: the
+        /// last ack, or another replica
+        gone_meanwhile: RefCell<Option<E2EEBlob>>,
     }
 
     impl<'a> Fake<'a> {
@@ -631,6 +751,7 @@ mod tests {
                 list_hangs: Cell::new(false),
                 late: Default::default(),
                 handoff: Default::default(),
+                gone_meanwhile: Default::default(),
             }
         }
 
@@ -758,6 +879,14 @@ mod tests {
                 return Err(create_error!(InternalError));
             }
             self.objects.borrow_mut().remove(path);
+
+            let gone = self.gone_meanwhile.borrow_mut().take();
+            match gone {
+                Some(blob) if blob.object_path() == path => {
+                    assert!(self.db.delete_e2ee_blob(&blob.id).await.expect("row gone"));
+                }
+                other => *self.gone_meanwhile.borrow_mut() = other,
+            }
             Ok(())
         }
 
@@ -787,6 +916,13 @@ mod tests {
             let read = found(self.db.fetch_e2ee_blob(id).await);
             self.hand_off(&format!("{E2EE_CHUNKED_PREFIX}{id}")).await;
             read
+        }
+
+        async fn delete_row(&self, id: &str) -> Result<bool> {
+            if self.bad.borrow().contains(&format!("row:{id}")) {
+                return Err(create_error!(InternalError));
+            }
+            self.db.delete_e2ee_blob(id).await
         }
     }
 
@@ -1208,6 +1344,299 @@ mod tests {
         assert_eq!(
             fake.calls_of("delete").into_iter().collect::<BTreeSet<_>>(),
             BTreeSet::from([with_object.object_path(), without_object.object_path()])
+        );
+    }
+
+    // -----------------------------------------------------------------
+    // Pass 2, the two numbers it logs
+    // -----------------------------------------------------------------
+
+    /// A chunked blob that expired an hour after its upload at `t0`, with
+    /// one device per (`served`, `fetched`)
+    fn expired_for(t0: Timestamp, devices: &[(i64, bool)]) -> E2EEBlob {
+        let mut blob = blob(t0, 200_000_000, true, Some(after(t0, Duration::hours(1))));
+        blob.recipients = devices
+            .iter()
+            .enumerate()
+            .map(|(n, (served, fetched))| E2EEBlobRecipient {
+                user_id: "01PEBBOB000000000000000000".to_string(),
+                device_id: format!("{n:032}"),
+                fetched: *fetched,
+                served: *served,
+            })
+            .collect();
+        blob
+    }
+
+    fn expired_counts(expired: u64, unfinished: u64) -> ExpiredCounts {
+        ExpiredCounts {
+            expired,
+            unfinished,
+        }
+    }
+
+    /// Pass 2, without its line: how many blobs went, and the counts
+    async fn expire(fake: &Fake<'_>, now: Timestamp, limit: i64) -> (u64, ExpiredCounts) {
+        let mut counts = ExpiredCounts::default();
+        let swept = expire_chunked(fake, now, limit, &mut counts)
+            .await
+            .expect("pass 2");
+        (swept, counts)
+    }
+
+    thread_local! {
+        /// The lines logged on this thread. A `#[tokio::test]` runs on one
+        /// thread, so a test sees its own lines only.
+        static LINES: RefCell<Vec<(log::Level, String)>> = const { RefCell::new(Vec::new()) };
+    }
+
+    struct CaptureLog;
+
+    impl log::Log for CaptureLog {
+        fn enabled(&self, _: &log::Metadata) -> bool {
+            true
+        }
+
+        fn log(&self, record: &log::Record) {
+            let line = (record.level(), record.args().to_string());
+            let _ = LINES.try_with(|lines| lines.borrow_mut().push(line));
+        }
+
+        fn flush(&self) {}
+    }
+
+    /// Start capturing log lines (once per test binary). Panics if another
+    /// logger is installed: the assertions would see nothing.
+    fn capture_log() {
+        static LOGGER: CaptureLog = CaptureLog;
+        static INSTALL: Once = Once::new();
+        INSTALL.call_once(|| {
+            log::set_logger(&LOGGER).expect("no other logger in this test binary");
+            log::set_max_level(log::LevelFilter::Info);
+        });
+        LINES.with(|lines| lines.borrow_mut().clear());
+    }
+
+    /// The captured pass 2 lines
+    fn expired_lines() -> Vec<(log::Level, String)> {
+        LINES.with(|lines| {
+            lines
+                .borrow()
+                .iter()
+                .filter(|(_, line)| line.starts_with("E2EE_CHUNKED_EXPIRED"))
+                .cloned()
+                .collect()
+        })
+    }
+
+    /// Five expired blobs in the order they are listed. A device started
+    /// the first three and never finished; the fourth's row delete fails.
+    async fn five_with_a_failing_row(fake: &Fake<'_>, t0: Timestamp) -> Vec<E2EEBlob> {
+        let mut blobs = Vec::new();
+        for n in 0..5 {
+            let mut blob = expired_for(t0, &[(if n < 3 { 5 } else { 0 }, false)]);
+            blob.expires_at = Some(after(t0, Duration::minutes(60 + n)));
+            fake.store(&blob, t0).await;
+            blobs.push(blob);
+        }
+        fake.fail(format!("row:{}", blobs[3].id));
+        blobs
+    }
+
+    /// The counts of one removed blob with these devices
+    fn counts_for(devices: &[(i64, bool)]) -> ExpiredCounts {
+        ExpiredCounts::of(&[&expired_for(Timestamp::now_utc(), devices)])
+    }
+
+    #[test]
+    fn expired_count_takes_a_device_that_started_and_never_finished() {
+        assert_eq!(counts_for(&[(1, false)]), expired_counts(1, 1));
+        // Every byte handed out, and no ack: not finished
+        assert_eq!(counts_for(&[(200_000_000, false)]), expired_counts(1, 1));
+    }
+
+    #[test]
+    fn expired_count_leaves_out_a_device_that_finished() {
+        assert_eq!(counts_for(&[(200_000_000, true)]), expired_counts(1, 0));
+    }
+
+    #[test]
+    fn expired_count_leaves_out_a_device_that_never_started() {
+        assert_eq!(counts_for(&[(0, false)]), expired_counts(1, 0));
+        assert_eq!(counts_for(&[(0, true)]), expired_counts(1, 0));
+        assert_eq!(counts_for(&[]), expired_counts(1, 0));
+        // One device finished, the other never started: nobody stopped midway
+        assert_eq!(
+            counts_for(&[(200_000_000, true), (0, false)]),
+            expired_counts(1, 0)
+        );
+    }
+
+    #[test]
+    fn expired_count_takes_a_blob_once_however_many_devices() {
+        assert_eq!(
+            counts_for(&[(5, false), (7, false), (9, false)]),
+            expired_counts(1, 1)
+        );
+        // One of its devices is enough
+        assert_eq!(
+            counts_for(&[(200_000_000, true), (0, false), (7, false)]),
+            expired_counts(1, 1)
+        );
+
+        // Blobs are counted, never devices
+        let t0 = Timestamp::now_utc();
+        let started = expired_for(t0, &[(5, false), (7, false)]);
+        let started_too = expired_for(t0, &[(1, false)]);
+        let finished = expired_for(t0, &[(200_000_000, true)]);
+        assert_eq!(
+            ExpiredCounts::of(&[&started, &started_too, &finished]),
+            expired_counts(3, 2)
+        );
+        assert_eq!(ExpiredCounts::of(&[]), expired_counts(0, 0));
+    }
+
+    /// Only the rows this pass deleted are counted: not one the store kept,
+    /// not one that went on its own since the listing, not one that has not
+    /// expired. The one already gone is still swept, as before.
+    #[tokio::test]
+    async fn expired_count_leaves_out_a_row_it_did_not_remove() {
+        let (db, _guard) = test_db().await;
+        let t0 = Timestamp::now_utc();
+        let now = after(t0, Duration::hours(2));
+        let fake = Fake::new(&db, now);
+
+        let removed = expired_for(t0, &[(5, false)]);
+        let refused = expired_for(t0, &[(5, false)]);
+        let gone = expired_for(t0, &[(5, false)]);
+        let mut live = expired_for(t0, &[(5, false)]);
+        live.expires_at = Some(after(now, Duration::hours(1)));
+        for blob in [&removed, &refused, &gone, &live] {
+            fake.store(blob, t0).await;
+        }
+        fake.fail(format!("delete:{}", refused.object_path()));
+        *fake.gone_meanwhile.borrow_mut() = Some(gone.clone());
+
+        let swept = expire(&fake, now, CHUNKED_BATCH).await;
+        assert_eq!(swept, (2, expired_counts(1, 1)));
+        assert!(fake.gone_meanwhile.borrow().is_none());
+        assert_eq!(fake.stored(&removed).await, (false, false));
+        assert_eq!(fake.stored(&gone).await, (false, false));
+        assert_eq!(fake.stored(&refused).await, (true, true));
+        assert_eq!(fake.stored(&live).await, (true, true));
+
+        // The refused one counts in the sweep that removes it
+        fake.heal();
+        let swept = expire(&fake, now, CHUNKED_BATCH).await;
+        assert_eq!(swept, (1, expired_counts(1, 1)));
+    }
+
+    /// A row that went on its own since the listing still counts as swept,
+    /// so a full batch of nothing else does not end the pass
+    #[tokio::test]
+    async fn chunked_pass_goes_on_after_a_row_already_gone() {
+        let (db, _guard) = test_db().await;
+        let t0 = Timestamp::now_utc();
+        let now = after(t0, Duration::hours(2));
+        let fake = Fake::new(&db, now);
+
+        let first = expired_for(t0, &[(5, false)]);
+        let mut second = expired_for(t0, &[(5, false)]);
+        second.expires_at = Some(after(t0, Duration::minutes(61)));
+        fake.store(&first, t0).await;
+        fake.store(&second, t0).await;
+        *fake.gone_meanwhile.borrow_mut() = Some(first.clone());
+
+        let swept = expire(&fake, now, 1).await;
+        assert_eq!(swept, (2, expired_counts(1, 1)));
+        assert_eq!(fake.stored(&second).await, (false, false));
+    }
+
+    #[tokio::test]
+    async fn expired_count_adds_up_every_batch() {
+        let (db, _guard) = test_db().await;
+        let t0 = Timestamp::now_utc();
+        let now = after(t0, Duration::hours(2));
+        let fake = Fake::new(&db, now);
+
+        for n in 0..5 {
+            let served = if n < 3 { 5 } else { 0 };
+            fake.store(&expired_for(t0, &[(served, false)]), t0).await;
+        }
+        let swept = expire(&fake, now, 2).await;
+        assert_eq!(swept, (5, expired_counts(5, 3)));
+
+        // Nothing left: a sweep that removes nothing counts nothing
+        let swept = expire(&fake, now, 2).await;
+        assert_eq!(swept, (0, expired_counts(0, 0)));
+    }
+
+    /// A row delete that fails ends the pass with that error, as before, and
+    /// what went by then is counted: the batch before it, and the row before
+    /// it in its own batch
+    #[tokio::test]
+    async fn expired_counts_survive_a_database_error() {
+        let (db, _guard) = test_db().await;
+        let t0 = Timestamp::now_utc();
+        let now = after(t0, Duration::hours(2));
+        let fake = Fake::new(&db, now);
+        let blobs = five_with_a_failing_row(&fake, t0).await;
+
+        let mut counts = ExpiredCounts::default();
+        let error = expire_chunked(&fake, now, 2, &mut counts)
+            .await
+            .expect_err("the row delete failed");
+        assert!(matches!(error.error_type, ErrorType::InternalError));
+        assert_eq!(counts, expired_counts(3, 3));
+        for blob in &blobs[..3] {
+            assert_eq!(fake.stored(blob).await, (false, false), "{}", blob.id);
+        }
+        // Its object went first; the one behind it was not touched
+        assert_eq!(fake.stored(&blobs[3]).await, (true, false));
+        assert_eq!(fake.stored(&blobs[4]).await, (true, true));
+
+        // The next sweep counts those two, and none of the three again
+        fake.heal();
+        assert_eq!(expire(&fake, now, 2).await, (2, expired_counts(2, 0)));
+    }
+
+    #[tokio::test]
+    async fn chunked_pass_logs_its_two_numbers_once() {
+        let (db, _guard) = test_db().await;
+        let t0 = Timestamp::now_utc();
+        let now = after(t0, Duration::hours(2));
+        let fake = Fake::new(&db, now);
+        five_with_a_failing_row(&fake, t0).await;
+        fake.heal();
+
+        capture_log();
+        assert_eq!(sweep_chunked(&fake, now, 2).await.unwrap(), 5);
+        let line = "E2EE_CHUNKED_EXPIRED expired=5 started_not_finished=3".to_string();
+        assert_eq!(expired_lines(), vec![(log::Level::Info, line)]);
+    }
+
+    #[tokio::test]
+    async fn chunked_pass_logs_its_two_numbers_when_it_fails() {
+        let (db, _guard) = test_db().await;
+        let t0 = Timestamp::now_utc();
+        let now = after(t0, Duration::hours(2));
+        let fake = Fake::new(&db, now);
+        five_with_a_failing_row(&fake, t0).await;
+
+        capture_log();
+        let error = sweep_chunked(&fake, now, 2)
+            .await
+            .expect_err("the row delete failed");
+        assert!(matches!(error.error_type, ErrorType::InternalError));
+        let line = "E2EE_CHUNKED_EXPIRED expired=3 started_not_finished=3".to_string();
+        assert_eq!(expired_lines(), vec![(log::Level::Info, line)]);
+    }
+
+    #[test]
+    fn expired_line_has_the_two_numbers_and_nothing_else() {
+        assert_eq!(
+            expired_counts(7, 3).summary(),
+            "E2EE_CHUNKED_EXPIRED expired=7 started_not_finished=3"
         );
     }
 

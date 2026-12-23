@@ -1393,7 +1393,10 @@ async fn delete_object<B: Backend>(
     match timeout(limits.object_timeout, delete).await {
         Ok(result) => result,
         Err(_) => {
-            error!("PROTECTED_BLOB_OBJECT_DELETE_TIMEOUT blob={}", row.id);
+            error!(
+                "PROTECTED_BLOB_OBJECT_DELETE_TIMEOUT blob={} bucket={}",
+                row.id, row.bucket_id
+            );
             Err(create_error!(InternalError))
         }
     }
@@ -1507,8 +1510,9 @@ async fn sweep<B: Backend>(
                 Swept::Changed => {}
                 Swept::ObjectFailed(error) => {
                     error!(
-                        "PROTECTED_BLOB_OBJECT_DELETE_FAILED blob={}, the row stays: {error:?}",
-                        row.id
+                        "PROTECTED_BLOB_OBJECT_DELETE_FAILED blob={} bucket={}, the row stays: \
+                         {error:?}",
+                        row.id, row.bucket_id
                     );
                     run.counts.fail(&error);
                     failures_in_a_row += 1;
@@ -1522,8 +1526,8 @@ async fn sweep<B: Backend>(
                 }
                 Swept::RowFailed(error) => {
                     error!(
-                        "PROTECTED_BLOB_SWEEP_FAILED blob={}, the row stays: {error:?}",
-                        row.id
+                        "PROTECTED_BLOB_SWEEP_FAILED blob={} bucket={}, the row stays: {error:?}",
+                        row.id, row.bucket_id
                     );
                     run.write_failed(&error);
                 }

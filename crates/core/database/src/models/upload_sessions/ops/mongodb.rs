@@ -101,8 +101,9 @@ impl AbstractUploadSessions for MongoDb {
             .map_err(|_| create_database_error!("count_documents", COL))
     }
 
-    /// The match on state + claim freshness and the claim write happen under
-    /// one document lock — two PUTs racing the same index get one winner.
+    /// The match on state + claim freshness (for a raw kind also the part's
+    /// record and intent) and the claim write happen under one document
+    /// lock — two PUTs racing the same index get one winner.
     async fn try_claim_upload_part(
         &self,
         id: &str,
@@ -124,6 +125,8 @@ impl AbstractUploadSessions for MongoDb {
             Some((md5, sha256)) => {
                 let claim_intent = intent_absent_or_same(part_key, md5, sha256);
                 filter.insert("$and", vec![unclaimed, claim_intent]);
+                // The caller's snapshot may predate the record
+                filter.insert(format!("parts.{part_key}"), doc! { "$exists": false });
             }
         }
         self.col::<UploadSession>(COL)

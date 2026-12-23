@@ -21,11 +21,12 @@
 //! a complete is working on, and a complete that lost the row answers 404
 //! without leaving an object.
 //!
-//! Slice 3b: while `upload_transfer` says `direct`, a part may also go
-//! straight to the store. The part link route records the part's declared
-//! hashes as an intent and signs one UploadPart request for exactly those;
-//! the commit route reads the stored part back and records it. A link is
-//! not activity and never moves the reservation; a commit is and does.
+//! Slice 3b: while `upload_transfer` says `direct`, a part of a caller in
+//! the audience (`transfer_for`) may also go straight to the store. The
+//! part link route records the part's declared hashes as an intent and
+//! signs one UploadPart request for exactly those; the commit route reads
+//! the stored part back and records it. A link is not activity and never
+//! moves the reservation; a commit is and does.
 //! Complete compares the store's part listing with the recorded parts
 //! before it begins, and the assembled object's length with the declared
 //! one before it commits the row.
@@ -140,6 +141,11 @@ pub(crate) struct UploadSettings {
     pub(crate) endpoint: String,
     /// The store region part links are signed for (`files.s3.region`)
     pub(crate) region: String,
+    /// Tier sizes (default, developer) in place of the block's, so the
+    /// tests' uploads stay small: a block with tiers that small is not
+    /// valid, and would read as off
+    #[cfg(test)]
+    pub(crate) test_max_bytes: Option<(u64, u64)>,
 }
 
 impl UploadSettings {
@@ -171,11 +177,18 @@ impl UploadSettings {
             floor: CHUNKED_FLOOR,
             endpoint,
             region,
+            #[cfg(test)]
+            test_max_bytes: None,
         }
     }
 
     /// The caller's tier, read again on every step that checks it (m2)
     fn tier(&self, user_id: &str) -> E2eeAttachmentTier {
+        #[cfg(test)]
+        if let Some(sizes) = self.test_max_bytes {
+            return tests::small_tier(&self.block, sizes, user_id);
+        }
+
         self.block.tier_for(user_id)
     }
 }
@@ -271,8 +284,9 @@ fn completing_reentry_open(upload: &UploadSession, now: Timestamp, grace_secs: u
     }
 }
 
-/// What a part link answers while uploads do not go direct, or for a
-/// session the direct route cannot serve: the client uses the proxied PUT
+/// What a part link answers while uploads do not go direct for the caller,
+/// or for a session the direct route cannot serve: the client uses the
+/// proxied PUT
 fn direct_off() -> Error {
     create_error!(FeatureDisabled {
         feature: "e2ee_direct".to_string()
@@ -313,7 +327,7 @@ struct OwnedUpload {
 }
 
 /// The front of every route but create: steps 1 and 1b, 1c unless
-/// `check_chunked` is false (abort, m7), the transfer switch when
+/// `check_chunked` is false (abort, m7), the caller's upload mode when
 /// `transfer_gate` is set (the part link), 2 and 3 to 5 on the path's
 /// channel, all before the session is read. Then the lookup: a session of
 /// the calling device, of the `ProtectedChannel` kind, bound to the path's
@@ -337,10 +351,10 @@ async fn owned_upload(
         return Err(not_found());
     }
 
-    // The part link only: uploads go direct, or the client is told to use
-    // the proxied PUT. Before anything of the caller or the session is read.
-    let direct = settings.chunked && settings.block.upload_transfer == TransferMode::Direct;
-    if transfer_gate && !direct {
+    // The part link only: uploads go direct for the caller, or the client is
+    // told to use the proxied PUT. Before the device, the channel or the
+    // session is read.
+    if transfer_gate && settings.block.transfer_for(&user.id).upload != TransferMode::Direct {
         return Err(direct_off());
     }
 
@@ -1023,8 +1037,9 @@ async fn recorded_commit_answer(
 
 /// Commit, behind its extractors (contract 2.7): record a part the client
 /// sent straight to the store, after reading it back. Open while
-/// `upload_transfer` says `proxied`, so a link issued before a switch back
-/// can still be finished.
+/// `upload_transfer` says `proxied`, and to a caller who is not in the
+/// audience any more, so a link issued before the change can still be
+/// finished.
 #[allow(clippy::too_many_arguments)]
 async fn commit_part(
     db: &Database,
@@ -1618,8 +1633,8 @@ pub async fn upload_protected_part(
 /// SHA-256 answers `recorded` and no link. Asking again with the same
 /// hashes answers a fresh link; other hashes for the same part are refused.
 ///
-/// Answers `FeatureDisabled` while uploads do not go direct: use the part
-/// route instead.
+/// Answers `FeatureDisabled` while uploads do not go direct for the caller:
+/// use the part route instead.
 #[utoipa::path(
     post,
     path = "/protected/{channel_id}/uploads/{session_id}/part/{part_number}/link",
@@ -1789,8 +1804,10 @@ pub(crate) mod tests {
     };
     use crate::{
         e2ee_egress::{note_store_clock, tests::{override_store_date, StoreDateOverride}},
+        e2ee_upload::tests::for_listed,
         upload::tests::{listings, store_fault, StoreFault, StoreFaultGuard},
     };
+    use revolt_config::DirectAudience;
     use revolt_database::{
         mongodb::bson::{doc, Document},
         BotInformation, Channel, ChannelEntitlementState, ChannelSeat, DatabaseInfo, MlsGroup,
@@ -1809,6 +1826,19 @@ pub(crate) mod tests {
     // -----------------------------------------------------------------
     // Seams
     // -----------------------------------------------------------------
+
+    /// Called by `UploadSettings::tier` (`#[cfg(test)]` only): the tier of
+    /// `user_id` as `block` gives it, at other sizes
+    pub(super) fn small_tier(
+        block: &E2eeAttachmentFeatures,
+        (default, developer): (u64, u64),
+        user_id: &str,
+    ) -> E2eeAttachmentTier {
+        let mut small = block.clone();
+        small.default_max_bytes = default;
+        small.developer_max_bytes = developer;
+        small.tier_for(user_id)
+    }
 
     type Hook = Pin<Box<dyn Future<Output = ()> + Send>>;
 
@@ -1919,27 +1949,27 @@ pub(crate) mod tests {
     /// Chunked uploads on, the shipped windows, a 64-byte floor and small
     /// tiers: 1_000 bytes of plaintext by default, 40 MB for developers
     fn test_settings() -> UploadSettings {
-        let mut block = E2eeAttachmentFeatures::default();
-        block.default_max_bytes = 1_000;
-        block.developer_max_bytes = 40_000_000;
         UploadSettings {
             files: files_settings(),
             chunked: true,
-            block,
+            block: enabled_block(),
             floor: TEST_FLOOR,
             endpoint: TEST_ENDPOINT.to_string(),
             region: TEST_REGION.to_string(),
+            test_max_bytes: Some((1_000, 40_000_000)),
         }
     }
 
-    /// `test_settings` with uploads switched to direct and an upload
-    /// signing credential
+    /// `test_settings` with uploads switched to direct for everyone and an
+    /// upload signing credential
     fn direct_settings() -> UploadSettings {
         let mut settings = test_settings();
         settings.block.upload_transfer = TransferMode::Direct;
+        settings.block.direct_audience = DirectAudience::Everyone;
         settings.block.chunked_bucket = TEST_BUCKET.to_string();
         settings.block.upload_signing_key_id = TEST_KEY_ID.to_string();
         settings.block.upload_signing_secret = TEST_SECRET.to_string();
+        assert!(settings.block.is_enabled() && settings.block.signing_faults().is_empty());
         settings
     }
 
@@ -2266,7 +2296,7 @@ pub(crate) mod tests {
         /// developer tier: full 32 MiB parts and a small tail. Nothing is
         /// sent; a test declares the full parts and sends only the tail.
         async fn open_parts(&mut self, parts: i64, now: Timestamp) -> UploadSession {
-            self.settings.block.developer_max_bytes = 400_000_000;
+            self.settings.test_max_bytes = Some((1_000, 400_000_000));
             self.settings.block.developer_user_ids = vec![MEMBER.to_string()];
             self.open(CHANNEL, (parts - 1) * CHUNK + SMALL, now).await
         }
@@ -3815,6 +3845,7 @@ pub(crate) mod tests {
                 floor: CHUNKED_FLOOR,
                 endpoint: TEST_ENDPOINT.to_string(),
                 region: TEST_REGION.to_string(),
+                test_max_bytes: None,
             };
             set_entitlement(&case.db, ChannelEntitlementState::Active, 2).await;
             assert_eq!(case.settings.tier(MEMBER).max_ciphertext, 5_000_076_316);
@@ -4620,6 +4651,7 @@ pub(crate) mod tests {
             floor: CHUNKED_FLOOR,
             endpoint: TEST_ENDPOINT.to_string(),
             region: TEST_REGION.to_string(),
+            test_max_bytes: None,
         }
     }
 
@@ -5119,6 +5151,7 @@ pub(crate) mod tests {
 
         let mut block = enabled_block();
         block.upload_transfer = TransferMode::Direct;
+        block.direct_audience = DirectAudience::Everyone;
         block.chunked_bucket = TEST_BUCKET.to_string();
         block.upload_signing_key_id = TEST_KEY_ID.to_string();
         block.upload_signing_secret = TEST_SECRET.to_string();
@@ -5425,6 +5458,106 @@ pub(crate) mod tests {
             assert_eq!(case.upload(&upload.id).await.open_intents(), vec![1]);
 
             case.abort(&me, CHANNEL, &upload.id).await.unwrap();
+        })
+        .await;
+    }
+
+    /// A caller outside the audience is told that uploads do not go direct
+    /// before anything is looked up: the answer is the same for their own
+    /// session, another channel, no such session, and without a device. An
+    /// empty list is nobody, `everyone` is every caller, the developer list
+    /// lets nobody in, and a block that is off beats both.
+    #[tokio::test]
+    async fn part_link_is_for_the_audience_only() {
+        with_db(|db| async move {
+            let mut case = Case::direct(db);
+            let now = now_ms();
+            let _clock = fixed_clock(&now);
+            let at = later(now, 60);
+            let me = member();
+            let body = bytes(SMALL, 1);
+            let upload = case.open(CHANNEL, SMALL, now).await;
+            let until = until_of(&case.row(&upload).await);
+            let everyone = case.settings.block.clone();
+            // `MEMBER` on the web: a session bound to no device
+            assert_eq!(unbound().user.id, MEMBER, "setup");
+
+            let mut developer = for_listed(everyone.clone(), &[SECOND]);
+            developer.developer_user_ids = vec![MEMBER.to_string()];
+            let mut listed_off = for_listed(everyone.clone(), &[MEMBER]);
+            listed_off.enabled = false;
+            let mut everyone_off = everyone.clone();
+            everyone_off.enabled = false;
+            for (case_of, block) in [
+                (
+                    "others listed",
+                    for_listed(everyone.clone(), &[SECOND, OUTSIDER]),
+                ),
+                ("empty list", for_listed(everyone.clone(), &[])),
+                ("a developer, not listed", developer),
+                // `chunked` stays on here, so the gate itself answers
+                ("listed, block off", listed_off),
+                ("everyone, block off", everyone_off),
+            ] {
+                assert!(!block.has_faults(), "{case_of}");
+                case.settings.block = block;
+                for (who, channel_id, session_id, what) in [
+                    (&me, CHANNEL, upload.id.as_str(), "their own"),
+                    (&me, OTHER_CHANNEL, upload.id.as_str(), "another channel"),
+                    (&me, UNKNOWN_CHANNEL, upload.id.as_str(), "no such channel"),
+                    (&me, CHANNEL, "nothing", "no such session"),
+                    (&unbound(), CHANNEL, upload.id.as_str(), "no device"),
+                ] {
+                    // Nor is the part number looked at
+                    for part_number in [1, 99] {
+                        let answer = case
+                            .link(who, channel_id, session_id, part_number, &body, at)
+                            .await;
+                        assert_eq!(
+                            feature_disabled(error_of(answer, what)),
+                            "e2ee_direct",
+                            "{case_of}, {what}"
+                        );
+                    }
+                }
+            }
+            assert!(case.upload(&upload.id).await.intents.is_empty());
+            assert_eq!(until_of(&case.row(&upload).await), until);
+
+            // Listed: the lookup decides. An outsider who is listed gets the
+            // one 404, and a member who is not is told nothing.
+            case.settings.block = for_listed(everyone.clone(), &[OUTSIDER, MEMBER]);
+            let answer = case.link(&me, CHANNEL, "nothing", 1, &body, at).await;
+            assert_not_found(answer, "listed, no such session").await;
+            let answer = case
+                .link(&outsider(), CHANNEL, &upload.id, 1, &body, at)
+                .await;
+            assert_not_found(answer, "listed, no access").await;
+            let answer = case
+                .link(&second(), CHANNEL, &upload.id, 1, &body, at)
+                .await;
+            assert_eq!(
+                feature_disabled(error_of(answer, "not listed")),
+                "e2ee_direct"
+            );
+            assert!(case.upload(&upload.id).await.intents.is_empty());
+            let answer = case.link(&me, CHANNEL, &upload.id, 1, &body, at).await;
+            url_of(&answer.unwrap());
+            assert_eq!(case.upload(&upload.id).await.open_intents(), vec![1]);
+
+            // Everyone, whatever the list holds
+            case.settings.block = for_listed(everyone, &[SECOND]);
+            case.settings.block.direct_audience = DirectAudience::Everyone;
+            let answer = case.link(&me, CHANNEL, &upload.id, 1, &body, at).await;
+            url_of(&answer.unwrap());
+
+            // The proxied PUT is there for a caller who is not listed
+            case.settings.block.direct_audience = DirectAudience::Listed;
+            case.part(&me, CHANNEL, &upload.id, 1, &body, at)
+                .await
+                .unwrap();
+            let id = case.complete(&me, CHANNEL, &upload.id, at).await.unwrap();
+            assert_eq!(id, blob_of(&upload));
         })
         .await;
     }
@@ -6225,6 +6358,42 @@ pub(crate) mod tests {
             assert_eq!(held.open_intents(), vec![1]);
 
             // Open
+            case.commit(&me, CHANNEL, &upload.id, 1, at).await.unwrap();
+            let done = case.upload(&upload.id).await;
+            assert_eq!(done.parts["1"].size, SMALL);
+            assert!(done.intents.is_empty());
+            let id = case.complete(&me, CHANNEL, &upload.id, at).await.unwrap();
+            assert_eq!(id, blob_of(&upload));
+        })
+        .await;
+    }
+
+    /// The same for a caller who is taken off the list: the commit asks who
+    /// owns the session, not who may go direct. The part that was sent is
+    /// recorded, and the upload completes.
+    #[tokio::test]
+    async fn commit_open_to_a_caller_off_the_list() {
+        with_db(|db| async move {
+            let mut case = Case::direct(db);
+            let now = now_ms();
+            let _clock = fixed_clock(&now);
+            let at = later(now, 60);
+            let me = member();
+            let body = bytes(SMALL, 1);
+
+            case.settings.block = for_listed(case.settings.block.clone(), &[MEMBER]);
+            let upload = case.open(CHANNEL, SMALL, now).await;
+            let answer = case.link(&me, CHANNEL, &upload.id, 1, &body, at).await;
+            url_of(&answer.unwrap());
+            put_direct(&upload, 1, &body).await;
+
+            case.settings.block = for_listed(case.settings.block.clone(), &[SECOND]);
+            let answer = case.link(&me, CHANNEL, &upload.id, 1, &body, at).await;
+            assert_eq!(feature_disabled(error_of(answer, "link")), "e2ee_direct");
+            // Being listed is no way into someone else's session
+            let answer = case.commit(&second(), CHANNEL, &upload.id, 1, at).await;
+            assert_not_found(answer, "another member").await;
+
             case.commit(&me, CHANNEL, &upload.id, 1, at).await.unwrap();
             let done = case.upload(&upload.id).await;
             assert_eq!(done.parts["1"].size, SMALL);
@@ -7356,11 +7525,13 @@ pub(crate) mod tests {
             let proxied = enabled_block();
             let mut download = enabled_block();
             download.download_transfer = TransferMode::Direct;
+            download.direct_audience = DirectAudience::Everyone;
             download.chunked_bucket = TEST_BUCKET.to_string();
             download.download_signing_key_id = TEST_KEY_ID.to_string();
             download.download_signing_secret = TEST_SECRET.to_string();
             let mut direct = enabled_block();
             direct.upload_transfer = TransferMode::Direct;
+            direct.direct_audience = DirectAudience::Everyone;
             direct.chunked_bucket = TEST_BUCKET.to_string();
             direct.upload_signing_key_id = TEST_KEY_ID.to_string();
             direct.upload_signing_secret = TEST_SECRET.to_string();

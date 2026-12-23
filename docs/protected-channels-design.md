@@ -9089,7 +9089,7 @@ ceiling. It is never the plaintext `max_bytes` that `limits` answers.
 - On the plaintext and DM kinds the reaper deletes an assembled object only at the path the
   session's kind and id give (`UploadSession::path_for`). A row whose stored path says
   otherwise (corrupt, hand-edited) could name any object, a channel file included: it is
-  logged as `UPLOAD_SESSION_PATH_NOT_ITS_OWN session=<id> kind=<kind>` and the object is kept
+  logged as `UPLOAD_SESSION_PATH_NOT_ITS_OWN session=<id> kind=<kind> bucket=<name>` and the object is kept
   (wave-3 audit).
 - The multipart sweep: under `e2ee_chunked/` and `e2ee_pc/` only, an upload that began more
   than 2 h ago (a constant, never config) and that no session names is aborted (7.7.13).
@@ -9432,10 +9432,11 @@ keeps the row for the next sweep.
   A complete mints the blob row before it touches the session, and the reaper removes a
   session only later, so both exist during the handoff. Read in this order, a handoff between
   the two reads shows the session or the row, never neither. Row first could show neither.
-- **Every doubt keeps the object.** A failed ownership read or a failed delete is logged as
-  `E2EE_CHUNKED_ORPHAN_KEPT key=…` and the pass goes on. A key outside the prefix is logged as
-  `E2EE_CHUNKED_ORPHAN_OUTSIDE_PREFIX` and kept. A delete is logged as
-  `E2EE_CHUNKED_ORPHAN_DELETED key=…`.
+- **Every doubt keeps the object,** and the pass goes on. A failed ownership read is logged as
+  `E2EE_CHUNKED_ORPHAN_KEPT key=… bucket=…: ownership unreadable`, a failed delete as
+  `E2EE_CHUNKED_ORPHAN_KEPT key=… bucket=…: delete failed`. A key outside the prefix is logged
+  as `E2EE_CHUNKED_ORPHAN_OUTSIDE_PREFIX key=… bucket=…` and kept. A delete is logged as
+  `E2EE_CHUNKED_ORPHAN_DELETED key=… bucket=…`.
 - **A listing error** is logged as `E2EE_CHUNKED_ORPHAN_LIST_FAILED` and ends only that pass.
   The whole listing, every page, has 5 minutes (`ORPHAN_LIST_TIMEOUT`). A listing that does
   not answer in that time is a listing failure like any other: the same log line, the pass
@@ -9593,8 +9594,8 @@ Slice 3b lets a client move the bytes of a chunked E2EE file to and from the obj
 itself. Autumn hands out a short-lived signed link for one range of a blob, or for one part of
 an upload, after the checks and the charges of 7.7.17 and 7.7.18. The bytes of a link never
 pass through autumn. The proxied routes stay and are the fallback. One-shot blobs and
-plaintext uploads have no links. It ships dark: two switches, both `proxied` by default.
-Nothing in this section is deployed or switched on. Code: files `implementation/presign.rs`;
+plaintext uploads have no links. It ships dark: two switches, both `proxied` by default, and
+an audience, nobody by default. Code: files `implementation/presign.rs`;
 config `E2eeAttachmentFeatures`; database `models/upload_sessions/`, `models/e2ee/`; autumn
 `e2ee.rs`, `protected_blobs.rs`, `e2ee_upload.rs`, `protected_upload.rs`, `upload.rs`,
 `e2ee_egress.rs`, `api.rs`, `ratelimits.rs`; crond `prune_e2ee_blobs.rs`,
@@ -9625,15 +9626,32 @@ config `E2eeAttachmentFeatures`; database `models/upload_sessions/`, `models/e2e
 | Key | Default | Rule |
 |---|---|---|
 | `download_transfer`, `upload_transfer` | `proxied` | `proxied` or `direct`; any other word is a load fault |
+| `direct_audience` | `listed` | `listed` or `everyone`; any other word is a load fault |
+| `direct_user_ids` | empty | 26-character ids, never names, each once; one bad id is a fault of the block |
 | `link_ttl_secs` | 60 | 15 to 300 |
 | `direct_alert_bytes_per_day` | 1,000,000,000,000 | 1 to 9,223,372,036,854,775,807; it only alerts |
-| `chunked_bucket` | empty: `files.s3.default_bucket` | must be set while either switch is `direct` |
+| `chunked_bucket` | empty: `files.s3.default_bucket` | must be set while either switch is `direct`; 3 to 63 of `a-z`, `0-9` and `-`, first and last a letter or digit |
 | `download_signing_key_id`, `download_signing_secret` | empty | the signing rule below |
 | `upload_signing_key_id`, `upload_signing_secret` | empty | the signing rule below |
 
 - **The two switches are independent.** `download_transfer = "direct"` turns the two download
-  link routes on. `upload_transfer = "direct"` turns the two part link routes on. Commit is
-  not behind a switch (below).
+  link routes on. `upload_transfer = "direct"` turns the two part link routes on. Both for
+  the audience only. Commit is not behind a switch (below).
+- **Autumn decides who goes direct, per caller.** `transfer_for(user_id)` is the one rule:
+  the two switches as they stand for a caller in the audience, `proxied` both ways for
+  everybody else, and for everybody while the block is off or invalid. The limits answer and
+  all four link routes ask it on every request; delta knows nothing of it, and a client can
+  only ask.
+  - `listed` is an exact match in `direct_user_ids`. An empty list is NOBODY, so a switch at
+    `direct` with neither key set hands out no link. `everyone` is every caller, whatever the
+    list holds.
+  - It is not `developer_user_ids`: that list raises limits and opens nothing here, and this
+    one raises none.
+  - A caller outside the audience is answered as if the switch said `proxied`: `proxied` in
+    the limits, and `FeatureDisabled { feature: "e2ee_direct" }` on the link routes BEFORE any
+    lookup, so the answer tells nothing of whether a blob or a session exists.
+  - The ids are never logged. Autumn's startup line has the audience word and their number,
+    and a fault names the position of a bad id.
 - **The signing rule is autumn's only.** A switch at `direct` whose direction has an empty
   signing key id or secret is a fault. Autumn reads the block through `for_autumn()`, which
   adds that fault to the load faults: `is_enabled()` is false and the WHOLE feature is off in
@@ -9649,10 +9667,11 @@ config `E2eeAttachmentFeatures`; database `models/upload_sessions/`, `models/e2e
   and the counters over-count only.
 - Secrets print as `<redacted>` and key ids as `<set>` or `<empty>`.
 - `GET /e2ee/upload/limits` gains `transfer: { download, upload }`, each `proxied` or
-  `direct`, for both kinds: the block's values while it is on as autumn reads it, else both
-  `proxied`.
+  `direct`, for both kinds: the caller's own modes, `transfer_for` over the block as autumn
+  reads it.
 - An autumn or crond below slice 3b does not know these keys, and an unknown key is a load
-  fault there: the feature is off on that build. See the floors.
+  fault there: the feature is off on that build. The same holds for `direct_audience` and
+  `direct_user_ids`, which are newer than the rest. See the floors.
 
 **What a link grants.** One request to the store, signed by query string. The URL is
 path-style: the store endpoint, the bucket, the object key.
@@ -9688,15 +9707,18 @@ path-style: the store endpoint, the bucket, the object key.
 **Download link, in order.** Both kinds. "404" is the kind's one `NotFound`.
 
 1. The kind's flags, as its fetch: `e2ee_enabled` (DM), or checks 1 and 1b of 7.7.3 (channel).
-   Then the block is on as autumn reads it AND `download_transfer` is `direct`, else
-   `FeatureDisabled { feature: "e2ee_direct" }`. All of it before any lookup: with the switch
-   off, a blob that exists answers like one that does not.
+   Then the block is on as autumn reads it AND the caller's download mode (`transfer_for`) is
+   `direct`, else `FeatureDisabled { feature: "e2ee_direct" }`. All of it before any lookup:
+   with the switch off, or for a caller outside the audience, a blob that exists answers like
+   one that does not.
 2. Admit, by the code the fetch uses. DM: steps 1 and 2 of the chunked GET (7.7.18), so a
    device that released the blob gets the 404. Channel: checks 1 to 7 of 7.7.3. A blob that is
    not chunked is the same 404.
 3. For an admitted caller only: a row whose bucket is not the chunked bucket, or whose stored
-   path is not its canonical key, answers `FeatureDisabled { feature: "e2ee_direct" }`, and
-   the client uses the proxied route. The second case is logged as
+   path is not its canonical key, answers `InvalidOperation` (400), and the client uses the
+   proxied route for THIS blob. Not `FeatureDisabled`: that makes the client stop asking for
+   links to every file for 15 minutes, and files from before `chunked_bucket` was set stay in
+   their old bucket. Nothing is charged. The second case is logged as
    `E2EE_LINK_PATH_NOT_CANONICAL`.
 4. The range rule: `start <= end < size`, at most 33,554,432 bytes, and at least
    `min(1,048,576, size - start)` bytes. Else `InvalidOperation` (400). Nothing is read from
@@ -9728,9 +9750,10 @@ path-style: the store endpoint, the bucket, the object key.
 
 **Part link, in order.**
 
-1. The gates of the kind's part route (7.7.17). Then `upload_transfer` is `direct`, else
-   `FeatureDisabled { feature: "e2ee_direct" }`. Both before the lookup. With the block off or
-   invalid the answer is the kind's 404, as on its part route.
+1. The gates of the kind's part route (7.7.17). Then the caller's upload mode
+   (`transfer_for`) is `direct`, else `FeatureDisabled { feature: "e2ee_direct" }`. Both
+   before the lookup. With the block off or invalid the answer is the kind's 404, as on its
+   part route.
 2. The lookup of the part route: the calling device's own session of that kind (and that
    channel), else the 404 (I9).
 3. The state and M4, then the tier again, as the part route.
@@ -9766,14 +9789,18 @@ issued_at }`, both hashes as lowercase hex. Absent on older rows; no migration.
   beside its SHA-256. Its claim and its record are refused while the part holds an intent
   with other hashes (the 409), and its record clears the part's intent in the same update.
   The plaintext path passes no hashes and is unchanged.
+- **A recorded part cannot be claimed again by a raw-kind PUT.** The claim also needs the part
+  unrecorded, so a PUT working from an older read of the session leaves no claim behind to
+  block complete. It is answered by the recorded-part rule: the same SHA-256 200, another 409.
 - Status (both kinds) gains `intents`: the part numbers that hold an intent and no record,
   ascending. Numbers only. A client that crashed asks for the same link again with the same
   hashes, or commits.
 
 **Commit, in order.** Commit records a part the client sent straight to the store, after
-autumn has read it back. It is open while `upload_transfer` says `proxied`, so a part sent
-before a switch back is not sent twice. Every other gate of the part route applies: with the
-block off or invalid it is the 404.
+autumn has read it back. It is open while `upload_transfer` says `proxied`, and to a caller
+outside the audience, so a part sent before a switch back or before the caller was taken off
+the list is not sent twice. Every other gate of the part route applies: with the block off or
+invalid it is the 404.
 
 1. Gates, lookup, state, M4 and the tier, as the part route.
 2. The part is already recorded (a repeat): the part is read back from the store. Listed
@@ -9839,8 +9866,8 @@ uploads get them too. The rest of 7.7.17 is unchanged.
   with, and the proxied routes work on the stored one. One-shot blobs of both kinds stay in
   the default bucket.
 - **Links are signed for the chunked bucket only.** A row or a session stored elsewhere (from
-  before the key was set) gets `FeatureDisabled` on its link routes and uses the proxied
-  routes.
+  before the key was set) uses the proxied routes: a row's download link answers
+  `InvalidOperation`, a session's part link `FeatureDisabled`.
 - **Three credentials, two of them new.** The download signing credential signs GET links
   only. The upload signing credential signs part links only. Autumn's own store calls
   (create, part listing, HEAD, complete, abort, delete) and crond's sweeps keep the existing
@@ -9852,7 +9879,10 @@ uploads get them too. The rest of 7.7.17 is unchanged.
   bucket and, when it is another one, in the chunked bucket. The same bucket is listed once.
   A listing that fails for one bucket is logged and counted, and the other is still listed.
   Crond reads the bucket through the plain helper, whatever the switches and the block's
-  faults say. Arm (c) and the reaper use each row's stored bucket, as before.
+  faults say. Arm (c) and the reaper use each row's stored bucket, as before. The object
+  delete and multipart abort lines of these sweeps name `bucket=<name>`, and pass 2 of the
+  blob sweep logs `E2EE_CHUNKED_EXPIRED expired=<N> started_not_finished=<N>` each time: the
+  chunked DM blobs it removed, and those of them some device began to fetch and never released.
 - **The startup lifecycle call runs for the chunked bucket too**, when it is another bucket,
   with the tolerance it has for the default one (7.7.13): a store that refuses it is logged
   at WARN and autumn starts. **Deploy caveat:** a store that accepts the call REPLACES the
@@ -9888,7 +9918,8 @@ lifetime, a link signed on a clock that runs behind is dead on arrival.
   allowed, and none of it passes through autumn.
 - **A link cannot be recalled, and it outlives a release or a removal by its lifetime.** After
   a device acks or releases a blob, a member loses the seat or leaves the channel, a session
-  is revoked, or the switch goes back to `proxied`, NEW links are refused at once, but a link
+  is revoked, the caller leaves the audience, or the switch goes back to `proxied` (both on
+  the restart that reads it), NEW links are refused at once, but a link
   already issued works until it expires: one range of at most 32 MiB, already charged, for at
   most `link_ttl_secs` (60 s by default, 300 s at most). The lifetime bounds when a request
   may start; a started range can finish later. Once the object is deleted (the last ack, a
@@ -9910,8 +9941,9 @@ lifetime, a link signed on a clock that runs behind is dead on arrival.
 |---|---|---|---|
 | No block, or the block off or invalid | download links `FeatureDisabled`; part links the kind's 404 | the kind's 404 | as 7.7.18 |
 | Block on, both switches `proxied` | `FeatureDisabled` | open | as 7.7.18, plus the two checks at complete and the intent rule on the proxied PUT |
-| `download_transfer = "direct"` | download links answer | open | the same |
-| `upload_transfer = "direct"` | part links answer | open | the same |
+| `download_transfer = "direct"` | download links answer the audience | open | the same |
+| `upload_transfer = "direct"` | part links answer the audience | open | the same |
+| Either switch `direct`, the caller outside the audience | `FeatureDisabled` | open | the same |
 | A switch `direct`, its signing credential empty | as the first row | as the first row | autumn: feature off, as an invalid block; crond: unchanged |
 
 **New with the block absent, or with the block on and both switches `proxied`.** This is
@@ -9933,18 +9965,34 @@ the whole list for this slice. No migration and no index.
   aborted session the 404).
 - Block on: a raw-kind complete adds one part listing and one HEAD.
 - Autumn logs one more line at start: `e2ee_attachments: transfer in effect:
-  download=proxied, upload=proxied`. Its lifecycle call still names the default bucket only.
+  download=proxied, upload=proxied, audience=listed, listed_ids=0`. Its lifecycle call still
+  names the default bucket only.
 - Crond: the listing-failure lines of both sweeps (`E2EE_CHUNKED_ORPHAN_LIST_FAILED`,
   `E2EE_MULTIPART_LIST_FAILED`) gain `bucket=<name>`. Both sweeps list the default bucket
   once, as before.
+
+The build that adds the audience changes four more things with nothing switched on:
+
+- Crond logs `E2EE_CHUNKED_EXPIRED expired=<N> started_not_finished=<N>` once per hourly blob
+  sweep, zeros included.
+- Crond's object delete and multipart abort lines gain `bucket=<name>`.
+- Block on: a raw-kind claim of a part that is already recorded is refused, and answered by
+  the recorded-part rule.
+- `chunked_bucket`, when set, must pass the name check above, whatever the switches say. A
+  name with a dot was accepted before; now it is a fault, and the whole feature is off.
 
 **Deploy order, floors and rollback.** None of it is done or approved here.
 
 - **Order.** Crond first, then autumn, from this slice's build, WITH NO NEW KEY SET. Only when
   every autumn and every crond runs it: set `chunked_bucket` and the signing keys, restart
   crond BEFORE autumn (crond must sweep the chunked bucket before autumn writes there), and
-  read autumn's startup report after every config change. Then, after the slice-6 fleet
-  gate, `download_transfer = "direct"`; after a watch period, `upload_transfer = "direct"`.
+  read autumn's startup report after every config change: one missing signing key or one
+  mistyped id turns off the whole feature. Then `direct_user_ids` with the test accounts and
+  the switches at `direct`. After the slice-6 fleet gate, with `upload_transfer` back at
+  `proxied`, `direct_audience = "everyone"`; after a watch period, `upload_transfer =
+  "direct"`.
+- **`direct_audience` and `direct_user_ids` are set only once every autumn and every crond
+  runs a build that knows them.** Crond never uses them, but it reads the same block.
 - **New floor, from the first time either switch is set to `direct`: no autumn replica and no
   crond below this slice**, until the switch is back at `proxied` AND every upload session
   created before the flip back has been reaped (`expires_at` plus the grace: at most 145 h
@@ -9955,8 +10003,13 @@ the whole list for this slice. No migration and no index.
 - **Rollback of the feature is the switch and a restart of autumn, never a downgrade.** Links
   already issued die within the lifetime. Sessions go on through the proxied PUT, and commit
   stays open for parts already sent.
-- **Before any binary downgrade, remove every new key from the block first.** A build below
-  this slice reads an unknown key as a fault and turns the whole feature off.
+- **With both switches at `proxied`, and before any binary downgrade, remove every key that
+  build does not know from the block.** It reads an unknown key as a fault and turns the whole
+  feature off.
+- **To a build of this slice from before the audience, in this order:** both switches to
+  `proxied` and autumn restarted, then `direct_audience` and `direct_user_ids` removed, then
+  the binary. That build has no audience check: with a switch left at `direct` it hands links
+  to everyone.
 - **`chunked_bucket` is the last key removed.** It stays set, on a crond of this slice, until
   the chunked bucket holds no session, no row and no multipart upload. Removed earlier, the
   routes still serve stored rows from their stored bucket, but nothing sweeps that bucket's
@@ -9972,12 +10025,14 @@ the whole list for this slice. No migration and no index.
   tests; a read of the production MongoDB version (the intent update uses `$expr` with
   `$objectToArray`).
 
-**What the client engine must do (slices 4 and 5; not built).** Fail closed on every line:
+**What the client engine must do (slices 4 and 5).** Fail closed on every line:
 never a plaintext retry.
 
 - **`FeatureDisabled` or a 5xx from a link route means the proxied E2EE route for this
   transfer**, remembered for 15 minutes. Never a link route in a loop, never the plaintext
   upload path.
+- **`InvalidOperation` from a download link route means the proxied route for this file
+  only.** Direct stays on for the others.
 - The transport comes from `transfer` in the limits answer, for both kinds, never from
   probing.
 - **Bytes fetched straight from the store are digest-verified exactly as proxied ones:** the

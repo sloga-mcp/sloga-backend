@@ -719,12 +719,12 @@ dm_mark = false
 # above the one-shot cap, uploaded in parts. Ships OFF: there is no live table
 # here, and every key below shows its code default. A bad value never stops a
 # service: the block loads as invalid, the feature stays off, and autumn's
-# startup log names the fault (developer ids are counted, never logged). Set it
+# startup log names the fault (user ids are counted, never logged). Set it
 # in Revolt.overrides.toml under an explicit [features.e2ee_attachments]
-# header, identical on delta, autumn and crond, or with
+# header, identical on autumn and crond, or with
 # REVOLT__FEATURES__E2EE_ATTACHMENTS__<KEY> (double underscores; the ids as one
-# comma-separated string). delta, autumn AND crond read this block, so after
-# any change RESTART all three. Every hour setting is at most 8760 (a year).
+# comma-separated string). autumn AND crond read this block (delta does not),
+# so after any change RESTART both. Every hour setting is at most 8760 (a year).
 # A session TTL plus complete_grace_secs must end before the store aborts
 # incomplete multipart uploads. Production R2's whole-bucket rule is 7 days
 # (168 h). The dev MinIO aborts stale multipart uploads at 72 h, so a dev
@@ -760,19 +760,38 @@ dm_mark = false
 # autumn. Everything ships "proxied". The keys below belong under the same
 # [features.e2ee_attachments] header (REVOLT__FEATURES__E2EE_ATTACHMENTS__<KEY>
 # in the environment) and show their code defaults. A build older than slice
-# 3b does not know them and turns the whole feature off: set none of them
-# until every autumn and crond runs slice 3b, and remove them all before any
-# downgrade. A switch takes the word "proxied" or "direct"; any other word
-# turns the feature off. link_ttl_secs is 15 to 300. chunked_bucket is where
-# new chunked E2EE objects go: empty means files.s3.default_bucket, and it
-# must be set while either switch is "direct". A switch at "direct" also needs
-# that direction's signing key id and secret; without them autumn turns the
-# feature off and its startup log names the missing key (crond needs no
-# signing key). With both switches at "proxied" the signing keys may stay
-# empty. direct_alert_bytes_per_day only raises an alert; it never refuses a
-# link. The signing key ids and secrets are never logged.
+# 3b does not know any of them and turns the whole feature off: set none of
+# them until every autumn and crond runs slice 3b, and remove them all before
+# going back to a build older than slice 3b. direct_audience and
+# direct_user_ids are newer still, with a rule of their own below. A switch
+# takes the word "proxied" or "direct"; any other word turns the feature off.
+# link_ttl_secs is 15 to 300. chunked_bucket is where new chunked E2EE
+# objects go: empty means files.s3.default_bucket, and it must be set while
+# either switch is "direct"; a name is a string of 3 to 63 lowercase letters,
+# digits or hyphens, starting and ending with a letter or digit (no dots: the
+# apps refuse them). A switch at "direct" also needs that direction's signing
+# key id and secret; without them autumn turns the feature off and its startup
+# log names the missing key (crond needs no signing key). With both switches
+# at "proxied" the signing keys may stay empty. direct_alert_bytes_per_day
+# only raises an alert; it never refuses a link. The signing key ids and
+# secrets are never logged.
+# direct_audience says who gets links while a switch is "direct": "listed" is
+# the accounts in direct_user_ids and nobody else, so an empty list is nobody;
+# "everyone" is every account. Any other word turns the feature off.
+# direct_user_ids takes 26-character ids, never names, each once (in the
+# environment as one comma-separated string); one bad id turns the feature
+# off. It is not developer_user_ids: being on one list gives nothing of the
+# other. A build can have slice 3b and still not know direct_audience and
+# direct_user_ids; it turns the whole feature off when it finds one. Set the
+# two only once both crond and autumn run a build that knows them. To go back
+# to a slice 3b build without them, first set both switches to "proxied",
+# then remove these two keys, then change the binary; the other keys of this
+# part may stay. That build has no audience check, so a switch left at
+# "direct" would open direct transfer to everyone.
 # download_transfer = "proxied"
 # upload_transfer = "proxied"
+# direct_audience = "listed"
+# direct_user_ids = []
 # link_ttl_secs = 60
 # direct_alert_bytes_per_day = 1_000_000_000_000
 # chunked_bucket = ""

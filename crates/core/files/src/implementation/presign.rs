@@ -79,12 +79,12 @@ impl LinkSigner {
 }
 
 impl fmt::Debug for LinkSigner {
-    /// `secret_access_key` is never printed
+    /// Neither half of the credential is printed
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("LinkSigner")
             .field("endpoint", &self.endpoint)
             .field("region", &self.region)
-            .field("access_key_id", &self.access_key_id)
+            .field("access_key_id", &"<redacted>")
             .field("secret_access_key", &"<redacted>")
             .finish()
     }
@@ -391,6 +391,24 @@ fn encode_query(value: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `Debug` names the store a signer is for and neither half of its
+    /// credential
+    #[test]
+    fn signer_debug_prints_no_credential() {
+        let signer = LinkSigner::new(
+            "https://store.example",
+            "auto",
+            "debug-test-key-id",
+            "debug-test-secret",
+        );
+        for printed in [format!("{signer:?}"), format!("{signer:#?}")] {
+            assert!(printed.contains("https://store.example"), "{printed}");
+            assert_eq!(printed.matches("<redacted>").count(), 2, "{printed}");
+            assert!(!printed.contains("debug-test-key-id"), "{printed}");
+            assert!(!printed.contains("debug-test-secret"), "{printed}");
+        }
+    }
 
     #[test]
     fn ulid_shape() {

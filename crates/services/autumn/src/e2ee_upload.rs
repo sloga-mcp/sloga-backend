@@ -22,13 +22,14 @@
 //! for the rest of the UTC day.
 //!
 //! Slice 3b (direct transfer): while `upload_transfer` says `direct`, a part
-//! may go straight to the store. The part link declares the part's hashes
-//! (an intent on the session) and answers a signed PUT for exactly that
-//! part; the commit reads the stored part back and records it. A part the
-//! store holds with another size or ETag ends the upload, charged. Complete
-//! compares the store's part listing with the records while the session is
-//! still `Pending`, and the assembled object's size with the declared one
-//! before a blob row names it, whatever the switch says.
+//! of a caller in the audience (`transfer_for`) may go straight to the
+//! store. The part link declares the part's hashes (an intent on the
+//! session) and answers a signed PUT for exactly that part; the commit
+//! reads the stored part back and records it. A part the store holds with
+//! another size or ETag ends the upload, charged. Complete compares the
+//! store's part listing with the records while the session is still
+//! `Pending`, and the assembled object's size with the declared one before
+//! a blob row names it, whatever the switch says.
 
 use axum::{
     body::Bytes,
@@ -122,8 +123,8 @@ async fn chunked_bucket(block: &E2eeAttachmentFeatures) -> String {
     block.chunked_bucket(&config().await.files.s3).to_string()
 }
 
-/// The `FeatureDisabled` of a part link while direct upload is off, or for
-/// a session the direct path does not cover
+/// The `FeatureDisabled` of a part link while direct upload is off for the
+/// caller, or for a session the direct path does not cover
 fn direct_off() -> revolt_result::Error {
     create_error!(FeatureDisabled {
         feature: DIRECT_FEATURE.to_string()
@@ -218,17 +219,14 @@ pub struct E2eeTransfer {
 }
 
 impl E2eeTransfer {
-    /// The modes in effect: the block's while it is on, else both `proxied`
-    fn of(block: &E2eeAttachmentFeatures) -> Self {
-        let (download, upload) = if block.is_enabled() {
-            (block.download_transfer, block.upload_transfer)
-        } else {
-            (TransferMode::Proxied, TransferMode::Proxied)
-        };
+    /// The modes of one caller: the block's switches while the block is on
+    /// and the caller is in the audience, else both `proxied`
+    fn of(block: &E2eeAttachmentFeatures, user_id: &str) -> Self {
+        let transfer = block.transfer_for(user_id);
 
         E2eeTransfer {
-            download: download.as_str(),
-            upload: upload.as_str(),
+            download: transfer.download.as_str(),
+            upload: transfer.upload.as_str(),
         }
     }
 }
@@ -238,7 +236,8 @@ impl E2eeTransfer {
 pub struct E2eeUploadLimits {
     /// Largest plaintext of one DM file, in bytes
     pub max_bytes: u64,
-    /// The transfer modes in effect, for DM and protected-channel files alike
+    /// The caller's own transfer modes, for DM and protected-channel files
+    /// alike
     pub transfer: E2eeTransfer,
 }
 
@@ -684,7 +683,8 @@ async fn create_e2ee_upload_at(
 /// Tier-resolved; it never names the tier. Answers 20_000_000 while
 /// `[features.e2ee_attachments]` is off or invalid. `transfer` names how
 /// chunked bytes travel each way, for DM and protected-channel files alike:
-/// both `proxied` while the block is off or invalid.
+/// both `proxied` while the block is off or invalid, and for a caller
+/// direct transfer is not on for.
 #[utoipa::path(
     get,
     path = "/e2ee/upload/limits",
@@ -716,7 +716,7 @@ pub async fn e2ee_upload_limits(
         [(header::CACHE_CONTROL, "private, no-store")],
         Json(E2eeUploadLimits {
             max_bytes,
-            transfer: E2eeTransfer::of(&block),
+            transfer: E2eeTransfer::of(&block, &user.id),
         }),
     )
         .into_response())
@@ -787,8 +787,8 @@ pub async fn upload_e2ee_part(
 /// the proxied part route does: the `e2ee` kill switch, the block (off or
 /// invalid: the one 404), the device, the caller's own DM session (every
 /// miss the same 404), `Pending`, M4 and the tier. With `transfer_gate`
-/// direct upload must be on as well, checked before any lookup. Answers the
-/// block, the device and the session as read.
+/// direct upload must be on for the caller as well, checked before any
+/// lookup. Answers the block, the device and the session as read.
 async fn admit_direct_part(
     db: &Database,
     user: &User,
@@ -802,7 +802,7 @@ async fn admit_direct_part(
     if !block.is_enabled() {
         return Err(create_error!(NotFound));
     }
-    if transfer_gate && block.upload_transfer != TransferMode::Direct {
+    if transfer_gate && block.transfer_for(&user.id).upload != TransferMode::Direct {
         return Err(direct_off());
     }
     let device_id = require_bound_device_id(db, user, session).await?;
@@ -1002,8 +1002,9 @@ fn recorded_part_answer(recorded: &UploadPartRecord, listed: &S3Part) -> Result<
 /// abort by its owner does, and answers 404. Repeating a commit is success
 /// while the store still holds the recorded part.
 ///
-/// Answers while `upload_transfer` says `proxied`, so a part sent before a
-/// switch back is not sent twice.
+/// Answers while `upload_transfer` says `proxied`, and for a caller who is
+/// not in the audience any more, so a part sent before the change is not
+/// sent twice.
 #[utoipa::path(
     post,
     path = "/e2ee/upload/{session_id}/part/{part_number}/commit",
@@ -1465,6 +1466,7 @@ pub(crate) mod tests {
 
     use axum::middleware::from_fn_with_state;
     use futures::future::BoxFuture;
+    use revolt_config::DirectAudience;
     use revolt_ratelimits::axum as ratelimiter;
     use sha2::Digest;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -1618,6 +1620,17 @@ pub(crate) mod tests {
         block.enabled = true;
         block.developer_user_ids = vec![DEVELOPER.to_string()];
         assert!(block.is_enabled(), "{}", block.startup_report());
+        block
+    }
+
+    /// `block` with direct transfer for the accounts `ids` and nobody else
+    pub(crate) fn for_listed(
+        mut block: E2eeAttachmentFeatures,
+        ids: &[&str],
+    ) -> E2eeAttachmentFeatures {
+        block.direct_audience = DirectAudience::Listed;
+        block.direct_user_ids = ids.iter().map(|id| id.to_string()).collect();
+        assert!(!block.has_faults(), "{}", block.startup_report());
         block
     }
 
@@ -3589,11 +3602,12 @@ pub(crate) mod tests {
     const UPLOAD_KEY_ID: &str = "test-upload-key-id";
     const UPLOAD_SECRET: &str = "test-upload-signing-secret";
 
-    /// Switched on with direct upload: the scratch bucket named as the
-    /// chunked bucket, and upload signing credentials
+    /// Switched on with direct upload for everyone: the scratch bucket named
+    /// as the chunked bucket, and upload signing credentials
     fn direct() -> E2eeAttachmentFeatures {
         let mut block = switched_on();
         block.upload_transfer = TransferMode::Direct;
+        block.direct_audience = DirectAudience::Everyone;
         block.chunked_bucket = TEST_BUCKET.to_string();
         block.upload_signing_key_id = UPLOAD_KEY_ID.to_string();
         block.upload_signing_secret = UPLOAD_SECRET.to_string();
@@ -3605,11 +3619,27 @@ pub(crate) mod tests {
         block
     }
 
-    /// Switched on with direct download only, with its credentials
+    /// Switched on with direct download only, for everyone, with its
+    /// credentials
     fn direct_download() -> E2eeAttachmentFeatures {
         let mut block = switched_on();
         block.download_transfer = TransferMode::Direct;
+        block.direct_audience = DirectAudience::Everyone;
         block.chunked_bucket = TEST_BUCKET.to_string();
+        block.download_signing_key_id = "test-download-key-id".to_string();
+        block.download_signing_secret = "test-download-signing-secret".to_string();
+        assert!(
+            block.clone().for_autumn().is_enabled(),
+            "{}",
+            block.startup_report()
+        );
+        block
+    }
+
+    /// Both switches at `direct`, for everyone, with both credentials
+    fn direct_both() -> E2eeAttachmentFeatures {
+        let mut block = direct();
+        block.download_transfer = TransferMode::Direct;
         block.download_signing_key_id = "test-download-key-id".to_string();
         block.download_signing_secret = "test-download-signing-secret".to_string();
         assert!(
@@ -4371,10 +4401,7 @@ pub(crate) mod tests {
             let alice = sign_in(&db, ALICE, &device(1)).await;
             let private = Some("private, no-store".to_string());
 
-            let mut both = direct();
-            both.download_transfer = TransferMode::Direct;
-            both.download_signing_key_id = "test-download-key-id".to_string();
-            both.download_signing_secret = "test-download-signing-secret".to_string();
+            let both = direct_both();
             let mut unsigned = both.clone();
             unsigned.download_signing_key_id.clear();
             let mut switched_off = both.clone();
@@ -4402,6 +4429,183 @@ pub(crate) mod tests {
                     (max_bytes, transfer, private.clone())
                 );
             }
+        })
+        .await;
+    }
+
+    /// The limits answer names the caller's own modes: `direct` only to a
+    /// caller in the audience. An empty list is nobody, the developer list
+    /// lets nobody in, and a block that is off beats the audience. The size
+    /// limit is the tier's either way.
+    #[tokio::test]
+    async fn limits_name_direct_to_the_audience_only() {
+        with_db(true, |db| async move {
+            let alice = sign_in(&db, ALICE, &device(1)).await;
+            let bob = sign_in(&db, BOB, &device(1)).await;
+            let developer = sign_in(&db, DEVELOPER, &device(1)).await;
+            let private = Some("private, no-store".to_string());
+            let proxied = || modes("proxied", "proxied");
+            let both = || modes("direct", "direct");
+
+            // (block, Alice's modes, Bob's)
+            for (case, block, for_alice, for_bob) in [
+                (
+                    "Alice listed",
+                    for_listed(direct_both(), &[ALICE]),
+                    both(),
+                    proxied(),
+                ),
+                (
+                    "Bob listed",
+                    for_listed(direct_both(), &[BOB]),
+                    proxied(),
+                    both(),
+                ),
+                (
+                    "both listed",
+                    for_listed(direct_both(), &[BOB, ALICE]),
+                    both(),
+                    both(),
+                ),
+                (
+                    "empty list",
+                    for_listed(direct_both(), &[]),
+                    proxied(),
+                    proxied(),
+                ),
+                ("everyone", direct_both(), both(), both()),
+                // Each switch on its own
+                (
+                    "uploads, Alice listed",
+                    for_listed(direct(), &[ALICE]),
+                    modes("proxied", "direct"),
+                    proxied(),
+                ),
+                (
+                    "downloads, Alice listed",
+                    for_listed(direct_download(), &[ALICE]),
+                    modes("direct", "proxied"),
+                    proxied(),
+                ),
+                (
+                    "switches proxied, Alice listed",
+                    for_listed(switched_on(), &[ALICE]),
+                    proxied(),
+                    proxied(),
+                ),
+            ] {
+                let _block = override_block(block);
+                assert_eq!(
+                    limits_answer(&db, &alice).await.unwrap(),
+                    (5_000_000_000, for_alice, private.clone()),
+                    "{case}, Alice"
+                );
+                assert_eq!(
+                    limits_answer(&db, &bob).await.unwrap(),
+                    (5_000_000_000, for_bob, private.clone()),
+                    "{case}, Bob"
+                );
+            }
+
+            // A developer who is not listed keeps the developer tier's size
+            // and is proxied
+            {
+                let _block = override_block(for_listed(direct_both(), &[ALICE]));
+                assert_eq!(
+                    limits_answer(&db, &developer).await.unwrap(),
+                    (100_000_000_000, proxied(), private.clone())
+                );
+            }
+
+            // Off, or with one id that is no id: off for a listed caller
+            // and for everyone
+            let mut off = for_listed(direct_both(), &[ALICE]);
+            off.enabled = false;
+            let mut off_for_everyone = direct_both();
+            off_for_everyone.enabled = false;
+            let mut mistyped = for_listed(direct_both(), &[ALICE]);
+            mistyped.direct_user_ids.push("bob".to_string());
+            assert!(mistyped.has_faults(), "setup: a name is no id");
+            for block in [off, off_for_everyone, mistyped] {
+                let _block = override_block(block);
+                assert_eq!(
+                    limits_answer(&db, &alice).await.unwrap(),
+                    (E2EE_LIMITS_FALLBACK_BYTES, proxied(), private.clone())
+                );
+            }
+        })
+        .await;
+    }
+
+    /// A caller outside the audience is told that direct upload is off
+    /// before anything is looked up: the answer is the same for their own
+    /// session, someone else's, none at all, and without a device
+    #[tokio::test]
+    async fn part_link_is_for_the_audience_only() {
+        with_db(true, |db| async move {
+            let alice = sign_in(&db, ALICE, &device(1)).await;
+            let mallory = sign_in(&db, MALLORY, &device(1)).await;
+            let web = (alice.0.clone(), session(ALICE, "web"));
+            let own = live_session(&db, ALICE, 120, 20).await;
+            let theirs = row(MALLORY, dm_kind(MALLORY, &device(1)), 100_000_000);
+            db.insert_upload_session(&theirs).await.unwrap();
+            let missing = new_id();
+            let bytes = pseudo_random(20, 46);
+
+            let mut developer = for_listed(direct(), &[BOB]);
+            developer.developer_user_ids = vec![ALICE.to_string()];
+            assert!(developer.is_enabled(), "{}", developer.startup_report());
+            for block in [
+                for_listed(direct(), &[BOB, MALLORY]),
+                for_listed(direct(), &[]),
+                developer,
+            ] {
+                let _block = override_block(block);
+                for caller in [&alice, &web] {
+                    for id in [&own.id, &theirs.id, &missing] {
+                        assert_direct_off(link(&db, caller, id, 1, &bytes).await);
+                        // Nor is the part or a hash looked at
+                        assert_direct_off(
+                            link_at(&db, caller, id, 99, "", "", Timestamp::now_utc()).await,
+                        );
+                    }
+                }
+                // The proxied PUT is there for them
+                put(&db, &alice, &own.id, 6, &bytes).await.unwrap();
+            }
+            // Off beats both: the kind's own 404, as its part route
+            let mut off = for_listed(direct(), &[ALICE]);
+            off.enabled = false;
+            let mut off_for_everyone = direct();
+            off_for_everyone.enabled = false;
+            for block in [off, off_for_everyone] {
+                let _block = override_block(block);
+                assert_not_found(link(&db, &alice, &own.id, 1, &bytes).await);
+            }
+            assert!(fetch_session(&db, &own.id).await.intents.is_empty());
+            assert!(fetch_session(&db, &theirs.id).await.intents.is_empty());
+
+            // Listed: the lookup decides, and a caller who is not is still
+            // told nothing
+            {
+                let _block = override_block(for_listed(direct(), &[ALICE]));
+                assert_not_found(link(&db, &alice, &theirs.id, 1, &bytes).await);
+                assert_not_found(link(&db, &alice, &missing, 1, &bytes).await);
+                assert_direct_off(link(&db, &mallory, &theirs.id, 1, &bytes).await);
+                assert_direct_off(link(&db, &mallory, &own.id, 1, &bytes).await);
+                link(&db, &alice, &own.id, 1, &bytes).await.unwrap().url();
+            }
+            // Everyone, whatever the list holds
+            {
+                let mut everyone = for_listed(direct(), &[BOB]);
+                everyone.direct_audience = DirectAudience::Everyone;
+                let _block = override_block(everyone);
+                link(&db, &alice, &own.id, 2, &bytes).await.unwrap().url();
+                assert_not_found(link(&db, &mallory, &own.id, 1, &bytes).await);
+            }
+            assert_eq!(fetch_session(&db, &own.id).await.open_intents(), vec![1, 2]);
+
+            tidy(&db, &own).await;
         })
         .await;
     }
@@ -5204,6 +5408,46 @@ pub(crate) mod tests {
             let listed = status(&db, &alice, &upload.id).await.unwrap();
             assert_eq!(listed.parts, vec![1, 2]);
             assert!(listed.intents.is_empty());
+
+            tidy(&db, &upload).await;
+        })
+        .await;
+    }
+
+    /// The same for a caller who is taken off the list, or was never on it:
+    /// the commit asks who owns the session, not who may go direct. The
+    /// part that was sent is recorded, and the upload completes.
+    #[tokio::test]
+    async fn commit_open_to_a_caller_off_the_list() {
+        with_db(true, |db| async move {
+            let alice = sign_in(&db, ALICE, &device(1)).await;
+            let bytes = pseudo_random(64, 81);
+
+            let live = override_block(for_listed(direct(), &[ALICE]));
+            let upload = live_session(&db, ALICE, bytes.len() as i64, ONE_PART).await;
+            link(&db, &alice, &upload.id, 1, &bytes)
+                .await
+                .unwrap()
+                .url();
+            send_direct(&upload, 1, &bytes).await;
+            drop(live);
+
+            let _block = override_block(for_listed(direct(), &[BOB]));
+            assert_direct_off(link(&db, &alice, &upload.id, 1, &bytes).await);
+            commit(&db, &alice, &upload.id, 1).await.unwrap();
+            let recorded = fetch_session(&db, &upload.id).await;
+            assert_eq!(recorded.parts["1"].sha256, sha256_hex(&bytes));
+            assert!(recorded.intents.is_empty());
+            // A repeat is success, as for anyone
+            commit(&db, &alice, &upload.id, 1).await.unwrap();
+
+            assert_eq!(
+                complete_at(&db, &alice, &upload.id, Timestamp::now_utc())
+                    .await
+                    .unwrap(),
+                upload.id
+            );
+            assert_minted(&db, &upload).await;
 
             tidy(&db, &upload).await;
         })

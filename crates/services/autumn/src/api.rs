@@ -2234,7 +2234,7 @@ mod router_tests {
 
     use axum::middleware::from_fn_with_state;
     use base64::{prelude::BASE64_STANDARD, Engine};
-    use revolt_config::{config, E2eeAttachmentFeatures, TransferMode};
+    use revolt_config::{config, DirectAudience, E2eeAttachmentFeatures, TransferMode};
     use revolt_database::{
         iso8601_timestamp::Timestamp, E2EEBlob, E2EEBlobRecipient, Session, UploadPartRecord,
         UploadSession, UploadSessionKind, User,
@@ -2244,7 +2244,7 @@ mod router_tests {
     use crate::{
         e2ee::tests::{device, put_raw_object, sign_in, with_db, ALICE, BOB},
         e2ee_egress::tests::override_store_date,
-        e2ee_upload::tests::{override_block, switched_on},
+        e2ee_upload::tests::{for_listed, override_block, switched_on},
         protected_blobs::{
             tests::{DEVICE, SERVER},
             PROTECTED_BLOB_LINK_BODY_LIMIT,
@@ -2549,11 +2549,12 @@ mod router_tests {
         );
     }
 
-    /// Switched on, with direct download and its credential. Links are
-    /// signed for the scratch bucket; no request is sent with one.
+    /// Switched on, with direct download for everyone and its credential.
+    /// Links are signed for the scratch bucket; no request is sent with one.
     fn direct_download_block() -> E2eeAttachmentFeatures {
         let mut block = switched_on();
         block.download_transfer = TransferMode::Direct;
+        block.direct_audience = DirectAudience::Everyone;
         block.chunked_bucket = TEST_BUCKET.to_string();
         block.download_signing_key_id = "w4r-download-key-id".to_string();
         block.download_signing_secret = "w4r-download-signing-secret".to_string();
@@ -2565,10 +2566,11 @@ mod router_tests {
         block
     }
 
-    /// Switched on, with direct upload and its credential
+    /// Switched on, with direct upload for everyone and its credential
     fn direct_upload_block() -> E2eeAttachmentFeatures {
         let mut block = switched_on();
         block.upload_transfer = TransferMode::Direct;
+        block.direct_audience = DirectAudience::Everyone;
         block.chunked_bucket = TEST_BUCKET.to_string();
         block.upload_signing_key_id = "w4r-upload-key-id".to_string();
         block.upload_signing_secret = "w4r-upload-signing-secret".to_string();
@@ -2738,6 +2740,92 @@ mod router_tests {
             assert_limit(&reply, "100");
             let reply = post_json(address, alice, &part_link(&open), hashes.as_bytes()).await;
             assert_eq!(reply.json(), direct_disabled());
+
+            let _ = delete_from_s3(TEST_BUCKET, &blob.object_path()).await;
+        })
+        .await;
+    }
+
+    /// The DM routes over HTTP under a list: the limits name each caller's
+    /// own modes, a listed caller's links answer, and a caller who is not
+    /// listed gets `FeatureDisabled` for what is theirs and for what does
+    /// not exist alike. The commit is open to both.
+    #[tokio::test]
+    async fn dm_routes_follow_the_audience_over_http() {
+        with_db(true, |db| async move {
+            let alice = dm_caller(&db, ALICE, 1).await;
+            let bob = dm_caller(&db, BOB, 1).await;
+            let address = serve_limited(db.clone()).await;
+            let alice = alice.1.token.as_str();
+            let bob = bob.1.token.as_str();
+
+            let mut recorded = dm_upload();
+            record_first_part(&mut recorded);
+            let open = dm_upload();
+            for upload in [&open, &recorded] {
+                db.insert_upload_session(upload).await.unwrap();
+            }
+            let blob = dm_chunked_blob(&db).await;
+
+            let blob_link = format!("/e2ee/{}/link", blob.id);
+            let missing_blob = format!("/e2ee/{}/link", ulid::Ulid::new());
+            let recorded_link = format!("/e2ee/upload/{}/part/1/link", recorded.id);
+            let missing_link = format!("/e2ee/upload/{}/part/1/link", ulid::Ulid::new());
+            let open_commit = format!("/e2ee/upload/{}/part/1/commit", open.id);
+            let range = br#"{"start":0,"end":1048575}"#;
+            let hashes = format!("{{{}}}", part_hashes());
+            let _date = override_store_date(Some(now_secs()));
+
+            let mut both = direct_upload_block();
+            both.download_transfer = TransferMode::Direct;
+            both.download_signing_key_id = "w4r-download-key-id".to_string();
+            both.download_signing_secret = "w4r-download-signing-secret".to_string();
+            assert!(both.clone().for_autumn().is_enabled());
+
+            for (listed, alice_mode, bob_mode) in
+                [(ALICE, "direct", "proxied"), (BOB, "proxied", "direct")]
+            {
+                let _block = override_block(for_listed(both.clone(), &[listed]));
+                for (token, mode) in [(alice, alice_mode), (bob, bob_mode)] {
+                    let headers = [("x-session-token", token)];
+                    let reply = send(address, "GET", "/e2ee/upload/limits", &headers, b"").await;
+                    let (status, answer) = reply.json();
+                    assert_eq!(status, 200);
+                    assert_eq!(
+                        answer["transfer"],
+                        serde_json::json!({ "download": mode, "upload": mode })
+                    );
+                }
+
+                // Bob's device is the blob's recipient
+                let reply = post_json(address, bob, &blob_link, range).await;
+                let missing = post_json(address, bob, &missing_blob, range).await;
+                if listed == BOB {
+                    assert_signed_link(&reply);
+                    assert_eq!(missing.json(), not_found());
+                } else {
+                    assert_eq!(reply.json(), direct_disabled());
+                    assert_eq!(missing.json(), direct_disabled());
+                }
+
+                // Alice's own session, and none at all
+                let own = post_json(address, alice, &recorded_link, hashes.as_bytes()).await;
+                let missing = post_json(address, alice, &missing_link, hashes.as_bytes()).await;
+                if listed == ALICE {
+                    assert_eq!(own.json(), (200, serde_json::json!({ "recorded": true })));
+                    assert_eq!(missing.json(), not_found());
+                } else {
+                    assert_eq!(own.json(), direct_disabled());
+                    assert_eq!(missing.json(), direct_disabled());
+                }
+
+                // The commit gets past the gates and the lookup, listed or
+                // not: to the part no link was issued for
+                let reply = post_empty(address, alice, &open_commit).await;
+                assert_eq!(reply.json(), invalid_operation());
+                let reply = post_empty(address, bob, &open_commit).await;
+                assert_eq!(reply.json(), not_found());
+            }
 
             let _ = delete_from_s3(TEST_BUCKET, &blob.object_path()).await;
         })
@@ -2958,6 +3046,7 @@ mod router_tests {
         let block = config_block(&[
             ("ENABLED", "true"),
             ("UPLOAD_TRANSFER", "direct"),
+            ("DIRECT_AUDIENCE", "everyone"),
             ("CHUNKED_BUCKET", TEST_BUCKET),
             ("UPLOAD_SIGNING_KEY_ID", "w4r-upload-key-id"),
             ("UPLOAD_SIGNING_SECRET", "w4r-upload-signing-secret"),
@@ -2992,5 +3081,69 @@ mod router_tests {
         let outsider = token(OUTSIDER_SESSION);
         let reply = post_json(address, &outsider, &link, hashes.as_bytes()).await;
         assert_eq!(reply.json(), not_found());
+    }
+
+    /// The channel part link and commit with uploads direct for one listed
+    /// account: the link answers that member, and everyone else is
+    /// `FeatureDisabled` whatever they ask for, before any lookup. The
+    /// commit asks nobody for the list. Reads the real config, the list as
+    /// the environment carries it, so it needs a process of its own
+    /// (nextest).
+    #[tokio::test]
+    async fn protected_part_routes_follow_the_list_over_http() {
+        let block = config_block(&[
+            ("ENABLED", "true"),
+            ("UPLOAD_TRANSFER", "direct"),
+            ("DIRECT_USER_IDS", MEMBER),
+            ("CHUNKED_BUCKET", TEST_BUCKET),
+            ("UPLOAD_SIGNING_KEY_ID", "w4r-upload-key-id"),
+            ("UPLOAD_SIGNING_SECRET", "w4r-upload-signing-secret"),
+        ])
+        .await;
+        assert_eq!(block.upload_transfer, TransferMode::Direct);
+        assert_eq!(block.direct_audience, DirectAudience::Listed);
+
+        let _settings = override_settings(true);
+        let db = Database::Reference(Default::default());
+        seed(&db).await;
+        let address = serve_limited(db.clone()).await;
+        let member = token(SESSION);
+        let second = token(SECOND_SESSION);
+        let outsider = token(OUTSIDER_SESSION);
+
+        // A reserved row of the member and its session, part 1 recorded
+        let blob_id = ulid::Ulid::new().to_string();
+        let row = chunked_reservation(&blob_id, TOTAL);
+        db.insert_protected_blob_reserved(&row, 1_000_000_000, 100)
+            .await
+            .unwrap();
+        let mut upload = channel_upload(&blob_id);
+        record_first_part(&mut upload);
+        db.insert_upload_session(&upload).await.unwrap();
+
+        let own = format!("/protected/{CHANNEL}/uploads/{}/part/1", upload.id);
+        let missing = format!("/protected/{CHANNEL}/uploads/{}/part/1", ulid::Ulid::new());
+        let hashes = format!("{{{}}}", part_hashes());
+
+        let reply = post_json(address, &member, &format!("{own}/link"), hashes.as_bytes()).await;
+        assert_eq!(reply.json(), (200, serde_json::json!({ "recorded": true })));
+        let reply = post_json(
+            address,
+            &member,
+            &format!("{missing}/link"),
+            hashes.as_bytes(),
+        )
+        .await;
+        assert_eq!(reply.json(), not_found());
+
+        for caller in [&second, &outsider] {
+            for path in [&own, &missing] {
+                let reply =
+                    post_json(address, caller, &format!("{path}/link"), hashes.as_bytes()).await;
+                assert_eq!(reply.json(), direct_disabled(), "{path}");
+                let reply = post_empty(address, caller, &format!("{path}/commit")).await;
+                assert_eq!(reply.json(), not_found(), "{path}");
+            }
+        }
     }
 }

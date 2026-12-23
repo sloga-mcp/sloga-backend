@@ -1110,19 +1110,19 @@ async fn fetch(
     serve_blob(db, &blob, &user.id, head, range, now_secs, settings).await
 }
 
-/// What a download link answers while links are off, and for a row no link
-/// is signed for. The client uses the fetch route instead.
+/// What a download link answers while links are off for the caller. The
+/// client uses the fetch route instead, for every file.
 fn direct_disabled() -> Error {
     create_error!(FeatureDisabled {
         feature: "e2ee_direct".to_string()
     })
 }
 
-/// Link step 1c: direct downloads are on. `block` is the block as autumn
-/// reads it (`for_autumn`), so a switch at `direct` without its signing
-/// credential reads as off.
-fn require_direct_download(block: &E2eeAttachmentFeatures) -> Result<()> {
-    if block.is_enabled() && block.download_transfer == TransferMode::Direct {
+/// Link step 1c: direct downloads are on for the caller. `block` is the
+/// block as autumn reads it (`for_autumn`), so a switch at `direct` without
+/// its signing credential reads as off.
+fn require_direct_download(block: &E2eeAttachmentFeatures, user_id: &str) -> Result<()> {
+    if block.transfer_for(user_id).download == TransferMode::Direct {
         Ok(())
     } else {
         Err(direct_disabled())
@@ -1167,7 +1167,7 @@ async fn link(
     // 1, 1b, then 1c: all three before any lookup
     flag_gate(settings.e2ee_enabled, settings.attachments)?;
     let block = e2ee_attachments().await.for_autumn();
-    require_direct_download(&block)?;
+    require_direct_download(&block, &user.id)?;
 
     // 1 to 7, as the fetch. Only a chunked blob has links; a one-shot blob
     // is a miss like any other.
@@ -1178,14 +1178,15 @@ async fn link(
 
     // Only an admitted caller gets this far. A row in another bucket than
     // the one links are signed for, or at another key than its own, is left
-    // to the fetch route.
+    // to the fetch route. Not `FeatureDisabled`: the client would stop
+    // asking for links to its other files too.
     if blob.bucket_id != settings.chunked_bucket_id {
-        return Err(direct_disabled());
+        return Err(create_error!(InvalidOperation));
     }
     let route = LinkRoute::Channel(&blob.channel_id);
     if canonical_e2ee_path(&route, &blob.id).as_deref() != Some(blob.path.as_str()) {
         tracing::error!("E2EE_LINK_PATH_NOT_CANONICAL blob_id={}", blob.id);
-        return Err(direct_disabled());
+        return Err(create_error!(InvalidOperation));
     }
 
     // 3. The range. A refusal has read nothing and charged nothing.
@@ -1317,6 +1318,10 @@ pub async fn fetch_protected_blob(
 /// file. The caller must hold a seat in the channel and call from a device
 /// in its text group. The range counts against the channel's daily budget
 /// and against the caller's share of it when the link is made.
+///
+/// `FeatureDisabled` means links are off for the caller: use the fetch
+/// route. `InvalidOperation` is a range no link is signed for, or a file no
+/// link can be signed for: use the fetch route for that file.
 #[utoipa::path(
     post,
     path = "/protected/{channel_id}/blobs/{blob_id}/link",
@@ -1360,10 +1365,10 @@ pub async fn link_protected_blob(
 pub(crate) mod tests {
     use super::*;
     use crate::e2ee_egress::tests::override_store_date;
-    use crate::e2ee_upload::tests::{override_block, switched_on};
+    use crate::e2ee_upload::tests::{for_listed, override_block, switched_on};
     use axum::{extract::FromRequest, response::IntoResponse};
     use futures::future::BoxFuture;
-    use revolt_config::E2eeAttachmentFeatures;
+    use revolt_config::{DirectAudience, E2eeAttachmentFeatures};
     use revolt_database::{release_day, DatabaseInfo, E2eeDayScope};
     use revolt_database::{
         mongodb::bson::{doc, Document},
@@ -4843,10 +4848,12 @@ pub(crate) mod tests {
     const LINK_KEY_ID: &str = "link-test-key-id";
     const LINK_SECRET: &str = "link-test-secret-never-in-a-link";
 
-    /// The block switched on with direct downloads and their credential
+    /// The block switched on with direct downloads for everyone and their
+    /// credential
     fn direct_block() -> E2eeAttachmentFeatures {
         let mut block = switched_on();
         block.download_transfer = TransferMode::Direct;
+        block.direct_audience = DirectAudience::Everyone;
         block.chunked_bucket = TEST_BUCKET.to_string();
         block.download_signing_key_id = LINK_KEY_ID.to_string();
         block.download_signing_secret = LINK_SECRET.to_string();
@@ -5841,17 +5848,19 @@ pub(crate) mod tests {
 
     /// Gate 4: for an admitted caller, a row in another bucket than the one
     /// links are signed for, or stored at another key than its own, is
-    /// `FeatureDisabled`: the fetch route serves it, nothing is charged, and
-    /// the signer is not asked. A caller without access still gets the 404.
+    /// `InvalidOperation`, so the client keeps direct on for its other
+    /// files: the fetch route serves it, nothing is charged, and the signer
+    /// is not asked. A caller without access still gets the 404.
     #[tokio::test]
-    async fn row_in_other_bucket_is_feature_disabled() {
+    async fn row_in_other_bucket_is_invalid_operation() {
         ensure_bucket().await;
         let world = world().await;
         let _block = override_block(direct_block());
         let _date = override_store_date(Some(NOW_SECS));
         let plain = settings();
         let data = link_data();
-        let off = direct_off().await;
+        let no_link = wire(create_error!(InvalidOperation)).await;
+        assert_eq!(no_link.0, 400);
 
         // The row is in the test bucket; links are signed for another one
         let elsewhere = Settings {
@@ -5860,8 +5869,15 @@ pub(crate) mod tests {
         };
         let stored = fleet_row(&world.db, true, Some(&data)).await;
         let refusal = refused(world.link(&stored.id, 0, 99, &elsewhere).await);
-        assert_direct_disabled(&refusal, "other bucket");
-        assert_eq!(wire(refusal).await, off);
+        assert_eq!(wire(refusal).await, no_link, "other bucket");
+
+        // Only a caller in the audience learns even that
+        {
+            let _block = override_block(for_listed(direct_block(), &[SECOND]));
+            let refusal = refused(world.link(&stored.id, 0, 99, &elsewhere).await);
+            assert_direct_disabled(&refusal, "other bucket, not listed");
+        }
+        let _block = override_block(direct_block());
 
         // The row's own word for its bucket is never what a link is signed
         // for: a row that names the other bucket is refused under the
@@ -5870,7 +5886,7 @@ pub(crate) mod tests {
         foreign.bucket_id = "autumn-chunked-elsewhere".to_string();
         world.put_row(foreign.clone()).await;
         let refusal = refused(world.link(&foreign.id, 0, 99, &plain).await);
-        assert_direct_disabled(&refusal, "row names another bucket");
+        assert_eq!(wire(refusal).await, no_link, "row names another bucket");
 
         // Stored at another channel's key, at the DM key and at the legacy
         // one-shot key
@@ -5886,8 +5902,7 @@ pub(crate) mod tests {
             row.path = path.clone();
             world.put_row(row).await;
             let refusal = refused(world.link(&id, 0, 99, &plain).await);
-            assert_direct_disabled(&refusal, &path);
-            assert_eq!(wire(refusal).await, off, "{path}");
+            assert_eq!(wire(refusal).await, no_link, "{path}");
         }
 
         // Not an oracle: a seated member the `Uploaded` row is not visible
@@ -6043,6 +6058,117 @@ pub(crate) mod tests {
                 kind(link_as(&db, user_id, session_id, channel_id, blob_id, 0, 99, &plain).await),
                 ErrorType::NotAuthenticated
             ));
+
+            let _ = delete_from_s3(&chunked.bucket_id, &chunked.path).await;
+        })
+        .await;
+    }
+
+    /// A caller outside the audience is told that links are off before
+    /// anything is looked up: the answer is the same for a file they may
+    /// fetch, one in another bucket, one that does not exist, a channel
+    /// that does not, and without a device. Nothing is charged and the fetch
+    /// route serves them. An empty list is nobody, `everyone` is every
+    /// caller, the developer list lets nobody in, and a block that is off
+    /// beats both.
+    #[tokio::test]
+    async fn link_is_for_the_audience_only() {
+        with_seeded_db(|db| async move {
+            let _date = override_store_date(Some(NOW_SECS));
+            let plain = settings();
+            let elsewhere = Settings {
+                chunked_bucket_id: "autumn-chunked-elsewhere".to_string(),
+                ..settings()
+            };
+            let data = link_data();
+            let chunked = fleet_row(&db, true, Some(&data)).await;
+            let unknown = ulid::Ulid::new().to_string();
+            let off = direct_off().await;
+
+            let mut developer = for_listed(direct_block(), &[SECOND]);
+            developer.developer_user_ids = vec![MEMBER.to_string()];
+            let mut listed_off = for_listed(direct_block(), &[MEMBER]);
+            listed_off.enabled = false;
+            let mut everyone_off = direct_block();
+            everyone_off.enabled = false;
+
+            for (case, block) in [
+                (
+                    "others listed",
+                    for_listed(direct_block(), &[SECOND, OUTSIDER]),
+                ),
+                ("empty list", for_listed(direct_block(), &[])),
+                ("a developer, not listed", developer),
+                ("listed, block off", listed_off),
+                ("everyone, block off", everyone_off),
+            ] {
+                assert!(!block.has_faults(), "{case}: {}", block.startup_report());
+                let _block = override_block(block);
+                for (who, session_id, channel_id, blob_id, settings) in [
+                    ("member", SESSION, CHANNEL, &chunked.id, &plain),
+                    ("another bucket", SESSION, CHANNEL, &chunked.id, &elsewhere),
+                    ("unknown blob", SESSION, CHANNEL, &unknown, &plain),
+                    (
+                        "unknown channel",
+                        SESSION,
+                        UNKNOWN_CHANNEL,
+                        &chunked.id,
+                        &plain,
+                    ),
+                    ("no device", WEB_SESSION, CHANNEL, &chunked.id, &plain),
+                ] {
+                    for (start, end) in [(0, 99), (5, 4)] {
+                        let refusal = refused(
+                            link_as(
+                                &db, MEMBER, session_id, channel_id, blob_id, start, end, settings,
+                            )
+                            .await,
+                        );
+                        assert_eq!(wire(refusal).await, off, "{case}, {who}");
+                    }
+                }
+            }
+            assert_eq!(channel_egress(&db).await, 0);
+            assert_eq!(day_counters(&db).await, 0);
+
+            // Not listed: the fetch route serves the member. An outsider
+            // who is listed gets the one 404.
+            {
+                let _block = override_block(for_listed(direct_block(), &[OUTSIDER]));
+                let response = member_fetch(&db, &chunked.id, false, None, NOW_SECS, &plain)
+                    .await
+                    .unwrap();
+                assert_eq!(body_of(response).await, data);
+                let refusal = refused(
+                    link_as(
+                        &db,
+                        OUTSIDER,
+                        OUTSIDER_SESSION,
+                        CHANNEL,
+                        &chunked.id,
+                        0,
+                        99,
+                        &plain,
+                    )
+                    .await,
+                );
+                assert_eq!(wire(refusal).await, wire(not_found()).await);
+            }
+            assert_eq!(channel_egress(&db).await, 100);
+            assert_eq!(direct_bytes(&db, TODAY).await, 0);
+
+            // Listed, then everyone whatever the list holds: a link
+            let mut everyone = for_listed(direct_block(), &[SECOND]);
+            everyone.direct_audience = DirectAudience::Everyone;
+            for (block, linked) in [
+                (for_listed(direct_block(), &[SECOND, MEMBER]), 100),
+                (everyone, 200),
+            ] {
+                let _block = override_block(block);
+                member_link(&db, &chunked.id, 0, 99, &plain).await.unwrap();
+                assert_eq!(direct_bytes(&db, TODAY).await, linked);
+                assert_eq!(channel_egress(&db).await, 100 + linked);
+            }
 
             let _ = delete_from_s3(&chunked.bucket_id, &chunked.path).await;
         })

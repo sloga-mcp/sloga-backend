@@ -65,10 +65,12 @@ impl AbstractUploadSessions for ReferenceDb {
                 return Ok(None);
             }
         }
-        // Raw kinds: an intent with other hashes refuses the claim
+        // Raw kinds: a recorded part or an intent with other hashes refuses
+        // the claim
         if let Some((md5, sha256)) = hashes {
-            let refused_claim = !intent_absent_or_same(row, part_key, md5, sha256);
-            if refused_claim {
+            let recorded = row.parts.contains_key(part_key);
+            let other_hashes = !intent_absent_or_same(row, part_key, md5, sha256);
+            if recorded || other_hashes {
                 return Ok(None);
             }
         }

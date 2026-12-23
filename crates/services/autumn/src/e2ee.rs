@@ -671,8 +671,8 @@ pub(crate) const LINK_MIN_RANGE_BYTES: u64 = 1_048_576;
 /// The feature a refused direct transfer names
 pub(crate) const DIRECT_FEATURE: &str = "e2ee_direct";
 
-/// The answer while a direct transfer is not on offer: the client uses the
-/// proxied route
+/// The answer while direct transfer is not on offer to the caller: the
+/// client uses the proxied route, for every file
 pub(crate) fn direct_disabled() -> Error {
     create_error!(FeatureDisabled {
         feature: DIRECT_FEATURE.to_string()
@@ -755,16 +755,20 @@ async fn admit_dm_chunked(
 /// inclusive byte range asked for. The caller GETs it with the header
 /// `Range: bytes={start}-{end}`; any other range, and any other request, is
 /// refused by the store. Only chunked blobs have links, and only while
-/// direct download is switched on: otherwise the answer is `FeatureDisabled`
-/// and the client fetches the range from `/e2ee/{blob_id}` instead.
+/// direct download is switched on for the caller: otherwise the answer is
+/// `FeatureDisabled` and the client fetches the range from
+/// `/e2ee/{blob_id}` instead.
 ///
 /// The range must lie inside the blob, be at most 32 MiB long and at least
-/// 1 MiB, or reach the end of the blob. The link is admitted and charged
-/// like the GET of the same range: a caller that is not a recipient device,
-/// a device that released the blob and a blob that is gone get the same
-/// 404, and a caller over one of its limits a 429. The bytes are charged
-/// when the link is made, whether or not it is used. Requires a
-/// device-bound session.
+/// 1 MiB, or reach the end of the blob; any other range is
+/// `InvalidOperation`. So is every range of a blob no link can be signed
+/// for: the client fetches that one blob from `/e2ee/{blob_id}`.
+///
+/// The link is admitted and charged like the GET of the same range: a
+/// caller that is not a recipient device, a device that released the blob
+/// and a blob that is gone get the same 404, and a caller over one of its
+/// limits a 429. The bytes are charged when the link is made, whether or
+/// not it is used. Requires a device-bound session.
 #[utoipa::path(
     post,
     path = "/e2ee/{blob_id}/link",
@@ -814,12 +818,11 @@ async fn link_blob_at(
 ) -> Result<BlobLinkResponse> {
     let clock = RequestClock::starting_at(now);
 
-    // Both gates come before any lookup: while direct download is off, a
-    // blob that exists answers like one that does not
+    // Both gates come before any lookup: while direct download is off for
+    // the caller, a blob that exists answers like one that does not
     require_e2ee_enabled().await?;
     let block = crate::e2ee_upload::e2ee_attachments().await.for_autumn();
-    let gated = !block.is_enabled() || block.download_transfer != TransferMode::Direct;
-    if gated {
+    if block.transfer_for(&user.id).download != TransferMode::Direct {
         return Err(direct_disabled());
     }
 
@@ -827,16 +830,17 @@ async fn link_blob_at(
 
     // Past admit, so only a recipient device learns it: a blob stored
     // before the chunked bucket was set, or at a key links are not signed
-    // for, is fetched through the proxied route
+    // for, is fetched through the proxied route. Not `FeatureDisabled`: the
+    // client would stop asking for links to its other files too
     let files = config().await.files.s3;
     let bucket = block.chunked_bucket(&files);
     let stored_path = blob.object_path();
     if blob.bucket_id != bucket {
-        return Err(direct_disabled());
+        return Err(create_error!(InvalidOperation));
     }
     if canonical_e2ee_path(&LinkRoute::Dm, &blob.id).as_deref() != Some(stored_path.as_str()) {
         tracing::error!("E2EE_LINK_PATH_NOT_CANONICAL blob={}", blob.id);
-        return Err(direct_disabled());
+        return Err(create_error!(InvalidOperation));
     }
 
     // The range rule reads the row only. A refusal reads no counter and no
@@ -1025,11 +1029,11 @@ pub async fn delete_blob(
 pub(crate) mod tests {
     use super::*;
     use crate::e2ee_egress::tests::override_store_date;
-    use crate::e2ee_upload::tests::{override_block, switched_on};
+    use crate::e2ee_upload::tests::{for_listed, override_block, switched_on};
     use crate::{ratelimits::AutumnRatelimits, AppState};
     use axum::middleware::from_fn_with_state;
     use futures::{future::BoxFuture, StreamExt};
-    use revolt_config::E2eeAttachmentFeatures;
+    use revolt_config::{DirectAudience, E2eeAttachmentFeatures};
     use revolt_database::mongodb::bson;
     use revolt_database::{
         iso8601_timestamp::{Duration, Timestamp},
@@ -3793,13 +3797,14 @@ pub(crate) mod tests {
     /// A bucket name no row of these tests is stored in
     const OTHER_BUCKET: &str = "autumn-e2ee-chunked-elsewhere";
 
-    /// The block switched on with direct download. Links are signed for the
-    /// scratch bucket with the dev store's own credential, so the store
-    /// accepts them.
+    /// The block switched on with direct download for everyone. Links are
+    /// signed for the scratch bucket with the dev store's own credential, so
+    /// the store accepts them.
     async fn direct_block() -> E2eeAttachmentFeatures {
         let s3 = config().await.files.s3;
         let mut block = switched_on();
         block.download_transfer = TransferMode::Direct;
+        block.direct_audience = DirectAudience::Everyone;
         block.chunked_bucket = TEST_BUCKET.to_string();
         block.download_signing_key_id = s3.access_key_id;
         block.download_signing_secret = s3.secret_access_key;
@@ -4213,7 +4218,9 @@ pub(crate) mod tests {
                 elsewhere.chunked_bucket = OTHER_BUCKET.to_string();
                 let _elsewhere = override_block(elsewhere);
                 assert_not_found(link_at(&db, &bob_1, &blob.id, 0, MIB - 1, NOW_SECS).await);
-                assert_direct_disabled(link_at(&db, &bob_2, &blob.id, 0, MIB - 1, NOW_SECS).await);
+                assert_invalid_operation(
+                    link_at(&db, &bob_2, &blob.id, 0, MIB - 1, NOW_SECS).await,
+                );
             }
             let _block = override_block(direct_block().await);
 
@@ -4892,11 +4899,12 @@ pub(crate) mod tests {
     }
 
     /// Gate 4: a blob whose row names another bucket than the chunked one,
-    /// or a key links are not signed for, answers `FeatureDisabled` to its
-    /// recipient device and the missing blob's 404 to everyone else. It
-    /// is not charged, and the proxied GET still serves it.
+    /// or a key links are not signed for, answers `InvalidOperation` to its
+    /// recipient device, so the client keeps direct on for its other files,
+    /// and the missing blob's 404 to everyone else. It is not charged, and
+    /// the proxied GET still serves it.
     #[tokio::test]
-    async fn row_in_other_bucket_is_feature_disabled() {
+    async fn row_in_other_bucket_is_invalid_operation() {
         with_db(true, |db| async move {
             let _date = override_store_date(Some(NOW_SECS));
             let bob = sign_in(&db, BOB, &device(1)).await;
@@ -4918,11 +4926,19 @@ pub(crate) mod tests {
                 let mut elsewhere = direct_block().await;
                 elsewhere.chunked_bucket = OTHER_BUCKET.to_string();
                 assert!(elsewhere.is_enabled(), "{}", elsewhere.startup_report());
+
+                // Only a caller in the audience learns even that
+                {
+                    let _block = override_block(for_listed(elsewhere.clone(), &[MALLORY]));
+                    assert_direct_disabled(
+                        link_at(&db, &bob, &blob.id, 0, MIB - 1, NOW_SECS).await,
+                    );
+                }
                 let _block = override_block(elsewhere);
 
                 stage_marker();
                 for (start, end) in [(0, MIB - 1), (0, size - 1), (5, 2), (0, u64::MAX)] {
-                    assert_direct_disabled(
+                    assert_invalid_operation(
                         link_at(&db, &bob, &blob.id, start, end, NOW_SECS).await,
                     );
                     // No oracle: an outsider learns nothing of the row
@@ -4944,7 +4960,7 @@ pub(crate) mod tests {
             // The right bucket, the wrong key
             stage_marker();
             for (start, end) in [(0, MIB - 1), (5, 2)] {
-                assert_direct_disabled(link_at(&db, &bob, &odd.id, start, end, NOW_SECS).await);
+                assert_invalid_operation(link_at(&db, &bob, &odd.id, start, end, NOW_SECS).await);
                 assert_not_found(link_at(&db, &mallory, &odd.id, start, end, NOW_SECS).await);
             }
             assert!(unstage_race(), "a refused link reached its charge");
@@ -4971,12 +4987,13 @@ pub(crate) mod tests {
         .await;
     }
 
-    /// The block switched on with direct upload only: its signing
-    /// credential is set, the download switch still says `proxied`
+    /// The block switched on with direct upload only, for everyone: its
+    /// signing credential is set, the download switch still says `proxied`
     async fn upload_only_block() -> E2eeAttachmentFeatures {
         let s3 = config().await.files.s3;
         let mut block = switched_on();
         block.upload_transfer = TransferMode::Direct;
+        block.direct_audience = DirectAudience::Everyone;
         block.chunked_bucket = TEST_BUCKET.to_string();
         block.upload_signing_key_id = s3.access_key_id;
         block.upload_signing_secret = s3.secret_access_key;
@@ -5037,6 +5054,116 @@ pub(crate) mod tests {
                 .unwrap();
             let mib = MIB as i64;
             assert_eq!(charged(&db, &blob, BOB, 1).await, (mib, mib, 0, mib));
+
+            discard(&blob).await;
+            discard(&one_shot).await;
+        })
+        .await;
+    }
+
+    /// A caller outside the audience is told that direct download is off
+    /// before anything is looked up: the answer is the same for a blob they
+    /// may fetch, one in another bucket, a one-shot blob, none at all, and
+    /// without a device. Nothing is charged and the proxied GET serves
+    /// them. An empty list is nobody, `everyone` is every caller, the
+    /// developer list lets nobody in, and a block that is off beats both.
+    #[tokio::test]
+    async fn link_is_for_the_audience_only() {
+        with_db(true, |db| async move {
+            let _date = override_store_date(Some(NOW_SECS));
+            let bob = sign_in(&db, BOB, &device(1)).await;
+            let carol = sign_in(&db, CAROL, &device(1)).await;
+            let mallory = sign_in(&db, MALLORY, &device(1)).await;
+            let web = (carol.0.clone(), session(CAROL, "web"));
+            let bytes = pseudo_random(2 * MIB as usize, 48);
+            let size = bytes.len() as u64;
+            let mib = MIB as i64;
+
+            // Carol's device is a recipient of each of these
+            let blob = chunked_blob(&db, &bytes, &[(BOB, 1), (CAROL, 1)]).await;
+            let elsewhere = row_without_object(&db, OTHER_BUCKET, size, &[(CAROL, 1)]).await;
+            let one_shot = stored_blob(&db, &[(CAROL, 1)]).await;
+            let missing = ulid::Ulid::new().to_string();
+
+            let mut developer = for_listed(direct_block().await, &[BOB]);
+            developer.developer_user_ids = vec![CAROL.to_string()];
+            let mut off = for_listed(direct_block().await, &[CAROL]);
+            off.enabled = false;
+            let mut off_for_everyone = direct_block().await;
+            off_for_everyone.enabled = false;
+            for (case, block) in [
+                (
+                    "others listed",
+                    for_listed(direct_block().await, &[BOB, MALLORY]),
+                ),
+                ("empty list", for_listed(direct_block().await, &[])),
+                ("a developer, not listed", developer),
+                ("listed, block off", off),
+                ("everyone, block off", off_for_everyone),
+            ] {
+                assert!(!block.has_faults(), "{case}: {}", block.startup_report());
+                let _block = override_block(block);
+
+                stage_marker();
+                for caller in [&carol, &web] {
+                    for id in [&blob.id, &elsewhere.id, &one_shot.id, &missing] {
+                        for (start, end) in [(0, MIB - 1), (5, 2)] {
+                            assert_direct_disabled(
+                                link_at(&db, caller, id, start, end, NOW_SECS).await,
+                            );
+                        }
+                    }
+                }
+                assert!(unstage_race(), "{case}: a refused link reached its charge");
+                assert_eq!(charged(&db, &blob, CAROL, 1).await, (0, 0, 0, 0), "{case}");
+            }
+
+            // Bob is listed and gets a link; Carol is not, and the proxied
+            // GET serves her
+            {
+                let _block = override_block(for_listed(direct_block().await, &[BOB]));
+                link_at(&db, &bob, &blob.id, 0, MIB - 1, NOW_SECS)
+                    .await
+                    .unwrap();
+                assert_eq!(charged(&db, &blob, BOB, 1).await, (mib, mib, 0, mib));
+                assert_direct_disabled(link_at(&db, &carol, &blob.id, 0, MIB - 1, NOW_SECS).await);
+                let range = Some("bytes=0-99");
+                let (status, body) = get_at(&db, &carol, &blob.id, range, NOW_SECS)
+                    .await
+                    .unwrap();
+                assert_eq!(status, StatusCode::PARTIAL_CONTENT);
+                assert!(body[..] == bytes[..100]);
+                assert_eq!(served(&db, &blob, CAROL, 1).await, 100);
+                assert_eq!(direct_bytes(&db, DAY).await, mib);
+            }
+
+            // Listed, each lookup gives its own answer
+            {
+                let _block = override_block(for_listed(direct_block().await, &[CAROL, MALLORY]));
+                link_at(&db, &carol, &blob.id, 0, MIB - 1, NOW_SECS)
+                    .await
+                    .unwrap();
+                assert_invalid_operation(
+                    link_at(&db, &carol, &elsewhere.id, 0, MIB - 1, NOW_SECS).await,
+                );
+                assert_not_found(link_at(&db, &carol, &one_shot.id, 0, 9, NOW_SECS).await);
+                assert_not_found(link_at(&db, &carol, &missing, 0, MIB - 1, NOW_SECS).await);
+                assert_not_found(link_at(&db, &mallory, &blob.id, 0, MIB - 1, NOW_SECS).await);
+                assert_not_authenticated(link_at(&db, &web, &blob.id, 0, 9, NOW_SECS).await);
+                assert_direct_disabled(link_at(&db, &bob, &blob.id, 0, MIB - 1, NOW_SECS).await);
+            }
+
+            // Everyone, whatever the list holds
+            {
+                let mut everyone = for_listed(direct_block().await, &[BOB]);
+                everyone.direct_audience = DirectAudience::Everyone;
+                let _block = override_block(everyone);
+                link_at(&db, &carol, &blob.id, MIB, size - 1, NOW_SECS)
+                    .await
+                    .unwrap();
+            }
+            assert_eq!(served(&db, &blob, CAROL, 1).await, 100 + 2 * mib);
+            assert_eq!(direct_bytes(&db, DAY).await, 3 * mib);
 
             discard(&blob).await;
             discard(&one_shot).await;

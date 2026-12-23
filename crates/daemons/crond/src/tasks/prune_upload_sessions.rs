@@ -265,11 +265,12 @@ pub(super) async fn reap_sessions<B: Backend>(
             Err(error) => {
                 counts.failed += 1;
                 error!(
-                    "failed to reap upload session {} (kind {}, state {:?}, will retry next \
-                     sweep): {error:?}",
+                    "failed to reap upload session {} (kind {}, state {:?}, bucket={}, will retry \
+                     next sweep): {error:?}",
                     session.id,
                     session.kind.as_variant_str(),
-                    session.state
+                    session.state,
+                    session.bucket_id
                 );
             }
         }
@@ -300,10 +301,11 @@ fn path_is_its_own(session: &UploadSession) -> bool {
 /// A stored path that is not the session's own: the object there is kept
 fn keep_foreign_object(session: &UploadSession) {
     error!(
-        "UPLOAD_SESSION_PATH_NOT_ITS_OWN session={} kind={}: the stored path is not the one its \
-         kind and id give; the object there is kept",
+        "UPLOAD_SESSION_PATH_NOT_ITS_OWN session={} kind={} bucket={}: the stored path is not the \
+         one its kind and id give; the object there is kept",
         session.id,
-        session.kind.as_variant_str()
+        session.kind.as_variant_str(),
+        session.bucket_id
     );
 }
 
@@ -414,9 +416,9 @@ async fn dm_blob_owns<B: Backend>(backend: &B, session: &UploadSession) -> Resul
 /// goes too. Its recipients read "expired before delivery".
 async fn drop_blob_without_object<B: Backend>(backend: &B, session: &UploadSession) -> Result<()> {
     error!(
-        "E2EE_CHUNKED_BLOB_WITHOUT_OBJECT blob={}: a complete minted it while its session was \
-         reaped; the row goes as well",
-        session.id
+        "E2EE_CHUNKED_BLOB_WITHOUT_OBJECT blob={} bucket={}: a complete minted it while its \
+         session was reaped; the row goes as well",
+        session.id, session.bucket_id
     );
     backend.db().delete_e2ee_blob(&session.id).await.map(|_| ())
 }
@@ -682,15 +684,15 @@ pub(super) async fn sweep_multipart<B: Backend>(
                     Ok(()) => {
                         counts.aborted += 1;
                         info!(
-                            "E2EE_MULTIPART_ABORTED key={} upload={}",
+                            "E2EE_MULTIPART_ABORTED key={} upload={} bucket={bucket_id}",
                             upload.key, upload.upload_id
                         );
                     }
                     Err(error) => {
                         counts.failed += 1;
                         error!(
-                            "E2EE_MULTIPART_ABORT_FAILED key={} upload={}, retrying next sweep: \
-                             {error:?}",
+                            "E2EE_MULTIPART_ABORT_FAILED key={} upload={} bucket={bucket_id}, \
+                             retrying next sweep: {error:?}",
                             upload.key, upload.upload_id
                         );
                     }
