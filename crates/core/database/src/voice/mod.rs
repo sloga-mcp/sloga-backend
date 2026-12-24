@@ -12176,7 +12176,11 @@ mod permission_tests {
             shipping.push_str(&source[kept_from..attr]);
             let after = attr + ATTR.len();
 
+            // An enum variant, a match arm or a field ends at its own comma, or
+            // just before the brace that closes the list it is the last of.
+            let listed = !starts_an_item(&code[after..]);
             let mut depth = 0i64;
+            let mut nested = 0i64;
             let mut item_end = None;
             for (i, ch) in code[after..].char_indices() {
                 match ch {
@@ -12184,6 +12188,16 @@ mod permission_tests {
                         item_end = Some(i + 1);
                         break;
                     }
+                    ',' if listed && depth == 0 && nested == 0 => {
+                        item_end = Some(i + 1);
+                        break;
+                    }
+                    '}' if listed && depth == 0 => {
+                        item_end = Some(i);
+                        break;
+                    }
+                    '(' | '[' => nested += 1,
+                    ')' | ']' => nested -= 1,
                     '{' => depth += 1,
                     '}' => {
                         depth -= 1;
@@ -12209,6 +12223,68 @@ mod permission_tests {
         }
         shipping.push_str(&source[kept_from..]);
         shipping
+    }
+
+    /// Whether blanked `code` starts with an item or a `let` (after any further
+    /// attributes), as opposed to an enum variant, a match arm or a field.
+    fn starts_an_item(code: &str) -> bool {
+        const HEADS: [&str; 15] = [
+            "fn", "async", "const", "enum", "extern", "impl", "let", "macro_rules", "mod",
+            "static", "struct", "trait", "type", "unsafe", "use",
+        ];
+        let mut rest = code.trim_start();
+        while rest.starts_with("#[") {
+            let mut depth = 0i64;
+            let end = rest
+                .char_indices()
+                .find(|(_, ch)| {
+                    depth += match ch {
+                        '[' => 1,
+                        ']' => -1,
+                        _ => 0,
+                    };
+                    *ch == ']' && depth == 0
+                })
+                .map(|(i, _)| i + 1)
+                .expect("an attribute is never closed");
+            rest = rest[end..].trim_start();
+        }
+        // A field can carry a visibility too: what follows it decides.
+        if let Some(after) = rest.strip_prefix("pub") {
+            if after.starts_with(|ch: char| ch.is_whitespace() || ch == '(') {
+                rest = after.trim_start();
+                if let Some(scope) = rest.strip_prefix('(') {
+                    let end = scope.find(')').expect("a visibility is never closed");
+                    rest = scope[end + 1..].trim_start();
+                }
+            }
+        }
+        let head: String = rest
+            .chars()
+            .take_while(|ch| ch.is_alphanumeric() || *ch == '_')
+            .collect();
+        HEADS.contains(&head.as_str())
+    }
+
+    #[test]
+    fn a_test_only_variant_or_arm_is_stripped_alone() {
+        let source = "enum S \u{7b}\n    Rsa(Key),\n    #[cfg(test)]\n    Fixed(String, u8),\n\u{7d}\n\
+                      fn ship(s: S) \u{7b}\n    match s \u{7b}\n        #[cfg(test)]\n        \
+                      S::Fixed(a, b) => gone(a, b),\n        S::Rsa(k) => kept(k),\n    \u{7d}\n\u{7d}\n\
+                      struct U \u{7b}\n    live: u8,\n    #[cfg(test)]\n    \
+                      pub(crate) seam: Option<(u64, u64)>,\n\u{7d}\n#[cfg(test)]\npub(crate) fn \
+                      helper(a: u8, b: u8) \u{7b} body(a, b) \u{7d}\nenum T \u{7b}\n    Live,\n    #[cfg(test)]\n    Last\n\u{7d}\nfn after() \u{7b}\u{7d}\n";
+        let shipping = strip_test_items("test", source);
+        for gone in ["Fixed", "gone(", "Last", "seam", "helper", "body("] {
+            assert!(!shipping.contains(gone), "`{gone}` kept: {shipping}");
+        }
+        for kept in ["Rsa(Key),", "live: u8,", "S::Rsa(k) => kept(k),", "Live,", "fn after()"] {
+            assert!(shipping.contains(kept), "`{kept}` lost: {shipping}");
+        }
+        assert_eq!(
+            shipping.matches('\u{7b}').count(),
+            shipping.matches('\u{7d}').count()
+        );
     }
 
     /// `strip_test_items` on a synthetic source (merge slice S6RM-5): only a
