@@ -3041,7 +3041,9 @@ mod tests {
         s.certificate_pass().await;
         s.issuer.take_orders();
         let first = s.certificate(1).await;
-        s.clock.store(first.renew_at.unwrap(), Ordering::SeqCst);
+        // Their times differ when a second went by between them
+        let due = first.renew_at.max(s.certificate(2).await.renew_at);
+        s.clock.store(due.unwrap(), Ordering::SeqCst);
         for n in [1, 2] {
             s.check_in(n, ip(n), None, false).await;
         }
@@ -3132,11 +3134,16 @@ mod tests {
 
         s.clock.store(first.renew_at.unwrap(), Ordering::SeqCst);
         s.check_in(1, ip(1), None, false).await;
+        // More is used up than is allowed
+        s.add(2, |_| {}).await;
+        s.ask(2, |row| row.counted_at = Some(row.next_attempt_at))
+            .await;
         let full = FeaturesTv {
             certs_per_week: 0,
             ..settings()
         };
         s.another(&full).certificate_pass().await.unwrap();
+        assert_eq!(s.issuer.take_orders(), [(host(1), true)]);
         let row = s.certificate(1).await;
         assert_ne!(row.serial, first.serial);
         assert_eq!(row.state, TvCertState::WaitingOwner);

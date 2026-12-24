@@ -990,7 +990,8 @@ mod tests {
         zone.lock().unwrap().answer = Some((500, "{}".to_string()));
         let refused = DnsError::Refused(500);
         let looking = dns.set_a(&host(), IP).await;
-        assert_eq!(looking, Err(SetError::untouched(refused)));
+        let error = looking.unwrap_err();
+        assert_eq!((error.error, error.untouched), (refused, true));
 
         // Making, changing and removing a record
         zone.lock().unwrap().answer = None;
@@ -1005,7 +1006,8 @@ mod tests {
                 }
             }
             let writing = dns.set_a(&host(), IP).await;
-            assert_eq!(writing, Err(SetError::from(refused)));
+            let error = writing.unwrap_err();
+            assert_eq!((error.error, error.untouched), (refused, false));
         }
 
         drop(http);
