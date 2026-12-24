@@ -42,6 +42,25 @@ enum Delivery {
 #[cfg(test)]
 static DELIVERIES: std::sync::Mutex<Vec<Delivery>> = std::sync::Mutex::new(Vec::new());
 
+/// Notices this process started and has not finished
+#[cfg(test)]
+static NOTICES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Wait until no notice is being mailed. A test process that exits while the
+/// detached task sets up TLS can crash after the test has passed.
+#[cfg(test)]
+pub(crate) async fn notices_settled() {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+
+    while NOTICES.load(std::sync::atomic::Ordering::SeqCst) > 0 {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "a notice never finished"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+}
+
 /// Whether a lost passkey of `account` may be replaced through a mailed
 /// link: the account is live, has a confirmed email, and has a passkey.
 ///
@@ -262,6 +281,9 @@ async fn replace_passkeys(
 /// Mail the "a passkey was added" notice, detached: the sign-in does not
 /// wait for the mail server
 fn send_added_notice(address: String) {
+    #[cfg(test)]
+    NOTICES.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+
     tokio::spawn(async move {
         let templates = email_templates().await;
         let template = &templates.passkey_added;
@@ -273,6 +295,9 @@ fn send_added_notice(address: String) {
         if send_email_safe(&address, template, variables).await.is_err() {
             log::warn!("passkeys: the notice of a recovered passkey could not be mailed");
         }
+
+        #[cfg(test)]
+        NOTICES.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
     });
 }
 
@@ -449,7 +474,7 @@ mod tests {
     use serde_json::Value;
 
     use super::super::fixtures::{keys, seed_passkey, switched_off_kind, STORED_CREDENTIAL_MARKER};
-    use super::{Delivery, DELIVERIES};
+    use super::{notices_settled, Delivery, DELIVERIES};
     use crate::routes::session::revoke_all::tv_tests;
     use crate::util::passkey;
     use crate::util::passkey_signup::{self, issue_recover_token, peek_recover_token};
@@ -754,7 +779,9 @@ mod tests {
         let started = start(harness, &token).await;
         let credential = SoftPasskey::new().create(&started["options"], ORIGIN);
         before_finish.await;
-        post(harness, FINISH, finish_body(&token, &started, &credential)).await
+        let answer = post(harness, FINISH, finish_body(&token, &started, &credential)).await;
+        notices_settled().await;
+        answer
     }
 
     /// A recovery signs out every TV and app of the account. Its home server

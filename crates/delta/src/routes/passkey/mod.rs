@@ -8,6 +8,9 @@ mod recover;
 mod register;
 mod signup;
 
+#[cfg(test)]
+pub(crate) use recover::notices_settled;
+
 pub fn routes() -> (Vec<Route>, OpenApi) {
     openapi_get_routes_spec![
         register::register_start,

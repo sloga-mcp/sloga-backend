@@ -680,6 +680,7 @@ async fn recovers_with_a_passkey(h: &TestHarness, who: &Person) {
     post(&h.client, "/auth/passkey/recover/finish", &body, &new_ip())
         .await
         .ok::<Value>();
+    crate::routes::passkey::notices_settled().await;
 }
 
 /// Ask for the account to be deleted, which mails a link with this token
@@ -1761,6 +1762,72 @@ fn an_account_has_five_wrong_codes_however_fast() {
         let good = new_tv(h).await.code;
         is_held_off(&use_code(h, &guesser.session, "lookup", &good, &new_ip()).await);
     })
+}
+
+/// Fails if: attempts at the same time are not held against one another, so
+/// that many codes can be tried at once on the last attempt that is left.
+#[test]
+fn the_last_attempt_is_one_attempt() {
+    run(async {
+        let h = &harness().await;
+        let good = &new_tv(h).await.code;
+
+        // The fifth of an account, from many places
+        let guesser = Person::new(h).await;
+        let mut apps = vec![];
+        for _ in 0..12 {
+            apps.push(guesser.signs_in(h, "Another app").await);
+        }
+        for app in &apps[..4] {
+            let code = codes::new_server_code();
+            use_code(h, app, "lookup", &code, &new_ip())
+                .await
+                .refused(Status::NotFound, "TvCodeInvalid");
+        }
+        let attempts = apps
+            .iter()
+            .map(|app| async move { use_code(h, app, "lookup", good, &new_ip()).await });
+        some_are_held_off(&join_all(attempts).await);
+        // A good code does not use the attempt up
+        use_code(h, &guesser.session, "lookup", good, &new_ip())
+            .await
+            .ok::<v0::TvPairingInfo>();
+
+        // The tenth of a network, from many accounts
+        let network = &new_ip();
+        let mut people = vec![];
+        for _ in 0..12 {
+            people.push(Person::new(h).await);
+        }
+        for person in &people[..9] {
+            let code = codes::new_server_code();
+            use_code(h, &person.session, "lookup", &code, network)
+                .await
+                .refused(Status::NotFound, "TvCodeInvalid");
+        }
+        let attempts = people.iter().map(|person| async move {
+            use_code(h, &person.session, "lookup", good, network).await
+        });
+        some_are_held_off(&join_all(attempts).await);
+        use_code(h, &people[0].session, "lookup", good, network)
+            .await
+            .ok::<v0::TvPairingInfo>();
+    })
+}
+
+/// Of attempts with a good code at the same time, some find it and the others
+/// are told to wait
+fn some_are_held_off(answers: &[Answer]) {
+    let held: Vec<&Answer> = answers
+        .iter()
+        .filter(|answer| answer.status != Status::Ok)
+        .collect();
+    println!("{} of {} held off", held.len(), answers.len());
+    assert!(!held.is_empty(), "all of them were let through");
+    assert!(held.len() < answers.len(), "none of them was let through");
+    for answer in held {
+        is_held_off(answer);
+    }
 }
 
 /// Fails if: many accounts at once get past the limit of a network.
