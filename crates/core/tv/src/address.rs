@@ -5,8 +5,9 @@ use std::net::Ipv4Addr;
 use rand::{rngs::OsRng, Rng};
 use revolt_database::TvServer;
 
-/// Range Sloga picks a server's third port from, both ends included
-const HIGH_PORTS: std::ops::RangeInclusive<i32> = 20000..=59999;
+/// Range Sloga picks a server's third port from, both ends included. The ports
+/// above it are the ones computers pick for their own connections.
+const HIGH_PORTS: std::ops::RangeInclusive<i32> = 20000..=49151;
 
 /// Every block that is not a public unicast address: first address, prefix
 /// length
@@ -61,11 +62,16 @@ pub fn public_ipv4(address: &str) -> Option<Ipv4Addr> {
 pub fn allowed_ports(server: &TvServer) -> [u16; 3] {
     // A stored value outside the range is never used
     let high = Some(server.high_port)
-        .filter(|port| HIGH_PORTS.contains(port))
+        .filter(|port| is_high_port(*port))
         .and_then(|port| u16::try_from(port).ok())
         .unwrap_or(443);
 
     [443, 8443, high]
+}
+
+/// Whether a stored third port is one that Sloga picks and uses
+pub fn is_high_port(port: i32) -> bool {
+    HIGH_PORTS.contains(&port)
 }
 
 /// Pick the third port of a new server
@@ -209,20 +215,21 @@ mod tests {
     }
 
     /// Fails if: the ports a server is reached on are not 443, 8443 and its
-    /// own high port, or a stored port outside the range is used.
+    /// own high port, or a port outside the range is used or picked.
     #[test]
     fn ports_are_the_fixed_two_and_the_stored_one() {
-        for port in [20000, 34567, 59999] {
+        for port in [20000, 34567, 49151] {
             assert_eq!(
                 allowed_ports(&server(port)),
                 [443, 8443, u16::try_from(port).unwrap()]
             );
         }
-        for port in [-1, 0, 22, 19999, 60000, 65536 + 25000] {
+        for port in [-1, 0, 22, 19999, 49152, 59999, 65536 + 25000] {
             assert_eq!(allowed_ports(&server(port)), [443, 8443, 443], "{port}");
         }
         for _ in 0..1000 {
-            assert!(HIGH_PORTS.contains(&new_high_port()));
+            let port = new_high_port();
+            assert!((20000..=49151).contains(&port), "{port}");
         }
     }
 

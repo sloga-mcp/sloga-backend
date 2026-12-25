@@ -136,6 +136,8 @@ auto_derived!(
         PasswordChanged,
         NewKeyWaiting,
         NetworkChanged,
+        /// Another computer has taken the server over
+        ComputerReplaced,
     }
 
     /// Owner notice
@@ -664,6 +666,9 @@ auto_derived!(
         pub serve: bool,
         /// Version of this state, reported back once applied
         pub version: i64,
+        /// SHA-256 of the public key Sloga checks this server with, hex. The
+        /// server signs the outside check with that key.
+        pub key_fingerprint: String,
         /// Everyone who may watch; anyone not listed is to be signed out
         pub viewers: Vec<TvHomeViewer>,
         /// Reported devices whose sign-in is no longer valid
@@ -835,15 +840,29 @@ pub struct DataTvPairingApprove {
         validate(length(min = 1, max = 32), regex = "RE_TV_NAME")
     )]
     pub name: Option<String>,
+
+    /// The caller's own home server that this computer is to take over. It
+    /// keeps its name, its address and its invites.
+    #[cfg_attr(
+        feature = "serde",
+        serde(skip_serializing_if = "Option::is_none", default)
+    )]
+    #[cfg_attr(feature = "validator", validate(regex = "RE_TV_ID"))]
+    pub replace_server_id: Option<String>,
 }
 
 impl std::fmt::Debug for DataTvPairingApprove {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         // Destructured, so a new field has to be dealt with here
-        let DataTvPairingApprove { code: _, name } = self;
+        let DataTvPairingApprove {
+            code: _,
+            name,
+            replace_server_id,
+        } = self;
         f.debug_struct("DataTvPairingApprove")
             .field("code", &REDACTED)
             .field("name", name)
+            .field("replace_server_id", replace_server_id)
             .finish()
     }
 }
@@ -1098,6 +1117,7 @@ mod tests {
                 DataTvPairingApprove {
                     code: marker(),
                     name: Some("Den".to_string()),
+                    replace_server_id: Some("01G".to_string()),
                 }
             ),
             format!(
@@ -1198,12 +1218,14 @@ mod tests {
                 TvNoticeKind::PasswordChanged,
                 TvNoticeKind::NewKeyWaiting,
                 TvNoticeKind::NetworkChanged,
+                TvNoticeKind::ComputerReplaced,
             ]),
             json!([
                 "signed_out_everywhere",
                 "password_changed",
                 "new_key_waiting",
-                "network_changed"
+                "network_changed",
+                "computer_replaced"
             ])
         );
         assert_eq!(
@@ -1506,6 +1528,7 @@ mod tests {
                 let approve = DataTvPairingApprove {
                     code: "123456".to_string(),
                     name: Some(name.to_string()),
+                    replace_server_id: None,
                 }
                 .validate()
                 .is_ok();
@@ -1523,8 +1546,31 @@ mod tests {
             let unnamed = DataTvPairingApprove {
                 code: "123456".to_string(),
                 name: None,
+                replace_server_id: None,
             };
             assert!(unnamed.validate().is_ok());
+        }
+
+        /// Fails if: the server to take over may be named by anything that
+        /// is not an id, or an approval without one stops reading
+        #[test]
+        fn servers_to_take_over() {
+            let ok = |id: &str| {
+                let body = json!({ "code": "123456", "replace_server_id": id });
+                let approve: DataTvPairingApprove = serde_json::from_value(body).unwrap();
+                assert_eq!(approve.replace_server_id.as_deref(), Some(id));
+                approve.validate().is_ok()
+            };
+            assert!(ok("01JFXA1B2C3D4E5F6G7H8J9K0M"));
+            for bad in ["", "a b", "a/b", "$ne", "é"] {
+                assert!(!ok(bad), "{bad:?}");
+            }
+            assert!(!ok(&"a".repeat(65)));
+
+            let body = json!({ "code": "123456" });
+            let plain: DataTvPairingApprove = serde_json::from_value(body.clone()).unwrap();
+            assert_eq!(plain.replace_server_id, None);
+            assert_eq!(json!(plain), body);
         }
 
         /// Fails if: a code is refused in a form people type, or one of the

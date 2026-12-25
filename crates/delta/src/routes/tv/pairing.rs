@@ -4,13 +4,17 @@
 //! it in the app and approves, and the device finds out by polling with a
 //! secret only it knows. A home server then waits for a click at the computer
 //! before it is linked, so a guessed code cannot take one over.
+//!
+//! A home server is linked as a new server, or, if the owner says so when they
+//! approve it, in place of the computer one of their servers has. That server
+//! keeps its id, its host name and its invites.
 use std::convert::TryFrom;
 
 use revolt_config::FeaturesTv;
 use revolt_database::{
-    now_ms, tv_unlink_server, util::name_filter::contains_blocked_slur, Database, Session,
-    TvDevice, TvDeviceKind, TvPairing, TvPairingKind, TvPairingState, TvServer, TvServerState,
-    User,
+    now_ms, util::name_filter::contains_blocked_slur, Database, Session, TvComputerChange,
+    TvDevice, TvDeviceKind, TvPairing, TvPairingKind, TvPairingState, TvReplaces, TvServer,
+    TvServerState, User,
 };
 use revolt_models::v0;
 use revolt_result::{create_error, ErrorType, Result};
@@ -24,8 +28,8 @@ use rocket_empty::EmptyResponse;
 use ulid::Ulid;
 
 use crate::util::tv::{
-    checked, count_new_pairing, gate, gate_open, may_try_code, notify_user, right_code, wrong_code,
-    TvBody, TvCaller,
+    checked, count_new_pairing, gate, gate_open, may_try_code, notify_user, own_server, right_code,
+    wrong_code, TvBody, TvCaller,
 };
 
 const MINUTE_MS: i64 = 60 * 1000;
@@ -104,6 +108,7 @@ pub async fn create_pairing(
             name: None,
             approved_by: None,
             approved_session: None,
+            replaces: None,
             created_at: now,
             expires_at: now + life,
         };
@@ -171,7 +176,8 @@ pub async fn poll_pairing(
 /// # Confirm Pairing
 ///
 /// For a home server, once someone at the computer has agreed to link it to
-/// the account the poll named. A repeated call gets the same answer.
+/// the account the poll named. A repeated call gets the same answer. If the
+/// computer takes over a server that exists, the id is that server's.
 #[openapi(tag = "Sloga TV")]
 #[post("/pair/<id>/confirm", data = "<data>")]
 pub async fn confirm_pairing(
@@ -184,11 +190,49 @@ pub async fn confirm_pairing(
     checked(&data)?;
 
     let now = now_ms();
-    let secret_hash = codes::secret_hash(&data.secret);
-    let Some(pairing) = db.fetch_tv_pairing(&id, now).await? else {
+    if let Some(linked) = taken_over(db, &id, &data, now).await? {
+        return Ok(linked);
+    }
+    confirm_unfinished(db, &cfg, &id, &data, now).await
+}
+
+/// Confirm a pairing that has not taken a server over yet, as far as the caller
+/// has seen
+///
+/// A home server repeats a confirm that takes long, and on a `NotFound` it
+/// throws its only copy of the credential away. So whatever the reason for one
+/// is, it is not given while a server has this very credential: the other call
+/// was faster then.
+async fn confirm_unfinished(
+    db: &Database,
+    cfg: &FeaturesTv,
+    id: &str,
+    data: &v0::DataTvPairingConfirm,
+    now: i64,
+) -> Result<Json<v0::TvHomeLinked>> {
+    match confirm_approved(db, cfg, id, data, now).await {
+        Err(error) if matches!(error.error_type, ErrorType::NotFound) => {
+            taken_over(db, id, data, now).await?.ok_or(error)
+        }
+        answer => answer,
+    }
+}
+
+/// Link the computer that confirms to what its pairing was approved for: a new
+/// server, or one that exists
+async fn confirm_approved(
+    db: &Database,
+    cfg: &FeaturesTv,
+    id: &str,
+    data: &v0::DataTvPairingConfirm,
+    now: i64,
+) -> Result<Json<v0::TvHomeLinked>> {
+    let Some(pairing) = db.fetch_tv_pairing(id, now).await? else {
         // Finished before, if the server is there with this very credential
-        return if linked(db, &id, &data.credential_hash).await? {
-            Ok(Json(v0::TvHomeLinked { server_id: id }))
+        return if linked(db, id, &data.credential_hash).await? {
+            Ok(Json(v0::TvHomeLinked {
+                server_id: id.to_string(),
+            }))
         } else {
             Err(create_error!(NotFound))
         };
@@ -199,18 +243,27 @@ pub async fn confirm_pairing(
         .as_deref()
         .filter(|_| {
             pairing.kind == TvPairingKind::Server
-                && pairing.poll_secret_hash == secret_hash
+                && pairing.poll_secret_hash == codes::secret_hash(&data.secret)
                 && pairing.state == TvPairingState::Approved
         })
         .ok_or_else(|| create_error!(NotFound))?;
     let fingerprint = keys::fingerprint(public_key).ok_or_else(|| create_error!(InternalError))?;
-    let message = keys::link_message(&pairing.id, &fingerprint, &data.credential_hash);
-    if !keys::verify(public_key, &message, &data.signature) {
+    if !is_signed(public_key, id, data) {
         return Err(create_error!(NotFound));
     }
 
-    if !linked(db, &id, &data.credential_hash).await? {
-        let owner = approver(db, &cfg, &pairing)
+    if let Some(replaces) = &pairing.replaces {
+        let change = TvComputerChange {
+            now,
+            credential_hash: data.credential_hash.clone(),
+            public_key: public_key.to_string(),
+            key_fingerprint: fingerprint,
+        };
+        return take_over(db, cfg, &pairing, replaces, &change).await;
+    }
+
+    if !linked(db, id, &data.credential_hash).await? {
+        let owner = approver(db, cfg, &pairing)
             .await?
             .ok_or_else(|| create_error!(NotFound))?;
         if db.count_tv_servers().await? >= cfg.max_servers {
@@ -225,7 +278,7 @@ pub async fn confirm_pairing(
                 .clone()
                 .unwrap_or_else(|| shortened(&pairing.device_name)),
             label: String::new(),
-            credential_hash: data.credential_hash,
+            credential_hash: data.credential_hash.clone(),
             public_key: public_key.to_string(),
             key_fingerprint: fingerprint,
             state: TvServerState::Pending,
@@ -244,11 +297,13 @@ pub async fn confirm_pairing(
             notices: vec![],
             problem: None,
             high_port_changed_at: None,
+            replaced_at: None,
+            replaced_credentials: vec![],
         };
         link(db, server).await?;
     }
 
-    finish_server(db, &cfg, &pairing, now).await
+    finish_server(db, cfg, &pairing, &data.credential_hash, now).await
 }
 
 /// # Look Up Pairing Code
@@ -281,8 +336,9 @@ pub async fn lookup_pairing(
 
 /// # Approve Pairing
 ///
-/// Link the TV or home server that shows this code to the caller's account.
-/// If the caller signs out before the device has finished, nothing is linked.
+/// Link the TV or home server that shows this code to the caller's account, or
+/// have the home server take over one of the caller's. If the caller signs out
+/// before the device has finished, nothing is linked.
 #[openapi(tag = "Sloga TV")]
 #[post("/pair/approve", data = "<data>")]
 pub async fn approve_pairing(
@@ -303,6 +359,20 @@ pub async fn approve_pairing(
     // wrong one. A code that was found is well formed, so this can only refuse
     // the name, and the code goes on working.
     checked(&data)?;
+
+    // No server is added, so no limit counts, and the server keeps its name
+    if let Some(server_id) = &data.replace_server_id {
+        if pairing.kind != TvPairingKind::Server || data.name.is_some() {
+            return Err(create_error!(InvalidOperation));
+        }
+        let approval = Approval {
+            session_id: &session.id,
+            name: None,
+            replaces: Some(replaceable(db, server_id, &user).await?),
+        };
+        return decide(db, &user, &pairing, now, Some(approval)).await;
+    }
+
     let name = match (&data.name, pairing.kind) {
         (Some(name), _) => name.trim().to_string(),
         (None, TvPairingKind::Tv) => pairing.device_name.clone(),
@@ -319,7 +389,12 @@ pub async fn approve_pairing(
         }
     }
 
-    decide(db, &user, &pairing, now, Some((&session.id, &name))).await
+    let approval = Approval {
+        session_id: &session.id,
+        name: Some(&name),
+        replaces: None,
+    };
+    decide(db, &user, &pairing, now, Some(approval)).await
 }
 
 /// # Deny Pairing
@@ -368,8 +443,30 @@ async fn find(
     Err(create_error!(TvCodeInvalid))
 }
 
-/// Approve a pairing with this session and under this name, or deny it with
-/// `None`
+/// What a person approves a pairing with
+struct Approval<'a> {
+    session_id: &'a str,
+    /// `None` for a server that exists: it has a name
+    name: Option<&'a str>,
+    /// The server to take over
+    replaces: Option<TvReplaces>,
+}
+
+/// One of the caller's servers for another computer to take over, as it is now.
+/// `NotFound` for every server where that cannot be done, whatever the reason.
+async fn replaceable(db: &Database, id: &str, user: &User) -> Result<TvReplaces> {
+    let server = own_server(db, id, user).await?;
+    if !matches!(server.state, TvServerState::Pending | TvServerState::Active) {
+        return Err(create_error!(NotFound));
+    }
+
+    Ok(TvReplaces {
+        server_id: server.id,
+        credential_hash: server.credential_hash,
+    })
+}
+
+/// Approve a pairing, or deny it with `None`
 ///
 /// Someone else may have decided since it was looked up. The code is used
 /// then, and refused as such. It was right, so it does not count.
@@ -378,12 +475,17 @@ async fn decide(
     user: &User,
     pairing: &TvPairing,
     now: i64,
-    approval: Option<(&str, &str)>,
+    approval: Option<Approval<'_>>,
 ) -> Result<EmptyResponse> {
-    let approved_by = approval.map(|(session_id, _)| (user.id.as_str(), session_id));
-    let name = approval.map(|(_, name)| name);
+    let approval = approval.as_ref();
     let decided = db
-        .decide_tv_pairing(&pairing.code_hash, now, approved_by, name)
+        .decide_tv_pairing(
+            &pairing.code_hash,
+            now,
+            approval.map(|approval| (user.id.as_str(), approval.session_id)),
+            approval.and_then(|approval| approval.name),
+            approval.and_then(|approval| approval.replaces.as_ref()),
+        )
         .await?;
     if decided.is_none() {
         return Err(create_error!(TvCodeInvalid));
@@ -461,8 +563,119 @@ async fn finish_tv(
     }))
 }
 
-/// Check the approval of a server once more, now that the server is stored,
-/// and remove the pairing
+/// Whether this confirm carries the signature of the key's owner over the
+/// pairing and the credential
+fn is_signed(public_key: &str, pairing_id: &str, data: &v0::DataTvPairingConfirm) -> bool {
+    keys::fingerprint(public_key).is_some_and(|fingerprint| {
+        let message = keys::link_message(pairing_id, &fingerprint, &data.credential_hash);
+        keys::verify(public_key, &message, &data.signature)
+    })
+}
+
+/// The answer to a confirm whose computer has taken a server over already, once
+/// what may be left of that is done. `None` if no server but the pairing's own
+/// has this credential.
+///
+/// The approval is not asked about any more, nor does the pairing have to be
+/// there. A server that belongs to the pairing itself was linked for the first
+/// time and has not been checked to the end: that is `finish_server`'s.
+async fn taken_over(
+    db: &Database,
+    pairing_id: &str,
+    data: &v0::DataTvPairingConfirm,
+    now: i64,
+) -> Result<Option<Json<v0::TvHomeLinked>>> {
+    let Some(server) = db
+        .fetch_tv_server_by_credential(&data.credential_hash)
+        .await?
+        .filter(|server| server.id != pairing_id)
+    else {
+        return Ok(None);
+    };
+    if !is_signed(&server.public_key, pairing_id, data) {
+        return Err(create_error!(NotFound));
+    }
+
+    let pairing = (pairing_id, codes::secret_hash(&data.secret));
+    finish_takeover(db, &server.id, &server.owner_id, pairing, now)
+        .await
+        .map(Some)
+}
+
+/// Put the computer of this pairing in the place of the one its server has
+///
+/// One write does it, and only while the server still has the credential it had
+/// when this was approved. So of two approved computers one gets it, and one
+/// that was replaced does not come back with an old approval.
+async fn take_over(
+    db: &Database,
+    cfg: &FeaturesTv,
+    pairing: &TvPairing,
+    replaces: &TvReplaces,
+    change: &TvComputerChange,
+) -> Result<Json<v0::TvHomeLinked>> {
+    let owner = approver(db, cfg, pairing)
+        .await?
+        .ok_or_else(|| create_error!(NotFound))?;
+    let (server_id, approved_hash) = (&replaces.server_id, &replaces.credential_hash);
+    if !db
+        .replace_tv_computer(server_id, &owner.id, approved_hash, change)
+        .await?
+    {
+        return Err(create_error!(NotFound));
+    }
+    log::info!(
+        "AUDIT tv_server_takeover: actor={} server={server_id}",
+        owner.id
+    );
+
+    let pairing = (pairing.id.as_str(), pairing.poll_secret_hash.clone());
+    finish_takeover(db, server_id, &owner.id, pairing, change.now).await
+}
+
+/// Clear away what was meant for the computer a server had before, then remove
+/// the pairing
+///
+/// Safe to repeat, and it never unlinks the server. The pairing goes last: as
+/// long as it is there, this broke off or is still running. Once it is gone,
+/// requests and waiting keys can be the new computer's and stay.
+///
+/// `secret_hash` tells that the pairing is the caller's. The one of another
+/// computer that is approved for the same server stays as it is.
+async fn finish_takeover(
+    db: &Database,
+    server_id: &str,
+    owner_id: &str,
+    (pairing_id, secret_hash): (&str, String),
+    now: i64,
+) -> Result<Json<v0::TvHomeLinked>> {
+    let unfinished = db
+        .fetch_tv_pairing(pairing_id, now)
+        .await?
+        .filter(|pairing| pairing.poll_secret_hash == secret_hash)
+        .filter(|pairing| {
+            pairing
+                .replaces
+                .as_ref()
+                .is_some_and(|replaces| replaces.server_id == server_id)
+        });
+    if let Some(pairing) = unfinished {
+        db.delete_tv_requests_for_server(server_id).await?;
+        db.clear_tv_waiting_key(server_id).await?;
+        db.claim_tv_pairing(&pairing.id, &pairing.poll_secret_hash, now)
+            .await?;
+    }
+    notify_user(owner_id, v0::TvUpdateKind::Servers, Some(server_id)).await;
+
+    Ok(Json(v0::TvHomeLinked {
+        server_id: server_id.to_string(),
+    }))
+}
+
+/// Check the approval of a new server once more, now that the server is stored,
+/// and remove the pairing. Not for a server that was taken over: unlinking that
+/// one would cost its owner every invite. If that happens meanwhile, the server
+/// has another credential and stays.
 ///
 /// The pairing goes last: as long as it is there, a confirm that broke off is
 /// repeated with this check. That it is gone already only means that another
@@ -471,10 +684,12 @@ async fn finish_server(
     db: &Database,
     cfg: &FeaturesTv,
     pairing: &TvPairing,
+    credential_hash: &str,
     now: i64,
 ) -> Result<Json<v0::TvHomeLinked>> {
     if approver(db, cfg, pairing).await?.is_none() {
-        tv_unlink_server(db, &pairing.id).await?;
+        db.unlink_tv_server_by_credential(&pairing.id, credential_hash)
+            .await?;
         return Err(create_error!(NotFound));
     }
     db.claim_tv_pairing(&pairing.id, &pairing.poll_secret_hash, now)
@@ -551,12 +766,9 @@ async fn link(db: &Database, mut server: TvServer) -> Result<()> {
         if linked(db, &server.id, &server.credential_hash).await? {
             return Ok(());
         }
-        // Another server signs in with this credential
-        if db
-            .fetch_tv_server_by_credential(&server.credential_hash)
-            .await?
-            .is_some()
-        {
+        // Another server signs in with this credential, or did so before
+        // another computer took it over
+        if db.is_tv_credential_taken(&server.credential_hash).await? {
             return Err(create_error!(NotFound));
         }
     }
@@ -699,12 +911,13 @@ pub(super) mod testing {
 mod tests {
     use futures::future::{join, join_all};
     use revolt_config::config;
-    use revolt_database::Account;
+    use revolt_database::{Account, TvRequestKind, TvShareState};
     use revolt_tv::sim::SimHome;
-    use rocket::http::Status;
+    use rocket::http::{ContentType, Header, Method, Status};
     use rocket::local::asynchronous::Client;
 
-    use super::testing::{new_ip, post, post_as, tv_on, tv_on_with, Answer};
+    use super::super::fixtures::{new_key_waits, new_request, new_share};
+    use super::testing::{new_ip, post, post_as, send, tv_on, tv_on_with, Answer};
     use super::*;
     use crate::util::test::{rt, TestHarness};
 
@@ -755,6 +968,7 @@ mod tests {
             name: None,
             approved_by: None,
             approved_session: None,
+            replaces: None,
             created_at: expires_at - TV_CODE_LIFE_MS,
             expires_at,
         }
@@ -795,6 +1009,8 @@ mod tests {
             notices: vec![],
             problem: None,
             high_port_changed_at: None,
+            replaced_at: None,
+            replaced_credentials: vec![],
         }
     }
 
@@ -1209,7 +1425,7 @@ mod tests {
             let code_hash = code_hash_of(&created.code).await;
             let approved_by = Some((user.id.as_str(), session.id.as_str()));
             assert!(db
-                .decide_tv_pairing(&code_hash, now_ms(), approved_by, None)
+                .decide_tv_pairing(&code_hash, now_ms(), approved_by, None, None)
                 .await
                 .unwrap()
                 .is_some());
@@ -1288,7 +1504,8 @@ mod tests {
         db.delete_session(&session.id).await.unwrap();
 
         for pairing in [&suspended, &signed_out] {
-            let answer = finish_server(db, &cfg, pairing, now_ms()).await;
+            let credential = format!("credential of {}", pairing.id);
+            let answer = finish_server(db, &cfg, pairing, &credential, now_ms()).await;
             let error = answer.err().unwrap();
             assert!(matches!(error.error_type, ErrorType::NotFound));
             let server = db.fetch_tv_server(&pairing.id).await.unwrap();
@@ -1314,7 +1531,8 @@ mod tests {
 
         // The first takes the pairing, for the others it is gone
         for _ in 0..3 {
-            let answer = finish_server(db, &cfg, &pairing, now_ms()).await;
+            let credential = "credential of server";
+            let answer = finish_server(db, &cfg, &pairing, credential, now_ms()).await;
             assert_eq!(answer.unwrap().server_id, "server");
         }
         let server = db.fetch_tv_server("server").await.unwrap();
@@ -1402,7 +1620,7 @@ mod tests {
         assert_eq!((status.device_id, status.credential), (None, None));
 
         // Wrong in one way each
-        let mut stranger = SimHome::new();
+        let stranger = SimHome::new();
         for bad in [
             v0::DataTvPairingConfirm {
                 secret: "another".to_string(),
@@ -1451,7 +1669,7 @@ mod tests {
         assert_eq!(server.credential_hash, good.credential_hash);
         assert_eq!(server.key_fingerprint, home.fingerprint());
         assert_eq!(server.label.len(), 10);
-        assert!((20_000..=59_999).contains(&server.high_port));
+        assert!((20_000..=49_151).contains(&server.high_port));
 
         // The server is there: only its own credential gets the answer
         let other = v0::DataTvPairingConfirm {
@@ -1551,9 +1769,826 @@ mod tests {
         // The same call again
         link(&harness.db, server.clone()).await.unwrap();
         server.id = "second".to_string();
+        let error = link(&harness.db, server.clone()).await.unwrap_err();
+        assert!(matches!(error.error_type, ErrorType::NotFound));
+
+        // Nor does it once another computer has the first server
+        let change = TvComputerChange {
+            now: now_ms(),
+            credential_hash: "credential of another computer".to_string(),
+            public_key: "key".to_string(),
+            key_fingerprint: "print".to_string(),
+        };
+        assert!(harness
+            .db
+            .replace_tv_computer("first", &user.id, &server.credential_hash, &change)
+            .await
+            .unwrap());
         let error = link(&harness.db, server).await.unwrap_err();
         assert!(matches!(error.error_type, ErrorType::NotFound));
         assert_eq!(harness.db.count_tv_servers().await.unwrap(), 1);
+    }
+
+    // Taking a server over
+
+    /// Approve the home server that shows this code: as a new one, or to take
+    /// over the server `replaces`
+    async fn approve_home(
+        client: &Client,
+        owner: &Session,
+        code: &str,
+        replaces: Option<&str>,
+    ) -> Answer {
+        let mut body = json!({ "code": code });
+        if let Some(id) = replaces {
+            body["replace_server_id"] = json!(id);
+        }
+        post_as(client, owner, "/tv/pair/approve", &body, &new_ip()).await
+    }
+
+    /// Start pairing a home server and approve it
+    async fn approved_home(
+        client: &Client,
+        owner: &Session,
+        home: &mut SimHome,
+        replaces: Option<&str>,
+    ) -> v0::TvPairingCreated {
+        let created = start(client, &home.pairing("Den")).await;
+        approve_home(client, owner, &created.code, replaces)
+            .await
+            .done();
+        created
+    }
+
+    async fn confirm_home(
+        client: &Client,
+        home: &SimHome,
+        created: &v0::TvPairingCreated,
+    ) -> Answer {
+        let body = home.confirm(&created.id, &created.secret);
+        confirm(client, &created.id, &body).await
+    }
+
+    /// The same, and the home server is told. Returns the id of its server.
+    async fn linked_home(
+        client: &Client,
+        owner: &Session,
+        home: &mut SimHome,
+        replaces: Option<&str>,
+    ) -> String {
+        let created = approved_home(client, owner, home, replaces).await;
+        let linked: v0::TvHomeLinked = confirm_home(client, home, &created).await.ok();
+        home.link(&linked);
+        linked.server_id
+    }
+
+    /// Do what a confirm does up to the write that puts the new computer in,
+    /// and stop there
+    async fn stopped_after_the_write(
+        db: &Database,
+        home: &SimHome,
+        created: &v0::TvPairingCreated,
+    ) {
+        let pairing = stored_pairing(db, &created.id).await.unwrap();
+        let replaces = pairing.replaces.unwrap();
+        let change = TvComputerChange {
+            now: now_ms(),
+            credential_hash: home.confirm(&created.id, "").credential_hash,
+            public_key: home.public_key(),
+            key_fingerprint: home.fingerprint(),
+        };
+        assert!(db
+            .replace_tv_computer(
+                &replaces.server_id,
+                &pairing.approved_by.unwrap(),
+                &replaces.credential_hash,
+                &change,
+            )
+            .await
+            .unwrap());
+    }
+
+    async fn stored_pairing(db: &Database, id: &str) -> Option<TvPairing> {
+        db.fetch_tv_pairing(id, now_ms()).await.unwrap()
+    }
+
+    async fn stored_server(db: &Database, id: &str) -> TvServer {
+        db.fetch_tv_server(id).await.unwrap()
+    }
+
+    /// Call a route for home servers
+    async fn ask_home(
+        client: &Client,
+        (method, path): (Method, &str),
+        credential: &str,
+        body: String,
+    ) -> Answer {
+        let request = client
+            .req(method, path.to_string())
+            .header(ContentType::JSON)
+            .header(Header::new("x-tv-home-token", credential.to_string()))
+            .body(body);
+        send(request, &new_ip()).await
+    }
+
+    /// What every route for home servers answers this credential
+    async fn turned_away(client: &Client, credential: &str) -> Vec<Answer> {
+        let mut answers = vec![];
+        for route in [
+            (Method::Post, "/tv/home/checkin"),
+            (Method::Post, "/tv/home/certificate"),
+            (Method::Delete, "/tv/home"),
+        ] {
+            answers.push(ask_home(client, route, credential, "{}".to_string()).await);
+        }
+        answers
+    }
+
+    /// Check in, and let the home server do what the answer says
+    async fn sync(client: &Client, home: &mut SimHome) -> v0::TvCheckInResponse {
+        let body = serde_json::to_string(&home.check_in()).unwrap();
+        let route = (Method::Post, "/tv/home/checkin");
+        let answer = ask_home(client, route, home.credential().unwrap(), body).await;
+        let response = answer.ok();
+        assert!(home.apply(&response));
+        response
+    }
+
+    /// Fails if: a takeover changes the id, the host name, the name or a share
+    /// of the server, or leaves anything of the old computer in its row; the
+    /// old computer is not told by name that it was replaced, or anyone else
+    /// is; or the old one cannot take its server back.
+    #[test]
+    fn another_computer_takes_a_server_over() {
+        rt().block_on(another_computer_takes_a_server_over_case())
+    }
+
+    async fn another_computer_takes_a_server_over_case() {
+        tv_on().await;
+        let harness = TestHarness::new().await;
+        let (db, client) = (&harness.db, &harness.client);
+        let (_, owner, _) = harness.new_user().await;
+        let (_, _, friend) = harness.new_user().await;
+        let (_, _, invited) = harness.new_user().await;
+
+        let mut old = SimHome::new();
+        let id = linked_home(client, &owner, &mut old, None).await;
+        sync(client, &mut old).await;
+        let before = stored_server(db, &id).await;
+        assert_eq!(before.state, TvServerState::Active);
+        let grant = new_share(db, &before, &friend.id, TvShareState::Accepted)
+            .await
+            .grant_id;
+        new_share(db, &before, &invited.id, TvShareState::Pending).await;
+        let shares = db.fetch_tv_shares_by_server(&id).await.unwrap();
+
+        let mut new = SimHome::new();
+        let taken = linked_home(client, &owner, &mut new, Some(&id)).await;
+        assert_eq!(taken, id);
+        let after = stored_server(db, &id).await;
+        assert!(after.replaced_at.is_some());
+        let expected = TvServer {
+            credential_hash: codes::secret_hash(new.credential().unwrap()),
+            public_key: new.public_key(),
+            key_fingerprint: new.fingerprint(),
+            state: TvServerState::Pending,
+            desired_version: before.desired_version + 1,
+            desired_digest: String::new(),
+            acked_version: 0,
+            port: None,
+            version: String::new(),
+            last_seen: None,
+            desired_ip: None,
+            replaced_at: after.replaced_at,
+            replaced_credentials: vec![before.credential_hash.clone()],
+            ..before
+        };
+        assert_eq!(after, expected);
+        assert_eq!(db.fetch_tv_shares_by_server(&id).await.unwrap(), shares);
+        assert_eq!(db.count_tv_servers().await.unwrap(), 1);
+
+        // The new computer hears of the friend under the same grant
+        let answer = sync(client, &mut new).await;
+        assert_eq!(answer.server_id, id);
+        assert!(answer.address.host.starts_with(&after.label));
+        let grants: Vec<&String> = answer.viewers.iter().map(|row| &row.grant_id).collect();
+        assert_eq!(grants, [&id, &grant]);
+
+        let first = old.credential().unwrap().to_string();
+        for answer in turned_away(client, &first).await {
+            answer.refused(Status::Gone, "TvReplaced");
+        }
+        let unknown = codes::new_secret(codes::HOME_SECRET_PREFIX);
+        for answer in turned_away(client, &unknown).await {
+            answer.unauthorized();
+        }
+
+        // And back
+        let taken = linked_home(client, &owner, &mut old, Some(&id)).await;
+        assert_eq!(taken, id);
+        assert_eq!(sync(client, &mut old).await.server_id, id);
+        for credential in [first.as_str(), new.credential().unwrap()] {
+            for answer in turned_away(client, credential).await {
+                answer.refused(Status::Gone, "TvReplaced");
+            }
+        }
+    }
+
+    /// Fails if: the owner's apps are not told of a takeover, about the server
+    /// that was taken over.
+    #[test]
+    fn the_owner_is_told_of_a_takeover() {
+        rt().block_on(the_owner_is_told_of_a_takeover_case())
+    }
+
+    async fn the_owner_is_told_of_a_takeover_case() {
+        tv_on().await;
+        let mut harness = TestHarness::new().await;
+        let (_, owner, user) = harness.new_user().await;
+        // Stored without a route, so nobody was told about it before
+        link(&harness.db, a_server("den", &user.id)).await.unwrap();
+
+        let mut home = SimHome::new();
+        linked_home(&harness.client, &owner, &mut home, Some("den")).await;
+        harness
+            .wait_for_event(&format!("{}!", user.id), |event| {
+                matches!(
+                    event,
+                    revolt_database::events::client::EventV1::TvUpdate {
+                        kind: v0::TvUpdateKind::Servers,
+                        server_id: Some(id),
+                    } if id == "den"
+                )
+            })
+            .await;
+    }
+
+    /// Fails if: an approval names a server that is not the caller's own and in
+    /// use, the refusal says why, or uses the code up; a TV or a name goes with
+    /// a takeover; or the name the computer gave itself is looked at.
+    #[test]
+    fn only_an_own_server_in_use_can_be_taken_over() {
+        rt().block_on(only_an_own_server_in_use_can_be_taken_over_case())
+    }
+
+    async fn only_an_own_server_in_use_can_be_taken_over_case() {
+        tv_on().await;
+        let harness = TestHarness::new().await;
+        let (db, client) = (&harness.db, &harness.client);
+        let (_, owner, user) = harness.new_user().await;
+        let (_, _, other) = harness.new_user().await;
+        for (id, owner_id) in [
+            ("mine", &user.id),
+            ("theirs", &other.id),
+            ("suspended", &user.id),
+            ("unlinked", &user.id),
+        ] {
+            link(db, a_server(id, owner_id)).await.unwrap();
+        }
+        db.set_tv_server_state(
+            "suspended",
+            &[TvServerState::Pending],
+            TvServerState::Suspended,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert!(db.unlink_tv_server("unlinked").await.unwrap());
+
+        // A name nobody may choose, and which nobody will see
+        let mut home = SimHome::new();
+        let created = start(client, &home.pairing("f4gg0t")).await;
+        let mut answers = vec![];
+        for id in ["unknown", "theirs", "suspended", "unlinked"] {
+            let answer = approve_home(client, &owner, &created.code, Some(id)).await;
+            answer.refused(Status::NotFound, "NotFound");
+            answers.push(answer.text);
+        }
+        assert!(answers.iter().all(|text| *text == answers[0]));
+
+        let body = json!({ "code": created.code, "name": "Attic", "replace_server_id": "mine" });
+        post_as(client, &owner, "/tv/pair/approve", &body, &new_ip())
+            .await
+            .refused(Status::BadRequest, "InvalidOperation");
+        let answer = approve_home(client, &owner, &created.code, Some("no/id")).await;
+        answer.refused(Status::BadRequest, "FailedValidation");
+        assert_eq!(answer.json()["error"], "replace_server_id");
+        let tv = start(client, &a_tv("Shield")).await;
+        approve_home(client, &owner, &tv.code, Some("mine"))
+            .await
+            .refused(Status::BadRequest, "InvalidOperation");
+
+        for id in [&created.id, &tv.id] {
+            let pairing = stored_pairing(db, id).await.unwrap();
+            assert_eq!(pairing.state, TvPairingState::Waiting);
+        }
+        approve_home(client, &owner, &created.code, Some("mine"))
+            .await
+            .done();
+        let pairing = stored_pairing(db, &created.id).await.unwrap();
+        assert_eq!(pairing.approved_by.as_ref(), Some(&user.id));
+        assert_eq!(pairing.approved_session.as_ref(), Some(&owner.id));
+        assert_eq!(pairing.name, None);
+        let expected = TvReplaces {
+            server_id: "mine".to_string(),
+            credential_hash: "credential of mine".to_string(),
+        };
+        assert_eq!(pairing.replaces, Some(expected));
+        // Nothing has happened to the server yet
+        let server = stored_server(db, "mine").await;
+        assert_eq!(server.credential_hash, "credential of mine");
+    }
+
+    /// Fails if: a takeover goes on although its approval has ended or the
+    /// server is no longer in use, or the attempt changes the server, unlinks
+    /// it or makes another one.
+    #[test]
+    fn a_takeover_that_may_not_go_on_changes_nothing() {
+        rt().block_on(a_takeover_that_may_not_go_on_changes_nothing_case())
+    }
+
+    async fn a_takeover_that_may_not_go_on_changes_nothing_case() {
+        tv_on().await;
+        let harness = TestHarness::new().await;
+        let (db, client) = (&harness.db, &harness.client);
+        let (_, _, friend) = harness.new_user().await;
+
+        for (n, what) in ["signed out", "suspended", "switched off", "unlinked"]
+            .iter()
+            .enumerate()
+        {
+            let (account, owner, user) = harness.new_user().await;
+            let id = format!("server-{n}");
+            link(db, a_server(&id, &user.id)).await.unwrap();
+            let server = stored_server(db, &id).await;
+            new_share(db, &server, &friend.id, TvShareState::Accepted).await;
+            let shares = db.fetch_tv_shares_by_server(&id).await.unwrap();
+
+            let mut home = SimHome::new();
+            let created = approved_home(client, &owner, &mut home, Some(&id)).await;
+            match *what {
+                "signed out" => db.delete_session(&owner.id).await.unwrap(),
+                "suspended" => suspend(db, account).await,
+                "switched off" => {
+                    let (from, to) = (TvServerState::Pending, TvServerState::Suspended);
+                    db.set_tv_server_state(&id, &[from], to)
+                        .await
+                        .unwrap()
+                        .unwrap();
+                }
+                _ => assert!(db.unlink_tv_server(&id).await.unwrap()),
+            }
+            let server = stored_server(db, &id).await;
+
+            // It asks more than once
+            for _ in 0..2 {
+                confirm_home(client, &home, &created)
+                    .await
+                    .refused(Status::NotFound, "NotFound");
+            }
+            assert_eq!(stored_server(db, &id).await, server, "{what}");
+            assert_eq!(db.fetch_tv_shares_by_server(&id).await.unwrap(), shares);
+            assert!(db.fetch_tv_server(&created.id).await.is_err(), "{}", what);
+        }
+    }
+
+    /// Fails if: of two computers approved for one server the second gets it
+    /// too, or a server of its own; or a computer that was replaced comes back
+    /// with its old confirm, whether or not its pairing is still there.
+    #[test]
+    fn an_approval_is_for_the_computer_that_was_there() {
+        rt().block_on(an_approval_is_for_the_computer_that_was_there_case())
+    }
+
+    async fn an_approval_is_for_the_computer_that_was_there_case() {
+        tv_on().await;
+        let harness = TestHarness::new().await;
+        let (db, client) = (&harness.db, &harness.client);
+        let (_, owner, user) = harness.new_user().await;
+        link(db, a_server("den", &user.id)).await.unwrap();
+
+        let (mut first, mut second) = (SimHome::new(), SimHome::new());
+        let one = approved_home(client, &owner, &mut first, Some("den")).await;
+        let two = approved_home(client, &owner, &mut second, Some("den")).await;
+        let approval = stored_pairing(db, &one.id).await.unwrap();
+
+        let linked: v0::TvHomeLinked = confirm_home(client, &first, &one).await.ok();
+        assert_eq!(linked.server_id, "den");
+        let refused = |answer: Answer| answer.refused(Status::NotFound, "NotFound");
+        for _ in 0..2 {
+            refused(confirm_home(client, &second, &two).await);
+        }
+        let server = stored_server(db, "den").await;
+        assert_eq!(server.key_fingerprint, first.fingerprint());
+        assert_eq!(db.count_tv_servers().await.unwrap(), 1);
+
+        // A third one replaces the first
+        let mut third = SimHome::new();
+        linked_home(client, &owner, &mut third, Some("den")).await;
+        let server = stored_server(db, "den").await;
+        assert_eq!(server.key_fingerprint, third.fingerprint());
+        refused(confirm_home(client, &first, &one).await);
+        assert!(db.insert_tv_pairing(&approval).await.unwrap());
+        refused(confirm_home(client, &first, &one).await);
+        refused(confirm_home(client, &second, &two).await);
+        assert_eq!(stored_server(db, "den").await, server);
+        assert_eq!(db.count_tv_servers().await.unwrap(), 1);
+    }
+
+    /// Fails if: a takeover that broke off after its write cannot be finished,
+    /// with the session that approved it, without it, and without the pairing;
+    /// it is written a second time; what the old computer left is not cleared
+    /// away, or what belongs to the new one is; or anyone else is told where
+    /// the server is.
+    #[test]
+    fn a_takeover_that_broke_off_is_finished() {
+        rt().block_on(a_takeover_that_broke_off_is_finished_case())
+    }
+
+    async fn a_takeover_that_broke_off_is_finished_case() {
+        tv_on().await;
+        let harness = TestHarness::new().await;
+        let (db, client) = (&harness.db, &harness.client);
+        let refused = |answer: Answer| answer.refused(Status::NotFound, "NotFound");
+        let later = now_ms() + 600_000;
+
+        for what in ["signed in", "signed out", "without the pairing"] {
+            let (_, owner, _) = harness.new_user().await;
+            let (mut old, mut new) = (SimHome::new(), SimHome::new());
+            let id = linked_home(client, &owner, &mut old, None).await;
+            let server = stored_server(db, &id).await;
+            new_key_waits(db, &server, &old, &SimHome::new()).await;
+            let request = new_request(db, &server, TvRequestKind::ListSessions, later).await;
+
+            let created = approved_home(client, &owner, &mut new, Some(&id)).await;
+            stopped_after_the_write(db, &new, &created).await;
+            let written = stored_server(db, &id).await;
+            match what {
+                "signed in" => {}
+                "signed out" => db.delete_session(&owner.id).await.unwrap(),
+                _ => db
+                    .delete_tv_pairings_for_user(&owner.user_id)
+                    .await
+                    .unwrap(),
+            }
+
+            let good = new.confirm(&created.id, &created.secret);
+            // The same computer with another credential
+            new.pairing("Den");
+            let other = new.confirm(&created.id, &created.secret);
+            let unsigned = v0::DataTvPairingConfirm {
+                signature: other.signature.clone(),
+                ..good.clone()
+            };
+            for bad in [&other, &unsigned] {
+                refused(confirm(client, &created.id, bad).await);
+            }
+            assert_eq!(stored_server(db, &id).await, written, "{what}");
+            let waiting = db.fetch_tv_certificate(&id).await.unwrap().unwrap();
+            assert!(waiting.pending_fingerprint.is_some(), "{}", what);
+
+            let linked: v0::TvHomeLinked = confirm(client, &created.id, &good).await.ok();
+            assert_eq!(linked.server_id, id, "{what}");
+            assert_eq!(stored_server(db, &id).await, written, "{what}");
+            assert!(stored_pairing(db, &created.id).await.is_none(), "{}", what);
+
+            // Without the pairing nobody knows whose these are
+            let cleared = what != "without the pairing";
+            let left = db.fetch_tv_request(&request.id).await.unwrap();
+            assert_eq!(left.is_none(), cleared, "{what}");
+            let waiting = db.fetch_tv_certificate(&id).await.unwrap().unwrap();
+            assert_eq!(waiting.pending_fingerprint.is_none(), cleared, "{what}");
+            assert_eq!(waiting.chain_pem.as_deref(), Some("the chain"));
+
+            // A late repeat leaves what came since
+            let request = new_request(db, &server, TvRequestKind::ListLibraries, later).await;
+            let linked: v0::TvHomeLinked = confirm(client, &created.id, &good).await.ok();
+            assert_eq!(linked.server_id, id, "{what}");
+            let left = db.fetch_tv_request(&request.id).await.unwrap();
+            assert_eq!(left, Some(request), "{what}");
+            assert!(db.fetch_tv_server(&created.id).await.is_err());
+        }
+    }
+
+    /// Fails if: of two confirms of one takeover the slower one is refused,
+    /// wherever the faster one overtakes it: the home server would throw its
+    /// credential away. Or if both of them write.
+    #[test]
+    fn a_slower_takeover_is_answered_too() {
+        rt().block_on(a_slower_takeover_is_answered_too_case())
+    }
+
+    async fn a_slower_takeover_is_answered_too_case() {
+        tv_on().await;
+        let harness = TestHarness::new().await;
+        let (db, client) = (&harness.db, &harness.client);
+        let cfg = config().await.features.tv;
+
+        // The slower one has looked for a finished takeover and found none
+        for (n, faster) in ["is done", "has written", "has written, signed out"]
+            .iter()
+            .enumerate()
+        {
+            let (_, owner, user) = harness.new_user().await;
+            let id = format!("server-{n}");
+            link(db, a_server(&id, &user.id)).await.unwrap();
+            let mut home = SimHome::new();
+            let created = approved_home(client, &owner, &mut home, Some(&id)).await;
+            let body = home.confirm(&created.id, &created.secret);
+            assert!(taken_over(db, &created.id, &body, now_ms())
+                .await
+                .unwrap()
+                .is_none());
+
+            if *faster == "is done" {
+                confirm(client, &created.id, &body)
+                    .await
+                    .ok::<v0::TvHomeLinked>();
+            } else {
+                stopped_after_the_write(db, &home, &created).await;
+            }
+            if *faster == "has written, signed out" {
+                db.delete_session(&owner.id).await.unwrap();
+            }
+            let written = stored_server(db, &id).await;
+
+            let answer = confirm_unfinished(db, &cfg, &created.id, &body, now_ms()).await;
+            assert_eq!(answer.unwrap().server_id, id, "{faster}");
+            assert_eq!(stored_server(db, &id).await, written, "{faster}");
+            let left = stored_pairing(db, &created.id).await;
+            assert_eq!(left, None, "{faster}");
+        }
+
+        // And as they come
+        let (_, owner, user) = harness.new_user().await;
+        link(db, a_server("den", &user.id)).await.unwrap();
+        for round in 1..=3 {
+            let mut home = SimHome::new();
+            let created = approved_home(client, &owner, &mut home, Some("den")).await;
+            let answers = join_all((0..4).map(|_| confirm_home(client, &home, &created))).await;
+            for answer in answers {
+                let linked: v0::TvHomeLinked = answer.ok();
+                assert_eq!(linked.server_id, "den");
+            }
+            let server = stored_server(db, "den").await;
+            assert_eq!(server.key_fingerprint, home.fingerprint());
+            assert_eq!(server.desired_version, round);
+            assert_eq!(server.replaced_credentials.len() as i64, round);
+        }
+    }
+
+    /// Fails if: a first link that broke off before its last check stays
+    /// although the session that approved it has ended since: a finished
+    /// takeover needs no approval any more, a first link does.
+    #[test]
+    fn a_first_link_that_broke_off_needs_its_session() {
+        rt().block_on(a_first_link_that_broke_off_needs_its_session_case())
+    }
+
+    async fn a_first_link_that_broke_off_needs_its_session_case() {
+        tv_on().await;
+        let harness = TestHarness::new().await;
+        let (db, client) = (&harness.db, &harness.client);
+
+        for signed_out in [false, true] {
+            let (_, owner, _) = harness.new_user().await;
+            let mut home = SimHome::new();
+            let created = approved_home(client, &owner, &mut home, None).await;
+            let pairing = stored_pairing(db, &created.id).await.unwrap();
+            confirm_home(client, &home, &created)
+                .await
+                .ok::<v0::TvHomeLinked>();
+            assert!(db.insert_tv_pairing(&pairing).await.unwrap());
+            if signed_out {
+                db.delete_session(&owner.id).await.unwrap();
+            }
+
+            let answer = confirm_home(client, &home, &created).await;
+            let state = stored_server(db, &created.id).await.state;
+            if signed_out {
+                answer.refused(Status::NotFound, "NotFound");
+                assert_eq!(state, TvServerState::Deleting);
+            } else {
+                assert_eq!(answer.ok::<v0::TvHomeLinked>().server_id, created.id);
+                assert_eq!(state, TvServerState::Pending);
+            }
+        }
+    }
+
+    /// Fails if: a first link whose session ended before its last check unlinks
+    /// the server although another computer has taken it over by then: the owner
+    /// would lose every invite.
+    #[test]
+    fn a_first_link_does_not_unlink_the_next_computer() {
+        rt().block_on(a_first_link_does_not_unlink_the_next_computer_case())
+    }
+
+    async fn a_first_link_does_not_unlink_the_next_computer_case() {
+        tv_on().await;
+        let harness = TestHarness::new().await;
+        let (db, client) = (&harness.db, &harness.client);
+        let cfg = config().await.features.tv;
+        let (_, owner, _) = harness.new_user().await;
+        let (mut old, mut new) = (SimHome::new(), SimHome::new());
+
+        // The first link has stored its server and read this pairing
+        let created = approved_home(client, &owner, &mut old, None).await;
+        let pairing = stored_pairing(db, &created.id).await.unwrap();
+        confirm_home(client, &old, &created)
+            .await
+            .ok::<v0::TvHomeLinked>();
+        new_share(
+            db,
+            &stored_server(db, &created.id).await,
+            "viewer",
+            TvShareState::Accepted,
+        )
+        .await;
+
+        linked_home(client, &owner, &mut new, Some(&created.id)).await;
+        let server = stored_server(db, &created.id).await;
+        assert_eq!(server.key_fingerprint, new.fingerprint());
+        let shares = db.fetch_tv_shares_by_server(&server.id).await.unwrap();
+        db.delete_session(&owner.id).await.unwrap();
+
+        let credential = old.confirm(&created.id, "").credential_hash;
+        let answer = finish_server(db, &cfg, &pairing, &credential, now_ms()).await;
+        assert!(matches!(
+            answer.err().unwrap().error_type,
+            ErrorType::NotFound
+        ));
+        assert_eq!(stored_server(db, &server.id).await, server);
+        let left = db.fetch_tv_shares_by_server(&server.id).await.unwrap();
+        assert_eq!(left, shares);
+    }
+
+    /// Fails if: the computer a server has uses up the approval of another one
+    /// for the same server, by confirming with the id of that pairing.
+    #[test]
+    fn a_confirm_uses_up_no_other_approval() {
+        rt().block_on(a_confirm_uses_up_no_other_approval_case())
+    }
+
+    async fn a_confirm_uses_up_no_other_approval_case() {
+        tv_on().await;
+        let harness = TestHarness::new().await;
+        let (db, client) = (&harness.db, &harness.client);
+        let (_, owner, _) = harness.new_user().await;
+        let (mut present, mut next) = (SimHome::new(), SimHome::new());
+
+        let one = approved_home(client, &owner, &mut present, None).await;
+        let id = one.id.clone();
+        confirm_home(client, &present, &one)
+            .await
+            .ok::<v0::TvHomeLinked>();
+        let two = approved_home(client, &owner, &mut next, Some(&id)).await;
+        let approval = stored_pairing(db, &two.id).await;
+        assert!(approval.is_some());
+
+        // Its own credential and signature, but not the secret of that pairing
+        let body = present.confirm(&two.id, &one.secret);
+        confirm(client, &two.id, &body).await;
+        assert_eq!(stored_pairing(db, &two.id).await, approval);
+
+        let linked: v0::TvHomeLinked = confirm_home(client, &next, &two).await.ok();
+        assert_eq!(linked.server_id, id);
+        let server = stored_server(db, &id).await;
+        assert_eq!(server.key_fingerprint, next.fingerprint());
+    }
+
+    /// Fails if: a credential that another server has, or that an earlier
+    /// computer of one had, links a computer, as a new server or in place of
+    /// another one, or the attempt is answered with anything but a refusal.
+    #[test]
+    fn a_credential_that_was_used_links_nothing() {
+        rt().block_on(a_credential_that_was_used_links_nothing_case())
+    }
+
+    async fn a_credential_that_was_used_links_nothing_case() {
+        tv_on().await;
+        let harness = TestHarness::new().await;
+        let (db, client) = (&harness.db, &harness.client);
+        let (_, owner, user) = harness.new_user().await;
+        link(db, a_server("den", &user.id)).await.unwrap();
+        let den = stored_server(db, "den").await;
+
+        for (n, (listed, replaces)) in [
+            (true, None),
+            (true, Some("den")),
+            (false, None),
+            (false, Some("den")),
+        ]
+        .iter()
+        .enumerate()
+        {
+            let mut home = SimHome::new();
+            let created = approved_home(client, &owner, &mut home, *replaces).await;
+            let used = home.confirm(&created.id, &created.secret).credential_hash;
+            let mut other = a_server(&format!("other-{n}"), "someone");
+            if *listed {
+                other.replaced_credentials = vec![used];
+            } else {
+                other.credential_hash = used;
+            }
+            link(db, other).await.unwrap();
+
+            for _ in 0..2 {
+                confirm_home(client, &home, &created)
+                    .await
+                    .refused(Status::NotFound, "NotFound");
+            }
+            assert_eq!(stored_server(db, "den").await, den);
+            assert!(db.fetch_tv_server(&created.id).await.is_err());
+        }
+    }
+
+    /// Fails if: a new computer whose key had been waiting for the owner loses
+    /// it, because the owner can still refuse that key.
+    #[test]
+    fn a_new_computer_keeps_the_key_that_waited() {
+        rt().block_on(a_new_computer_keeps_the_key_that_waited_case())
+    }
+
+    async fn a_new_computer_keeps_the_key_that_waited_case() {
+        tv_on().await;
+        let harness = TestHarness::new().await;
+        let (db, client) = (&harness.db, &harness.client);
+        let (_, owner, _) = harness.new_user().await;
+        let (mut old, mut new) = (SimHome::new(), SimHome::new());
+        let id = linked_home(client, &owner, &mut old, None).await;
+        let server = stored_server(db, &id).await;
+        new_key_waits(db, &server, &old, &new).await;
+
+        linked_home(client, &owner, &mut new, Some(&id)).await;
+        let path = format!("/tv/servers/{id}/key");
+        let body = json!({ "fingerprint": new.fingerprint(), "approve": false });
+        post_as(client, &owner, &path, &body, &new_ip())
+            .await
+            .refused(Status::NotFound, "NotFound");
+        let server = stored_server(db, &id).await;
+        assert_eq!(server.key_fingerprint, new.fingerprint());
+        assert_eq!(server.public_key, new.public_key());
+    }
+
+    /// Fails if: a new computer whose confirm was never answered, and whose key
+    /// had been waiting, cannot finish because the owner refused that key in
+    /// between, or the owner can refuse it at all.
+    #[test]
+    fn a_refused_key_does_not_stop_a_takeover() {
+        rt().block_on(a_refused_key_does_not_stop_a_takeover_case())
+    }
+
+    async fn a_refused_key_does_not_stop_a_takeover_case() {
+        tv_on().await;
+        let harness = TestHarness::new().await;
+        let (db, client) = (&harness.db, &harness.client);
+        let (_, owner, _) = harness.new_user().await;
+        let (mut old, mut new) = (SimHome::new(), SimHome::new());
+        let id = linked_home(client, &owner, &mut old, None).await;
+        let server = stored_server(db, &id).await;
+        new_key_waits(db, &server, &old, &new).await;
+
+        let created = approved_home(client, &owner, &mut new, Some(&id)).await;
+        stopped_after_the_write(db, &new, &created).await;
+        let written = stored_server(db, &id).await;
+
+        let path = format!("/tv/servers/{id}/key");
+        let body = json!({ "fingerprint": new.fingerprint(), "approve": false });
+        post_as(client, &owner, &path, &body, &new_ip())
+            .await
+            .refused(Status::NotFound, "NotFound");
+
+        let linked: v0::TvHomeLinked = confirm_home(client, &new, &created).await.ok();
+        assert_eq!(linked.server_id, id);
+        assert_eq!(stored_server(db, &id).await, written);
+        let certificate = db.fetch_tv_certificate(&id).await.unwrap().unwrap();
+        assert_eq!(certificate.pending_fingerprint, None);
+    }
+
+    /// Fails if: an instance that has no room for another server lets no
+    /// computer take one over.
+    #[test]
+    fn a_full_service_still_changes_computers() {
+        rt().block_on(a_full_service_still_changes_computers_case())
+    }
+
+    async fn a_full_service_still_changes_computers_case() {
+        tv_on_with(|tv| tv.max_servers = 1).await;
+        let harness = TestHarness::new().await;
+        let (db, client) = (&harness.db, &harness.client);
+        let (_, owner, _) = harness.new_user().await;
+        let (mut old, mut new) = (SimHome::new(), SimHome::new());
+        let id = linked_home(client, &owner, &mut old, None).await;
+
+        let mut one_more = SimHome::new();
+        let created = approved_home(client, &owner, &mut one_more, None).await;
+        confirm_home(client, &one_more, &created)
+            .await
+            .refused(Status::Conflict, "TvFull");
+
+        let taken = linked_home(client, &owner, &mut new, Some(&id)).await;
+        assert_eq!(taken, id);
+        assert_eq!(db.count_tv_servers().await.unwrap(), 1);
     }
 
     /// Fails if: an account that was suspended after it approved still gets a
@@ -1773,7 +2808,7 @@ mod tests {
         let (_, session, user) = harness.new_user().await;
         let approved_by = Some((user.id.as_str(), session.id.as_str()));
         assert!(db
-            .decide_tv_pairing(&live.code_hash, now_ms(), approved_by, Some("Den"))
+            .decide_tv_pairing(&live.code_hash, now_ms(), approved_by, Some("Den"), None)
             .await
             .unwrap()
             .is_some());

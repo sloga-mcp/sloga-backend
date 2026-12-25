@@ -5,7 +5,8 @@
 //! The home server is the simulated one (`revolt_tv::sim`). It knows Sloga only
 //! through its check-ins, so what it does here is what a real one would do.
 //! Every case runs twice: with the server on, and with it switched off while
-//! the action happens.
+//! the action happens. Further down the server moves to another computer, and
+//! the one before is still there.
 //!
 //! The settings can be changed once per process, so each test needs its own
 //! (nextest).
@@ -18,7 +19,7 @@ use iso8601_timestamp::{Duration, Timestamp};
 use revolt_config::{config, config_prime_cache, overwrite_config, FeaturesTv, CONFIG};
 use revolt_database::{
     events::client::EventV1, now_ms, Database, DeletionInfo, MFATicket, PartialUser, PasswordReset,
-    Session, TvPairing, TvPairingKind, TvPairingState, TvShareState,
+    Session, TvPairing, TvPairingKind, TvPairingState, TvProbe, TvShareState,
 };
 use revolt_models::v0::{
     self, TvAddressState, TvCheckInResponse, TvHomeState, TvServerViewState, TvUpdateKind,
@@ -72,16 +73,35 @@ fn switch_on(tv: &mut FeaturesTv) {
 
 /// Link a home server through the routes. Returns its id.
 async fn link_home(h: &TestHarness, sim: &mut SimHome, owner: &Session, name: &str) -> String {
+    link_computer(h, sim, owner, name, None).await
+}
+
+/// Link a computer through the routes, as a new server or in place of the
+/// computer the server `replaces` has. Returns the id of its server.
+async fn link_computer(
+    h: &TestHarness,
+    sim: &mut SimHome,
+    owner: &Session,
+    name: &str,
+    replaces: Option<&str>,
+) -> String {
     let ip = new_ip();
     let body = sim.pairing(name);
     let created: v0::TvPairingCreated = post(&h.client, "/tv/pair", &body, &ip).await.ok();
-    use_code(h, owner, "approve", &created.code, &ip)
+    let mut body = json!({ "code": created.code });
+    if let Some(id) = replaces {
+        body["replace_server_id"] = json!(id);
+    }
+    post_as(&h.client, owner, "/tv/pair/approve", &body, &ip)
         .await
         .done();
     let body = sim.confirm(&created.id, &created.secret);
     let path = format!("/tv/pair/{}/confirm", created.id);
-    sim.link(&post(&h.client, &path, &body, &ip).await.ok());
-    created.id
+    let linked: v0::TvHomeLinked = post(&h.client, &path, &body, &ip).await.ok();
+    let expected = replaces.unwrap_or(&created.id);
+    assert_eq!(linked.server_id, expected, "linked under another id");
+    sim.link(&linked);
+    linked.server_id
 }
 
 async fn check_in(h: &TestHarness, sim: &SimHome, ip: &str) -> Answer {
@@ -103,10 +123,23 @@ async fn sync(h: &TestHarness, sim: &mut SimHome, ip: &str) -> TvCheckInResponse
     response
 }
 
-/// Do what the address worker does: publish an address, or withdraw it
+/// Do what the address worker does: check an address and publish it, or
+/// withdraw it
 async fn set_address(db: &Database, id: &str, ip: Option<&str>) {
     let at = now_ms();
     assert!(db.claim_tv_dns(id, at, 0).await.unwrap());
+    if let Some(ip) = ip {
+        let server = db.fetch_tv_server(id).await.unwrap();
+        let probe = TvProbe {
+            ip: ip.to_string(),
+            port: server.port.expect("an open port"),
+            ok: true,
+            checked_at: at,
+            failures: 0,
+            next_at: i64::MAX,
+        };
+        assert!(db.set_tv_probe(&server, at, &probe).await.unwrap());
+    }
     assert!(db.set_tv_applied_ip(id, at, ip).await.unwrap());
     db.release_tv_dns(id, at).await.unwrap();
 }
@@ -175,6 +208,41 @@ fn sign_in(code: &str, secret: &str) -> Value {
     json!({ "code": code, "secret_hash": codes::secret_hash(secret) })
 }
 
+/// Both TVs and the friend's app sign in on the home server. Returns their
+/// sign-ins: of the owner's TV, the friend's TV and the app.
+async fn everyone_signs_in(
+    h: &TestHarness,
+    sim: &mut SimHome,
+    ip: &str,
+    tvs: [&Tv; 2],
+    friend: &Person,
+) -> [String; 3] {
+    let id = sim.server_id().expect("a linked server").to_string();
+    let mut secrets = vec![];
+    for tv in tvs {
+        let (code, secret) = sim.start_quick_connect("Shield");
+        let request = h
+            .client
+            .post(format!("/tv/device/servers/{id}/sign_in"))
+            .header(ContentType::JSON)
+            .header(Header::new(DEVICE_HEADER, tv.credential.clone()))
+            .body(sign_in(&code, &secret).to_string());
+        send(request, &new_ip()).await.ok::<v0::TvSignIn>();
+        secrets.push(secret);
+    }
+    let (code, secret) = sim.start_quick_connect("Sloga");
+    let path = format!("/tv/servers/{id}/sign_in");
+    let body = Some(sign_in(&code, &secret));
+    call(h, &friend.session, Method::Post, &path, body)
+        .await
+        .ok();
+    secrets.push(secret);
+
+    assert_eq!(sync(h, sim, ip).await.requests.len(), 3);
+    let mut token = |n: usize| sim.exchange(&secrets[n]).expect("the sign-in was approved");
+    [token(0), token(1), token(2)]
+}
+
 fn set(ids: &[&str]) -> BTreeSet<String> {
     ids.iter().map(|id| id.to_string()).collect()
 }
@@ -235,7 +303,6 @@ impl World {
         let answer = sync(h, &mut sim, &ip).await;
         assert_eq!(listed(&answer), set(&[owner.id()]));
         assert!(sim.port_open());
-        set_address(&h.db, &id, Some(&ip)).await;
 
         // Invited, which gives nothing yet, and accepted
         let path = format!("/tv/servers/{id}/shares/{}", friend.id());
@@ -245,6 +312,8 @@ impl World {
             .done();
         let answer = sync(h, &mut sim, &ip).await;
         assert_eq!(listed(&answer), set(&[owner.id()]));
+        // It has reported its open port now
+        set_address(&h.db, &id, Some(&ip)).await;
         let path = format!("/tv/servers/{id}/accept");
         call(h, &friend.session, Method::Post, &path, None)
             .await
@@ -255,34 +324,9 @@ impl World {
         // Two TVs and an app sign in
         let owner_tv = pair_tv(h, &owner.session).await;
         let friend_tv = pair_tv(h, &friend.session).await;
-        let mut secrets = vec![];
-        for tv in [&owner_tv, &friend_tv] {
-            let (code, secret) = sim.start_quick_connect("Shield");
-            let request = h
-                .client
-                .post(format!("/tv/device/servers/{id}/sign_in"))
-                .header(ContentType::JSON)
-                .header(Header::new(DEVICE_HEADER, tv.credential.clone()))
-                .body(sign_in(&code, &secret).to_string());
-            send(request, &new_ip()).await.ok::<v0::TvSignIn>();
-            secrets.push(secret);
-        }
-        let (code, secret) = sim.start_quick_connect("Sloga");
-        let path = format!("/tv/servers/{id}/sign_in");
-        let body = Some(sign_in(&code, &secret));
-        call(h, &friend.session, Method::Post, &path, body)
-            .await
-            .ok();
-        secrets.push(secret);
-
-        assert_eq!(sync(h, &mut sim, &ip).await.requests.len(), 3);
-        let mut tokens = vec![];
-        for secret in &secrets {
-            tokens.push(sim.exchange(secret).expect("the sign-in was approved"));
-        }
-        let app_token = tokens.pop();
-        let friend_token = tokens.pop().unwrap();
-        let owner_token = tokens.pop().unwrap();
+        let tvs = [&owner_tv, &friend_tv];
+        let [owner_token, friend_token, app_token] =
+            everyone_signs_in(h, &mut sim, &ip, tvs, &friend).await;
 
         let overview = call(h, &friend.session, Method::Get, "/tv", None).await;
         let overview: v0::TvOverview = serde_json::from_value(overview.ok()).expect("`TvOverview`");
@@ -304,7 +348,7 @@ impl World {
             friend_app,
             owner_token,
             friend_token,
-            app_token,
+            app_token: Some(app_token),
         };
         world.everyone_watches(h).await;
         world
@@ -577,6 +621,117 @@ impl World {
                 kind.as_str().expect("a name").to_string()
             })
             .collect()
+    }
+
+    /// The owner puts another computer in the place of the one their server
+    /// has. Nobody is signed in on it, and it has not checked in yet. Returns
+    /// the one before.
+    async fn is_taken_over(
+        &mut self,
+        h: &TestHarness,
+        mut sim: SimHome,
+        ip: String,
+    ) -> ComputerBefore {
+        let owner = &self.owner.session;
+        let id = link_computer(h, &mut sim, owner, "Attic", Some(&self.id)).await;
+        assert_eq!(id, self.id);
+        assert!(!sim.port_open(), "closed until it knows who may watch");
+
+        ComputerBefore {
+            sim: std::mem::replace(&mut self.sim, sim),
+            ip: std::mem::replace(&mut self.ip, ip),
+            owner_token: self.owner_token.clone(),
+            friend_tokens: std::iter::once(&self.friend_token)
+                .chain(&self.app_token)
+                .cloned()
+                .collect(),
+        }
+    }
+
+    /// The computer the server has now checks in, its address is published and
+    /// everyone signs in on it, with nothing but what they had already
+    async fn settles_in(&mut self, h: &TestHarness) {
+        let answer = self.sync(h).await;
+        assert_eq!(listed(&answer), self.both());
+        // This one reports its open port
+        self.sync(h).await;
+        set_address(&h.db, &self.id, Some(&self.ip)).await;
+
+        let tvs = [&self.owner_tv, &self.friend_tv];
+        let [owner_token, friend_token, app_token] =
+            everyone_signs_in(h, &mut self.sim, &self.ip, tvs, &self.friend).await;
+        self.owner_token = owner_token;
+        self.friend_token = friend_token;
+        self.app_token = Some(app_token);
+        self.everyone_watches(h).await;
+    }
+
+    /// Both of the above, for a new computer in another house
+    async fn moves(&mut self, h: &TestHarness) -> ComputerBefore {
+        let before = self.is_taken_over(h, SimHome::new(), new_ip()).await;
+        self.settles_in(h).await;
+        before
+    }
+
+    /// The owner ends the friend's share
+    async fn ends_the_share(&self, h: &TestHarness) {
+        let path = format!("/tv/servers/{}/shares/{}", self.id, self.friend.id());
+        call(h, &self.owner.session, Method::Delete, &path, None)
+            .await
+            .done();
+    }
+}
+
+/// The computer a server had before another one took it over, with everyone who
+/// was signed in on it
+struct ComputerBefore {
+    sim: SimHome,
+    ip: String,
+    owner_token: String,
+    friend_tokens: Vec<String>,
+}
+
+impl ComputerBefore {
+    fn tokens(&self) -> impl Iterator<Item = &String> {
+        std::iter::once(&self.owner_token).chain(&self.friend_tokens)
+    }
+
+    /// Check in, and do what a home server does with an answer like that.
+    /// Returns the status.
+    async fn checks_in(&mut self, h: &TestHarness) -> u16 {
+        let answer = check_in(h, &self.sim, &self.ip).await;
+        let kind = answer.json()["type"].as_str().unwrap_or("").to_string();
+        match (answer.status.code, kind.as_str()) {
+            (200, _) => assert!(self.sim.apply_json(&answer.text), "{}", answer.text),
+            (410, "TvReplaced") => self.sim.replaced(),
+            (401, _) => self.sim.unauthorized(),
+            // Any other failure changes nothing at home
+            _ => println!("{}: {}", answer.status, answer.text),
+        }
+        answer.status.code
+    }
+
+    /// It is told that another computer has the server now. Nobody gets in any
+    /// more, not even the owner at home.
+    async fn is_closed(&mut self, h: &TestHarness) {
+        assert_eq!(self.checks_in(h).await, 410);
+        assert!(self.sim.is_replaced());
+        assert!(!self.sim.port_open());
+        for token in self.tokens() {
+            assert!(self.sim.holds_token(token), "it deletes nothing");
+            assert!(!self.sim.can_watch(token, "films"));
+            assert!(!self.sim.can_watch_at_home(token, "films"));
+        }
+    }
+
+    /// It is told that Sloga does not know it. That leaves the owner at home.
+    async fn is_unknown(&mut self, h: &TestHarness) {
+        assert_eq!(self.checks_in(h).await, 401);
+        assert!(!self.sim.port_open());
+        assert!(self.sim.can_watch_at_home(&self.owner_token, "films"));
+        for token in &self.friend_tokens {
+            assert!(!self.sim.can_watch_at_home(token, "films"));
+        }
     }
 }
 
@@ -1119,14 +1274,12 @@ async fn is_on() -> bool {
     config().await.features.tv.active()
 }
 
-/// Fails if: switching Sloga TV off leaves a server serving, signs anyone out,
-/// or stops a removal from arriving; or something is missing once it is on
-/// again.
-#[test]
-fn switching_the_feature_off_pauses_everything_until_it_is_on() {
-    // `overwrite_config` works once, and here it is needed for the off part.
-    // So the settings for the on part come from the environment, before
-    // anything reads them.
+/// Have Sloga TV on from the start, for a test that switches it off. Call it
+/// before anything reads the settings.
+///
+/// `overwrite_config` works once, and such a test needs it for the off part. So
+/// the settings for the on part come from the environment.
+fn on_from_the_environment() {
     let key = codes::secret_hash(&codes::new_secret(""));
     for (name, value) in [
         ("ENABLED", "true"),
@@ -1137,7 +1290,34 @@ fn switching_the_feature_off_pauses_everything_until_it_is_on() {
     ] {
         std::env::set_var(format!("REVOLT__FEATURES__TV__{name}"), value);
     }
+}
 
+/// Run `part` while Sloga TV is switched off, then switch it on again. It has
+/// to be short: `config()` keeps what it read for 30 seconds. Works once.
+async fn while_it_is_off(part: impl Future<Output = ()>) {
+    // The settings of the on part, to put them back afterwards
+    config_prime_cache().await;
+    let mut on = CONFIG.lock().await.clone();
+    on.set_refresh(true);
+    overwrite_config(|settings| settings.features.tv.enabled = false).await;
+    config_prime_cache().await;
+    assert!(!is_on().await, "the control: it is off");
+
+    part.await;
+
+    *CONFIG.lock().await = on;
+    assert!(
+        is_on().await,
+        "the off part took longer than the settings are kept"
+    );
+}
+
+/// Fails if: switching Sloga TV off leaves a server serving, signs anyone out,
+/// or stops a removal from arriving; or something is missing once it is on
+/// again.
+#[test]
+fn switching_the_feature_off_pauses_everything_until_it_is_on() {
+    on_from_the_environment();
     run(async {
         let h = TestHarness::new().await;
         assert!(is_on().await, "the control: it is on");
@@ -1147,39 +1327,29 @@ fn switching_the_feature_off_pauses_everything_until_it_is_on() {
         offline.power(Power::Off);
         blocked.power(Power::Off);
 
-        // `config()` keeps what it read for 30 seconds. This keeps the
-        // settings of the on part, to put them back afterwards.
-        config_prime_cache().await;
-        let mut on = CONFIG.lock().await.clone();
-        on.set_refresh(true);
-        overwrite_config(|settings| settings.features.tv.enabled = false).await;
-        config_prime_cache().await;
-        assert!(!is_on().await, "the control: it is off");
-
-        for (w, power) in [(&mut online, Power::On), (&mut offline, Power::Off)] {
-            w.everyone_is_paused(&h, power).await;
-            for tv in [&w.owner_tv, &w.friend_tv] {
-                refused_for_now(&h, tv).await;
+        while_it_is_off(Box::pin(async {
+            for (w, power) in [(&mut online, Power::On), (&mut offline, Power::Off)] {
+                w.everyone_is_paused(&h, power).await;
+                for tv in [&w.owner_tv, &w.friend_tv] {
+                    refused_for_now(&h, tv).await;
+                }
+                call(&h, &w.owner.session, Method::Get, "/tv", None)
+                    .await
+                    .refused(Status::BadRequest, "FeatureDisabled");
             }
-            call(&h, &w.owner.session, Method::Get, "/tv", None)
-                .await
-                .refused(Status::BadRequest, "FeatureDisabled");
-        }
 
-        // A removal arrives all the same
-        set_block(&h, &blocked.friend, &blocked.owner, true).await;
-        let answer = blocked.comes_back(&h, Power::Off).await;
-        assert_eq!(listed(&answer), set(&[blocked.owner.id()]));
-        assert_eq!(answer.state, TvHomeState::Paused);
-        assert!(!blocked.sim.holds_token(&blocked.friend_token));
-        assert!(blocked.sim.holds_token(&blocked.owner_token));
+            // A removal arrives all the same
+            set_block(&h, &blocked.friend, &blocked.owner, true).await;
+            let answer = blocked.comes_back(&h, Power::Off).await;
+            assert_eq!(listed(&answer), set(&[blocked.owner.id()]));
+            assert_eq!(answer.state, TvHomeState::Paused);
+            assert!(!blocked.sim.holds_token(&blocked.friend_token));
+            assert!(blocked.sim.holds_token(&blocked.owner_token));
 
-        offline.power(Power::Off);
-        *CONFIG.lock().await = on;
-        assert!(
-            is_on().await,
-            "the off part took longer than the settings are kept"
-        );
+            offline.power(Power::Off);
+        }))
+        .await;
+
         for (w, power) in [(&mut online, Power::On), (&mut offline, Power::Off)] {
             w.comes_back(&h, power).await;
             w.everyone_watches(&h).await;
@@ -1187,6 +1357,267 @@ fn switching_the_feature_off_pauses_everything_until_it_is_on() {
         let answer = blocked.sync(&h).await;
         assert_eq!(listed(&answer), set(&[blocked.owner.id()]));
         assert!(blocked.sim.can_watch(&blocked.owner_token, "films"));
+    })
+}
+
+// --- Another computer ---
+
+/// Fails if: a server that moves to another computer gets another id, name or
+/// host name, or its people get other grants; the friend needs a new invite or
+/// cannot watch there; a TV is sent to an address nobody has checked for the
+/// new computer; or the one before lets anyone in once it has checked in, at
+/// home or outside.
+#[test]
+fn a_server_moves_to_another_computer() {
+    run(async {
+        let h = harness().await;
+        let mut w = World::new(&h).await;
+        let told_before = w.sync(&h).await;
+        let mut before = w.is_taken_over(&h, SimHome::new(), new_ip()).await;
+        for token in before.tokens() {
+            assert!(before.sim.can_watch(token, "films"), "not told yet");
+        }
+        before.is_closed(&h).await;
+
+        let told = w.sync(&h).await;
+        assert_eq!(told.viewers, told_before.viewers);
+        assert_eq!(told.server_id, told_before.server_id);
+        assert_eq!(told.name, told_before.name);
+        assert_eq!(told.address.host, told_before.address.host);
+
+        // It has reported its open port now, and the address in DNS is still
+        // the one of the house it has left
+        w.sync(&h).await;
+        let server = h.db.fetch_tv_server(&w.id).await.unwrap();
+        assert_eq!(server.applied_ip.as_ref(), Some(&before.ip));
+        assert!(server.port.is_some(), "the control");
+        for tv in [&w.owner_tv, &w.friend_tv] {
+            let server = w.on_tv(&h, tv).await;
+            assert_eq!(server.state, TvServerViewState::Active);
+            assert_eq!(server.url, None);
+        }
+
+        let overview = call(&h, &w.friend.session, Method::Get, "/tv", None).await;
+        let overview = overview.ok();
+        assert_eq!(ids(&overview["shared"]), set(&[&w.id]));
+        assert_eq!(ids(&overview["invites"]), set(&[]));
+        w.settles_in(&h).await;
+        for token in before.tokens() {
+            assert!(!w.sim.holds_token(token), "a sign-in is for one computer");
+        }
+
+        before.is_closed(&h).await;
+        w.everyone_watches(&h).await;
+    })
+}
+
+/// Fails if: someone who was removed while the computer was off comes back with
+/// the move; the removal is forgotten before the new computer has confirmed it;
+/// or the one before lets anyone in when it is on again and has checked in.
+#[test]
+fn a_friend_removed_during_a_move_stays_out() {
+    run(async {
+        let h = harness().await;
+        for removed_first in [true, false] {
+            println!("removed before the takeover: {}", removed_first);
+            let mut w = World::new(&h).await;
+            w.power(Power::Off);
+            if removed_first {
+                w.ends_the_share(&h).await;
+            }
+            let mut before = w.is_taken_over(&h, SimHome::new(), new_ip()).await;
+            if !removed_first {
+                w.ends_the_share(&h).await;
+            }
+
+            before.sim.switch_on();
+            assert!(!before.sim.port_open());
+            before.is_closed(&h).await;
+            assert_eq!(w.removals_waiting(&h).await, 1);
+
+            let answer = w.sync(&h).await;
+            assert_eq!(listed(&answer), set(&[w.owner.id()]));
+            before.is_closed(&h).await;
+            assert_eq!(w.removals_waiting(&h).await, 1, "not confirmed yet");
+
+            let answer = w.sync(&h).await;
+            assert_eq!(listed(&answer), set(&[w.owner.id()]));
+            assert_eq!(w.removals_waiting(&h).await, 0);
+            let share = h.db.fetch_tv_share(&w.id, w.friend.id()).await;
+            assert!(share.unwrap().is_none());
+
+            assert!(servers_on(&h, &w.friend_tv).await.is_empty());
+            w.on_tv(&h, &w.owner_tv).await;
+        }
+    })
+}
+
+/// Fails if: a computer that was replaced cannot take its server back with a
+/// new link, stays closed after that, or the friend cannot watch there again;
+/// or the other computer lets anyone in then.
+#[test]
+fn the_computer_before_takes_its_server_back() {
+    run(async {
+        let h = harness().await;
+        let mut w = World::new(&h).await;
+        let mut first = w.moves(&h).await;
+        first.is_closed(&h).await;
+
+        let mut second = w.is_taken_over(&h, first.sim, first.ip).await;
+        second.is_closed(&h).await;
+        w.settles_in(&h).await;
+        assert!(!w.sim.is_replaced());
+
+        second.is_closed(&h).await;
+        w.everyone_watches(&h).await;
+    })
+}
+
+/// Fails if: a computer cannot be linked anew to the server it has; the end of
+/// its earlier link costs the server or its invites; or it is not open again,
+/// for the friend too, without a new invite.
+#[test]
+fn a_computer_is_linked_anew_to_its_own_server() {
+    run(async {
+        let h = harness().await;
+        let mut w = World::new(&h).await;
+        let told_before = w.sync(&h).await;
+        let earlier = w.sim.credential().expect("a linked server").to_string();
+
+        let owner = &w.owner.session;
+        let id = link_computer(&h, &mut w.sim, owner, "Den", Some(&w.id)).await;
+        assert_eq!(id, w.id);
+        // It gives up the link it had until now
+        let request = h
+            .client
+            .delete("/tv/home")
+            .header(Header::new(HOME_HEADER, earlier));
+        send(request, &new_ip())
+            .await
+            .refused(Status::Gone, "TvReplaced");
+
+        assert_eq!(w.sync(&h).await.viewers, told_before.viewers);
+        w.settles_in(&h).await;
+    })
+}
+
+/// What can happen to the people of a server, or to the server
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Event {
+    FriendBlocks,
+    ShareEnds,
+    FriendSignsOutEverywhere,
+    OwnerResetsPassword,
+    ServerSuspended,
+    OwnerSuspended,
+    OwnerDeleted,
+}
+
+/// For each of these, a server moves and then it happens. The computer the
+/// server has now does what the only computer of a server would do. The one
+/// before stays closed, until the server is unlinked: then nobody serves there
+/// any more, and Sloga does not know it.
+async fn after_a_move(events: &[Event]) {
+    let h = harness().await;
+    let staff = staff(&h).await;
+    for event in events {
+        println!("{:?}", event);
+        let mut w = World::new(&h).await;
+        let mut before = w.moves(&h).await;
+        before.is_closed(&h).await;
+        // The one about the move, to see what comes after it
+        let path = format!("/tv/servers/{}/notices", w.id);
+        call(&h, &w.owner.session, Method::Delete, &path, None)
+            .await
+            .done();
+
+        match event {
+            Event::FriendBlocks => set_block(&h, &w.friend, &w.owner, true).await,
+            Event::ShareEnds => w.ends_the_share(&h).await,
+            Event::FriendSignsOutEverywhere => {
+                let answer = signs_out_everywhere(&h, &w.friend, false).await;
+                answer.done()
+            }
+            Event::OwnerResetsPassword => resets_password(&h, &w.owner, true).await,
+            Event::ServerSuspended => {
+                let path = format!("/tv/servers/{}/suspended", w.id);
+                let body = Some(json!({ "suspended": true }));
+                let answer = call(&h, &staff.session, Method::Put, &path, body).await;
+                answer.done()
+            }
+            Event::OwnerSuspended => set_suspended(&h, &staff, &w.owner, true).await,
+            Event::OwnerDeleted => is_deleted(&h, &w.owner).await,
+        }
+
+        // It asks before the other computer has heard of it, and after
+        for heard in [false, true] {
+            if heard {
+                let on = Power::On;
+                match event {
+                    Event::FriendBlocks | Event::ShareEnds => w.friend_is_out(&h, on).await,
+                    Event::FriendSignsOutEverywhere => w.is_signed_out(&h, false, on).await,
+                    Event::OwnerResetsPassword => w.is_signed_out(&h, true, on).await,
+                    Event::ServerSuspended | Event::OwnerSuspended => {
+                        w.everyone_is_paused(&h, on).await
+                    }
+                    Event::OwnerDeleted => w.is_unlinked(&h, on).await,
+                }
+            }
+            if *event == Event::OwnerDeleted {
+                before.is_unknown(&h).await;
+            } else {
+                before.is_closed(&h).await;
+            }
+        }
+    }
+}
+
+/// Fails if: the end of a share or of a sign-in does not reach the computer the
+/// server has now, or opens the one before.
+#[test]
+fn what_ends_an_access_reaches_the_new_computer() {
+    run(after_a_move(&[
+        Event::FriendBlocks,
+        Event::ShareEnds,
+        Event::FriendSignsOutEverywhere,
+        Event::OwnerResetsPassword,
+    ]))
+}
+
+/// Fails if: a suspension or the end of the owner's account does not reach the
+/// computer the server has now; a suspension opens the one before; or that one
+/// is still told of a replacement when the server is being unlinked.
+#[test]
+fn what_stops_a_server_reaches_the_new_computer() {
+    run(after_a_move(&[
+        Event::ServerSuspended,
+        Event::OwnerSuspended,
+        Event::OwnerDeleted,
+    ]))
+}
+
+/// Fails if: the computer before stays closed for its owner while Sloga TV is
+/// off, when it could not be linked again, or lets anyone else in then; or it
+/// is not closed again once Sloga TV is on.
+#[test]
+fn a_replaced_computer_is_unknown_while_the_feature_is_off() {
+    on_from_the_environment();
+    run(async {
+        let h = TestHarness::new().await;
+        assert!(is_on().await, "the control: it is on");
+        let mut w = World::new(&h).await;
+        let mut before = w.moves(&h).await;
+        before.is_closed(&h).await;
+
+        while_it_is_off(Box::pin(async {
+            before.is_unknown(&h).await;
+            w.everyone_is_paused(&h, Power::On).await;
+        }))
+        .await;
+
+        before.is_closed(&h).await;
+        w.comes_back(&h, Power::On).await;
+        w.everyone_watches(&h).await;
     })
 }
 
@@ -1383,13 +1814,15 @@ fn filled(path: &str, with: &str) -> String {
         .join("/")
 }
 
-/// Ask one route, with this header if there is one. Every request comes from
-/// an address of its own, so none meets a rate limit.
+/// Ask one route, with this body if the method takes one and this header if
+/// there is one. Every request comes from an address of its own, so none meets
+/// a rate limit.
 async fn ask(
     h: &TestHarness,
     method: Method,
     path: &str,
     media: &str,
+    body: &str,
     credential: Option<(&'static str, &str)>,
 ) -> Reply {
     let mut request = h
@@ -1399,7 +1832,7 @@ async fn ask(
     if method.supports_payload() {
         request = request
             .header(Header::new("Content-Type", media.to_string()))
-            .body("{}");
+            .body(body);
     }
     if let Some((header, credential)) = credential {
         request = request.header(Header::new(header, credential.to_string()));
@@ -1407,6 +1840,21 @@ async fn ask(
     let answer = send(request, &new_ip()).await;
     let kind = answer.json()["type"].as_str().unwrap_or("").to_string();
     (answer.status.code, kind)
+}
+
+/// Every mounted route: its method, path and media type
+fn mounted(h: &TestHarness) -> Vec<(Method, String, String)> {
+    h.client
+        .rocket()
+        .routes()
+        .map(|route| {
+            let media = match &route.format {
+                Some(format) => format.to_string(),
+                None => "application/json".to_string(),
+            };
+            (route.method, route.uri.path().to_string(), media)
+        })
+        .collect()
 }
 
 /// Ask every mounted route with `credential`, in the header it belongs in and
@@ -1421,18 +1869,7 @@ async fn walk(
     spare: &str,
     allowed: &[(&str, &str, u16)],
 ) {
-    let routes: Vec<(Method, String, String)> = h
-        .client
-        .rocket()
-        .routes()
-        .map(|route| {
-            let media = match &route.format {
-                Some(format) => format.to_string(),
-                None => "application/json".to_string(),
-            };
-            (route.method, route.uri.path().to_string(), media)
-        })
-        .collect();
+    let routes = mounted(h);
     assert!(routes.len() >= ROUTES_FLOOR, "{} routes", routes.len());
 
     let mut opened: Vec<(String, String)> = vec![];
@@ -1447,7 +1884,7 @@ async fn walk(
                 .find(|entry| entry.0 == method.as_str() && entry.1 == shape)
                 .map(|entry| entry.2);
 
-            let nobody = ask(h, *method, &path, media, None).await;
+            let nobody = ask(h, *method, &path, media, "{}", None).await;
             if nobody.0 == 429 {
                 wrong.push(format!("{method} {shape}: held off"));
             }
@@ -1458,7 +1895,8 @@ async fn walk(
                 } else {
                     credential
                 };
-                let reply = ask(h, *method, &path, media, Some((header, sent))).await;
+                let credential = Some((header, sent));
+                let reply = ask(h, *method, &path, media, "{}", credential).await;
                 asked += 1;
 
                 let good = match expected {
@@ -1520,8 +1958,132 @@ fn a_home_credential_opens_its_own_routes_only() {
     })
 }
 
+/// Fails if: the credential of a computer that was replaced opens anything on
+/// any route, or a route for home servers answers it with anything but a 410.
+#[test]
+fn the_credential_of_a_replaced_computer_opens_nothing() {
+    run(async {
+        let h = harness_for_the_walk().await;
+        let mut w = World::new(&h).await;
+        let before = w.is_taken_over(&h, SimHome::new(), new_ip()).await;
+
+        let gone: Vec<(&str, &str, u16)> = HOME_ROUTES
+            .iter()
+            .map(|(method, path, _)| (*method, *path, 410))
+            .collect();
+        let credential = before.sim.credential().unwrap();
+        walk(&h, HOME_HEADER, credential, credential, &gone).await;
+
+        // It ended nothing either
+        assert_eq!(listed(&w.sync(&h).await), w.both());
+    })
+}
+
+/// The routes of Sloga TV, as many as there were when this was written
+const TV_ROUTES_FLOOR: usize = 31;
+
+/// Fails if: anybody but the owner can have a computer take the server over, on
+/// any route of Sloga TV: a viewer, a stranger, staff, the TVs of the owner and
+/// of a viewer, another home server, the computer the server had before, or
+/// nobody. Each request carries all that a takeover needs.
+#[test]
+fn nobody_but_the_owner_gives_a_server_away() {
+    run(async {
+        let h = harness_for_the_walk().await;
+        let mut w = World::new(&h).await;
+        let before = w.is_taken_over(&h, SimHome::new(), new_ip()).await;
+        w.sync(&h).await;
+        let stranger = Person::new(&h).await;
+        let staff = staff(&h).await;
+        let mut elsewhere = SimHome::new();
+        link_home(&h, &mut elsewhere, &stranger.session, "Barn").await;
+
+        let server = h.db.fetch_tv_server(&w.id).await.unwrap();
+        let shares = h.db.fetch_tv_shares_by_server(&w.id).await.unwrap();
+
+        let mut routes: Vec<(Method, String, String)> = mounted(&h)
+            .into_iter()
+            .filter(|(_, path, _)| path == "/tv" || path.starts_with("/tv/"))
+            .collect();
+        assert!(routes.len() >= TV_ROUTES_FLOOR, "{} routes", routes.len());
+        // Some of them end the credential they are asked with
+        routes.sort_by_key(|(method, _, _)| *method == Method::Delete);
+
+        let mut computer = SimHome::new();
+        for (method, route, media) in &routes {
+            let mut callers: Vec<Option<(&'static str, String)>> = vec![None];
+            for person in [&w.friend, &stranger, &staff] {
+                let app = person.signs_in(&h, "Another app").await;
+                callers.push(Some(("X-Session-Token", app.token)));
+            }
+            for tv in [&w.owner_tv, &w.friend_tv] {
+                callers.push(Some((DEVICE_HEADER, tv.credential.clone())));
+            }
+            for sim in [&elsewhere, &before.sim] {
+                let credential = sim.credential().unwrap().to_string();
+                callers.push(Some((HOME_HEADER, credential)));
+            }
+
+            for (n, caller) in callers.iter().enumerate() {
+                let what = format!("{method} {route}, caller {n}");
+                let body = computer.pairing("Attic");
+                let created: v0::TvPairingCreated =
+                    post(&h.client, "/tv/pair", &body, &new_ip()).await.ok();
+                let confirm = computer.confirm(&created.id, &created.secret);
+                let body = json!({
+                    "kind": "server",
+                    "device_name": "Attic",
+                    "public_key": computer.public_key(),
+                    "code": created.code,
+                    "replace_server_id": w.id,
+                    "secret": confirm.secret,
+                    "signature": confirm.signature,
+                    "credential_hash": confirm.credential_hash,
+                    "fingerprint": computer.fingerprint(),
+                    "approve": true,
+                    "libraries": ["films"]
+                });
+                let id = if route.starts_with("/tv/pair") {
+                    &created.id
+                } else {
+                    &w.id
+                };
+                let caller = caller
+                    .as_ref()
+                    .map(|(header, credential)| (*header, credential.as_str()));
+                let path = filled(route, id);
+                let reply = ask(&h, *method, &path, media, &body.to_string(), caller).await;
+                assert_ne!(reply.0, 429, "{what}");
+
+                // Nobody has approved it, so the computer is linked to nothing
+                let pairing = h.db.fetch_tv_pairing(&created.id, now_ms()).await;
+                let state = pairing.unwrap().expect("the pairing").state;
+                assert_ne!(state, TvPairingState::Approved, "{what}: {reply:?}");
+                let path = format!("/tv/pair/{}/confirm", created.id);
+                post(&h.client, &path, &confirm, &new_ip())
+                    .await
+                    .refused(Status::NotFound, "NotFound");
+                let stored = h.db.fetch_tv_server(&w.id).await.unwrap();
+                assert_eq!(stored, server, "{what}: {reply:?}");
+            }
+        }
+        let stored = h.db.fetch_tv_shares_by_server(&w.id).await.unwrap();
+        assert_eq!(stored, shares);
+
+        // The controls: the credentials were good until these routes ended
+        // them, and the owner can do it with the same steps
+        check_in(&h, &elsewhere, &new_ip()).await.unauthorized();
+        for tv in [&w.owner_tv, &w.friend_tv] {
+            refused_for_good(&h, tv).await;
+        }
+        w.is_taken_over(&h, computer, new_ip()).await;
+        let stored = h.db.fetch_tv_server(&w.id).await.unwrap();
+        assert_eq!(stored.key_fingerprint, w.sim.fingerprint());
+    })
+}
+
 /// The same for the credential of a TV, whose account owns a server, and
-/// `DEVICE_ROUTES`.
+/// `DEVICE_ROUTES`, as in `a_home_credential_opens_its_own_routes_only`.
 #[test]
 fn a_tv_credential_opens_its_own_routes_only() {
     run(async {
@@ -1654,6 +2216,7 @@ async fn store_tv(h: &TestHarness, code: &str, expires_at: i64) {
         name: None,
         approved_by: None,
         approved_session: None,
+        replaces: None,
         created_at: now_ms() - 600_000,
         expires_at,
     };

@@ -16,6 +16,13 @@ use ulid::Ulid;
 
 use crate::util::tv::{self, TvBody};
 
+/// Most people one server can be shared with, invites that wait included
+///
+/// The answer to a check-in lists all of them, and a home server reads at most
+/// 8 MiB. Even if everyone has as many libraries as a share can hold, this many
+/// people fit. Beyond that it could read nothing any more, removals included.
+const MAX_PEOPLE: i64 = 1000;
+
 /// # Fetch Shares
 ///
 /// The people a home server is shared with, those who have not answered yet, and
@@ -121,9 +128,10 @@ async fn invite(
         return Err(create_error!(DirectMessagesPaused));
     }
 
-    if let Some(max) = limits_for(user).people {
-        room_for_one(max, &db.fetch_tv_shares_by_server(&server.id).await?)?;
-    }
+    let max = limits_for(user)
+        .people
+        .map_or(MAX_PEOPLE, |max| max.min(MAX_PEOPLE));
+    room_for_one(max, &db.fetch_tv_shares_by_server(&server.id).await?)?;
 
     let invited = db
         .invite_tv_share(&TvShare {
@@ -469,6 +477,94 @@ mod tests {
 
         let stored = h.db.fetch_tv_shares_by_server(&server.id).await.unwrap();
         assert!(stored.is_empty(), "{:?}", stored);
+    }
+
+    #[test]
+    fn a_server_takes_a_thousand_people() {
+        rt().block_on(a_server_takes_a_thousand_people_case())
+    }
+
+    /// Fails if: more than a thousand people are invited, someone who was
+    /// removed takes up room or someone who has not answered does not, the
+    /// limit is told before what else is wrong, or it keeps the owner from
+    /// changing a share.
+    async fn a_server_takes_a_thousand_people_case() {
+        let h = harness().await;
+        let owner = Person::new(&h).await;
+        let first = Person::new(&h).await;
+        let second = Person::new(&h).await;
+        let stranger = Person::new(&h).await;
+        owner.befriends(&h, &first).await;
+        owner.befriends(&h, &second).await;
+        let server = new_server(&h.db, owner.id()).await;
+
+        // 999 people, one of them accepted, and one who was removed
+        new_share(&h.db, &server, "removed", TvShareState::Removed).await;
+        new_share(&h.db, &server, "accepted", TvShareState::Accepted).await;
+        for n in 0..998 {
+            let invite = TvShare {
+                id: TvShareKey {
+                    server: server.id.clone(),
+                    user: format!("invited-{n}"),
+                },
+                grant_id: Ulid::new().to_string(),
+                state: TvShareState::Pending,
+                libraries: vec!["films".to_string()],
+                created_at: 1,
+                owes_removal: false,
+                removed_in: None,
+            };
+            assert!(h.db.invite_tv_share(&invite).await.unwrap());
+        }
+
+        let ask = |method: Method, target: &str| {
+            let path = format!("/tv/servers/{}/shares/{target}", server.id);
+            let body = (method == Method::Put).then(|| json!({ "libraries": ["shows"] }));
+            let (h, owner) = (&h, &owner);
+            async move {
+                let session = owner.signs_in(h, "").await;
+                call(h, &session, method, &path, body).await
+            }
+        };
+        let share = |user: &str| {
+            let (db, server, user) = (&h.db, &server.id, user.to_string());
+            async move { db.fetch_tv_share(server, &user).await.unwrap() }
+        };
+
+        ask(Method::Put, first.id()).await.done();
+        let answer = ask(Method::Put, second.id()).await;
+        answer.refused(Status::Forbidden, "TvLimitReached");
+        assert_eq!(answer.body["max"], json!(1000));
+        assert_eq!(share(second.id()).await, None);
+
+        // What was wrong before is still what is said
+        ask(Method::Put, stranger.id())
+            .await
+            .refused(Status::Forbidden, "NotFriends");
+        ask(Method::Put, "01NOBODY000000000000000000")
+            .await
+            .not_found();
+        let path = format!("/tv/servers/{}/shares/{}", server.id, second.id());
+        call(
+            &h,
+            &first.session,
+            Method::Put,
+            &path,
+            libraries(&["films"]),
+        )
+        .await
+        .not_found();
+
+        for user in ["accepted", "invited-0", first.id()] {
+            ask(Method::Put, user).await.done();
+            assert_eq!(share(user).await.unwrap().libraries, ["shows"], "{user}");
+        }
+
+        ask(Method::Delete, "accepted").await.done();
+        let removed = share("accepted").await.expect("the server has to know");
+        assert_eq!(removed.state, TvShareState::Removed);
+        ask(Method::Put, second.id()).await.done();
+        assert!(share(second.id()).await.is_some());
     }
 
     #[test]

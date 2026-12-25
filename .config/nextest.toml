@@ -41,6 +41,8 @@ test-group = 'remote-control-heavy'
 # create_post_is_exempt_from_thread_cap inserts threads_per_channel (100)
 # forum posts to prove posts skip the thread cap: ~73s alone on MONGODB, so
 # the 120s default has no headroom under full-suite load.
+# The Sloga TV ones ask for codes, invite people or link computers up to a limit,
+# or walk every route: 20-32s each on MONGODB with three tests at a time.
 filter = '''
 package(revolt-delta) & (
     test(=routes::events::tests::import_paginates_and_truncates)
@@ -50,6 +52,10 @@ package(revolt-delta) & (
   | test(=routes::channels::forum_post_create::test::create_post_is_exempt_from_thread_cap)
   | test(=routes::discover::streamers_list::test::streamers_caps_the_listing)
   | test(=routes::passkey::signup::tests::a_username_taken_before_finish_leaves_nothing_behind)
+  | test(=routes::tv::pairing::tests::tv_codes_are_capped)
+  | test(=routes::tv::shares::tests::a_server_takes_a_thousand_people)
+  | test(=routes::tv::cascade_tests::nobody_but_the_owner_gives_a_server_away)
+  | test(=routes::tv::cascade_tests::the_credential_of_a_replaced_computer_opens_nothing)
 )
 '''
 slow-timeout = { period = "15s", terminate-after = 20 }

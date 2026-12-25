@@ -97,6 +97,8 @@ jobs:
         run: |
           set -o pipefail
           cargo nextest run --locked --no-fail-fast 2>&1 | tee nextest.log
+          # Ordinary builds leave this program out, and its tests with it.
+          cargo nextest run --locked --no-fail-fast -p revolt-tv --features account-tool 2>&1 | tee -a nextest.log
 
       # Annotations can be read without signing in to GitHub, unlike the
       # raw log, so the failing tests and compile errors are listed there too.

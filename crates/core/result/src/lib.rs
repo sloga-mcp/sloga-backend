@@ -17,7 +17,7 @@ extern crate utoipa;
 pub mod rocket;
 
 #[cfg(feature = "rocket")]
-pub use crate::rocket::{guard_refusal_catcher, note_guard_refusal};
+pub use crate::rocket::{guard_gone_catcher, guard_refusal_catcher, note_guard_refusal};
 
 #[cfg(feature = "axum")]
 pub mod axum;
@@ -438,6 +438,9 @@ pub enum ErrorType {
     TvShareExists,
     /// The user may not watch on this home server
     TvNoAccess,
+    /// Another computer has taken this home server over. The one that signs in
+    /// with the old credential stops serving everyone.
+    TvReplaced,
 
     // ? Protected channel errors
     /// The channel's Text group is mid-resecure; the client refreshes its

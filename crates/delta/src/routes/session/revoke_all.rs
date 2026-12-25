@@ -272,6 +272,8 @@ pub(crate) mod tv_tests {
             notices: vec![],
             problem: None,
             high_port_changed_at: None,
+            replaced_at: None,
+            replaced_credentials: vec![],
         };
         assert!(harness.db.insert_tv_server(&server).await.unwrap());
 

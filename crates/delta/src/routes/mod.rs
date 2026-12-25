@@ -33,7 +33,7 @@ mod tv;
 mod users;
 mod webhooks;
 mod account;
-mod session;
+pub(crate) mod session;
 mod mfa;
 mod passkey;
 mod guest;

@@ -1,9 +1,9 @@
 use revolt_result::Result;
 
 use crate::{
-    TvCertificate, TvCertificateRequest, TvCheckInRecord, TvDevice, TvLibrary, TvNotice, TvPairing,
-    TvPairingKind, TvProbe, TvRequest, TvRequestOutcome, TvServer, TvServerState, TvSessionInfo,
-    TvShare, TvShareKey,
+    TvCertificate, TvCertificateRequest, TvCheckInRecord, TvComputerChange, TvDevice, TvLibrary,
+    TvNotice, TvPairing, TvPairingKind, TvProbe, TvReplaces, TvRequest, TvRequestOutcome, TvServer,
+    TvServerState, TvSessionInfo, TvShare, TvShareKey,
 };
 
 #[cfg(feature = "mongodb")]
@@ -24,7 +24,8 @@ const CHECK_SPACING_MS: i64 = 30_000;
 pub trait AbstractTv: Sync + Send {
     // Servers
 
-    /// Insert a server. False when its id, label or credential is taken.
+    /// Insert a server. False when its id, label or credential is taken; the
+    /// credential of a computer that was replaced stays taken.
     async fn insert_tv_server(&self, server: &TvServer) -> Result<bool>;
 
     /// NotFound when there is no such server
@@ -34,6 +35,16 @@ pub trait AbstractTv: Sync + Send {
         &self,
         credential_hash: &str,
     ) -> Result<Option<TvServer>>;
+
+    /// Whether a server has this credential now, or remembers it as the one of
+    /// an earlier computer. It cannot be used for another link then. Works on
+    /// rows that cannot be read too.
+    async fn is_tv_credential_taken(&self, credential_hash: &str) -> Result<bool>;
+
+    /// Whether this is the credential of a computer that another one has
+    /// replaced. Works on rows that cannot be read too. A server that is being
+    /// unlinked does not count: nobody serves there any more.
+    async fn is_tv_credential_replaced(&self, credential_hash: &str) -> Result<bool>;
 
     async fn fetch_tv_servers_by_owner(&self, user_id: &str) -> Result<Vec<TvServer>>;
 
@@ -70,7 +81,32 @@ pub trait AbstractTv: Sync + Send {
     /// `desired_ip` and `probe`.
     async fn unlink_tv_server(&self, id: &str) -> Result<bool>;
 
-    /// Record a check-in and return the updated row (`None`: no such server).
+    /// The same, only while the server still has this credential
+    async fn unlink_tv_server_by_credential(&self, id: &str, credential_hash: &str)
+        -> Result<bool>;
+
+    /// Put another computer in the place of the one a server has. True if
+    /// written.
+    ///
+    /// Only for a pending or active server of this owner that still has the
+    /// credential `approved_hash`. False as well when the new credential is
+    /// taken (`is_tv_credential_taken`), which is read before the write.
+    ///
+    /// The server is pending again and has confirmed nothing, whatever it
+    /// reported or was measured to be is gone, and `desired_version` rises by
+    /// one. `approved_hash` goes on the list of earlier credentials. What the
+    /// owner chose stays, and so do `applied_ip` and `dns_claimed_at`, which
+    /// are the address worker's.
+    async fn replace_tv_computer(
+        &self,
+        id: &str,
+        owner_id: &str,
+        approved_hash: &str,
+        change: &TvComputerChange,
+    ) -> Result<bool>;
+
+    /// Record a check-in and return the updated row (`None`: no such server,
+    /// or it has another credential by now).
     ///
     /// `acked_version` only rises, and never above the stored
     /// `desired_version`. An `applied_version` above it acknowledges nothing;
@@ -83,6 +119,7 @@ pub trait AbstractTv: Sync + Send {
     async fn record_tv_checkin(
         &self,
         id: &str,
+        credential_hash: &str,
         record: &TvCheckInRecord,
     ) -> Result<Option<TvServer>>;
 
@@ -114,9 +151,16 @@ pub trait AbstractTv: Sync + Send {
     /// Let go of a claim made at `claimed_at`; a later claim is left alone
     async fn release_tv_dns(&self, id: &str, claimed_at: i64) -> Result<()>;
 
-    /// True if written; false when the claim made at `claimed_at` is gone or
-    /// the server was unlinked
-    async fn set_tv_probe(&self, id: &str, claimed_at: i64, probe: &TvProbe) -> Result<bool>;
+    /// Store the result of an outside check. `checked` is the server as it was
+    /// checked. True if written; false when the claim made at `claimed_at` is
+    /// gone, the server was unlinked, or its key or credential is another one
+    /// by now.
+    async fn set_tv_probe(
+        &self,
+        checked: &TvServer,
+        claimed_at: i64,
+        probe: &TvProbe,
+    ) -> Result<bool>;
 
     /// `None` clears the address. True if written; false when the claim made
     /// at `claimed_at` is gone.
@@ -126,6 +170,7 @@ pub trait AbstractTv: Sync + Send {
     /// is newer
     async fn put_tv_notice(&self, id: &str, notice: &TvNotice) -> Result<()>;
 
+    /// Remove the notices, and `replaced_at` with them
     async fn clear_tv_notices(&self, id: &str) -> Result<()>;
 
     /// Replace the public key of a server, only while the fingerprint of the
@@ -215,6 +260,8 @@ pub trait AbstractTv: Sync + Send {
 
     async fn delete_tv_requests_for_user(&self, user_id: &str) -> Result<()>;
 
+    async fn delete_tv_requests_for_server(&self, server_id: &str) -> Result<()>;
+
     // Pairings
 
     /// Insert a pairing. False when its id or code is in use. A row that
@@ -235,14 +282,16 @@ pub trait AbstractTv: Sync + Send {
 
     /// Approve a waiting pairing for a user, given by the id of the user and
     /// of the session they approve it with, or deny it with `approved_by:
-    /// None`. The code stops working either way. `name` is stored as given.
-    /// Returns the updated row; of several decisions only one gets it.
+    /// None`. The code stops working either way. `name` is stored as given,
+    /// and so is `replaces`, but only with an approval. Returns the updated
+    /// row; of several decisions only one gets it.
     async fn decide_tv_pairing(
         &self,
         code_hash: &str,
         now: i64,
         approved_by: Option<(&str, &str)>,
         name: Option<&str>,
+        replaces: Option<&TvReplaces>,
     ) -> Result<Option<TvPairing>>;
 
     /// Take an approved pairing: the row is returned to one caller and gone
@@ -306,6 +355,11 @@ pub trait AbstractTv: Sync + Send {
         request: &TvCertificateRequest,
     ) -> Result<bool>;
 
+    /// Forget the key that waits for the owner, if there is one. A row that
+    /// waited is then as it is after the owner refuses the key: `Issued` with
+    /// a certificate, `Queued` without.
+    async fn clear_tv_waiting_key(&self, server_id: &str) -> Result<()>;
+
     /// Every certificate whose row can be read, as in `fetch_all_tv_servers`
     async fn fetch_all_tv_certificates(&self) -> Result<Vec<TvCertificate>>;
 
@@ -345,10 +399,10 @@ mod tests {
 
     use crate::{
         now_ms, Database, TvCertState, TvCertificate, TvCertificateRequest, TvCheckInRecord,
-        TvDevice, TvDeviceKind, TvHomeProblem, TvLibrary, TvLibraryKind, TvNotice, TvNoticeKind,
-        TvPairing, TvPairingKind, TvPairingState, TvProbe, TvRequest, TvRequestKind,
-        TvRequestOutcome, TvServer, TvServerState, TvSessionInfo, TvShare, TvShareKey,
-        TvShareState, TV_ORDER_SPACING_MS,
+        TvComputerChange, TvDevice, TvDeviceKind, TvHomeProblem, TvLibrary, TvLibraryKind,
+        TvNotice, TvNoticeKind, TvPairing, TvPairingKind, TvPairingState, TvProbe, TvReplaces,
+        TvRequest, TvRequestKind, TvRequestOutcome, TvServer, TvServerState, TvSessionInfo,
+        TvShare, TvShareKey, TvShareState, TV_ORDER_SPACING_MS,
     };
 
     /// Install the real indexes on MongoDB. The reference driver has its
@@ -390,6 +444,75 @@ mod tests {
             notices: vec![],
             problem: None,
             high_port_changed_at: None,
+            replaced_at: None,
+            replaced_credentials: vec![],
+        }
+    }
+
+    /// A server that was in use: every field a takeover resets is set
+    fn used_server(n: i64, state: TvServerState) -> TvServer {
+        use TvNoticeKind::*;
+        TvServer {
+            state,
+            port: Some(8443),
+            last_seen: Some(7),
+            desired_ip: Some("203.0.113.7".to_string()),
+            applied_ip: Some("203.0.113.8".to_string()),
+            probe: Some(TvProbe {
+                ip: "203.0.113.7".to_string(),
+                port: 8443,
+                ok: true,
+                checked_at: 1,
+                failures: 0,
+                next_at: 2,
+            }),
+            dns_claimed_at: Some(9),
+            notices: [PasswordChanged, NewKeyWaiting, NetworkChanged]
+                .map(|kind| TvNotice { kind, at: 4 })
+                .to_vec(),
+            problem: Some(TvHomeProblem::ApplyFailed),
+            high_port_changed_at: Some(11),
+            ..server(n, "alice")
+        }
+    }
+
+    /// A new computer with the credential and key of this name
+    fn computer(name: &str) -> TvComputerChange {
+        TvComputerChange {
+            now: 77,
+            credential_hash: format!("credential-{name}"),
+            public_key: format!("key-{name}"),
+            key_fingerprint: format!("fingerprint-{name}"),
+        }
+    }
+
+    /// The row of a server after this computer took it over
+    fn taken_over(row: TvServer, by: &TvComputerChange) -> TvServer {
+        let mut replaced_credentials = row.replaced_credentials;
+        replaced_credentials.push(row.credential_hash);
+        TvServer {
+            credential_hash: by.credential_hash.clone(),
+            public_key: by.public_key.clone(),
+            key_fingerprint: by.key_fingerprint.clone(),
+            state: TvServerState::Pending,
+            desired_version: row.desired_version + 1,
+            desired_digest: String::new(),
+            acked_version: 0,
+            port: None,
+            version: String::new(),
+            last_seen: None,
+            desired_ip: None,
+            probe: None,
+            notices: row
+                .notices
+                .into_iter()
+                .filter(|notice| notice.kind != TvNoticeKind::NewKeyWaiting)
+                .collect(),
+            problem: None,
+            high_port_changed_at: None,
+            replaced_at: Some(by.now),
+            replaced_credentials,
+            ..row
         }
     }
 
@@ -458,6 +581,7 @@ mod tests {
             name: None,
             approved_by: None,
             approved_session: None,
+            replaces: None,
             created_at: NOW,
             expires_at: NOW + 600_000,
         }
@@ -541,6 +665,8 @@ mod tests {
             }];
             second.problem = Some(TvHomeProblem::ApplyFailed);
             second.high_port_changed_at = Some(11);
+            second.replaced_at = Some(12);
+            second.replaced_credentials = strings(&["$earlier"]);
             let third = server(3, "bob");
             // Out of order: lists still come back oldest first
             for row in [&third, &second, &first] {
@@ -735,7 +861,9 @@ mod tests {
         database_test!(|db| async move {
             db.insert_tv_server(&server(1, "alice")).await.unwrap();
 
-            let row = db.record_tv_checkin("server-1", &check_in(50, 4)).await;
+            let row = db
+                .record_tv_checkin("server-1", "credential-1", &check_in(50, 4))
+                .await;
             let mut expected = server(1, "alice");
             expected.last_seen = Some(50);
             expected.version = "1.2.3".to_string();
@@ -749,7 +877,10 @@ mod tests {
                 problem: Some(TvHomeProblem::MediaServerDown),
                 ..check_in(55, 4)
             };
-            let row = db.record_tv_checkin("server-1", &record).await.unwrap();
+            let row = db
+                .record_tv_checkin("server-1", "credential-1", &record)
+                .await
+                .unwrap();
             let problem = row.and_then(|row| row.problem);
             assert_eq!(problem, Some(TvHomeProblem::MediaServerDown));
 
@@ -761,15 +892,318 @@ mod tests {
                 port: None,
                 ..check_in(60, 4)
             };
-            let row = db.record_tv_checkin("server-1", &record).await;
+            let row = db
+                .record_tv_checkin("server-1", "credential-1", &record)
+                .await;
             expected.last_seen = Some(60);
             expected.version = "$label".to_string();
             expected.port = None;
             assert_eq!(row.unwrap(), Some(expected.clone()));
             assert_eq!(db.fetch_tv_server("server-1").await.unwrap(), expected);
 
-            let row = db.record_tv_checkin("server-9", &check_in(60, 4)).await;
-            assert_eq!(row.unwrap(), None);
+            // No such server, and the credential of another computer
+            for (id, credential) in [
+                ("server-9", "credential-9"),
+                ("server-9", "credential-1"),
+                ("server-1", "credential-9"),
+            ] {
+                let row = db.record_tv_checkin(id, credential, &check_in(70, 5)).await;
+                assert_eq!(row.unwrap(), None, "{id} {credential}");
+            }
+            assert_eq!(db.fetch_tv_server("server-1").await.unwrap(), expected);
+        });
+    }
+
+    /// A check says something about the computer it was made with only
+    #[tokio::test]
+    async fn a_check_counts_for_the_computer_that_was_checked() {
+        database_test!(|db| async move {
+            let row = server(1, "alice");
+            db.insert_tv_server(&row).await.unwrap();
+            assert!(db.claim_tv_dns("server-1", 5, 0).await.unwrap());
+            let probe = used_server(1, TvServerState::Active).probe.unwrap();
+
+            // A copied disk has the same key and another credential
+            let mut other_key = row.clone();
+            other_key.key_fingerprint = "fingerprint-9".to_string();
+            let mut other_credential = row.clone();
+            other_credential.credential_hash = "credential-9".to_string();
+            for checked in [&other_key, &other_credential, &server(9, "alice")] {
+                assert!(!db.set_tv_probe(checked, 5, &probe).await.unwrap());
+            }
+            let stored = db.fetch_tv_server("server-1").await.unwrap();
+            assert_eq!(stored.probe, None);
+
+            assert!(db.set_tv_probe(&row, 5, &probe).await.unwrap());
+            let stored = db.fetch_tv_server("server-1").await.unwrap();
+            assert!(stored.probe == Some(probe));
+        });
+    }
+
+    #[tokio::test]
+    async fn a_new_computer_takes_a_server_over() {
+        database_test!(|db| async move {
+            install_indexes(&db).await;
+            for (n, state) in [(1, TvServerState::Pending), (2, TvServerState::Active)] {
+                let mut row = used_server(n, state);
+                row.replaced_credentials = vec![format!("earlier-{n}")];
+                db.insert_tv_server(&row).await.unwrap();
+                let share = invite(&row.id, "bob", "grant");
+                db.invite_tv_share(&share).await.unwrap();
+
+                // Text that would mean something in an expression stays text
+                let new = TvComputerChange {
+                    public_key: "$owner_id".to_string(),
+                    ..computer(&format!("new-{n}"))
+                };
+                assert!(db
+                    .replace_tv_computer(&row.id, "alice", &row.credential_hash, &new)
+                    .await
+                    .unwrap());
+
+                let expected = taken_over(row.clone(), &new);
+                let stored = db.fetch_tv_server(&row.id).await.unwrap();
+                assert_eq!(stored, expected);
+                // `Debug` does not show these
+                assert!(stored.credential_hash == format!("credential-new-{n}"));
+                assert!(
+                    stored.replaced_credentials
+                        == [format!("earlier-{n}"), format!("credential-{n}")]
+                );
+                let shares = db.fetch_tv_shares_by_server(&row.id).await.unwrap();
+                assert_eq!(shares, [share]);
+
+                // The credentials changed places
+                let found = db.fetch_tv_server_by_credential(&row.credential_hash).await;
+                assert_eq!(found.unwrap(), None);
+                let found = db.fetch_tv_server_by_credential(&new.credential_hash).await;
+                assert_eq!(found.unwrap(), Some(expected));
+            }
+        });
+    }
+
+    #[tokio::test]
+    async fn a_takeover_needs_what_was_approved() {
+        database_test!(|db| async move {
+            use TvServerState::*;
+            let own = used_server(1, Active);
+            db.insert_tv_server(&own).await.unwrap();
+            for (id, owner, approved) in [
+                ("server-9", "alice", "credential-1"),
+                ("server-1", "mallory", "credential-1"),
+                ("server-1", "alice", "credential-9"),
+            ] {
+                let taken = db
+                    .replace_tv_computer(id, owner, approved, &computer("new"))
+                    .await;
+                assert!(!taken.unwrap(), "{id} {owner} {approved}");
+            }
+            assert_eq!(db.fetch_tv_server("server-1").await.unwrap(), own);
+
+            for (n, state) in [(2, Suspended), (3, Deleting)] {
+                let row = used_server(n, state);
+                db.insert_tv_server(&row).await.unwrap();
+                let taken = db
+                    .replace_tv_computer(&row.id, "alice", &row.credential_hash, &computer("new"))
+                    .await;
+                assert!(!taken.unwrap(), "{state:?}");
+                assert_eq!(db.fetch_tv_server(&row.id).await.unwrap(), row);
+            }
+        });
+    }
+
+    #[tokio::test]
+    async fn one_approval_replaces_one_computer() {
+        database_test!(|db| async move {
+            db.insert_tv_server(&server(1, "alice")).await.unwrap();
+            let new: Vec<_> = (0..8).map(|n| computer(&format!("new-{n}"))).collect();
+            let takeovers = join_all(
+                new.iter()
+                    .map(|new| db.replace_tv_computer("server-1", "alice", "credential-1", new)),
+            )
+            .await;
+            let won: Vec<_> = takeovers
+                .into_iter()
+                .zip(&new)
+                .filter_map(|(taken, new)| taken.unwrap().then_some(new))
+                .collect();
+            assert_eq!(won.len(), 1);
+
+            // The computer that was replaced has nothing left to come back with
+            let old = computer("1");
+            for approved in ["credential-1", &won[0].credential_hash] {
+                let back = db
+                    .replace_tv_computer("server-1", "alice", approved, &old)
+                    .await;
+                assert!(!back.unwrap(), "{approved}");
+            }
+            let expected = taken_over(server(1, "alice"), won[0]);
+            let stored = db.fetch_tv_server("server-1").await.unwrap();
+            assert_eq!(stored, expected);
+            assert!(stored == expected);
+        });
+    }
+
+    /// One that a server has, and one that a server only remembers
+    #[tokio::test]
+    async fn a_taken_credential_is_not_used_again() {
+        database_test!(|db| async move {
+            install_indexes(&db).await;
+            let mut own = server(1, "alice");
+            own.replaced_credentials = strings(&["credential-own-old"]);
+            let mut other = server(2, "bob");
+            other.replaced_credentials = strings(&["credential-other-old", "credential-x"]);
+            let mut leaving = server(3, "bob");
+            leaving.state = TvServerState::Deleting;
+            leaving.replaced_credentials = strings(&["credential-leaving-old"]);
+            for row in [&own, &other, &leaving] {
+                db.insert_tv_server(row).await.unwrap();
+            }
+
+            for name in ["1", "own-old", "2", "other-old", "3", "leaving-old"] {
+                let new = computer(name);
+                assert!(db
+                    .is_tv_credential_taken(&new.credential_hash)
+                    .await
+                    .unwrap());
+                let taken = db
+                    .replace_tv_computer("server-1", "alice", "credential-1", &new)
+                    .await;
+                assert!(!taken.unwrap(), "{name}");
+                let link = TvServer {
+                    credential_hash: new.credential_hash,
+                    ..server(4, "alice")
+                };
+                assert!(!db.insert_tv_server(&link).await.unwrap(), "{name}");
+            }
+            let rows = db.fetch_all_tv_servers().await.unwrap();
+            assert!(rows == [own, other, leaving]);
+            assert!(!db.is_tv_credential_taken("credential-new").await.unwrap());
+
+            // Several servers at once: one gets it, and for the others that
+            // is an answer, not an error
+            for n in 10..18 {
+                db.insert_tv_server(&server(n, "alice")).await.unwrap();
+            }
+            let new = computer("new");
+            let ids: Vec<_> = (10..18)
+                .map(|n| (format!("server-{n}"), format!("credential-{n}")))
+                .collect();
+            let takeovers = join_all(
+                ids.iter()
+                    .map(|(id, approved)| db.replace_tv_computer(id, "alice", approved, &new)),
+            )
+            .await;
+            let won = takeovers.iter().filter(|taken| *taken.as_ref().unwrap());
+            assert_eq!(won.count(), 1);
+        });
+    }
+
+    #[tokio::test]
+    async fn the_last_twenty_credentials_are_remembered() {
+        database_test!(|db| async move {
+            db.insert_tv_server(&server(1, "alice")).await.unwrap();
+            let mut old = vec!["credential-1".to_string()];
+            for n in 0..20 {
+                let new = computer(&format!("new-{n}"));
+                assert!(db
+                    .replace_tv_computer("server-1", "alice", old.last().unwrap(), &new)
+                    .await
+                    .unwrap());
+                old.push(new.credential_hash);
+            }
+            // The last one is in use
+            let row = db.fetch_tv_server("server-1").await.unwrap();
+            assert!(row.replaced_credentials == old[..20]);
+            assert!(db.is_tv_credential_replaced("credential-1").await.unwrap());
+
+            let last = computer("last");
+            assert!(db
+                .replace_tv_computer("server-1", "alice", &old[20], &last)
+                .await
+                .unwrap());
+            let row = db.fetch_tv_server("server-1").await.unwrap();
+            assert!(row.replaced_credentials == old[1..]);
+            assert!(!db.is_tv_credential_replaced("credential-1").await.unwrap());
+            for hash in &old[1..] {
+                assert!(db.is_tv_credential_replaced(hash).await.unwrap());
+            }
+        });
+    }
+
+    #[tokio::test]
+    async fn a_replaced_credential_is_known_while_its_server_is_linked() {
+        database_test!(|db| async move {
+            use TvServerState::*;
+            db.insert_tv_server(&server(1, "alice")).await.unwrap();
+            for hash in ["credential-1", "credential-9", ""] {
+                assert!(!db.is_tv_credential_replaced(hash).await.unwrap(), "{hash}");
+            }
+            assert!(db
+                .replace_tv_computer("server-1", "alice", "credential-1", &computer("new"))
+                .await
+                .unwrap());
+            for (hash, replaced) in [("credential-1", true), ("credential-new", false)] {
+                let known = db.is_tv_credential_replaced(hash).await.unwrap();
+                assert_eq!(known, replaced, "{hash}");
+            }
+
+            // Pending until here
+            for (from, to) in [(Pending, Active), (Active, Suspended)] {
+                let row = db.set_tv_server_state("server-1", &[from], to).await;
+                assert!(row.unwrap().is_some());
+                assert!(
+                    db.is_tv_credential_replaced("credential-1").await.unwrap(),
+                    "{to:?}"
+                );
+            }
+            assert!(db.unlink_tv_server("server-1").await.unwrap());
+            assert!(!db.is_tv_credential_replaced("credential-1").await.unwrap());
+            // It stays out of use until the row is gone
+            assert!(db.is_tv_credential_taken("credential-1").await.unwrap());
+            db.delete_tv_server("server-1").await.unwrap();
+            assert!(!db.is_tv_credential_taken("credential-1").await.unwrap());
+        });
+    }
+
+    #[tokio::test]
+    async fn a_computer_unlinks_only_what_it_still_serves() {
+        database_test!(|db| async move {
+            for n in [1, 2] {
+                let row = used_server(n, TvServerState::Active);
+                db.insert_tv_server(&row).await.unwrap();
+            }
+            for (id, credential) in [
+                ("server-1", "credential-2"),
+                ("server-9", "credential-1"),
+                ("server-1", "credential-9"),
+            ] {
+                let unlinked = db.unlink_tv_server_by_credential(id, credential).await;
+                assert!(!unlinked.unwrap(), "{id} {credential}");
+            }
+            let rows = db.fetch_all_tv_servers().await.unwrap();
+            assert_eq!(rows, [1, 2].map(|n| used_server(n, TvServerState::Active)));
+
+            // The same as the other way to unlink
+            for unlinked in [true, false] {
+                let done = db
+                    .unlink_tv_server_by_credential("server-1", "credential-1")
+                    .await;
+                assert_eq!(done.unwrap(), unlinked);
+            }
+            assert!(db.unlink_tv_server("server-2").await.unwrap());
+            for n in [1, 2] {
+                let row = db.fetch_tv_server(&format!("server-{n}")).await.unwrap();
+                let expected = TvServer {
+                    state: TvServerState::Deleting,
+                    desired_version: 6,
+                    desired_digest: String::new(),
+                    desired_ip: None,
+                    probe: None,
+                    ..used_server(n, TvServerState::Active)
+                };
+                assert_eq!(row, expected);
+            }
         });
     }
 
@@ -795,7 +1229,9 @@ mod tests {
                 (54, Some("203.0.113.8"), "203.0.113.8", vec![changed(53)]),
                 (55, Some("203.0.113.9"), "203.0.113.9", vec![changed(55)]),
             ] {
-                let row = db.record_tv_checkin("server-1", &from(now, 4, ip)).await;
+                let row = db
+                    .record_tv_checkin("server-1", "credential-1", &from(now, 4, ip))
+                    .await;
                 let row = row.unwrap().unwrap();
                 assert_eq!(row.desired_ip.as_deref(), Some(stored));
                 assert_eq!(row.notices, notices);
@@ -808,7 +1244,9 @@ mod tests {
             assert!(expected.desired_version > read.desired_version);
             for now in [60, 61] {
                 let record = from(now, expected.desired_version, Some("203.0.113.10"));
-                let row = db.record_tv_checkin("server-1", &record).await;
+                let row = db
+                    .record_tv_checkin("server-1", "credential-1", &record)
+                    .await;
                 expected.last_seen = Some(now);
                 expected.acked_version = expected.desired_version;
                 assert_eq!(row.unwrap(), Some(expected.clone()));
@@ -826,7 +1264,7 @@ mod tests {
             // Desired 5, acknowledged 2
             for (applied, acked) in [(1, 2), (3, 3), (-4, 3), (5, 5), (4, 5)] {
                 let row = db
-                    .record_tv_checkin("server-1", &check_in(50, applied))
+                    .record_tv_checkin("server-1", "credential-1", &check_in(50, applied))
                     .await
                     .unwrap()
                     .unwrap();
@@ -845,7 +1283,7 @@ mod tests {
             join_all(
                 records
                     .iter()
-                    .map(|record| db.record_tv_checkin("server-2", record)),
+                    .map(|record| db.record_tv_checkin("server-2", "credential-2", record)),
             )
             .await;
             let row = db.fetch_tv_server("server-2").await.unwrap();
@@ -863,7 +1301,7 @@ mod tests {
                 let db = db.clone();
                 async move {
                     let row = db
-                        .record_tv_checkin("server-1", &check_in(50, applied))
+                        .record_tv_checkin("server-1", "credential-1", &check_in(50, applied))
                         .await
                         .unwrap()
                         .unwrap();
@@ -884,7 +1322,8 @@ mod tests {
             // The same report several times at once moves the version once
             db.insert_tv_server(&server(2, "alice")).await.unwrap();
             let record = check_in(50, 9);
-            join_all((0..8).map(|_| db.record_tv_checkin("server-2", &record))).await;
+            join_all((0..8).map(|_| db.record_tv_checkin("server-2", "credential-2", &record)))
+                .await;
             let row = db.fetch_tv_server("server-2").await.unwrap();
             assert_eq!(row.desired_version, 10);
         });
@@ -899,7 +1338,10 @@ mod tests {
             };
             db.insert_tv_server(&server(1, "alice")).await.unwrap();
             // Not checked yet: there is nothing to bring forward
-            let row = db.record_tv_checkin("server-1", &ask(true)).await.unwrap();
+            let row = db
+                .record_tv_checkin("server-1", "credential-1", &ask(true))
+                .await
+                .unwrap();
             assert_eq!(row.unwrap().probe, None);
 
             let mut probe = TvProbe {
@@ -911,11 +1353,14 @@ mod tests {
                 next_at: 3_601_000,
             };
             assert!(db.claim_tv_dns("server-1", 5, 0).await.unwrap());
-            assert!(db.set_tv_probe("server-1", 5, &probe).await.unwrap());
+            assert!(db
+                .set_tv_probe(&server(1, "alice"), 5, &probe)
+                .await
+                .unwrap());
             for (check_now, next_at) in [(false, 3_601_000), (true, 31_000), (true, 31_000)] {
                 probe.next_at = next_at;
                 let row = db
-                    .record_tv_checkin("server-1", &ask(check_now))
+                    .record_tv_checkin("server-1", "credential-1", &ask(check_now))
                     .await
                     .unwrap();
                 assert!(row.unwrap().probe == Some(probe.clone()), "{next_at}");
@@ -925,8 +1370,14 @@ mod tests {
 
             // Due sooner already: it stays
             probe.next_at = 20_000;
-            assert!(db.set_tv_probe("server-1", 5, &probe).await.unwrap());
-            let row = db.record_tv_checkin("server-1", &ask(true)).await.unwrap();
+            assert!(db
+                .set_tv_probe(&server(1, "alice"), 5, &probe)
+                .await
+                .unwrap());
+            let row = db
+                .record_tv_checkin("server-1", "credential-1", &ask(true))
+                .await
+                .unwrap();
             assert!(row.unwrap().probe == Some(probe));
         });
     }
@@ -1027,14 +1478,20 @@ mod tests {
                 next_at: 400,
             };
             db.release_tv_dns("server-1", held).await.unwrap();
-            assert!(!db.set_tv_probe("server-1", held, &probe).await.unwrap());
+            assert!(!db
+                .set_tv_probe(&server(1, "alice"), held, &probe)
+                .await
+                .unwrap());
             let ip = Some("203.0.113.7");
             assert!(!db.set_tv_applied_ip("server-1", held, ip).await.unwrap());
             let mut expected = server(1, "alice");
             expected.dns_claimed_at = Some(300);
             assert_eq!(db.fetch_tv_server("server-1").await.unwrap(), expected);
 
-            assert!(db.set_tv_probe("server-1", 300, &probe).await.unwrap());
+            assert!(db
+                .set_tv_probe(&server(1, "alice"), 300, &probe)
+                .await
+                .unwrap());
             assert!(db.set_tv_applied_ip("server-1", 300, ip).await.unwrap());
             expected.probe = Some(probe);
             expected.applied_ip = Some("203.0.113.7".to_string());
@@ -1065,11 +1522,17 @@ mod tests {
                 failures: 0,
                 next_at: 200,
             };
-            assert!(db.set_tv_probe("server-1", 100, &probe).await.unwrap());
+            assert!(db
+                .set_tv_probe(&server(1, "alice"), 100, &probe)
+                .await
+                .unwrap());
 
             // The claim is still held, and its address still has to go
             assert!(db.unlink_tv_server("server-1").await.unwrap());
-            assert!(!db.set_tv_probe("server-1", 100, &probe).await.unwrap());
+            assert!(!db
+                .set_tv_probe(&server(1, "alice"), 100, &probe)
+                .await
+                .unwrap());
             let row = db.fetch_tv_server("server-1").await.unwrap();
             assert_eq!((row.probe, row.dns_claimed_at), (None, Some(100)));
             assert!(db.set_tv_applied_ip("server-1", 100, None).await.unwrap());
@@ -1119,6 +1582,17 @@ mod tests {
                 db.fetch_tv_server("server-1").await.unwrap(),
                 server(1, "alice")
             );
+
+            // That another computer took over is a notice too. The list of
+            // earlier credentials is not.
+            assert!(db
+                .replace_tv_computer("server-1", "alice", "credential-1", &computer("new"))
+                .await
+                .unwrap());
+            db.clear_tv_notices("server-1").await.unwrap();
+            let mut expected = taken_over(server(1, "alice"), &computer("new"));
+            expected.replaced_at = None;
+            assert!(db.fetch_tv_server("server-1").await.unwrap() == expected);
         });
     }
 
@@ -1643,6 +2117,26 @@ mod tests {
         });
     }
 
+    #[tokio::test]
+    async fn requests_are_deleted_by_server() {
+        database_test!(|db| async move {
+            for (n, server) in [(1, "server-1"), (2, "server-1"), (3, "server-2")] {
+                let row = request(&format!("request-{n}"), server, "bob", "device-1");
+                db.insert_tv_request(&row).await.unwrap();
+            }
+            db.delete_tv_requests_for_server("server-1").await.unwrap();
+            db.delete_tv_requests_for_server("server-9").await.unwrap();
+            for (id, kept) in [
+                ("request-1", false),
+                ("request-2", false),
+                ("request-3", true),
+            ] {
+                let row = db.fetch_tv_request(id).await.unwrap();
+                assert_eq!(row.is_some(), kept, "{id}");
+            }
+        });
+    }
+
     // Pairings
 
     #[tokio::test]
@@ -1694,7 +2188,7 @@ mod tests {
             db.insert_tv_pairing(&pairing(3, TvPairingKind::Server))
                 .await
                 .unwrap();
-            db.decide_tv_pairing("code-2", NOW, Some(("alice", "session")), None)
+            db.decide_tv_pairing("code-2", NOW, Some(("alice", "session")), None, None)
                 .await
                 .unwrap();
 
@@ -1711,7 +2205,7 @@ mod tests {
             }
 
             let row = db
-                .decide_tv_pairing("code-1", end, Some(("alice", "session")), None)
+                .decide_tv_pairing("code-1", end, Some(("alice", "session")), None, None)
                 .await;
             assert_eq!(row.unwrap(), None);
             let row = db.claim_tv_pairing("pairing-2", "poll-2", end).await;
@@ -1727,7 +2221,13 @@ mod tests {
             let mut approved = pairing(1, TvPairingKind::Server);
             db.insert_tv_pairing(&approved).await.unwrap();
             let row = db
-                .decide_tv_pairing("code-1", NOW, Some(("alice", "$session")), Some("$home"))
+                .decide_tv_pairing(
+                    "code-1",
+                    NOW,
+                    Some(("alice", "$session")),
+                    Some("$home"),
+                    None,
+                )
                 .await;
             approved.state = TvPairingState::Approved;
             approved.approved_by = Some("alice".to_string());
@@ -1743,7 +2243,7 @@ mod tests {
                 let row = db.fetch_tv_pairing_by_code(code, NOW).await.unwrap();
                 assert_eq!(row, None);
                 let mallory = Some(("mallory", "session"));
-                let row = db.decide_tv_pairing(code, NOW, mallory, None).await;
+                let row = db.decide_tv_pairing(code, NOW, mallory, None, None).await;
                 assert_eq!(row.unwrap(), None);
             }
 
@@ -1752,7 +2252,7 @@ mod tests {
             denied.approved_by = Some("alice".to_string());
             denied.approved_session = Some("session".to_string());
             db.insert_tv_pairing(&denied).await.unwrap();
-            let row = db.decide_tv_pairing("code-2", NOW, None, None).await;
+            let row = db.decide_tv_pairing("code-2", NOW, None, None, None).await;
             denied.state = TvPairingState::Denied;
             denied.name = None;
             denied.approved_by = None;
@@ -1766,13 +2266,53 @@ mod tests {
             let users: Vec<_> = (0..8).map(|n| format!("user-{n}")).collect();
             let rows = join_all(users.iter().enumerate().map(|(n, user)| {
                 let user = (n % 2 == 0).then_some((user.as_str(), user.as_str()));
-                db.decide_tv_pairing("code-3", NOW, user, None)
+                db.decide_tv_pairing("code-3", NOW, user, None, None)
             }))
             .await;
             let won: Vec<_> = rows.into_iter().filter_map(|row| row.unwrap()).collect();
             assert_eq!(won.len(), 1);
             let stored = db.fetch_tv_pairing("pairing-3", NOW).await.unwrap();
             assert_eq!(stored.as_ref(), won.first());
+        });
+    }
+
+    #[tokio::test]
+    async fn an_approval_keeps_what_it_replaces() {
+        database_test!(|db| async move {
+            let replaces = TvReplaces {
+                server_id: "server-1".to_string(),
+                credential_hash: "$name".to_string(),
+            };
+            for n in 1..=3 {
+                // Whatever was there does not count
+                let row = TvPairing {
+                    replaces: Some(TvReplaces {
+                        server_id: "server-9".to_string(),
+                        credential_hash: "another".to_string(),
+                    }),
+                    ..pairing(n, TvPairingKind::Server)
+                };
+                assert!(db.insert_tv_pairing(&row).await.unwrap());
+            }
+
+            let alice = Some(("alice", "session"));
+            for (code, approved_by, asked, kept) in [
+                ("code-1", alice, Some(&replaces), Some(&replaces)),
+                ("code-2", alice, None, None),
+                // Denied
+                ("code-3", None, Some(&replaces), None),
+            ] {
+                let row = db
+                    .decide_tv_pairing(code, NOW, approved_by, None, asked)
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert!(row.replaces.as_ref() == kept, "{code}");
+                let stored = db.fetch_tv_pairing(&row.id, NOW).await.unwrap();
+                assert!(stored == Some(row), "{code}");
+            }
+            let claimed = db.claim_tv_pairing("pairing-1", "poll-1", NOW).await;
+            assert!(claimed.unwrap().unwrap().replaces == Some(replaces));
         });
     }
 
@@ -1784,10 +2324,10 @@ mod tests {
                     .await
                     .unwrap();
             }
-            db.decide_tv_pairing("code-2", NOW, None, None)
+            db.decide_tv_pairing("code-2", NOW, None, None, None)
                 .await
                 .unwrap();
-            db.decide_tv_pairing("code-3", NOW, Some(("alice", "session")), None)
+            db.decide_tv_pairing("code-3", NOW, Some(("alice", "session")), None, None)
                 .await
                 .unwrap();
 
@@ -1821,7 +2361,7 @@ mod tests {
                     .unwrap();
             }
             for (code, user) in [("code-1", "alice"), ("code-2", "bob")] {
-                db.decide_tv_pairing(code, NOW, Some((user, "session")), None)
+                db.decide_tv_pairing(code, NOW, Some((user, "session")), None, None)
                     .await
                     .unwrap();
             }
@@ -2159,6 +2699,48 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_waiting_key_can_be_forgotten() {
+        database_test!(|db| async move {
+            use TvCertState::*;
+            for (n, row, state, left) in [
+                (1, issued(certificate(1)), WaitingOwner, Issued),
+                (2, certificate(2), WaitingOwner, Queued),
+                // Not waiting: the state is left alone
+                (3, certificate(3), Failed, Failed),
+                (4, issued(certificate(4)), Issued, Issued),
+            ] {
+                let waiting = TvCertificate {
+                    state,
+                    pending_csr: Some("new csr".to_string()),
+                    pending_key: Some("new key".to_string()),
+                    pending_fingerprint: Some("new print".to_string()),
+                    claimed_at: Some(100),
+                    attempts: 3,
+                    next_attempt_at: 2_000,
+                    ..row
+                };
+                db.insert_tv_certificate(&waiting).await.unwrap();
+
+                // Twice: the second time finds nothing
+                for _ in 0..2 {
+                    db.clear_tv_waiting_key(&waiting.id).await.unwrap();
+                    let expected = TvCertificate {
+                        state: left,
+                        pending_csr: None,
+                        pending_key: None,
+                        pending_fingerprint: None,
+                        ..waiting.clone()
+                    };
+                    let stored = db.fetch_tv_certificate(&waiting.id).await.unwrap();
+                    assert!(stored == Some(expected), "{n}");
+                }
+            }
+            db.clear_tv_waiting_key("server-9").await.unwrap();
+            assert_eq!(db.fetch_all_tv_certificates().await.unwrap().len(), 4);
+        });
+    }
+
+    #[tokio::test]
     async fn a_certificate_for_a_replaced_key_is_counted_and_dropped() {
         database_test!(|db| async move {
             let old = issued(certificate(1));
@@ -2322,6 +2904,17 @@ mod tests {
             assert_eq!(state("tv_shares", share.into()).await, "removed");
             assert!(!db.end_tv_share("server-1", "carol").await.unwrap());
 
+            // The server that cannot be read still answers for its computers
+            assert!(db
+                .replace_tv_computer("server-1", "alice", "credential-1", &computer("new"))
+                .await
+                .unwrap());
+            assert!(db.fetch_tv_server("server-1").await.is_err());
+            assert!(db.is_tv_credential_replaced("credential-1").await.unwrap());
+            for hash in ["credential-1", "credential-new"] {
+                assert!(db.is_tv_credential_taken(hash).await.unwrap(), "{hash}");
+            }
+
             assert!(db.unlink_tv_server("server-1").await.unwrap());
             assert_eq!(state("tv_servers", "server-1".into()).await, "deleting");
             assert!(!db.unlink_tv_server("server-1").await.unwrap());
@@ -2340,6 +2933,55 @@ mod tests {
             assert_eq!(ids, ["server-2"]);
             let keys = db.fetch_tv_share_keys_by_user("bob").await.unwrap();
             assert_eq!(keys.len(), 1);
+        });
+    }
+
+    /// Rows stored before there were takeovers have none of the fields
+    #[test]
+    fn rows_without_the_takeover_fields_are_read() {
+        use serde_json::json;
+
+        let mut row = json!(server(1, "alice"));
+        assert!(row.as_object().unwrap().get("replaced_at").is_none());
+        let list = row.as_object_mut().unwrap().remove("replaced_credentials");
+        assert_eq!(list, Some(json!([])));
+        let read: TvServer = serde_json::from_value(row).unwrap();
+        assert!(read == server(1, "alice"));
+
+        let row = json!(pairing(1, TvPairingKind::Tv));
+        assert!(row.as_object().unwrap().get("replaces").is_none());
+        let read: TvPairing = serde_json::from_value(row).unwrap();
+        assert!(read == pairing(1, TvPairingKind::Tv));
+    }
+
+    /// The same as MongoDB has them, and what becomes of such a server
+    #[cfg(feature = "mongodb")]
+    #[tokio::test]
+    async fn a_row_without_the_takeover_fields_can_be_taken_over() {
+        database_test!(|db| async move {
+            let Database::MongoDb(mongo) = &db else {
+                return;
+            };
+            let row = used_server(1, TvServerState::Active);
+            db.insert_tv_server(&row).await.unwrap();
+            let result = mongo
+                .col::<bson::Document>("tv_servers")
+                .update_one(
+                    doc! { "_id": "server-1" },
+                    doc! { "$unset": { "replaced_credentials": "" } },
+                )
+                .await
+                .unwrap();
+            assert_eq!(result.modified_count, 1);
+            assert!(db.fetch_tv_server("server-1").await.unwrap() == row);
+            assert!(!db.is_tv_credential_replaced("credential-1").await.unwrap());
+
+            let new = computer("new");
+            assert!(db
+                .replace_tv_computer("server-1", "alice", "credential-1", &new)
+                .await
+                .unwrap());
+            assert!(db.fetch_tv_server("server-1").await.unwrap() == taken_over(row, &new));
         });
     }
 
@@ -2400,6 +3042,7 @@ mod tests {
                     desired_ip: Some(marker()),
                     applied_ip: Some(marker()),
                     probe: Some(probe),
+                    replaced_credentials: vec![marker()],
                     ..server(1, "alice")
                 }
             ),
@@ -2426,6 +3069,20 @@ mod tests {
                     poll_secret_hash: marker(),
                     ip_hash: marker(),
                     ..pairing(1, TvPairingKind::Tv)
+                }
+            ),
+            format!(
+                "{:?}",
+                TvReplaces {
+                    server_id: "server-1".to_string(),
+                    credential_hash: marker(),
+                }
+            ),
+            format!(
+                "{:?}",
+                TvComputerChange {
+                    credential_hash: marker(),
+                    ..computer("new")
                 }
             ),
             format!("{:?}", device(1, "alice", Some(MARKER), None)),
@@ -2483,7 +3140,7 @@ mod tests {
 
             let row = pairing(1, TvPairingKind::Tv);
             db.insert_tv_pairing(&row).await.unwrap();
-            db.decide_tv_pairing("code-1", NOW, None, None)
+            db.decide_tv_pairing("code-1", NOW, None, None, None)
                 .await
                 .unwrap();
             let stored = raw("tv_pairings").await;
@@ -2491,6 +3148,7 @@ mod tests {
             assert_eq!(ttl_at.timestamp_millis(), row.expires_at);
             assert!(!stored.contains_key("approved_by"));
             assert!(!stored.contains_key("approved_session"));
+            assert!(!stored.contains_key("replaces"));
 
             db.insert_tv_device(&device(1, "alice", Some("credential-1"), None))
                 .await
@@ -2503,7 +3161,7 @@ mod tests {
             db.set_tv_applied_ip("server-1", 5, Some("203.0.113.7"))
                 .await
                 .unwrap();
-            db.record_tv_checkin("server-1", &check_in(5, 1))
+            db.record_tv_checkin("server-1", "credential-1", &check_in(5, 1))
                 .await
                 .unwrap();
             let record = TvCheckInRecord {
@@ -2511,11 +3169,20 @@ mod tests {
                 check_now: true,
                 ..check_in(6, 1)
             };
-            db.record_tv_checkin("server-1", &record).await.unwrap();
+            db.record_tv_checkin("server-1", "credential-1", &record)
+                .await
+                .unwrap();
             db.set_tv_applied_ip("server-1", 5, None).await.unwrap();
             db.release_tv_dns("server-1", 5).await.unwrap();
             let stored = raw("tv_servers").await;
-            for field in ["applied_ip", "port", "dns_claimed_at", "problem", "probe"] {
+            for field in [
+                "applied_ip",
+                "port",
+                "dns_claimed_at",
+                "problem",
+                "probe",
+                "replaced_at",
+            ] {
                 assert!(!stored.contains_key(field), "{field}");
             }
         });

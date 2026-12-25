@@ -182,6 +182,8 @@ pub fn server(id: &str, owner: &str) -> TvServer {
         notices: vec![],
         problem: None,
         high_port_changed_at: None,
+        replaced_at: None,
+        replaced_credentials: vec![],
     }
 }
 

@@ -5,10 +5,10 @@ use revolt_result::Result;
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 
 use crate::{
-    now_ms, MongoDb, TvCertState, TvCertificate, TvCertificateRequest, TvCheckInRecord, TvDevice,
-    TvLibrary, TvNotice, TvNoticeKind, TvPairing, TvPairingKind, TvPairingState, TvProbe,
-    TvRequest, TvRequestOutcome, TvServer, TvServerState, TvSessionInfo, TvShare, TvShareKey,
-    TvShareState, TV_ORDER_SPACING_MS,
+    now_ms, MongoDb, TvCertState, TvCertificate, TvCertificateRequest, TvCheckInRecord,
+    TvComputerChange, TvDevice, TvLibrary, TvNotice, TvNoticeKind, TvPairing, TvPairingKind,
+    TvPairingState, TvProbe, TvReplaces, TvRequest, TvRequestOutcome, TvServer, TvServerState,
+    TvSessionInfo, TvShare, TvShareKey, TvShareState, TV_ORDER_SPACING_MS, TV_REPLACED_KEPT,
 };
 
 use super::{AbstractTv, CHECK_SPACING_MS};
@@ -90,6 +90,23 @@ fn with_notice(notice: &TvNotice) -> Result<Document> {
 
 fn share_id(server_id: &str, user_id: &str) -> Document {
     doc! { "server": server_id, "user": user_id }
+}
+
+/// Unlink the server that matches, if it is not unlinked yet
+async fn unlink_row(db: &MongoDb, mut filter: Document) -> Result<bool> {
+    let deleting = stored(&TvServerState::Deleting)?;
+    filter.insert("state", doc! { "$ne": deleting.clone() });
+    update_row(
+        db,
+        SERVERS,
+        filter,
+        doc! {
+            "$set": { "state": deleting, "desired_digest": "" },
+            "$inc": { "desired_version": 1_i64 },
+            "$unset": { "desired_ip": "", "probe": "" },
+        },
+    )
+    .await
 }
 
 /// Nobody holds the claim in `field`, or it is stale
@@ -225,6 +242,10 @@ async fn delete_rows(db: &MongoDb, col: &'static str, filter: Document) -> Resul
 #[async_trait]
 impl AbstractTv for MongoDb {
     async fn insert_tv_server(&self, server: &TvServer) -> Result<bool> {
+        // The index only knows the credentials in use
+        if self.is_tv_credential_taken(&server.credential_hash).await? {
+            return Ok(false);
+        }
         insert_row(self, SERVERS, document(server)?).await
     }
 
@@ -239,6 +260,26 @@ impl AbstractTv for MongoDb {
         credential_hash: &str,
     ) -> Result<Option<TvServer>> {
         find_row(self, SERVERS, doc! { "credential_hash": credential_hash }).await
+    }
+
+    /// One read: a credential moves from one field to the other in one write,
+    /// so this finds it in either
+    async fn is_tv_credential_taken(&self, credential_hash: &str) -> Result<bool> {
+        let known = doc! { "$or": [
+            { "credential_hash": credential_hash },
+            { "replaced_credentials": credential_hash },
+        ] };
+        count_rows(self, SERVERS, known).await.map(|rows| rows > 0)
+    }
+
+    async fn is_tv_credential_replaced(&self, credential_hash: &str) -> Result<bool> {
+        let replaced = doc! {
+            "replaced_credentials": credential_hash,
+            "state": { "$ne": stored(&TvServerState::Deleting)? },
+        };
+        count_rows(self, SERVERS, replaced)
+            .await
+            .map(|rows| rows > 0)
     }
 
     async fn fetch_tv_servers_by_owner(&self, user_id: &str) -> Result<Vec<TvServer>> {
@@ -295,18 +336,72 @@ impl AbstractTv for MongoDb {
     }
 
     async fn unlink_tv_server(&self, id: &str) -> Result<bool> {
-        let deleting = stored(&TvServerState::Deleting)?;
-        update_row(
-            self,
-            SERVERS,
-            doc! { "_id": id, "state": { "$ne": deleting.clone() } },
-            doc! {
-                "$set": { "state": deleting, "desired_digest": "" },
-                "$inc": { "desired_version": 1_i64 },
-                "$unset": { "desired_ip": "", "probe": "" },
-            },
-        )
-        .await
+        unlink_row(self, doc! { "_id": id }).await
+    }
+
+    async fn unlink_tv_server_by_credential(
+        &self,
+        id: &str,
+        credential_hash: &str,
+    ) -> Result<bool> {
+        unlink_row(self, doc! { "_id": id, "credential_hash": credential_hash }).await
+    }
+
+    /// The write alone decides about this server. Whether the new credential
+    /// is taken is read before it, and the unique index refuses one that a
+    /// server has in use.
+    async fn replace_tv_computer(
+        &self,
+        id: &str,
+        owner_id: &str,
+        approved_hash: &str,
+        change: &TvComputerChange,
+    ) -> Result<bool> {
+        if self.is_tv_credential_taken(&change.credential_hash).await? {
+            return Ok(false);
+        }
+        let result = self
+            .col::<Document>(SERVERS)
+            .update_one(
+                doc! {
+                    "_id": id,
+                    "owner_id": owner_id,
+                    "state": { "$in": stored(&[TvServerState::Pending, TvServerState::Active])? },
+                    "credential_hash": approved_hash,
+                },
+                doc! {
+                    "$set": {
+                        "credential_hash": &change.credential_hash,
+                        "public_key": &change.public_key,
+                        "key_fingerprint": &change.key_fingerprint,
+                        "state": stored(&TvServerState::Pending)?,
+                        "desired_digest": "",
+                        "acked_version": 0_i64,
+                        "version": "",
+                        "replaced_at": change.now,
+                    },
+                    "$inc": { "desired_version": 1_i64 },
+                    "$unset": {
+                        "port": "",
+                        "desired_ip": "",
+                        "probe": "",
+                        "last_seen": "",
+                        "problem": "",
+                        "high_port_changed_at": "",
+                    },
+                    "$pull": { "notices": { "kind": stored(&TvNoticeKind::NewKeyWaiting)? } },
+                    "$push": { "replaced_credentials": {
+                        "$each": [approved_hash],
+                        "$slice": -(TV_REPLACED_KEPT as i64),
+                    } },
+                },
+            )
+            .await;
+        match result {
+            Ok(result) => Ok(result.matched_count == 1),
+            Err(error) if is_duplicate_key(&error) => Ok(false),
+            Err(_) => Err(create_database_error!("update_one", SERVERS)),
+        }
     }
 
     /// A pipeline update, so that the versions are worked out from the row as
@@ -315,6 +410,7 @@ impl AbstractTv for MongoDb {
     async fn record_tv_checkin(
         &self,
         id: &str,
+        credential_hash: &str,
         record: &TvCheckInRecord,
     ) -> Result<Option<TvServer>> {
         let ahead = doc! { "$gt": [record.applied_version, "$desired_version"] };
@@ -371,7 +467,7 @@ impl AbstractTv for MongoDb {
         change_row(
             self,
             SERVERS,
-            doc! { "_id": id },
+            doc! { "_id": id, "credential_hash": credential_hash },
             vec![doc! { "$set": set }],
         )
         .await
@@ -440,12 +536,19 @@ impl AbstractTv for MongoDb {
         .map(|_| ())
     }
 
-    async fn set_tv_probe(&self, id: &str, claimed_at: i64, probe: &TvProbe) -> Result<bool> {
+    async fn set_tv_probe(
+        &self,
+        checked: &TvServer,
+        claimed_at: i64,
+        probe: &TvProbe,
+    ) -> Result<bool> {
         update_row(
             self,
             SERVERS,
             doc! {
-                "_id": id,
+                "_id": &checked.id,
+                "credential_hash": &checked.credential_hash,
+                "key_fingerprint": &checked.key_fingerprint,
                 "dns_claimed_at": claimed_at,
                 "state": { "$ne": stored(&TvServerState::Deleting)? },
             },
@@ -486,7 +589,7 @@ impl AbstractTv for MongoDb {
             self,
             SERVERS,
             doc! { "_id": id },
-            doc! { "$set": { "notices": [] } },
+            doc! { "$set": { "notices": [] }, "$unset": { "replaced_at": "" } },
         )
         .await
         .map(|_| ())
@@ -795,6 +898,12 @@ impl AbstractTv for MongoDb {
             .map(|_| ())
     }
 
+    async fn delete_tv_requests_for_server(&self, server_id: &str) -> Result<()> {
+        delete_rows(self, REQUESTS, doc! { "server_id": server_id })
+            .await
+            .map(|_| ())
+    }
+
     async fn insert_tv_pairing(&self, pairing: &TvPairing) -> Result<bool> {
         // An expired row holds on to its code until the TTL index gets to it
         delete_rows(
@@ -850,12 +959,14 @@ impl AbstractTv for MongoDb {
         now: i64,
         approved_by: Option<(&str, &str)>,
         name: Option<&str>,
+        replaces: Option<&TvReplaces>,
     ) -> Result<Option<TvPairing>> {
         let state = if approved_by.is_some() {
             TvPairingState::Approved
         } else {
             TvPairingState::Denied
         };
+        let replaces = replaces.filter(|_| approved_by.is_some());
         let (approved_by, approved_session) = approved_by.unzip();
         change_row(
             self,
@@ -870,6 +981,7 @@ impl AbstractTv for MongoDb {
                 "approved_by": optional(&approved_by)?,
                 "approved_session": optional(&approved_session)?,
                 "name": optional(&name)?,
+                "replaces": optional(&replaces)?,
                 "code_hash": { "$concat": ["used:", "$_id"] },
             } }],
         )
@@ -990,6 +1102,28 @@ impl AbstractTv for MongoDb {
             vec![doc! { "$set": set }],
         )
         .await
+    }
+
+    async fn clear_tv_waiting_key(&self, server_id: &str) -> Result<()> {
+        let waiting = literal(stored(&TvCertState::WaitingOwner)?);
+        let before = doc! { "$cond": [
+            { "$eq": [{ "$type": "$chain_pem" }, "string"] },
+            literal(stored(&TvCertState::Issued)?),
+            literal(stored(&TvCertState::Queued)?),
+        ] };
+        update_row(
+            self,
+            CERTIFICATES,
+            doc! { "_id": server_id },
+            vec![doc! { "$set": {
+                "state": { "$cond": [{ "$eq": ["$state", waiting] }, before, "$state"] },
+                "pending_csr": "$$REMOVE",
+                "pending_key": "$$REMOVE",
+                "pending_fingerprint": "$$REMOVE",
+            } }],
+        )
+        .await
+        .map(|_| ())
     }
 
     async fn fetch_all_tv_certificates(&self) -> Result<Vec<TvCertificate>> {

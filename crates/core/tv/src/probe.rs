@@ -245,7 +245,7 @@ mod tests {
 
     use super::*;
     use crate::{
-        sim::{SimHome, SimListener},
+        sim::{listen_on_high_port, SimHome, SimListener},
         testing::{server, OWNER, SERVER},
     };
 
@@ -255,7 +255,6 @@ mod tests {
     /// A home server that answers on this port, and its row
     fn home(port: u16) -> (SimHome, TvServer) {
         let mut home = SimHome::new();
-        home.confirm(SERVER, "secret");
         home.link(&TvHomeLinked {
             server_id: SERVER.to_string(),
         });
@@ -266,6 +265,7 @@ mod tests {
             state: TvHomeState::Active,
             serve: true,
             version: 1,
+            key_fingerprint: home.fingerprint(),
             viewers: vec![],
             signed_out_devices: vec![],
             requests: vec![],
@@ -329,9 +329,14 @@ mod tests {
         assert!(!prober().check(&row, HOST, IP, port).await);
     }
 
-    /// How many connections a listener got
+    /// A high port that counts the connections it gets
     async fn counting() -> (u16, Arc<AtomicUsize>) {
-        let (listener, port) = listen().await;
+        let (listener, port) = listen_on_high_port().await;
+        (port, count(listener))
+    }
+
+    /// How many connections a listener got
+    fn count(listener: TcpListener) -> Arc<AtomicUsize> {
         let count = Arc::new(AtomicUsize::new(0));
         let counted = count.clone();
         tokio::spawn(async move {
@@ -340,7 +345,7 @@ mod tests {
                 drop(stream);
             }
         });
-        (port, count)
+        count
     }
 
     /// Fails if: a connection is made to an address that is not public,
@@ -435,6 +440,29 @@ mod tests {
         assert_eq!(connections.load(Ordering::SeqCst), 1, "the control");
     }
 
+    /// Fails if: a check goes to a stored high port above the range Sloga picks
+    /// from.
+    #[tokio::test]
+    async fn a_port_above_the_range_is_not_connected_to() {
+        let mut free = None;
+        for port in 49152..=59999u16 {
+            if let Ok(listener) = TcpListener::bind(("127.0.0.1", port)).await {
+                free = Some((listener, port));
+                break;
+            }
+        }
+        let (listener, port) = free.expect("a free port");
+        let connections = count(listener);
+        let (_, row) = home(port);
+        assert_eq!(row.high_port, i32::from(port));
+        assert!(!prober().check(&row, HOST, IP, port).await);
+        assert_eq!(connections.load(Ordering::SeqCst), 0);
+
+        let address = SocketAddrV4::new(IP, port);
+        assert_eq!(prober().ask(HOST, address, "nonce").await, None);
+        assert_eq!(connections.load(Ordering::SeqCst), 1, "the control");
+    }
+
     /// Fails if: a host name that is an address itself, or holds more than a
     /// name, leads the connection past the fixed address.
     #[tokio::test]
@@ -479,23 +507,12 @@ mod tests {
             .is_err());
     }
 
-    /// A listener on a port that can be a high port
-    async fn listen() -> (TcpListener, u16) {
-        loop {
-            let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
-            let port = listener.local_addr().unwrap().port();
-            if (20000..=59999).contains(&port) {
-                return (listener, port);
-            }
-        }
-    }
-
     /// An HTTPS listener with the key of a simulated server. It answers with
     /// the bytes `answer` makes of the right signature and the request's head.
     async fn answering(
         answer: impl Fn(&str, &str) -> Vec<u8> + Send + Sync + 'static,
     ) -> (u16, TvServer) {
-        let (listener, port) = listen().await;
+        let (listener, port) = listen_on_high_port().await;
         let (home, row) = home(port);
         let tls = tokio_rustls::TlsAcceptor::from(Arc::new(home.tls()));
         let home = Arc::new(home);
@@ -607,7 +624,7 @@ mod tests {
     /// holds the check up.
     #[tokio::test]
     async fn a_silent_server_is_given_up() {
-        let (listener, port) = listen().await;
+        let (listener, port) = listen_on_high_port().await;
         tokio::spawn(async move {
             let mut open = vec![];
             while let Ok(stream) = listener.accept().await {
