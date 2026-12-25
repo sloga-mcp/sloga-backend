@@ -204,6 +204,10 @@ webauthn-rs = { version = "0.6.2", features = ["conditional-ui", "danger-allow-s
 # `util/passkey_soft.rs`. The same p256 generation webauthn-rs links
 p256 = "0.14.0"
 
+# Certificates: the ACME client, and reading requests and issued chains
+instant-acme = { version = "0.8.6", default-features = false, features = ["hyper-rustls", "ring"] }
+x509-parser = "0.18.1"
+
 # Build Dependencies
 vergen = "7.5.0"
 
@@ -220,3 +224,4 @@ revolt-permissions = { version = "0.13.7", path = "crates/core/permissions" }
 revolt-presence = { version = "0.13.7", path = "crates/core/presence" }
 revolt-ratelimits = { version = "0.13.7", path = "crates/core/ratelimits" }
 revolt-result = { version = "0.13.7", path = "crates/core/result" }
+revolt-tv = { version = "0.13.7", path = "crates/core/tv" }

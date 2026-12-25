@@ -29,6 +29,7 @@ mod servers;
 mod softres;
 mod sync;
 mod takedown;
+mod tv;
 mod users;
 mod webhooks;
 mod account;
@@ -83,6 +84,7 @@ pub fn mount(config: Settings, mut rocket: Rocket<Build>) -> Rocket<Build> {
             "/kofi" => kofi::routes(),
             "/payments" => payments::routes(),
             "/prot" => prot::routes(),
+            "/tv" => tv::routes(),
             "/admin" => admin::routes(),
             "/sync" => sync::routes(),
             "/webhooks" => webhooks::routes()
@@ -122,6 +124,7 @@ pub fn mount(config: Settings, mut rocket: Rocket<Build>) -> Rocket<Build> {
             "/kofi" => kofi::routes(),
             "/payments" => payments::routes(),
             "/prot" => prot::routes(),
+            "/tv" => tv::routes(),
             "/admin" => admin::routes(),
             "/sync" => sync::routes()
         };
@@ -237,7 +240,8 @@ fn custom_openapi_spec() -> OpenApi {
               "Web Push",
               "Soft Reserves",
               "Game Lookup",
-              "Payments"
+              "Payments",
+              "Sloga TV"
             ]
           }
         ]),
@@ -458,6 +462,14 @@ fn custom_openapi_spec() -> OpenApi {
             Tag {
                 name: "Payments".to_owned(),
                 description: Some("Cipher founding sale checkout and status".to_owned()),
+                ..Default::default()
+            },
+            Tag {
+                name: "Sloga TV".to_owned(),
+                description: Some(
+                    "Link home media servers and TVs to an account and share them with friends"
+                        .to_owned(),
+                ),
                 ..Default::default()
             },
         ],
@@ -1172,5 +1184,118 @@ mod guest_mount_tests {
                 label
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod tv_mount_tests {
+    //! `/tv` is mounted in both mount lists, with every route of every caller
+    //! under it.
+
+    /// Every route under `/tv`: method and path, with `<>` for a segment that
+    /// varies
+    const TV_ROUTES: &[(&str, &str)] = &[
+        ("GET", "/tv"),
+        ("GET", "/tv/servers/<>"),
+        ("PATCH", "/tv/servers/<>"),
+        ("DELETE", "/tv/servers/<>"),
+        ("DELETE", "/tv/servers/<>/notices"),
+        ("POST", "/tv/servers/<>/key"),
+        ("POST", "/tv/servers/<>/sign_in"),
+        ("GET", "/tv/servers/<>/sign_in/<>"),
+        ("POST", "/tv/servers/<>/sessions"),
+        ("GET", "/tv/servers/<>/sessions/<>"),
+        ("POST", "/tv/servers/<>/libraries"),
+        ("GET", "/tv/servers/<>/libraries/<>"),
+        ("DELETE", "/tv/devices/<>"),
+        ("PUT", "/tv/servers/<>/suspended"),
+        ("GET", "/tv/servers/<>/shares"),
+        ("PUT", "/tv/servers/<>/shares/<>"),
+        ("DELETE", "/tv/servers/<>/shares/<>"),
+        ("POST", "/tv/servers/<>/accept"),
+        ("POST", "/tv/pair"),
+        ("POST", "/tv/pair/<>/poll"),
+        ("POST", "/tv/pair/<>/confirm"),
+        ("POST", "/tv/pair/lookup"),
+        ("POST", "/tv/pair/approve"),
+        ("POST", "/tv/pair/deny"),
+        ("GET", "/tv/device/servers"),
+        ("POST", "/tv/device/servers/<>/sign_in"),
+        ("GET", "/tv/device/servers/<>/sign_in/<>"),
+        ("DELETE", "/tv/device"),
+        ("POST", "/tv/home/checkin"),
+        ("POST", "/tv/home/certificate"),
+        ("DELETE", "/tv/home"),
+    ];
+
+    /// A route path without doubled or trailing slashes and without the names
+    /// of its segments
+    fn tidy(path: &str) -> String {
+        path.split('/')
+            .filter(|part| !part.is_empty())
+            .map(|part| match part.starts_with('<') {
+                true => "/<>".to_string(),
+                false => format!("/{part}"),
+            })
+            .collect()
+    }
+
+    /// The routes `mount` registers for one state of the webhooks switch,
+    /// which is what picks between the two mount lists
+    fn mounted(webhooks_enabled: bool) -> Vec<(String, String)> {
+        let mut config = crate::util::test::rt().block_on(revolt_config::config());
+        config.features.webhooks_enabled = webhooks_enabled;
+
+        super::mount(config, rocket::build())
+            .routes()
+            .map(|route| {
+                let path = tidy(route.uri.path());
+                (route.method.as_str().to_string(), path)
+            })
+            .collect()
+    }
+
+    /// Fails if: `"/tv" => tv::routes()` is dropped from either mount list, or
+    /// a route leaves or joins `tv::routes()` without this table.
+    #[test]
+    fn both_mount_lists_carry_every_tv_route() {
+        let lists = [("with webhooks", true), ("without webhooks", false)];
+        for (label, webhooks) in lists {
+            let routes = mounted(webhooks);
+
+            // The control: the two calls really took different lists
+            let has_webhooks = routes.iter().any(|(_, path)| path.starts_with("/webhooks"));
+            assert_eq!(has_webhooks, webhooks, "{label}");
+
+            let mut under_tv: Vec<(&str, &str)> = routes
+                .iter()
+                .filter(|(_, path)| path == "/tv" || path.starts_with("/tv/"))
+                .map(|(method, path)| (method.as_str(), path.as_str()))
+                .collect();
+            under_tv.sort_unstable();
+            let mut expected = TV_ROUTES.to_vec();
+            expected.sort_unstable();
+            assert_eq!(under_tv, expected, "{label}");
+        }
+    }
+
+    /// Fails if: a TV route is missing from the description of the API, under
+    /// the tag the others have. The clients' route table is made from it.
+    #[test]
+    fn every_tv_route_is_described() {
+        let (_, spec) = super::tv::routes();
+        let described: usize = spec
+            .paths
+            .values()
+            .map(|path| {
+                [&path.get, &path.put, &path.post, &path.delete, &path.patch]
+                    .iter()
+                    .copied()
+                    .flatten()
+                    .inspect(|operation| assert_eq!(operation.tags, ["Sloga TV"]))
+                    .count()
+            })
+            .sum();
+        assert_eq!(described, TV_ROUTES.len());
     }
 }

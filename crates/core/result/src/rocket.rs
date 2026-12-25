@@ -189,6 +189,13 @@ impl<'r> Responder<'r, 'static> for Error {
             ErrorType::PaymentPending => Status::Conflict,
             ErrorType::PaymentProviderError => Status::BadGateway,
 
+            ErrorType::TvCodeInvalid => Status::NotFound,
+            ErrorType::TvTooManyAttempts { .. } => Status::TooManyRequests,
+            ErrorType::TvLimitReached { .. } => Status::Forbidden,
+            ErrorType::TvFull => Status::Conflict,
+            ErrorType::TvShareExists => Status::Conflict,
+            ErrorType::TvNoAccess => Status::Forbidden,
+
             ErrorType::ProtectedChannelResecuring { .. } => Status::Conflict,
             ErrorType::NotSeated => Status::Forbidden,
             ErrorType::SeatCapReached { .. } => Status::BadRequest,
@@ -326,6 +333,28 @@ mod tests {
             (create_error!(ImportBotNotInServer), 404),
             (create_error!(ImportUpstreamUnavailable), 503),
             (create_error!(ImportSourceUnavailable), 400),
+        ];
+
+        for (error, code) in cases {
+            let name = format!("{:?}", error.error_type);
+            let response = error.respond_to(request.inner()).unwrap();
+            assert_eq!(response.status().code, code, "{name}");
+        }
+    }
+
+    /// Pins the Sloga TV errors' statuses; `axum.rs` pins the same table
+    #[test]
+    fn tv_error_statuses() {
+        let client = Client::untracked(rocket::build()).unwrap();
+        let request = client.get("/");
+
+        let cases: [(Error, u16); 6] = [
+            (create_error!(TvCodeInvalid), 404),
+            (create_error!(TvTooManyAttempts { retry_after: 600 }), 429),
+            (create_error!(TvLimitReached { max: 1 }), 403),
+            (create_error!(TvFull), 409),
+            (create_error!(TvShareExists), 409),
+            (create_error!(TvNoAccess), 403),
         ];
 
         for (error, code) in cases {

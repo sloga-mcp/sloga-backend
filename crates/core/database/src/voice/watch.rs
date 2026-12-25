@@ -4,7 +4,8 @@
 //! host's control state (item, playing, position, rate) that every viewer's
 //! client converges on. Sloga stores ONLY this control state — never media;
 //! each viewer fetches the video from the provider (YouTube embed, their
-//! own Jellyfin) on their own machine.
+//! own Jellyfin) on their own machine. Of a Sloga TV item it stores ids and
+//! a length, neither the title nor an address.
 //!
 //! Write discipline (plan §1, rev 3):
 //! - `seq` comes from `INCR watch_seq:{channel}` so concurrent writers (host
@@ -12,7 +13,10 @@
 //!   drop anything ≤ the last `seq` they applied for the same session `id`.
 //! - Every host write carries the FULL host-owned state, so an interleaved
 //!   heartbeat cannot roll a control change back for longer than one write.
-//!   No Lua / WATCH — the repo has none and this is enough.
+//!   No WATCH: this is enough.
+//! - A write never brings back a session that has ended (`SET XX`), and a
+//!   session that is ended because of what it holds goes only while it still
+//!   holds exactly that (`END_SESSION`).
 //! - Creation is `SET NX EX` (the remote-control offer rule: one atomic
 //!   command, never SETNX-then-EXPIRE).
 //!
@@ -22,7 +26,9 @@
 //! event, so the client also treats "no update for > 60 s while playing" as
 //! host-unreachable and re-GETs.
 
-use redis_kiss::AsyncCommands;
+use std::sync::LazyLock;
+
+use redis_kiss::{redis::Script, AsyncCommands};
 use revolt_models::v0::{
     PartialUserVoiceState, WatchMedia, WatchSession, WATCH_RATE_NORMAL_PERMILLE,
 };
@@ -35,6 +41,20 @@ use super::{get_connection, get_voice_channel_members, UserVoiceChannel};
 /// Session lifetime without a write. The host heartbeats every 5 s, so this
 /// is ~180 missed heartbeats — a wedged client, not a slow one.
 pub const WATCH_SESSION_TTL_SECS: usize = 15 * 60;
+
+/// Remove a session (`KEYS[1]`) and its counter (`KEYS[2]`), but only while the
+/// stored text is still `ARGV[1]`. Answers 1 if it did.
+static END_SESSION: LazyLock<Script> = LazyLock::new(|| {
+    Script::new(
+        r"
+        if redis.call('GET', KEYS[1]) == ARGV[1] then
+            redis.call('DEL', KEYS[1], KEYS[2])
+            return 1
+        end
+        return 0
+        ",
+    )
+});
 
 fn session_key(channel_id: &str) -> String {
     format!("watch_session:{channel_id}")
@@ -68,13 +88,14 @@ async fn next_seq(conn: &mut redis_kiss::Conn, channel_id: &str) -> Result<u64> 
 pub async fn create_watch_session(
     channel_id: &str,
     host_id: &str,
-    media: WatchMedia,
+    mut media: WatchMedia,
 ) -> Result<Option<WatchSession>> {
     use redis_kiss::redis::{ExistenceCheck, SetExpiry, SetOptions};
 
     let mut conn = get_connection().await?;
     let now = now_ms();
     let seq = next_seq(&mut conn, channel_id).await?;
+    media.remove_tv_title();
     let session = WatchSession {
         id: ulid::Ulid::new().to_string(),
         channel_id: channel_id.to_string(),
@@ -123,7 +144,8 @@ pub async fn fetch_watch_session(channel_id: &str) -> Result<Option<WatchSession
 
 /// Apply a host-owned state change: `apply` mutates the stored session, then
 /// the server stamps `position_at` and a fresh `seq`, rewrites the key and
-/// refreshes the TTL. Returns `None` if there is no session.
+/// refreshes the TTL. Returns `None` if there is no session, also when it ended
+/// while this ran.
 pub async fn update_watch_session(
     channel_id: &str,
     apply: impl FnOnce(&mut WatchSession),
@@ -135,14 +157,34 @@ pub async fn update_watch_session(
         return Ok(None);
     };
     apply(&mut session);
+    write_back(&mut conn, channel_id, session).await
+}
+
+/// The second half of `update_watch_session`: stamp a session that was read
+/// and store it in place of the one that is there. `None`, and nothing
+/// stored, if there is none any more.
+async fn write_back(
+    conn: &mut redis_kiss::Conn,
+    channel_id: &str,
+    mut session: WatchSession,
+) -> Result<Option<WatchSession>> {
+    use redis_kiss::redis::{ExistenceCheck, SetExpiry, SetOptions};
+
+    session.media.remove_tv_title();
     session.position_at = now_ms();
-    session.seq = next_seq(&mut conn, channel_id).await?;
+    session.seq = next_seq(conn, channel_id).await?;
     let serialized = serde_json::to_string(&session).to_internal_error()?;
-    let _: () = conn
-        .set_ex(session_key(channel_id), serialized, WATCH_SESSION_TTL_SECS)
+    let stored: Option<String> = conn
+        .set_options(
+            session_key(channel_id),
+            serialized,
+            SetOptions::default()
+                .conditional_set(ExistenceCheck::XX)
+                .with_expiration(SetExpiry::EX(WATCH_SESSION_TTL_SECS)),
+        )
         .await
         .to_internal_error()?;
-    Ok(Some(session))
+    Ok(stored.map(|_| session))
 }
 
 /// Remove the session (and its counter). Returns what was removed.
@@ -154,6 +196,47 @@ pub async fn delete_watch_session(channel_id: &str) -> Result<Option<WatchSessio
         .await
         .to_internal_error()?;
     Ok(raw.and_then(|raw| serde_json::from_str(&raw).ok()))
+}
+
+/// End the session `seen` for the whole call: remove it, tell the members and
+/// clear their `watching` flags. Does nothing and answers false if the channel
+/// has another session by now, or the same one with another host or item, or if
+/// it was written to in the meantime.
+pub async fn end_watch_session_if_unchanged(
+    channel: &UserVoiceChannel,
+    seen: &WatchSession,
+) -> Result<bool> {
+    let raw: Option<String> = get_connection()
+        .await?
+        .get(session_key(&channel.id))
+        .await
+        .to_internal_error()?;
+    let Some(raw) = raw else { return Ok(false) };
+    let unchanged = serde_json::from_str::<WatchSession>(&raw).is_ok_and(|stored| {
+        stored.id == seen.id && stored.host_id == seen.host_id && stored.media == seen.media
+    });
+    Ok(unchanged && end_if_stored(channel, &seen.id, &raw).await?)
+}
+
+/// The second half of `end_watch_session_if_unchanged`: end the session `id`
+/// if what is stored is still `raw`, byte for byte.
+async fn end_if_stored(channel: &UserVoiceChannel, id: &str, raw: &str) -> Result<bool> {
+    let removed: i64 = {
+        let mut conn = get_connection().await?.into_inner();
+        END_SESSION
+            .key(session_key(&channel.id))
+            .key(seq_key(&channel.id))
+            .arg(raw)
+            .invoke_async(&mut conn)
+            .await
+            .to_internal_error()?
+    };
+    let ended = removed == 1;
+    if ended {
+        fan_watch_end(channel, id).await;
+        clear_watching_flags(channel).await;
+    }
+    Ok(ended)
 }
 
 /// Fan the complete session to the call's members over private topics
@@ -359,5 +442,252 @@ mod tests {
         assert_ne!(recreated.id, created.id);
 
         delete_watch_session(&channel_id).await.expect("cleanup");
+    }
+
+    fn channel() -> UserVoiceChannel {
+        UserVoiceChannel {
+            id: ulid::Ulid::new().to_string(),
+            server_id: None,
+        }
+    }
+
+    fn film(server_id: &str) -> WatchMedia {
+        WatchMedia::SlogaTv {
+            server_id: server_id.to_string(),
+            item_id: "i1".to_string(),
+            runtime_ms: 1,
+            item_name: "A Film".to_string(),
+        }
+    }
+
+    async fn raw(channel: &UserVoiceChannel) -> Option<String> {
+        let mut conn = get_connection().await.expect("redis");
+        conn.get(session_key(&channel.id)).await.expect("a read")
+    }
+
+    /// Fails if: the title of a Sloga TV item reaches Redis, whether the
+    /// session starts with it or changes to it, or the title of any other
+    /// item is lost.
+    #[test]
+    fn a_tv_title_is_never_stored() {
+        rt().block_on(async {
+            let channel = channel();
+            create_watch_session(&channel.id, "host", film("s1"))
+                .await
+                .expect("an answer")
+                .expect("a session");
+            let created = raw(&channel).await.expect("stored");
+            update_watch_session(&channel.id, |session| session.media = film("s2"))
+                .await
+                .expect("an answer")
+                .expect("a session");
+            let updated = raw(&channel).await.expect("stored");
+            for (stored, server_id) in [(created, "s1"), (updated, "s2")] {
+                assert!(stored.contains(&format!(
+                    concat!(
+                        r#""media":{{"provider":"sloga_tv","server_id":"{}","item_id":"i1","#,
+                        r#""runtime_ms":1,"item_name":"Update Sloga to watch this"}}"#
+                    ),
+                    server_id
+                )));
+                assert!(!stored.contains("A Film"));
+            }
+
+            update_watch_session(&channel.id, |session| {
+                session.media = WatchMedia::YouTube {
+                    video_id: "YE7VzlLtp-4".to_string(),
+                    title: Some("A Clip".to_string()),
+                }
+            })
+            .await
+            .expect("an answer")
+            .expect("a session");
+            assert!(raw(&channel).await.expect("stored").contains("A Clip"));
+
+            delete_watch_session(&channel.id).await.expect("cleanup");
+        })
+    }
+
+    /// Fails if: a session is ended although its host or its item changed
+    /// after it was read, or an unchanged one is not.
+    #[test]
+    fn only_an_unchanged_session_is_ended() {
+        rt().block_on(async {
+            let channel = channel();
+            let seen = create_watch_session(&channel.id, "host", film("s1"))
+                .await
+                .expect("an answer")
+                .expect("a session");
+            let changes: [fn(&mut WatchSession); 3] = [
+                |session| session.host_id = "other".to_string(),
+                |session| session.media = film("s2"),
+                |session| session.id = "another".to_string(),
+            ];
+            for change in changes {
+                update_watch_session(&channel.id, change)
+                    .await
+                    .expect("an answer")
+                    .expect("a session");
+                assert!(!end_watch_session_if_unchanged(&channel, &seen)
+                    .await
+                    .expect("an answer"));
+                assert!(raw(&channel).await.is_some());
+
+                let back = seen.clone();
+                update_watch_session(&channel.id, |session| *session = back)
+                    .await
+                    .expect("an answer")
+                    .expect("a session");
+            }
+
+            // A heartbeat in between is no change
+            update_watch_session(&channel.id, |session| session.playing = true)
+                .await
+                .expect("an answer")
+                .expect("a session");
+            assert!(end_watch_session_if_unchanged(&channel, &seen)
+                .await
+                .expect("an answer"));
+            assert!(raw(&channel).await.is_none());
+            assert!(!end_watch_session_if_unchanged(&channel, &seen)
+                .await
+                .expect("an answer"));
+        })
+    }
+
+    /// Fails if: a change of item that lands between the read and the end of a
+    /// session is lost, or the call is told that the session ended although it
+    /// goes on.
+    #[test]
+    fn a_swap_before_the_end_keeps_the_session() {
+        use futures::StreamExt;
+
+        rt().block_on(async {
+            let channel = channel();
+            let member = ulid::Ulid::new().to_string();
+            crate::voice::create_voice_state(
+                &channel,
+                &member,
+                iso8601_timestamp::Timestamp::now_utc(),
+            )
+            .await
+            .expect("a voice state");
+            let mut pubsub = redis_kiss::open_pubsub_connection()
+                .await
+                .expect("pubsub connection");
+            pubsub
+                .subscribe(format!("{member}!"))
+                .await
+                .expect("subscribe");
+
+            let seen = create_watch_session(&channel.id, &member, film("s1"))
+                .await
+                .expect("an answer")
+                .expect("a session");
+            let read = raw(&channel).await.expect("stored");
+            let swapped = update_watch_session(&channel.id, |session| session.media = media())
+                .await
+                .expect("an answer")
+                .expect("a session");
+
+            assert!(!end_if_stored(&channel, &seen.id, &read)
+                .await
+                .expect("an answer"));
+            assert_eq!(
+                fetch_watch_session(&channel.id).await.expect("a read"),
+                Some(swapped.clone())
+            );
+
+            // Everything the member was sent before this one
+            fan_watch_end(&channel, "marker").await;
+            assert!(end_watch_session_if_unchanged(&channel, &swapped)
+                .await
+                .expect("an answer"));
+            assert!(raw(&channel).await.is_none());
+
+            let mut stream = pubsub.on_message();
+            let mut ends = vec![];
+            while ends.len() < 2 {
+                let message =
+                    tokio::time::timeout(std::time::Duration::from_secs(5), stream.next())
+                        .await
+                        .expect("two end events within 5 s")
+                        .expect("the subscription ended");
+                if let Ok(EventV1::WatchSessionEnd { id, .. }) =
+                    redis_kiss::decode_payload::<EventV1>(&message)
+                {
+                    ends.push(id);
+                }
+            }
+            assert_eq!(ends, ["marker".to_string(), swapped.id]);
+
+            crate::voice::delete_channel_voice_state(&channel, &[member])
+                .await
+                .expect("cleanup");
+        })
+    }
+
+    /// Fails if: a write that read its session before the session ended
+    /// stores it again.
+    #[test]
+    fn a_late_write_does_not_bring_a_session_back() {
+        rt().block_on(async {
+            let channel = channel();
+            let seen = create_watch_session(&channel.id, "host", media())
+                .await
+                .expect("an answer")
+                .expect("a session");
+            assert!(end_watch_session_if_unchanged(&channel, &seen)
+                .await
+                .expect("an answer"));
+
+            let mut conn = get_connection().await.expect("redis");
+            assert!(write_back(&mut conn, &channel.id, seen)
+                .await
+                .expect("an answer")
+                .is_none());
+            assert!(raw(&channel).await.is_none());
+        })
+    }
+
+    /// Fails if: a session with a provider this build does not know wedges
+    /// its channel. Reading it removes it, also when somebody other than the
+    /// host leaves the call; writing to it reports that there is none.
+    #[test]
+    fn a_session_of_an_unknown_provider_is_dropped() {
+        rt().block_on(async {
+            let channel = channel();
+            for by_leaving in [false, true] {
+                create_watch_session(&channel.id, "host", film("s1"))
+                    .await
+                    .expect("an answer")
+                    .expect("the channel is free");
+                let unknown = raw(&channel)
+                    .await
+                    .expect("stored")
+                    .replace("sloga_tv", "later");
+                let mut conn = get_connection().await.expect("redis");
+                let _: () = conn
+                    .set_ex(session_key(&channel.id), unknown, WATCH_SESSION_TTL_SECS)
+                    .await
+                    .expect("a write");
+
+                assert!(update_watch_session(&channel.id, |_| {})
+                    .await
+                    .expect("an answer")
+                    .is_none());
+                assert!(raw(&channel).await.is_some());
+
+                if by_leaving {
+                    end_watch_session_if_host(&channel, "somebody else").await;
+                } else {
+                    assert!(fetch_watch_session(&channel.id)
+                        .await
+                        .expect("an answer")
+                        .is_none());
+                }
+                assert!(raw(&channel).await.is_none());
+            }
+        })
     }
 }

@@ -18,6 +18,9 @@
                     replace token REDACTED
                 }
                 request>headers>X-Session-Token delete
+                # The credentials of home servers and TVs (Sloga TV)
+                request>headers>X-Tv-Home-Token delete
+                request>headers>X-Tv-Device-Token delete
                 request>headers>Authorization delete
                 request>headers>Cookie delete
                 # Client addresses (audit 2026-09-06). An http.log.error entry

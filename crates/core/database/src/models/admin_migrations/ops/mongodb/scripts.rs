@@ -26,7 +26,7 @@ struct MigrationInfo {
     revision: i32,
 }
 
-pub const LATEST_REVISION: i32 = 90; // MUST BE +1 to last migration
+pub const LATEST_REVISION: i32 = 91; // MUST BE +1 to last migration
 
 pub async fn migrate_database(db: &MongoDb) {
     let migrations = db.col::<Document>("migrations");
@@ -3456,7 +3456,7 @@ pub async fn run_migrations(db: &MongoDb, revision: i32) -> i32 {
     }
 
     // Push follows the notification setting. Its own top-level guard,
-    // numbered 89 (LATEST 90), after phase 4 slice 3's block 88. The number
+    // numbered 89, after phase 4 slice 3's block 88. The number
     // lives in this guard, LATEST_REVISION, the latest-revision pin and the
     // literals in `notification_prefs_migration_tests`; renumbering is the
     // steward's.
@@ -3502,6 +3502,36 @@ pub async fn run_migrations(db: &MongoDb, revision: i32) -> i32 {
             .await
             .expect("Failed to read user_settings for notification_prefs.");
         info!("notification_prefs: {written} rows written, {skipped} rows skipped");
+    }
+
+    // Sloga TV = 90/91. The number lives in this guard, LATEST_REVISION, the
+    // latest-revision pin, the 90 count in the guard-count pin of
+    // `afk_backfill_tests` and the `revision_91_*` tests in `tests`.
+    if revision <= 90 {
+        info!("Running migration [revision 90 / 25-12-2026]: Create the Sloga TV collections with their indexes");
+
+        // Collections and indexes only: no existing document changes and no
+        // backfill. An earlier run may have created a collection, so only
+        // NamespaceExists is tolerated. The indexes come from the helper
+        // init.rs also calls; a re-run is a no-op, and an index with the
+        // same name or key under another spec fails createIndexes and
+        // panics, so the revision is not advanced without them.
+        for collection in TV_COLLECTIONS {
+            if let Err(error) = db.db().create_collection(collection).await {
+                // 48 = NamespaceExists.
+                let exists = matches!(
+                    *error.kind,
+                    crate::mongodb::error::ErrorKind::Command(ref command) if command.code == 48
+                );
+                if !exists {
+                    panic!("Failed to create {collection} collection: {error}");
+                }
+            }
+        }
+
+        create_tv_indexes(&db.db())
+            .await
+            .expect("Failed to create Sloga TV indexes.");
     }
 
     // Reminder to update LATEST_REVISION when adding new migrations.
@@ -3620,6 +3650,16 @@ pub const PROTECTED_UPLOAD_RELEASES_COLLECTION: &str = "protected_upload_release
 
 /// The daily E2EE attachment counters (revision 88)
 pub const E2EE_DAY_COUNTERS_COLLECTION: &str = "e2ee_day_counters";
+
+/// The Sloga TV collections (revision 90). Created by both the migration and `init.rs`.
+pub const TV_COLLECTIONS: [&str; 6] = [
+    "tv_servers",
+    "tv_shares",
+    "tv_requests",
+    "tv_pairings",
+    "tv_devices",
+    "tv_certificates",
+];
 
 /// Revision 76: the Prot indexes, shared by the migration and `init.rs` (same shape as
 /// create_payment_indexes). Re-running is a no-op.
@@ -4267,6 +4307,161 @@ pub async fn create_guest_indexes(
     Ok(())
 }
 
+/// Revision 90: the Sloga TV indexes, shared by the migration and `init.rs` (same shape as
+/// create_payment_indexes). Re-running is a no-op.
+///
+/// The unique indexes of `tv_devices` are partial on `$type: "string"`: a device carries a
+/// credential or a session, never both, and any number of rows lack each. The TTL indexes of
+/// `tv_requests` and `tv_pairings` are on `ttl_at`, a BSON date, because MongoDB does not expire
+/// the integer `expires_at` beside it.
+pub async fn create_tv_indexes(db: &crate::mongodb::Database) -> crate::mongodb::error::Result<()> {
+    db.run_command(doc! {
+        "createIndexes": "tv_servers",
+        "indexes": [
+            // ENFORCES one server per host name label.
+            {
+                "key": {
+                    "label": 1_i32
+                },
+                "name": "tv_servers_label_unique",
+                "unique": true
+            },
+            // ENFORCES one server per credential, and serves its lookup.
+            {
+                "key": {
+                    "credential_hash": 1_i32
+                },
+                "name": "tv_servers_credential_unique",
+                "unique": true
+            },
+            // Serves a user's own servers.
+            {
+                "key": {
+                    "owner_id": 1_i32
+                },
+                "name": "tv_servers_owner"
+            }
+        ]
+    })
+    .await?;
+
+    db.run_command(doc! {
+        "createIndexes": "tv_shares",
+        "indexes": [
+            // Serves the servers shared with a user.
+            {
+                "key": {
+                    "_id.user": 1_i32
+                },
+                "name": "tv_shares_user"
+            },
+            // Serves the shares of a server.
+            {
+                "key": {
+                    "_id.server": 1_i32
+                },
+                "name": "tv_shares_server"
+            }
+        ]
+    })
+    .await?;
+
+    db.run_command(doc! {
+        "createIndexes": "tv_requests",
+        "indexes": [
+            // Serves the open requests of a server.
+            {
+                "key": {
+                    "server_id": 1_i32
+                },
+                "name": "tv_requests_server"
+            },
+            {
+                "key": {
+                    "ttl_at": 1_i32
+                },
+                "name": "tv_requests_ttl",
+                "expireAfterSeconds": 0_i32
+            }
+        ]
+    })
+    .await?;
+
+    db.run_command(doc! {
+        "createIndexes": "tv_pairings",
+        "indexes": [
+            // ENFORCES one pairing per code, and serves the lookup by code.
+            {
+                "key": {
+                    "code_hash": 1_i32
+                },
+                "name": "tv_pairings_code_unique",
+                "unique": true
+            },
+            {
+                "key": {
+                    "ttl_at": 1_i32
+                },
+                "name": "tv_pairings_ttl",
+                "expireAfterSeconds": 0_i32
+            }
+        ]
+    })
+    .await?;
+
+    db.run_command(doc! {
+        "createIndexes": "tv_devices",
+        "indexes": [
+            // Serves a user's devices.
+            {
+                "key": {
+                    "user_id": 1_i32
+                },
+                "name": "tv_devices_user"
+            },
+            // ENFORCES one device per credential, and serves its lookup.
+            {
+                "key": {
+                    "credential_hash": 1_i32
+                },
+                "name": "tv_devices_credential_unique",
+                "unique": true,
+                "partialFilterExpression": {
+                    "credential_hash": { "$type": "string" }
+                }
+            },
+            // ENFORCES one device per session, and serves its lookup.
+            {
+                "key": {
+                    "session_id": 1_i32
+                },
+                "name": "tv_devices_session_unique",
+                "unique": true,
+                "partialFilterExpression": {
+                    "session_id": { "$type": "string" }
+                }
+            }
+        ]
+    })
+    .await?;
+
+    db.run_command(doc! {
+        "createIndexes": "tv_certificates",
+        "indexes": [
+            // Serves the count of certificates first issued since a time.
+            {
+                "key": {
+                    "counted_at": 1_i32
+                },
+                "name": "tv_certificates_counted"
+            }
+        ]
+    })
+    .await?;
+
+    Ok(())
+}
+
 /// The seeded `cipher_numbers` table holds numbers 1 through this. Fixed
 /// rather than read from `features.payments.cipher_cap`: migrations read no
 /// config, and the model's `seed_cipher_numbers(cap)` can extend the table
@@ -4821,8 +5016,8 @@ mod afk_backfill_tests {
     #[test]
     fn latest_revision_is_pinned() {
         assert_eq!(
-            LATEST_REVISION, 90,
-            "the AFK backfill is revision 72, the ViewAuditLog backfill 73, the payments collections 74, protected channels 75, the Prot collections 76, E2EE removal tombstones 77, protected channels S2 78, the Prot tanks (S5b) 79, protected channels S4 80, the Prot store (S6) 81, passkeys 82, protected channels S3 83, message_expiries 84, e2ee_dm_marks 85, guest accounts 86, phase 4 slice 2 chunked uploads 87, phase 4 slice 3 ack and retention 88, notification prefs 89"
+            LATEST_REVISION, 91,
+            "the AFK backfill is revision 72, the ViewAuditLog backfill 73, the payments collections 74, protected channels 75, the Prot collections 76, E2EE removal tombstones 77, protected channels S2 78, the Prot tanks (S5b) 79, protected channels S4 80, the Prot store (S6) 81, passkeys 82, protected channels S3 83, message_expiries 84, e2ee_dm_marks 85, guest accounts 86, phase 4 slice 2 chunked uploads 87, phase 4 slice 3 ack and retention 88, notification prefs 89, Sloga TV 90"
         );
     }
 
@@ -4876,12 +5071,13 @@ mod afk_backfill_tests {
     /// The AFK backfill was the last migration when it landed; so were
     /// revision 81 (the Prot store, S6), the passkeys block (82),
     /// protected channels S3 (83), message_expiries (84),
-    /// e2ee_dm_marks (85), guest accounts (86) and phase 4 slice 2 chunked
-    /// uploads (87), phase 4 slice 3 ack and retention (88), and the
-    /// notification prefs (89) now is. The 72 to 89 guards are pinned to
-    /// exactly one block each, and the last guard to `LATEST_REVISION - 1`.
+    /// e2ee_dm_marks (85), guest accounts (86), phase 4 slice 2 chunked
+    /// uploads (87), phase 4 slice 3 ack and retention (88) and the
+    /// notification prefs (89), and Sloga TV (90) now is. The 72 to 90
+    /// guards are pinned to exactly one block each, and the last guard to
+    /// `LATEST_REVISION - 1`.
     #[test]
-    fn backfill_is_guarded_by_revision_72_and_revision_89_is_the_last_migration() {
+    fn backfill_is_guarded_by_revision_72_and_revision_90_is_the_last_migration() {
         let guards: Vec<i32> = shipping()
             .match_indices("if revision <= ")
             .map(|(at, needle)| {
@@ -4981,6 +5177,11 @@ mod afk_backfill_tests {
             guards.iter().filter(|guard| **guard == 89).count(),
             1,
             "exactly one `if revision <= 89` block"
+        );
+        assert_eq!(
+            guards.iter().filter(|guard| **guard == 90).count(),
+            1,
+            "exactly one `if revision <= 90` block"
         );
         assert_eq!(
             guards.iter().max(),
@@ -8990,6 +9191,365 @@ mod tests {
         }
     }
 
+    /// The revision 91 schema (the `<= 90` block): the six Sloga TV
+    /// collections, each carrying exactly `_id_` and its own indexes.
+    /// Spelled out here so a drift in the shared spec fails.
+    async fn assert_has_the_revision_91_schema(mongo: &crate::MongoDb) {
+        let collections = collection_names(mongo).await;
+        let spec = |name: &str, field: &str, options: Document| -> IndexSpec {
+            (
+                name.to_string(),
+                vec![(field.to_string(), Bson::Int32(1))],
+                options,
+            )
+        };
+        let unique = || doc! { "unique": true };
+        let ttl = || doc! { "expireAfterSeconds": 0_i32 };
+        for (collection, indexes) in [
+            (
+                "tv_servers",
+                vec![
+                    spec("_id_", "_id", doc! {}),
+                    spec("tv_servers_credential_unique", "credential_hash", unique()),
+                    spec("tv_servers_label_unique", "label", unique()),
+                    spec("tv_servers_owner", "owner_id", doc! {}),
+                ],
+            ),
+            (
+                "tv_shares",
+                vec![
+                    spec("_id_", "_id", doc! {}),
+                    spec("tv_shares_server", "_id.server", doc! {}),
+                    spec("tv_shares_user", "_id.user", doc! {}),
+                ],
+            ),
+            (
+                "tv_requests",
+                vec![
+                    spec("_id_", "_id", doc! {}),
+                    spec("tv_requests_server", "server_id", doc! {}),
+                    spec("tv_requests_ttl", "ttl_at", ttl()),
+                ],
+            ),
+            (
+                "tv_pairings",
+                vec![
+                    spec("_id_", "_id", doc! {}),
+                    spec("tv_pairings_code_unique", "code_hash", unique()),
+                    spec("tv_pairings_ttl", "ttl_at", ttl()),
+                ],
+            ),
+            (
+                "tv_devices",
+                vec![
+                    spec("_id_", "_id", doc! {}),
+                    spec(
+                        "tv_devices_credential_unique",
+                        "credential_hash",
+                        doc! {
+                            "unique": true,
+                            "partialFilterExpression": {
+                                "credential_hash": { "$type": "string" }
+                            }
+                        },
+                    ),
+                    spec(
+                        "tv_devices_session_unique",
+                        "session_id",
+                        doc! {
+                            "unique": true,
+                            "partialFilterExpression": {
+                                "session_id": { "$type": "string" }
+                            }
+                        },
+                    ),
+                    spec("tv_devices_user", "user_id", doc! {}),
+                ],
+            ),
+            (
+                "tv_certificates",
+                vec![
+                    spec("_id_", "_id", doc! {}),
+                    spec("tv_certificates_counted", "counted_at", doc! {}),
+                ],
+            ),
+        ] {
+            assert!(
+                collections.iter().any(|name| name == collection),
+                "{collection} missing from {collections:?}"
+            );
+            assert_eq!(
+                index_specs(mongo, collection).await,
+                indexes,
+                "{collection} indexes"
+            );
+        }
+    }
+
+    /// Revision 91 (the `<= 90` block) on a database stored at 90 creates
+    /// the six Sloga TV collections and their indexes, and returns
+    /// LATEST_REVISION. The unique indexes refuse a second row with the
+    /// same value and allow any number of devices without one. A second run
+    /// (the stored revision unadvanced after a crash) is a no-op over the
+    /// indexes and the rows; an older database runs the block too; and a
+    /// database at LATEST_REVISION does not: dropped indexes stay gone.
+    #[tokio::test]
+    async fn revision_91_creates_the_tv_schema_and_is_rerunnable() {
+        use futures::TryStreamExt;
+
+        // Named by hand for the same 63-character reason as above.
+        let db = crate::DatabaseInfo::Test("migration_rev91_tv".to_string())
+            .connect()
+            .await
+            .expect("Database connection failed.");
+        db.drop_database().await;
+        let guard = crate::test_teardown::TestDatabaseGuard::arm(&db).await;
+
+        {
+            #[allow(irrefutable_let_patterns)]
+            let Database::MongoDb(mongo) = db.clone() else {
+                // The migration scripts are MongoDB-only.
+                db.drop_database().await;
+                guard.disarm();
+                return;
+            };
+
+            assert_eq!(
+                super::run_migrations(&mongo, 90).await,
+                super::LATEST_REVISION
+            );
+            assert_has_the_revision_91_schema(&mongo).await;
+
+            // Expires in 2100, so the TTL monitor leaves it alone.
+            let ttl_at = crate::mongodb::bson::DateTime::from_millis(4_102_444_800_000);
+            let rows = [
+                (
+                    "tv_servers",
+                    vec![
+                        doc! { "_id": "S1", "label": "l1", "credential_hash": "h1", "owner_id": "U1" },
+                    ],
+                ),
+                (
+                    "tv_shares",
+                    vec![doc! { "_id": { "server": "S1", "user": "U2" }, "state": "pending" }],
+                ),
+                (
+                    "tv_requests",
+                    vec![doc! { "_id": "R1", "server_id": "S1", "ttl_at": ttl_at }],
+                ),
+                (
+                    "tv_pairings",
+                    vec![doc! { "_id": "P1", "code_hash": "c1", "ttl_at": ttl_at }],
+                ),
+                (
+                    "tv_devices",
+                    vec![
+                        doc! { "_id": "D1", "user_id": "U1", "credential_hash": "h1" },
+                        doc! { "_id": "D2", "user_id": "U1", "credential_hash": "h2", "session_id": Bson::Null },
+                        doc! { "_id": "D3", "user_id": "U1", "session_id": "s1" },
+                        doc! { "_id": "D4", "user_id": "U1", "session_id": "s2", "credential_hash": Bson::Null },
+                    ],
+                ),
+                (
+                    "tv_certificates",
+                    vec![doc! { "_id": "S1", "counted_at": Bson::Null }],
+                ),
+            ];
+            for (collection, documents) in &rows {
+                mongo
+                    .col::<Document>(collection)
+                    .insert_many(documents.clone())
+                    .await
+                    .unwrap_or_else(|error| panic!("the {collection} rows: {error}"));
+            }
+            for (collection, duplicate) in [
+                (
+                    "tv_servers",
+                    doc! { "_id": "S2", "label": "l1", "credential_hash": "h2" },
+                ),
+                (
+                    "tv_servers",
+                    doc! { "_id": "S2", "label": "l2", "credential_hash": "h1" },
+                ),
+                ("tv_pairings", doc! { "_id": "P2", "code_hash": "c1" }),
+                ("tv_devices", doc! { "_id": "D5", "credential_hash": "h1" }),
+                ("tv_devices", doc! { "_id": "D5", "session_id": "s1" }),
+            ] {
+                let error = mongo
+                    .col::<Document>(collection)
+                    .insert_one(duplicate.clone())
+                    .await
+                    .expect_err("a duplicate must be refused");
+                assert!(
+                    error.to_string().contains("E11000"),
+                    "{collection} {duplicate}: {error}"
+                );
+            }
+
+            // Re-running over populated collections changes nothing, from 90
+            // and from an older revision.
+            for stored in [90, 87] {
+                assert_eq!(
+                    super::run_migrations(&mongo, stored).await,
+                    super::LATEST_REVISION,
+                    "stored at {stored}"
+                );
+                assert_has_the_revision_91_schema(&mongo).await;
+                for (collection, documents) in &rows {
+                    let kept: Vec<Document> = mongo
+                        .col::<Document>(collection)
+                        .find(doc! {})
+                        .sort(doc! { "_id": 1_i32 })
+                        .await
+                        .expect("find")
+                        .try_collect()
+                        .await
+                        .expect("collect");
+                    assert_eq!(&kept, documents, "{collection} stored at {stored}");
+                }
+            }
+
+            // At LATEST_REVISION the block does not run.
+            for collection in super::TV_COLLECTIONS {
+                mongo
+                    .db()
+                    .run_command(doc! { "dropIndexes": collection, "index": "*" })
+                    .await
+                    .expect("drop the indexes");
+            }
+            assert_eq!(
+                super::run_migrations(&mongo, super::LATEST_REVISION).await,
+                super::LATEST_REVISION
+            );
+            for collection in super::TV_COLLECTIONS {
+                assert_eq!(
+                    index_specs(&mongo, collection).await.len(),
+                    1,
+                    "{collection} keeps only _id_"
+                );
+            }
+        }
+
+        db.drop_database().await;
+        guard.disarm();
+    }
+
+    /// Fresh databases skip the migrations, so init.rs must build the
+    /// revision 91 schema too, through the shared list and helper.
+    #[test]
+    fn init_builds_the_revision_91_schema() {
+        let init = include_str!("init.rs");
+        for needle in ["in TV_COLLECTIONS", "create_tv_indexes(&db)"] {
+            assert!(init.contains(needle), "init.rs must contain {needle}");
+        }
+    }
+
+    /// The same parity, proven on a real database built by init.rs.
+    #[tokio::test]
+    async fn init_creates_the_revision_91_schema() {
+        // Named by hand for the same 63-character reason as above.
+        let db = crate::DatabaseInfo::Test("migration_init_rev91_tv".to_string())
+            .connect()
+            .await
+            .expect("Database connection failed.");
+        db.drop_database().await;
+        let guard = crate::test_teardown::TestDatabaseGuard::arm(&db).await;
+
+        {
+            #[allow(irrefutable_let_patterns)]
+            let Database::MongoDb(mongo) = db.clone() else {
+                // Indexes exist only on MongoDB.
+                db.drop_database().await;
+                guard.disarm();
+                return;
+            };
+
+            super::super::init::create_database(&mongo).await;
+            assert_has_the_revision_91_schema(&mongo).await;
+        }
+
+        db.drop_database().await;
+        guard.disarm();
+    }
+
+    /// A same-named pairing index without the TTL makes revision 91 panic
+    /// from its index step and leaves the stored revision at 90. With the
+    /// conflict gone, the next start runs the block and advances it.
+    #[tokio::test]
+    async fn revision_91_refuses_a_conflicting_tv_index() {
+        use futures::FutureExt;
+
+        let db = crate::DatabaseInfo::Test("migration_rev91_tv_conflict".to_string())
+            .connect()
+            .await
+            .expect("Database connection failed.");
+        db.drop_database().await;
+        let guard = crate::test_teardown::TestDatabaseGuard::arm(&db).await;
+
+        {
+            #[allow(irrefutable_let_patterns)]
+            let Database::MongoDb(mongo) = db.clone() else {
+                // The migration scripts are MongoDB-only.
+                db.drop_database().await;
+                guard.disarm();
+                return;
+            };
+
+            let migrations = mongo.col::<Document>("migrations");
+            migrations
+                .insert_one(doc! { "_id": 0_i32, "revision": 90_i32 })
+                .await
+                .expect("the stored revision");
+            mongo
+                .db()
+                .run_command(doc! {
+                    "createIndexes": "tv_pairings",
+                    "indexes": [
+                        { "key": { "ttl_at": 1_i32 }, "name": "tv_pairings_ttl" }
+                    ]
+                })
+                .await
+                .expect("create the conflicting index");
+
+            let migration = std::panic::AssertUnwindSafe(super::migrate_database(&mongo))
+                .catch_unwind()
+                .await;
+            let Err(payload) = migration else {
+                panic!("revision 91 must refuse a conflicting index");
+            };
+            let message = payload
+                .downcast_ref::<String>()
+                .map(String::as_str)
+                .or_else(|| payload.downcast_ref::<&str>().copied())
+                .unwrap_or_default()
+                .to_string();
+            assert!(
+                message.starts_with("Failed to create Sloga TV indexes."),
+                "the panic must come from the index step: {message}"
+            );
+            assert_eq!(
+                migrations.find_one(doc! {}).await.expect("find"),
+                Some(doc! { "_id": 0_i32, "revision": 90_i32 }),
+                "the stored revision must not advance"
+            );
+
+            mongo
+                .db()
+                .run_command(doc! { "dropIndexes": "tv_pairings", "index": "tv_pairings_ttl" })
+                .await
+                .expect("drop the conflicting index");
+            super::migrate_database(&mongo).await;
+            assert_eq!(
+                migrations.find_one(doc! {}).await.expect("find"),
+                Some(doc! { "_id": 0_i32, "revision": super::LATEST_REVISION })
+            );
+            assert_has_the_revision_91_schema(&mongo).await;
+        }
+
+        db.drop_database().await;
+        guard.disarm();
+    }
+
     /// Revision 88 (the `<= 87` block) on a database stored at 87 creates
     /// the release counters' collection and TTL index, the chunked
     /// reservation index and the session path index, and returns
@@ -11070,8 +11630,8 @@ mod e2ee_dm_marks_migration_tests {
     }
 }
 
-/// The notification-prefs block (revision 89, LATEST 90). A renumber at land
-/// time changes the guard, the constant, the pin above and the `89` literals
+/// The notification-prefs block (revision 89). A renumber at land time
+/// changes the guard, the constant, the pin above and the `89` literal
 /// below.
 #[cfg(test)]
 mod notification_prefs_migration_tests {
@@ -11122,10 +11682,9 @@ mod notification_prefs_migration_tests {
     /// or the backfill removed from the block.
     #[test]
     fn the_notification_prefs_block_builds_the_shared_spec_then_backfills() {
-        assert_eq!(
-            LATEST_REVISION - 1,
-            89,
-            "the notification-prefs guard is the last"
+        assert!(
+            LATEST_REVISION - 1 >= 89,
+            "the notification-prefs guard is inside the ladder"
         );
         let block = block();
         let needles = [

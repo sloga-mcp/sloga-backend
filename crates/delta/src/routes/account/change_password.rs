@@ -2,6 +2,7 @@
 //! PATCH /account/change/password
 use iso8601_timestamp::Timestamp;
 use revolt_database::{
+    tv_cascade, tv_on_password_changed,
     util::password::{assert_safe, hash_password},
     Account, Database, ValidatedTicket,
 };
@@ -94,7 +95,13 @@ pub async fn change_password(
     account.password_absent = false;
 
     // Commit to database
-    account.save(db).await.map(|_| EmptyResponse)
+    account.save(db).await?;
+
+    tv_cascade("a password change", tv_on_password_changed(db, &account.id))
+        .await
+        .ok();
+
+    Ok(EmptyResponse)
 }
 
 #[cfg(test)]

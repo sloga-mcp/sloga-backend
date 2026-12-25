@@ -90,6 +90,7 @@ revolt-models = { workspace = true, features = [
     "rocket",
 ] }
 revolt-presence = { workspace = true }
+revolt-tv = { workspace = true }
 revolt-result = { workspace = true, features = ["rocket", "okapi"] }
 revolt-permissions = { workspace = true, features = ["schemas"] }
 revolt-ratelimits = { workspace = true, features = ["rocket"] }
@@ -109,6 +110,8 @@ revolt-database = { workspace = true, features = ["test-teardown"] }
 # `MockStripe` for `TestHarness::stripe`, so route tests script Stripe
 # instead of reaching the network. Test builds only.
 revolt-payments = { workspace = true, features = ["test-mock"] }
+# `sim::SimHome`, a home server for the Sloga TV route tests. Test builds only.
+revolt-tv = { workspace = true, features = ["simulator"] }
 # ES256 signing for the software passkey authenticator the verifier tests
 # use (`util/passkey_soft.rs`). Test builds only.
 p256 = { workspace = true }

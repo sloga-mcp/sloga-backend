@@ -76,18 +76,21 @@ async fn init_file_keyring() {
 }
 
 /// The `RUST_LOG` crond starts with: the operator's (or `info`), with the
-/// WebSocket frame logs forced off.
+/// WebSocket frame logs and the web client's connection logs forced off.
 ///
 /// tungstenite traces every frame's whole payload, and the Stoat reconcile's
 /// `Authenticate` frame carries the bot token (the REST calls mark theirs
 /// sensitive; a frame cannot be). A directive later in the list wins over an
 /// earlier one for the same module, so appending overrides `trace` set by
 /// hand.
+///
+/// The web client's connector is off for the same reason: it logs every address
+/// it connects to, and `tv_dns` connects to people's homes.
 fn log_filter(operator: Option<String>) -> String {
     let base = operator
         .filter(|value| !value.is_empty())
         .unwrap_or_else(|| "info".to_string());
-    format!("{base},tungstenite=off,tokio_tungstenite=off")
+    format!("{base},tungstenite=off,tokio_tungstenite=off,hyper_util::client::legacy::connect=off")
 }
 
 #[tokio::main]
@@ -150,6 +153,7 @@ async fn main() {
         cron_task_wrapper(takedown::task, db.clone(), amqp.clone()),
         cron_task_wrapper(purge_guests::task, db.clone(), amqp.clone()),
         cron_task_wrapper(guests_off_voice_sweep::task, db.clone(), amqp.clone()),
+        cron_task_wrapper(tv_dns::task, db.clone(), amqp.clone()),
     );
 }
 
@@ -197,6 +201,29 @@ mod tests {
         assert!(enabled(
             &log_filter(Some("trace".into())),
             "revolt_crond",
+            Level::Trace
+        ));
+    }
+
+    /// The connector logs the address of every connection, and the outside check
+    /// of home servers connects to people's homes.
+    #[test]
+    fn connection_addresses_stay_out_of_the_log() {
+        for operator in [None, Some("trace"), Some("hyper_util=trace")] {
+            let filter = log_filter(operator.map(str::to_string));
+            for target in [
+                "hyper_util::client::legacy::connect::http",
+                "hyper_util::client::legacy::connect::dns",
+            ] {
+                assert!(
+                    !enabled(&filter, target, Level::Error),
+                    "{operator:?} {target}"
+                );
+            }
+        }
+        assert!(enabled(
+            &log_filter(Some("trace".into())),
+            "hyper_util::client::legacy::pool",
             Level::Trace
         ));
     }
@@ -260,5 +287,12 @@ mod tests {
     #[test]
     fn guests_off_voice_sweep_is_registered_once() {
         assert_registered_once("guests_off_voice_sweep");
+    }
+
+    /// Addresses and certificates of home servers are kept up to date, and
+    /// taken back when the feature is switched off
+    #[test]
+    fn tv_dns_is_registered_once() {
+        assert_registered_once("tv_dns");
     }
 }

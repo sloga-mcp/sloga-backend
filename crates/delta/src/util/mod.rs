@@ -14,6 +14,7 @@ pub mod slowmode;
 pub mod softres;
 pub mod softres_catalog;
 pub mod threads;
+pub mod tv;
 
 #[cfg(test)]
 mod auth_guard_tests;

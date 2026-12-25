@@ -419,6 +419,26 @@ pub enum ErrorType {
     /// The payment provider failed or returned an unusable response
     PaymentProviderError,
 
+    // ? Sloga TV errors
+    /// The pairing code is wrong, expired or was already answered
+    TvCodeInvalid,
+    /// Too many codes or sign-ins were tried; `retry_after` is in
+    /// seconds
+    TvTooManyAttempts {
+        retry_after: u64,
+    },
+    /// The account is at one of its Sloga TV limits
+    TvLimitReached {
+        max: usize,
+    },
+    /// This instance takes no more home servers
+    TvFull,
+    /// The home server is already shared with this user, or they already have
+    /// an invite
+    TvShareExists,
+    /// The user may not watch on this home server
+    TvNoAccess,
+
     // ? Protected channel errors
     /// The channel's Text group is mid-resecure; the client refreshes its
     /// seats and text group, then retries. `reason` is one of
