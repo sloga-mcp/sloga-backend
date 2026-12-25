@@ -92,8 +92,8 @@ pub const PROT_PUSH_FREEZE: &str =
     "A Protected channel you're in is frozen. Messages can't be sent until it's topped up.";
 /// Push text of the Deleted notice (expiry only)
 pub const PROT_PUSH_DELETED: &str = concat!(
-    "A Protected channel you were in was deleted from Sloga's servers ",
-    "because it ran out of Prot."
+    "The protected messages in a channel you were in were deleted from ",
+    "Sloga's servers because the channel ran out of Prot."
 );
 
 /// Every contribution publishes through this, per process (12.1)
@@ -1493,7 +1493,7 @@ pub fn prot_push_body(kind: ProtNoticeKind, rules: &ProtTankRules) -> String {
 
 /// The date an owner email carries (12.4): Grace = grace end; Freeze = the
 /// earliest deletion (only while deletion is on); Final = the earliest
-/// deletion the guard allows; Deleted = when it ended
+/// deletion the guard allows; Deleted = when the messages were deleted
 fn email_date(
     tank: &ProtTank,
     kind: ProtNoticeKind,
@@ -1512,7 +1512,7 @@ fn email_date(
             at.saturating_add(window)
                 .max(now_ms.saturating_add(days_ms(rules.final_notice_days())))
         }),
-        ProtNoticeKind::Deleted => tank.ended_at.or(Some(now_ms)),
+        ProtNoticeKind::Deleted => tank.purged_at.or(Some(now_ms)),
         ProtNoticeKind::Freeze | ProtNoticeKind::Warn(_) => None,
     }
 }
@@ -1720,7 +1720,8 @@ async fn land_or_abandon(
 /// 26). A delete cut short is finished by its retry; a file whose send landed
 /// after the mark is the reconciler's. Any other channel is purged behind its
 /// Deleted tombstone; the purge refuses without one, and the pass is not
-/// counted.
+/// counted. Nor is it while the server is under a legal hold: nothing goes,
+/// and every tick asks again until the hold is cleared.
 async fn purge_tank_content(db: &Database, tank: &ProtTank, now_ms: i64) -> Result<()> {
     if let Some(channel_id) = tank_channel(tank) {
         let channel_gone = match db.fetch_channel(channel_id).await {
@@ -1742,7 +1743,14 @@ async fn purge_tank_content(db: &Database, tank: &ProtTank, now_ms: i64) -> Resu
                 tank.purge_passes + 1
             );
         } else {
-            let counts = db.purge_protected_channel_content(channel_id).await?;
+            let Some(counts) = db.purge_protected_channel_content(channel_id).await? else {
+                log::info!(
+                    "PROT_PURGE_HELD tank={} channel={channel_id}: the server is under a legal \
+                     hold; the pass waits",
+                    tank.id
+                );
+                return Ok(());
+            };
             log::info!(
                 "prot: tank {} purge pass {}: {} messages, {} groups, {} commits, {} join \
                  intents, {} envelopes, {} blobs",
@@ -1807,7 +1815,9 @@ async fn finish_settlement(
         }
     }
     publish_tank_now(db, &settled, rules, now_ms).await;
-    if settled.settle_cause == Some(ProtSettleCause::Expiry) {
+    // Not while a legal hold keeps the messages: the purge that deletes them
+    // sends it (`purge_ended_tank`)
+    if settled.settle_cause == Some(ProtSettleCause::Expiry) && settled.purge_passes > 0 {
         send_prot_notices(
             db,
             amqp,
@@ -2235,7 +2245,7 @@ async fn notice_pass(
     let since = now_ms.saturating_sub(DAY_MS);
     for tank in deleted.iter().filter(|tank| {
         tank.settle_cause == Some(ProtSettleCause::Expiry)
-            && tank.ended_at.is_some_and(|ended| ended >= since)
+            && tank.purged_at.is_some_and(|at| at >= since)
     }) {
         if let Err(err) = notify_tank(db, amqp, tank, rules, now_ms).await {
             log::error!("PROT_CLOCK_FAILED tank={} step=notice: {err:?}", tank.id);
@@ -2248,7 +2258,7 @@ async fn notice_pass(
 /// that crashed after its first transaction), then purge pass 1. Pass 1: the
 /// second purge an hour after the first, which catches a send that read the
 /// state before the stage CAS.
-async fn purge_pass(db: &Database, now_ms: i64) {
+async fn purge_pass(db: &Database, amqp: &dyn ProtNotifier, rules: &ProtTankRules, now_ms: i64) {
     let mut after: Option<String> = None;
     for _ in 0..PROT_MAX_PAGES {
         let page = match db
@@ -2264,7 +2274,7 @@ async fn purge_pass(db: &Database, now_ms: i64) {
         let full = i64::try_from(page.len()).unwrap_or(i64::MAX) >= PROT_TANK_PAGE;
         after = page.last().map(|tank| tank.id.clone());
         for tank in &page {
-            if let Err(err) = purge_ended_tank(db, tank, now_ms).await {
+            if let Err(err) = purge_ended_tank(db, amqp, tank, rules, now_ms).await {
                 log::error!("PROT_CLOCK_FAILED tank={} step=purge: {err:?}", tank.id);
             }
         }
@@ -2274,13 +2284,34 @@ async fn purge_pass(db: &Database, now_ms: i64) {
     }
 }
 
-async fn purge_ended_tank(db: &Database, tank: &ProtTank, now_ms: i64) -> Result<()> {
+async fn purge_ended_tank(
+    db: &Database,
+    amqp: &dyn ProtNotifier,
+    tank: &ProtTank,
+    rules: &ProtTankRules,
+    now_ms: i64,
+) -> Result<()> {
     match tank.purge_passes {
         0 => {
             for goal in db.fetch_open_prot_goals_by_tank(&tank.id).await? {
                 close_with_returns(db, &goal.id, now_ms).await?;
             }
-            purge_tank_content(db, tank, now_ms).await
+            purge_tank_content(db, tank, now_ms).await?;
+            // The first purge that went through: only now is the channel shown
+            // as deleted, and an Expiry's members told
+            let Some(purged) = db
+                .fetch_prot_tank(&tank.id)
+                .await?
+                .filter(|current| current.purge_passes > 0)
+            else {
+                return Ok(());
+            };
+            publish_tank_now(db, &purged, rules, now_ms).await;
+            if purged.settle_cause == Some(ProtSettleCause::Expiry) {
+                send_prot_notices(db, amqp, &purged, &[ProtNoticeKind::Deleted], rules, now_ms)
+                    .await?;
+            }
+            Ok(())
         }
         1 if tank
             .purged_at
@@ -2333,7 +2364,7 @@ async fn run_clock(db: &Database, amqp: &dyn ProtNotifier, rules: &ProtTankRules
     }
 
     // 7. Always: purge passes of ended tanks
-    purge_pass(db, now_ms).await;
+    purge_pass(db, amqp, rules, now_ms).await;
 }
 
 /// The crond body of `prot_tank_clock` (13.1): one tick at `now_ms`. Reads
@@ -3061,8 +3092,8 @@ mod tests {
             ),
             (
                 ProtNoticeKind::Deleted,
-                "A Protected channel you were in was deleted from Sloga's servers because it ran \
-                 out of Prot.",
+                "The protected messages in a channel you were in were deleted from Sloga's \
+                 servers because the channel ran out of Prot.",
             ),
         ];
         for (kind, text) in expected {
@@ -3402,6 +3433,106 @@ mod tests {
         // Never twice
         run_clock(&db, &rec, &rules, at(70, 2)).await;
         assert!(rec.take_bodies().is_empty());
+        drop_db(&db).await;
+    }
+
+    /// 6.5 (owner decision 2026-12-22): while the server is under a legal hold
+    /// the clock deletes nothing and counts no purge pass, however often it
+    /// runs; the first tick after the hold is cleared purges. Control: the
+    /// held purge counted as a pass (the message is then never deleted).
+    #[tokio::test]
+    async fn the_clock_waits_for_a_legal_hold_and_then_purges() {
+        let db = test_db().await;
+        let rules = rules();
+        let w = world(&db).await;
+        let launched = active_tank(&db, &w, &rules, at(0, 0)).await;
+        let message = ciphertext_message(&db, &w.channel, &w.owner.id).await;
+        let rec = Recorder::default();
+        run_clock(&db, &rec, &rules, at(40, 1)).await;
+        db.begin_prot_settlement(&launched.id, ProtSettleCause::Expiry, at(70, 0))
+            .await
+            .unwrap()
+            .expect("begun");
+        db.settle_prot_tank(&launched.id, at(70, 0)).await.unwrap();
+        db.set_server_legal_hold(&revolt_database::ServerLegalHold {
+            id: w.server.clone(),
+            set_at: timestamp_of(at(69, 0)),
+            set_by: "01ADMIN0000000000000000000".to_string(),
+            note: None,
+        })
+        .await
+        .unwrap();
+
+        for hour in [1, 3, 5] {
+            run_clock(&db, &rec, &rules, at(70, hour)).await;
+            assert_eq!(tank(&db, &launched.id).await.purge_passes, 0);
+            assert!(message_exists(&db, &message).await);
+        }
+
+        db.clear_server_legal_hold(&w.server).await.unwrap();
+        run_clock(&db, &rec, &rules, at(70, 6)).await;
+        assert_eq!(tank(&db, &launched.id).await.purge_passes, 1);
+        assert!(!message_exists(&db, &message).await);
+        run_clock(&db, &rec, &rules, at(70, 8)).await;
+        assert_eq!(tank(&db, &launched.id).await.purge_passes, 2);
+        drop_db(&db).await;
+    }
+
+    /// Owner decision 2026-12-22: nobody is told their messages were deleted
+    /// while a legal hold keeps them. The tank expires under a hold: no push,
+    /// no email, and the apps still read it as closing. Days after the end the
+    /// hold is cleared: the next tick deletes the messages and sends the
+    /// notice once, dated that day. Control: the `purge_passes` condition
+    /// removed in `finish_settlement`.
+    #[tokio::test]
+    async fn the_deleted_notice_waits_for_a_legal_hold() {
+        let db = test_db().await;
+        let rules = rules();
+        let w = world(&db).await;
+        let launched = active_tank(&db, &w, &rules, at(0, 0)).await;
+        let message = ciphertext_message(&db, &w.channel, &w.owner.id).await;
+        let rec = Recorder::default();
+        run_clock(&db, &rec, &rules, at(61, 1)).await;
+        rec.take_bodies();
+        rec.take_emails();
+        db.set_server_legal_hold(&revolt_database::ServerLegalHold {
+            id: w.server.clone(),
+            set_at: timestamp_of(at(65, 0)),
+            set_by: "01ADMIN0000000000000000000".to_string(),
+            note: None,
+        })
+        .await
+        .unwrap();
+
+        for now in [at(71, 1), at(71, 3), at(75, 0)] {
+            run_clock(&db, &rec, &rules, now).await;
+            let held = tank(&db, &launched.id).await;
+            assert_eq!(held.stage, v0::ProtTankStage::Deleted);
+            assert_eq!(held.settle_cause, Some(ProtSettleCause::Expiry));
+            assert_eq!(held.purge_passes, 0);
+            assert_eq!(
+                prot_tank_summary(&held, None, &rules, now).stage,
+                v0::ProtTankStage::Settling
+            );
+            assert!(message_exists(&db, &message).await);
+            assert!(rec.take_bodies().is_empty());
+            assert!(rec.take_emails().is_empty());
+        }
+
+        db.clear_server_legal_hold(&w.server).await.unwrap();
+        run_clock(&db, &rec, &rules, at(75, 1)).await;
+        assert!(!message_exists(&db, &message).await);
+        assert_eq!(rec.take_bodies(), vec![PROT_PUSH_DELETED.to_string()]);
+        assert_eq!(
+            rec.take_emails(),
+            vec![(w.owner.id.clone(), ProtNoticeKind::Deleted, Some(at(75, 1)))]
+        );
+        for now in [at(75, 3), at(75, 5)] {
+            run_clock(&db, &rec, &rules, now).await;
+            assert!(rec.take_bodies().is_empty());
+            assert!(rec.take_emails().is_empty());
+        }
+        assert_eq!(tank(&db, &launched.id).await.purge_passes, 2);
         drop_db(&db).await;
     }
 

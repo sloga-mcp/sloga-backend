@@ -179,7 +179,13 @@ pub trait AbstractProtTanks: Sync + Send {
         reason: &str,
         now: i64,
     ) -> Result<ProtTermination>; // 9.5
-    async fn purge_protected_channel_content(&self, channel_id: &str) -> Result<ProtPurgeCounts>; // 6.5
+    /// 6.5. Keeps the plaintext the owner chose to keep at protect time (at or
+    /// below the history boundary, no wipe requested); everything else goes.
+    /// `None`: a legal hold on the server stopped it, the pass is not done.
+    async fn purge_protected_channel_content(
+        &self,
+        channel_id: &str,
+    ) -> Result<Option<ProtPurgeCounts>>;
     async fn mark_prot_tank_purged(&self, tank_id: &str, now: i64) -> Result<()>; // purge_passes += 1
 }
 
@@ -2617,6 +2623,191 @@ mod tests {
         });
     }
 
+    /// 8.6 (owner decision 2026-12-22, the window stays): every contributor
+    /// seated in time gets nothing back at the 7-day check, and the tank keeps
+    /// it all; one unseated after the check still gets nothing. The control
+    /// is `seven_day_return_example_tank_720`, where C has no seat.
+    #[tokio::test]
+    async fn seven_day_check_returns_nothing_when_every_contributor_is_seated() {
+        database_test!(|db| async move {
+            setup(&db).await;
+            let rules = rules();
+            insert_server(&db, SERVER).await;
+            let (goal, tank) = launched(
+                &db,
+                SERVER,
+                CHANNEL,
+                10,
+                &[(OWNER, 600), (A, 400), (C, 200)],
+                at(0, 0),
+                &rules,
+            )
+            .await;
+            // Seated late, but before the check
+            db.put_seat_list(
+                CHANNEL,
+                &seat_list(CHANNEL, 2, &[OWNER, A, C], at(6, 23)),
+                true,
+                timestamp(at(6, 23)),
+                None,
+            )
+            .await
+            .unwrap();
+            let before = balance(&db, &prot_tank_account(&tank.id)).await;
+
+            assert!(db
+                .return_unseated_launch_pledges(&goal.id, at(7, 1))
+                .await
+                .unwrap()
+                .is_empty());
+            assert!(self::goal(&db, &goal.id).await.refund7_done);
+            assert_eq!(balance(&db, &prot_tank_account(&tank.id)).await, before);
+
+            db.put_seat_list(
+                CHANNEL,
+                &seat_list(CHANNEL, 3, &[OWNER, A], at(7, 2)),
+                true,
+                timestamp(at(7, 2)),
+                Some("left the test"),
+            )
+            .await
+            .unwrap();
+            assert!(db
+                .return_unseated_launch_pledges(&goal.id, at(8, 1))
+                .await
+                .unwrap()
+                .is_empty());
+            assert_eq!(balance(&db, &prot_tank_account(&tank.id)).await, before);
+        });
+    }
+
+    /// Owner decision 2026-12-22: nobody reads the channel and then gets their
+    /// Prot back. C was let in and is out again before the check: nothing for
+    /// C. B had a seat but never received the keys: the Prot goes back.
+    /// Control: the check asks for an ACTIVE seat instead (C is paid too).
+    #[tokio::test]
+    async fn seven_day_return_pays_nobody_who_was_let_in() {
+        database_test!(|db| async move {
+            setup(&db).await;
+            let rules = rules();
+            insert_server(&db, SERVER).await;
+            let (goal, tank) = launched(
+                &db,
+                SERVER,
+                CHANNEL,
+                10,
+                &[(OWNER, 600), (B, 400), (C, 200)],
+                at(0, 0),
+                &rules,
+            )
+            .await;
+            db.put_seat_list(
+                CHANNEL,
+                &seat_list(CHANNEL, 2, &[OWNER, B, C], at(0, 1)),
+                true,
+                timestamp(at(0, 1)),
+                None,
+            )
+            .await
+            .unwrap();
+            stamp_keys_received(&db, CHANNEL, C, at(0, 2)).await;
+            db.put_seat_list(
+                CHANNEL,
+                &seat_list(CHANNEL, 3, &[OWNER], at(6, 0)),
+                true,
+                timestamp(at(6, 0)),
+                Some("out before the check"),
+            )
+            .await
+            .unwrap();
+            for seat in db.fetch_channel_seats(CHANNEL).await.unwrap() {
+                assert_eq!(seat.is_active(), seat.user_id == OWNER, "{seat:?}");
+            }
+
+            let returned = db
+                .return_unseated_launch_pledges(&goal.id, at(7, 1))
+                .await
+                .unwrap();
+            let paid: Vec<(String, i64)> = returned
+                .iter()
+                .map(|row| (row.credit.clone(), row.amount))
+                .collect();
+            assert_eq!(paid, vec![(prot_user_account(B), 400)]);
+            assert_eq!(
+                balance(&db, &prot_tank_account(&tank.id)).await,
+                1_160 - 400
+            );
+        });
+    }
+
+    /// Owner decision 2026-12-22: a channel with a thread can never be
+    /// protected (S1 decision 13), so a launch on it is refused with its own
+    /// error, writes nothing and leaves the goal Funded. A thread of another
+    /// channel does not count, and once the thread is gone the launch works.
+    /// Control: the thread check removed from either driver's launch.
+    #[tokio::test]
+    #[allow(clippy::disallowed_methods)]
+    async fn launch_refuses_a_channel_with_threads() {
+        database_test!(|db| async move {
+            setup(&db).await;
+            let rules = rules();
+            insert_server(&db, SERVER).await;
+            insert_channel(&db, CHANNEL, SERVER).await;
+            insert_channel(&db, CHANNEL_2, SERVER).await;
+            fund(&db, A, 1_200).await;
+            let now = at(0, 10);
+            let goal = db
+                .create_prot_goal(&launch_goal(SERVER, 10, 1_200, now))
+                .await
+                .unwrap();
+            pledge(&db, A, &goal.id, 1_200, now + 1).await.unwrap();
+            let launch = ProtLaunchInput {
+                goal_id: goal.id.clone(),
+                channel_id: CHANNEL.to_string(),
+                owner_id: OWNER.to_string(),
+                rules: rules.clone(),
+                now: now + 10,
+            };
+            let thread = |id: String, parent: &str| -> Channel {
+                serde_json::from_value(serde_json::json!({
+                    "channel_type": "Thread",
+                    "_id": id,
+                    "server": SERVER,
+                    "parent_channel": parent,
+                    "name": "thread",
+                    "creator": OWNER,
+                }))
+                .unwrap()
+            };
+            let on_it = thread(channel_id(3_200), CHANNEL);
+            db.insert_channel(&on_it).await.unwrap();
+            db.insert_channel(&thread(channel_id(3_201), CHANNEL_2))
+                .await
+                .unwrap();
+
+            let refused = db.launch_prot_goal(&launch).await;
+            assert!(is_error(&refused, "ProtChannelHasThreads"), "{refused:?}");
+            assert_eq!(
+                self::goal(&db, &goal.id).await.state,
+                v0::ProtGoalState::Funded
+            );
+            assert!(db
+                .fetch_prot_tank_by_channel(CHANNEL)
+                .await
+                .unwrap()
+                .is_none());
+            assert!(db
+                .fetch_channel_entitlement(CHANNEL)
+                .await
+                .unwrap()
+                .is_none());
+
+            db.delete_channel(&on_it).await.unwrap();
+            let (started, _) = db.launch_prot_goal(&launch).await.unwrap();
+            assert_eq!(started.state, v0::ProtGoalState::Launching);
+        });
+    }
+
     #[tokio::test]
     async fn seven_day_return_example_tank_720() {
         database_test!(|db| async move {
@@ -3351,7 +3542,10 @@ mod tests {
                 (due[0].id.clone(), due[0].purge_passes),
                 (tank.id.clone(), 0)
             );
-            db.purge_protected_channel_content(CHANNEL).await.unwrap();
+            db.purge_protected_channel_content(CHANNEL)
+                .await
+                .unwrap()
+                .expect("no legal hold");
             db.mark_prot_tank_purged(&tank.id, at(36, 3)).await.unwrap();
             let once = self::tank(&db, &tank.id).await;
             assert_eq!((once.purge_passes, once.purged_at), (1, Some(at(36, 3))));
@@ -3361,7 +3555,10 @@ mod tests {
                 db.fetch_prot_tanks_to_purge(None, 10).await.unwrap().len(),
                 1
             );
-            db.purge_protected_channel_content(CHANNEL).await.unwrap();
+            db.purge_protected_channel_content(CHANNEL)
+                .await
+                .unwrap()
+                .expect("no legal hold");
             db.mark_prot_tank_purged(&tank.id, at(36, 4)).await.unwrap();
             assert!(db
                 .fetch_prot_tanks_to_purge(None, 10)
@@ -3680,7 +3877,11 @@ mod tests {
             let seats_before = db.fetch_channel_seats(CHANNEL).await.unwrap();
             assert!(!seats_before.is_empty());
 
-            let counts = db.purge_protected_channel_content(CHANNEL).await.unwrap();
+            let counts = db
+                .purge_protected_channel_content(CHANNEL)
+                .await
+                .unwrap()
+                .expect("no legal hold");
             assert_eq!(
                 (
                     counts.messages,
@@ -3713,7 +3914,11 @@ mod tests {
             assert!(db.fetch_mls_group(&old_text.id).await.is_err());
 
             // The second pass finds nothing left
-            let counts = db.purge_protected_channel_content(CHANNEL).await.unwrap();
+            let counts = db
+                .purge_protected_channel_content(CHANNEL)
+                .await
+                .unwrap()
+                .expect("no legal hold");
             assert_eq!(
                 (
                     counts.messages,
@@ -3753,7 +3958,11 @@ mod tests {
                 .unwrap();
             db.settle_prot_tank(&tank.id, at(36, 2)).await.unwrap();
 
-            let counts = db.purge_protected_channel_content(CHANNEL).await.unwrap();
+            let counts = db
+                .purge_protected_channel_content(CHANNEL)
+                .await
+                .unwrap()
+                .expect("no legal hold");
             assert_eq!((counts.blobs, counts.messages), (3, 1));
             for id in [&attached, &loose, &pending.id] {
                 let row = blob_row(&db, CHANNEL, id).await;
@@ -3772,18 +3981,16 @@ mod tests {
                 blob_row(&db, CHANNEL_2, &elsewhere).await.state,
                 crate::ProtectedBlobState::Uploaded
             );
-            assert_eq!(
-                db.fetch_protected_storage(CHANNEL_2).await.unwrap().used,
-                5
-            );
+            assert_eq!(db.fetch_protected_storage(CHANNEL_2).await.unwrap().used, 5);
 
             // The second pass marks nothing and does not release twice
-            let counts = db.purge_protected_channel_content(CHANNEL).await.unwrap();
+            let counts = db
+                .purge_protected_channel_content(CHANNEL)
+                .await
+                .unwrap()
+                .expect("no legal hold");
             assert_eq!((counts.blobs, counts.messages), (0, 0));
-            assert_eq!(
-                db.fetch_protected_storage(CHANNEL).await.unwrap(),
-                released
-            );
+            assert_eq!(db.fetch_protected_storage(CHANNEL).await.unwrap(), released);
         });
     }
 
@@ -3836,7 +4043,11 @@ mod tests {
                 .unwrap();
             db.settle_prot_tank(&tank.id, at(36, 2)).await.unwrap();
 
-            let counts = db.purge_protected_channel_content(CHANNEL).await.unwrap();
+            let counts = db
+                .purge_protected_channel_content(CHANNEL)
+                .await
+                .unwrap()
+                .expect("no legal hold");
             let mut moved = 0;
             for id in [&plain, &held, &loose] {
                 let row = blob_row(&db, CHANNEL, id).await;
@@ -3853,10 +4064,207 @@ mod tests {
             assert_eq!((kept.used, kept.reserved), (20, 0));
 
             // The second pass still leaves it, and moves nothing
-            let counts = db.purge_protected_channel_content(CHANNEL).await.unwrap();
+            let counts = db
+                .purge_protected_channel_content(CHANNEL)
+                .await
+                .unwrap()
+                .expect("no legal hold");
             assert_eq!(counts.blobs, 0);
             assert_eq!(blob_row(&db, CHANNEL, &held).await, held_before);
             assert_eq!(db.fetch_protected_storage(CHANNEL).await.unwrap(), kept);
+        });
+    }
+
+    /// Put a message row in as stored, past the insert guard (which refuses
+    /// plaintext in a protected channel): the history a protect kept
+    async fn store_row(db: &Database, message: &Message) {
+        match db {
+            Database::Reference(reference) => {
+                reference
+                    .messages
+                    .lock()
+                    .await
+                    .insert(message.id.clone(), message.clone());
+            }
+            #[cfg(feature = "mongodb")]
+            Database::MongoDb(mongo) => {
+                mongo
+                    .col::<Message>("messages")
+                    .insert_one(message)
+                    .await
+                    .unwrap();
+            }
+        }
+    }
+
+    /// Write CHANNEL's `protected_history` directly
+    async fn set_history(db: &Database, history: crate::ProtectedHistory) {
+        match db {
+            Database::Reference(reference) => {
+                let mut channels = reference.channels.lock().await;
+                let Some(Channel::TextChannel {
+                    protected_history, ..
+                }) = channels.get_mut(CHANNEL)
+                else {
+                    panic!("CHANNEL is a stored text channel");
+                };
+                *protected_history = Some(Box::new(history));
+            }
+            #[cfg(feature = "mongodb")]
+            Database::MongoDb(mongo) => {
+                let result = mongo
+                    .col::<bson::Document>("channels")
+                    .update_one(
+                        doc! { "_id": CHANNEL },
+                        doc! { "$set": {
+                            "protected_history": bson::to_bson(&history).unwrap()
+                        } },
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(result.matched_count, 1);
+            }
+        }
+    }
+
+    /// An expired tank of CHANNEL (Deleted tombstone, not purged) whose
+    /// protect had history with boundary B and the wipe state `wipe`. The
+    /// ids: plaintext below B, plaintext AT B, ciphertext below B,
+    /// ciphertext above B, plaintext above B.
+    async fn expired_with_history(db: &Database, wipe: crate::HistoryWipe) -> [String; 5] {
+        setup(db).await;
+        let rules = rules();
+        let tank = frozen_tank(db, &rules).await;
+        let id = |n: u32| format!("01J9Z3K4M5N6P7Q8R9S0V{n:05}");
+        let plain = |n: u32| Message {
+            id: id(n),
+            channel: CHANNEL.to_string(),
+            author: A.to_string(),
+            content: Some("before the protect".to_string()),
+            ..Default::default()
+        };
+        let sealed = |n: u32| Message {
+            id: id(n),
+            ..ciphertext_message(CHANNEL, A, 1)
+        };
+        for row in [plain(1), plain(3), sealed(2), sealed(4), plain(5)] {
+            store_row(db, &row).await;
+        }
+        set_history(
+            db,
+            crate::ProtectedHistory {
+                boundary: id(3),
+                wipe,
+            },
+        )
+        .await;
+        db.begin_prot_settlement(&tank.id, ProtSettleCause::Expiry, at(36, 1))
+            .await
+            .unwrap();
+        db.settle_prot_tank(&tank.id, at(36, 2)).await.unwrap();
+        [id(1), id(3), id(2), id(4), id(5)]
+    }
+
+    /// 6.5 (owner decision 2026-12-22): the owner kept the earlier messages
+    /// at protect time, so the purge keeps the plaintext at or below B and
+    /// deletes everything else; a second pass finds nothing. Control: the
+    /// purge ignores the boundary (`prot_purge_kept_boundary` answers None).
+    #[tokio::test]
+    async fn purge_keeps_the_history_the_owner_chose_to_keep() {
+        database_test!(|db| async move {
+            let [old, at_boundary, ..] = expired_with_history(&db, crate::HistoryWipe::None).await;
+
+            let counts = db
+                .purge_protected_channel_content(CHANNEL)
+                .await
+                .unwrap()
+                .expect("no legal hold");
+            assert_eq!(counts.messages, 3);
+            assert_eq!(
+                channel_message_ids(&db, CHANNEL).await,
+                vec![old.clone(), at_boundary.clone()]
+            );
+
+            let counts = db
+                .purge_protected_channel_content(CHANNEL)
+                .await
+                .unwrap()
+                .expect("no legal hold");
+            assert_eq!(counts.messages, 0);
+            assert_eq!(
+                channel_message_ids(&db, CHANNEL).await,
+                vec![old, at_boundary]
+            );
+        });
+    }
+
+    /// The owner chose to delete the earlier messages: a purge that comes
+    /// before the `history_wipes` job keeps nothing. Control:
+    /// `prot_purge_kept_boundary` without its `HistoryWipe::None` guard.
+    #[tokio::test]
+    async fn purge_keeps_nothing_once_the_wipe_was_requested() {
+        database_test!(|db| async move {
+            expired_with_history(
+                &db,
+                crate::HistoryWipe::Requested {
+                    at: timestamp(at(0, 1)),
+                    by: OWNER.to_string(),
+                },
+            )
+            .await;
+            let counts = db
+                .purge_protected_channel_content(CHANNEL)
+                .await
+                .unwrap()
+                .expect("no legal hold");
+            assert_eq!(counts.messages, 5);
+            assert!(channel_message_ids(&db, CHANNEL).await.is_empty());
+        });
+    }
+
+    /// 6.5 (owner decision 2026-12-22): under a legal hold on its server a
+    /// purge deletes nothing and marks nothing; a hold on another server does
+    /// not count; once the hold is cleared the purge runs. Control: both hold
+    /// checks of a driver removed.
+    #[tokio::test]
+    async fn a_legal_hold_stops_the_purge_until_it_is_cleared() {
+        database_test!(|db| async move {
+            setup(&db).await;
+            let rules = rules();
+            let tank = frozen_tank(&db, &rules).await;
+            let message = ciphertext_message(CHANNEL, A, 1);
+            db.insert_message(&message).await.unwrap();
+            let attached = attached_blob(&db, CHANNEL, 50, &message.id).await;
+            db.begin_prot_settlement(&tank.id, ProtSettleCause::Expiry, at(36, 1))
+                .await
+                .unwrap();
+            db.settle_prot_tank(&tank.id, at(36, 2)).await.unwrap();
+
+            let hold = |server: &str| crate::ServerLegalHold {
+                id: server.to_string(),
+                set_at: timestamp(at(36, 0)),
+                set_by: ADMIN.to_string(),
+                note: None,
+            };
+            db.set_server_legal_hold(&hold(SERVER)).await.unwrap();
+            db.set_server_legal_hold(&hold(OTHER_SERVER)).await.unwrap();
+            let blob_before = blob_row(&db, CHANNEL, &attached).await;
+            assert_eq!(
+                db.purge_protected_channel_content(CHANNEL).await.unwrap(),
+                None
+            );
+            assert!(db.fetch_message(&message.id).await.is_ok());
+            assert_eq!(blob_row(&db, CHANNEL, &attached).await, blob_before);
+            assert_eq!(blob_before.state, crate::ProtectedBlobState::Attached);
+
+            db.clear_server_legal_hold(SERVER).await.unwrap();
+            let counts = db
+                .purge_protected_channel_content(CHANNEL)
+                .await
+                .unwrap()
+                .expect("the hold was cleared");
+            assert_eq!((counts.blobs, counts.messages), (1, 1));
+            assert!(db.fetch_message(&message.id).await.is_err());
         });
     }
 
@@ -4412,7 +4820,8 @@ mod tests {
             db.settle_prot_tank(tank_id, now).await.unwrap();
             db.purge_protected_channel_content(&channel_of(&stored))
                 .await
-                .unwrap();
+                .unwrap()
+                .expect("no legal hold");
             db.mark_prot_tank_purged(tank_id, now).await.unwrap();
             ran += 1;
         }

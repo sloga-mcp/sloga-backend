@@ -210,6 +210,7 @@ impl<'r> Responder<'r, 'static> for Error {
             ErrorType::ProtHeldPurchase => Status::Forbidden,
             ErrorType::ProtTankFrozen => Status::Forbidden,
             ErrorType::ProtGoalClosed => Status::Conflict,
+            ErrorType::ProtChannelHasThreads => Status::BadRequest,
             ErrorType::ProtNotEligible => Status::Forbidden,
             ErrorType::ProtTierBelowSeats => Status::Conflict,
             ErrorType::ProtIdempotencyConflict => Status::Conflict,
@@ -493,7 +494,7 @@ mod tests {
         let client = Client::untracked(rocket::build()).unwrap();
         let request = client.get("/");
 
-        let cases: [(Error, u16); 13] = [
+        let cases: [(Error, u16); 14] = [
             (
                 create_error!(InsufficientProt {
                     needed: 500,
@@ -508,6 +509,7 @@ mod tests {
             (create_error!(ProtHeldPurchase), 403),
             (create_error!(ProtTankFrozen), 403),
             (create_error!(ProtGoalClosed), 409),
+            (create_error!(ProtChannelHasThreads), 400),
             (create_error!(ProtNotEligible), 403),
             (create_error!(ProtTierBelowSeats), 409),
             (create_error!(ProtIdempotencyConflict), 409),

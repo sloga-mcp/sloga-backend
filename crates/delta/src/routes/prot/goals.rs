@@ -1,7 +1,7 @@
 use revolt_database::{now_ms, Database, User};
 use revolt_models::v0;
 use revolt_payments::engine;
-use revolt_result::Result;
+use revolt_result::{create_error, Result};
 use rocket::{serde::json::Json, State};
 
 use super::{read_rules, refuse_bots, validate, write_rules};
@@ -169,7 +169,8 @@ pub async fn cancel_prot_goal(
 /// channel of the same server. The channel may already have messages while
 /// the server's history setting is on, as for a direct protect. The channel
 /// gets its tank; the pledges move into it once the owner's device protects
-/// the channel.
+/// the channel. A channel with threads is refused: it could never be
+/// protected.
 #[openapi(tag = "Prot")]
 #[post("/goals/<goal_id>/launch", data = "<data>")]
 pub async fn launch_prot_goal(
@@ -180,6 +181,13 @@ pub async fn launch_prot_goal(
 ) -> Result<Json<v0::ProtGoalView>> {
     refuse_bots(&user)?;
     let rules = write_rules().await?;
+    // A launch the owner's device could not protect would only time out. And
+    // without `formats_v2` it would protect with the old group ids, which
+    // anyone can compute from the channel id (R24).
+    let flags = revolt_config::config().await.features.protected_channels;
+    if !flags.enabled || !flags.formats_v2 {
+        return Err(create_error!(ProtDisabled));
+    }
     let data = data.into_inner();
     validate(&data)?;
 
@@ -199,8 +207,8 @@ mod tests {
     use ulid::Ulid;
 
     use super::super::tests::{
-        balance, call, db_pledge, goal, new_launch_goal, ok_json, refused, tank, wallet, Caller,
-        World, FUNDS, TARGET,
+        balance, call, db_pledge, goal, launch_flags, new_launch_goal, ok_json, refused, tank,
+        wallet, Caller, World, FUNDS, TARGET,
     };
 
     fn goal_view(body: Value) -> v0::ProtGoalView {
@@ -222,6 +230,7 @@ mod tests {
     }
 
     async fn launch_goal_through_the_routes_case() {
+        launch_flags(true, false).await;
         let w = World::new().await;
         let h = &w.harness;
         let goals = w.server_path("goals");
@@ -369,14 +378,31 @@ mod tests {
         refused(response, Status::NotFound, "NotFound").await;
     }
 
-    /// S4's `history_setting`, which a launch onto a channel with history
-    /// follows exactly like a direct protect. Once per test process
-    /// (`overwrite_config`, nextest only).
-    async fn history_setting(on: bool) {
-        revolt_config::overwrite_config(|settings| {
-            settings.features.protected_channels.history_setting = on;
+    /// With `formats_v2` off nothing launches: the channel would be protected
+    /// with the old, guessable group ids (R24). The owner's POST launch of a
+    /// funded goal onto an empty channel answers `ProtDisabled`, the goal
+    /// stays Funded and the channel gets no tank. Control: the check removed
+    /// from the route (the launch answers 200).
+    #[test]
+    fn a_launch_needs_formats_v2() {
+        crate::util::test::rt().block_on(async {
+            launch_flags(false, false).await;
+            let w = World::new().await;
+            let h = &w.harness;
+            let created = new_launch_goal(h, &w.server, &w.owner.user, 10).await;
+            db_pledge(h, &w.member.user.id, &created.id, TARGET).await;
+            let launch = format!("/prot/goals/{}/launch", created.id);
+            let body = json!({ "channel_id": w.empty.id() });
+            let response = call(h, &w.owner, Method::Post, &launch, Some(body)).await;
+            refused(response, Status::BadRequest, "ProtDisabled").await;
+            assert_eq!(goal(h, &created.id).await.state, v0::ProtGoalState::Funded);
+            assert!(h
+                .db
+                .fetch_prot_tank_by_channel(w.empty.id())
+                .await
+                .expect("tank read")
+                .is_none());
         })
-        .await;
     }
 
     /// A server text channel of `w` with one message, posted by the owner
@@ -407,13 +433,12 @@ mod tests {
     /// launch answers 400 `InvalidOperation`.
     #[test]
     fn a_launch_takes_a_text_channel_with_history() {
-        crate::util::test::rt().block_on(async {
-            history_setting(true).await;
-            a_launch_takes_a_text_channel_with_history_case().await
-        })
+        crate::util::test::rt()
+            .block_on(async { a_launch_takes_a_text_channel_with_history_case().await })
     }
 
     async fn a_launch_takes_a_text_channel_with_history_case() {
+        launch_flags(true, true).await;
         let w = World::new().await;
         let h = &w.harness;
         let (channel, message_id, goal_id) = busy_channel_and_funded_goal(&w).await;
@@ -450,13 +475,11 @@ mod tests {
     /// this goes red.
     #[test]
     fn with_history_setting_off_a_launch_refuses_a_channel_with_history() {
-        crate::util::test::rt().block_on(async {
-            history_setting(false).await;
-            with_history_setting_off_case().await
-        })
+        crate::util::test::rt().block_on(async { with_history_setting_off_case().await })
     }
 
     async fn with_history_setting_off_case() {
+        launch_flags(true, false).await;
         let w = World::new().await;
         let h = &w.harness;
         let (channel, message_id, goal_id) = busy_channel_and_funded_goal(&w).await;
