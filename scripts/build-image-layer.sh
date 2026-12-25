@@ -34,6 +34,9 @@ deps() {
     crates/core/result/src \
     crates/core/coalesced/src \
     crates/core/ratelimits/src \
+    crates/core/gamedata/src \
+    crates/core/payments/src \
+    crates/core/tv/src \
     crates/services/autumn/src \
     crates/services/january/src \
     crates/services/gifbox/src \
@@ -59,7 +62,10 @@ deps() {
     tee crates/core/presence/src/lib.rs |
     tee crates/core/result/src/lib.rs |
     tee crates/core/coalesced/src/lib.rs |
-    tee crates/core/ratelimits/src/lib.rs
+    tee crates/core/ratelimits/src/lib.rs |
+    tee crates/core/gamedata/src/lib.rs |
+    tee crates/core/payments/src/lib.rs |
+    tee crates/core/tv/src/lib.rs
   
   if [ -z "$TARGETARCH" ]; then
     cargo build -j 10 --locked --release
@@ -75,6 +81,10 @@ apps() {
     crates/daemons/crond/src/main.rs \
     crates/daemons/pushd/src/main.rs \
     crates/daemons/voice-ingress/src/main.rs \
+    crates/services/autumn/src/main.rs \
+    crates/services/january/src/main.rs \
+    crates/services/gifbox/src/main.rs \
+    crates/core/files/src/lib.rs \
     crates/core/config/src/lib.rs \
     crates/core/database/src/lib.rs \
     crates/core/models/src/lib.rs \
@@ -83,7 +93,10 @@ apps() {
     crates/core/presence/src/lib.rs \
     crates/core/result/src/lib.rs \
     crates/core/coalesced/src/lib.rs \
-    crates/core/ratelimits/src/lib.rs
+    crates/core/ratelimits/src/lib.rs \
+    crates/core/gamedata/src/lib.rs \
+    crates/core/payments/src/lib.rs \
+    crates/core/tv/src/lib.rs
   
   if [ -z "$TARGETARCH" ]; then
     cargo build -j 10 --locked --release
