@@ -252,6 +252,16 @@ auto_derived!(
         /// S2: the channel authority a v2 body names (2.4); never on a v1 row
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub authority: Option<SignedAuthority>,
+        /// The handover floor: how many leading entries of `handovers` no
+        /// longer admit the device they name (`handover_target_of`). It
+        /// becomes the chain's length when a list lands from a device that
+        /// is neither the stored signer nor the target of the last
+        /// handover, and every other write copies it forward. Server-side
+        /// only: never served, not in the commit AD, not compared by the
+        /// byte-identical retry. Absent on a row written before it existed
+        /// and when 0
+        #[serde(default, skip_serializing_if = "crate::if_zero_u32")]
+        pub handover_floor: u32,
     }
 );
 
@@ -1765,7 +1775,213 @@ pub struct SeatListWriteInput<'a> {
     /// sanitized by the route; protect passes `None` (a genesis releases
     /// nobody)
     pub removal_reason: Option<&'a str>,
+    /// `recovery_signer_rule` (7.1), read from the configuration by the
+    /// driver: whether the signer continuity rule ([`signer_continuity`])
+    /// refuses a list. The handover floor is worked out either way.
+    pub recovery_signer_rule: bool,
+    /// What the route read from the identity directory about the submitting
+    /// device and the caller's other devices. `None` is a caller that read
+    /// none (a write made past the route, as the database tests make them):
+    /// the continuity rule is not applied, and the write counts as the
+    /// stored signer's own only by its device id and never as a handover
+    /// target's, so a list from any other device still sets the floor.
+    pub caller: Option<&'a SeatListCaller>,
     pub now: Timestamp,
+}
+
+/// What a route read from the identity directory for the signer continuity
+/// rule ([`signer_continuity`]). The planners read no identity rows
+/// themselves: they match these against the stored row their transaction
+/// read. A device is matched by id AND key everywhere.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SeatListCaller {
+    /// The registered Ed25519 identity key (b64) of the device that
+    /// submits the list or creates the group
+    pub device_key: String,
+    /// Every registered device of the caller as `(device id, registered
+    /// identity key)`, that device included
+    pub devices: Vec<(String, String)>,
+}
+
+/// How a device of the caller follows from a channel's stored seat list:
+/// the facts the signer continuity rule is decided from
+/// ([`signer_continuity`]). Every one is `false` unless the caller is the
+/// stored list's signer user.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SignerContinuity {
+    /// (a) The device has the stored signer's device id and the stored
+    /// list's signature verifies under its registered key
+    pub stored_signer: bool,
+    /// (b) The stored authority lists the device, by id and registered key
+    pub listed: bool,
+    /// (c) No authority is stored, and the last stored handover above the
+    /// floor runs from the stored signer to the device, by id and
+    /// registered key ([`handover_target_of`])
+    pub handover_target: bool,
+    /// The stored signer device is lost: its device id is not among the
+    /// caller's registered devices, or the open Text group's `signer_lost`
+    /// names it. A device registered under that id with another key is not
+    /// lost
+    pub signer_lost: bool,
+    /// The stored authority lists a registered device of the caller, other
+    /// than the stored signer, under its registered key: that device
+    /// recovers as a listed device, so no unlisted one may
+    pub recovery_closed: bool,
+    /// The device's id is not the stored signer's. The recovery is for
+    /// ANOTHER device of the account: one registered under the signer's own
+    /// id is the signer device or nothing, whatever the open group's mark
+    /// names
+    pub other_device: bool,
+}
+
+impl SignerContinuity {
+    /// Whether a seat-list write of `kind` passes the rule: (a), (b), (c),
+    /// or (d) the recovery, a `Put` (never the wipe) from another device
+    /// than the stored signer's while that signer is lost and no listed
+    /// device closes it
+    pub fn admits_write(&self, kind: SeatListWriteKind) -> bool {
+        self.stored_signer
+            || self.listed
+            || self.handover_target
+            || (kind == SeatListWriteKind::Put
+                && self.other_device
+                && self.signer_lost
+                && !self.recovery_closed)
+    }
+
+    /// Whether the device may create a Text group: the stored signer
+    /// device itself; or, only while that device is lost and from another
+    /// device id, a listed device, or any registered device of the caller
+    /// when no listed one closes the recovery
+    pub fn admits_text_create(&self) -> bool {
+        self.stored_signer
+            || (self.other_device && self.signer_lost && (self.listed || !self.recovery_closed))
+    }
+
+    /// Whether a list this device lands sets the handover floor: every
+    /// list that is neither the stored signer's own nor the handover
+    /// target's. That is every recovery and every list of a listed device
+    pub fn sets_handover_floor(&self) -> bool {
+        !self.stored_signer && !self.handover_target
+    }
+}
+
+/// Whether `list`'s signature verifies under the b64 Ed25519 public key
+/// `identity_key` (`verify_strict`, as `E2EEIdentity::verify_payload`). The
+/// server keeps no key of a device that is no longer registered, so this
+/// is how a stored list is tied to a key: the one its signature verifies
+/// under.
+pub fn seat_list_signed_by_key(list: &SeatList, identity_key: &str) -> bool {
+    if !is_valid_identity_key_b64(identity_key) {
+        return false;
+    }
+    let Some(key) = base64::engine::general_purpose::STANDARD_NO_PAD
+        .decode(identity_key)
+        .ok()
+        .and_then(|raw| <[u8; 32]>::try_from(raw).ok())
+        .and_then(|raw| ed25519_dalek::VerifyingKey::from_bytes(&raw).ok())
+    else {
+        return false;
+    };
+    let Some(signature) = decode_signature_b64(&list.signature)
+        .ok()
+        .and_then(|raw| ed25519_dalek::Signature::from_slice(&raw).ok())
+    else {
+        return false;
+    };
+    key.verify_strict(list.body.as_bytes(), &signature).is_ok()
+}
+
+/// The handover the stored chain currently stands on, if any: rule (c)'s
+/// stored half. No authority is stored (under one the chain admits nobody);
+/// the chain is LONGER than the handover floor, so a statement from before
+/// the last recovery no longer counts; and its LAST statement names this
+/// channel and runs from the stored signer, matched by its device id and by
+/// the key the statement names, which must be the key the stored list's
+/// signature verifies under (that needs no directory row, so it holds when
+/// the old signer is no longer registered), to a device of the same user.
+/// A statement that does not parse stands for nothing.
+pub fn handover_target_of(stored: &SeatList) -> Option<HandoverBody> {
+    if stored.authority.is_some() || stored.handovers.len() <= stored.handover_floor as usize {
+        return None;
+    }
+    let last = HandoverBody::parse(&stored.handovers.last()?.body).ok()?;
+    (last.channel_id == stored.id
+        && last.from_user_id == stored.signer_user_id
+        && last.from_device_id == stored.signer_device_id
+        && last.to_user_id == stored.signer_user_id
+        && seat_list_signed_by_key(stored, &last.from_identity_key))
+    .then_some(last)
+}
+
+/// The signer continuity facts of the device `device_id` of `user_id`
+/// against `stored`, the list its caller's transaction read, and
+/// `signer_lost`, the open Text group's mark (if any). Pure: the directory
+/// facts are `caller`'s. Whether they refuse anything is the caller's
+/// decision ([`SignerContinuity::admits_write`],
+/// [`SignerContinuity::admits_text_create`]), and only while
+/// `recovery_signer_rule` is on.
+///
+/// The rule binds only the stored list's signer user: for any other caller
+/// (a new owner after an ownership transfer) every fact is `false` and the
+/// planners keep their other rules unchanged. A key that appears only in a
+/// SUBMITTED authority counts for nothing: only the stored row is read.
+pub fn signer_continuity(
+    stored: &SeatList,
+    signer_lost: Option<&MlsSignerLost>,
+    user_id: &str,
+    device_id: &str,
+    caller: &SeatListCaller,
+) -> SignerContinuity {
+    if stored.signer_user_id != user_id {
+        return SignerContinuity {
+            stored_signer: false,
+            listed: false,
+            handover_target: false,
+            signer_lost: false,
+            recovery_closed: false,
+            other_device: false,
+        };
+    }
+
+    // A stored authority that no longer parses, or names another owner,
+    // lists nobody: (b) fails and nothing closes (d)
+    let listed_devices = stored
+        .authority
+        .as_ref()
+        .and_then(|authority| ChannelAuthority::parse(&authority.body).ok())
+        .filter(|authority| authority.owner_user_id == stored.signer_user_id)
+        .map(|authority| authority.owner_devices)
+        .unwrap_or_default();
+    let registered = |id: &str, key: &str| {
+        caller
+            .devices
+            .iter()
+            .any(|(device, registered_key)| device == id && registered_key == key)
+    };
+
+    SignerContinuity {
+        stored_signer: stored.signer_device_id == device_id
+            && seat_list_signed_by_key(stored, &caller.device_key),
+        listed: listed_devices.iter().any(|listed| {
+            listed.device_id == device_id && listed.identity_key == caller.device_key
+        }),
+        handover_target: handover_target_of(stored).is_some_and(|handover| {
+            handover.to_device_id == device_id && handover.to_identity_key == caller.device_key
+        }),
+        signer_lost: !caller
+            .devices
+            .iter()
+            .any(|(device, _)| *device == stored.signer_device_id)
+            || signer_lost.is_some_and(|lost| {
+                lost.user_id == stored.signer_user_id && lost.device_id == stored.signer_device_id
+            }),
+        recovery_closed: listed_devices.iter().any(|listed| {
+            listed.device_id != stored.signer_device_id
+                && registered(&listed.device_id, &listed.identity_key)
+        }),
+        other_device: stored.signer_device_id != device_id,
+    }
 }
 
 /// The writes a seat-list change consists of; a driver applies all of them
@@ -1967,13 +2183,62 @@ pub fn plan_seat_list_write(input: &SeatListWriteInput<'_>) -> Result<SeatListWr
         }
     }
 
+    // The signer continuity rule and the handover floor, against the stored
+    // row this transaction read (a genesis has none and is exempt). The
+    // rule binds only the stored list's signer user and only while
+    // `recovery_signer_rule` is on; a list it does not admit is `NotOwner`.
+    // The floor is worked out on every write, whatever the flag says: a
+    // list from a device that is neither the stored signer nor the target
+    // of the last handover sets it to the length of the stored chain,
+    // before step 8 appends anything, so a statement this list carries
+    // itself stays above it. Every other write copies the stored floor
+    // forward: the row is built fresh below and written whole.
+    let mut handover_floor = input.stored.map_or(0, |stored| stored.handover_floor);
+    if let Some(stored) = input.stored {
+        let sets_floor = match input.caller {
+            Some(caller) => {
+                let continuity = signer_continuity(
+                    stored,
+                    input
+                        .text_group
+                        .and_then(|group| group.signer_lost.as_ref()),
+                    &body.signer_user_id,
+                    &body.signer_device_id,
+                    caller,
+                );
+                if input.recovery_signer_rule
+                    && stored.signer_user_id == body.signer_user_id
+                    && !continuity.admits_write(input.kind)
+                {
+                    return Err(create_error!(NotOwner));
+                }
+                continuity.sets_handover_floor()
+            }
+            None => {
+                stored.signer_user_id != body.signer_user_id
+                    || stored.signer_device_id != body.signer_device_id
+            }
+        };
+        if sets_floor {
+            handover_floor =
+                u32::try_from(stored.handovers.len()).map_err(|_| create_error!(InternalError))?;
+        }
+    }
+
     // Step 7 (S2, #222): while the open group carries `signer_lost`, only a
-    // list from another device with an authority change omitting the lost
-    // device lands; any other is refused here, before anything is planned
+    // list from another device lands, and only one that resolves it: an
+    // authority change omitting the lost device, or a v1 list over a stored
+    // v1 list of the same account (a v1 list carries no authority). Any
+    // other is refused here, before anything is planned
+    let v1_recovery = body.v2.is_none()
+        && input
+            .stored
+            .is_some_and(|stored| !stored.is_v2() && stored.signer_user_id == body.signer_user_id);
     let signer_lost = resolve_signer_lost(
         input.text_group,
         &body,
         authority_change.as_ref().map(|change| &change.authority),
+        v1_recovery,
         now,
     )?;
 
@@ -2156,6 +2421,7 @@ pub fn plan_seat_list_write(input: &SeatListWriteInput<'_>) -> Result<SeatListWr
         // Step 3b passed: present exactly when the body's `authority:` line
         // is non-empty, and its hash is that line
         authority: submission.authority.clone(),
+        handover_floor,
     };
     // AD size (3.12.1): `commit_ad` refuses a row whose AD would exceed
     // 16383 bytes, before any write
@@ -2655,22 +2921,34 @@ pub enum SignerLostResolution {
 
 /// 4.3 step 7 additions (S2-D17d; #222, #224). While the open Text group
 /// carries `signer_lost`, a list signed by ANOTHER device clears it only
-/// when it carries an authority CHANGE (`authority_change`, step 3b's
-/// result: a version above the stored one) whose `owner_devices` omits the
-/// lost device; the lost device is then queued for removal only if it holds
-/// a leaf in the open group (a recovery successor never contains it, and an
-/// entry nobody can remove would freeze every send). Any other list is
-/// refused with `ProtectedChannelResecuring { reason: "owner_device_lost" }`
-/// and nothing is written: landing it would leave `signer_lost` set under a
-/// live signer. That includes a list signed by the lost device itself,
-/// which the doc does not name: the device was revoked, so the route never
-/// lets it sign, and refusing here fails closed if one gets through.
-/// `plan_seat_list_write` runs it after step 5b and the drivers write the
-/// resolution in the list's transaction.
+/// when it resolves the loss, in one of two ways:
+///
+/// - it carries an authority CHANGE (`authority_change`, step 3b's result:
+///   a version above the stored one) whose `owner_devices` omits the lost
+///   device; or
+/// - `v1_recovery`: the stored list and this list are both v1 and the
+///   stored list's signer user signed this one. A v1 list cannot carry an
+///   authority, so without this a v1 channel could never leave the mark.
+///   Who may land such a list is the signer continuity rule's decision
+///   ([`signer_continuity`]), made before this one. A v2 list over a stored
+///   v1 list (the upgrade) is not a `v1_recovery` and still needs the
+///   authority change.
+///
+/// The lost device is then queued for removal only if it holds a leaf in
+/// the open group (a recovery successor never contains it, and an entry
+/// nobody can remove would freeze every send). Any other list is refused
+/// with `ProtectedChannelResecuring { reason: "owner_device_lost" }` and
+/// nothing is written: landing it would leave `signer_lost` set under a
+/// live signer. That includes a list signed by the lost device itself, v1
+/// or v2: a device that signs back in clears its own mark when it publishes
+/// its keys (`clear_returned_signer_lost`), never by a list.
+/// `plan_seat_list_write` runs it after step 5b and the continuity rule,
+/// and the drivers write the resolution in the list's transaction.
 pub fn resolve_signer_lost(
     text_group: Option<&MlsGroup>,
     body: &SeatListBody,
     authority_change: Option<&ChannelAuthorityBody>,
+    v1_recovery: bool,
     now: Timestamp,
 ) -> Result<SignerLostResolution> {
     let Some(group) = text_group else {
@@ -2688,7 +2966,7 @@ pub fn resolve_signer_lost(
             .iter()
             .any(|device| device.device_id == lost.device_id)
     });
-    if !another_device || !omits_lost {
+    if !another_device || !(omits_lost || v1_recovery) {
         return Err(create_error!(ProtectedChannelResecuring {
             reason: "owner_device_lost".to_string()
         }));
@@ -2729,6 +3007,12 @@ pub enum TextGroupCreator {
     /// The rule (6.1, DECISION (W0-fix)): the device that signed the newest
     /// stored list
     SignerDevice,
+    /// [`Self::SignerDevice`] matched by key as well as by id: the list
+    /// the create binds must also verify under `identity_key`, the creating
+    /// device's registered key, so a device registered under the signer's
+    /// id with another key creates nothing. What the route names while
+    /// `recovery_signer_rule` is on.
+    SignerDeviceKey { identity_key: String },
     /// The S2-D17d recovery exception (6.1, #213): another device of the
     /// signer USER creates a successor while the open group carries
     /// `signer_lost` or the stored list's signer device has no registered
@@ -2736,6 +3020,50 @@ pub enum TextGroupCreator {
     /// lost: a list naming another signer device has landed since, so the
     /// premise no longer holds and the create is refused.
     SignerUserRecovery { lost_device_id: String },
+    /// [`Self::SignerUserRecovery`] under the signer continuity rule: the
+    /// create is also decided again inside its transaction
+    /// ([`SignerContinuity::admits_text_create`]) on the list it binds,
+    /// the mark of the group it supersedes and the creating user's
+    /// registered devices, as that transaction reads them. `caller` is
+    /// what the route read: its `device_key` (the key of the device whose
+    /// session the route checked) is kept, its `devices` are replaced by
+    /// the driver ([`Self::with_registered_devices`]). A create whose
+    /// premise went away in between (the signer cleared its mark or
+    /// registered again, or a list landed whose authority lists another
+    /// registered device) is `NotOwner`. What the route names while
+    /// `recovery_signer_rule` is on.
+    SignerUserRecoveryAs {
+        lost_device_id: String,
+        caller: SeatListCaller,
+    },
+}
+
+impl TextGroupCreator {
+    /// Whether the create is decided on the creating user's registered
+    /// devices, so its driver reads them inside the create's transaction
+    pub fn reads_registered_devices(&self) -> bool {
+        matches!(self, TextGroupCreator::SignerUserRecoveryAs { .. })
+    }
+
+    /// This rule with the creating user's registered devices, `(device id,
+    /// registered identity key)`, as the create's transaction read them.
+    /// Only [`Self::SignerUserRecoveryAs`] carries any; every other rule is
+    /// returned unchanged.
+    pub fn with_registered_devices(&self, devices: Vec<(String, String)>) -> Self {
+        match self {
+            TextGroupCreator::SignerUserRecoveryAs {
+                lost_device_id,
+                caller,
+            } => TextGroupCreator::SignerUserRecoveryAs {
+                lost_device_id: lost_device_id.clone(),
+                caller: SeatListCaller {
+                    device_key: caller.device_key.clone(),
+                    devices,
+                },
+            },
+            other => other.clone(),
+        }
+    }
 }
 
 /// Validate a Text group create request against the newest seat list and
@@ -2745,6 +3073,10 @@ pub enum TextGroupCreator {
 /// the superseded group's `signer_lost` itself, #213), and the creator's
 /// `member_added` entry at epoch 0. `creator` names the 6.1 creator rule
 /// the route applied; a recovery create is never a first group.
+/// `superseded` is the group this create closes, as the create's
+/// transaction read it (`None` for a first group): only its `signer_lost`
+/// is read, and only while it is open, for
+/// [`TextGroupCreator::SignerUserRecoveryAs`].
 ///
 /// S4 (2.5 "S4", fix F3, #287): `history_visible_at_create`, the
 /// visibility of the group's epoch 0, from the list this create binds, for
@@ -2753,6 +3085,7 @@ pub fn prepare_text_group(
     group: &MlsGroup,
     list: &SeatList,
     creator: &TextGroupCreator,
+    superseded: Option<&MlsGroup>,
 ) -> Result<MlsGroup> {
     match group.generation {
         Some(generation) if generation <= MAX_TEXT_GROUP_GENERATION => {}
@@ -2777,7 +3110,18 @@ pub fn prepare_text_group(
                 ));
             }
         }
-        TextGroupCreator::SignerUserRecovery { lost_device_id } => {
+        TextGroupCreator::SignerDeviceKey { identity_key } => {
+            if !by_signer_user || group.created_by.device_id != list.signer_device_id {
+                return Err(invalid(
+                    "only the current seat list signer device may create",
+                ));
+            }
+            if !seat_list_signed_by_key(list, identity_key) {
+                return Err(create_error!(NotOwner));
+            }
+        }
+        TextGroupCreator::SignerUserRecovery { lost_device_id }
+        | TextGroupCreator::SignerUserRecoveryAs { lost_device_id, .. } => {
             if !by_signer_user
                 || group.generation == Some(0)
                 || list.signer_device_id != *lost_device_id
@@ -2786,6 +3130,21 @@ pub fn prepare_text_group(
                 return Err(invalid(
                     "only a device of the seat list signer may create a recovery successor",
                 ));
+            }
+            if let TextGroupCreator::SignerUserRecoveryAs { caller, .. } = creator {
+                let mark = superseded
+                    .filter(|superseded| superseded.open)
+                    .and_then(|superseded| superseded.signer_lost.as_ref());
+                let continuity = signer_continuity(
+                    list,
+                    mark,
+                    &group.created_by.user_id,
+                    &group.created_by.device_id,
+                    caller,
+                );
+                if !continuity.admits_text_create() {
+                    return Err(create_error!(NotOwner));
+                }
             }
         }
     }

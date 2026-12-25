@@ -1575,7 +1575,7 @@ impl TestHarness {
         data: &v0::DataSeatList,
     ) -> SeatListWriteOutcome {
         self.db
-            .put_seat_list(
+            .put_seat_list_unchecked(
                 channel.id(),
                 &SeatListSubmission::from(data.clone()),
                 true,
@@ -1759,7 +1759,7 @@ impl TestHarness {
     /// driver (`update_channel`, past `Channel::update`'s guard; no seat
     /// list carries it). A fixture shortcut only: protect
     /// (`protect_channel_with_wipe`) and the wipe route
-    /// (`request_history_wipe`) write it inside the seat-list driver
+    /// (`request_history_wipe_as`) write it inside the seat-list driver
     /// transaction, and the `history_wipes` job through
     /// `complete_history_wipe` (design 2.1 "S4"); only test fixtures use
     /// `update_channel` for it. Returns the re-read channel.

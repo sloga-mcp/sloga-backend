@@ -1180,7 +1180,7 @@ mod tests {
             assert_eq!(plan.seats, vec![(USER_B.to_string(), at(0))]);
 
             // The owner unseats and re-seats B
-            db.put_seat_list(
+            db.put_seat_list_unchecked(
                 CHANNEL,
                 &submission(CHANNEL, 2, &[USER_A, USER_C]),
                 true,
@@ -1189,7 +1189,7 @@ mod tests {
             )
             .await
             .unwrap();
-            db.put_seat_list(
+            db.put_seat_list_unchecked(
                 CHANNEL,
                 &submission(CHANNEL, 3, &[USER_A, USER_B, USER_C]),
                 true,

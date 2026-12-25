@@ -740,9 +740,14 @@ fn allows_text_traffic(entitlement: Option<&ChannelEntitlement>) -> bool {
 /// The group is the route's read. A stale read cannot turn a growth Add
 /// into a recovery one: a `rejoin_readd` entry goes only with that device's
 /// re-Add (the device is then a member, which the transaction refuses), and
-/// `signer_lost` clears only in a seat-list write, which moves the AD hash
-/// the transaction filters on. Not here yet: the Add of a device that held
-/// a leaf in the predecessor generation (#226).
+/// `signer_lost` clears in two places only. A seat-list write moves the AD
+/// hash the transaction filters on. The signer device signing back in (key
+/// publication, `clear_returned_signer_lost`) does not move it, so a commit
+/// that read the mark just before that clear can still land as a recovery
+/// Add. Such a commit adds only devices of the stored list's signer user
+/// (`replacement` below), and it was a recovery Add until that clear. Not
+/// here yet: the Add of a device that held a leaf in the predecessor
+/// generation (#226).
 async fn is_recovery_add(
     db: &Database,
     group: &MlsGroup,
@@ -2534,6 +2539,7 @@ mod tests {
             handovers: vec![],
             updated_at: Timestamp::now_utc(),
             authority: None,
+            handover_floor: 0,
         }
         .commit_ad_sha256()
         .expect("hash");

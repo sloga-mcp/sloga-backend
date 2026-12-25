@@ -2160,6 +2160,22 @@ pub struct ProtectedChannelFeatures {
     /// advert
     #[serde(default)]
     pub history_setting: bool,
+    /// The signer continuity rule of the seat-list write, the history wipe
+    /// and the replacement Text group create: while the channel's stored
+    /// list was signed by the caller, the next list (or the replacement
+    /// group) must come from the stored signer device, a device the stored
+    /// authority lists, the device the last stored handover names, or,
+    /// with the signer lost, another registered device of the account. On
+    /// by default; off, the three routes accept what they accepted before
+    /// the rule. The handover floor on the seat-list row is written either
+    /// way
+    #[serde(default = "ProtectedChannelFeatures::default_recovery_signer_rule")]
+    pub recovery_signer_rule: bool,
+    /// Whether clients may offer the owner recovery flow. Enforced by the
+    /// client, not the server: it is only carried in the root advert, where
+    /// an absent value means off. On by default
+    #[serde(default = "ProtectedChannelFeatures::default_owner_recovery")]
+    pub owner_recovery: bool,
     /// Per holder group cap on stored history links, in decoded ciphertext
     /// bytes summed over the group's rows (S4-D6; 64 MiB)
     #[serde(default = "ProtectedChannelFeatures::default_history_link_group_cap_bytes")]
@@ -2335,6 +2351,8 @@ impl Default for ProtectedChannelFeatures {
             text_rejoin_window_secs: Self::default_text_rejoin_window_secs(),
             successor_rate_per_day: Self::default_successor_rate_per_day(),
             history_setting: false,
+            recovery_signer_rule: Self::default_recovery_signer_rule(),
+            owner_recovery: Self::default_owner_recovery(),
             history_link_group_cap_bytes: Self::default_history_link_group_cap_bytes(),
             history_link_user_cap_bytes: Self::default_history_link_user_cap_bytes(),
             history_wipe_batch: Self::default_history_wipe_batch(),
@@ -2355,6 +2373,14 @@ impl ProtectedChannelFeatures {
     /// the job run forever deleting nothing)
     pub fn history_wipe_batch_size(&self) -> u32 {
         self.history_wipe_batch.max(1)
+    }
+
+    fn default_recovery_signer_rule() -> bool {
+        true
+    }
+
+    fn default_owner_recovery() -> bool {
+        true
     }
 
     fn default_history_link_group_cap_bytes() -> u64 {
@@ -7043,6 +7069,90 @@ mod protected_channels_config_tests {
         assert_s2_defaults(&settings.features.protected_channels);
         assert_s4_defaults(&settings.features.protected_channels);
         assert_s3_defaults(&settings.features.protected_channels);
+    }
+
+    /// Both recovery flags default ON, by both default paths: the
+    /// hand-written `impl Default` and the per-field serde defaults a
+    /// config that names neither key takes (the embedded Revolt.toml alone,
+    /// a block that names other keys, and the test config)
+    #[test]
+    fn the_recovery_flags_default_on_in_both_default_paths() {
+        let hand_written = ProtectedChannelFeatures::default();
+        assert!(hand_written.recovery_signer_rule);
+        assert!(hand_written.owner_recovery);
+
+        let embedded_only: Settings = Config::builder()
+            .add_source(embedded())
+            .build()
+            .expect("the embedded Revolt.toml builds")
+            .try_deserialize()
+            .expect("the embedded Revolt.toml deserializes");
+        assert!(embedded_only.features.protected_channels.recovery_signer_rule);
+        assert!(embedded_only.features.protected_channels.owner_recovery);
+
+        let other_keys = layered("[features.protected_channels]\nenabled = true\n");
+        assert!(other_keys.recovery_signer_rule);
+        assert!(other_keys.owner_recovery);
+
+        let test_config = layered(include_str!("../Revolt.test.toml"));
+        assert!(test_config.recovery_signer_rule);
+        assert!(test_config.owner_recovery);
+    }
+
+    /// Each recovery flag is turned off by its own key and moves nothing
+    /// else, the other one included
+    #[test]
+    fn a_toml_override_turns_each_recovery_flag_off() {
+        let protected = layered("[features.protected_channels]\nrecovery_signer_rule = false\n");
+        assert!(!protected.recovery_signer_rule);
+        assert!(protected.owner_recovery);
+        assert!(!protected.enabled);
+        assert_s2_defaults(&protected);
+        assert_s4_defaults(&protected);
+        assert_s3_defaults(&protected);
+
+        let protected = layered("[features.protected_channels]\nowner_recovery = false\n");
+        assert!(protected.recovery_signer_rule);
+        assert!(!protected.owner_recovery);
+        assert!(!protected.enabled);
+        assert_s2_defaults(&protected);
+        assert_s4_defaults(&protected);
+        assert_s3_defaults(&protected);
+    }
+
+    /// The documented env form (double underscores) reaches both recovery
+    /// flags
+    #[test]
+    fn environment_override_reaches_the_recovery_flags() {
+        let vars: HashMap<String, String> = [
+            (
+                "REVOLT__FEATURES__PROTECTED_CHANNELS__RECOVERY_SIGNER_RULE",
+                "false",
+            ),
+            (
+                "REVOLT__FEATURES__PROTECTED_CHANNELS__OWNER_RECOVERY",
+                "false",
+            ),
+        ]
+        .map(|(k, v)| (k.to_owned(), v.to_owned()))
+        .into();
+
+        let settings: Settings = Config::builder()
+            .add_source(embedded())
+            .add_source(
+                Environment::with_prefix("REVOLT")
+                    .separator("__")
+                    .source(Some(vars)),
+            )
+            .build()
+            .expect("the config builds")
+            .try_deserialize()
+            .expect("the config deserializes");
+
+        let protected = &settings.features.protected_channels;
+        assert!(!protected.recovery_signer_rule);
+        assert!(!protected.owner_recovery);
+        assert!(!protected.enabled);
     }
 }
 

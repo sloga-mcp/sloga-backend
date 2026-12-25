@@ -919,6 +919,7 @@ fn seat_list_row(
         handovers: vec![],
         updated_at: Timestamp::now_utc(),
         authority: None,
+        handover_floor: 0,
     }
 }
 
@@ -979,7 +980,7 @@ async fn store_genesis_seat_list(db: &Database, row: &SeatList) {
     }
 }
 
-/// The REAL seat PUT (`AbstractProtectedChannels::put_seat_list`): stores
+/// The REAL seat PUT (`AbstractProtectedChannels::put_seat_list_unchecked`): stores
 /// list `version` (seats `seats`, signed by `signer`), claims and releases
 /// the seats, and writes the open Text group's new `seat_list_ad_sha256`
 /// and pending removals, all in ONE transaction. Returns the new AD hash.
@@ -1006,7 +1007,7 @@ async fn try_put_next_seat_list(
 ) -> revolt_result::Result<String> {
     let row = seat_list_row(channel_id, version, 0, signer, seats);
     let outcome = db
-        .put_seat_list(
+        .put_seat_list_unchecked(
             channel_id,
             &SeatListSubmission {
                 body: row.body.clone(),
@@ -1769,7 +1770,7 @@ async fn text_commit_with_a_stale_ad_is_refused_and_writes_nothing() {
     });
 }
 
-/// §11 W0-fix3/fix4: the REAL seat PUT (`put_seat_list`, one transaction
+/// §11 W0-fix3/fix4: the REAL seat PUT (`put_seat_list_unchecked`, one transaction
 /// writing the list row, the seat rows, the group's `seat_list_ad_sha256` and
 /// its pending removals) racing Text commits that carry the OLD list's AD.
 /// MONGODB is where this is a real race (write-conflict detection between

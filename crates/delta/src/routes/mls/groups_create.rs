@@ -1,6 +1,7 @@
 use iso8601_timestamp::{Duration, Timestamp};
 use revolt_database::{
-    is_valid_device_id, is_valid_group_id, text_group_id_v2,
+    is_valid_device_id, is_valid_group_id, seat_list_signed_by_key, signer_continuity,
+    text_group_id_v2,
     util::reference::Reference,
     voice::{get_voice_state, UserVoiceChannel},
     Channel, ChannelEntitlement, Database, MlsGroup, MlsGroupCreateOutcome, MlsGroupKind,
@@ -13,6 +14,7 @@ use rocket::{serde::json::Json, State};
 
 use super::text::text_group_id;
 use super::{Arbitrated, TextGate};
+use crate::routes::channels::protected_seat_validation::seat_list_caller;
 
 /// # Create MLS Group
 ///
@@ -454,6 +456,26 @@ fn check_group_id(
 ///
 /// Anything else is `NotOwner`. Both conditions are this route's reads; the
 /// driver re-checks that the list it binds still names the lost device.
+///
+/// While `recovery_signer_rule` is on, the signer continuity rule
+/// (`signer_continuity`, the test the seat-list write applies) narrows
+/// both arms, matching every device by id AND registered key:
+///
+/// - the signer device creates only if the stored list's signature
+///   verifies under its registered key, so a device registered under the
+///   signer's id with another key does not (the driver checks the list it
+///   binds the same way, `TextGroupCreator::SignerDeviceKey`);
+/// - with the signer lost (not registered, or named by the open group's
+///   `signer_lost`), a device the stored authority lists creates, and an
+///   unlisted one only while that authority lists no other registered
+///   device of the account: such a device recovers the channel itself.
+///   The driver decides this again on the list, the mark and the
+///   account's registered devices as its transaction reads them
+///   (`TextGroupCreator::SignerUserRecoveryAs`), so a create whose premise
+///   went away after these reads (the signer registered again, or cleared
+///   its mark) writes nothing.
+///
+/// With the flag off this is the rule above, unchanged.
 async fn text_group_creator(
     db: &Database,
     user: &User,
@@ -462,6 +484,12 @@ async fn text_group_creator(
     list: &SeatList,
     superseded: Option<&MlsGroup>,
 ) -> Result<TextGroupCreator> {
+    let rule = revolt_config::config()
+        .await
+        .features
+        .protected_channels
+        .recovery_signer_rule;
+
     let signer = match db
         .fetch_e2ee_identity(&user.id, &list.signer_device_id)
         .await
@@ -474,14 +502,36 @@ async fn text_group_creator(
     if device_id == list.signer_device_id {
         let signer = signer.ok_or_else(|| invalid("creating device is not registered"))?;
         signer.assert_bound_session(&session.id)?;
-        return Ok(TextGroupCreator::SignerDevice);
+        if !rule {
+            return Ok(TextGroupCreator::SignerDevice);
+        }
+        if !seat_list_signed_by_key(list, &signer.ed25519_key) {
+            return Err(create_error!(NotOwner));
+        }
+        return Ok(TextGroupCreator::SignerDeviceKey {
+            identity_key: signer.ed25519_key,
+        });
     }
 
     let Some(superseded) = superseded else {
         return Err(create_error!(NotOwner));
     };
-    let signer_lost = superseded.open && superseded.signer_lost.is_some();
-    if signer.is_some() && !signer_lost {
+    let mark = superseded
+        .signer_lost
+        .as_ref()
+        .filter(|_| superseded.open);
+    if !rule && signer.is_some() && mark.is_none() {
+        return Err(create_error!(NotOwner));
+    }
+    // With the rule on, a live signer is answered first, as it is with the
+    // rule off: a device that may not create learns only that. The signer
+    // is lost when it is not registered or the mark names it
+    if rule
+        && signer.is_some()
+        && !mark.is_some_and(|lost| {
+            lost.user_id == list.signer_user_id && lost.device_id == list.signer_device_id
+        })
+    {
         return Err(create_error!(NotOwner));
     }
     let identity = db
@@ -492,6 +542,19 @@ async fn text_group_creator(
             _ => error,
         })?;
     identity.assert_bound_session(&session.id)?;
+    if rule {
+        let caller = seat_list_caller(db, &identity).await?;
+        if !signer_continuity(list, mark, &user.id, device_id, &caller).admits_text_create() {
+            return Err(create_error!(NotOwner));
+        }
+        // The driver decides it again on the list, the mark and the
+        // registered devices its transaction reads; of these facts it
+        // keeps only this device's key
+        return Ok(TextGroupCreator::SignerUserRecoveryAs {
+            lost_device_id: list.signer_device_id.clone(),
+            caller,
+        });
+    }
 
     Ok(TextGroupCreator::SignerUserRecovery {
         lost_device_id: list.signer_device_id.clone(),
@@ -633,7 +696,7 @@ async fn check_superseded(
 mod tests {
     use iso8601_timestamp::{Duration, Timestamp};
     use revolt_database::{
-        text_group_id_v2,
+        seat_list_signed_by_key, text_group_id_v2,
         voice::{create_voice_state, UserVoiceChannel},
         Account, BotInformation, Channel, ChannelEntitlementState, Database, MlsGroup,
         MlsGroupCreateOutcome, MlsMemberDevice, MlsSignerLost, MlsSignerLostCause, PartialChannel,
@@ -652,8 +715,8 @@ mod tests {
     use crate::routes::mls::require_channel_access;
     use crate::routes::mls::text::text_group_id;
     use crate::util::test::{
-        without_comments, without_whitespace, ProtectedChannel, TestHarness, FIXTURE_ISSUED_AT,
-        MEMBER_DEVICE_SEED, NEW_OWNER_DEVICE_SEED,
+        without_comments, without_whitespace, ProtectedChannel, TestE2EEDevice, TestHarness,
+        FIXTURE_ISSUED_AT, MEMBER_DEVICE_SEED, NEW_OWNER_DEVICE_SEED, OWNER_DEVICE_SEED,
     };
 
     fn random_group_id() -> String {
@@ -732,7 +795,22 @@ mod tests {
             pre_history: SeatListPreHistory::Kept,
             group_salt: salt.to_string(),
         });
+        // The new body is signed again by the device that signed the stored
+        // one (the fixture's owner device), so the row verifies under its
+        // signer's key like every list a route stores: the creator rule
+        // reads that signature
+        let signer = TestE2EEDevice::new(
+            &list.signer_user_id,
+            &list.signer_device_id,
+            OWNER_DEVICE_SEED,
+            "",
+        );
+        assert!(
+            seat_list_signed_by_key(&list, &signer.identity_key()),
+            "the stored list was signed by the fixture's owner device"
+        );
         list.body = body.build().expect("a v2 body");
+        list.signature = signer.sign(&list.body);
 
         match db {
             Database::Reference(reference) => {
@@ -3192,5 +3270,301 @@ mod tests {
             1,
             "one Call group create, behind the refusal"
         );
+    }
+
+    // --- the signer continuity rule on the creator ---------------------------
+
+    /// The fixture's signer device id registered again under another key,
+    /// bound to the owner's session
+    async fn rekey_signer(fixture: &Fixture) -> TestE2EEDevice {
+        let db = fixture.db();
+        let signer = &fixture.protected.owner_device;
+        assert!(db
+            .delete_e2ee_device(&fixture.owner.id, &signer.device_id)
+            .await
+            .expect("the identity delete"));
+        let rekeyed = TestE2EEDevice::new(
+            &fixture.owner.id,
+            &signer.device_id,
+            0x41,
+            &fixture.owner_session.id,
+        );
+        db.insert_e2ee_identity(&rekeyed.identity)
+            .await
+            .expect("the re-keyed identity");
+        rekeyed
+    }
+
+    /// A device registered under the signer's device id with another key is
+    /// not the signer: it creates nothing. Control: match the signer device
+    /// by id alone.
+    #[test]
+    fn the_signer_device_id_under_another_key_creates_nothing() {
+        crate::util::test::rt().block_on(async {
+            let fixture = fixture().await;
+            rekey_signer(&fixture).await;
+            assert_refused(
+                fixture
+                    .create_as_owner(fixture.owner_request(Some(0), None))
+                    .await,
+                "NotOwner",
+                "the signer's device id under another key",
+            );
+            assert_no_group(
+                fixture.db(),
+                &text_group_id(fixture.channel_id(), 0),
+                "re-keyed signer",
+            )
+            .await;
+        })
+    }
+
+    /// `recovery_signer_rule` off: the signer device is matched by id, as it
+    /// was before the rule
+    #[test]
+    fn with_the_signer_rule_off_the_signer_device_id_creates_as_before() {
+        crate::util::test::rt().block_on(async {
+            revolt_config::overwrite_config(|settings| {
+                settings.features.protected_channels.recovery_signer_rule = false;
+            })
+            .await;
+            let fixture = fixture().await;
+            rekey_signer(&fixture).await;
+            assert_created(
+                fixture
+                    .create_as_owner(fixture.owner_request(Some(0), None))
+                    .await,
+                "rule off",
+            );
+        })
+    }
+
+    /// A v2 channel whose stored authority lists the signer device and one
+    /// more device of the owner; a third device of the owner is not listed.
+    /// Every device is bound to its own session. The first Text group
+    /// exists. The genesis is a v2 list, so the caller turns `formats_v2` on
+    /// first ([`listed_world_flags`]).
+    struct ListedWorld {
+        harness: TestHarness,
+        owner: User,
+        channel_id: String,
+        signer: TestE2EEDevice,
+        listed: (TestE2EEDevice, Session),
+        unlisted: (TestE2EEDevice, Session),
+        first_group_id: String,
+    }
+
+    /// The configuration [`listed_world`] needs (`formats_v2` on, for its
+    /// v2 genesis), with `recovery_signer_rule` as given
+    async fn listed_world_flags(recovery_signer_rule: bool) {
+        revolt_config::overwrite_config(move |settings| {
+            settings.features.protected_channels.formats_v2 = true;
+            settings.features.protected_channels.recovery_signer_rule = recovery_signer_rule;
+        })
+        .await;
+    }
+
+    async fn listed_world() -> ListedWorld {
+        use crate::routes::channels::protected_seat_validation::v2_fixtures::{
+            authority, V2List, SALT,
+        };
+
+        let harness = TestHarness::new().await;
+        let (account, owner_session, owner) = harness.new_user().await;
+        let (_, channel) = harness.new_protectable_channel(&owner).await;
+        harness
+            .grant_entitlement(&channel, crate::util::test::FIXTURE_SLOT_CAP, None)
+            .await;
+        let signer = harness
+            .new_e2ee_device(&owner, &owner_session.id, OWNER_DEVICE_SEED)
+            .await;
+        let listed_session = account
+            .create_session(&harness.db, String::new())
+            .await
+            .expect("a second session");
+        let listed = harness
+            .new_e2ee_device(&owner, &listed_session.id, NEW_OWNER_DEVICE_SEED)
+            .await;
+        let unlisted_session = account
+            .create_session(&harness.db, String::new())
+            .await
+            .expect("a third session");
+        let unlisted = harness
+            .new_e2ee_device(&owner, &unlisted_session.id, 0x41)
+            .await;
+
+        let stored_authority = authority(
+            channel.id(),
+            &owner.id,
+            &signer.device_id,
+            &[
+                (signer.device_id.as_str(), &signer.signing_key),
+                (listed.device_id.as_str(), &listed.signing_key),
+            ],
+            None,
+            &signer.signing_key,
+        );
+        let genesis = V2List {
+            channel_id: channel.id(),
+            version: 1,
+            signer_user_id: &owner.id,
+            signer_device_id: &signer.device_id,
+            key: &signer.signing_key,
+            seats: &[owner.id.as_str()],
+            salt: SALT,
+            authority: &stored_authority,
+        }
+        .signed();
+        harness
+            .protect_with_db(
+                &channel,
+                &v0::DataProtectChannel {
+                    seat_list: genesis,
+                    wipe_history: None,
+                },
+            )
+            .await;
+
+        let channel_id = channel.id().to_string();
+        let first = v0::DataCreateMlsGroup {
+            group_id: v2_group_id(&channel_id, 0, SALT),
+            protocol: Some(MIN_TEXT_PROTOCOL_V2),
+            ..text_request(&channel_id, &signer.device_id, Some(0), None)
+        };
+        assert_created(
+            create(&harness, &owner, &owner_session, first.clone()).await,
+            "the first group",
+        );
+
+        ListedWorld {
+            harness,
+            owner,
+            channel_id,
+            signer,
+            listed: (listed, listed_session),
+            unlisted: (unlisted, unlisted_session),
+            first_group_id: first.group_id,
+        }
+    }
+
+    impl ListedWorld {
+        fn successor_id(&self) -> String {
+            use crate::routes::channels::protected_seat_validation::v2_fixtures::SALT;
+            v2_group_id(&self.channel_id, 1, SALT)
+        }
+
+        /// `device`'s create of the successor generation
+        async fn recover_as(
+            &self,
+            device: &(TestE2EEDevice, Session),
+        ) -> Result<(bool, v0::ResponseCreateMlsGroup)> {
+            let request = v0::DataCreateMlsGroup {
+                group_id: self.successor_id(),
+                protocol: Some(MIN_TEXT_PROTOCOL_V2),
+                ..text_request(
+                    &self.channel_id,
+                    &device.0.device_id,
+                    Some(1),
+                    Some(self.first_group_id.as_str()),
+                )
+            };
+            create(&self.harness, &self.owner, &device.1, request).await
+        }
+
+        async fn lose(&self, device: &TestE2EEDevice) {
+            assert!(self
+                .harness
+                .db
+                .delete_e2ee_device(&self.owner.id, &device.device_id)
+                .await
+                .expect("the identity delete"));
+        }
+    }
+
+    /// With the signer alive nobody else creates, listed or not. With the
+    /// signer lost, an unlisted device is refused while the listed device is
+    /// registered, and the listed device creates. Controls: drop the
+    /// closure; admit a listed device while the signer is alive.
+    #[test]
+    fn an_unlisted_device_is_refused_while_a_listed_device_is_registered() {
+        crate::util::test::rt().block_on(async {
+            listed_world_flags(true).await;
+            let world = listed_world().await;
+            let db = &world.harness.db;
+
+            assert_refused(
+                world.recover_as(&world.listed).await,
+                "NotOwner",
+                "a listed device, the signer alive",
+            );
+            assert_refused(
+                world.recover_as(&world.unlisted).await,
+                "NotOwner",
+                "an unlisted device, the signer alive",
+            );
+
+            world.lose(&world.signer).await;
+            assert_refused(
+                world.recover_as(&world.unlisted).await,
+                "NotOwner",
+                "an unlisted device, a listed one registered",
+            );
+            assert_no_group(db, &world.successor_id(), "refused").await;
+
+            assert_created(
+                world.recover_as(&world.listed).await,
+                "the listed device",
+            );
+            let successor = db
+                .fetch_mls_group(&world.successor_id())
+                .await
+                .expect("the successor");
+            assert_eq!(successor.created_by.device_id, world.listed.0.device_id);
+        })
+    }
+
+    /// The closure opens when the listed device is removed from the account:
+    /// the unlisted device then creates the successor. Control: keep it
+    /// closed by the authority alone.
+    #[test]
+    fn an_unlisted_device_recovers_once_the_listed_device_is_removed() {
+        crate::util::test::rt().block_on(async {
+            listed_world_flags(true).await;
+            let world = listed_world().await;
+            world.lose(&world.signer).await;
+            assert_refused(
+                world.recover_as(&world.unlisted).await,
+                "NotOwner",
+                "the listed device is registered",
+            );
+
+            world.lose(&world.listed.0).await;
+            assert_created(
+                world.recover_as(&world.unlisted).await,
+                "the listed device is removed",
+            );
+            let successor = world
+                .harness
+                .db
+                .fetch_mls_group(&world.successor_id())
+                .await
+                .expect("the successor");
+            assert_eq!(successor.created_by.device_id, world.unlisted.0.device_id);
+        })
+    }
+
+    /// `recovery_signer_rule` off: with the signer lost any registered device
+    /// of the owner creates the successor, listed device or not, as before
+    #[test]
+    fn with_the_signer_rule_off_an_unlisted_device_recovers_as_before() {
+        crate::util::test::rt().block_on(async {
+            listed_world_flags(false).await;
+            let world = listed_world().await;
+            world.lose(&world.signer).await;
+            assert_created(
+                world.recover_as(&world.unlisted).await,
+                "an unlisted device, rule off",
+            );
+        })
     }
 }

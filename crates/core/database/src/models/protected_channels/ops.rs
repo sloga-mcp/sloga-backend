@@ -2,21 +2,23 @@ use iso8601_timestamp::Timestamp;
 use revolt_result::Result;
 
 use crate::{
-    ChannelEntitlement, ChannelSeat, MlsGroup, MlsGroupCreateOutcome, SeatList, SeatListSnapshot,
-    SeatListSubmission, SeatListWriteOutcome, SeatReleaseCause, TextGroupCreator,
+    ChannelEntitlement, ChannelSeat, MlsGroup, MlsGroupCreateOutcome, SeatList, SeatListCaller,
+    SeatListSnapshot, SeatListSubmission, SeatListWriteOutcome, SeatReleaseCause, TextGroupCreator,
 };
 
 #[cfg(feature = "mongodb")]
 mod mongodb;
 mod reference;
 
-/// The configuration flags a seat-list write reads (7.1): S2's `formats_v2`
-/// and S4's `history_setting`. Both drivers read them once per call, before
-/// any lock or transaction, and hand them to the planner.
+/// The configuration flags a seat-list write reads (7.1): S2's `formats_v2`,
+/// S4's `history_setting` and `recovery_signer_rule` (the signer continuity
+/// rule). Both drivers read them once per call, before any lock or
+/// transaction, and hand them to the planner.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct SeatListFlags {
     pub formats_v2: bool,
     pub history_setting: bool,
+    pub recovery_signer_rule: bool,
 }
 
 impl SeatListFlags {
@@ -35,6 +37,7 @@ impl SeatListFlags {
         SeatListFlags {
             formats_v2: features.formats_v2,
             history_setting: features.history_setting,
+            recovery_signer_rule: features.recovery_signer_rule,
         }
     }
 }
@@ -205,12 +208,37 @@ pub trait AbstractProtectedChannels: Sync + Send {
     /// signer }` in the same transaction, unless it is already `Requested`
     /// or `Done`, which is never rewritten. The legal hold is the route's
     /// (W2), not read here.
-    async fn request_history_wipe(
+    ///
+    /// The signer continuity rule (`signer_continuity`) applies to it as
+    /// [`Self::put_seat_list_as`] applies it, from `caller`, with one
+    /// difference: the wipe is never a recovery. A list from the stored
+    /// signer device, a listed device or the target of the last handover
+    /// lands; while the stored signer is lost, no other device's wipe does
+    /// (`NotOwner`).
+    async fn request_history_wipe_as(
         &self,
         channel_id: &str,
         submission: &SeatListSubmission,
         now: Timestamp,
+        caller: Option<&SeatListCaller>,
     ) -> Result<SeatListWriteOutcome>;
+
+    /// TEST SUPPORT ONLY: [`Self::request_history_wipe_as`] with `caller:
+    /// None`. This form hands the driver no identity directory facts, so
+    /// the signer continuity rule is NOT applied and the handover floor is
+    /// decided by device id alone. It is not compiled into a production
+    /// build (`test-teardown` is the feature the route crate turns on for
+    /// its tests only), and no route may call it.
+    #[cfg(any(test, feature = "test-teardown"))]
+    async fn request_history_wipe_unchecked(
+        &self,
+        channel_id: &str,
+        submission: &SeatListSubmission,
+        now: Timestamp,
+    ) -> Result<SeatListWriteOutcome> {
+        self.request_history_wipe_as(channel_id, submission, now, None)
+            .await
+    }
 
     /// Store a new seat list (`PUT .../seats`, 4.3 database-side steps 4,
     /// 5b, 7 and 8) in one transaction with the seat claims and releases,
@@ -233,7 +261,7 @@ pub trait AbstractProtectedChannels: Sync + Send {
     ///
     /// S4: `history_setting` is read from the config too. Flag on or off,
     /// the list keeps the stored boundary and `pre_history` and never moves
-    /// `kept -> wiped` (only `request_history_wipe` does), 4.3 "S4"; while
+    /// `kept -> wiped` (only `request_history_wipe_as` does), 4.3 "S4"; while
     /// the flag is off nothing may introduce history (no new boundary, no
     /// `wiped`, no wipe), so a list carrying the stored lines still lands.
     ///
@@ -250,14 +278,112 @@ pub trait AbstractProtectedChannels: Sync + Send {
     /// `RemovalReasonRequired` and nothing is written. It is decided inside
     /// the transaction against the planned releases, after the byte-identical
     /// return, so a retry without it still succeeds.
-    async fn put_seat_list(
+    ///
+    /// The signer continuity rule (`signer_continuity`) is decided inside
+    /// the transaction on the stored row it reads, from `caller`: what the
+    /// route read from the identity directory (the submitting device's
+    /// registered key and the caller's registered devices). After the
+    /// byte-identical return and the signer-leaf check, while the stored
+    /// list was signed by the same user and `recovery_signer_rule` is on,
+    /// the list lands only from
+    ///
+    /// - (a) the stored signer device (its id, and the stored list's
+    ///   signature verifies under its registered key);
+    /// - (b) a device the stored authority lists, by id and registered key;
+    /// - (c) with no stored authority, the device the last stored handover
+    ///   above the handover floor names, by id and registered key;
+    /// - (d) any OTHER registered device of the caller (never one under the
+    ///   stored signer's own device id) while the stored signer is lost
+    ///   (not registered, or named by the open group's `signer_lost`),
+    ///   unless the stored authority lists another registered device of the
+    ///   caller, which then recovers through (b);
+    ///
+    /// and is `NotOwner` otherwise. A list signed by another user than the
+    /// stored one (a new owner) is not bound by it. With the flag off, or
+    /// `caller: None`, nothing is refused by it.
+    ///
+    /// The handover floor (`SeatList::handover_floor`) is written either
+    /// way: a list that is neither (a) nor (c) sets it to the length of the
+    /// stored chain before this write appends to it, and every other write
+    /// copies the stored value forward.
+    ///
+    /// While the open group carries `signer_lost`, a v1 list over a stored
+    /// v1 list from another device of the same user clears it too
+    /// (`resolve_signer_lost`); a v2 list still needs the authority change.
+    async fn put_seat_list_as(
         &self,
         channel_id: &str,
         submission: &SeatListSubmission,
         allow_claims: bool,
         now: Timestamp,
         removal_reason: Option<&str>,
+        caller: Option<&SeatListCaller>,
     ) -> Result<SeatListWriteOutcome>;
+
+    /// TEST SUPPORT ONLY: [`Self::put_seat_list_as`] with `caller: None`.
+    /// This form hands the driver no identity directory facts, so the
+    /// signer continuity rule is NOT applied and the handover floor is
+    /// decided by device id alone. It is not compiled into a production
+    /// build (`test-teardown` is the feature the route crate turns on for
+    /// its tests only), and no route may call it.
+    #[cfg(any(test, feature = "test-teardown"))]
+    async fn put_seat_list_unchecked(
+        &self,
+        channel_id: &str,
+        submission: &SeatListSubmission,
+        allow_claims: bool,
+        now: Timestamp,
+        removal_reason: Option<&str>,
+    ) -> Result<SeatListWriteOutcome> {
+        self.put_seat_list_as(
+            channel_id,
+            submission,
+            allow_claims,
+            now,
+            removal_reason,
+            None,
+        )
+        .await
+    }
+
+    /// A device that signs back in clears its own `signer_lost` (called at
+    /// key publication, first or not). For every channel `user_id` holds
+    /// an ACTIVE seat in, the open Text group's `signer_lost` is unset, in
+    /// one transaction per call, when ALL hold:
+    ///
+    /// - the mark names `user_id` and `device_id`;
+    /// - the channel's stored list names that device as its signer and its
+    ///   signature verifies under `identity_key`, the key just published
+    ///   (the server keeps no key of a device once its session is gone, so
+    ///   this is the only way to tell the same device from another one
+    ///   registered under its id);
+    /// - the device still holds a leaf in that group (a replacement group
+    ///   another device created for a recovery is left marked, so that
+    ///   recovery can finish);
+    /// - the user still holds an active seat in the channel (a mark set by
+    ///   releasing the signer's own seat is not undone here);
+    /// - the device is still registered under `identity_key`, checked in
+    ///   the same transaction and ordered against a removal of the device
+    ///   (the Reference driver holds the identity lock; Mongo writes the
+    ///   identity row, so the removal's delete and this clear cannot both
+    ///   land on the other's old state). A device removed while its
+    ///   publication was still running clears nothing, or is marked again
+    ///   by the removal's marking step, which runs after the delete.
+    ///
+    /// Starts from the user's seats (indexed by user): a user with no
+    /// active seat stops after that one read, and one with no marked group
+    /// after one more, with nothing written. Idempotent. Returns the
+    /// channel ids whose mark this call cleared (sorted); the caller
+    /// announces them. Not gated on any flag.
+    ///
+    /// This and the seat-list write (`resolve_signer_lost`) are the only
+    /// two places `signer_lost` is ever cleared.
+    async fn clear_returned_signer_lost(
+        &self,
+        user_id: &str,
+        device_id: &str,
+        identity_key: &str,
+    ) -> Result<Vec<String>>;
 
     /// Create a Text group (or a Text successor), in one transaction with
     /// the read of the newest seat list whose AD hash it stores (2.5 (c)).
@@ -275,7 +401,9 @@ pub trait AbstractProtectedChannels: Sync + Send {
     ///
     /// S2 (#213): the new group starts with both pending lists empty and
     /// no `rejoin_readd`; a successor COPIES the superseded group's
-    /// `signer_lost`, so only the 4.3 step-7 list write ever clears it.
+    /// `signer_lost`, so a create never clears it: only the 4.3 step-7 list
+    /// write and the signer device signing back in
+    /// ([`Self::clear_returned_signer_lost`]) do.
     ///
     /// The creator is the signer device; [`Self::create_text_mls_group_as`]
     /// names the creator rule explicitly.
@@ -289,7 +417,11 @@ pub trait AbstractProtectedChannels: Sync + Send {
 
     /// [`Self::create_text_mls_group`] under the 6.1 creator rule `creator`:
     /// `SignerUserRecovery` is the S2-D17d exception (#213), checked by
-    /// `prepare_text_group` against the list this transaction reads
+    /// `prepare_text_group` against the list this transaction reads;
+    /// `SignerUserRecoveryAs` is that exception decided again under the
+    /// signer continuity rule, on that list, the superseded group's mark
+    /// and the creating user's registered devices, all three as this
+    /// transaction reads them (the devices the route carried are replaced)
     async fn create_text_mls_group_as(
         &self,
         group: &MlsGroup,

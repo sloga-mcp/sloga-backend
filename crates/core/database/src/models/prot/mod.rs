@@ -449,7 +449,7 @@ mod tests {
                 .await
                 .map(|tank| tank.is_some()),
             Racer::PutSeatList => db
-                .put_seat_list(
+                .put_seat_list_unchecked(
                     CHANNEL,
                     &seat_list(2, NOW + 1 + i),
                     true,

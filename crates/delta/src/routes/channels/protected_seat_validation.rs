@@ -21,6 +21,12 @@
 //! `validate`). 4d (the removal reason) is the planner's alone: it needs the
 //! planned releases. [`after_seat_list_write`] is the post-claim step both
 //! routes share (reconcile, event, audit).
+//!
+//! The signer continuity rule (who may land the next list of a channel the
+//! caller already signed for) is the planner's too: it is decided on the
+//! stored row read inside the write's transaction. The route only reads
+//! what the planner cannot, the identity directory ([`seat_list_caller`]),
+//! and hands it over with the list.
 
 use std::collections::BTreeSet;
 
@@ -30,9 +36,9 @@ use revolt_database::{
     is_genesis_reprotect, seat_list_channel_server, seat_list_removed_users,
     util::protected_access::{barred_privileged, reconcile_channel, seat_holder_lacks_access},
     AuditLogAction, AuditLogChange, AuditLogDraft, AuditLogEntry, AuditValue, Channel,
-    ChannelAuthorityChange, Database, E2EEIdentity, HandoverBody, SeatListBody, SeatListSubmission,
-    SeatListWriteKind, SeatListWriteOutcome, Server, Session, SignedAuthority, User,
-    PROTECTED_SCOPE_SEATS,
+    ChannelAuthorityChange, Database, E2EEIdentity, HandoverBody, SeatListBody, SeatListCaller,
+    SeatListSubmission, SeatListWriteKind, SeatListWriteOutcome, Server, Session, SignedAuthority,
+    User, PROTECTED_SCOPE_SEATS,
 };
 use revolt_models::v0;
 use revolt_result::{create_error, ErrorType, Result};
@@ -40,11 +46,14 @@ use revolt_result::{create_error, ErrorType, Result};
 use crate::routes::mls::effective_device_cap;
 
 /// A seat list that passed every route-side check, ready for
-/// `protect_channel` / `put_seat_list`
+/// `protect_channel` / `put_seat_list_as`
 #[derive(Debug, Clone)]
 pub(crate) struct ValidatedSeatList {
     /// What the route passes to the driver
     pub(crate) submission: SeatListSubmission,
+    /// The signer device's registered key and the caller's registered
+    /// devices, for the driver's signer continuity rule
+    pub(crate) caller: SeatListCaller,
     /// The parsed body
     pub(crate) body: SeatListBody,
     /// Byte-identical to the stored list (the 4.9 retry, N3 on protect):
@@ -146,6 +155,11 @@ async fn validate(
 
     let submission: SeatListSubmission = data.clone().into();
 
+    // For the driver's signer continuity rule, which it decides on the
+    // stored row inside its transaction: the signer device's registered
+    // key (the one step 3 verified under) and the caller's devices
+    let caller = seat_list_caller(db, &signer).await?;
+
     // Step 4 (W0-fix8) and N3: a byte-identical retry of a list that landed
     // returns before steps 5 to 8, so it is not refused because state moved
     // on. Skipping them is safe: the driver decides the same compare again
@@ -163,6 +177,7 @@ async fn validate(
     if retry {
         return Ok(ValidatedSeatList {
             submission,
+            caller,
             body,
             retry,
         });
@@ -243,8 +258,32 @@ async fn validate(
 
     Ok(ValidatedSeatList {
         submission,
+        caller,
         body,
         retry,
+    })
+}
+
+/// What the seat-list drivers and the Text group create need from the
+/// identity directory for the signer continuity rule: `device`'s registered
+/// key, and every registered device of its user as `(device id, registered
+/// key)`. Read here, outside the write's transaction: a device that
+/// registers or is revoked right after this read is seen by the next
+/// request, not by this one. (A recovery create of a Text group keeps only
+/// the device's key from this and reads the device list again inside its
+/// own transaction.)
+pub(crate) async fn seat_list_caller(
+    db: &Database,
+    device: &E2EEIdentity,
+) -> Result<SeatListCaller> {
+    Ok(SeatListCaller {
+        device_key: device.ed25519_key.clone(),
+        devices: db
+            .fetch_e2ee_identities(&device.user_id)
+            .await?
+            .into_iter()
+            .map(|identity| (identity.device_id, identity.ed25519_key))
+            .collect(),
     })
 }
 

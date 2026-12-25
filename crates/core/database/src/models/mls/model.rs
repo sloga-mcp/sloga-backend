@@ -257,7 +257,9 @@ auto_derived!(
 auto_derived!(
     /// The device that signed the channel's current seat list is lost
     /// (design §2.5, S2-D17d). Copied into every successor created while
-    /// set; cleared only by the 4.3 step-7 seat-list write.
+    /// set; cleared by the 4.3 step-7 seat-list write, or by that same
+    /// device signing back in (`clear_returned_signer_lost`), and nowhere
+    /// else.
     pub struct MlsSignerLost {
         /// Signer user
         pub user_id: String,

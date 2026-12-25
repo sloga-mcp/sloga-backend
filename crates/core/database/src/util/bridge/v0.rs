@@ -3568,6 +3568,7 @@ mod protected_channel_bridge_tests {
             handovers: submission.handover.into_iter().collect(),
             updated_at: Timestamp::UNIX_EPOCH,
             authority: None,
+            handover_floor: 0,
         }
         .into();
         assert_eq!(list.version, 3);
@@ -4124,6 +4125,7 @@ mod protected_channel_bridge_tests {
             handovers: vec![],
             updated_at: Timestamp::UNIX_EPOCH,
             authority: Some(signed_authority()),
+            handover_floor: 0,
         };
         let list: v0::ChannelSeatListInfo = stored.clone().into();
         assert_eq!(list.authority, Some(wire));
@@ -4348,6 +4350,7 @@ mod seat_list_authority_driver_tests {
             handovers: vec![],
             updated_at: Timestamp::now_utc(),
             authority: None,
+            handover_floor: 0,
         };
         match db {
             crate::Database::Reference(reference) => {
@@ -4371,7 +4374,7 @@ mod seat_list_authority_driver_tests {
 
     async fn put(db: &crate::Database, list: v0::DataSeatList) -> crate::SeatList {
         let submission: crate::SeatListSubmission = list.into();
-        db.put_seat_list(
+        db.put_seat_list_unchecked(
             CHANNEL,
             &submission,
             true,
