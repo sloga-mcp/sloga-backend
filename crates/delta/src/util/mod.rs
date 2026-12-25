@@ -22,3 +22,6 @@ mod auth_guard_tests;
 pub mod passkey_soft;
 #[cfg(test)]
 pub mod test;
+
+#[cfg(test)]
+mod url_origin_tests;
