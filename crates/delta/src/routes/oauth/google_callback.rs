@@ -243,6 +243,13 @@ async fn fetch_by_google_id(
 /// verified an address there, so a sign-in that claims any `.invalid` address
 /// is refused outright (`email_unverified`) and neither links nor creates
 /// anything.
+///
+/// The lookup matches loosely: it ignores dots and `+tags` before the `@`,
+/// at every mail host. That is right for refusing a second sign-up and not
+/// enough to hand an account over, so the account it finds is only the
+/// answer when the provider's address names the same mailbox
+/// (`names_the_same_mailbox`). Otherwise the sign-in is refused
+/// (`email_mismatch`) and neither links nor creates anything.
 pub(super) async fn account_for_verified_email(
     db: &Database,
     email: &str,
@@ -251,10 +258,49 @@ pub(super) async fn account_for_verified_email(
         return Err("email_unverified");
     }
 
-    Ok(Account::fetch_by_email(db, email)
+    let Some(account) = Account::fetch_by_email(db, email)
         .await
         .map_err(|_| "internal")?
-        .filter(|account| !account.email_absent && account.real_email().is_some()))
+        .filter(|account| !account.email_absent && account.real_email().is_some())
+    else {
+        return Ok(None);
+    };
+
+    if !names_the_same_mailbox(&account.email, email) {
+        return Err("email_mismatch");
+    }
+
+    Ok(Some(account))
+}
+
+/// Whether the address a provider verified is the mailbox the stored
+/// address names.
+///
+/// The two must be the same address, ignoring case: at most mail hosts
+/// `a.b@host` and `ab@host`, or `ab+c@host` and `ab@host`, can belong to
+/// two people. Gmail is the one exception made here, because Gmail itself
+/// delivers every dotted or tagged spelling of a name to one mailbox.
+fn names_the_same_mailbox(stored: &str, verified: &str) -> bool {
+    let stored = stored.to_lowercase();
+    let verified = verified.to_lowercase();
+    if stored == verified {
+        return true;
+    }
+
+    let (Some((stored_name, stored_host)), Some((verified_name, verified_host))) =
+        (stored.rsplit_once('@'), verified.rsplit_once('@'))
+    else {
+        return false;
+    };
+
+    stored_host == verified_host
+        && matches!(stored_host, "gmail.com" | "googlemail.com")
+        && gmail_name(stored_name) == gmail_name(verified_name)
+}
+
+/// The part of a Gmail name that picks the mailbox: no dots, no `+tag`
+fn gmail_name(name: &str) -> String {
+    name.split('+').next().unwrap_or_default().replace('.', "")
 }
 
 #[cfg(test)]
@@ -467,6 +513,135 @@ mod tests {
                 .expect("no refusal")
                 .is_none());
         })
+    }
+
+    /// An account that is stored under exactly `address`
+    async fn account_at(harness: &TestHarness, address: &str) -> Account {
+        let account = Account::new(
+            &harness.db,
+            address.to_string(),
+            "not a password anyone uses".to_string(),
+            false,
+        )
+        .await
+        .expect("`Account`");
+        assert_eq!(account.email, address, "the seed must be stored as given");
+        account
+    }
+
+    /// Fails if: a sign-in whose verified address only resembles a stored
+    /// one (a dot or a `+tag` more or less before the `@`, at a mail host
+    /// where those are different mailboxes) is given that account to link,
+    /// or is told to create a new account, instead of being refused.
+    #[test]
+    fn a_lookalike_address_is_not_linked() {
+        crate::util::test::rt().block_on(async {
+            let harness = TestHarness::new().await;
+
+            let name = TestHarness::rand_string();
+            let (head, tail) = name.split_at(4);
+            let plain = account_at(&harness, &format!("{name}@lookalike.example")).await;
+
+            let other = TestHarness::rand_string();
+            let (other_head, other_tail) = other.split_at(4);
+            let dotted = account_at(
+                &harness,
+                &format!("{other_head}.{other_tail}@lookalike.example"),
+            )
+            .await;
+
+            for (claimed, holder) in [
+                (format!("{head}.{tail}@lookalike.example"), &plain),
+                (format!("{name}+tag@lookalike.example"), &plain),
+                (format!("{other}@lookalike.example"), &dotted),
+                (format!("{other_head}.{other_tail}+tag@lookalike.example"), &dotted),
+            ] {
+                // The control: the loose lookup does find the account, so
+                // the refusal below is the comparison's and not a miss
+                assert_eq!(
+                    Account::fetch_by_email(&harness.db, &claimed)
+                        .await
+                        .unwrap()
+                        .map(|found| found.id),
+                    Some(holder.id.clone()),
+                    "{claimed}"
+                );
+
+                let answer = super::account_for_verified_email(&harness.db, &claimed).await;
+                assert!(
+                    matches!(answer, Err("email_mismatch")),
+                    "{:?}: expected the refusal, got {:?}",
+                    claimed,
+                    answer.map(|found| found.map(|account| account.id))
+                );
+            }
+
+            // The same address in another case is still the same mailbox
+            for (claimed, holder) in [
+                (plain.email.to_uppercase(), &plain),
+                (dotted.email.to_uppercase(), &dotted),
+            ] {
+                let found = super::account_for_verified_email(&harness.db, &claimed)
+                    .await
+                    .expect("no refusal")
+                    .expect("the account that holds the address");
+                assert_eq!(found.id, holder.id, "{claimed}");
+            }
+        })
+    }
+
+    /// Fails if: a Gmail address stops finding its account when it is
+    /// spelled with other dots or a `+tag` (Gmail delivers all of them to
+    /// one mailbox), or the Gmail rule is applied across two hosts.
+    #[test]
+    fn a_gmail_address_is_matched_whatever_its_dots() {
+        crate::util::test::rt().block_on(async {
+            let harness = TestHarness::new().await;
+
+            let name = TestHarness::rand_string();
+            let (head, tail) = name.split_at(4);
+            let account = account_at(&harness, &format!("{name}@gmail.com")).await;
+
+            for claimed in [
+                format!("{head}.{tail}@gmail.com"),
+                format!("{name}+tag@gmail.com"),
+                format!("{head}.{tail}+tag@GMAIL.COM"),
+            ] {
+                let found = super::account_for_verified_email(&harness.db, &claimed)
+                    .await
+                    .expect("no refusal")
+                    .expect("the account that holds the mailbox");
+                assert_eq!(found.id, account.id, "{claimed}");
+            }
+        })
+    }
+
+    /// Fails if: the comparison treats two different mailboxes as one.
+    #[test]
+    fn names_the_same_mailbox_table() {
+        for (stored, verified, same) in [
+            ("ab@host.example", "ab@host.example", true),
+            ("ab@host.example", "AB@Host.Example", true),
+            ("ab@host.example", "a.b@host.example", false),
+            ("a.b@host.example", "ab@host.example", false),
+            ("ab@host.example", "ab+c@host.example", false),
+            ("ab@host.example", "ab@other.example", false),
+            ("ab@gmail.com", "a.b@gmail.com", true),
+            ("a.b+c@gmail.com", "ab@gmail.com", true),
+            ("ab@googlemail.com", "a.b@googlemail.com", true),
+            // One name at two hosts is never matched here, Google's two
+            // included: the lookup would not have found it either
+            ("ab@gmail.com", "ab@googlemail.com", false),
+            ("ab@gmail.com", "ac@gmail.com", false),
+            ("ab@gmail.com.example", "a.b@gmail.com.example", false),
+            ("no-at-sign", "no.at-sign", false),
+        ] {
+            assert_eq!(
+                super::names_the_same_mailbox(stored, verified),
+                same,
+                "{stored} / {verified}"
+            );
+        }
     }
 
     /// Fails if: either callback looks the provider's address up in the
