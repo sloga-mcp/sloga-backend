@@ -517,6 +517,15 @@ call_signals = true
 # REVOLT__FEATURES__PUSH_SESSION_SCOPE=false, and RESTART pushd. Off, the push
 # daemon ignores both preferences and delivers everything as before.
 push_session_scope = true
+# Push follows each user's notification setting: a server or channel set to
+# "All messages" gets a push for every message, and a muted or "none" server
+# or channel gets none, not even for a mention, as the app does while open.
+# Ships OFF (the field's serde default is false as well). Turn it on under an
+# explicit [features] header in Revolt.overrides.toml, or
+# REVOLT__FEATURES__PUSH_FOLLOWS_NOTIFY_SETTINGS=true, and RESTART delta, crond
+# AND pushd. Off, push goes to mentions, DMs, groups and joined threads exactly
+# as before. The notification_prefs copy is kept up to date either way.
+push_follows_notify_settings = false
 
 # --- Server boosts (Discord-style) ---
 # The feature ships DARK: all keys below default in code to the values shown,

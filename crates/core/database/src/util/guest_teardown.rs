@@ -481,6 +481,8 @@ where
         Err(error) if is_not_found(&error) => {}
         Err(error) => return Err(error),
     }
+    // The push copy of the notification setting goes with the setting
+    db.delete_notification_prefs(user_id).await?;
     halted(halt_after, Step::Residue)?;
 
     // 7. A send that was already past its checks when the claim landed

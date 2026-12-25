@@ -26,6 +26,7 @@ const HEALTHY_RUN: Duration = Duration::from_secs(60);
 pub mod ack;
 pub mod last_message_id;
 pub mod process_embeds;
+pub(crate) mod push_targets;
 
 /// Spawn background workers
 pub fn start_workers(db: Database, amqp: AMQP) {

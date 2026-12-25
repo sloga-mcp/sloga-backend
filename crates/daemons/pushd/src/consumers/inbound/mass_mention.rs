@@ -41,12 +41,33 @@ impl MassMessageConsumer {
             return Ok(());
         }
 
+        let config = revolt_config::config().await;
+
+        // With push following the notification setting, a member who muted
+        // this server or channel, or set it to "none", gets no push for the
+        // mention either; their unread mention is already recorded.
+        let allowed;
+        let users = if config.features.push_follows_notify_settings {
+            allowed = revolt_database::mass_mention_push_allowed(
+                &self.db,
+                &push.channel,
+                users,
+                revolt_database::now_ms(),
+            )
+            .await;
+            &allowed[..]
+        } else {
+            users
+        };
+        if users.is_empty() {
+            return Ok(());
+        }
+
         if let Ok(sessions) = self
             .db
             .fetch_sessions_with_subscription(users)
             .await
         {
-            let config = revolt_config::config().await;
             let scope_enabled = config.features.push_session_scope;
             for session in sessions {
                 if let Some(sub) = session.subscription {

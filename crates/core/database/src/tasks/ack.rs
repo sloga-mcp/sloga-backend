@@ -173,6 +173,35 @@ pub(crate) fn take_process_messages(
     taken
 }
 
+/// Each entry's direct push targets and route, in order, or `None` where
+/// nothing is sent. With `follow_settings` the targets come from
+/// `push_targets` (each user's notification setting, plus the members who
+/// set "All messages"); without, they are the named recipients as before.
+pub(crate) async fn push_plan(
+    db: &Database,
+    messages: &[(Option<PushNotification>, Message, Vec<String>, bool)],
+    follow_settings: bool,
+    now_ms: i64,
+) -> Vec<Option<(Vec<String>, PushRoute)>> {
+    let targets: Vec<Vec<String>> = if follow_settings {
+        super::push_targets::push_targets(db, messages, now_ms).await
+    } else {
+        messages
+            .iter()
+            .map(|(_, _, recipients, _)| recipients.clone())
+            .collect()
+    };
+
+    messages
+        .iter()
+        .zip(targets)
+        .map(|((push, message, _, silenced), recipients)| {
+            push_route(push.is_some(), message, &recipients, *silenced)
+                .map(|route| (recipients, route))
+        })
+        .collect()
+}
+
 pub async fn handle_ack_event(
     event: &AckEvent,
     db: &Database,
@@ -243,13 +272,21 @@ pub async fn handle_ack_event(
 
             let mut mass_mentions = vec![];
 
-            for (push, message, recipients, silenced) in messages {
-                let route = push_route(push.is_some(), message, recipients, *silenced);
-                let (Some(push), Some(route)) = (push, route) else {
+            // The unread bookkeeping above always uses the named recipients.
+            // With the switch on, the push goes to them as their own
+            // notification setting allows, plus the members who set "All
+            // messages" here; off, to the named recipients as before.
+            let follow_settings = revolt_config::config()
+                .await
+                .features
+                .push_follows_notify_settings;
+            let plan = push_plan(db, messages, follow_settings, crate::now_ms()).await;
+
+            for ((push, _, _, silenced), planned) in messages.iter().zip(plan) {
+                let (Some(push), Some((recipients, route))) = (push, planned) else {
                     debug!(
-                        "Rejecting push: silenced: {}, recipient count: {}, push exists: {:?}",
+                        "Rejecting push: silenced: {}, push exists: {:?}",
                         *silenced,
-                        recipients.length(),
                         push.is_some()
                     );
                     continue;
@@ -261,7 +298,7 @@ pub async fn handle_ack_event(
                         push.message.id,
                         recipients.len()
                     );
-                    if let Err(err) = amqp.message_sent(recipients.clone(), push.clone()).await {
+                    if let Err(err) = amqp.message_sent(recipients, push.clone()).await {
                         revolt_config::capture_error(&err);
                     }
                 }
@@ -400,10 +437,15 @@ pub async fn worker(db: Database, amqp: AMQP) {
                                     continue;
                                 }
 
+                                // A message that names nobody (queued only so
+                                // "All messages" members hear it) must not hold
+                                // back the mentions already waiting.
+                                let names_someone = !new_event.2.is_empty();
                                 existing.push(new_event);
 
                                 // put a cap on the amount of messages that can be queued, for particularly active channels
-                                if (existing.length() as u16)
+                                if names_someone
+                                    && (existing.length() as u16)
                                     < revolt_config::config()
                                         .await
                                         .features
