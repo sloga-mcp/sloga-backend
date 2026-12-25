@@ -2141,15 +2141,12 @@ mod test {
     /// text), comments and then `#[cfg(test)]` items stripped. Comments are
     /// cut first (`util::test::without_comments`), so neither a comment that
     /// names the attribute nor a brace in a comment matters. The items are
-    /// then matched on that text with the older algorithm, NOT the database
-    /// crate's workspace scan (which reads both the attribute and the braces
-    /// off text with the literals blanked too): every `#[cfg(test)]`
-    /// occurrence counts, one inside a string literal and one in the middle
-    /// of a line included, followed by a brace-matched body or a bodyless
-    /// item ending in `;`, and braces are counted raw, so a brace inside a
-    /// string or char literal moves the match (the S6RM-5 and S6F3A-2 shapes
-    /// are still open here, HD re-audit HDA-6). An item that never closes is
-    /// a panic, never a silent truncation of the shipping text below it.
+    /// then matched on that text with its literals blanked too (offsets
+    /// kept), so an attribute or a brace inside a string or char literal does
+    /// not count either. An item is a brace-matched body or a bodyless one
+    /// ending in `;`; a variant, a match arm or a field ends at its own comma.
+    /// An item that never closes is a panic, never a silent truncation of the
+    /// shipping text below it.
     fn delta_shipping_sources() -> Vec<(String, String)> {
         fn rust_sources(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
             for entry in std::fs::read_dir(dir).expect("read the source directory") {
@@ -2162,14 +2159,115 @@ mod test {
             }
         }
 
+        /// Whether `code` starts with an item or a `let` (after any further
+        /// attributes), as opposed to an enum variant, a match arm or a field.
+        fn starts_an_item(code: &str) -> bool {
+            const HEADS: [&str; 15] = [
+                "fn", "async", "const", "enum", "extern", "impl", "let", "macro_rules", "mod",
+                "static", "struct", "trait", "type", "unsafe", "use",
+            ];
+            let mut rest = code.trim_start();
+            while rest.starts_with("#[") {
+                let mut depth = 0i64;
+                let end = rest
+                    .char_indices()
+                    .find(|(_, ch)| {
+                        depth += match ch {
+                            '[' => 1,
+                            ']' => -1,
+                            _ => 0,
+                        };
+                        *ch == ']' && depth == 0
+                    })
+                    .map(|(i, _)| i + 1)
+                    .expect("an attribute is never closed");
+                rest = rest[end..].trim_start();
+            }
+            // A field can carry a visibility too: what follows it decides.
+            if let Some(after) = rest.strip_prefix("pub") {
+                if after.starts_with(|ch: char| ch.is_whitespace() || ch == '(') {
+                    rest = after.trim_start();
+                    if let Some(scope) = rest.strip_prefix('(') {
+                        let end = scope.find(')').expect("a visibility is never closed");
+                        rest = scope[end + 1..].trim_start();
+                    }
+                }
+            }
+            let head: String = rest
+                .chars()
+                .take_while(|ch| ch.is_alphanumeric() || *ch == '_')
+                .collect();
+            HEADS.contains(&head.as_str())
+        }
+
+        /// `code` (comments already cut) with the inside of every string and
+        /// char literal blanked, byte offsets and newlines kept.
+        fn without_literals(code: &str) -> String {
+            let chars: Vec<char> = code.chars().collect();
+            let char_at = |at: usize| chars.get(at).copied();
+            let ident = |c: char| c.is_alphanumeric() || c == '_';
+            let mut out = String::with_capacity(code.len());
+            let mut at = 0;
+            while let Some(c) = char_at(at) {
+                let raw = c == 'r'
+                    && (at == 0
+                        || !ident(chars[at - 1])
+                        || (matches!(chars[at - 1], 'b' | 'c')
+                            && (at == 1 || !ident(chars[at - 2]))));
+                let hashes = chars[at + 1..].iter().take_while(|c| **c == '#').count();
+                // One past the literal's last char, if one starts here
+                let end = if raw && char_at(at + 1 + hashes) == Some('"') {
+                    let mut quote = at + 2 + hashes;
+                    while char_at(quote).expect("an unclosed raw string") != '"'
+                        || chars[quote + 1..].iter().take_while(|c| **c == '#').count() < hashes
+                    {
+                        quote += 1;
+                    }
+                    Some(quote + 1 + hashes)
+                } else if c == '"'
+                    || (c == '\''
+                        && (char_at(at + 1) == Some('\\') || char_at(at + 2) == Some('\'')))
+                {
+                    let mut close = at + 1;
+                    while char_at(close).expect("an unclosed literal") != c {
+                        close += if chars[close] == '\\' { 2 } else { 1 };
+                    }
+                    Some(close + 1)
+                } else {
+                    None
+                };
+                let Some(end) = end else {
+                    out.push(c);
+                    at += 1;
+                    continue;
+                };
+                for inside in &chars[at..end] {
+                    if *inside == '\n' {
+                        out.push('\n');
+                    } else {
+                        out.extend(std::iter::repeat_n(' ', inside.len_utf8()));
+                    }
+                }
+                at = end;
+            }
+            assert_eq!(out.len(), code.len(), "the offsets are kept");
+            out
+        }
+
         fn strip_test_items(rel: &str, source: &str) -> String {
             const ATTR: &str = "#[cfg(test)]";
+            let code = without_literals(source);
             let mut shipping = String::with_capacity(source.len());
-            let mut rest = source;
-            while let Some(attr) = rest.find(ATTR) {
-                shipping.push_str(&rest[..attr]);
-                let after = &rest[attr + ATTR.len()..];
+            let mut kept_from = 0;
+            while let Some(found) = code[kept_from..].find(ATTR) {
+                let attr = kept_from + found;
+                shipping.push_str(&source[kept_from..attr]);
+                let after = &code[attr + ATTR.len()..];
+                // An enum variant, a match arm or a field ends at its own
+                // comma, or just before the brace that closes its list.
+                let listed = !starts_an_item(after);
                 let mut depth = 0usize;
+                let mut nested = 0i64;
                 let mut item_end = None;
                 for (i, ch) in after.char_indices() {
                     match ch {
@@ -2177,6 +2275,16 @@ mod test {
                             item_end = Some(i + 1);
                             break;
                         }
+                        ',' if listed && depth == 0 && nested == 0 => {
+                            item_end = Some(i + 1);
+                            break;
+                        }
+                        '\u{7d}' if listed && depth == 0 => {
+                            item_end = Some(i);
+                            break;
+                        }
+                        '(' | '[' => nested += 1,
+                        ')' | ']' => nested -= 1,
                         '\u{7b}' => depth += 1,
                         '\u{7d}' => {
                             depth = depth.checked_sub(1).unwrap_or_else(|| {
@@ -2192,9 +2300,9 @@ mod test {
                 }
                 let item_end =
                     item_end.unwrap_or_else(|| panic!("a {} item in {} never closes", ATTR, rel));
-                rest = &after[item_end..];
+                kept_from = attr + ATTR.len() + item_end;
             }
-            shipping.push_str(rest);
+            shipping.push_str(&source[kept_from..]);
             shipping
         }
 
