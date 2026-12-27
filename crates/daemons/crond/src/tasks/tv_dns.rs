@@ -332,20 +332,36 @@ fn next_step(cfg: &FeaturesTv, server: &TvServer, owner: Owner, sight: Sight) ->
             }
         }
         // It cannot be checked. An address it no longer has may be someone
-        // else's by now
-        None if published.is_some() && published != server.desired_ip.as_deref() => Step::Withdraw,
+        // else's by now, and one without a check is from the computer it had
+        // before
+        None if published.is_some()
+            && (published != server.desired_ip.as_deref() || server.probe.is_none()) =>
+        {
+            Step::Withdraw
+        }
         None => Step::Nothing,
     }
 }
 
-/// Whether the address would be withdrawn only for missing check-ins
+/// Whether the address would be withdrawn only for missing check-ins. Never so
+/// for a server without any: an address it has is from the computer it had
+/// before.
 fn only_stale(cfg: &FeaturesTv, server: &TvServer, owner: Owner, now: i64) -> bool {
     let seen = TvServer {
         last_seen: Some(now),
         ..server.clone()
     };
-    !address_wanted(cfg, server, owner.standing, now)
+    server.last_seen.is_some()
+        && !address_wanted(cfg, server, owner.standing, now)
         && address_wanted(cfg, &seen, owner.standing, now)
+}
+
+/// Whether an outside check of `checked` still says something about the server
+/// as it is now: the same computer with the same key, at the same address
+fn still_as_checked(checked: &TvServer, current: &TvServer) -> bool {
+    current.credential_hash == checked.credential_hash
+        && current.key_fingerprint == checked.key_fingerprint
+        && current.desired_ip == checked.desired_ip
 }
 
 /// Where a server can be checked: its public address and the port it opened,
@@ -765,8 +781,22 @@ impl Worker {
         ip: Ipv4Addr,
         port: u16,
     ) -> std::result::Result<(), Trouble> {
+        match self.look_from_outside(server, claimed_at, ip, port).await? {
+            Some(ok) => self.follow_check(server, claimed_at, ip, ok).await,
+            None => Ok(()),
+        }
+    }
+
+    /// Check a server and store the result. Returns whether it was reached,
+    /// `None` if the result does not count.
+    async fn look_from_outside(
+        &self,
+        server: &TvServer,
+        claimed_at: i64,
+        ip: Ipv4Addr,
+        port: u16,
+    ) -> std::result::Result<Option<bool>, Trouble> {
         let host = self.host(server)?;
-        let id = &server.id;
         let ok = self.prober.check(server, host.as_str(), ip, port).await;
 
         let now = self.now();
@@ -779,7 +809,7 @@ impl Worker {
             _ => 1,
         };
         let probe = TvProbe {
-            ip: address.clone(),
+            ip: address,
             port: port.into(),
             ok,
             checked_at: now,
@@ -795,15 +825,32 @@ impl Worker {
         // Stored whatever comes next: it keeps the checks apart
         if !self
             .db
-            .set_tv_probe(id, claimed_at, &probe)
+            .set_tv_probe(server, claimed_at, &probe)
             .await
             .map_err(failed)?
         {
-            // Nothing was written: someone else is at work, or it was unlinked
-            return Ok(());
+            // Nothing was written: someone else is at work, it was unlinked, or
+            // it has another key or computer by now
+            return Ok(None);
         }
+        Ok(Some(ok))
+    }
 
-        // That took a moment. Is it still the address to publish?
+    /// Publish or withdraw the address `ip`, at which `server` was reached
+    /// (`ok`) or not
+    async fn follow_check(
+        &self,
+        server: &TvServer,
+        claimed_at: i64,
+        ip: Ipv4Addr,
+        ok: bool,
+    ) -> std::result::Result<(), Trouble> {
+        let host = self.host(server)?;
+        let id = &server.id;
+        let address = ip.to_string();
+
+        // That took a moment. Is it still the computer and the address to
+        // publish?
         let current = match self.db.fetch_tv_server(id).await {
             Ok(current) => current,
             Err(error) if is_missing(&error) => return Ok(()),
@@ -811,7 +858,7 @@ impl Worker {
         };
         let owner = self.owner(&current.owner_id).await.map_err(failed)?;
         if !address_wanted(&self.cfg, &current, owner.standing, self.now())
-            || current.desired_ip != server.desired_ip
+            || !still_as_checked(server, &current)
         {
             return Ok(());
         }
@@ -855,12 +902,13 @@ impl Worker {
         let id = &server.id;
 
         // Not put back when the row knows better: the server is somewhere else
-        // by now, or was not reached there
+        // by now, or was not reached there, or is another computer that was not
+        // checked yet
         let published = server.applied_ip.as_deref();
-        let unreached = server
-            .probe
-            .as_ref()
-            .is_some_and(|last| !last.ok && Some(last.ip.as_str()) == published);
+        let unreached = match &server.probe {
+            Some(last) => !last.ok && Some(last.ip.as_str()) == published,
+            None => true,
+        };
         let keep = keep && !unreached && server.applied_ip == server.desired_ip;
 
         if let Some(ip) = published.filter(|_| keep).and_then(public_ipv4) {
@@ -1376,7 +1424,7 @@ mod tests {
     use futures::future::{join_all, BoxFuture};
     use revolt_database::{
         test_teardown::TestDatabaseGuard, Account, DatabaseInfo, DeletionInfo, EmailVerification,
-        PartialUser, TvCertificateRequest, TvCheckInRecord, User,
+        PartialUser, TvCertificateRequest, TvCheckInRecord, TvComputerChange, User,
     };
     use revolt_tv::{
         acme::{FakeIssuer, FakeOrder, IssueOutcome},
@@ -1393,6 +1441,11 @@ mod tests {
 
     fn id(n: u8) -> String {
         format!("server-{n}")
+    }
+
+    /// Hash of the credential a server signs in with
+    fn credential(n: u8) -> String {
+        format!("credential-{n}")
     }
 
     fn owner(n: u8) -> String {
@@ -1598,7 +1651,7 @@ mod tests {
                 owner_id: owner(n),
                 name: "Living room".to_string(),
                 label: format!("home{n}"),
-                credential_hash: format!("credential-{n}"),
+                credential_hash: credential(n),
                 public_key: home.public_key(),
                 key_fingerprint: home.fingerprint(),
                 state: TvServerState::Active,
@@ -1617,6 +1670,8 @@ mod tests {
                 notices: vec![],
                 problem: None,
                 high_port_changed_at: None,
+                replaced_at: None,
+                replaced_credentials: vec![],
             }
         }
 
@@ -1668,8 +1723,11 @@ mod tests {
                 check_now,
                 problem: None,
             };
-            let row = self.db.record_tv_checkin(&id(n), &record).await.unwrap();
-            assert!(row.is_some());
+            let row = self
+                .db
+                .record_tv_checkin(&id(n), &credential(n), &record)
+                .await;
+            assert!(row.unwrap().is_some());
         }
 
         async fn server(&self, n: u8) -> TvServer {
@@ -1817,6 +1875,530 @@ mod tests {
                 hook().await;
             }
             ok
+        }
+    }
+
+    /// Lets something happen after a certificate was issued, before it arrives
+    struct MeddlingIssuer {
+        issuer: Arc<FakeIssuer>,
+        hook: Mutex<Option<Hook>>,
+    }
+
+    #[async_trait]
+    impl CertIssuer for MeddlingIssuer {
+        async fn issue(
+            &self,
+            request: &CertRequest,
+            dns: &dyn DnsProvider,
+            gate: &dyn IssueGate,
+        ) -> IssueOutcome {
+            let outcome = self.issuer.issue(request, dns, gate).await;
+            let hook = self.hook.lock().unwrap().take();
+            if let Some(hook) = hook {
+                hook().await;
+            }
+            outcome
+        }
+
+        async fn renewal_window(&self, chain: &str) -> std::result::Result<(i64, i64), IssueError> {
+            self.issuer.renewal_window(chain).await
+        }
+    }
+
+    // --- Another computer ---
+
+    /// The computer that takes a server over, with the key of `home`
+    fn computer(n: u8, now: i64, home: &SimHome) -> TvComputerChange {
+        TvComputerChange {
+            now,
+            credential_hash: format!("new-credential-{n}"),
+            public_key: home.public_key(),
+            key_fingerprint: home.fingerprint(),
+        }
+    }
+
+    async fn take_over(db: &Database, n: u8, computer: &TvComputerChange) {
+        let done = db
+            .replace_tv_computer(&id(n), &owner(n), &credential(n), computer)
+            .await;
+        assert!(done.unwrap(), "{n}");
+    }
+
+    /// A check-in of the computer that took over
+    async fn check_in_new(db: &Database, n: u8, now: i64, ip: Ipv4Addr, port: Option<u16>) {
+        let record = TvCheckInRecord {
+            now,
+            version: "1.0.0".to_string(),
+            observed_ip: Some(ip.to_string()),
+            port: port.map(Into::into),
+            applied_version: 0,
+            check_now: false,
+            problem: None,
+        };
+        let credential = format!("new-credential-{n}");
+        let row = db.record_tv_checkin(&id(n), &credential, &record).await;
+        assert!(row.unwrap().is_some(), "{n}");
+    }
+
+    /// The request of the computer that took over, for its own key
+    fn request_of(n: u8, now: i64, home: &SimHome) -> TvCertificateRequest {
+        TvCertificateRequest {
+            state: TvCertState::Queued,
+            csr: home.certificate_request_for(&[&host(n)]).csr,
+            key_fingerprint: home.fingerprint(),
+            pending_csr: None,
+            pending_key: None,
+            pending_fingerprint: None,
+            attempts: 0,
+            next_attempt_at: now,
+        }
+    }
+
+    /// Fails if: the address of the old computer stays because many servers are
+    /// quiet at the moment, or the quiet ones lose theirs along with it.
+    #[tokio::test]
+    async fn the_old_address_goes_after_a_takeover_though_many_are_quiet() {
+        let quiet = |row: &mut TvServer| row.last_seen = Some(row.created_at - 8 * DAY_MS);
+        let s = setup(settings()).await;
+        for n in 1..=5 {
+            s.add_published(n, quiet).await;
+        }
+        for n in [6, 7] {
+            s.add_published(n, |_| {}).await;
+        }
+        // Someone was cut off at work on the last one
+        assert!(s.db.claim_tv_dns(&id(7), s.now(), 0).await.unwrap());
+        s.advance(CLAIM_LIFE_MS + 1);
+        // One was quiet itself, the others were not
+        for n in [5, 6, 7] {
+            let new = computer(n, s.now(), &SimHome::new());
+            take_over(&s.db, n, &new).await;
+        }
+        s.pass().await;
+
+        let mut calls = s.dns.take_calls();
+        calls.sort();
+        assert_eq!(calls, [5, 6, 7].map(|n| call("clear_a", n)));
+        for n in 1..=4 {
+            assert_eq!(s.address(n).await, Some(ip(n)), "{n}");
+        }
+        for n in [5, 6, 7] {
+            assert_eq!(s.address(n).await, None, "{n}");
+        }
+        assert!(s.checks().is_empty());
+    }
+
+    /// Fails if: servers that were taken over count as quiet, so that the
+    /// addresses of all of them are kept.
+    #[tokio::test]
+    async fn takeovers_do_not_put_withdrawals_on_hold() {
+        let quiet = |row: &mut TvServer| row.last_seen = Some(row.created_at - 8 * DAY_MS);
+        let s = setup(settings()).await;
+        // Three quiet ones are not many
+        for n in 1..=3 {
+            s.add_published(n, quiet).await;
+        }
+        for n in 4..=8 {
+            s.add_published(n, |_| {}).await;
+        }
+        for n in 4..=7 {
+            let new = computer(n, s.now(), &SimHome::new());
+            take_over(&s.db, n, &new).await;
+        }
+        s.pass().await;
+        assert!(!s.worker.holding.load(Ordering::SeqCst));
+        for n in 1..=8 {
+            assert_eq!(s.address(n).await, (n == 8).then(|| ip(n)), "{n}");
+        }
+    }
+
+    /// Fails if: a check of the old computer is stored, publishes or withdraws
+    /// although another one with the same address has taken over meanwhile, or
+    /// that one is not checked itself.
+    #[tokio::test]
+    async fn a_check_of_the_old_computer_does_not_count_for_the_new_one() {
+        // Whether the old one was reached, whether its address was in DNS, and
+        // whether the new one has the same key, as after copying a disk
+        for (reached, published, copied) in [
+            (true, true, false),
+            (true, false, true),
+            (false, true, true),
+            (false, true, false),
+            (false, false, false),
+        ] {
+            let what = format!("{reached} {published} {copied}");
+            let s = setup(settings()).await;
+            if published {
+                s.add_published(1, |_| {}).await;
+            } else {
+                s.add(1, |_| {}).await;
+            }
+            s.reachable(ip(1), reached);
+            s.advance(MINUTE_MS);
+            s.check_in(1, ip(1), Some(PORT), true).await;
+
+            let mut new = computer(1, s.now(), &SimHome::new());
+            if copied {
+                let old = s.server(1).await;
+                (new.public_key, new.key_fingerprint) = (old.public_key, old.key_fingerprint);
+            }
+            let (db, now) = (s.db.clone(), s.now());
+            let hook = move || -> BoxFuture<'static, ()> {
+                Box::pin(async move {
+                    take_over(&db, 1, &new).await;
+                    check_in_new(&db, 1, now, ip(1), Some(PORT)).await;
+                })
+            };
+            let prober = Arc::new(MeddlingProber {
+                prober: s.prober.clone(),
+                hook: Mutex::new(Some(Box::new(hook))),
+            });
+            s.with_prober(prober).address_pass().await.unwrap();
+            assert_eq!(s.checks().len(), 1, "{what}");
+            assert!(s.dns.take_calls().is_empty(), "{what}");
+            assert_eq!(s.server(1).await.probe, None, "{what}");
+            assert_eq!(s.address(1).await, published.then(|| ip(1)), "{what}");
+
+            // The new one, with the opposite result
+            s.reachable(ip(1), !reached);
+            s.pass().await;
+            assert_eq!(s.checks().len(), 1, "{what}");
+            assert_eq!(s.address(1).await, (!reached).then(|| ip(1)), "{what}");
+            let probe = s.server(1).await.probe.expect("the check is stored");
+            assert_eq!((probe.ok, probe.checked_at), (!reached, now), "{what}");
+        }
+    }
+
+    /// Fails if: a check made with the key a server had before is stored for
+    /// the one it has now.
+    #[tokio::test]
+    async fn a_check_with_an_earlier_key_does_not_count() {
+        let s = setup(settings()).await;
+        s.add(1, |_| {}).await;
+        s.reachable(ip(1), true);
+        let old = s.server(1).await.key_fingerprint;
+        let new = SimHome::new();
+        let (key, print) = (new.public_key(), new.fingerprint());
+        let db = s.db.clone();
+        let hook = move || -> BoxFuture<'static, ()> {
+            Box::pin(async move {
+                let changed = db.set_tv_server_key(&id(1), &old, &key, &print).await;
+                assert!(changed.unwrap());
+            })
+        };
+        let prober = Arc::new(MeddlingProber {
+            prober: s.prober.clone(),
+            hook: Mutex::new(Some(Box::new(hook))),
+        });
+        s.with_prober(prober).address_pass().await.unwrap();
+        assert_eq!(s.checks().len(), 1);
+        assert_eq!(s.server(1).await.probe, None);
+        assert_eq!(s.address(1).await, None);
+
+        s.pass().await;
+        assert_eq!(s.checks().len(), 1);
+        assert_eq!(s.address(1).await, Some(ip(1)));
+    }
+
+    /// Fails if: a check goes on to publish or withdraw for another computer,
+    /// key or address than the one it was made with.
+    #[tokio::test]
+    async fn a_check_holds_for_one_computer_key_and_address() {
+        let s = setup(settings()).await;
+        let checked = s.row(1);
+        let after = |edit: fn(&mut TvServer)| {
+            let mut current = checked.clone();
+            edit(&mut current);
+            still_as_checked(&checked, &current)
+        };
+        // What check-ins and claims change all the time
+        assert!(after(|_| {}));
+        assert!(after(|row| row.last_seen = Some(0)));
+        assert!(after(|row| row.dns_claimed_at = Some(0)));
+
+        assert!(!after(|row| row.credential_hash.push('x')));
+        assert!(!after(|row| row.key_fingerprint.push('x')));
+        assert!(!after(|row| row.desired_ip = Some(ip(2).to_string())));
+        assert!(!after(|row| row.desired_ip = None));
+    }
+
+    /// Fails if: a check that was stored in time still publishes or withdraws
+    /// when the computer or the key changes right after that.
+    #[tokio::test]
+    async fn a_stored_check_does_nothing_for_another_computer_or_key() {
+        for (reached, published) in [(true, false), (true, true), (false, true)] {
+            for change in ["nothing", "computer", "key"] {
+                let what = format!("{reached} {published} {change}");
+                let s = setup(settings()).await;
+                if published {
+                    s.add_published(1, |_| {}).await;
+                } else {
+                    s.add(1, |_| {}).await;
+                }
+                s.reachable(ip(1), reached);
+                let (old, now) = (s.server(1).await, s.now());
+                assert!(s.db.claim_tv_dns(&id(1), now, 0).await.unwrap());
+                let result = s.worker.look_from_outside(&old, now, ip(1), PORT).await;
+                assert_eq!(result.unwrap(), Some(reached), "{what}");
+
+                let other = SimHome::new();
+                match change {
+                    // Same key and same address: only the credential differs
+                    "computer" => {
+                        let new = TvComputerChange {
+                            public_key: old.public_key.clone(),
+                            key_fingerprint: old.key_fingerprint.clone(),
+                            ..computer(1, now, &other)
+                        };
+                        take_over(&s.db, 1, &new).await;
+                        check_in_new(&s.db, 1, now, ip(1), Some(PORT)).await;
+                    }
+                    "key" => {
+                        let (key, print) = (other.public_key(), other.fingerprint());
+                        let changed =
+                            s.db.set_tv_server_key(&id(1), &old.key_fingerprint, &key, &print)
+                                .await;
+                        assert!(changed.unwrap(), "{what}");
+                    }
+                    _ => {}
+                }
+                let done = s.worker.follow_check(&old, now, ip(1), reached).await;
+                done.unwrap();
+                s.db.release_tv_dns(&id(1), now).await.unwrap();
+
+                let calls = s.dns.take_calls();
+                if change == "nothing" {
+                    let expected = if reached { "set_a" } else { "clear_a" };
+                    assert_eq!(calls, [call(expected, 1)], "{what}");
+                    assert_eq!(s.address(1).await, reached.then(|| ip(1)), "{what}");
+                } else {
+                    assert!(calls.is_empty(), "{what}");
+                    assert_eq!(s.address(1).await, published.then(|| ip(1)), "{what}");
+                }
+            }
+        }
+    }
+
+    /// Fails if: a computer that takes over behind the same address keeps it
+    /// without a check of its own, or after one that failed.
+    #[tokio::test]
+    async fn the_same_address_is_checked_again_after_a_takeover() {
+        let s = setup(settings()).await;
+        s.reachable(ip(1), true);
+        s.reachable(ip(3), true);
+        // They are there before the next pass, the last one with its port still
+        // closed
+        for (n, port) in [(1, Some(PORT)), (2, Some(PORT)), (3, None)] {
+            s.add_published(n, |_| {}).await;
+            let new = computer(n, s.now(), &SimHome::new());
+            take_over(&s.db, n, &new).await;
+            assert_eq!(s.server(n).await.probe, None, "{n}");
+            check_in_new(&s.db, n, s.now(), ip(n), port).await;
+        }
+        s.pass().await;
+        assert_eq!(s.checks().len(), 2);
+        assert_eq!(s.address(1).await, Some(ip(1)));
+        assert_eq!(s.address(2).await, None);
+        assert_eq!(s.address(3).await, None);
+        for (n, ok) in [(1, Some(true)), (2, Some(false)), (3, None)] {
+            assert_eq!(s.server(n).await.probe.map(|last| last.ok), ok, "{n}");
+        }
+
+        check_in_new(&s.db, 3, s.now(), ip(3), Some(PORT)).await;
+        s.pass().await;
+        assert_eq!(s.address(3).await, Some(ip(3)));
+    }
+
+    /// Fails if: the address of the old computer is put back after a takeover
+    /// because a worker was cut off.
+    #[tokio::test]
+    async fn an_unchecked_address_is_not_put_back() {
+        let s = setup(settings()).await;
+        s.add_published(1, |_| {}).await;
+        take_over(&s.db, 1, &computer(1, s.now(), &SimHome::new())).await;
+        assert!(s.db.claim_tv_dns(&id(1), s.now(), 0).await.unwrap());
+
+        s.advance(CLAIM_LIFE_MS + 1);
+        check_in_new(&s.db, 1, s.now(), ip(1), None).await;
+        s.pass().await;
+        assert_eq!(s.address(1).await, None);
+        assert_eq!(s.server(1).await.applied_ip, None);
+    }
+
+    /// Fails if: an address that was being written for the old computer stays
+    /// for the new one without a check, or for good.
+    #[tokio::test]
+    async fn an_address_written_during_a_takeover_does_not_stay_unchecked() {
+        // The second time the new one is there already, at the same address
+        for there in [false, true] {
+            let s = setup(settings()).await;
+            s.add(1, |_| {}).await;
+            s.reachable(ip(1), true);
+            let new = computer(1, s.now(), &SimHome::new());
+            let (db, now) = (s.db.clone(), s.now());
+            let hook = move || -> BoxFuture<'static, ()> {
+                Box::pin(async move {
+                    take_over(&db, 1, &new).await;
+                    if there {
+                        check_in_new(&db, 1, now, ip(1), Some(PORT)).await;
+                    }
+                })
+            };
+            let dns = Meddling::new(&s.dns, Box::new(hook));
+            s.with_dns(dns).address_pass().await.unwrap();
+            assert_eq!(s.checks().len(), 1);
+            assert_eq!(s.server(1).await.probe, None);
+
+            s.reachable(ip(1), false);
+            s.pass().await;
+            assert_eq!(s.checks().len(), usize::from(there));
+            assert_eq!(s.address(1).await, None, "{there}");
+        }
+    }
+
+    /// Fails if: anything is ordered, renewed or asked for the key of the old
+    /// computer once another one has taken over.
+    #[tokio::test]
+    async fn nothing_is_ordered_for_the_key_of_the_old_computer() {
+        // A first order, a renewal, and a look at when to renew
+        let edits: [fn(&mut TvCertificate); 3] = [
+            |_| {},
+            |row| {
+                row.state = TvCertState::Issued;
+                row.chain_pem = Some("chain".to_string());
+                row.renew_at = Some(row.next_attempt_at);
+            },
+            |row| {
+                row.state = TvCertState::Issued;
+                row.chain_pem = Some("chain".to_string());
+                row.renew_at = Some(row.next_attempt_at + DAY_MS);
+            },
+        ];
+        let s = setup(settings()).await;
+        let mut before = vec![];
+        for (n, edit) in (1..).zip(edits) {
+            s.add(n, |_| {}).await;
+            s.ask(n, edit).await;
+            before.push(s.certificate(n).await);
+            let new = computer(n, s.now(), &SimHome::new());
+            take_over(&s.db, n, &new).await;
+            check_in_new(&s.db, n, s.now(), ip(n), None).await;
+        }
+        s.certificate_pass().await;
+        s.assert_quiet("another key by now");
+        for (n, before) in (1..).zip(before) {
+            assert!(s.certificate(n).await == before, "{n}");
+        }
+
+        // The control: the same without a takeover
+        for (n, edit) in (4..).zip(edits) {
+            s.add(n, |_| {}).await;
+            s.ask(n, edit).await;
+        }
+        s.certificate_pass().await;
+        let mut orders = s.orders();
+        orders.sort();
+        assert_eq!(orders, [host(4), host(5)]);
+        assert_eq!(s.issuer.take_windows_asked(), 1);
+    }
+
+    /// Fails if: an order goes through although another computer took over
+    /// while the proof was made, or the new one does not get its own in time.
+    #[tokio::test]
+    async fn a_takeover_during_an_order_stops_it() {
+        let s = setup(settings()).await;
+        s.add(1, |_| {}).await;
+        s.ask(1, |_| {}).await;
+        let old = s.certificate(1).await.key_fingerprint;
+        let new = SimHome::new();
+        let change = computer(1, s.now(), &new);
+        let (db, now) = (s.db.clone(), s.now());
+        // It checked in, and has not asked for a certificate yet
+        let hook = move || -> BoxFuture<'static, ()> {
+            Box::pin(async move {
+                take_over(&db, 1, &change).await;
+                check_in_new(&db, 1, now, ip(1), None).await;
+            })
+        };
+        let dns = Meddling::new(&s.dns, Box::new(hook));
+        s.with_dns(dns).certificate_pass().await.unwrap();
+        assert_eq!(s.orders().len(), 1);
+        assert!(s.dns.proofs(&host(1)).is_empty());
+        let row = s.certificate(1).await;
+        assert_eq!((row.chain_pem, row.counted_at), (None, None));
+        assert_eq!(row.claimed_at, None);
+        assert_eq!(row.key_fingerprint, old);
+
+        let request = request_of(1, s.now(), &new);
+        let asked = s.db.request_tv_certificate(&id(1), &old, &request).await;
+        assert!(asked.unwrap());
+        s.certificate_pass().await;
+        assert!(s.orders().is_empty(), "right after the last order");
+        s.advance(TV_ORDER_SPACING_MS);
+        s.certificate_pass().await;
+        assert_eq!(s.orders().len(), 1);
+        let row = s.certificate(1).await;
+        assert_eq!(row.state, TvCertState::Issued);
+        assert_eq!(row.key_fingerprint, new.fingerprint());
+    }
+
+    /// Fails if: a certificate for the old computer that arrives after the
+    /// takeover ends up with the key of the new one, is not counted, or is
+    /// counted on top of the one the new computer gets.
+    #[tokio::test]
+    async fn a_certificate_that_arrives_after_a_takeover_is_only_counted() {
+        // The second time the new computer asks only after it has arrived
+        for early in [true, false] {
+            let s = setup(settings()).await;
+            s.add(1, |_| {}).await;
+            s.ask(1, |_| {}).await;
+            let left = s.worker.orders_left(s.now()).await.unwrap();
+            let old = s.certificate(1).await.key_fingerprint;
+            let new = SimHome::new();
+            let change = computer(1, s.now(), &new);
+            let request = request_of(1, s.now(), &new);
+            let (db, now) = (s.db.clone(), s.now());
+            let (key, wanted) = (old.clone(), request.clone());
+            let hook = move || -> BoxFuture<'static, ()> {
+                Box::pin(async move {
+                    take_over(&db, 1, &change).await;
+                    check_in_new(&db, 1, now, ip(1), None).await;
+                    if early {
+                        let asked = db.request_tv_certificate(&id(1), &key, &wanted).await;
+                        assert!(asked.unwrap());
+                    }
+                })
+            };
+            let issuer = Arc::new(MeddlingIssuer {
+                issuer: s.issuer.clone(),
+                hook: Mutex::new(Some(Box::new(hook))),
+            });
+            s.with_issuer(issuer).certificate_pass().await.unwrap();
+            assert_eq!(s.orders().len(), 1);
+            if !early {
+                // It is still the row of the old key, and is cleared with it
+                let row = s.certificate(1).await;
+                assert!(row.key_fingerprint == old && row.chain_pem.is_some());
+                let asked = s.db.request_tv_certificate(&id(1), &old, &request).await;
+                assert!(asked.unwrap());
+            }
+            let row = s.certificate(1).await;
+            assert_eq!(row.key_fingerprint, new.fingerprint());
+            assert!(row.chain_pem.is_none() && row.serial.is_none());
+            assert_eq!((row.not_after, row.issued_at), (None, None));
+            assert_eq!((row.state, row.attempts), (TvCertState::Queued, 0));
+            assert_eq!((row.counted_at, row.claimed_at), (Some(now), None));
+            assert_eq!(s.worker.orders_left(now).await.unwrap(), left - 1);
+
+            s.certificate_pass().await;
+            assert!(s.orders().is_empty(), "right after the last order");
+            s.advance(TV_ORDER_SPACING_MS);
+            s.certificate_pass().await;
+            assert_eq!(s.orders().len(), 1);
+            let row = s.certificate(1).await;
+            assert_eq!(row.state, TvCertState::Issued);
+            assert!(row.chain_pem.is_some());
+            assert_eq!(s.worker.orders_left(s.now()).await.unwrap(), left - 1);
         }
     }
 
@@ -2012,6 +2594,7 @@ mod tests {
         s.check_in(5, ip(5), None, false).await;
         s.db.record_tv_checkin(
             &id(4),
+            &credential(4),
             &TvCheckInRecord {
                 now: s.now() - 2 * MINUTE_MS,
                 version: "1.0.0".to_string(),
@@ -2117,7 +2700,9 @@ mod tests {
                     check_now: false,
                     problem: None,
                 };
-                db.record_tv_checkin(&id(1), &moved).await.unwrap();
+                db.record_tv_checkin(&id(1), &credential(1), &moved)
+                    .await
+                    .unwrap();
             })
         };
         let prober = Arc::new(MeddlingProber {
@@ -2207,7 +2792,9 @@ mod tests {
             check_now: false,
             problem: None,
         };
-        s.db.record_tv_checkin(&id(1), &confirmed).await.unwrap();
+        s.db.record_tv_checkin(&id(1), &credential(1), &confirmed)
+            .await
+            .unwrap();
         s.pass().await;
         assert!(!s.exists(1).await);
     }
@@ -2452,7 +3039,9 @@ mod tests {
                             check_now: false,
                             problem: None,
                         };
-                        db.record_tv_checkin(&id(n), &moved).await.unwrap();
+                        db.record_tv_checkin(&id(n), &credential(n), &moved)
+                            .await
+                            .unwrap();
                     }
                     let written = db.set_tv_applied_ip(&id(n), later, theirs.as_deref()).await;
                     assert!(written.unwrap());
@@ -2592,7 +3181,9 @@ mod tests {
             check_now: false,
             problem: None,
         };
-        s.db.record_tv_checkin(&id(1), &record).await.unwrap();
+        s.db.record_tv_checkin(&id(1), &credential(1), &record)
+            .await
+            .unwrap();
         s.pass().await;
         assert!(!s.exists(1).await);
     }

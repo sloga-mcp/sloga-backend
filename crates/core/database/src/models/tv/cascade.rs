@@ -241,6 +241,8 @@ mod tests {
             }],
             problem: None,
             high_port_changed_at: None,
+            replaced_at: None,
+            replaced_credentials: vec![],
         }
     }
 
@@ -321,6 +323,7 @@ mod tests {
             name: None,
             approved_by: user.map(str::to_string),
             approved_session: None,
+            replaces: None,
             created_at: now,
             expires_at: now + 600_000,
         }

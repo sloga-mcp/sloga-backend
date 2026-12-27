@@ -41,7 +41,7 @@ use tokio_rustls::{
 
 use x509_parser::pem::Pem;
 
-use crate::{codes, keys};
+use crate::{address::new_high_port, codes, keys};
 
 /// How long a sign-in code lives
 const CODE_LIFE_MS: i64 = 10 * 60 * 1000;
@@ -80,11 +80,13 @@ struct QuickConnect {
 /// survives being switched off.
 pub struct SimHome {
     key: SigningKey,
+    /// The key before [`Self::new_key`]
+    previous_key: Option<SigningKey>,
     /// The credential it links with next, made by itself
     credential: String,
-    /// The pairing it last confirmed
-    pairing_id: Option<String>,
     link: Option<Link>,
+    /// Another computer has taken its place at Sloga
+    replaced: bool,
     online: bool,
     /// Whether an answer was applied since it was last switched on
     synced: bool,
@@ -94,6 +96,8 @@ pub struct SimHome {
     host: Option<String>,
     /// Address the last applied answer named
     observed_ip: Option<Ipv4Addr>,
+    /// Key the last applied answer named
+    key_fingerprint: Option<String>,
     ports: Vec<i32>,
     /// By grant id
     viewers: BTreeMap<String, TvHomeViewer>,
@@ -110,6 +114,8 @@ pub struct SimHome {
     pub helper_version: String,
     /// Ports something else on the computer uses already
     pub busy_ports: Vec<i32>,
+    /// The router opens none of the ports
+    pub router_refused: bool,
     /// What it answers when asked for its libraries
     pub libraries: Vec<TvLibrary>,
     /// What it says is wrong with it
@@ -128,9 +134,10 @@ impl SimHome {
     pub fn new() -> Self {
         Self {
             key: SigningKey::random(&mut OsRng),
+            previous_key: None,
             credential: codes::new_secret(codes::HOME_SECRET_PREFIX),
-            pairing_id: None,
             link: None,
+            replaced: false,
             online: true,
             synced: false,
             applied_version: 0,
@@ -138,6 +145,7 @@ impl SimHome {
             state: TvHomeState::Paused,
             host: None,
             observed_ip: None,
+            key_fingerprint: None,
             ports: vec![],
             viewers: BTreeMap::new(),
             tokens: HashMap::new(),
@@ -147,6 +155,7 @@ impl SimHome {
             certificate: None,
             helper_version: "1.0.0".to_string(),
             busy_ports: vec![],
+            router_refused: false,
             libraries: vec![],
             problem: None,
             check_now: false,
@@ -157,18 +166,19 @@ impl SimHome {
 
     /// Public key as it is sent to Sloga
     pub fn public_key(&self) -> String {
-        let der = self.key.verifying_key().to_public_key_der().unwrap();
-        STANDARD.encode(der.as_bytes())
+        public_key(&self.key)
     }
 
     /// Fingerprint of the key
     pub fn fingerprint(&self) -> String {
-        keys::fingerprint(&self.public_key()).unwrap()
+        fingerprint(&self.key)
     }
 
-    /// Replace the key, as after a new installation on the same computer
+    /// Replace the key, as after a new installation on the same computer. The
+    /// one before it still signs the outside check if Sloga names it.
     pub fn new_key(&mut self) {
-        self.key = SigningKey::random(&mut OsRng);
+        let new = SigningKey::random(&mut OsRng);
+        self.previous_key = Some(std::mem::replace(&mut self.key, new));
         self.certificate = None;
     }
 
@@ -184,13 +194,12 @@ impl SimHome {
 
     /// Body that finishes linking: the click at the computer. Asked again it
     /// means the same, so it can be sent until an answer arrives.
-    pub fn confirm(&mut self, pairing_id: &str, secret: &str) -> DataTvPairingConfirm {
-        self.pairing_id = Some(pairing_id.to_string());
+    pub fn confirm(&self, pairing_id: &str, secret: &str) -> DataTvPairingConfirm {
         let credential_hash = codes::secret_hash(&self.credential);
         let message = keys::link_message(pairing_id, &self.fingerprint(), &credential_hash);
         DataTvPairingConfirm {
             secret: secret.to_string(),
-            signature: self.sign(&message),
+            signature: sign(&self.key, &message),
             credential_hash,
         }
     }
@@ -198,13 +207,8 @@ impl SimHome {
     /// Take over the link Sloga answered with
     ///
     /// Everything of an earlier link goes first: viewers, sign-ins, settings.
-    /// Panics if the server's id is not the id of the pairing it confirmed.
+    /// The server's id is the pairing's, or that of the server taken over.
     pub fn link(&mut self, linked: &TvHomeLinked) {
-        assert_eq!(
-            self.pairing_id.as_ref(),
-            Some(&linked.server_id),
-            "linked under an id that is not the pairing's"
-        );
         self.uninstall();
         self.link = Some(Link {
             server_id: linked.server_id.clone(),
@@ -215,12 +219,14 @@ impl SimHome {
     /// Give up the link, and with it every viewer, sign-in and setting
     pub fn uninstall(&mut self) {
         self.link = None;
+        self.replaced = false;
         self.synced = false;
         self.applied_version = 0;
         self.serve = false;
         self.state = TvHomeState::Paused;
         self.host = None;
         self.observed_ip = None;
+        self.key_fingerprint = None;
         self.ports.clear();
         self.viewers.clear();
         self.tokens.clear();
@@ -260,13 +266,18 @@ impl SimHome {
         self.port().is_some()
     }
 
-    /// The open port: the first allowed one that is free
+    /// The open port: the first allowed one that is free. With a router that
+    /// refuses it stays on the last one, for the owner to open by hand.
     pub fn port(&self) -> Option<i32> {
         if !(self.online && self.synced && self.serve && self.state == TvHomeState::Active) {
             return None;
         }
 
-        self.ports
+        let ports = match self.ports.last() {
+            Some(last) if self.router_refused => std::slice::from_ref(last),
+            _ => &self.ports[..],
+        };
+        ports
             .iter()
             .copied()
             .find(|port| !self.busy_ports.contains(port))
@@ -292,10 +303,11 @@ impl SimHome {
                 .count() as i64,
             certificate_serial: self.certificate.as_ref().map(|(serial, _)| serial.clone()),
             check_now: self.check_now,
-            high_port_busy: self
-                .ports
-                .last()
-                .is_some_and(|port| self.busy_ports.contains(port)),
+            high_port_busy: (self.router_refused && self.port_open())
+                || self
+                    .ports
+                    .last()
+                    .is_some_and(|port| self.busy_ports.contains(port)),
             problem: self.problem.clone(),
         }
     }
@@ -318,6 +330,23 @@ impl SimHome {
     /// the owner can go on watching at home.
     pub fn unauthorized(&mut self) {
         self.synced = false;
+        self.replaced = false;
+    }
+
+    /// Sloga refused the check-in with a 410 `TvReplaced`: another computer has
+    /// taken the server over
+    ///
+    /// Nobody gets in any more, the owner at home included, also after a
+    /// restart. Nothing is deleted, and it goes on checking in: Sloga's last
+    /// word counts.
+    pub fn replaced(&mut self) {
+        self.synced = false;
+        self.replaced = true;
+    }
+
+    /// Whether another computer has taken its place, as far as it knows
+    pub fn is_replaced(&self) -> bool {
+        self.replaced
     }
 
     /// Apply the answer to a check-in, `false` if it was ignored
@@ -369,6 +398,7 @@ impl SimHome {
             .observed_ip
             .as_ref()
             .map(|ip| ip.parse().unwrap());
+        self.key_fingerprint = Some(response.key_fingerprint.clone());
         if !response.address.host.is_empty() {
             self.host = Some(response.address.host.clone());
         }
@@ -381,6 +411,7 @@ impl SimHome {
         }
         self.applied_version = response.version;
         self.synced = true;
+        self.replaced = false;
         self.check_now = false;
 
         // The answers sent with this check-in have arrived
@@ -524,12 +555,13 @@ impl SimHome {
     }
 
     /// As [`Self::can_watch`], on the home network. The owner needs neither
-    /// an open port nor Sloga there, and a pause does not stop them.
+    /// an open port nor Sloga there, and a pause does not stop them. Only
+    /// another computer in this one's place does.
     pub fn can_watch_at_home(&self, token: &str, library: &str) -> bool {
         let owner = self
             .viewer_of(token)
             .is_some_and(|viewer| viewer.role == TvViewerRole::Owner);
-        self.online && (owner || self.can_watch(token, library))
+        self.online && !self.replaced && (owner || self.can_watch(token, library))
     }
 
     fn viewer_of(&self, token: &str) -> Option<&TvHomeViewer> {
@@ -600,10 +632,12 @@ impl SimHome {
         }
     }
 
-    /// Serial number and chain of the certificate it uses
+    /// Serial number and chain of the certificate it uses. It keeps the one it
+    /// has while another computer is in its place, and does not use it.
     pub fn certificate(&self) -> Option<(&str, &str)> {
         self.certificate
             .as_ref()
+            .filter(|_| !self.replaced)
             .map(|(serial, chain)| (serial.as_str(), chain.as_str()))
     }
 
@@ -623,7 +657,8 @@ impl SimHome {
 
     /// Answer the outside check: the signature, `None` where the real server
     /// would not reply. `host` is the name the request came for. It signs only
-    /// for its own address, as Sloga last saw it, and its own port.
+    /// for its own address, as Sloga last saw it, and its own port, and with
+    /// the key Sloga named.
     pub fn answer_check(&self, host: &str, address: &str, nonce: &str) -> Option<String> {
         if !self.port_open() || self.host.as_deref() != Some(host) {
             return None;
@@ -633,17 +668,16 @@ impl SimHome {
         if self.observed_ip != Some(*address.ip()) || self.port() != Some(address.port().into()) {
             return None;
         }
-        Some(self.sign(&keys::check_message(
-            self.server_id()?,
-            host,
-            address,
-            nonce,
-        )))
+        let message = keys::check_message(self.server_id()?, host, address, nonce);
+        Some(sign(self.named_key()?, &message))
     }
 
-    fn sign(&self, message: &str) -> String {
-        let signature: Signature = self.key.sign(message.as_bytes());
-        STANDARD.encode(signature.to_der().as_bytes())
+    /// The key the last applied answer named: the one in use or the one before
+    fn named_key(&self) -> Option<&SigningKey> {
+        let named = self.key_fingerprint.as_ref()?;
+        std::iter::once(&self.key)
+            .chain(&self.previous_key)
+            .find(|key| fingerprint(key) == *named)
     }
 
     fn private_key(&self) -> PrivatePkcs8KeyDer<'static> {
@@ -677,6 +711,20 @@ impl QuickConnect {
     }
 }
 
+fn public_key(key: &SigningKey) -> String {
+    let der = key.verifying_key().to_public_key_der().unwrap();
+    STANDARD.encode(der.as_bytes())
+}
+
+fn fingerprint(key: &SigningKey) -> String {
+    keys::fingerprint(&public_key(key)).unwrap()
+}
+
+fn sign(key: &SigningKey, message: &str) -> String {
+    let signature: Signature = key.sign(message.as_bytes());
+    STANDARD.encode(signature.to_der().as_bytes())
+}
+
 fn params(names: &[&str]) -> CertificateParams {
     let names: Vec<String> = names.iter().map(|name| name.to_string()).collect();
     let mut params = CertificateParams::new(names).unwrap();
@@ -700,18 +748,23 @@ pub struct SimListener {
     task: JoinHandle<()>,
 }
 
+/// Listen on a free port of `127.0.0.1`, one that Sloga could pick as a high
+/// port
+pub(crate) async fn listen_on_high_port() -> (TcpListener, u16) {
+    for _ in 0..100 {
+        let port = u16::try_from(new_high_port()).unwrap();
+        if let Ok(listener) = TcpListener::bind(("127.0.0.1", port)).await {
+            return (listener, port);
+        }
+    }
+    panic!("no high port is free");
+}
+
 impl SimListener {
-    /// Listen on a free port of `127.0.0.1`, one that Sloga could pick as a
-    /// high port. The home server signs only for a port it opened itself, so
-    /// the test has to send it this one.
+    /// Listen on a free high port. The home server signs only for a port it
+    /// opened itself, so the test has to send it this one.
     pub async fn start(home: Arc<Mutex<SimHome>>) -> Self {
-        let (listener, port) = loop {
-            let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
-            let port = listener.local_addr().unwrap().port();
-            if (20000..=59999).contains(&port) {
-                break (listener, port);
-            }
-        };
+        let (listener, port) = listen_on_high_port().await;
         let task = tokio::spawn(async move {
             while let Ok((stream, _)) = listener.accept().await {
                 let home = home.clone();
@@ -821,7 +874,6 @@ mod tests {
 
     fn linked() -> SimHome {
         let mut home = SimHome::new();
-        home.confirm("server", "secret");
         home.link(&TvHomeLinked {
             server_id: "server".to_string(),
         });
@@ -847,6 +899,7 @@ mod tests {
             state: TvHomeState::Active,
             serve: true,
             version,
+            key_fingerprint: "print".to_string(),
             viewers,
             signed_out_devices: vec![],
             requests: vec![],
@@ -861,6 +914,14 @@ mod tests {
             min_version: None,
             update_required: false,
             next_check_in_ms: 30_000,
+        }
+    }
+
+    /// The answer, with the key this server has as the one Sloga checks with
+    fn naming_key_of(home: &SimHome, answer: TvCheckInResponse) -> TvCheckInResponse {
+        TvCheckInResponse {
+            key_fingerprint: home.fingerprint(),
+            ..answer
         }
     }
 
@@ -968,13 +1029,163 @@ mod tests {
         }
     }
 
-    /// Fails if: a server is linked under another id than its pairing's.
+    /// Fails if: a computer cannot take a server over under an id that is not
+    /// its pairing's, brings the credential of the first one, or signs for
+    /// another server.
     #[test]
-    #[should_panic(expected = "not the pairing's")]
-    fn a_link_has_the_id_of_the_pairing() {
-        linked().link(&TvHomeLinked {
-            server_id: "other".to_string(),
+    fn another_computer_takes_the_server_over() {
+        let first = linked();
+        let mut second = SimHome::new();
+        second.pairing("Attic");
+        let hash = second.confirm("pairing", "secret").credential_hash;
+        second.link(&TvHomeLinked {
+            server_id: first.server_id().unwrap().to_string(),
         });
+        assert_eq!(second.server_id(), first.server_id());
+        assert_ne!(second.credential(), first.credential());
+        assert_eq!(codes::secret_hash(second.credential().unwrap()), hash);
+
+        let answer = naming_key_of(&second, response(9, vec![viewer("g1", &[])]));
+        assert!(second.apply(&answer));
+        assert_eq!(second.viewers().len(), 1);
+        let signature = second.answer_check(HOST, "9.8.7.6:443", "nonce").unwrap();
+        let address = SocketAddrV4::new(Ipv4Addr::new(9, 8, 7, 6), 443);
+        assert!(keys::verify(
+            &second.public_key(),
+            &keys::check_message("server", HOST, address, "nonce"),
+            &signature
+        ));
+    }
+
+    /// Fails if: a computer that was replaced lets anyone in, deletes anything,
+    /// or forgets over a restart or an outdated answer that it was replaced.
+    #[test]
+    fn a_replaced_computer_lets_nobody_in() {
+        let owner = TvHomeViewer {
+            role: TvViewerRole::Owner,
+            all_libraries: true,
+            ..viewer("server", &[])
+        };
+        let viewers = [owner, viewer("g1", &["films"])];
+        let mut home = linked();
+        let mut answer = naming_key_of(&home, response(2, viewers.to_vec()));
+        answer.certificate = Some(TvHomeCertificate {
+            state: TvCertificateState::Issued,
+            serial: Some("01".to_string()),
+            not_after: None,
+            chain: Some(chain(&home)),
+        });
+        assert!(home.apply(&answer));
+        let mine = sign_in(&mut home, &viewers, "server", "tv-1");
+        let theirs = sign_in(&mut home, &viewers, "g1", "tv-2");
+        assert!(home.apply(&answer));
+        assert!(!home.is_replaced());
+        assert!(home.can_watch_at_home(&mine, "films"));
+        assert!(home.can_watch_at_home(&theirs, "films"));
+        assert!(home.certificate().is_some());
+        assert!(home.answer_check(HOST, "9.8.7.6:443", "n").is_some());
+
+        home.replaced();
+        let closed = |home: &SimHome| {
+            assert!(home.is_replaced());
+            assert!(!home.port_open());
+            assert_eq!(home.answer_check(HOST, "9.8.7.6:443", "n"), None);
+            assert!(home.certificate().is_none());
+            for token in [&mine, &theirs] {
+                assert!(!home.can_watch(token, "films"));
+                assert!(!home.can_watch_at_home(token, "films"));
+                assert!(home.holds_token(token));
+            }
+            assert_eq!(home.viewers().len(), 2);
+            let check_in = home.check_in();
+            assert_eq!((check_in.applied_version, check_in.port), (2, None));
+            assert_eq!(check_in.certificate_serial.as_deref(), Some("01"));
+        };
+        closed(&home);
+        home.switch_off();
+        home.switch_on();
+        closed(&home);
+        assert!(!home.apply(&response(1, viewers.to_vec())));
+        closed(&home);
+
+        assert!(home.apply(&answer));
+        assert!(!home.is_replaced());
+        assert!(home.can_watch(&theirs, "films") && home.can_watch_at_home(&mine, "films"));
+        assert!(home.certificate().is_some());
+    }
+
+    /// Fails if: a computer that was replaced stays closed for its owner at
+    /// home after Sloga no longer knows it, or opens for anyone else.
+    #[test]
+    fn an_unknown_computer_is_not_a_replaced_one() {
+        let owner = TvHomeViewer {
+            role: TvViewerRole::Owner,
+            all_libraries: true,
+            ..viewer("server", &[])
+        };
+        let viewers = [owner, viewer("g1", &["films"])];
+        let mut home = linked();
+        assert!(home.apply(&response(1, viewers.to_vec())));
+        let mine = sign_in(&mut home, &viewers, "server", "tv-1");
+        let theirs = sign_in(&mut home, &viewers, "g1", "tv-2");
+
+        home.replaced();
+        assert!(!home.can_watch_at_home(&mine, "films"));
+        home.unauthorized();
+        assert!(!home.is_replaced() && !home.port_open());
+        assert!(home.can_watch_at_home(&mine, "films"));
+        assert!(!home.can_watch_at_home(&theirs, "films"));
+    }
+
+    /// Fails if: a computer that was replaced cannot be linked again.
+    #[test]
+    fn a_new_link_ends_being_replaced() {
+        let mut home = linked();
+        home.replaced();
+        home.pairing("Attic");
+        home.confirm("pairing", "secret");
+        assert!(home.is_replaced(), "not linked yet");
+        home.link(&TvHomeLinked {
+            server_id: "server".to_string(),
+        });
+        assert!(!home.is_replaced() && !home.port_open());
+        assert!(home.apply(&response(1, vec![])));
+        assert!(home.port_open());
+    }
+
+    /// Fails if: the outside check is signed with another key than the one
+    /// Sloga named, or answered when it named one the server does not have.
+    #[test]
+    fn the_check_is_signed_with_the_key_sloga_named() {
+        let mut home = linked();
+        let signer = |home: &SimHome, candidates: &[&str]| {
+            let signature = home.answer_check(HOST, "9.8.7.6:443", "nonce")?;
+            let address = SocketAddrV4::new(Ipv4Addr::new(9, 8, 7, 6), 443);
+            let message = keys::check_message("server", HOST, address, "nonce");
+            candidates
+                .iter()
+                .position(|key| keys::verify(key, &message, &signature))
+        };
+        let old = home.public_key();
+        let with_old = naming_key_of(&home, response(1, vec![]));
+        home.new_key();
+        let new = home.public_key();
+        let with_new = naming_key_of(&home, response(1, vec![]));
+
+        assert!(home.apply(&with_old));
+        assert_eq!(signer(&home, &[&old, &new]), Some(0));
+        assert!(home.apply(&with_new));
+        assert_eq!(signer(&home, &[&old, &new]), Some(1));
+        let stranger = naming_key_of(&SimHome::new(), response(1, vec![]));
+        assert!(home.apply(&stranger));
+        assert_eq!(home.answer_check(HOST, "9.8.7.6:443", "nonce"), None);
+
+        // Only the key right before the one in use is kept
+        home.new_key();
+        assert!(home.apply(&with_old));
+        assert_eq!(home.answer_check(HOST, "9.8.7.6:443", "nonce"), None);
+        assert!(home.apply(&with_new));
+        assert_eq!(signer(&home, &[&old, &new]), Some(1));
     }
 
     /// Fails if: an old answer opens the port after a restart.
@@ -1440,7 +1651,8 @@ mod tests {
     #[test]
     fn signatures_and_requests_pass_the_checks() {
         let mut home = linked();
-        assert!(home.apply(&response(1, vec![])));
+        let answer = naming_key_of(&home, response(1, vec![]));
+        assert!(home.apply(&answer));
 
         let confirm = home.confirm("pairing", "secret");
         let hash = codes::secret_hash(home.credential().unwrap());
@@ -1476,7 +1688,7 @@ mod tests {
         // Another address, another port, and an address Sloga did not see
         assert_eq!(home.answer_check(HOST, "9.8.7.7:443", "n"), None);
         assert_eq!(home.answer_check(HOST, "9.8.7.6:8443", "n"), None);
-        let mut unseen = response(1, vec![]);
+        let mut unseen = answer;
         unseen.address.observed_ip = None;
         assert!(home.apply(&unseen));
         assert_eq!(home.answer_check(HOST, "9.8.7.6:443", "n"), None);
@@ -1537,6 +1749,36 @@ mod tests {
         assert!(!home.port_open());
     }
 
+    /// Fails if: with a router that refuses, the server leaves its last port,
+    /// says nothing about it, does not follow to the next one Sloga picks, or
+    /// reports a port that is not open.
+    #[test]
+    fn a_refusing_router_keeps_the_server_on_its_last_port() {
+        let reported = |home: &SimHome| {
+            let check_in = home.check_in();
+            (check_in.port, check_in.high_port_busy)
+        };
+        let mut home = linked();
+        assert!(home.apply(&response(1, vec![])));
+        assert_eq!(reported(&home), (Some(443), false));
+
+        home.router_refused = true;
+        assert_eq!(reported(&home), (Some(23456), true));
+        let mut moved = response(1, vec![]);
+        moved.address.ports[2] = 34567;
+        assert!(home.apply(&moved));
+        assert_eq!(reported(&home), (Some(34567), true));
+
+        home.busy_ports = vec![34567];
+        assert_eq!(reported(&home), (None, true));
+        home.busy_ports.clear();
+        home.unauthorized();
+        assert_eq!(reported(&home), (None, false), "it is closed");
+        assert!(home.apply(&moved));
+        home.router_refused = false;
+        assert_eq!(reported(&home), (Some(443), false));
+    }
+
     /// Ask the listener as the outside check would
     async fn ask(port: u16, host: &str, path: &str) -> Option<String> {
         let address = SocketAddr::from(([127, 0, 0, 1], port));
@@ -1565,7 +1807,7 @@ mod tests {
         let listener = SimListener::start(home.clone()).await;
         let port = listener.port();
         // Its own port is the one the listener has
-        let mut answer = response(1, vec![]);
+        let mut answer = naming_key_of(&home.lock().unwrap(), response(1, vec![]));
         answer.address.observed_ip = Some("127.0.0.1".to_string());
         answer.address.ports[2] = port.into();
         home.lock().unwrap().busy_ports = vec![443, 8443];

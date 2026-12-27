@@ -12,9 +12,11 @@
 //! - [`dns`]: address records and certificate proofs at the DNS provider
 //! - [`probe`]: the outside check, whether a server can be reached
 //! - [`acme`]: certificates from an ACME authority
+//! - [`acme_account`]: the account they are ordered with
 //! - `sim` (feature `simulator`): a home server for tests
 
 pub mod acme;
+pub mod acme_account;
 pub mod address;
 pub mod codes;
 pub mod csr;

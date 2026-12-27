@@ -130,9 +130,16 @@ pub async fn web_with_clients(
     routes::mount(config, rocket)
         // Rocket answers a failed request guard with a page of its own. This
         // puts the refusal a guest was given (`GuestNotAllowed`,
-        // `GuestsDisabled`) in the body of that 403; every other answer is
+        // `GuestsDisabled`) in the body of that 403, and `TvReplaced` in the
+        // body of the 410 a replaced home server gets; every other answer is
         // left as it was.
-        .register("/", vec![revolt_result::guard_refusal_catcher()])
+        .register(
+            "/",
+            vec![
+                revolt_result::guard_refusal_catcher(),
+                revolt_result::guard_gone_catcher(),
+            ],
+        )
         .attach(prometheus.clone())
         .mount("/metrics", prometheus)
         .mount("/", rocket_cors::catch_all_options_routes())

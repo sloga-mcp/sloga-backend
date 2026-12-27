@@ -4,9 +4,9 @@ use revolt_result::Result;
 
 use crate::{
     now_ms, ReferenceDb, TvCertState, TvCertificate, TvCertificateRequest, TvCheckInRecord,
-    TvDevice, TvLibrary, TvNotice, TvNoticeKind, TvPairing, TvPairingKind, TvPairingState, TvProbe,
-    TvRequest, TvRequestOutcome, TvServer, TvServerState, TvSessionInfo, TvShare, TvShareKey,
-    TvShareState, TV_ORDER_SPACING_MS,
+    TvComputerChange, TvDevice, TvLibrary, TvNotice, TvNoticeKind, TvPairing, TvPairingKind,
+    TvPairingState, TvProbe, TvReplaces, TvRequest, TvRequestOutcome, TvServer, TvServerState,
+    TvSessionInfo, TvShare, TvShareKey, TvShareState, TV_ORDER_SPACING_MS, TV_REPLACED_KEPT,
 };
 
 use super::{AbstractTv, CHECK_SPACING_MS};
@@ -63,6 +63,30 @@ fn add_notice(server: &mut TvServer, notice: &TvNotice) {
     }
 }
 
+/// Whether a server has this credential now or had it before a replacement
+fn is_taken(servers: &HashMap<String, TvServer>, credential_hash: &str) -> bool {
+    servers.values().any(|row| {
+        row.credential_hash == credential_hash
+            || row
+                .replaced_credentials
+                .iter()
+                .any(|hash| hash == credential_hash)
+    })
+}
+
+/// Unlink a server that is not unlinked yet
+fn unlink(server: &mut TvServer) -> bool {
+    if server.state == TvServerState::Deleting {
+        return false;
+    }
+    server.state = TvServerState::Deleting;
+    server.desired_version += 1;
+    server.desired_digest.clear();
+    server.desired_ip = None;
+    server.probe = None;
+    true
+}
+
 // Each collection has its own lock and every operation takes one, except
 // `delete_tv_server`, which locks `tv_servers`, then `tv_shares`, then
 // `tv_requests`. Anything else that needs several must use that order.
@@ -71,9 +95,8 @@ impl AbstractTv for ReferenceDb {
     async fn insert_tv_server(&self, server: &TvServer) -> Result<bool> {
         let mut servers = self.tv_servers.lock().await;
         if servers.contains_key(&server.id)
-            || servers.values().any(|row| {
-                row.label == server.label || row.credential_hash == server.credential_hash
-            })
+            || servers.values().any(|row| row.label == server.label)
+            || is_taken(&servers, &server.credential_hash)
         {
             return Ok(false);
         }
@@ -101,6 +124,22 @@ impl AbstractTv for ReferenceDb {
             .values()
             .find(|row| row.credential_hash == credential_hash)
             .cloned())
+    }
+
+    async fn is_tv_credential_taken(&self, credential_hash: &str) -> Result<bool> {
+        let servers = self.tv_servers.lock().await;
+        Ok(is_taken(&servers, credential_hash))
+    }
+
+    async fn is_tv_credential_replaced(&self, credential_hash: &str) -> Result<bool> {
+        let servers = self.tv_servers.lock().await;
+        Ok(servers.values().any(|row| {
+            row.state != TvServerState::Deleting
+                && row
+                    .replaced_credentials
+                    .iter()
+                    .any(|hash| hash == credential_hash)
+        }))
     }
 
     async fn fetch_tv_servers_by_owner(&self, user_id: &str) -> Result<Vec<TvServer>> {
@@ -163,26 +202,79 @@ impl AbstractTv for ReferenceDb {
 
     async fn unlink_tv_server(&self, id: &str) -> Result<bool> {
         let mut servers = self.tv_servers.lock().await;
-        Ok(match servers.get_mut(id) {
-            Some(server) if server.state != TvServerState::Deleting => {
-                server.state = TvServerState::Deleting;
-                server.desired_version += 1;
-                server.desired_digest.clear();
-                server.desired_ip = None;
-                server.probe = None;
-                true
-            }
-            _ => false,
-        })
+        Ok(servers.get_mut(id).is_some_and(unlink))
+    }
+
+    async fn unlink_tv_server_by_credential(
+        &self,
+        id: &str,
+        credential_hash: &str,
+    ) -> Result<bool> {
+        let mut servers = self.tv_servers.lock().await;
+        Ok(servers
+            .get_mut(id)
+            .filter(|server| server.credential_hash == credential_hash)
+            .is_some_and(unlink))
+    }
+
+    async fn replace_tv_computer(
+        &self,
+        id: &str,
+        owner_id: &str,
+        approved_hash: &str,
+        change: &TvComputerChange,
+    ) -> Result<bool> {
+        let mut servers = self.tv_servers.lock().await;
+        if is_taken(&servers, &change.credential_hash) {
+            return Ok(false);
+        }
+        let Some(server) = servers.get_mut(id).filter(|server| {
+            server.owner_id == owner_id
+                && matches!(server.state, TvServerState::Pending | TvServerState::Active)
+                && server.credential_hash == approved_hash
+        }) else {
+            return Ok(false);
+        };
+
+        let change = change.clone();
+        let old = std::mem::replace(&mut server.credential_hash, change.credential_hash);
+        server.replaced_credentials.push(old);
+        let surplus = server
+            .replaced_credentials
+            .len()
+            .saturating_sub(TV_REPLACED_KEPT);
+        server.replaced_credentials.drain(..surplus);
+        server.public_key = change.public_key;
+        server.key_fingerprint = change.key_fingerprint;
+        server.state = TvServerState::Pending;
+        server.desired_version += 1;
+        server.desired_digest.clear();
+        server.acked_version = 0;
+        server.port = None;
+        server.version.clear();
+        server.last_seen = None;
+        server.desired_ip = None;
+        server.probe = None;
+        server
+            .notices
+            .retain(|row| row.kind != TvNoticeKind::NewKeyWaiting);
+        server.problem = None;
+        server.high_port_changed_at = None;
+        server.replaced_at = Some(change.now);
+        Ok(true)
     }
 
     async fn record_tv_checkin(
         &self,
         id: &str,
+        credential_hash: &str,
         record: &TvCheckInRecord,
     ) -> Result<Option<TvServer>> {
         let mut servers = self.tv_servers.lock().await;
-        let Some(server) = servers.get_mut(id) else {
+        let Some(server) = servers
+            .get_mut(id)
+            .filter(|server| server.credential_hash == credential_hash)
+        else {
             return Ok(None);
         };
         server.last_seen = Some(record.now);
@@ -272,11 +364,18 @@ impl AbstractTv for ReferenceDb {
         Ok(())
     }
 
-    async fn set_tv_probe(&self, id: &str, claimed_at: i64, probe: &TvProbe) -> Result<bool> {
+    async fn set_tv_probe(
+        &self,
+        checked: &TvServer,
+        claimed_at: i64,
+        probe: &TvProbe,
+    ) -> Result<bool> {
         let mut servers = self.tv_servers.lock().await;
-        Ok(match servers.get_mut(id) {
+        Ok(match servers.get_mut(&checked.id) {
             Some(server)
                 if server.dns_claimed_at == Some(claimed_at)
+                    && server.credential_hash == checked.credential_hash
+                    && server.key_fingerprint == checked.key_fingerprint
                     && server.state != TvServerState::Deleting =>
             {
                 server.probe = Some(probe.clone());
@@ -307,6 +406,7 @@ impl AbstractTv for ReferenceDb {
     async fn clear_tv_notices(&self, id: &str) -> Result<()> {
         if let Some(server) = self.tv_servers.lock().await.get_mut(id) {
             server.notices.clear();
+            server.replaced_at = None;
         }
         Ok(())
     }
@@ -530,6 +630,14 @@ impl AbstractTv for ReferenceDb {
         Ok(())
     }
 
+    async fn delete_tv_requests_for_server(&self, server_id: &str) -> Result<()> {
+        self.tv_requests
+            .lock()
+            .await
+            .retain(|_, row| row.server_id != server_id);
+        Ok(())
+    }
+
     async fn insert_tv_pairing(&self, pairing: &TvPairing) -> Result<bool> {
         let mut pairings = self.tv_pairings.lock().await;
         let clashes = |row: &TvPairing| row.id == pairing.id || row.code_hash == pairing.code_hash;
@@ -583,6 +691,7 @@ impl AbstractTv for ReferenceDb {
         now: i64,
         approved_by: Option<(&str, &str)>,
         name: Option<&str>,
+        replaces: Option<&TvReplaces>,
     ) -> Result<Option<TvPairing>> {
         let mut pairings = self.tv_pairings.lock().await;
         let Some(row) = pairings.values_mut().find(|row| {
@@ -597,6 +706,7 @@ impl AbstractTv for ReferenceDb {
         } else {
             TvPairingState::Denied
         };
+        row.replaces = replaces.filter(|_| approved_by.is_some()).cloned();
         let (approved_by, approved_session) = approved_by.unzip();
         row.approved_by = approved_by.map(str::to_string);
         row.approved_session = approved_session.map(str::to_string);
@@ -749,6 +859,21 @@ impl AbstractTv for ReferenceDb {
             }
             _ => false,
         })
+    }
+
+    async fn clear_tv_waiting_key(&self, server_id: &str) -> Result<()> {
+        if let Some(row) = self.tv_certificates.lock().await.get_mut(server_id) {
+            if row.state == TvCertState::WaitingOwner {
+                row.state = match row.chain_pem {
+                    Some(_) => TvCertState::Issued,
+                    None => TvCertState::Queued,
+                };
+            }
+            row.pending_csr = None;
+            row.pending_key = None;
+            row.pending_fingerprint = None;
+        }
+        Ok(())
     }
 
     async fn fetch_all_tv_certificates(&self) -> Result<Vec<TvCertificate>> {

@@ -190,6 +190,8 @@ mod fixtures {
             notices: vec![],
             problem: None,
             high_port_changed_at: None,
+            replaced_at: None,
+            replaced_credentials: vec![],
         };
         assert!(db.insert_tv_server(&server).await.expect("`TvServer`"));
         server
@@ -517,6 +519,12 @@ mod tests {
         let server = new_server(&h.db, owner.id()).await;
         let home = SimHome::new();
         let other = SimHome::new();
+        // The server runs with the key of `home`, the other one waits
+        let (key, print) = (home.public_key(), home.fingerprint());
+        let named =
+            h.db.set_tv_server_key(&server.id, &server.key_fingerprint, &key, &print);
+        assert!(named.await.unwrap());
+        let server = h.db.fetch_tv_server(&server.id).await.unwrap();
         let certificate = new_key_waits(&h.db, &server, &home, &other).await;
         let later = now_ms() + 60_000;
         let sessions = new_request(&h.db, &server, TvRequestKind::ListSessions, later).await;

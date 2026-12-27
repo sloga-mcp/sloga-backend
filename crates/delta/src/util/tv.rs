@@ -33,9 +33,9 @@ use revolt_config::{config, FeaturesTv};
 use revolt_database::events::client::EventV1;
 use revolt_database::util::ip::rocket::to_real_ip;
 use revolt_database::{
-    credential_error_status, now_ms, Database, RelationshipStatus, TvCertState, TvDevice,
-    TvDeviceKind, TvHomeProblem, TvNoticeKind, TvRequest, TvRequestKind, TvRequestOutcome,
-    TvServer, TvServerState, TvShare, TvShareState, User,
+    credential_error_status, now_ms, Database, RelationshipStatus, TvCertState, TvCertificate,
+    TvDevice, TvDeviceKind, TvHomeProblem, TvNoticeKind, TvRequest, TvRequestKind,
+    TvRequestOutcome, TvServer, TvServerState, TvShare, TvShareState, User,
 };
 use revolt_models::v0;
 use revolt_models::validator::{Validate, ValidationErrors, ValidationErrorsKind};
@@ -181,9 +181,10 @@ static TRY: LazyLock<Script> = LazyLock::new(|| Script::new(TRY_LUA));
 /// or not Sloga TV is switched on: a server that is unlinked, or whose owner
 /// is suspended, still has to be told so.
 ///
-/// 401 when the header is missing, malformed or unknown, 500 when the
-/// database could not be asked. A server closes itself on a 401, so a failure
-/// must never look like one.
+/// 401 when the header is missing, malformed or unknown, 410 `TvReplaced` when
+/// another computer has taken the server over, 500 when the database could not
+/// be asked. A server closes itself on the first two, so a failure must never
+/// look like one of them.
 #[derive(Debug)]
 pub struct TvHomeAuth {
     pub server: TvServer,
@@ -201,18 +202,39 @@ pub struct TvDeviceAuth {
     pub user: User,
 }
 
-async fn home_auth(db: &Database, credential: Option<&str>) -> Result<TvHomeAuth> {
+async fn home_auth(
+    db: &Database,
+    cfg: &FeaturesTv,
+    credential: Option<&str>,
+) -> Result<TvHomeAuth> {
     let credential = credential
         .filter(|credential| is_home_credential(credential))
         .ok_or_else(|| create_error!(InvalidSession))?;
 
-    match db
-        .fetch_tv_server_by_credential(&secret_hash(credential))
-        .await
-    {
+    let credential_hash = secret_hash(credential);
+    match db.fetch_tv_server_by_credential(&credential_hash).await {
         Ok(Some(server)) => Ok(TvHomeAuth { server }),
-        Ok(None) => Err(create_error!(InvalidSession)),
+        Ok(None) => Err(home_refusal(db, cfg, &credential_hash).await),
         Err(error) => Err(guard_failed(error)),
+    }
+}
+
+/// The answer for the credential of a home server, given by its hash, that no
+/// server has (any more)
+///
+/// `TvReplaced` when another computer has taken the server over: that one
+/// serves there now, and this one stops for everyone. `InvalidSession` for any
+/// other, and while Sloga TV is switched off: a computer could not be linked
+/// again then. A failed read is `InternalError`, never one of the two.
+pub async fn home_refusal(db: &Database, cfg: &FeaturesTv, credential_hash: &str) -> Error {
+    if !cfg.active() {
+        return create_error!(InvalidSession);
+    }
+
+    match db.is_tv_credential_replaced(credential_hash).await {
+        Ok(true) => create_error!(TvReplaced),
+        Ok(false) => create_error!(InvalidSession),
+        Err(error) => guard_failed(error),
     }
 }
 
@@ -287,6 +309,7 @@ fn guard_status(error: &Error) -> Status {
         | ErrorType::GuestNotAllowed
         | ErrorType::IsBot
         | ErrorType::TvNoAccess => Status::Forbidden,
+        ErrorType::TvReplaced => Status::Gone,
         _ => credential_error_status(error),
     }
 }
@@ -308,8 +331,9 @@ impl<'r> FromRequest<'r> for TvHomeAuth {
     async fn from_request(request: &'r Request<'_>) -> Outcome<Self, Self::Error> {
         let db = request.rocket().state::<Database>().expect("`Database`");
         let credential = request.headers().get_one(HOME_HEADER);
+        let cfg = config().await.features.tv;
 
-        guard_outcome(request, home_auth(db, credential).await)
+        guard_outcome(request, home_auth(db, &cfg, credential).await)
     }
 }
 
@@ -732,22 +756,49 @@ pub async fn server_view(
                     },
                     at: notice.at,
                 })
+                .chain(server.replaced_at.map(|at| v0::TvNotice {
+                    kind: v0::TvNoticeKind::ComputerReplaced,
+                    at,
+                }))
                 .collect(),
         );
         view.key_waiting_fingerprint = db
             .fetch_tv_certificate(&server.id)
             .await?
-            .filter(|certificate| certificate.state == TvCertState::WaitingOwner)
-            .and_then(|certificate| certificate.pending_fingerprint);
+            .and_then(|certificate| waiting_key(server, &certificate).map(str::to_string));
     }
 
     Ok(view)
 }
 
-/// Where to reach a server from outside: its address is published and one of
-/// its own ports is open
+/// Fingerprint of the key that waits for the owner of this server, who is shown
+/// this one and can decide about no other
+///
+/// It counts while the server still has the key it replaces, or has it already
+/// because the approval was cut short. With any third key on the server it was
+/// left behind by a computer that another one has replaced since.
+pub fn waiting_key<'a>(server: &TvServer, certificate: &'a TvCertificate) -> Option<&'a str> {
+    let waiting = certificate.pending_fingerprint.as_deref()?;
+    let on_server =
+        [certificate.key_fingerprint.as_str(), waiting].contains(&server.key_fingerprint.as_str());
+
+    (on_server && certificate.state == TvCertState::WaitingOwner).then_some(waiting)
+}
+
+/// Whether a check of the server's address from outside is on record.
+///
+/// A computer that has just taken a server over has none, though the address
+/// of the one before it can still be published, or even be its own.
+pub fn address_checked(server: &TvServer) -> bool {
+    server.probe.is_some()
+}
+
+/// Where to reach a server from outside: its address was checked and is
+/// published, and one of its own ports is open
 fn published_url(server: &TvServer, host: &str) -> Option<String> {
-    server.applied_ip.as_ref()?;
+    if server.applied_ip.is_none() || !address_checked(server) {
+        return None;
+    }
 
     let port = u16::try_from(server.port?).ok()?;
     allowed_ports(server).contains(&port).then(|| match port {
@@ -1172,6 +1223,8 @@ pub mod testing {
             notices: vec![],
             problem: None,
             high_port_changed_at: None,
+            replaced_at: None,
+            replaced_credentials: vec![],
         }
     }
 
@@ -1240,7 +1293,8 @@ pub mod testing {
 mod tests {
     use redis_kiss::redis;
     use revolt_database::{
-        mongodb::bson::doc, BotInformation, GuestInfo, Session, TvCertificate, TvNotice,
+        mongodb::bson::doc, BotInformation, GuestInfo, Session, TvComputerChange, TvNotice,
+        TvProbe, TV_REPLACED_KEPT,
     };
     use revolt_tv::codes::{new_secret, HOME_SECRET_PREFIX};
     use rocket::futures::future::join_all;
@@ -1249,6 +1303,7 @@ mod tests {
 
     use super::testing::*;
     use super::*;
+    use crate::routes::session::revoke_all::tv_tests::{make_read_only, make_writable};
     use crate::util::test::{rt, TestHarness};
 
     /// The type of the error, or "ok"
@@ -1640,6 +1695,221 @@ mod tests {
         })
     }
 
+    /// What a home server's credential is refused with: the status and the
+    /// `type` in the body, through the routes as they are mounted. The same at
+    /// all three.
+    async fn refused_at_home(harness: &TestHarness, credential: &str) -> (u16, Option<String>) {
+        let client = &harness.client;
+        let mut answers = vec![];
+        for request in [
+            client.post("/tv/home/checkin").body("{}"),
+            client.post("/tv/home/certificate").body("{}"),
+            client.delete("/tv/home"),
+        ] {
+            let response = request
+                .header(ContentType::JSON)
+                .header(Header::new(HOME_HEADER, credential.to_string()))
+                .dispatch()
+                .await;
+            let status = response.status().code;
+            let text = response.into_string().await.unwrap_or_default();
+            assert!(!text.contains(credential) && !text.contains(&secret_hash(credential)));
+            let body: serde_json::Value = serde_json::from_str(&text).unwrap_or_default();
+            answers.push((status, body["type"].as_str().map(str::to_string)));
+        }
+        assert_eq!(answers[0], answers[1]);
+        assert_eq!(answers[0], answers[2]);
+        answers.remove(0)
+    }
+
+    /// Link a server and have another computer take it over. Returns the
+    /// server's id and the credentials of the old and the new computer.
+    async fn taken_over(db: &Database, owner: &str) -> (String, String, String) {
+        let old = new_secret(HOME_SECRET_PREFIX);
+        let server = stored_server(db, owner, |server| {
+            server.credential_hash = secret_hash(&old);
+        })
+        .await;
+        let new = replace_computer(db, &server.id, owner, &old).await;
+        (server.id, old, new)
+    }
+
+    /// Returns the credential of the new computer
+    async fn replace_computer(db: &Database, id: &str, owner: &str, old: &str) -> String {
+        let new = new_secret(HOME_SECRET_PREFIX);
+        let change = TvComputerChange {
+            now: now_ms(),
+            credential_hash: secret_hash(&new),
+            public_key: "new key".to_string(),
+            key_fingerprint: "new print".to_string(),
+        };
+        assert!(db
+            .replace_tv_computer(id, owner, &secret_hash(old), &change)
+            .await
+            .unwrap());
+        new
+    }
+
+    fn replaced() -> (u16, Option<String>) {
+        (410, Some("TvReplaced".to_string()))
+    }
+
+    /// Fails if: a computer that was replaced is not told so by name, anyone
+    /// else is, or it is still told so once nobody serves there any more.
+    #[test]
+    fn a_replaced_computer_is_told_so() {
+        rt().block_on(async {
+            tv_on(|_| {}).await;
+            let harness = TestHarness::new().await;
+            let db = &harness.db;
+            let client = probes(&harness).await;
+            let owner = person(db).await;
+            let (id, old, new) = taken_over(db, &owner.id).await;
+
+            assert_eq!(refused_at_home(&harness, &old).await, replaced());
+            assert_eq!(
+                get(&client, "/home", &[(HOME_HEADER, &new)]).await,
+                (200, id.clone())
+            );
+            let unknown = new_secret(HOME_SECRET_PREFIX);
+            assert_eq!(refused_at_home(&harness, &unknown).await, (401, None));
+
+            // Texts of another form are not looked up, though they are listed
+            for text in malformed(HOME_SECRET_PREFIX, DEVICE_SECRET_PREFIX) {
+                let server = stored_server(db, &owner.id, |server| {
+                    server.replaced_credentials = vec![secret_hash(&text)]
+                })
+                .await;
+                let listed = db.is_tv_credential_replaced(&secret_hash(&text)).await;
+                assert!(listed.unwrap());
+                assert_eq!(
+                    get(&client, "/home", &[(HOME_HEADER, &text)]).await.0,
+                    401,
+                    "{text}"
+                );
+                db.delete_tv_server(&server.id).await.unwrap();
+            }
+
+            // Two in a row, and staff switches the server off
+            let newest = replace_computer(db, &id, &owner.id, &new).await;
+            db.set_tv_server_state(&id, &[TvServerState::Pending], TvServerState::Suspended)
+                .await
+                .unwrap()
+                .unwrap();
+            for credential in [&old, &new] {
+                assert_eq!(refused_at_home(&harness, credential).await, replaced());
+            }
+
+            assert!(db.unlink_tv_server(&id).await.unwrap());
+            assert_eq!(refused_at_home(&harness, &old).await, (401, None));
+            assert_eq!(
+                get(&client, "/home", &[(HOME_HEADER, &newest)]).await.0,
+                200
+            );
+        })
+    }
+
+    /// Fails if: a computer that was replaced long ago, or whose server is gone,
+    /// is still told so by name.
+    #[test]
+    fn a_replaced_computer_is_forgotten_in_the_end() {
+        rt().block_on(async {
+            tv_on(|_| {}).await;
+            let harness = TestHarness::new().await;
+            let db = &harness.db;
+            let owner = person(db).await;
+            let (id, first, second) = taken_over(db, &owner.id).await;
+
+            let mut newest = second.clone();
+            for _ in 1..TV_REPLACED_KEPT {
+                newest = replace_computer(db, &id, &owner.id, &newest).await;
+            }
+            assert_eq!(refused_at_home(&harness, &first).await, replaced());
+            replace_computer(db, &id, &owner.id, &newest).await;
+            assert_eq!(refused_at_home(&harness, &first).await, (401, None));
+            assert_eq!(refused_at_home(&harness, &second).await, replaced());
+
+            db.delete_tv_server(&id).await.unwrap();
+            assert_eq!(refused_at_home(&harness, &second).await, (401, None));
+        })
+    }
+
+    /// Fails if: a key that waits is decided by another rule than this: the
+    /// server has the key of the certificate, or the waiting one already.
+    #[test]
+    fn a_key_waits_for_the_computer_that_asked() {
+        let mut server = server("u");
+        let mut row = certificate(&server.id, TvCertState::WaitingOwner);
+        for (key, waits) in [("print", true), ("new print", true), ("third", false)] {
+            server.key_fingerprint = key.to_string();
+            let expected = Some("new print").filter(|_| waits);
+            assert_eq!(waiting_key(&server, &row), expected, "{key}");
+        }
+
+        server.key_fingerprint = "print".to_string();
+        row.pending_fingerprint = None;
+        assert_eq!(waiting_key(&server, &row), None);
+    }
+
+    /// Fails if: a replaced computer closes for good at a time when it could
+    /// not be linked again.
+    #[test]
+    fn a_replaced_computer_is_not_told_so_while_switched_off() {
+        rt().block_on(async {
+            tv_off().await;
+            let harness = TestHarness::new().await;
+            let db = &harness.db;
+            let owner = person(db).await;
+            let (_, old, _) = taken_over(db, &owner.id).await;
+            let listed = db.is_tv_credential_replaced(&secret_hash(&old)).await;
+            assert!(listed.unwrap());
+            assert_eq!(refused_at_home(&harness, &old).await, (401, None));
+        })
+    }
+
+    /// Fails if: a computer is told that it was replaced, or that nobody knows
+    /// it, when that could not be read. MongoDB only, where the second read
+    /// can be made to fail and the first one not.
+    #[test]
+    fn a_failed_look_at_the_replaced_ones_is_a_500() {
+        rt().block_on(async {
+            tv_on(|_| {}).await;
+            let harness = TestHarness::new().await;
+            let db = &harness.db;
+            let Database::MongoDb(mongo) = db else {
+                return;
+            };
+            let owner = person(db).await;
+            let (_, old, _) = taken_over(db, &owner.id).await;
+            let unknown = new_secret(HOME_SECRET_PREFIX);
+
+            // A view on the collection in which the list cannot be worked out
+            make_read_only(mongo, "tv_servers").await;
+            mongo
+                .db()
+                .run_command(doc! {
+                    "collMod": "tv_servers",
+                    "viewOn": "kept_tv_servers",
+                    "pipeline": [
+                        { "$addFields": { "replaced_credentials": { "$toInt": "$name" } } },
+                    ],
+                })
+                .await
+                .unwrap();
+
+            for credential in [&old, &unknown] {
+                let hash = secret_hash(credential);
+                let found = db.fetch_tv_server_by_credential(&hash).await;
+                assert_eq!(found.unwrap(), None);
+                assert!(db.is_tv_credential_replaced(&hash).await.is_err());
+                assert_eq!(refused_at_home(&harness, credential).await, (500, None));
+            }
+
+            make_writable(mongo, "tv_servers").await;
+            assert_eq!(refused_at_home(&harness, &old).await, replaced());
+        })
+    }
+
     /// Fails if: a database error reads as an unknown credential: a home
     /// server closes itself on a 401. Only MongoDB can be made to fail, by a
     /// row that does not decode.
@@ -2027,12 +2297,14 @@ mod tests {
             let server = stored_server(db, &owner.id, |server| {
                 server.applied_ip = Some("198.51.100.7".to_string());
                 server.desired_ip = Some("198.51.100.8".to_string());
+                server.probe = Some(probe());
                 server.port = Some(8443);
                 server.problem = Some(TvHomeProblem::MediaServerDown);
                 server.notices = vec![TvNotice {
                     kind: TvNoticeKind::NewKeyWaiting,
                     at: 7,
                 }];
+                server.replaced_at = Some(9);
             })
             .await;
             share(db, &server.id, &viewer.id, TvShareState::Accepted).await;
@@ -2073,7 +2345,19 @@ mod tests {
             assert!(mine.mine && mine.update_required);
             assert_eq!(mine.problem, Some(v0::TvHomeProblem::MediaServerDown));
             assert_eq!(mine.removals_waiting, Some(1));
-            assert_eq!(mine.notices.unwrap()[0].at, 7);
+            let notices: Vec<_> = mine
+                .notices
+                .unwrap()
+                .into_iter()
+                .map(|notice| (notice.kind, notice.at))
+                .collect();
+            assert_eq!(
+                notices,
+                [
+                    (v0::TvNoticeKind::NewKeyWaiting, 7),
+                    (v0::TvNoticeKind::ComputerReplaced, 9)
+                ]
+            );
             assert_eq!(mine.key_waiting_fingerprint.as_deref(), Some("new print"));
             assert_eq!(mine.libraries, None);
 
@@ -2084,6 +2368,18 @@ mod tests {
             assert_eq!(theirs.key_waiting_fingerprint, None);
             assert_eq!(theirs.libraries, Some(vec!["films".to_string()]));
         })
+    }
+
+    /// A check from outside that is on record
+    fn probe() -> TvProbe {
+        TvProbe {
+            ip: "198.51.100.7".to_string(),
+            port: 443,
+            ok: true,
+            checked_at: 1,
+            failures: 0,
+            next_at: 2,
+        }
     }
 
     fn certificate(server: &str, state: TvCertState) -> TvCertificate {
@@ -2109,8 +2405,9 @@ mod tests {
     }
 
     /// Fails if: a host name or address is given out while the server or this
-    /// viewer is paused, an address before it is published or with a port the
-    /// server may not use, or a server shows the wrong state.
+    /// viewer is paused, an address before it is published, before it was
+    /// checked or with a port the server may not use, or a server shows the
+    /// wrong state.
     #[test]
     fn the_host_is_only_shown_while_it_may_be_used() {
         rt().block_on(async {
@@ -2119,7 +2416,8 @@ mod tests {
             let owner = person(db).await;
             let viewer = person(db).await;
             let server = stored_server(db, &owner.id, |server| {
-                server.applied_ip = Some("198.51.100.7".to_string())
+                server.applied_ip = Some("198.51.100.7".to_string());
+                server.probe = Some(probe());
             })
             .await;
             share(db, &server.id, &viewer.id, TvShareState::Accepted).await;
@@ -2154,6 +2452,7 @@ mod tests {
                     (|s| s.port = Some(22)) as fn(&mut TvServer),
                     |s| s.port = None,
                     |s| s.applied_ip = None,
+                    |s| s.probe = None,
                 ] {
                     assert_eq!(look(user, cfg(), edit).await, (Active, true, None));
                 }

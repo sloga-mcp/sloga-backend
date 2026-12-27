@@ -7,7 +7,7 @@ use revolt_database::{
 };
 use revolt_models::v0;
 use revolt_result::{create_error, ErrorType, Result};
-use revolt_tv::{csr::check_csr, limits::limits_for};
+use revolt_tv::limits::limits_for;
 use rocket::serde::json::Json;
 use rocket::State;
 use rocket_empty::EmptyResponse;
@@ -151,7 +151,8 @@ pub async fn clear_notices(db: &State<Database>, user: User, id: String) -> Resu
 /// # Decide New Server Key
 ///
 /// Accept or refuse a new key a home server asks a certificate for. Only for the
-/// owner of the server.
+/// owner of the server. A key that a replaced computer had asked for is gone, and
+/// one the server has already can only be accepted.
 #[openapi(tag = "Sloga TV")]
 #[post("/servers/<id>/key", data = "<data>")]
 pub async fn decide_key(
@@ -169,7 +170,7 @@ pub async fn decide_key(
         return Err(create_error!(NotFound));
     };
 
-    if certificate.pending_fingerprint.as_ref() == Some(&data.fingerprint) {
+    if tv::waiting_key(&server, &certificate) == Some(data.fingerprint.as_str()) {
         if data.approve {
             approve_key(db, &server, &certificate, &data.fingerprint).await?;
         } else {
@@ -189,7 +190,8 @@ pub async fn decide_key(
 }
 
 /// The server's row first, then the certificate. The key keeps waiting until the
-/// second step is done, so an approval that was cut short can be sent again.
+/// second step is done, so an approval that was cut short can be sent again. The
+/// home server can do that step too, by asking for its certificate in between.
 async fn approve_key(
     db: &Database,
     server: &TvServer,
@@ -204,35 +206,39 @@ async fn approve_key(
         replace_key(db, server, key, fingerprint).await?;
     }
 
-    request_certificate(
-        db,
-        certificate,
-        TvCertificateRequest {
-            state: TvCertState::Queued,
-            csr: csr.clone(),
-            key_fingerprint: fingerprint.to_string(),
-            pending_csr: None,
-            pending_key: None,
-            pending_fingerprint: None,
-            attempts: 0,
-            next_attempt_at: now_ms(),
-        },
-    )
-    .await
+    let request = TvCertificateRequest {
+        state: TvCertState::Queued,
+        csr: csr.clone(),
+        key_fingerprint: fingerprint.to_string(),
+        pending_csr: None,
+        pending_key: None,
+        pending_fingerprint: None,
+        attempts: 0,
+        next_attempt_at: now_ms(),
+    };
+    if let Err(error) = request_certificate(db, certificate, request).await {
+        let done = matches!(error.error_type, ErrorType::NotFound)
+            && db
+                .fetch_tv_certificate(&server.id)
+                .await?
+                .is_some_and(|stored| stored.key_fingerprint == fingerprint);
+        if !done {
+            return Err(error);
+        }
+    }
+    Ok(())
 }
 
+/// NotFound for a key the server has already: a computer that has just taken it
+/// over has that key, or an accepted key is on its way. Neither can do without it.
 async fn decline_key(
     db: &Database,
     server: &TvServer,
     certificate: &TvCertificate,
     fingerprint: &str,
 ) -> Result<()> {
-    // An approval that was cut short has put the new key on the server already.
-    // The stored request still carries the old one.
-    if server.key_fingerprint == fingerprint && certificate.key_fingerprint != fingerprint {
-        let old = check_csr(&certificate.csr, &certificate.host)
-            .map_err(|_| create_error!(InternalError))?;
-        replace_key(db, server, &old.spki, &old.fingerprint).await?;
+    if server.key_fingerprint == fingerprint {
+        return Err(create_error!(NotFound));
     }
 
     request_certificate(
@@ -711,19 +717,20 @@ mod tests {
     use std::sync::Mutex;
 
     use revolt_database::{
-        now_ms, Database, PartialUser, RelationshipStatus, TvCertState, TvDevice, TvDeviceKind,
-        TvLibrary, TvLibraryKind, TvNotice, TvNoticeKind, TvRequest, TvRequestKind,
-        TvRequestOutcome, TvServerState, TvSessionInfo, TvShareState,
+        now_ms, Database, PartialUser, RelationshipStatus, TvCertState, TvCertificateRequest,
+        TvComputerChange, TvDevice, TvDeviceKind, TvLibrary, TvLibraryKind, TvNotice, TvNoticeKind,
+        TvRequest, TvRequestKind, TvRequestOutcome, TvServer, TvServerState, TvSessionInfo,
+        TvShareState,
     };
     use revolt_models::v0::TvUpdateKind;
-    use revolt_result::create_error;
+    use revolt_result::{create_error, ErrorType};
     use revolt_tv::sim::SimHome;
     use rocket::http::{Method, Status};
     use serde_json::{json, Value};
     use ulid::Ulid;
 
     use super::super::fixtures::*;
-    use super::{app_name, session_ended};
+    use super::{app_name, approve_key, decline_key, session_ended};
     use crate::util::test::rt;
 
     const NO_BODY: Option<Value> = None;
@@ -981,14 +988,68 @@ mod tests {
     }
 
     #[test]
+    fn a_certificate_asked_for_during_an_approval_finishes_it() {
+        rt().block_on(a_certificate_asked_for_during_an_approval_finishes_it_case())
+    }
+
+    /// Fails if: an approval is refused because the home server asked for the
+    /// certificate of that very key before the approval got to it, or goes
+    /// through although the certificate is for another key by then.
+    async fn a_certificate_asked_for_during_an_approval_finishes_it_case() {
+        let h = harness().await;
+        let owner = Person::new(&h).await;
+
+        for same_key in [true, false] {
+            let (home, other, third) = (SimHome::new(), SimHome::new(), SimHome::new());
+            let server = new_server(&h.db, owner.id()).await;
+            has_key_of(&h.db, &server, &home).await;
+            // What the approval has read when it starts
+            let server = h.db.fetch_tv_server(&server.id).await.unwrap();
+            let certificate = new_key_waits(&h.db, &server, &home, &other).await;
+
+            // Its first step is done, and the home server comes in between
+            has_key_of(&h.db, &server, &other).await;
+            let asks = if same_key { &other } else { &third };
+            let request = TvCertificateRequest {
+                state: TvCertState::Queued,
+                csr: asks.certificate_request_for(&[&certificate.host]).csr,
+                key_fingerprint: asks.fingerprint(),
+                pending_csr: None,
+                pending_key: None,
+                pending_fingerprint: None,
+                attempts: 0,
+                next_attempt_at: now_ms(),
+            };
+            assert!(h
+                .db
+                .request_tv_certificate(&server.id, &home.fingerprint(), &request)
+                .await
+                .unwrap());
+            let asked = h.db.fetch_tv_certificate(&server.id).await.unwrap();
+
+            let answer = approve_key(&h.db, &server, &certificate, &other.fingerprint()).await;
+            match answer {
+                Ok(()) => assert!(same_key),
+                Err(error) => {
+                    assert!(!same_key && matches!(error.error_type, ErrorType::NotFound))
+                }
+            }
+            let stored = h.db.fetch_tv_certificate(&server.id).await.unwrap();
+            assert_eq!(stored, asked);
+            let stored = h.db.fetch_tv_server(&server.id).await.unwrap();
+            assert_eq!(stored.key_fingerprint, other.fingerprint());
+        }
+    }
+
+    #[test]
     fn a_declined_key_changes_nothing() {
         rt().block_on(a_declined_key_changes_nothing_case())
     }
 
     /// Fails if: declining leaves the key waiting or touches the certificate
-    /// in use, the server keeps the declined key after an approval that
-    /// stopped halfway, or a server without a certificate is not queued for
-    /// one again.
+    /// in use, a key that the server has already after an approval that stopped
+    /// halfway can be declined, or a server without a certificate is not queued
+    /// for one again.
     async fn a_declined_key_changes_nothing_case() {
         let h = harness().await;
         let owner = Person::new(&h).await;
@@ -996,31 +1057,26 @@ mod tests {
         for half_done in [false, true] {
             let server = new_server(&h.db, owner.id()).await;
             let (home, other) = (SimHome::new(), SimHome::new());
-            let (key, fingerprint) = if half_done {
-                (other.public_key(), other.fingerprint())
-            } else {
-                (home.public_key(), home.fingerprint())
-            };
-            h.db.set_tv_server_key(&server.id, &server.key_fingerprint, &key, &fingerprint)
-                .await
-                .unwrap();
+            has_key_of(&h.db, &server, if half_done { &other } else { &home }).await;
+            let server = h.db.fetch_tv_server(&server.id).await.unwrap();
             let waiting = new_key_waits(&h.db, &server, &home, &other).await;
 
             let path = format!("/tv/servers/{}/key", server.id);
             let body = json!({ "fingerprint": other.fingerprint(), "approve": false });
             let session = &owner.session;
-            call(&h, session, Method::Post, &path, Some(body.clone()))
-                .await
-                .done();
-
-            let stored = h.db.fetch_tv_server(&server.id).await.unwrap();
-            assert_eq!(stored.key_fingerprint, home.fingerprint(), "{half_done}");
-            assert_eq!(stored.public_key, home.public_key(), "{half_done}");
+            let answer = call(&h, session, Method::Post, &path, Some(body.clone())).await;
             let mut expected = waiting.clone();
-            expected.state = TvCertState::Issued;
-            expected.pending_csr = None;
-            expected.pending_key = None;
-            expected.pending_fingerprint = None;
+            if half_done {
+                answer.not_found();
+            } else {
+                answer.done();
+                expected.state = TvCertState::Issued;
+                expected.pending_csr = None;
+                expected.pending_key = None;
+                expected.pending_fingerprint = None;
+            }
+
+            assert_eq!(h.db.fetch_tv_server(&server.id).await.unwrap(), server);
             assert_eq!(
                 h.db.fetch_tv_certificate(&server.id).await.unwrap(),
                 Some(expected)
@@ -1034,6 +1090,7 @@ mod tests {
         // Before the first certificate there is none to go back to
         let server = new_server(&h.db, owner.id()).await;
         let (home, other) = (SimHome::new(), SimHome::new());
+        has_key_of(&h.db, &server, &home).await;
         let mut waiting = new_key_waits(&h.db, &server, &home, &other).await;
         h.db.delete_tv_certificate(&server.id).await.unwrap();
         waiting.chain_pem = None;
@@ -1050,6 +1107,147 @@ mod tests {
                 .unwrap();
         assert_eq!(certificate.state, TvCertState::Queued);
         assert_eq!(certificate.csr, waiting.csr);
+    }
+
+    #[test]
+    fn a_refusal_takes_no_key_from_a_new_computer() {
+        rt().block_on(a_refusal_takes_no_key_from_a_new_computer_case())
+    }
+
+    /// Fails if: the owner refuses the key of a computer that has just taken the
+    /// server over, that computer asks for its certificate before the refusal is
+    /// written, and then the server has the old key, or the certificate asked
+    /// for is changed.
+    async fn a_refusal_takes_no_key_from_a_new_computer_case() {
+        let h = harness().await;
+        let owner = Person::new(&h).await;
+
+        for read_after_the_takeover in [false, true] {
+            let (home, other) = (SimHome::new(), SimHome::new());
+            let server = new_server(&h.db, owner.id()).await;
+            has_key_of(&h.db, &server, &home).await;
+            let certificate = new_key_waits(&h.db, &server, &home, &other).await;
+
+            let before = h.db.fetch_tv_server(&server.id).await.unwrap();
+            let change = TvComputerChange {
+                now: now_ms(),
+                credential_hash: Ulid::new().to_string(),
+                public_key: other.public_key(),
+                key_fingerprint: other.fingerprint(),
+            };
+            assert!(h
+                .db
+                .replace_tv_computer(&server.id, owner.id(), &before.credential_hash, &change)
+                .await
+                .unwrap());
+            let after = h.db.fetch_tv_server(&server.id).await.unwrap();
+
+            // The refusal has read both rows. Now the new computer comes in.
+            let request = TvCertificateRequest {
+                state: TvCertState::Queued,
+                csr: other.certificate_request_for(&[&certificate.host]).csr,
+                key_fingerprint: other.fingerprint(),
+                pending_csr: None,
+                pending_key: None,
+                pending_fingerprint: None,
+                attempts: 0,
+                next_attempt_at: now_ms(),
+            };
+            assert!(h
+                .db
+                .request_tv_certificate(&server.id, &home.fingerprint(), &request)
+                .await
+                .unwrap());
+            let asked = h.db.fetch_tv_certificate(&server.id).await.unwrap();
+
+            let read = if read_after_the_takeover {
+                &after
+            } else {
+                &before
+            };
+            let answer = decline_key(&h.db, read, &certificate, &other.fingerprint()).await;
+            assert!(matches!(
+                answer.unwrap_err().error_type,
+                ErrorType::NotFound
+            ));
+            assert_eq!(h.db.fetch_tv_server(&server.id).await.unwrap(), after);
+            let stored = h.db.fetch_tv_certificate(&server.id).await.unwrap();
+            assert_eq!(stored, asked);
+        }
+    }
+
+    /// Give the server the key of this computer
+    async fn has_key_of(db: &Database, server: &TvServer, home: &SimHome) {
+        let current = db.fetch_tv_server(&server.id).await.unwrap();
+        assert!(db
+            .set_tv_server_key(
+                &server.id,
+                &current.key_fingerprint,
+                &home.public_key(),
+                &home.fingerprint(),
+            )
+            .await
+            .unwrap());
+    }
+
+    #[test]
+    fn a_key_left_by_a_replaced_computer_is_gone() {
+        rt().block_on(a_key_left_by_a_replaced_computer_is_gone_case())
+    }
+
+    /// Fails if: a key that waited when another computer took the server over is
+    /// still shown, or can be accepted or refused, or one is not shown that
+    /// waits as usual or after an approval that was cut short.
+    async fn a_key_left_by_a_replaced_computer_is_gone_case() {
+        let h = harness().await;
+        let owner = Person::new(&h).await;
+        let (home, other, newer) = (SimHome::new(), SimHome::new(), SimHome::new());
+        let server = new_server(&h.db, owner.id()).await;
+        let certificate = new_key_waits(&h.db, &server, &home, &other).await;
+
+        let path = format!("/tv/servers/{}", server.id);
+        let shown = || {
+            let (h, session, path) = (&h, &owner.session, &path);
+            async move {
+                let view = call(h, session, Method::Get, path, NO_BODY).await.ok();
+                view["key_waiting_fingerprint"].clone()
+            }
+        };
+        for on_server in [&home, &other] {
+            has_key_of(&h.db, &server, on_server).await;
+            assert_eq!(shown().await, json!(other.fingerprint()));
+        }
+
+        // The certificate still is as the old computer left it
+        let before = h.db.fetch_tv_server(&server.id).await.unwrap();
+        let change = TvComputerChange {
+            now: now_ms(),
+            credential_hash: "credential of the new computer".to_string(),
+            public_key: newer.public_key(),
+            key_fingerprint: newer.fingerprint(),
+        };
+        assert!(h
+            .db
+            .replace_tv_computer(&server.id, owner.id(), &before.credential_hash, &change)
+            .await
+            .unwrap());
+        let server = h.db.fetch_tv_server(&server.id).await.unwrap();
+        assert_eq!(shown().await, Value::Null);
+
+        let path = format!("{path}/key");
+        for key in [&other, &home, &newer] {
+            for approve in [true, false] {
+                let body = json!({ "fingerprint": key.fingerprint(), "approve": approve });
+                call(&h, &owner.session, Method::Post, &path, Some(body))
+                    .await
+                    .not_found();
+            }
+        }
+        assert_eq!(h.db.fetch_tv_server(&server.id).await.unwrap(), server);
+        assert_eq!(
+            h.db.fetch_tv_certificate(&server.id).await.unwrap(),
+            Some(certificate)
+        );
     }
 
     #[test]

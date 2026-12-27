@@ -147,6 +147,9 @@ auto_derived!(
 /// Least time between two certificate orders for the same server
 pub const TV_ORDER_SPACING_MS: i64 = 10 * 60 * 1000;
 
+/// How many credentials of earlier computers a server remembers
+pub const TV_REPLACED_KEPT: usize = 20;
+
 const REDACTED: &str = "<redacted>";
 
 /// Says whether there is a value, not which
@@ -241,6 +244,13 @@ pub struct TvServer {
     /// When `high_port` was last replaced
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub high_port_changed_at: Option<i64>,
+    /// When another computer took the server over, until the owner has seen it
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub replaced_at: Option<i64>,
+    /// Hashes of the credentials of earlier computers, newest last, at most
+    /// `TV_REPLACED_KEPT`. None of them can sign in again.
+    #[serde(default)]
+    pub replaced_credentials: Vec<String>,
 }
 
 impl TvServer {
@@ -282,6 +292,8 @@ impl std::fmt::Debug for TvServer {
             notices,
             problem,
             high_port_changed_at,
+            replaced_at,
+            replaced_credentials: _,
         } = self;
 
         f.debug_struct("TvServer")
@@ -308,6 +320,39 @@ impl std::fmt::Debug for TvServer {
             .field("notices", notices)
             .field("problem", problem)
             .field("high_port_changed_at", high_port_changed_at)
+            .field("replaced_at", replaced_at)
+            .field("replaced_credentials", &REDACTED)
+            .finish()
+    }
+}
+
+/// The computer that takes a server over
+#[derive(Clone)]
+pub struct TvComputerChange {
+    pub now: i64,
+    /// Hash of the credential it signs in with
+    pub credential_hash: String,
+    /// SPKI DER, base64
+    pub public_key: String,
+    /// SHA-256 of the public key, hex
+    pub key_fingerprint: String,
+}
+
+impl std::fmt::Debug for TvComputerChange {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // Destructured in full, so a new field has to be placed here on purpose
+        let TvComputerChange {
+            now,
+            credential_hash: _,
+            public_key,
+            key_fingerprint,
+        } = self;
+
+        f.debug_struct("TvComputerChange")
+            .field("now", now)
+            .field("credential_hash", &REDACTED)
+            .field("public_key", public_key)
+            .field("key_fingerprint", key_fingerprint)
             .finish()
     }
 }
@@ -439,6 +484,30 @@ impl std::fmt::Debug for TvRequest {
     }
 }
 
+/// The server a new computer was approved to take over
+#[derive(Serialize, Deserialize, Clone, Eq, PartialEq)]
+pub struct TvReplaces {
+    pub server_id: String,
+    /// The credential the server had when that was approved. The approval is
+    /// worth nothing once the server has another one.
+    pub credential_hash: String,
+}
+
+impl std::fmt::Debug for TvReplaces {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // Destructured in full, so a new field has to be placed here on purpose
+        let TvReplaces {
+            server_id,
+            credential_hash: _,
+        } = self;
+
+        f.debug_struct("TvReplaces")
+            .field("server_id", server_id)
+            .field("credential_hash", &REDACTED)
+            .finish()
+    }
+}
+
 /// A TV or a server waiting to be linked by code (collection
 /// `tv_pairings`)
 #[derive(Serialize, Deserialize, Clone, Eq, PartialEq)]
@@ -464,6 +533,9 @@ pub struct TvPairing {
     /// The session the approval came from. The approval ends with it.
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub approved_session: Option<String>,
+    /// Set when the approval is for taking over a server, not for a new one
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub replaces: Option<TvReplaces>,
     pub created_at: i64,
     pub expires_at: i64,
 }
@@ -484,6 +556,7 @@ impl std::fmt::Debug for TvPairing {
             name,
             approved_by,
             approved_session,
+            replaces,
             created_at,
             expires_at,
         } = self;
@@ -501,6 +574,7 @@ impl std::fmt::Debug for TvPairing {
             .field("name", name)
             .field("approved_by", approved_by)
             .field("approved_session", approved_session)
+            .field("replaces", replaces)
             .field("created_at", created_at)
             .field("expires_at", expires_at)
             .finish()

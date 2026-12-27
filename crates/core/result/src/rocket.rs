@@ -195,6 +195,7 @@ impl<'r> Responder<'r, 'static> for Error {
             ErrorType::TvFull => Status::Conflict,
             ErrorType::TvShareExists => Status::Conflict,
             ErrorType::TvNoAccess => Status::Forbidden,
+            ErrorType::TvReplaced => Status::Gone,
 
             ErrorType::ProtectedChannelResecuring { .. } => Status::Conflict,
             ErrorType::NotSeated => Status::Forbidden,
@@ -261,8 +262,8 @@ impl<'r> Responder<'r, 'static> for Error {
     }
 }
 
-/// A guest refusal made by a request guard, kept on the request so the 403
-/// catcher can answer with it
+/// A refusal made by a request guard, kept on the request so the catcher of
+/// its status can answer with it
 ///
 /// Private on purpose. Reading it seeds the request's cache (with nothing,
 /// when no guard got there first), so only the catcher, which runs last,
@@ -272,16 +273,24 @@ struct GuardRefusal(Option<Error>);
 /// Called by a request guard right before it refuses.
 ///
 /// Rocket answers a failed guard with its own error page, so the client
-/// never sees the guard's error. A guest refusal (`GuestsDisabled` or
-/// `GuestNotAllowed`) is kept here, and `guard_refusal_catcher` answers with
-/// it. Any other error is not kept. The first refusal kept for a request
-/// stays, whatever is noted after it.
+/// never sees the guard's error. Two kinds are kept here: a guest refusal
+/// (`GuestsDisabled` or `GuestNotAllowed`), which `guard_refusal_catcher`
+/// answers with, and `TvReplaced`, for `guard_gone_catcher`. Any other error
+/// is not kept. The first refusal kept for a request stays, whatever is noted
+/// after it.
 pub fn note_guard_refusal(request: &Request<'_>, error: &Error) {
-    if matches!(
-        error.error_type,
-        ErrorType::GuestsDisabled | ErrorType::GuestNotAllowed
-    ) {
+    if caught_status(error).is_some() {
         let _ = request.local_cache(|| GuardRefusal(Some(error.clone())));
+    }
+}
+
+/// The status whose catcher answers with this error, `None` for one that is
+/// not kept
+fn caught_status(error: &Error) -> Option<Status> {
+    match error.error_type {
+        ErrorType::GuestsDisabled | ErrorType::GuestNotAllowed => Some(Status::Forbidden),
+        ErrorType::TvReplaced => Some(Status::Gone),
+        _ => None,
     }
 }
 
@@ -289,8 +298,8 @@ fn guard_refusal_handler<'r>(status: Status, request: &'r Request<'_>) -> BoxFut
     Box::pin(async move {
         let noted = request.local_cache(|| GuardRefusal(None)).0.clone();
         match noted {
-            Some(error) => error.respond_to(request),
-            None => {
+            Some(error) if caught_status(&error) == Some(status) => error.respond_to(request),
+            _ => {
                 // What Rocket answers when no catcher is registered
                 let fallback = Catcher::default();
                 fallback.handler.handle(status, request).await
@@ -308,6 +317,17 @@ fn guard_refusal_handler<'r>(status: Status, request: &'r Request<'_>) -> BoxFut
 pub fn guard_refusal_catcher() -> Catcher {
     let mut catcher = Catcher::new(403, guard_refusal_handler);
     catcher.name = Some("guard_refusal".into());
+    catcher
+}
+
+/// The 410 catcher: the same for the credential of a home server that another
+/// computer has taken over (`TvReplaced`). A route that answers 410 itself
+/// keeps its body here too.
+///
+/// Registered once, at the root, next to `guard_refusal_catcher`.
+pub fn guard_gone_catcher() -> Catcher {
+    let mut catcher = Catcher::new(410, guard_refusal_handler);
+    catcher.name = Some("guard_gone".into());
     catcher
 }
 
@@ -348,13 +368,14 @@ mod tests {
         let client = Client::untracked(rocket::build()).unwrap();
         let request = client.get("/");
 
-        let cases: [(Error, u16); 6] = [
+        let cases: [(Error, u16); 7] = [
             (create_error!(TvCodeInvalid), 404),
             (create_error!(TvTooManyAttempts { retry_after: 600 }), 429),
             (create_error!(TvLimitReached { max: 1 }), 403),
             (create_error!(TvFull), 409),
             (create_error!(TvShareExists), 409),
             (create_error!(TvNoAccess), 403),
+            (create_error!(TvReplaced), 410),
         ];
 
         for (error, code) in cases {
@@ -867,8 +888,8 @@ mod tests {
     }
 }
 
-// The 403 catcher, on a small Rocket of its own: guards that refuse with and
-// without noting, with the catcher registered and without it.
+// The 403 and 410 catchers, on a small Rocket of its own: guards that refuse
+// with and without noting, with the catchers registered and without them.
 #[cfg(test)]
 mod guard_refusal_tests {
     use rocket::{
@@ -878,7 +899,7 @@ mod guard_refusal_tests {
         Request,
     };
 
-    use super::{guard_refusal_catcher, note_guard_refusal};
+    use super::{guard_gone_catcher, guard_refusal_catcher, note_guard_refusal};
     use crate::{create_error, Error};
 
     /// A guard that notes each of `$noted` in turn, then refuses with
@@ -918,6 +939,10 @@ mod guard_refusal_tests {
         [GuestNotAllowed],
         InvalidSession
     );
+    refusing_guard!(NotesReplaced, Status::Gone, [TvReplaced], TvReplaced);
+    refusing_guard!(GoneUnnoted, Status::Gone, [], PollClosed);
+    refusing_guard!(NotesReplacedForbidden, Status::Forbidden, [TvReplaced], TvReplaced);
+    refusing_guard!(NotesGuestGone, Status::Gone, [GuestNotAllowed], GuestNotAllowed);
 
     #[rocket::get("/guest")]
     fn guest(_guard: NotesGuest) -> &'static str {
@@ -958,16 +983,55 @@ mod guard_refusal_tests {
         }))
     }
 
+    #[rocket::get("/replaced")]
+    fn replaced(_guard: NotesReplaced) -> &'static str {
+        "in"
+    }
+
+    #[rocket::get("/gone")]
+    fn gone(_guard: GoneUnnoted) -> &'static str {
+        "in"
+    }
+
+    #[rocket::get("/replaced_forbidden")]
+    fn replaced_forbidden(_guard: NotesReplacedForbidden) -> &'static str {
+        "in"
+    }
+
+    #[rocket::get("/guest_gone")]
+    fn guest_gone(_guard: NotesGuestGone) -> &'static str {
+        "in"
+    }
+
+    /// As `own`, with a 410 and the refusal that belongs to it
+    #[rocket::get("/own_gone")]
+    fn own_gone(_guard: Option<NotesReplaced>) -> Result<(), Error> {
+        Err(create_error!(PollClosed))
+    }
+
     fn mounted() -> rocket::Rocket<rocket::Build> {
         rocket::build().mount(
             "/",
-            rocket::routes![guest, disabled, unnoted, another, twice, unauthorized, own],
+            rocket::routes![
+                guest,
+                disabled,
+                unnoted,
+                another,
+                twice,
+                unauthorized,
+                own,
+                replaced,
+                gone,
+                replaced_forbidden,
+                guest_gone,
+                own_gone
+            ],
         )
     }
 
     fn with_catcher() -> Client {
-        Client::untracked(mounted().register("/", vec![guard_refusal_catcher()]))
-            .expect("a rocket with the catcher")
+        let catchers = vec![guard_refusal_catcher(), guard_gone_catcher()];
+        Client::untracked(mounted().register("/", catchers)).expect("a rocket with the catchers")
     }
 
     fn without_catcher() -> Client {
@@ -1049,6 +1113,47 @@ mod guard_refusal_tests {
                 json(&body),
                 serde_json::json!({ "type": "MissingPermission", "permission": "ViewChannel" })
             );
+        }
+    }
+
+    /// Fails if: a replaced home server gets a 410 that does not name the
+    /// reason, or the answer depends on the `Accept` header
+    #[test]
+    fn a_noted_replacement_is_answered_with_its_type() {
+        let client = with_catcher();
+        for asks_json in [false, true] {
+            let (status, content_type, body) = get(&client, "/replaced", asks_json);
+            assert_eq!(status, Status::Gone);
+            assert_eq!(content_type, Some(ContentType::JSON));
+            assert_eq!(json(&body), serde_json::json!({ "type": "TvReplaced" }));
+        }
+
+        // The control, as above
+        let (status, _, body) = get(&without_catcher(), "/replaced", true);
+        assert_eq!(status, Status::Gone);
+        assert!(json(&body).get("type").is_none(), "{body}");
+    }
+
+    /// Fails if: any other 410 changes: one Rocket raises, or one a route
+    /// answers itself, even after a guard has noted a replacement. Or if a
+    /// noted refusal answers a status that is not its own.
+    #[test]
+    fn a_noted_refusal_answers_its_own_status_only() {
+        let with = with_catcher();
+        let without = without_catcher();
+
+        for path in ["/gone", "/replaced_forbidden", "/guest_gone"] {
+            for asks_json in [false, true] {
+                let answer = get(&with, path, asks_json);
+                assert!(!answer.2.contains("\"type\""), "{path}: {}", answer.2);
+                assert_eq!(answer, get(&without, path, asks_json), "{path}");
+            }
+        }
+        for client in [with, without] {
+            let (status, content_type, body) = get(&client, "/own_gone", true);
+            assert_eq!(status, Status::Gone);
+            assert_eq!(content_type, Some(ContentType::JSON));
+            assert_eq!(json(&body), serde_json::json!({ "type": "PollClosed" }));
         }
     }
 

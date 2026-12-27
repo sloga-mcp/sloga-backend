@@ -324,10 +324,20 @@ mod tests {
         mongodb::bson::{doc, Document},
         DeletionInfo, Session, TvCheckInRecord,
     };
-    use revolt_models::v0::UserFlags;
+    use revolt_models::{
+        v0::{
+            DataTvCheckIn, DataTvCreatePairing, DataTvEditServer, DataTvShare, TvAddressState,
+            TvCheckInResponse, TvHomeAddress, TvLimits, TvPairingKind, UserFlags, RE_USERNAME,
+        },
+        validator::Validate,
+    };
 
     use super::*;
-    use crate::testing::{config, server, test_db, TestDb, FRIEND, OTHER, OWNER, SERVER};
+    use crate::{
+        address::{allowed_ports, server_host},
+        codes::new_label,
+        testing::{config, server, test_db, TestDb, FRIEND, OTHER, OWNER, SERVER},
+    };
 
     /// A server of `OWNER`, shared with `FRIEND` (grant `g1`)
     async fn shared() -> TestDb {
@@ -354,8 +364,8 @@ mod tests {
             check_now: false,
             problem: None,
         };
-        let row = db.record_tv_checkin(SERVER, &record).await.unwrap();
-        row.unwrap()
+        let row = db.record_tv_checkin(SERVER, "credential", &record).await;
+        row.unwrap().unwrap()
     }
 
     /// Grant and pause mark of every viewer
@@ -980,6 +990,274 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// Highest version a home server can report back
+    const MAX_VERSION: i64 = (1 << 53) - 1000;
+    /// Largest answer it reads
+    const MAX_ANSWER: usize = 8 * 1024 * 1024;
+
+    /// The rule of the home server this answer breaks. It then acts on nothing
+    /// in the answer, removals included.
+    fn refusal(answer: &TvCheckInResponse) -> Option<&'static str> {
+        let id = |id: &str| {
+            (1..=64).contains(&id.len())
+                && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        };
+        let part = |part: &str| {
+            let usual = |b: u8| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-';
+            (1..=63).contains(&part.len())
+                && !part.starts_with('-')
+                && !part.ends_with('-')
+                && part.bytes().all(usual)
+        };
+        let host = answer.address.host.as_str();
+        let mut grants = HashSet::new();
+
+        if serde_json::to_vec(answer).unwrap().len() > MAX_ANSWER {
+            Some("size")
+        } else if !(0..=MAX_VERSION).contains(&answer.version) {
+            Some("version")
+        } else if answer.state == TvHomeState::Deleting {
+            None
+        } else if host.len() > 253
+            || !host.contains('.')
+            || !host.split('.').all(part)
+            || !host
+                .rsplit('.')
+                .next()
+                .is_some_and(|last| last.bytes().any(|b| b.is_ascii_lowercase()))
+        {
+            Some("host")
+        } else if !answer
+            .address
+            .ports
+            .iter()
+            .all(|port| (1..=65535).contains(port))
+        {
+            Some("port")
+        } else if !answer
+            .viewers
+            .iter()
+            .all(|viewer| id(&viewer.grant_id) && grants.insert(&viewer.grant_id))
+        {
+            Some("viewers")
+        } else {
+            None
+        }
+    }
+
+    /// The longest check-in, from a server at the highest version
+    fn longest_check_in() -> DataTvCheckIn {
+        let check_in = DataTvCheckIn {
+            applied_version: MAX_VERSION,
+            helper_version: "\u{1f4fa}".repeat(32),
+            port: Some(65535),
+            devices: (0..1000).map(|n| format!("{n:-<64}")).collect(),
+            results: vec![],
+            waiting: 0,
+            certificate_serial: None,
+            check_now: false,
+            high_port_busy: false,
+            problem: None,
+        };
+        assert!(check_in.validate().is_ok());
+        let above = DataTvCheckIn {
+            applied_version: MAX_VERSION + 1,
+            ..check_in.clone()
+        };
+        assert!(above.validate().is_err());
+        check_in
+    }
+
+    /// The answer to that check-in; every device in it is signed out
+    async fn answer(db: &TestDb) -> TvCheckInResponse {
+        let desired = state(db).await;
+        let server = &desired.server;
+        TvCheckInResponse {
+            server_id: server.id.clone(),
+            name: server.name.clone(),
+            state: desired.state.clone(),
+            serve: desired.serve,
+            version: server.desired_version,
+            key_fingerprint: server.key_fingerprint.clone(),
+            viewers: desired.viewers.clone(),
+            signed_out_devices: longest_check_in().devices,
+            requests: vec![],
+            address: TvHomeAddress {
+                host: server_host(&server.label, &config().domain),
+                state: TvAddressState::None,
+                observed_ip: None,
+                ports: allowed_ports(server).map(i32::from),
+            },
+            certificate: None,
+            limits: TvLimits::default(),
+            min_version: None,
+            update_required: false,
+            next_check_in_ms: 30_000,
+        }
+    }
+
+    /// Names as strange and as long as the API takes them: of accounts, of
+    /// servers, and of a computer that wants to be linked
+    fn strange_names() -> [(String, String); 4] {
+        let names = [
+            // Four bytes a character
+            ("\u{10400}".repeat(32), "\u{1f4fa}".repeat(32)),
+            // One character, and letters that change the direction
+            ("\u{5d0}".to_string(), "\u{202e}\"".to_string()),
+            // What ends a line or a string elsewhere
+            ("-._".to_string(), "\u{2028}\\\"'</script>".to_string()),
+            ("constructor".to_string(), " \u{feff} ".to_string()),
+        ];
+        for (user, server) in &names {
+            assert!(RE_USERNAME.is_match(user) && user.chars().count() <= 32);
+            let edit = DataTvEditServer {
+                name: server.clone(),
+            };
+            assert!(edit.validate().is_ok(), "{server:?}");
+            let pairing = DataTvCreatePairing {
+                kind: TvPairingKind::Server,
+                device_name: server.clone(),
+                public_key: None,
+            };
+            assert!(pairing.validate().is_ok(), "{server:?}");
+        }
+        names
+    }
+
+    /// As many library ids as a share can hold, each as long as it can be
+    fn most_libraries() -> Vec<String> {
+        let data = DataTvShare {
+            libraries: (0..100).map(|n| format!("{n:-<61}{n:03}")).collect(),
+        };
+        assert!(data.validate().is_ok());
+        let more = DataTvShare {
+            libraries: vec!["a".to_string(); 101],
+        };
+        let longer = DataTvShare {
+            libraries: vec!["a".repeat(65)],
+        };
+        assert!(more.validate().is_err() && longer.validate().is_err());
+        data.libraries
+    }
+
+    /// Fails if: a value the API stores, however long or strange, makes an
+    /// answer the home server refuses.
+    #[tokio::test]
+    async fn every_stored_value_makes_a_readable_answer() {
+        let libraries = most_libraries();
+        for ((user_name, server_name), high_port) in
+            strange_names().into_iter().zip([20000, 49151, 59999, -1])
+        {
+            let db = test_db().await;
+            for id in [OWNER, FRIEND, OTHER] {
+                let name = user_name.clone();
+                db.person_with(id, |user| user.username = name, false, None)
+                    .await;
+            }
+            let row = TvServer {
+                name: server_name.clone(),
+                label: new_label(),
+                high_port,
+                version: longest_check_in().helper_version,
+                // The last of the answers below has the highest version
+                desired_version: MAX_VERSION - 4,
+                ..server(SERVER, OWNER)
+            };
+            assert!(db.insert_tv_server(&row).await.unwrap());
+            for (user, grant) in [(FRIEND, "01TVGRANT10000000000000000"), (OTHER, "g2")] {
+                db.share(user, grant, TvShareState::Accepted).await;
+                assert!(db
+                    .set_tv_share_libraries(SERVER, user, &libraries)
+                    .await
+                    .unwrap());
+            }
+
+            let full = answer(&db).await;
+            assert_eq!(refusal(&full), None, "{server_name:?}");
+            assert_eq!(full.viewers.len(), 3);
+            assert!(full.viewers.iter().all(|viewer| viewer.name == user_name));
+            assert_eq!(full.viewers[1].libraries.len(), 100);
+            // Nothing is lost on the way
+            let text = serde_json::to_string(&full).unwrap();
+            let read: TvCheckInResponse = serde_json::from_str(&text).unwrap();
+            assert!(read == full, "{server_name:?}");
+
+            // Paused, then unlinked
+            db.set_tv_server_state(SERVER, &[TvServerState::Active], TvServerState::Suspended)
+                .await
+                .unwrap()
+                .unwrap();
+            let paused = answer(&db).await;
+            assert_eq!(paused.state, TvHomeState::Paused);
+            assert_eq!(refusal(&paused), None, "{server_name:?}");
+            assert!(db.unlink_tv_server(SERVER).await.unwrap());
+            let deleting = answer(&db).await;
+            assert_eq!(deleting.state, TvHomeState::Deleting);
+            assert_eq!(deleting.version, MAX_VERSION);
+            assert_eq!(refusal(&deleting), None, "{server_name:?}");
+        }
+    }
+
+    /// Fails if: a server shared with a thousand people, each with as many
+    /// libraries as a share can hold, gets an answer that is too large, or the
+    /// rules above let a broken answer pass.
+    #[tokio::test]
+    async fn an_answer_for_a_thousand_people_is_readable() {
+        let db = shared().await;
+        assert!(db
+            .set_tv_share_libraries(SERVER, FRIEND, &most_libraries())
+            .await
+            .unwrap());
+        let mut good = answer(&db).await;
+        let mut friend = good.viewers.pop().unwrap();
+        friend.name = "\u{10400}".repeat(32);
+        good.viewers.extend((0..1000).map(|n| TvHomeViewer {
+            grant_id: format!("01TVGRANT{n:017}"),
+            user_id: format!("01TVPERSON{n:016}"),
+            ..friend.clone()
+        }));
+        assert_eq!(refusal(&good), None);
+
+        let mut twice_as_many = good.clone();
+        twice_as_many.viewers.extend(good.viewers.clone());
+        assert_eq!(refusal(&twice_as_many), Some("size"));
+
+        good.viewers.truncate(3);
+        assert_eq!(refusal(&good), None);
+        let broken = |edit: fn(&mut TvCheckInResponse)| {
+            let mut answer = good.clone();
+            edit(&mut answer);
+            refusal(&answer)
+        };
+        assert_eq!(broken(|a| a.version = MAX_VERSION + 1), Some("version"));
+        assert_eq!(broken(|a| a.version = -1), Some("version"));
+        for host in [
+            "",
+            "tv",
+            "Abc.sloga.tv",
+            "abc.sloga.tv.",
+            "-abc.sloga.tv",
+            "abc..tv",
+            "a_b.sloga.tv",
+            "9.8.7.6",
+        ] {
+            let mut answer = good.clone();
+            answer.address.host = host.to_string();
+            assert_eq!(refusal(&answer), Some("host"), "{host:?}");
+        }
+        assert_eq!(broken(|a| a.address.ports[2] = 0), Some("port"));
+        assert_eq!(broken(|a| a.address.ports[2] = 65536), Some("port"));
+        for grant in ["", "a b", "é"] {
+            let mut answer = good.clone();
+            answer.viewers[1].grant_id = grant.to_string();
+            assert_eq!(refusal(&answer), Some("viewers"), "{grant:?}");
+        }
+        let twice = |answer: &mut TvCheckInResponse| {
+            answer.viewers[1].grant_id = answer.viewers[2].grant_id.clone();
+        };
+        assert_eq!(broken(twice), Some("viewers"));
     }
 
     /// Fails if: a server that does not exist has an answer.

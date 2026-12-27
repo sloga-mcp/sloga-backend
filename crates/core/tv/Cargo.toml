@@ -19,6 +19,13 @@ simulator = [
     "tokio/net",
     "tokio/rt",
 ]
+# Builds `tv-acme-account`, which ordinary builds leave out
+account-tool = []
+
+[[bin]]
+name = "tv-acme-account"
+path = "src/bin/tv-acme-account.rs"
+required-features = ["account-tool"]
 
 [dependencies]
 # Core
@@ -29,7 +36,8 @@ revolt-result = { workspace = true }
 
 # Async
 async-trait = { workspace = true }
-tokio = { workspace = true, features = ["time"] }
+# `rt` is for `tv-acme-account`
+tokio = { workspace = true, features = ["time", "rt"] }
 
 # Web Requests (address records, the outside check)
 reqwest = { workspace = true, features = ["json", "query"] }

@@ -206,7 +206,7 @@ pub trait CertIssuer: Send + Sync {
 
 /// An authority that speaks ACME, with proofs in DNS
 pub struct AcmeIssuer {
-    client: Client,
+    client: Http,
     /// Holds the account's private key
     credentials: Value,
     settle: Duration,
@@ -226,10 +226,10 @@ impl fmt::Debug for AcmeIssuer {
 impl AcmeIssuer {
     /// Use the authority and the account in these settings, over HTTPS only
     pub fn new(cfg: &FeaturesTv) -> Result<Self, IssueError> {
-        Self::with_client(cfg, Client::builder().https_only(true))
+        Self::with_client(cfg, Http::https_only())
     }
 
-    fn with_client(cfg: &FeaturesTv, client: ClientBuilder) -> Result<Self, IssueError> {
+    pub(crate) fn with_client(cfg: &FeaturesTv, client: ClientBuilder) -> Result<Self, IssueError> {
         if !cfg.acme_configured() {
             return Err(IssueError::Settings);
         }
@@ -249,11 +249,7 @@ impl AcmeIssuer {
         let _ = read_credentials(&credentials)?;
 
         Ok(Self {
-            client: client
-                .timeout(REQUEST_TIMEOUT)
-                .redirect(redirect::Policy::none())
-                .build()
-                .map_err(|_| IssueError::Settings)?,
+            client: Http::new(client)?,
             credentials,
             settle: Duration::from_secs(cfg.dns_settle_secs).min(MAX_SETTLE),
             pace: RetryPolicy::new()
@@ -265,9 +261,8 @@ impl AcmeIssuer {
         })
     }
 
-    async fn account(&self) -> Result<Account, IssueError> {
-        let http = Box::new(Http(self.client.clone()));
-        Ok(Account::builder_with_http(http)
+    pub(crate) async fn account(&self) -> Result<Account, IssueError> {
+        Ok(Account::builder_with_http(Box::new(self.client.clone()))
             .from_credentials(read_credentials(&self.credentials)?)
             .await?)
     }
@@ -409,7 +404,24 @@ async fn new_order(
 
 /// The requests of the ACME client, sent with the web client used everywhere
 /// else. It brings its own TLS provider, so none has to be set for the process.
-struct Http(Client);
+#[derive(Clone)]
+pub(crate) struct Http(Client);
+
+impl Http {
+    /// A client that refuses open connections
+    pub(crate) fn https_only() -> ClientBuilder {
+        Client::builder().https_only(true)
+    }
+
+    pub(crate) fn new(client: ClientBuilder) -> Result<Self, IssueError> {
+        client
+            .timeout(REQUEST_TIMEOUT)
+            .redirect(redirect::Policy::none())
+            .build()
+            .map(Self)
+            .map_err(|_| IssueError::Settings)
+    }
+}
 
 impl HttpClient for Http {
     fn request(

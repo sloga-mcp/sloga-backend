@@ -189,6 +189,7 @@ impl IntoResponse for Error {
             ErrorType::TvFull => StatusCode::CONFLICT,
             ErrorType::TvShareExists => StatusCode::CONFLICT,
             ErrorType::TvNoAccess => StatusCode::FORBIDDEN,
+            ErrorType::TvReplaced => StatusCode::GONE,
 
             ErrorType::ProtectedChannelResecuring { .. } => StatusCode::CONFLICT,
             ErrorType::NotSeated => StatusCode::FORBIDDEN,
@@ -282,13 +283,14 @@ mod tests {
     /// Pins the Sloga TV errors' statuses; `rocket.rs` pins the same table
     #[test]
     fn tv_error_statuses() {
-        let cases: [(Error, u16); 6] = [
+        let cases: [(Error, u16); 7] = [
             (create_error!(TvCodeInvalid), 404),
             (create_error!(TvTooManyAttempts { retry_after: 600 }), 429),
             (create_error!(TvLimitReached { max: 1 }), 403),
             (create_error!(TvFull), 409),
             (create_error!(TvShareExists), 409),
             (create_error!(TvNoAccess), 403),
+            (create_error!(TvReplaced), 410),
         ];
 
         for (error, code) in cases {
