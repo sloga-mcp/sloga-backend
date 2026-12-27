@@ -69,5 +69,9 @@ utoipa = { workspace = true, features = ["axum_extras", "ulid"] }
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["full", "test-util"] }
+# The whole-document account and session saves the tests store rows through.
+# Declared here rather than in `[dependencies]` so they are not compiled into
+# the autumn binary.
+revolt-database = { workspace = true, features = ["axum-impl", "test-fixtures"] }
 # Used to build well-formed PNG chunks for the metadata stripping tests
 crc32fast = { workspace = true }

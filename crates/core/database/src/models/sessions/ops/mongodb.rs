@@ -1,7 +1,9 @@
-use crate::{AbstractSessions, MongoDb, Session};
-use bson::{to_bson, to_document};
+use crate::{AbstractSessions, MongoDb, Session, WebPushSubscription};
+use bson::{to_bson, to_document, Document};
 use iso8601_timestamp::Timestamp;
-use mongodb::options::{FindOptions, UpdateOptions};
+use mongodb::options::FindOptions;
+#[cfg(any(test, feature = "test-fixtures"))]
+use mongodb::options::UpdateOptions;
 use revolt_result::Result;
 
 const COL: &str = "sessions";
@@ -60,6 +62,7 @@ impl AbstractSessions for MongoDb {
     }
 
     /// Save session
+    #[cfg(any(test, feature = "test-fixtures"))]
     async fn save_session(&self, session: &Session) -> Result<()> {
         self.col::<Session>(COL)
             .update_one(
@@ -74,6 +77,68 @@ impl AbstractSessions for MongoDb {
             .await
             .map_err(|_| create_database_error!("upsert_one", COL))
             .map(|_| ())
+    }
+
+    /// Insert a new session
+    async fn insert_session(&self, session: &Session) -> Result<()> {
+        // Inserted as the document `save_session` writes. Handing the driver
+        // the `Session` itself would store `last_seen` as a number, not the
+        // string every other write stores.
+        let document =
+            to_document(session).map_err(|_| create_database_error!("to_document", COL))?;
+
+        // A taken `_id`, or a taken token under its unique index, fails here
+        self.col::<Document>(COL)
+            .insert_one(document)
+            .await
+            .map_err(|_| create_database_error!("insert_one", COL))
+            .map(|_| ())
+    }
+
+    /// Set the push subscription of a session
+    async fn set_session_subscription(
+        &self,
+        session_id: &str,
+        subscription: &WebPushSubscription,
+    ) -> Result<bool> {
+        let subscription =
+            to_bson(subscription).map_err(|_| create_database_error!("to_bson", COL))?;
+
+        // No upsert: a session that was deleted is not written again
+        self.col::<Session>(COL)
+            .update_one(
+                doc! {
+                    "_id": session_id
+                },
+                doc! {
+                    "$set": {
+                        "subscription": subscription
+                    }
+                },
+            )
+            .await
+            .map(|result| result.matched_count == 1)
+            .map_err(|_| create_database_error!("update_one", COL))
+    }
+
+    /// Set the display name of a session of a user
+    async fn rename_session(&self, session_id: &str, user_id: &str, name: &str) -> Result<bool> {
+        // No upsert: a session that was deleted is not written again
+        self.col::<Session>(COL)
+            .update_one(
+                doc! {
+                    "_id": session_id,
+                    "user_id": user_id
+                },
+                doc! {
+                    "$set": {
+                        "name": name
+                    }
+                },
+            )
+            .await
+            .map(|result| result.matched_count == 1)
+            .map_err(|_| create_database_error!("update_one", COL))
     }
 
     /// Delete session
@@ -110,7 +175,8 @@ impl AbstractSessions for MongoDb {
     }
 
     /// Remove push subscription for a session by session id
-    async fn remove_push_subscription_by_session_id(&self, session_id: &str) -> Result<()> {
+    async fn remove_push_subscription_by_session_id(&self, session_id: &str) -> Result<bool> {
+        // Matched, not modified: a session with no subscription still exists
         self.col::<Session>(COL)
             .update_one(
                 doc! {
@@ -123,7 +189,7 @@ impl AbstractSessions for MongoDb {
                 },
             )
             .await
-            .map(|_| ())
+            .map(|result| result.matched_count == 1)
             .map_err(|_| create_database_error!("update_one", COL))
     }
 

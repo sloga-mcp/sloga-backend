@@ -144,10 +144,8 @@ async fn callback_inner(
     let mut account =
         if let Some(account) = fetch_by_google_id(db, &claims.sub).await? {
             account
-        } else if let Some(mut account) = account_for_verified_email(db, &email).await? {
-            account.google_id = Some(claims.sub.clone());
-            account.save(db).await.map_err(|_| "internal")?;
-            account
+        } else if let Some(account) = account_for_verified_email(db, &email).await? {
+            link_google_id(db, &account, &claims.sub).await?
         } else {
             Account::new_from_google(db, email, claims.sub.clone())
                 .await
@@ -161,12 +159,7 @@ async fn callback_inner(
     // Google has verified ownership of this email. That says nothing about
     // an account that has no email (found by its Google id): it is stored
     // `Verified` already, and is not written here in any case.
-    if matches!(account.verification, EmailVerification::Pending { .. })
-        && account.real_email().is_some()
-    {
-        account.verification = EmailVerification::Verified;
-        account.save(db).await.map_err(|_| "internal")?;
-    }
+    verify_pending_email(db, &mut account).await?;
 
     // Never bypass a second factor: mirror the password login flow
     let response_login = if account.mfa.is_active() {
@@ -276,13 +269,15 @@ pub(super) async fn account_for_verified_email(
 /// Whether the address a provider verified is the mailbox the stored
 /// address names.
 ///
-/// The two must be the same address, ignoring case: at most mail hosts
-/// `a.b@host` and `ab@host`, or `ab+c@host` and `ab@host`, can belong to
-/// two people. Gmail is the one exception made here, because Gmail itself
-/// delivers every dotted or tagged spelling of a name to one mailbox.
+/// The two must be the same address, ignoring the case of ASCII letters
+/// only (a full case fold maps a few other letters onto ASCII ones): at
+/// most mail hosts `a.b@host` and `ab@host`, or `ab+c@host` and `ab@host`,
+/// can belong to two people. Gmail is the one exception made here, because
+/// Gmail itself delivers every dotted or tagged spelling of a name to one
+/// mailbox.
 fn names_the_same_mailbox(stored: &str, verified: &str) -> bool {
-    let stored = stored.to_lowercase();
-    let verified = verified.to_lowercase();
+    let stored = stored.to_ascii_lowercase();
+    let verified = verified.to_ascii_lowercase();
     if stored == verified {
         return true;
     }
@@ -303,6 +298,46 @@ fn gmail_name(name: &str) -> String {
     name.split('+').next().unwrap_or_default().replace('.', "")
 }
 
+/// Store the Google id on the account a verified email found, and return
+/// the account as it is stored after that write.
+///
+/// Only the id is written. The copy passed in may have been read before a
+/// password change or a suspension, so nothing else of it is stored, and the
+/// caller goes on with the returned account: its `disabled` and second
+/// factor are the stored ones.
+async fn link_google_id(
+    db: &Database,
+    account: &Account,
+    google_id: &str,
+) -> std::result::Result<Account, &'static str> {
+    db.link_account_google(&account.id, google_id)
+        .await
+        .map_err(|_| "internal")
+}
+
+/// Mark the account's email verified if it is waiting for its first
+/// verification: the provider has verified the address.
+///
+/// Shared by the Google and Apple callbacks. Only the verification is
+/// written, and only while the stored one is still pending. The copy passed
+/// in follows a write that applied and is left as it was otherwise.
+pub(super) async fn verify_pending_email(
+    db: &Database,
+    account: &mut Account,
+) -> std::result::Result<(), &'static str> {
+    if matches!(account.verification, EmailVerification::Pending { .. })
+        && account.real_email().is_some()
+        && db
+            .verify_account_email_if_pending(&account.id)
+            .await
+            .map_err(|_| "internal")?
+    {
+        account.verification = EmailVerification::Verified;
+    }
+
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     //! The callbacks cannot be driven here: they exchange a code with Google
@@ -310,7 +345,8 @@ mod tests {
     //! directory instead.
     use std::path::Path;
 
-    use revolt_database::Account;
+    use iso8601_timestamp::Timestamp;
+    use revolt_database::{Account, EmailVerification};
 
     use crate::util::test::{without_comments, without_whitespace, TestHarness};
 
@@ -634,6 +670,8 @@ mod tests {
             ("ab@gmail.com", "ab@googlemail.com", false),
             ("ab@gmail.com", "ac@gmail.com", false),
             ("ab@gmail.com.example", "a.b@gmail.com.example", false),
+            // The Kelvin sign folds to `k` in a full case fold
+            ("k@host.example", "\u{212a}@host.example", false),
             ("no-at-sign", "no.at-sign", false),
         ] {
             assert_eq!(
@@ -668,5 +706,138 @@ mod tests {
         }
 
         assert!(google.contains("Account::fetch_by_email(db,email)"));
+    }
+
+    /// Fails if: linking writes more of the copy it was given than the
+    /// Google id (a copy read before a password change or a suspension would
+    /// put the old values back), or answers with that copy instead of the
+    /// stored account.
+    #[test]
+    fn linking_writes_only_the_google_id() {
+        crate::util::test::rt().block_on(async {
+            let harness = TestHarness::new().await;
+            let (stale, _, _) = harness.new_user().await;
+
+            // The row changes after the copy was read
+            assert!(harness
+                .db
+                .replace_account_password(&stale.id, &stale.password, "newer-hash")
+                .await
+                .unwrap());
+            assert!(harness
+                .db
+                .set_account_disabled(&stale.id, true)
+                .await
+                .unwrap());
+
+            let google_id = TestHarness::rand_string();
+            let linked = super::link_google_id(&harness.db, &stale, &google_id)
+                .await
+                .expect("the stored account");
+            assert_eq!(linked.google_id, Some(google_id));
+            assert_eq!(linked.password, "newer-hash");
+            assert!(linked.disabled, "the callback must see the stored flag");
+
+            let stored = harness.db.fetch_account(&stale.id).await.unwrap();
+            assert_eq!(stored, linked);
+        })
+    }
+
+    /// Fails if: marking the email verified writes more of the copy it was
+    /// given than the verification, leaves that copy pending after the
+    /// write, or overwrites a stored verification that is no longer pending.
+    #[test]
+    fn verifying_writes_only_a_pending_verification() {
+        crate::util::test::rt().block_on(async {
+            let harness = TestHarness::new().await;
+            let (account, _, _) = harness.new_user().await;
+
+            let pending = EmailVerification::Pending {
+                token: TestHarness::rand_string(),
+                expiry: Timestamp::now_utc(),
+            };
+            harness
+                .db
+                .set_email_verification(&account.id, &pending)
+                .await
+                .unwrap();
+            let mut stale = harness.db.fetch_account(&account.id).await.unwrap();
+            assert!(matches!(stale.verification, EmailVerification::Pending { .. }));
+
+            // The row changes after the copy was read
+            assert!(harness
+                .db
+                .replace_account_password(&stale.id, &stale.password, "newer-hash")
+                .await
+                .unwrap());
+
+            super::verify_pending_email(&harness.db, &mut stale)
+                .await
+                .expect("no refusal");
+            assert_eq!(stale.verification, EmailVerification::Verified);
+
+            let stored = harness.db.fetch_account(&account.id).await.unwrap();
+            assert_eq!(stored.verification, EmailVerification::Verified);
+            assert_eq!(stored.password, "newer-hash");
+
+            // A copy that is still pending, of a row that is moving to a
+            // new address by now: the move is left alone
+            let moving = EmailVerification::Moving {
+                new_email: format!("{}@stoat.chat", TestHarness::rand_string()),
+                token: TestHarness::rand_string(),
+                expiry: Timestamp::now_utc(),
+            };
+            harness
+                .db
+                .set_email_verification(&account.id, &moving)
+                .await
+                .unwrap();
+            let mut stale = Account {
+                verification: pending,
+                ..stored
+            };
+
+            super::verify_pending_email(&harness.db, &mut stale)
+                .await
+                .expect("no refusal");
+
+            let stored = harness.db.fetch_account(&account.id).await.unwrap();
+            assert!(
+                matches!(stored.verification, EmailVerification::Moving { .. }),
+                "{:?}",
+                stored.verification
+            );
+        })
+    }
+
+    /// Fails if: either callback writes the whole account again, or stops
+    /// writing through the helpers the two tests above and the one in
+    /// `apple_callback.rs` drive.
+    #[test]
+    fn both_callbacks_write_through_the_helpers() {
+        let google = shipping(include_str!("google_callback.rs"));
+        let apple = shipping(include_str!("apple_callback.rs"));
+
+        for (file, code, link) in [
+            ("google_callback.rs", &google, "link_google_id(db,&account,&claims.sub).await?"),
+            ("apple_callback.rs", &apple, "link_apple_id(db,&account,&claims.sub).await?"),
+        ] {
+            assert!(!code.contains("account.save("), "{}: a whole-account write", file);
+            assert!(!code.contains("save_account("), "{file}: a whole-account write");
+            assert_eq!(
+                code.matches(link).count(),
+                1,
+                "{file}: the auto-link must store the id through its helper"
+            );
+            assert_eq!(
+                code.matches("verify_pending_email(db,&mutaccount).await?;").count(),
+                1,
+                "{file}: the verification must be stored through `verify_pending_email`"
+            );
+        }
+
+        assert!(google.contains("db.link_account_google(&account.id,google_id)"));
+        assert!(apple.contains("db.link_account_apple(&account.id,apple_id)"));
+        assert!(google.contains("db.verify_account_email_if_pending(&account.id)"));
     }
 }

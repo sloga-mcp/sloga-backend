@@ -3477,6 +3477,7 @@ pub(crate) mod tests {
         let caller = sign_in(db, user_id, &device(n)).await;
         db.insert_user(&caller.0).await.unwrap();
         db.save_session(&caller.1).await.unwrap();
+        crate::e2ee::tests::store_account(db, user_id).await;
         caller
     }
 

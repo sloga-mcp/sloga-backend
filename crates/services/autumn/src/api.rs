@@ -2242,7 +2242,7 @@ mod router_tests {
     use revolt_ratelimits::axum::ratelimit_middleware;
 
     use crate::{
-        e2ee::tests::{device, put_raw_object, sign_in, with_db, ALICE, BOB},
+        e2ee::tests::{device, put_raw_object, sign_in, store_account, with_db, ALICE, BOB},
         e2ee_egress::tests::override_store_date,
         e2ee_upload::tests::{for_listed, override_block, switched_on},
         protected_blobs::{
@@ -2588,6 +2588,7 @@ mod router_tests {
         let caller = sign_in(db, user_id, &device(n)).await;
         db.insert_user(&caller.0).await.unwrap();
         db.save_session(&caller.1).await.unwrap();
+        store_account(db, user_id).await;
         caller
     }
 

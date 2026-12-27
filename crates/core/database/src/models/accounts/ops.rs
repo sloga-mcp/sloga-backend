@@ -1,3 +1,4 @@
+use iso8601_timestamp::Timestamp;
 use revolt_result::Result;
 
 use crate::{Account, DeletionInfo, EmailVerification, Lockout, PasswordReset};
@@ -57,6 +58,10 @@ pub trait AbstractAccounts: Sync + Send {
     // in `email_normalised` and without regard to letter case, fails with a
     // database error and stores nothing: the unique indexes on MongoDB, the
     // same check in the reference driver.
+    //
+    // Compiled for tests only, where fixtures store rows through it. Code
+    // that ships uses `insert_account` and the single-purpose writes below.
+    #[cfg(any(test, feature = "test-fixtures"))]
     async fn save_account(&self, account: &Account) -> Result<()>;
 
     /// Overwrite the deletion state, and nothing else
@@ -189,12 +194,143 @@ pub trait AbstractAccounts: Sync + Send {
     /// that was upgraded can never be removed here. One row, and nothing
     /// that hangs off it. `Ok(true)` if a row was removed.
     async fn delete_guest_account(&self, id: &str) -> Result<bool>;
+
+    /// Insert a new account
+    ///
+    /// Stores what `save_account` stores for an account that is not there
+    /// yet: every field but `lockout` and `deletion`. It never overwrites:
+    /// an id that exists, or an address another account holds, is a
+    /// database error and nothing is stored or changed.
+    async fn insert_account(&self, account: &Account) -> Result<()>;
+
+    // The writes below each change the named fields of one stored row and
+    // nothing else, and none of them can create a row. Those that return
+    // `bool` answer `Ok(true)` if the write applied, and `Ok(false)` with
+    // nothing changed if its condition did not hold; a missing account is
+    // `Ok(false)` too.
+
+    /// Replace the password of an account that has one
+    ///
+    /// Applies only while the stored hash is still `expected_hash`, the one
+    /// the caller checked the current password against. A request that read
+    /// the account before another password change is refused, so it cannot
+    /// put its own hash over the newer one. Also refused for an account
+    /// with no usable password (`password_absent`).
+    async fn replace_account_password(
+        &self,
+        id: &str,
+        expected_hash: &str,
+        new_hash: &str,
+    ) -> Result<bool>;
+
+    /// Give an account that has no usable password its first one
+    ///
+    /// Applies only while `password_absent` is set, and clears it.
+    async fn set_first_account_password(&self, id: &str, new_hash: &str) -> Result<bool>;
+
+    /// Spend a password reset token
+    ///
+    /// Sets the password, clears `password_absent` and removes the reset in
+    /// one write. Applies only while the account holds this token with an
+    /// expiry at or after `now`, so a token works once however many
+    /// requests race for it. Both drivers check the expiry.
+    async fn complete_password_reset(
+        &self,
+        id: &str,
+        token: &str,
+        new_hash: &str,
+        now: Timestamp,
+    ) -> Result<bool>;
+
+    /// Mark the email verified, if a verification is pending
+    ///
+    /// For a caller that has proof the person reads the address (a reset
+    /// link, an OAuth sign-in). A move in progress is left alone.
+    async fn verify_account_email_if_pending(&self, id: &str) -> Result<bool>;
+
+    /// Spend a pending email verification token
+    ///
+    /// Applies only while the verification is `Pending` with this token,
+    /// and stores `Verified`, so a token works once. The expiry is not
+    /// checked here: `fetch_account_with_email_verification` is how the
+    /// caller finds the account.
+    async fn confirm_email_verification(&self, id: &str, token: &str) -> Result<bool>;
+
+    /// Spend an email move token
+    ///
+    /// Applies only while the verification is `Moving` with this token and
+    /// the account has an email. Stores the new address in both fields and
+    /// `Verified`, so a token works once. An address another account holds
+    /// is `Ok(false)` as well and leaves the move as it was. The expiry is
+    /// not checked here, as in `confirm_email_verification`.
+    async fn confirm_email_move(
+        &self,
+        id: &str,
+        token: &str,
+        email: &str,
+        email_normalised: &str,
+    ) -> Result<bool>;
+
+    /// Overwrite the email of an account that has one
+    ///
+    /// Writes `email` and `email_normalised` only. An account with
+    /// `email_absent` set is `Ok(false)` and keeps its stand-in: its first
+    /// address arrives through `set_account_email_if_absent`. An address
+    /// another account holds is a database error, as it is from
+    /// `save_account`, and changes nothing. The caller normalises.
+    async fn set_account_email(
+        &self,
+        id: &str,
+        email: &str,
+        email_normalised: &str,
+    ) -> Result<bool>;
+
+    /// Store a new pending TOTP secret
+    ///
+    /// Refused while TOTP is enabled, so a request that read the account
+    /// before it was enabled cannot put it back to pending. A pending
+    /// secret is replaced.
+    async fn begin_totp_setup(&self, id: &str, secret: &str) -> Result<bool>;
+
+    /// Turn the pending TOTP secret into the enabled one
+    ///
+    /// Applies only while TOTP is pending with this secret, the one the
+    /// caller checked the code against.
+    async fn enable_totp(&self, id: &str, secret: &str) -> Result<bool>;
+
+    /// Remove TOTP, pending or enabled, and nothing else
+    ///
+    /// `Ok(true)` for any account that exists, whatever its TOTP state.
+    async fn disable_totp(&self, id: &str) -> Result<bool>;
+
+    /// Overwrite the recovery codes, and nothing else
+    ///
+    /// `Ok(true)` for any account that exists.
+    async fn set_recovery_codes(&self, id: &str, codes: &[String]) -> Result<bool>;
+
+    /// Overwrite `disabled`, and nothing else
+    ///
+    /// Disabling applies to any account that exists. Enabling is refused
+    /// while the deletion is `Scheduled` or `Deleted`: such an account
+    /// stays disabled until it is purged.
+    async fn set_account_disabled(&self, id: &str, disabled: bool) -> Result<bool>;
+
+    /// Store the linked Google account id, and nothing else
+    ///
+    /// An id already stored is replaced. Returns the account as stored
+    /// after the write, or `UnknownUser` if there is none. A deleted account
+    /// counts as none: it has no way to sign in, and is given none.
+    async fn link_account_google(&self, id: &str, google_id: &str) -> Result<Account>;
+
+    /// Store the linked Apple user id, and nothing else
+    ///
+    /// As `link_account_google`.
+    async fn link_account_apple(&self, id: &str, apple_id: &str) -> Result<Account>;
 }
 
 #[cfg(test)]
 mod tests {
-    use super::AbstractAccounts;
-    use crate::{Account, DeletionInfo, EmailVerification, Lockout, PasswordReset};
+    use crate::{Account, DeletionInfo, EmailVerification, Lockout, PasswordReset, Totp};
     use iso8601_timestamp::{Duration, Timestamp};
     use revolt_result::ErrorType;
 
@@ -2176,6 +2312,1325 @@ mod tests {
                 .unwrap());
             assert!(!db.delete_guest_account(&other.id).await.unwrap());
             assert!(db.fetch_account(&other.id).await.is_ok());
+        });
+    }
+
+    /// MongoDB only: the stored document, for checks on its exact shape
+    #[cfg(feature = "mongodb")]
+    async fn raw_account(mongo: &crate::MongoDb, id: &str) -> bson::Document {
+        mongo
+            .col::<bson::Document>("accounts")
+            .find_one(bson::doc! { "_id": id })
+            .await
+            .unwrap()
+            .expect("account exists")
+    }
+
+    fn reset(token: &str, expiry: Timestamp) -> Option<PasswordReset> {
+        Some(PasswordReset {
+            token: token.to_string(),
+            expiry,
+        })
+    }
+
+    fn verification_pending(token: &str) -> EmailVerification {
+        EmailVerification::Pending {
+            token: token.to_string(),
+            expiry: far_future(),
+        }
+    }
+
+    fn verification_moving(token: &str, new_email: &str) -> EmailVerification {
+        EmailVerification::Moving {
+            new_email: new_email.to_string(),
+            token: token.to_string(),
+            expiry: far_future(),
+        }
+    }
+
+    fn totp_pending(secret: &str) -> Totp {
+        Totp::Pending {
+            secret: secret.to_string(),
+        }
+    }
+
+    fn totp_enabled(secret: &str) -> Totp {
+        Totp::Enabled {
+            secret: secret.to_string(),
+        }
+    }
+
+    async fn stored_totp(db: &crate::Database, id: &str) -> Totp {
+        db.fetch_account(id).await.unwrap().mfa.totp_token
+    }
+
+    /// Fails if: a password write applies when the stored hash is not the
+    /// one the caller checked, so a request holding an older copy puts its
+    /// hash over a newer one; or the write changes any other field.
+    #[tokio::test]
+    async fn password_replace_needs_the_stored_hash() {
+        database_test!(|db| async move {
+            let acct = account("01ACCOUNTPWREPLACE00000000");
+            db.save_account(&acct).await.unwrap();
+
+            assert!(db
+                .replace_account_password(&acct.id, "hash-original", "hash-second")
+                .await
+                .unwrap());
+
+            // A request that still holds the first hash
+            assert!(!db
+                .replace_account_password(&acct.id, "hash-original", "hash-stale")
+                .await
+                .unwrap());
+
+            let stored = db.fetch_account(&acct.id).await.unwrap();
+            assert_eq!(
+                stored,
+                Account {
+                    password: "hash-second".to_string(),
+                    ..acct.clone()
+                },
+                "the newer hash stays, and nothing else changes"
+            );
+
+            #[cfg(feature = "mongodb")]
+            {
+                if let crate::Database::MongoDb(mongo) = &db {
+                    let raw = raw_account(mongo, &acct.id).await;
+                    assert_eq!(
+                        raw.get("password"),
+                        Some(&bson::Bson::String("hash-second".to_string()))
+                    );
+                    assert_eq!(
+                        raw.get("password_absent"),
+                        Some(&bson::Bson::Boolean(false))
+                    );
+                }
+            }
+
+            // An account with no usable password is not replaced here, even
+            // with the hash that is stored
+            let absent = Account {
+                password_absent: true,
+                ..account("01ACCOUNTPWREPLACEABSENT0")
+            };
+            db.save_account(&absent).await.unwrap();
+            assert!(!db
+                .replace_account_password(&absent.id, "hash-original", "hash-new")
+                .await
+                .unwrap());
+            assert_eq!(db.fetch_account(&absent.id).await.unwrap(), absent);
+        });
+    }
+
+    /// Fails if: the first-password write applies to an account that has a
+    /// password, applies a second time, or leaves the flag set.
+    #[tokio::test]
+    async fn first_password_applies_only_without_one() {
+        database_test!(|db| async move {
+            let absent = Account {
+                password_absent: true,
+                ..account("01ACCOUNTPWFIRST0000000000")
+            };
+            db.save_account(&absent).await.unwrap();
+
+            assert!(db
+                .set_first_account_password(&absent.id, "hash-first")
+                .await
+                .unwrap());
+            let stored = db.fetch_account(&absent.id).await.unwrap();
+            assert_eq!(
+                stored,
+                Account {
+                    password: "hash-first".to_string(),
+                    password_absent: false,
+                    ..absent.clone()
+                },
+                "only the password and its flag change"
+            );
+
+            // The account has a password now, so the write is spent
+            assert!(!db
+                .set_first_account_password(&absent.id, "hash-again")
+                .await
+                .unwrap());
+            assert_eq!(db.fetch_account(&absent.id).await.unwrap(), stored);
+
+            // The control: an account that was created with a password
+            let with_password = account("01ACCOUNTPWFIRSTHASONE0000");
+            db.save_account(&with_password).await.unwrap();
+            assert!(!db
+                .set_first_account_password(&with_password.id, "hash-first")
+                .await
+                .unwrap());
+            assert_eq!(
+                db.fetch_account(&with_password.id).await.unwrap(),
+                with_password
+            );
+        });
+    }
+
+    /// Fails if: a reset token works twice, a wrong token works, or the
+    /// write leaves the reset or the no-password flag in place.
+    #[tokio::test]
+    async fn password_reset_token_is_spent_once() {
+        database_test!(|db| async move {
+            let now = Timestamp::now_utc();
+            let acct = Account {
+                password_absent: true,
+                password_reset: reset("reset-token", far_future()),
+                ..account("01ACCOUNTPWRESET0000000000")
+            };
+            db.save_account(&acct).await.unwrap();
+
+            // A wrong token changes nothing while the right one is live
+            assert!(!db
+                .complete_password_reset(&acct.id, "other-token", "hash-wrong", now)
+                .await
+                .unwrap());
+            assert_eq!(db.fetch_account(&acct.id).await.unwrap(), acct);
+
+            assert!(db
+                .complete_password_reset(&acct.id, "reset-token", "hash-reset", now)
+                .await
+                .unwrap());
+            let stored = db.fetch_account(&acct.id).await.unwrap();
+            assert_eq!(
+                stored,
+                Account {
+                    password: "hash-reset".to_string(),
+                    password_absent: false,
+                    password_reset: None,
+                    ..acct.clone()
+                },
+                "the password is set and the reset is gone"
+            );
+
+            // MongoDB: the cleared reset is a null, as `set_password_reset`
+            // stores `None`
+            #[cfg(feature = "mongodb")]
+            {
+                if let crate::Database::MongoDb(mongo) = &db {
+                    let raw = raw_account(mongo, &acct.id).await;
+                    assert_eq!(raw.get("password_reset"), Some(&bson::Bson::Null));
+                }
+            }
+
+            // The token is spent
+            assert!(!db
+                .complete_password_reset(&acct.id, "reset-token", "hash-second", now)
+                .await
+                .unwrap());
+            assert_eq!(db.fetch_account(&acct.id).await.unwrap(), stored);
+        });
+    }
+
+    /// Fails if: a reset token works after its expiry. The reference
+    /// driver's lookup by token does not look at the expiry; this write
+    /// does, on both drivers.
+    #[tokio::test]
+    async fn password_reset_token_is_refused_after_its_expiry() {
+        database_test!(|db| async move {
+            let acct = Account {
+                password_reset: reset("reset-token", far_future()),
+                ..account("01ACCOUNTPWRESETEXPIRED000")
+            };
+            db.save_account(&acct).await.unwrap();
+
+            // One second late
+            let late = far_future() + Duration::seconds(1);
+            assert!(!db
+                .complete_password_reset(&acct.id, "reset-token", "hash-late", late)
+                .await
+                .unwrap());
+            assert_eq!(db.fetch_account(&acct.id).await.unwrap(), acct);
+
+            // The control: the same token at the expiry itself is in time
+            assert!(db
+                .complete_password_reset(&acct.id, "reset-token", "hash-reset", far_future())
+                .await
+                .unwrap());
+            assert_eq!(
+                db.fetch_account(&acct.id).await.unwrap().password,
+                "hash-reset"
+            );
+        });
+    }
+
+    /// Fails if: requests in flight together with one reset token can both
+    /// apply.
+    #[tokio::test]
+    async fn password_reset_race_spends_the_token_once() {
+        database_test!(|db| async move {
+            let acct = Account {
+                password_reset: reset("race-token", far_future()),
+                ..account("01ACCOUNTPWRESETRACE000000")
+            };
+            db.save_account(&acct).await.unwrap();
+
+            // All five are in flight at once on one task
+            let now = Timestamp::now_utc();
+            let attempts = (0..5)
+                .map(|_| db.complete_password_reset(&acct.id, "race-token", "hash-raced", now));
+            let results = futures::future::join_all(attempts).await;
+
+            let applied = results
+                .iter()
+                .filter(|result| matches!(result, Ok(true)))
+                .count();
+            assert_eq!(applied, 1, "a reset token may be spent once");
+            assert!(results.iter().all(|result| result.is_ok()));
+
+            let stored = db.fetch_account(&acct.id).await.unwrap();
+            assert_eq!(stored.password, "hash-raced");
+            assert_eq!(stored.password_reset, None);
+        });
+    }
+
+    /// Fails if: a pending verification is not marked verified, the write
+    /// applies to an account with nothing pending, or it changes any other
+    /// field.
+    #[tokio::test]
+    async fn pending_verification_is_marked_verified_once() {
+        database_test!(|db| async move {
+            let acct = Account {
+                verification: verification_pending("verify-token"),
+                ..account("01ACCOUNTVERIFYPENDING0000")
+            };
+            db.save_account(&acct).await.unwrap();
+
+            assert!(db.verify_account_email_if_pending(&acct.id).await.unwrap());
+            let stored = db.fetch_account(&acct.id).await.unwrap();
+            assert_eq!(
+                stored,
+                Account {
+                    verification: EmailVerification::Verified,
+                    ..acct.clone()
+                },
+                "only the verification changes"
+            );
+
+            // Nothing is pending any more
+            assert!(!db.verify_account_email_if_pending(&acct.id).await.unwrap());
+            assert_eq!(db.fetch_account(&acct.id).await.unwrap(), stored);
+
+            // A move in progress keeps its token
+            let moving = Account {
+                verification: verification_moving("move-token", "new@example.test"),
+                ..account("01ACCOUNTVERIFYPENDINGMOVE")
+            };
+            db.save_account(&moving).await.unwrap();
+            assert!(!db
+                .verify_account_email_if_pending(&moving.id)
+                .await
+                .unwrap());
+            assert_eq!(db.fetch_account(&moving.id).await.unwrap(), moving);
+        });
+    }
+
+    /// Fails if: a verification is confirmed with a token that is not the
+    /// stored one, a token works twice, or the write changes any other
+    /// field.
+    #[tokio::test]
+    async fn email_verification_token_is_spent_once() {
+        database_test!(|db| async move {
+            let acct = Account {
+                verification: verification_pending("verify-token"),
+                ..account("01ACCOUNTVERIFYTOKEN000000")
+            };
+            db.save_account(&acct).await.unwrap();
+
+            assert!(!db
+                .confirm_email_verification(&acct.id, "other-token")
+                .await
+                .unwrap());
+
+            // A pending verification is not a move, whatever the token
+            assert!(!db
+                .confirm_email_move(
+                    &acct.id,
+                    "verify-token",
+                    "new@example.test",
+                    "new@example.test",
+                )
+                .await
+                .unwrap());
+            assert_eq!(db.fetch_account(&acct.id).await.unwrap(), acct);
+
+            assert!(db
+                .confirm_email_verification(&acct.id, "verify-token")
+                .await
+                .unwrap());
+            let stored = db.fetch_account(&acct.id).await.unwrap();
+            assert_eq!(
+                stored,
+                Account {
+                    verification: EmailVerification::Verified,
+                    ..acct.clone()
+                },
+                "only the verification changes"
+            );
+
+            // MongoDB: stored as a whole-document save stores `Verified`
+            #[cfg(feature = "mongodb")]
+            {
+                if let crate::Database::MongoDb(mongo) = &db {
+                    let raw = raw_account(mongo, &acct.id).await;
+                    assert_eq!(
+                        raw.get("verification"),
+                        Some(&bson::Bson::Document(bson::doc! { "status": "Verified" }))
+                    );
+                }
+            }
+
+            // The token is spent
+            assert!(!db
+                .confirm_email_verification(&acct.id, "verify-token")
+                .await
+                .unwrap());
+            assert_eq!(db.fetch_account(&acct.id).await.unwrap(), stored);
+        });
+    }
+
+    /// Fails if: a move is confirmed with a token that is not the stored
+    /// one, a token works twice, the new address is not stored in both
+    /// fields, an address another account holds is written, or an account
+    /// with no email is moved.
+    #[tokio::test]
+    async fn email_move_token_is_spent_once() {
+        database_test!(|db| async move {
+            // On MongoDB the unique indexes are what refuse a held address
+            db.migrate_database().await.expect("schema");
+
+            let acct = Account {
+                verification: verification_moving("move-token", "Mo.ved@example.test"),
+                ..account("01ACCOUNTMOVETOKEN00000000")
+            };
+            db.save_account(&acct).await.unwrap();
+
+            assert!(!db
+                .confirm_email_move(
+                    &acct.id,
+                    "other-token",
+                    "Mo.ved@example.test",
+                    "moved@example.test",
+                )
+                .await
+                .unwrap());
+
+            // A move is not a pending verification, whatever the token
+            assert!(!db
+                .confirm_email_verification(&acct.id, "move-token")
+                .await
+                .unwrap());
+            assert_eq!(db.fetch_account(&acct.id).await.unwrap(), acct);
+
+            assert!(db
+                .confirm_email_move(
+                    &acct.id,
+                    "move-token",
+                    "Mo.ved@example.test",
+                    "moved@example.test",
+                )
+                .await
+                .unwrap());
+            let stored = db.fetch_account(&acct.id).await.unwrap();
+            assert_eq!(
+                stored,
+                Account {
+                    email: "Mo.ved@example.test".to_string(),
+                    email_normalised: "moved@example.test".to_string(),
+                    verification: EmailVerification::Verified,
+                    ..acct.clone()
+                },
+                "the address and the verification change, and nothing else"
+            );
+
+            // The token is spent
+            assert!(!db
+                .confirm_email_move(
+                    &acct.id,
+                    "move-token",
+                    "again@example.test",
+                    "again@example.test",
+                )
+                .await
+                .unwrap());
+            assert_eq!(db.fetch_account(&acct.id).await.unwrap(), stored);
+
+            // An address another account holds, in either field or in
+            // another letter case: refused, and the move stays open
+            let mover = Account {
+                verification: verification_moving("held-token", "Mo.ved@example.test"),
+                ..account("01ACCOUNTMOVETOKENHELD0000")
+            };
+            db.save_account(&mover).await.unwrap();
+            for (email, email_normalised) in [
+                ("Mo.ved@example.test", "other@example.test"),
+                ("mo.VED@example.test", "other@example.test"),
+                ("alias@example.test", "MOVED@example.test"),
+            ] {
+                assert!(
+                    !db.confirm_email_move(&mover.id, "held-token", email, email_normalised)
+                        .await
+                        .unwrap(),
+                    "{email} / {email_normalised}"
+                );
+                assert_eq!(
+                    db.fetch_account(&mover.id).await.unwrap(),
+                    mover,
+                    "{email} / {email_normalised}: a refusal changes nothing"
+                );
+            }
+            assert_eq!(db.fetch_account(&acct.id).await.unwrap(), stored);
+
+            // The control: the same token moves to an address nobody holds
+            assert!(db
+                .confirm_email_move(
+                    &mover.id,
+                    "held-token",
+                    "free@example.test",
+                    "free@example.test",
+                )
+                .await
+                .unwrap());
+
+            // An account with no email never moves one
+            let absent = Account {
+                verification: verification_moving("absent-token", "new@example.test"),
+                ..no_email_account("01ACCOUNTMOVETOKENNOEMAIL0")
+            };
+            db.save_account(&absent).await.unwrap();
+            assert!(!db
+                .confirm_email_move(
+                    &absent.id,
+                    "absent-token",
+                    "new@example.test",
+                    "new@example.test",
+                )
+                .await
+                .unwrap());
+            assert_eq!(db.fetch_account(&absent.id).await.unwrap(), absent);
+        });
+    }
+
+    /// Fails if: the email write gives an account with no email an address
+    /// in place of its stand-in, stores an address another account holds,
+    /// reports a held address as anything but an error, or changes any
+    /// other field.
+    #[tokio::test]
+    async fn email_write_needs_an_account_that_has_an_email() {
+        database_test!(|db| async move {
+            // On MongoDB the unique indexes are what refuse a held address
+            db.migrate_database().await.expect("schema");
+
+            let acct = account("01ACCOUNTSETEMAIL000000000");
+            db.save_account(&acct).await.unwrap();
+
+            assert!(db
+                .set_account_email(&acct.id, "Ne.w@example.test", "new@example.test")
+                .await
+                .unwrap());
+            assert_eq!(
+                db.fetch_account(&acct.id).await.unwrap(),
+                Account {
+                    email: "Ne.w@example.test".to_string(),
+                    email_normalised: "new@example.test".to_string(),
+                    ..acct.clone()
+                },
+                "only the two email fields change"
+            );
+
+            // Its own address in another letter case is not a clash
+            assert!(db
+                .set_account_email(&acct.id, "NE.W@example.test", "new@example.test")
+                .await
+                .unwrap());
+            let stored = db.fetch_account(&acct.id).await.unwrap();
+            assert_eq!(stored.email, "NE.W@example.test");
+
+            // An account with no email keeps its stand-in and its flag
+            let absent = no_email_account("01ACCOUNTSETEMAILNOEMAIL00");
+            db.save_account(&absent).await.unwrap();
+            assert!(!db
+                .set_account_email(&absent.id, "typed@example.test", "typed@example.test")
+                .await
+                .unwrap());
+            assert_eq!(db.fetch_account(&absent.id).await.unwrap(), absent);
+
+            // An address another account holds is an error, not `false`:
+            // `false` is the answer for a row that cannot be written
+            let mover = account("01ACCOUNTSETEMAILMOVER0000");
+            db.save_account(&mover).await.unwrap();
+            for (email, email_normalised) in [
+                ("ne.w@example.test", "other@example.test"),
+                ("alias@example.test", "NEW@example.test"),
+            ] {
+                let error = db
+                    .set_account_email(&mover.id, email, email_normalised)
+                    .await
+                    .expect_err("a held address must be refused");
+                assert!(
+                    matches!(error.error_type, ErrorType::DatabaseError { .. }),
+                    "{email} / {email_normalised}: {:?}",
+                    error.error_type
+                );
+                assert_eq!(
+                    db.fetch_account(&mover.id).await.unwrap(),
+                    mover,
+                    "{email} / {email_normalised}: a refusal changes nothing"
+                );
+            }
+            assert_eq!(db.fetch_account(&acct.id).await.unwrap(), stored);
+        });
+    }
+
+    /// Fails if: a TOTP setup can begin while TOTP is enabled (a request
+    /// that read the account earlier turns it back to pending), TOTP is
+    /// enabled from anything but the pending state with the same secret, a
+    /// removal leaves it behind, or any of these changes another field.
+    #[tokio::test]
+    async fn totp_setup_follows_the_stored_state() {
+        database_test!(|db| async move {
+            let mut acct = account("01ACCOUNTTOTPSETUP00000000");
+            acct.mfa.recovery_codes = vec!["aaaa".to_string()];
+            db.save_account(&acct).await.unwrap();
+
+            // Nothing is pending yet, so there is nothing to enable
+            assert!(!db.enable_totp(&acct.id, "secret-one").await.unwrap());
+            assert_eq!(db.fetch_account(&acct.id).await.unwrap(), acct);
+
+            assert!(db.begin_totp_setup(&acct.id, "secret-one").await.unwrap());
+            assert_eq!(
+                stored_totp(&db, &acct.id).await,
+                totp_pending("secret-one")
+            );
+
+            // A setup started again replaces the pending secret
+            assert!(db.begin_totp_setup(&acct.id, "secret-two").await.unwrap());
+            assert_eq!(
+                stored_totp(&db, &acct.id).await,
+                totp_pending("secret-two")
+            );
+
+            // The first secret is no longer the pending one
+            assert!(!db.enable_totp(&acct.id, "secret-one").await.unwrap());
+            assert_eq!(
+                stored_totp(&db, &acct.id).await,
+                totp_pending("secret-two")
+            );
+
+            assert!(db.enable_totp(&acct.id, "secret-two").await.unwrap());
+            let mut enabled = acct.clone();
+            enabled.mfa.totp_token = totp_enabled("secret-two");
+            assert_eq!(
+                db.fetch_account(&acct.id).await.unwrap(),
+                enabled,
+                "only the TOTP state changes"
+            );
+
+            // MongoDB: stored as a whole-document save stores it
+            #[cfg(feature = "mongodb")]
+            {
+                if let crate::Database::MongoDb(mongo) = &db {
+                    let raw = raw_account(mongo, &acct.id).await;
+                    let mfa = raw.get_document("mfa").expect("mfa is a document");
+                    assert_eq!(
+                        mfa.get("totp_token"),
+                        Some(&bson::Bson::Document(bson::doc! {
+                            "status": "Enabled",
+                            "secret": "secret-two"
+                        }))
+                    );
+                }
+            }
+
+            // Enabled is not pending: the same call does not apply again
+            assert!(!db.enable_totp(&acct.id, "secret-two").await.unwrap());
+
+            // A setup begun by a request that read the account before TOTP
+            // was enabled must not turn it back to pending
+            assert!(!db.begin_totp_setup(&acct.id, "secret-three").await.unwrap());
+            assert_eq!(db.fetch_account(&acct.id).await.unwrap(), enabled);
+
+            assert!(db.disable_totp(&acct.id).await.unwrap());
+            assert_eq!(
+                db.fetch_account(&acct.id).await.unwrap(),
+                acct,
+                "TOTP is gone, and the recovery codes stay"
+            );
+
+            // MongoDB: a disabled TOTP is no key at all
+            #[cfg(feature = "mongodb")]
+            {
+                if let crate::Database::MongoDb(mongo) = &db {
+                    let raw = raw_account(mongo, &acct.id).await;
+                    let mfa = raw.get_document("mfa").expect("mfa is a document");
+                    assert!(
+                        mfa.get("totp_token").is_none(),
+                        "totp_token key must be absent"
+                    );
+                }
+            }
+
+            // Removing it again is fine, and a new setup can begin
+            assert!(db.disable_totp(&acct.id).await.unwrap());
+            assert!(db.begin_totp_setup(&acct.id, "secret-four").await.unwrap());
+            assert_eq!(
+                stored_totp(&db, &acct.id).await,
+                totp_pending("secret-four")
+            );
+
+            // A pending setup can be removed as well
+            assert!(db.disable_totp(&acct.id).await.unwrap());
+            assert_eq!(db.fetch_account(&acct.id).await.unwrap(), acct);
+        });
+    }
+
+    /// Fails if: the recovery code write changes the TOTP state or any
+    /// other field, or an empty list is stored as anything but no codes.
+    #[tokio::test]
+    async fn recovery_codes_are_overwritten_alone() {
+        database_test!(|db| async move {
+            let mut acct = account("01ACCOUNTRECOVERYSET000000");
+            acct.mfa.totp_token = totp_enabled("secret-one");
+            acct.mfa.recovery_codes = vec!["aaaa".to_string()];
+            db.save_account(&acct).await.unwrap();
+
+            let codes = vec!["bbbb".to_string(), "cccc".to_string()];
+            assert!(db.set_recovery_codes(&acct.id, &codes).await.unwrap());
+            let mut expected = acct.clone();
+            expected.mfa.recovery_codes = codes.clone();
+            assert_eq!(db.fetch_account(&acct.id).await.unwrap(), expected);
+
+            assert!(db.set_recovery_codes(&acct.id, &[]).await.unwrap());
+            expected.mfa.recovery_codes = vec![];
+            assert_eq!(db.fetch_account(&acct.id).await.unwrap(), expected);
+
+            // MongoDB: an empty list is no key at all, as a whole-document
+            // save stores it
+            #[cfg(feature = "mongodb")]
+            {
+                if let crate::Database::MongoDb(mongo) = &db {
+                    let raw = raw_account(mongo, &acct.id).await;
+                    let mfa = raw.get_document("mfa").expect("mfa is a document");
+                    assert!(
+                        mfa.get("recovery_codes").is_none(),
+                        "recovery_codes key must be absent"
+                    );
+                    assert!(mfa.get("totp_token").is_some(), "the TOTP state stays");
+                }
+            }
+        });
+    }
+
+    /// Fails if: an account whose deletion is confirmed or done can be
+    /// enabled again; enabling stops applying to an account with no
+    /// deletion or one still waiting for its confirmation; disabling is
+    /// refused in any state; or either write changes another field.
+    #[tokio::test]
+    async fn enabling_is_refused_once_deletion_is_confirmed() {
+        database_test!(|db| async move {
+            for (row, (deletion, may_enable)) in [
+                (None, true),
+                (waiting("enable-token", far_future()), true),
+                (
+                    Some(DeletionInfo::Scheduled {
+                        after: far_future(),
+                    }),
+                    false,
+                ),
+                (Some(DeletionInfo::Deleted), false),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let acct = Account {
+                    disabled: true,
+                    ..account(&format!("01ACCOUNTENABLE0000000000{row}"))
+                };
+                db.save_account(&acct).await.unwrap();
+                db.set_account_deletion(&acct.id, deletion.clone())
+                    .await
+                    .unwrap();
+
+                // The control: disabled, in this deletion state
+                let disabled = Account {
+                    deletion: deletion.clone(),
+                    ..acct.clone()
+                };
+                assert_eq!(
+                    db.fetch_account(&acct.id).await.unwrap(),
+                    disabled,
+                    "row {row}"
+                );
+
+                assert_eq!(
+                    db.set_account_disabled(&acct.id, false).await.unwrap(),
+                    may_enable,
+                    "row {row}"
+                );
+                assert_eq!(
+                    db.fetch_account(&acct.id).await.unwrap(),
+                    Account {
+                        disabled: !may_enable,
+                        ..disabled.clone()
+                    },
+                    "row {row}: only `disabled` may change"
+                );
+
+                // Disabling applies in every state, and to an account that
+                // is disabled already
+                assert!(
+                    db.set_account_disabled(&acct.id, true).await.unwrap(),
+                    "row {row}"
+                );
+                assert!(
+                    db.set_account_disabled(&acct.id, true).await.unwrap(),
+                    "row {row}"
+                );
+                assert_eq!(
+                    db.fetch_account(&acct.id).await.unwrap(),
+                    disabled,
+                    "row {row}"
+                );
+            }
+        });
+    }
+
+    /// Fails if: an insert overwrites a row that exists, stores a lockout
+    /// or a deletion, or stores anything but what the account holds.
+    #[tokio::test]
+    async fn insert_stores_a_new_account_and_refuses_an_id_that_exists() {
+        database_test!(|db| async move {
+            let mut acct = account("01ACCOUNTINSERTNEW00000000");
+            acct.google_id = Some("google-sub-insert".to_string());
+            acct.mfa.recovery_codes = vec!["aaaa".to_string()];
+            acct.password_reset = reset("reset-token", far_future());
+            acct.lockout = Some(Lockout {
+                attempts: 4,
+                expiry: Some(far_future()),
+            });
+            acct.deletion = waiting("insert-token", far_future());
+            db.insert_account(&acct).await.unwrap();
+
+            let stored = db.fetch_account(&acct.id).await.unwrap();
+            assert_eq!(
+                stored,
+                Account {
+                    lockout: None,
+                    deletion: None,
+                    ..acct.clone()
+                },
+                "everything but the lockout and the deletion is stored"
+            );
+
+            // The same id again, with other contents
+            let second = Account {
+                email: "second@example.test".to_string(),
+                email_normalised: "second@example.test".to_string(),
+                password: "hash-second".to_string(),
+                ..account(&acct.id)
+            };
+            let error = db
+                .insert_account(&second)
+                .await
+                .expect_err("an id that exists must be refused");
+            assert!(
+                matches!(error.error_type, ErrorType::DatabaseError { .. }),
+                "expected DatabaseError, got {:?}",
+                error.error_type
+            );
+            assert_eq!(
+                db.fetch_account(&acct.id).await.unwrap(),
+                stored,
+                "the stored row is untouched"
+            );
+
+            // An account with no email is stored with its stand-in and flag
+            let absent = no_email_account("01ACCOUNTINSERTNOEMAIL0000");
+            db.insert_account(&absent).await.unwrap();
+            assert_eq!(db.fetch_account(&absent.id).await.unwrap(), absent);
+        });
+    }
+
+    /// Fails if: an insert stores a second account under an address another
+    /// account holds, in either field or in another letter case.
+    #[tokio::test]
+    async fn insert_refuses_an_address_another_account_holds() {
+        database_test!(|db| async move {
+            // On MongoDB the unique indexes are what refuse
+            db.migrate_database().await.expect("schema");
+
+            let holder = Account {
+                email: "Ta.ken@example.test".to_string(),
+                email_normalised: "taken@example.test".to_string(),
+                ..account("01ACCOUNTINSERTDUPHOLDER00")
+            };
+            db.insert_account(&holder).await.unwrap();
+
+            for (row, (email, email_normalised)) in [
+                ("taken+alias@example.test", "taken@example.test"),
+                ("ta.KEN@example.test", "other@example.test"),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let id = format!("01ACCOUNTINSERTDUPSECOND0{row}");
+                let second = Account {
+                    email: email.to_string(),
+                    email_normalised: email_normalised.to_string(),
+                    ..account(&id)
+                };
+
+                let error = db
+                    .insert_account(&second)
+                    .await
+                    .expect_err("a second account under one address");
+                assert!(
+                    matches!(error.error_type, ErrorType::DatabaseError { .. }),
+                    "{email} / {email_normalised}: {:?}",
+                    error.error_type
+                );
+                assert!(
+                    db.fetch_account(&id).await.is_err(),
+                    "{email} / {email_normalised}: the refused account is stored"
+                );
+            }
+
+            assert_eq!(db.fetch_account(&holder.id).await.unwrap(), holder);
+        });
+    }
+
+    /// MongoDB only: an insert stores the document a first `save_account`
+    /// stores for the same account, key for key, for an account with an
+    /// email and for one without. The reference driver has no raw document
+    /// to compare.
+    #[cfg(feature = "mongodb")]
+    #[tokio::test]
+    async fn insert_stores_the_document_a_first_save_stores() {
+        database_test!(|db| async move {
+            let crate::Database::MongoDb(mongo) = &db else {
+                return;
+            };
+            let accounts = mongo.col::<bson::Document>("accounts");
+
+            let mut full = account("01ACCOUNTINSERTSHAPE000000");
+            full.apple_id = Some("apple-sub-shape".to_string());
+            full.verification = verification_pending("verify-token");
+            full.password_reset = reset("reset-token", far_future());
+            full.mfa.totp_token = totp_enabled("secret-one");
+            full.mfa.recovery_codes = vec!["aaaa".to_string()];
+            full.lockout = Some(Lockout {
+                attempts: 4,
+                expiry: Some(far_future()),
+            });
+            full.deletion = waiting("shape-token", far_future());
+
+            let plain = account("01ACCOUNTINSERTSHAPEPLAIN0");
+            let guest = no_email_account("01ACCOUNTINSERTSHAPEGUEST0");
+
+            for acct in [&full, &plain, &guest] {
+                db.save_account(acct).await.unwrap();
+                let saved = raw_account(mongo, &acct.id).await;
+                accounts
+                    .delete_one(bson::doc! { "_id": &acct.id })
+                    .await
+                    .unwrap();
+                assert!(
+                    db.fetch_account(&acct.id).await.is_err(),
+                    "{}: the control: the saved row is gone",
+                    acct.id
+                );
+
+                db.insert_account(acct).await.unwrap();
+                let inserted = raw_account(mongo, &acct.id).await;
+                assert_eq!(inserted, saved, "{}", acct.id);
+                assert!(
+                    inserted.get("lockout").is_none(),
+                    "{}: lockout key must be absent",
+                    acct.id
+                );
+                assert!(
+                    inserted.get("deletion").is_none(),
+                    "{}: deletion key must be absent",
+                    acct.id
+                );
+            }
+        });
+    }
+
+    /// Fails if: a targeted write creates a row for an id that has none,
+    /// reports that it applied, or touches another account.
+    #[tokio::test]
+    async fn targeted_writes_never_create_a_row() {
+        database_test!(|db| async move {
+            let other = account("01ACCOUNTNOCREATEOTHER0000");
+            db.save_account(&other).await.unwrap();
+
+            let id = "01ACCOUNTMISSING0000000000";
+            let now = Timestamp::now_utc();
+            let codes = vec!["aaaa".to_string()];
+
+            assert!(!db
+                .replace_account_password(id, "hash-original", "hash-new")
+                .await
+                .unwrap());
+            assert!(!db
+                .set_first_account_password(id, "hash-new")
+                .await
+                .unwrap());
+            assert!(!db
+                .complete_password_reset(id, "reset-token", "hash-new", now)
+                .await
+                .unwrap());
+            assert!(!db.verify_account_email_if_pending(id).await.unwrap());
+            assert!(!db
+                .confirm_email_verification(id, "verify-token")
+                .await
+                .unwrap());
+            assert!(!db
+                .confirm_email_move(id, "move-token", "new@example.test", "new@example.test")
+                .await
+                .unwrap());
+            assert!(!db
+                .set_account_email(id, "new@example.test", "new@example.test")
+                .await
+                .unwrap());
+            assert!(!db.begin_totp_setup(id, "secret-one").await.unwrap());
+            assert!(!db.enable_totp(id, "secret-one").await.unwrap());
+            assert!(!db.disable_totp(id).await.unwrap());
+            assert!(!db.set_recovery_codes(id, &codes).await.unwrap());
+            assert!(!db.set_recovery_codes(id, &[]).await.unwrap());
+            assert!(!db.set_account_disabled(id, true).await.unwrap());
+            assert!(!db.set_account_disabled(id, false).await.unwrap());
+
+            // The two that return the account fail as `fetch_account` does
+            for result in [
+                db.link_account_google(id, "google-sub-missing").await,
+                db.link_account_apple(id, "apple-sub-missing").await,
+            ] {
+                let error = result.expect_err("a missing account must fail");
+                assert!(
+                    matches!(error.error_type, ErrorType::UnknownUser),
+                    "expected UnknownUser, got {:?}",
+                    error.error_type
+                );
+            }
+
+            let missing = db
+                .fetch_account(id)
+                .await
+                .expect_err("no row may have been created");
+            assert!(
+                matches!(missing.error_type, ErrorType::UnknownUser),
+                "expected UnknownUser, got {:?}",
+                missing.error_type
+            );
+            assert!(db
+                .fetch_account_by_google_id("google-sub-missing")
+                .await
+                .unwrap()
+                .is_none());
+            assert!(db
+                .fetch_account_by_apple_id("apple-sub-missing")
+                .await
+                .unwrap()
+                .is_none());
+            assert_eq!(db.fetch_account(&other.id).await.unwrap(), other);
+
+            // MongoDB: the one account saved above is the only document
+            #[cfg(feature = "mongodb")]
+            {
+                if let crate::Database::MongoDb(mongo) = &db {
+                    let count = mongo
+                        .col::<bson::Document>("accounts")
+                        .count_documents(bson::doc! {})
+                        .await
+                        .unwrap();
+                    assert_eq!(count, 1, "no document may have been created");
+                }
+            }
+        });
+    }
+
+    /// Fails if: a deleted account can be linked again. The control: an
+    /// account whose deletion is only requested or scheduled still can.
+    #[tokio::test]
+    async fn oauth_link_refuses_a_deleted_account() {
+        database_test!(|db| async move {
+            for (id, deletion, linked) in [
+                (
+                    "01ACCOUNTOAUTHLINKDELETED0",
+                    DeletionInfo::Deleted,
+                    false,
+                ),
+                (
+                    "01ACCOUNTOAUTHLINKSCHEDULE",
+                    DeletionInfo::Scheduled {
+                        after: far_future(),
+                    },
+                    true,
+                ),
+            ] {
+                let acct = account(id);
+                db.save_account(&acct).await.unwrap();
+                db.set_account_deletion(id, Some(deletion)).await.unwrap();
+
+                let google_id = format!("google-{id}");
+                let apple_id = format!("apple-{id}");
+                for result in [
+                    db.link_account_google(id, &google_id).await,
+                    db.link_account_apple(id, &apple_id).await,
+                ] {
+                    match result {
+                        Ok(_) => assert!(linked, "{id}: must not be linked"),
+                        Err(error) => {
+                            assert!(!linked, "{id}: must be linked");
+                            assert!(
+                                matches!(error.error_type, ErrorType::UnknownUser),
+                                "expected UnknownUser, got {:?}",
+                                error.error_type
+                            );
+                        }
+                    }
+                }
+
+                let stored = db.fetch_account(id).await.unwrap();
+                assert_eq!(stored.google_id, linked.then_some(google_id), "{id}");
+                assert_eq!(stored.apple_id, linked.then_some(apple_id), "{id}");
+            }
+        });
+    }
+
+    /// Fails if: a link write does not return the row as it is stored
+    /// after the write, or changes any other field.
+    #[tokio::test]
+    async fn oauth_link_returns_the_stored_account() {
+        database_test!(|db| async move {
+            let mut acct = account("01ACCOUNTOAUTHLINK00000000");
+            acct.mfa.recovery_codes = vec!["aaaa".to_string()];
+            acct.password_reset = reset("reset-token", far_future());
+            db.save_account(&acct).await.unwrap();
+
+            // A field no save writes, so the returned row can only have it
+            // from storage
+            let lockout = db.bump_lockout_count(&acct.id).await.unwrap().lockout;
+            assert!(lockout.is_some());
+
+            let linked = db
+                .link_account_google(&acct.id, "google-sub-link")
+                .await
+                .unwrap();
+            let with_google = Account {
+                google_id: Some("google-sub-link".to_string()),
+                lockout: lockout.clone(),
+                ..acct.clone()
+            };
+            assert_eq!(linked, with_google);
+            assert_eq!(db.fetch_account(&acct.id).await.unwrap(), with_google);
+
+            let linked = db
+                .link_account_apple(&acct.id, "apple-sub-link")
+                .await
+                .unwrap();
+            let with_both = Account {
+                apple_id: Some("apple-sub-link".to_string()),
+                ..with_google.clone()
+            };
+            assert_eq!(linked, with_both);
+            assert_eq!(db.fetch_account(&acct.id).await.unwrap(), with_both);
+
+            // Both lookups find the account
+            assert_eq!(
+                db.fetch_account_by_google_id("google-sub-link")
+                    .await
+                    .unwrap()
+                    .map(|found| found.id),
+                Some(acct.id.clone())
+            );
+            assert_eq!(
+                db.fetch_account_by_apple_id("apple-sub-link")
+                    .await
+                    .unwrap()
+                    .map(|found| found.id),
+                Some(acct.id.clone())
+            );
+
+            // An id that is stored already is replaced
+            let relinked = db
+                .link_account_google(&acct.id, "google-sub-other")
+                .await
+                .unwrap();
+            assert_eq!(
+                relinked,
+                Account {
+                    google_id: Some("google-sub-other".to_string()),
+                    ..with_both.clone()
+                }
+            );
+            assert!(db
+                .fetch_account_by_google_id("google-sub-link")
+                .await
+                .unwrap()
+                .is_none());
+        });
+    }
+
+    /// MongoDB only: a row stored before the `disabled`, `password_absent`
+    /// and `email_absent` keys existed, with an empty `mfa` and a null
+    /// `deletion`, must still be matched by every write that filters on
+    /// them. The reference driver has no raw document to leave keys out of.
+    #[cfg(feature = "mongodb")]
+    #[tokio::test]
+    async fn legacy_row_without_the_flags_is_matched() {
+        database_test!(|db| async move {
+            let crate::Database::MongoDb(mongo) = &db else {
+                return;
+            };
+
+            let id = "01ACCOUNTLEGACYROW00000000";
+            mongo
+                .col::<bson::Document>("accounts")
+                .insert_one(bson::doc! {
+                    "_id": id,
+                    "email": "Le.gacy@example.test",
+                    "email_normalised": "legacy@example.test",
+                    "password": "hash-original",
+                    "verification": { "status": "Verified" },
+                    "password_reset": bson::Bson::Null,
+                    "deletion": bson::Bson::Null,
+                    "mfa": {}
+                })
+                .await
+                .unwrap();
+
+            // Prove the control: the keys are absent, and the row reads
+            // back with every flag off
+            let raw = raw_account(mongo, id).await;
+            for key in ["disabled", "password_absent", "email_absent"] {
+                assert!(raw.get(key).is_none(), "{key} key must be absent");
+            }
+            let loaded = db.fetch_account(id).await.unwrap();
+            assert!(!loaded.disabled && !loaded.password_absent && !loaded.email_absent);
+            assert_eq!(loaded.deletion, None);
+            assert_eq!(loaded.mfa.totp_token, Totp::Disabled);
+
+            assert!(db
+                .replace_account_password(id, "hash-original", "hash-new")
+                .await
+                .unwrap());
+            assert!(db.begin_totp_setup(id, "secret-one").await.unwrap());
+            assert!(db
+                .set_account_email(id, "Mo.ved@example.test", "moved@example.test")
+                .await
+                .unwrap());
+            assert!(db.set_account_disabled(id, false).await.unwrap());
+
+            let stored = db.fetch_account(id).await.unwrap();
+            assert_eq!(stored.password, "hash-new");
+            assert_eq!(stored.mfa.totp_token, totp_pending("secret-one"));
+            assert_eq!(stored.email, "Mo.ved@example.test");
+            assert_eq!(stored.email_normalised, "moved@example.test");
+            assert!(!stored.disabled);
+
+            // The move to a new address, confirmed with its token
+            db.set_email_verification(
+                id,
+                &verification_moving("move-token", "again@example.test"),
+            )
+            .await
+            .unwrap();
+            assert!(db
+                .confirm_email_move(
+                    id,
+                    "move-token",
+                    "again@example.test",
+                    "again@example.test"
+                )
+                .await
+                .unwrap());
+            let linked = db.link_account_google(id, "google-legacy").await.unwrap();
+            assert_eq!(linked.email, "again@example.test");
+            assert_eq!(linked.verification, EmailVerification::Verified);
+            assert_eq!(linked.google_id.as_deref(), Some("google-legacy"));
+        });
+    }
+
+    /// Fails if: a conditional write lands on an account other than the one
+    /// it names. The other account here meets every condition but the id,
+    /// and the named one meets none.
+    #[tokio::test]
+    async fn conditional_writes_touch_only_the_named_account() {
+        database_test!(|db| async move {
+            let named = account("01ACCOUNTNAMEDONE000000000");
+            db.save_account(&named).await.unwrap();
+            let named = db.fetch_account(&named.id).await.unwrap();
+
+            for (id, verification) in [
+                (
+                    "01ACCOUNTOTHERPENDING00000",
+                    verification_pending("verify-token"),
+                ),
+                (
+                    "01ACCOUNTOTHERMOVING000000",
+                    verification_moving("move-token", "next@example.test"),
+                ),
+            ] {
+                let mut other = Account {
+                    password_absent: true,
+                    password_reset: reset("reset-token", far_future()),
+                    verification,
+                    ..account(id)
+                };
+                other.mfa.totp_token = totp_pending("secret-other");
+                db.save_account(&other).await.unwrap();
+                let other = db.fetch_account(id).await.unwrap();
+                assert!(other.password_absent, "the control: no password yet");
+                assert_eq!(other.mfa.totp_token, totp_pending("secret-other"));
+
+                let now = Timestamp::now_utc();
+                for (write, applied) in [
+                    (
+                        "set_first_account_password",
+                        db.set_first_account_password(&named.id, "hash-new").await,
+                    ),
+                    (
+                        "complete_password_reset",
+                        db.complete_password_reset(&named.id, "reset-token", "hash-new", now)
+                            .await,
+                    ),
+                    (
+                        "verify_account_email_if_pending",
+                        db.verify_account_email_if_pending(&named.id).await,
+                    ),
+                    (
+                        "confirm_email_verification",
+                        db.confirm_email_verification(&named.id, "verify-token")
+                            .await,
+                    ),
+                    (
+                        "confirm_email_move",
+                        db.confirm_email_move(
+                            &named.id,
+                            "move-token",
+                            "next@example.test",
+                            "next@example.test",
+                        )
+                        .await,
+                    ),
+                    (
+                        "enable_totp",
+                        db.enable_totp(&named.id, "secret-other").await,
+                    ),
+                ] {
+                    assert!(!applied.unwrap(), "{write} must not apply");
+                }
+
+                assert_eq!(db.fetch_account(id).await.unwrap(), other);
+                assert_eq!(db.fetch_account(&named.id).await.unwrap(), named);
+            }
         });
     }
 }

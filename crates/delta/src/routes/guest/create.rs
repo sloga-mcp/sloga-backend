@@ -129,7 +129,13 @@ async fn write_guest(
         .ok_or_else(|| create_error!(GuestsDisabled))?;
 
     let account = Account::new_guest()?;
-    db.save_account(&account).await?;
+
+    // An insert, never a write over a row that is there. A clash on the id
+    // stored nothing, and whatever is stored there is not this request's,
+    // so the error goes straight back and the undo does not run. (A write
+    // that landed while its answer was lost can leave the account row;
+    // nothing else has been written yet.)
+    db.insert_account(&account).await?;
 
     match write_rows(
         db,
@@ -334,7 +340,8 @@ mod tests {
     use crate::util::guest::{self, CounterPeriod};
     use crate::util::test::{
         guests_and_voice_mode_on, guests_and_voice_mode_on_with, guests_on, guests_on_with,
-        new_guest, rt, without_comments, without_whitespace, TestHarness, GUEST_TEST_ROOMY_CAP,
+        new_guest, rt, statement_at, without_comments, without_whitespace, TestHarness,
+        GUEST_TEST_ROOMY_CAP,
     };
 
     const CREATE: &str = "/auth/guest";
@@ -2011,7 +2018,12 @@ mod tests {
     /// the captcha or the counters; the counters move in front of the
     /// captcha or behind the invite; the membership is not the last write;
     /// the server is not read again after it; the session is made anywhere
-    /// but once, between the count and the join.
+    /// but once, between the count and the join; the account is written
+    /// any other way than by an insert whose failure goes straight back,
+    /// before the undo can run for an id whose rows are not this request's.
+    ///
+    /// The insert is pinned by its text: `write_guest` makes the account
+    /// itself, so no test can hand it an id that is taken.
     #[test]
     fn the_checks_and_the_writes_keep_their_order() {
         let code = route_code();
@@ -2037,7 +2049,7 @@ mod tests {
 
         let writes = [
             "Account::new_guest()",
-            "db.save_account(&account)",
+            "db.insert_account(&account)",
             "User::create(",
             "db.count_guests_in_server(&server.id)",
             ".create_guest_session(db,&user,",
@@ -2062,6 +2074,14 @@ mod tests {
         // The undo runs on the failure path of the writes, and the first
         // error is still the answer
         assert!(code.contains("let_=undo_guest(db,&account.id,&server.id).await;Err(error)"));
+
+        // The account goes in by an insert, a statement of its own whose
+        // error is the answer, and nothing writes it a second way. The undo
+        // is called once, after it, so a failed insert never reaches it.
+        let insert = statement_at(&code, "db.insert_account(&account).await?;");
+        assert!(!code.contains("save_account("));
+        assert_eq!(code.matches("undo_guest(db,").count(), 1);
+        assert!(insert < at(&code, "undo_guest(db,"));
     }
 
     /// Fails if: the route reads a session, makes one any other way,
@@ -2075,7 +2095,10 @@ mod tests {
             "GuestOrUser",
             "RawSession",
             "fetch_session_by_token(",
+            "fetch_live_session_by_token(",
+            "fetch_session_gate(",
             "save_session(",
+            "insert_session(",
             // A `Session` struct literal or pattern (the brace is written
             // as an escape so the braces in this module stay balanced)
             "Session\u{7b}",

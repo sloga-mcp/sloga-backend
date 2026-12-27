@@ -29,12 +29,13 @@
 //! `SESSION_GUARD_ROUTES` names the route files that may, and fails the same
 //! two ways.
 //!
-//! Under the guards sit four layers that hand over a session without
+//! Under the guards sit five layers that hand over a session without
 //! refusing a guest, each safe only because of the few files that use it:
-//! the `RawSession` lookup guard, the `fetch_session_by_token` call beneath
-//! it, the writing of a session row, and the call that makes a guest's
-//! session. `RAW_SESSION_HOME`, `SESSION_LOOKUP_HOME`, `SESSION_MINT_HOME`
-//! and `GUEST_MINT_HOME` list those files, over every crate, and fail the
+//! the `RawSession` lookup guard, the two lookups beneath it that also
+//! check the account, the `fetch_session_by_token` call beneath those, the
+//! writing of a session row, and the call that makes a guest's session.
+//! `RAW_SESSION_HOME`, `SESSION_GATE_HOME`, `SESSION_LOOKUP_HOME`,
+//! `SESSION_MINT_HOME` and `GUEST_MINT_HOME` list those files, over every crate, and fail the
 //! same two ways: on a file that uses the layer without a row, and on a row
 //! whose file no longer does.
 //!
@@ -469,8 +470,16 @@ const RAW_SESSION: &str = "RawSession";
 /// any other. Matched on code with every whitespace character removed.
 const LOOKS_UP_SESSION: &str = "fetch_session_by_token(";
 
+/// The two calls built on that lookup. Each reads the account as well and
+/// refuses a session whose account may not sign in; neither looks at the
+/// guest mark. Matched the same way
+const PASSES_SESSION_GATE: [&str; 2] = ["fetch_live_session_by_token(", "fetch_session_gate("];
+
 /// The database call that writes a session row, matched the same way
 const SAVES_SESSION: &str = "save_session(";
+
+/// The database call that stores a new session row, matched the same way
+const INSERTS_SESSION: &str = "insert_session(";
 
 /// How a struct literal of a type called `Session` starts, matched the same
 /// way
@@ -518,16 +527,30 @@ const SESSION_LOOKUP_HOME: &[(&str, &str)] = &[
         "the reference driver's lookup",
     ),
     (
+        "core/database/src/models/sessions/live.rs",
+        "the one lookup under every guard: reads the session, then its account, and \
+         refuses a session whose account may not sign in; SESSION_GATE_HOME lists who \
+         may call it",
+    ),
+];
+
+/// The files that contain `fetch_live_session_by_token(` or
+/// `fetch_session_gate(`, relative to `crates/`, each with why a guest
+/// session is safe there
+const SESSION_GATE_HOME: &[(&str, &str)] = &[
+    (
+        "core/database/src/models/sessions/live.rs",
+        "defines both calls",
+    ),
+    (
         "core/database/src/models/sessions/rocket.rs",
         "the one lookup behind `RawSession`; RAW_SESSION_HOME lists who may take that",
     ),
     (
         "core/database/src/models/sessions/axum.rs",
-        "the axum `Session` guard: refuses a guest session right after the lookup",
-    ),
-    (
-        "core/database/src/models/users/axum.rs",
-        "the axum `User` guard: refuses a guest session, then a guest user",
+        "the one lookup behind the axum guards, and the axum `Session` guard, which \
+         refuses a guest session right after it; the lookup helper is private to the \
+         database crate, where the axum `User` and `Account` guards refuse a guest too",
     ),
     (
         "core/database/src/models/users/model.rs",
@@ -537,8 +560,9 @@ const SESSION_LOOKUP_HOME: &[(&str, &str)] = &[
     ),
 ];
 
-/// The files that build a `Session` or contain `save_session(`, relative to
-/// `crates/`, each with why no guest gets a session there
+/// The files that build a `Session` or contain `save_session(` or
+/// `insert_session(`, relative to `crates/`, each with why no guest gets a
+/// session there
 const SESSION_MINT_HOME: &[(&str, &str)] = &[
     (
         "core/database/src/models/accounts/model.rs",
@@ -554,15 +578,15 @@ const SESSION_MINT_HOME: &[(&str, &str)] = &[
     ),
     (
         "core/database/src/models/sessions/ops.rs",
-        "declares the call",
+        "declares both calls",
     ),
     (
         "core/database/src/models/sessions/ops/mongodb.rs",
-        "the MongoDB driver's write",
+        "the MongoDB driver's two writes",
     ),
     (
         "core/database/src/models/sessions/ops/reference.rs",
-        "the reference driver's write",
+        "the reference driver's two writes",
     ),
 ];
 
@@ -608,16 +632,26 @@ const SESSION_LOOKUP_LAYER: Layer = Layer {
           for the events server only",
 };
 
+const SESSION_GATE_LAYER: Layer = Layer {
+    table: "SESSION_GATE_HOME",
+    does: "calls `fetch_live_session_by_token` or `fetch_session_gate`",
+    why: "Both calls check the account behind a session and neither checks the guest mark: \
+          they hand back a guest session like any other, so each caller has to refuse a \
+          guest itself, and one that forgets lets a guest token in. Go through a guard \
+          (`Session`, `User`) or `User::from_token` instead",
+};
+
 const SESSION_MINT_LAYER: Layer = Layer {
     table: "SESSION_MINT_HOME",
-    does: "builds a `Session` or calls `save_session`",
+    does: "builds a `Session` or calls `save_session` or `insert_session`",
     why: "The `Session` and `Account` guards trust a session row without loading its user, \
           which is safe only while every session is made in `accounts/model.rs`: by \
           `Account::create_session`, which refuses a guest account, or by \
           `Account::create_guest_session`, which marks the session and refuses everyone but \
           a live guest (its only caller is `routes/guest/create.rs`). To sign an account \
-          in, call `Account::create_session`; to change a session that exists, fetch it \
-          and call `Session::save`",
+          in, call `Account::create_session`; to change a session that exists, call the \
+          write for the one field that changes (`rename_session`, \
+          `set_session_subscription`), which cannot bring back a row that is gone",
 };
 
 const GUEST_MINT_LAYER: Layer = Layer {
@@ -647,18 +681,31 @@ fn looks_up_session(source: &str) -> bool {
     source.contains("fetch_session_by_token") && code_of(source).contains(LOOKS_UP_SESSION)
 }
 
-/// Whether `source` creates a session in code: it calls `save_session` (the
-/// trait's declaration and the drivers' definitions count as well), or it
-/// builds the stored session (see `builds_session`)
+/// Whether `source` calls one of the two lookups that check the account, in
+/// code. Their definitions count as well.
+fn passes_session_gate(source: &str) -> bool {
+    source.contains("fetch_") && {
+        let code = code_of(source);
+        PASSES_SESSION_GATE.iter().any(|call| code.contains(call))
+    }
+}
+
+/// Whether `source` creates a session in code: it calls `save_session` or
+/// `insert_session` (the trait's declarations and the drivers' definitions
+/// count as well), or it builds the stored session (see `builds_session`)
 fn mints_session(source: &str) -> bool {
     // The plain search first, so the comment cutter only runs on the files
-    // that mention a session at all
-    if !source.contains("Session") && !source.contains("save_session") {
+    // that mention a session at all. Each call is looked for by its own
+    // name: a file can make one without the type's name anywhere in it.
+    if !source.contains("Session")
+        && !source.contains("save_session")
+        && !source.contains("insert_session")
+    {
         return false;
     }
 
     let code = code_of(source);
-    code.contains(SAVES_SESSION) || builds_session(&code)
+    code.contains(SAVES_SESSION) || code.contains(INSERTS_SESSION) || builds_session(&code)
 }
 
 /// How many times `code` (comments, whitespace and inline test modules cut)
@@ -716,8 +763,9 @@ fn code_at(file: &str) -> String {
 ///
 /// Known limits, because the scan is textual. Not seen: a session built as
 /// `Self { .. }` inside `impl Session`, under an alias (`use .. Session as
-/// S`), by a macro, or decoded from JSON or BSON, and a write to the
-/// `sessions` collection that does not go through `save_session`. Counted
+/// S`), by a macro, or decoded from JSON or BSON, and a row put in the
+/// `sessions` collection by anything but `save_session` and
+/// `insert_session`. Counted
 /// though it builds no session: a pattern that binds `guest` outside a `let`
 /// (a match arm, a function argument), and a literal of another type called
 /// `Session` that has a `guest` field or fills the rest in from another
@@ -1064,22 +1112,54 @@ fn only_the_listed_files_look_a_session_up_by_token() {
 }
 
 #[test]
+fn only_the_listed_files_call_the_session_gate() {
+    let files = workspace_files_where(passes_session_gate);
+    let found = layer_problems(&files, SESSION_GATE_HOME, &SESSION_GATE_LAYER);
+    assert!(found.is_empty(), "Session gate scan:\n{}", found.join("\n"));
+
+    // The old lookup has one home left outside the drivers, and that home is
+    // the gate. A guard that went back to it would skip the account check.
+    for (file, _) in SESSION_LOOKUP_HOME {
+        assert!(
+            file.starts_with("core/database/src/models/sessions/ops")
+                || *file == "core/database/src/models/sessions/live.rs",
+            "{} looks a session up without the account check",
+            file
+        );
+    }
+}
+
+#[test]
 fn only_the_listed_files_create_a_session() {
     let files = workspace_files_where(mints_session);
     let found = layer_problems(&files, SESSION_MINT_HOME, &SESSION_MINT_LAYER);
     assert!(found.is_empty(), "Session creation scan:\n{}", found.join("\n"));
 
-    // A renamed call makes a row go stale, which fails above. The literal
-    // half of the rule has nothing like that: `save_session` alone keeps the
-    // one row with a literal alive. So pin what that half leans on: the
-    // stored session has the field, the API session does not, and the one
-    // real literal is seen as one.
     let code = |file: &str| -> String {
         let path = Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/..")).join(file);
         let source = std::fs::read_to_string(&path)
             .unwrap_or_else(|error| panic!("read {}: {}", path.display(), error));
         code_of(&source)
     };
+
+    // A renamed call makes a row go stale, which fails above, but only for a
+    // row that leans on that call alone. `Session::save` is such a row for
+    // `save_session`. `insert_session` has none: every file that holds it
+    // holds the other call or a literal too. So pin that both names are
+    // still the real ones, where the trait declares them.
+    let ops = code("core/database/src/models/sessions/ops.rs");
+    for call in [SAVES_SESSION, INSERTS_SESSION] {
+        assert!(
+            ops.contains(&format!("asyncfn{}&self,", call)),
+            "the session ops no longer declare `{}`: was it renamed?",
+            call
+        );
+    }
+
+    // The literal half of the rule has nothing like a stale row either:
+    // `insert_session` alone keeps the one row with a literal alive. So pin
+    // what that half leans on: the stored session has the field, the API
+    // session does not, and the real literals are seen as literals.
     let stored = code("core/database/src/models/sessions/model.rs");
     assert!(
         stored.contains("pubstructSession{") && stored.contains("pubguest:bool,"),
@@ -1110,6 +1190,19 @@ fn only_the_listed_files_create_a_session() {
         accounts.matches("guest:true,").count(),
         1,
         "`accounts/model.rs` no longer writes `guest: true` in exactly one place"
+    );
+    // Each of the two is stored as a new row. The insert refuses an id or a
+    // token that is taken; the whole-row save would write over that session.
+    assert_eq!(
+        accounts.matches(INSERTS_SESSION).count(),
+        2,
+        "`accounts/model.rs` no longer calls `insert_session` in exactly two places, one for \
+         each session it builds"
+    );
+    assert!(
+        !accounts.contains(SAVES_SESSION),
+        "`accounts/model.rs` calls `save_session`: a session made there is a new row, and \
+         `insert_session` is the write for one"
     );
 }
 
@@ -1569,30 +1662,70 @@ fn session_layer_scans_see_code_and_nowhere_else() {
         assert!(!looks_up_session(quiet), "{}", quiet);
     }
 
-    // A session row written (called and declared), and a session built
+    // The two lookups that check the account: called over several lines,
+    // called by a path, and defined
+    for uses in [
+        "let (session, account) = fetch_live_session_by_token(db, token)\n    .await?;\n",
+        "match crate::fetch_session_gate(\n    db,\n    token,\n).await? {}\n",
+        "pub async fn fetch_session_gate(db: &Database, token: &str) -> Result<SessionGate> {}\n",
+    ] {
+        assert!(passes_session_gate(uses), "{}", uses);
+        assert!(!looks_up_session(uses), "{}", uses);
+    }
+    // Comments, inline test modules and the plain lookup do not count
+    for quiet in [
+        concat!(
+            "// fetch_live_session_by_token(db, token).await?;\n",
+            "/* fetch_session_gate(db, token).await?; */\n",
+            "fn f() {}\n",
+            "#[cfg(test)]\n",
+            "mod tests {\n",
+            "    async fn g(db: &Database) { fetch_session_gate(db, \"t\").await.unwrap(); }\n",
+            "}\n",
+        ),
+        "db.fetch_session_by_token(token).await?; db.fetch_session(id).await?;\n",
+    ] {
+        assert!(!passes_session_gate(quiet), "{}", quiet);
+    }
+
+    // A session row written or inserted (called and declared), and a session
+    // built. The two calls that are not declarations hold no `Session`: the
+    // name of the call has to be enough.
     for uses in [
         "db\n    .save_session(&session)\n    .await?;\n",
         "async fn save_session(&self, session: &Session) -> Result<()>;\n",
+        "db\n    .insert_session(&session)\n    .await?;\n",
+        "async fn insert_session(&self, session: &Session) -> Result<()>;\n",
         "let session = Session {\n    id,\n    token,\n    guest: false,\n};\n",
     ] {
         assert!(mints_session(uses), "{}", uses);
     }
     // Comments, inline test modules and the other writes (another model, a
-    // delete, a session saved through its own method) do not count
+    // delete, a session saved through its own method, one field of a session
+    // that exists) do not count
     for quiet in [
         concat!(
             "// let session = Session { id, token, guest: false };\n",
             "/* db.save_session(&session).await?; */\n",
+            "// db.insert_session(&session).await?;\n",
+            "/* db.insert_session(&session).await?; */\n",
             "fn f() {}\n",
             "#[cfg(test)]\n",
             "mod tests {\n",
             "    async fn g(db: &Database) {\n",
             "        let session = Session { id: \"a\".to_string(), guest: true };\n",
             "        db.save_session(&session).await.unwrap();\n",
+            "        db.insert_session(&session).await.unwrap();\n",
             "    }\n",
             "}\n",
         ),
         "db.save_user(&user).await?; db.delete_session(&id).await?; session.save(db).await?;\n",
+        concat!(
+            "let held: Session = db.fetch_session(&id).await?;\n",
+            "db.insert_account(&account).await?;\n",
+            "db.rename_session(&held.id, &user, name).await?;\n",
+            "db.set_session_subscription(&held.id, &subscription).await?;\n",
+        ),
     ] {
         assert!(!mints_session(quiet), "{}", quiet);
     }
@@ -1650,6 +1783,7 @@ fn session_layer_scans_see_code_and_nowhere_else() {
     for layer in [
         &RAW_SESSION_LAYER,
         &SESSION_LOOKUP_LAYER,
+        &SESSION_GATE_LAYER,
         &SESSION_MINT_LAYER,
         &GUEST_MINT_LAYER,
     ] {
@@ -1712,6 +1846,77 @@ fn session_layer_scans_see_code_and_nowhere_else() {
             ("core/listed.rs", "a real reason"),
         ];
         assert!(layer_problems(&files, &table, layer).is_empty());
+    }
+}
+
+/// Fails if: a file outside the listed homes that calls `insert_session` or
+/// `save_session` is no longer reported by the session creation scan.
+#[test]
+fn session_creation_scan_reports_either_write_outside_the_homes() {
+    // The real table, with every listed file as the scan finds it, and one
+    // made-up route file beside them
+    let report = |source: &str| -> Vec<String> {
+        let mut files: BTreeMap<String, bool> = SESSION_MINT_HOME
+            .iter()
+            .map(|(file, _)| ((*file).to_string(), true))
+            .collect();
+        files.insert(
+            "delta/src/routes/session/made_up.rs".to_string(),
+            mints_session(source),
+        );
+        layer_problems(&files, SESSION_MINT_HOME, &SESSION_MINT_LAYER)
+    };
+    let start = format!(
+        "delta/src/routes/session/made_up.rs: {} but has no row in {}. ",
+        SESSION_MINT_LAYER.does, SESSION_MINT_LAYER.table
+    );
+
+    // A route that stores a row it was handed, with each of the two calls.
+    // Nothing in it names the type, so the call is all the scan has to go on.
+    for source in [
+        concat!(
+            "#[post(\"/copy\")]\n",
+            "pub async fn copy(db: &State<Database>, row: Json<Row>) -> Result<()> {\n",
+            "    db.insert_session(&row.into_inner().stored()).await\n",
+            "}\n",
+        ),
+        concat!(
+            "#[post(\"/copy\")]\n",
+            "pub async fn copy(db: &State<Database>, row: Json<Row>) -> Result<()> {\n",
+            "    db.save_session(&row.into_inner().stored()).await\n",
+            "}\n",
+        ),
+    ] {
+        assert!(!source.contains("Session"), "{}", source);
+        let found = report(source);
+        assert_eq!(found.len(), 1, "{}\n{:#?}", source, found);
+        assert!(found[0].starts_with(&start), "{:#?}", found);
+    }
+
+    // Not reported: the call only in a comment or an inline test module, and
+    // a route that changes one field of a session that exists
+    for source in [
+        concat!(
+            "#[post(\"/copy\")]\n",
+            "pub async fn copy(db: &State<Database>, row: Json<Row>) -> Result<()> {\n",
+            "    // db.insert_session(&row.into_inner().stored()).await\n",
+            "    Ok(())\n",
+            "}\n",
+            "#[cfg(test)]\n",
+            "mod tests {\n",
+            "    async fn plant(db: &Database, row: &Row) {\n",
+            "        db.insert_session(&row.stored()).await.unwrap();\n",
+            "    }\n",
+            "}\n",
+        ),
+        concat!(
+            "#[patch(\"/<id>\")]\n",
+            "pub async fn edit(db: &State<Database>, held: Session, id: String) -> Result<()> {\n",
+            "    db.rename_session(&id, &held.user_id, \"new\").await.map(|_| ())\n",
+            "}\n",
+        ),
+    ] {
+        assert!(report(source).is_empty(), "{}\n{:#?}", source, report(source));
     }
 }
 

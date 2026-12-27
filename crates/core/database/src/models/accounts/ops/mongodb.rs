@@ -1,11 +1,13 @@
 use crate::{
     AbstractAccounts, Account, DeletionInfo, EmailVerification, Lockout, MongoDb, PasswordReset,
+    Totp,
 };
 use bson::{to_bson, to_document, Bson, Document};
 use iso8601_timestamp::{Duration, Timestamp};
+#[cfg(any(test, feature = "test-fixtures"))]
+use mongodb::options::UpdateOptions;
 use mongodb::options::{
     Collation, CollationStrength, FindOneAndUpdateOptions, FindOneOptions, ReturnDocument,
-    UpdateOptions,
 };
 use revolt_result::Result;
 
@@ -105,6 +107,21 @@ async fn update_account(db: &MongoDb, id: &str, update: Document) -> Result<()> 
     } else {
         Ok(())
     }
+}
+
+/// Apply one update to the account the filter matches, and say whether one
+/// matched. Never an upsert: a filter that matches nothing writes nothing.
+async fn update_where(db: &MongoDb, filter: Document, update: Document) -> Result<bool> {
+    db.col::<Document>(COL)
+        .update_one(filter, update)
+        .await
+        .map(|result| result.matched_count == 1)
+        .map_err(|_| create_database_error!("update_one", COL))
+}
+
+/// `Verified` as `to_document` stores it
+fn verified_bson() -> Result<Bson> {
+    to_bson(&EmailVerification::Verified).map_err(|_| create_database_error!("to_bson", COL))
 }
 
 #[async_trait]
@@ -225,6 +242,7 @@ impl AbstractAccounts for MongoDb {
     }
 
     // Save account
+    #[cfg(any(test, feature = "test-fixtures"))]
     async fn save_account(&self, account: &Account) -> Result<()> {
         let mut document =
             to_document(account).map_err(|_| create_database_error!("to_document", COL))?;
@@ -652,5 +670,308 @@ impl AbstractAccounts for MongoDb {
             .await
             .map(|result| result.deleted_count == 1)
             .map_err(|_| create_database_error!("delete_one", COL))
+    }
+
+    /// Insert a new account; an id or an address that is taken is an error
+    async fn insert_account(&self, account: &Account) -> Result<()> {
+        let mut document =
+            to_document(account).map_err(|_| create_database_error!("to_document", COL))?;
+
+        // As an insert through `save_account`: lockout and deletion are
+        // written only through their own ops, so a new row stores neither
+        document.remove("lockout");
+        document.remove("deletion");
+
+        // A plain insert, so an id that exists is refused by the `_id`
+        // index and the row it names is left as it was
+        self.col::<Document>(COL)
+            .insert_one(document)
+            .await
+            .map(|_| ())
+            .map_err(|_| create_database_error!("insert_one", COL))
+    }
+
+    /// Replace the password, if the stored hash is still the expected one
+    async fn replace_account_password(
+        &self,
+        id: &str,
+        expected_hash: &str,
+        new_hash: &str,
+    ) -> Result<bool> {
+        // The hash the caller checked is in the filter, so a request that
+        // read the account before another change matches nothing. `$ne`
+        // also matches a row stored before the flag existed.
+        update_where(
+            self,
+            doc! {
+                "_id": id,
+                "password": expected_hash,
+                "password_absent": { "$ne": true }
+            },
+            doc! {
+                "$set": {
+                    "password": new_hash,
+                    "password_absent": false
+                }
+            },
+        )
+        .await
+    }
+
+    /// Give an account that has no usable password its first one
+    async fn set_first_account_password(&self, id: &str, new_hash: &str) -> Result<bool> {
+        // The flag is in the filter, so of two requests only one can set
+        // the first password
+        update_where(
+            self,
+            doc! {
+                "_id": id,
+                "password_absent": true
+            },
+            doc! {
+                "$set": {
+                    "password": new_hash,
+                    "password_absent": false
+                }
+            },
+        )
+        .await
+    }
+
+    /// Spend a password reset token: set the password and clear the reset
+    async fn complete_password_reset(
+        &self,
+        id: &str,
+        token: &str,
+        new_hash: &str,
+        now: Timestamp,
+    ) -> Result<bool> {
+        // The token and its expiry are in the filter and the same write
+        // clears the reset, so a token is spent once however many requests
+        // race for it. The expiry compares ISO strings, as
+        // `fetch_account_with_password_reset` does. The cleared reset is
+        // stored as a null, as `set_password_reset` stores `None`.
+        update_where(
+            self,
+            doc! {
+                "_id": id,
+                "password_reset.token": token,
+                "password_reset.expiry": { "$gte": timestamp_bson(now)? }
+            },
+            doc! {
+                "$set": {
+                    "password": new_hash,
+                    "password_absent": false,
+                    "password_reset": Bson::Null
+                }
+            },
+        )
+        .await
+    }
+
+    /// Mark the email verified, if a verification is pending
+    async fn verify_account_email_if_pending(&self, id: &str) -> Result<bool> {
+        // Only `Pending` is in the filter: a move in progress keeps its
+        // token
+        update_where(
+            self,
+            doc! {
+                "_id": id,
+                "verification.status": "Pending"
+            },
+            doc! { "$set": { "verification": verified_bson()? } },
+        )
+        .await
+    }
+
+    /// Spend a pending email verification token
+    async fn confirm_email_verification(&self, id: &str, token: &str) -> Result<bool> {
+        // The token is in the filter and the write replaces it, so it is
+        // spent once
+        update_where(
+            self,
+            doc! {
+                "_id": id,
+                "verification.status": "Pending",
+                "verification.token": token
+            },
+            doc! { "$set": { "verification": verified_bson()? } },
+        )
+        .await
+    }
+
+    /// Spend an email move token: store the new address, verified
+    async fn confirm_email_move(
+        &self,
+        id: &str,
+        token: &str,
+        email: &str,
+        email_normalised: &str,
+    ) -> Result<bool> {
+        // The token is in the filter and the write replaces it, so it is
+        // spent once. `$ne` also matches a row stored before the flag
+        // existed; an account with no email never moves one.
+        let result = self
+            .col::<Document>(COL)
+            .update_one(
+                doc! {
+                    "_id": id,
+                    "verification.status": "Moving",
+                    "verification.token": token,
+                    "email_absent": { "$ne": true }
+                },
+                doc! {
+                    "$set": {
+                        "email": email,
+                        "email_normalised": email_normalised,
+                        "verification": verified_bson()?
+                    }
+                },
+            )
+            .await;
+
+        match result {
+            Ok(result) => Ok(result.matched_count == 1),
+            // Another account took the address while the link was out
+            Err(error) if is_duplicate_key(&error) => Ok(false),
+            Err(_) => Err(create_database_error!("update_one", COL)),
+        }
+    }
+
+    /// Overwrite the email of an account that has one
+    async fn set_account_email(
+        &self,
+        id: &str,
+        email: &str,
+        email_normalised: &str,
+    ) -> Result<bool> {
+        // An account with no email keeps its stand-in: its first address
+        // arrives only through `set_account_email_if_absent`. `$ne` also
+        // matches a row stored before the flag existed. An address another
+        // account holds is refused by the unique indexes and comes back as
+        // a database error, as it did from a whole-document save.
+        update_where(
+            self,
+            doc! {
+                "_id": id,
+                "email_absent": { "$ne": true }
+            },
+            doc! {
+                "$set": {
+                    "email": email,
+                    "email_normalised": email_normalised
+                }
+            },
+        )
+        .await
+    }
+
+    /// Store a new pending TOTP secret, unless TOTP is enabled
+    async fn begin_totp_setup(&self, id: &str, secret: &str) -> Result<bool> {
+        let pending = to_bson(&Totp::Pending {
+            secret: secret.to_string(),
+        })
+        .map_err(|_| create_database_error!("to_bson", COL))?;
+
+        // Refused once TOTP is on, so a request that read the account
+        // before it was enabled cannot put it back to pending. `$ne` also
+        // matches a row with no `totp_token`, which is how a disabled one
+        // is stored.
+        update_where(
+            self,
+            doc! {
+                "_id": id,
+                "mfa.totp_token.status": { "$ne": "Enabled" }
+            },
+            doc! { "$set": { "mfa.totp_token": pending } },
+        )
+        .await
+    }
+
+    /// Turn the pending TOTP secret into the enabled one
+    async fn enable_totp(&self, id: &str, secret: &str) -> Result<bool> {
+        let enabled = to_bson(&Totp::Enabled {
+            secret: secret.to_string(),
+        })
+        .map_err(|_| create_database_error!("to_bson", COL))?;
+
+        // The secret the code was checked against is in the filter, so a
+        // setup that was restarted or finished in between matches nothing
+        update_where(
+            self,
+            doc! {
+                "_id": id,
+                "mfa.totp_token.status": "Pending",
+                "mfa.totp_token.secret": secret
+            },
+            doc! { "$set": { "mfa.totp_token": enabled } },
+        )
+        .await
+    }
+
+    /// Remove TOTP, and nothing else
+    async fn disable_totp(&self, id: &str) -> Result<bool> {
+        // `$unset`: a disabled TOTP is stored as no key at all
+        update_where(
+            self,
+            doc! { "_id": id },
+            doc! { "$unset": { "mfa.totp_token": "" } },
+        )
+        .await
+    }
+
+    /// Overwrite the recovery codes, and nothing else
+    async fn set_recovery_codes(&self, id: &str, codes: &[String]) -> Result<bool> {
+        // An empty list is stored as no key at all, as a whole-document
+        // save stores it
+        let update = if codes.is_empty() {
+            doc! { "$unset": { "mfa.recovery_codes": "" } }
+        } else {
+            doc! { "$set": { "mfa.recovery_codes": codes } }
+        };
+
+        update_where(self, doc! { "_id": id }, update).await
+    }
+
+    /// Overwrite `disabled`; enabling is refused once deletion is confirmed
+    async fn set_account_disabled(&self, id: &str, disabled: bool) -> Result<bool> {
+        let mut filter = doc! { "_id": id };
+
+        // An account whose deletion is confirmed or done stays disabled
+        // until it is purged. `$nin` also matches a row with no deletion,
+        // a null one, and one still waiting for its confirmation.
+        if !disabled {
+            filter.insert("deletion.status", doc! { "$nin": ["Scheduled", "Deleted"] });
+        }
+
+        update_where(self, filter, doc! { "$set": { "disabled": disabled } }).await
+    }
+
+    /// Store the linked Google account id, and return the stored account
+    async fn link_account_google(&self, id: &str, google_id: &str) -> Result<Account> {
+        self.col::<Account>(COL)
+            .find_one_and_update(
+                // `$ne` also matches a row with no deletion, or a null one
+                doc! { "_id": id, "deletion.status": { "$ne": "Deleted" } },
+                doc! { "$set": { "google_id": google_id } },
+            )
+            .with_options(return_after())
+            .await
+            .map_err(|_| create_database_error!("find_one_and_update", COL))?
+            .ok_or_else(|| create_error!(UnknownUser))
+    }
+
+    /// Store the linked Apple user id, and return the stored account
+    async fn link_account_apple(&self, id: &str, apple_id: &str) -> Result<Account> {
+        self.col::<Account>(COL)
+            .find_one_and_update(
+                // `$ne` also matches a row with no deletion, or a null one
+                doc! { "_id": id, "deletion.status": { "$ne": "Deleted" } },
+                doc! { "$set": { "apple_id": apple_id } },
+            )
+            .with_options(return_after())
+            .await
+            .map_err(|_| create_database_error!("find_one_and_update", COL))?
+            .ok_or_else(|| create_error!(UnknownUser))
     }
 }

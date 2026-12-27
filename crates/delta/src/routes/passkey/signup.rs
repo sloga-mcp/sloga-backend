@@ -458,7 +458,12 @@ async fn write_signup(
         email: _,
     } = cleared;
 
-    db.save_account(&account).await?;
+    // An insert, never a write over a row that is there. A clash on the id
+    // or the address stored nothing, and whatever is stored there is not
+    // this sign-up's, so the error goes straight back and the undo does not
+    // run. (A write that landed while its answer was lost can leave the
+    // account row; nothing else has been written yet.)
+    db.insert_account(&account).await?;
 
     let mut written = Written::default();
     match write_rows(
@@ -1799,6 +1804,75 @@ mod tests {
             passkey_owner(&harness, &soft).await.as_deref(),
             Some(other.id.as_str())
         );
+    }
+
+    #[test]
+    fn an_account_id_that_is_taken_fails_the_signup_and_keeps_its_rows() {
+        rt().block_on(an_account_id_that_is_taken_fails_the_signup_and_keeps_its_rows_case())
+    }
+
+    /// The new account is handed in with the id of an account that exists:
+    /// one an earlier passkey sign-up made, so the undo, if it ran, would
+    /// find rows it is allowed to remove.
+    ///
+    /// Fails if: `write_signup` writes its account over the one that is
+    /// stored, goes on to write a passkey, a user or a session under that
+    /// id, answers anything but the insert's own error, or runs the undo
+    /// and removes the session, the passkey, the user or the account of the
+    /// account that was there first.
+    async fn an_account_id_that_is_taken_fails_the_signup_and_keeps_its_rows_case() {
+        let harness = harness_with_signup(Some((ROOMY, ROOMY))).await;
+
+        let (existing, session, user) = harness.new_no_email_user().await;
+        let theirs = seed_passkey(&harness, &existing, "Theirs").await;
+        let stored = |account: Account| serde_json::to_value(account).expect("an account");
+        let before = stored(harness.db.fetch_account(&existing.id).await.unwrap());
+
+        let username = TestHarness::rand_string();
+        let mut soft = SoftPasskey::new();
+        let (pending, verified) = verified_signup(&mut soft, &username).await;
+        let cleared = clear_gates(&harness.db, &pending, &verified.credential_id)
+            .await
+            .expect("every gate passes");
+
+        let mut account = Account::new_passkey_signup(None).expect("an account");
+        account.id = existing.id.clone();
+        assert_ne!(account.email, existing.email, "the control: another account");
+
+        let error = write_signup(&harness.db, account, cleared, verified, None)
+            .await
+            .expect_err("the id is taken");
+        assert!(
+            format!("{:?}", error.error_type).starts_with("DatabaseError"),
+            "{:?}",
+            error.error_type
+        );
+
+        // The account that was there first, exactly as it was
+        assert_eq!(
+            stored(harness.db.fetch_account(&existing.id).await.unwrap()),
+            before
+        );
+        let kept = harness.db.fetch_user(&existing.id).await.expect("the user");
+        assert_eq!(kept.username, user.username);
+        assert!(harness.db.fetch_session(&session.id).await.is_ok());
+        let sessions = harness.db.fetch_sessions(&existing.id).await.unwrap();
+        assert_eq!(sessions.len(), 1, "a session was made under the taken id");
+        assert_eq!(sessions[0].id, session.id);
+        assert_eq!(harness.db.count_passkeys(&existing.id).await.unwrap(), 1);
+        assert_eq!(
+            harness
+                .db
+                .fetch_passkey_by_credential_id(&theirs.credential_id)
+                .await
+                .expect("the lookup")
+                .map(|row| row.user_id),
+            Some(existing.id.clone())
+        );
+
+        // Nothing of the refused sign-up was written
+        assert_eq!(passkey_owner(&harness, &soft).await, None, "a passkey row");
+        assert_eq!(users_named(&harness, &username).await, 0, "a user row");
     }
 
     #[test]

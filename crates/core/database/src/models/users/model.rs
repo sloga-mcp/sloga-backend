@@ -762,8 +762,9 @@ impl User {
                 Ok((user, String::new()))
             }
             UserHint::User => {
-                let session = db
-                    .fetch_session_by_token(token)
+                // The account behind the session has to admit it too. A
+                // session it refuses is answered as an unknown token is.
+                let (session, _) = crate::fetch_live_session_by_token(db, token)
                     .await
                     .map_err(credential_lookup_error)?;
                 // No guest gets through here yet. The mark on the session
@@ -828,8 +829,9 @@ impl User {
             UserHint::User => User::session_user_for_events(db, token, guests_enabled).await?,
             UserHint::Any => {
                 match User::session_user_for_events(db, token, guests_enabled).await {
-                    // The session and its user were found: the guest rule
-                    // has the last word. An expired guest's `InvalidSession`
+                    // The token is a session: its account and the guest
+                    // rule have the last word. The `InvalidSession` of an
+                    // expired guest, or of a session its account refuses,
                     // is never retried as a bot token.
                     Ok(verdict) => verdict,
                     // The bot fallback is only for a token that is not a
@@ -844,17 +846,23 @@ impl User {
     }
 
     /// Look a session token up for the events server. The outer error is a
-    /// failed lookup; the inner one is the guest rule refusing a session
-    /// and user that were both found.
+    /// failed lookup; the inner one is the guest rule or the account
+    /// refusing a session that was found.
     async fn session_user_for_events(
         db: &Database,
         token: &str,
         guests_enabled: Option<bool>,
     ) -> Result<Result<(User, String)>> {
-        let session = db
-            .fetch_session_by_token(token)
+        let session = match crate::fetch_session_gate(db, token)
             .await
-            .map_err(credential_lookup_error)?;
+            .map_err(credential_lookup_error)?
+        {
+            crate::SessionGate::Live(session, _) => session,
+            // The token is a session, so this answer is final: it goes back
+            // as the inner verdict and the caller does not try the token as
+            // a bot token
+            crate::SessionGate::Refused(_) => return Ok(Err(create_error!(InvalidSession))),
+        };
         let user = db
             .fetch_user(&session.user_id)
             .await
@@ -1644,11 +1652,17 @@ impl User {
     }
 
     /// Unsuspend the user
+    ///
+    /// `InvalidOperation`, with nothing changed, if the account is gone or
+    /// its deletion is confirmed or finished: such an account stays disabled.
     pub async fn unsuspend(&mut self, db: &Database) -> Result<()> {
-        // Re-enable the account so the user can log in again
-        let mut account = db.fetch_account(&self.id).await?;
-        account.disabled = false;
-        account.save(db).await?;
+        // Re-enable the account so the user can log in again. Only
+        // `disabled` is written, and before the user is touched: a refusal
+        // leaves the suspension exactly as it was
+        let enabled = db.set_account_disabled(&self.id, false).await?;
+        if !enabled {
+            return Err(create_error!(InvalidOperation));
+        }
 
         self.update(
             db,
@@ -2032,6 +2046,231 @@ mod tests {
             assert!(stored.suspended_until.is_some());
             assert!(db.fetch_account(&user.id).await.unwrap().disabled);
         });
+    }
+
+    /// `User::unsuspend`: the account is re-enabled by a write of `disabled`
+    /// alone, and a refused write leaves the suspension as it was
+    mod unsuspend {
+        use iso8601_timestamp::{Duration, Timestamp};
+        use revolt_models::v0::UserFlags;
+        use revolt_result::ErrorType;
+
+        use crate::{Account, Database, DeletionInfo, EmailVerification, User};
+
+        const HASH_AT_SUSPENSION: &str = "hash-at-suspension";
+
+        fn in_a_week() -> Timestamp {
+            Timestamp::now_utc()
+                .checked_add(Duration::days(7))
+                .expect("a timestamp")
+        }
+
+        fn suspended_user(id: &str) -> User {
+            User {
+                id: id.to_string(),
+                username: format!("Suspended{}", &id[id.len() - 3..]),
+                discriminator: "1006".to_string(),
+                flags: Some(UserFlags::SuspendedUntil as i32),
+                suspended_until: Some(in_a_week()),
+                ..Default::default()
+            }
+        }
+
+        fn disabled_account(id: &str) -> Account {
+            Account {
+                id: id.to_string(),
+                email: format!("{id}@example.test"),
+                email_normalised: format!("{id}@example.test"),
+                password: HASH_AT_SUSPENSION.to_string(),
+                disabled: true,
+                verification: EmailVerification::Verified,
+                password_reset: None,
+                deletion: None,
+                lockout: None,
+                mfa: Default::default(),
+                google_id: None,
+                apple_id: None,
+                password_absent: false,
+                email_absent: false,
+            }
+        }
+
+        /// Store a suspended user and its disabled account in the given
+        /// deletion state, and return the user as it is stored
+        async fn plant(db: &Database, id: &str, deletion: Option<DeletionInfo>) -> User {
+            db.insert_user(&suspended_user(id)).await.unwrap();
+            db.save_account(&disabled_account(id)).await.unwrap();
+            // A save never writes the deletion state
+            if let Some(deletion) = deletion {
+                db.set_account_deletion(id, Some(deletion)).await.unwrap();
+            }
+
+            db.fetch_user(id).await.unwrap()
+        }
+
+        /// Fails if: unsuspending re-enables an account whose deletion is
+        /// confirmed or finished, answers anything but `InvalidOperation`
+        /// for it, or clears the suspension on the stored user or on the
+        /// caller's copy before the account write is known to have applied.
+        #[tokio::test]
+        async fn unsuspend_is_refused_once_deletion_is_confirmed_or_finished() {
+            database_test!(|db| async move {
+                for (id, deletion) in [
+                    (
+                        "01JA0000000000000000000US1",
+                        DeletionInfo::Scheduled { after: in_a_week() },
+                    ),
+                    ("01JA0000000000000000000US2", DeletionInfo::Deleted),
+                ] {
+                    let mut user = plant(&db, id, Some(deletion)).await;
+                    let user_before = user.clone();
+                    let account_before = db.fetch_account(id).await.unwrap();
+                    assert!(account_before.disabled, "{id}: the control: disabled");
+                    assert!(
+                        matches!(
+                            account_before.deletion,
+                            Some(DeletionInfo::Scheduled { .. } | DeletionInfo::Deleted)
+                        ),
+                        "{id}: the control: the deletion is stored"
+                    );
+                    assert_eq!(
+                        user_before.flags,
+                        Some(UserFlags::SuspendedUntil as i32),
+                        "{id}: the control: suspended"
+                    );
+                    assert!(
+                        user_before.suspended_until.is_some(),
+                        "{id}: the control: with an end date"
+                    );
+
+                    let error = user
+                        .unsuspend(&db)
+                        .await
+                        .expect_err("the account must stay disabled");
+                    assert!(
+                        matches!(error.error_type, ErrorType::InvalidOperation),
+                        "{id}: {:?}",
+                        error.error_type
+                    );
+
+                    assert_eq!(
+                        db.fetch_account(id).await.unwrap(),
+                        account_before,
+                        "{id}: the account changed"
+                    );
+                    assert_eq!(user, user_before, "{id}: the caller's copy of the user changed");
+                    assert_eq!(
+                        db.fetch_user(id).await.unwrap(),
+                        user_before,
+                        "{id}: the stored user changed"
+                    );
+                }
+            });
+        }
+
+        /// Fails if: a user with no account row is unsuspended (there is no
+        /// account to re-enable), the refusal changes the user, or the
+        /// write makes an account row.
+        #[tokio::test]
+        async fn unsuspend_without_an_account_is_refused_and_changes_nothing() {
+            database_test!(|db| async move {
+                let id = "01JA0000000000000000000US3";
+                db.insert_user(&suspended_user(id)).await.unwrap();
+                let mut user = db.fetch_user(id).await.unwrap();
+                let user_before = user.clone();
+
+                let error = user
+                    .unsuspend(&db)
+                    .await
+                    .expect_err("there is no account to enable");
+                assert!(
+                    matches!(error.error_type, ErrorType::InvalidOperation),
+                    "{:?}",
+                    error.error_type
+                );
+
+                assert_eq!(user, user_before, "the caller's copy of the user changed");
+                assert_eq!(
+                    db.fetch_user(id).await.unwrap(),
+                    user_before,
+                    "the stored user changed"
+                );
+                assert!(db.fetch_account(id).await.is_err(), "an account row was made");
+            });
+        }
+
+        /// Fails if: unsuspending an ordinary suspended user, or one with a
+        /// deletion request it has not confirmed, no longer re-enables the
+        /// account, writes anything else on it, or leaves the flag or the
+        /// end date on the user.
+        #[tokio::test]
+        async fn unsuspend_enables_the_account_and_clears_the_suspension() {
+            database_test!(|db| async move {
+                for (id, deletion) in [
+                    ("01JA0000000000000000000US4", None),
+                    (
+                        "01JA0000000000000000000US5",
+                        Some(DeletionInfo::WaitingForVerification {
+                            token: "unconfirmed".to_string(),
+                            expiry: in_a_week(),
+                        }),
+                    ),
+                ] {
+                    let requested = deletion.is_some();
+                    let mut user = plant(&db, id, deletion).await;
+                    let account_before = db.fetch_account(id).await.unwrap();
+                    assert!(account_before.disabled, "{id}: the control: disabled");
+                    assert_eq!(
+                        account_before.deletion.is_some(),
+                        requested,
+                        "{id}: the control: the deletion request is stored"
+                    );
+
+                    user.unsuspend(&db)
+                        .await
+                        .unwrap_or_else(|error| panic!("{id}: {:?}", error.error_type));
+
+                    assert_eq!(
+                        db.fetch_account(id).await.unwrap(),
+                        Account {
+                            disabled: false,
+                            ..account_before
+                        },
+                        "{id}: only `disabled` may change on the account"
+                    );
+                    assert_eq!(user.flags, Some(0), "{id}");
+                    assert_eq!(user.suspended_until, None, "{id}");
+                    let stored = db.fetch_user(id).await.unwrap();
+                    assert_eq!(stored.flags, Some(0), "{id}");
+                    assert_eq!(stored.suspended_until, None, "{id}");
+                }
+            });
+        }
+
+        /// A password changed while the user was suspended is still the
+        /// stored one afterwards. This holds by construction: `unsuspend`
+        /// holds no copy of the account that it could write back. The test
+        /// keeps it that way.
+        #[tokio::test]
+        async fn unsuspend_keeps_a_password_changed_during_the_suspension() {
+            database_test!(|db| async move {
+                let id = "01JA0000000000000000000US6";
+                let mut user = plant(&db, id, None).await;
+
+                assert!(
+                    db.replace_account_password(id, HASH_AT_SUSPENSION, "hash-newer")
+                        .await
+                        .unwrap(),
+                    "the control: the password was changed"
+                );
+
+                user.unsuspend(&db).await.expect("the suspension is lifted");
+
+                let account = db.fetch_account(id).await.unwrap();
+                assert_eq!(account.password, "hash-newer");
+                assert!(!account.disabled);
+            });
+        }
     }
 
     #[test]
@@ -2572,6 +2811,96 @@ mod tests {
         }
     }
 
+    /// An account that lets its sessions through
+    fn from_token_account(id: &str) -> crate::Account {
+        crate::Account {
+            id: id.to_string(),
+            email: format!("{id}@example.test"),
+            email_normalised: format!("{id}@example.test"),
+            password: "hash".to_string(),
+            disabled: false,
+            verification: crate::EmailVerification::Verified,
+            password_reset: None,
+            deletion: None,
+            lockout: None,
+            mfa: Default::default(),
+            google_id: None,
+            apple_id: None,
+            password_absent: false,
+            email_absent: false,
+        }
+    }
+
+    /// Store the account row a session of `id` needs to be let through
+    async fn from_token_plant_account(db: &crate::Database, id: &str) {
+        db.insert_account(&from_token_account(id)).await.unwrap();
+    }
+
+    /// The name of a deletion state
+    fn from_token_deletion_name(deletion: &Option<crate::DeletionInfo>) -> &'static str {
+        match deletion {
+            None => "None",
+            Some(crate::DeletionInfo::WaitingForVerification { .. }) => "WaitingForVerification",
+            Some(crate::DeletionInfo::Scheduled { .. }) => "Scheduled",
+            Some(crate::DeletionInfo::Deleted) => "Deleted",
+        }
+    }
+
+    /// Put the stored account of `id` into the given state, and check that
+    /// it reads back that way
+    async fn from_token_set_account_state(
+        db: &crate::Database,
+        id: &str,
+        disabled: bool,
+        deletion: Option<crate::DeletionInfo>,
+    ) {
+        if disabled {
+            assert!(
+                db.set_account_disabled(id, true).await.unwrap(),
+                "{id}: the control: there is an account to disable"
+            );
+        }
+        if deletion.is_some() {
+            db.set_account_deletion(id, deletion.clone()).await.unwrap();
+        }
+
+        let stored = db.fetch_account(id).await.unwrap();
+        assert_eq!(stored.disabled, disabled, "{id}: the control: `disabled`");
+        assert_eq!(
+            from_token_deletion_name(&stored.deletion),
+            from_token_deletion_name(&deletion),
+            "{id}: the control: the deletion state"
+        );
+    }
+
+    /// An ordinary user with an account row, behind a session that
+    /// `from_token` is checked to accept
+    async fn from_token_holder(db: &crate::Database, tag: &str) -> (User, crate::Session) {
+        let user = User::create(db, "Holder".to_string(), None, None)
+            .await
+            .unwrap();
+        from_token_plant_account(db, &user.id).await;
+        let session = from_token_session(
+            &format!("01SESSIONFROMTOKEN{tag}"),
+            &user.id,
+            &format!("token-from-token-{tag}"),
+        );
+        db.save_session(&session).await.unwrap();
+
+        for hint in [crate::UserHint::User, crate::UserHint::Any] {
+            let case = format!("{tag} {hint:?}");
+            let (found, session_id) = User::from_token(db, &session.token, hint)
+                .await
+                .unwrap_or_else(|error| {
+                    panic!("{case}: the control: refused: {:?}", error.error_type)
+                });
+            assert_eq!(found.id, user.id, "{case}");
+            assert_eq!(session_id, session.id, "{case}");
+        }
+
+        (user, session)
+    }
+
     fn from_token_assert_invalid_session(
         result: revolt_result::Result<(User, String)>,
         case: &str,
@@ -2612,6 +2941,7 @@ mod tests {
             let user = User::create(&db, "Session".to_string(), None, None)
                 .await
                 .unwrap();
+            from_token_plant_account(&db, &user.id).await;
             let session = from_token_session(
                 "01SESSIONFROMTOKENVALID0000",
                 &user.id,
@@ -2652,13 +2982,15 @@ mod tests {
         use crate::UserHint;
 
         database_test!(|db| async move {
-            // The session's user doc never existed
+            // The session's user doc never existed. Its account does, so
+            // the lookup gets as far as the user.
             let session = from_token_session(
                 "01SESSIONFROMTOKENORPHANU00",
                 "01USERFROMTOKENMISSING00000",
                 "token-from-token-orphaned-session-user",
             );
             db.save_session(&session).await.unwrap();
+            from_token_plant_account(&db, &session.user_id).await;
 
             from_token_assert_invalid_session(
                 User::from_token(&db, &session.token, UserHint::User).await,
@@ -2672,13 +3004,15 @@ mod tests {
         use crate::UserHint;
 
         database_test!(|db| async move {
-            // The session's user doc never existed
+            // The session's user doc never existed. Its account does, so
+            // the lookup gets as far as the user.
             let session = from_token_session(
                 "01SESSIONFROMTOKENORPHANA00",
                 "01USERFROMTOKENMISSING00000",
                 "token-from-token-orphaned-session-any",
             );
             db.save_session(&session).await.unwrap();
+            from_token_plant_account(&db, &session.user_id).await;
 
             from_token_assert_invalid_session(
                 User::from_token(&db, &session.token, UserHint::Any).await,
@@ -2708,6 +3042,136 @@ mod tests {
                 User::from_token(&db, &bot.token, UserHint::Any).await,
                 "Any",
             );
+        });
+    }
+
+    /// Fails if: `from_token` lets a session through after its account is
+    /// disabled, or answers it with anything but `InvalidSession`.
+    #[tokio::test]
+    async fn from_token_refuses_a_session_of_a_disabled_account() {
+        use crate::UserHint;
+
+        database_test!(|db| async move {
+            let (user, session) = from_token_holder(&db, "DISABLED").await;
+
+            from_token_set_account_state(&db, &user.id, true, None).await;
+
+            for hint in [UserHint::User, UserHint::Any] {
+                let case = format!("{hint:?}");
+                from_token_assert_invalid_session(
+                    User::from_token(&db, &session.token, hint).await,
+                    &case,
+                );
+            }
+        });
+    }
+
+    /// Fails if: `from_token` lets a session through once the deletion of
+    /// its account is confirmed or finished, or answers it with anything
+    /// but `InvalidSession`.
+    #[tokio::test]
+    async fn from_token_refuses_a_session_once_deletion_is_confirmed_or_finished() {
+        use crate::{DeletionInfo, UserHint};
+
+        database_test!(|db| async move {
+            for (tag, deletion) in [
+                (
+                    "SCHEDULED",
+                    DeletionInfo::Scheduled {
+                        after: guest_far_future(),
+                    },
+                ),
+                ("DELETED", DeletionInfo::Deleted),
+            ] {
+                let (user, session) = from_token_holder(&db, tag).await;
+
+                from_token_set_account_state(&db, &user.id, false, Some(deletion)).await;
+
+                for hint in [UserHint::User, UserHint::Any] {
+                    let case = format!("{tag} {hint:?}");
+                    from_token_assert_invalid_session(
+                        User::from_token(&db, &session.token, hint).await,
+                        &case,
+                    );
+                }
+            }
+        });
+    }
+
+    /// Fails if: asking for an account's deletion, without confirming it,
+    /// signs its sessions out.
+    #[tokio::test]
+    async fn from_token_accepts_a_session_while_deletion_is_unconfirmed() {
+        use crate::{DeletionInfo, UserHint};
+
+        database_test!(|db| async move {
+            let (user, session) = from_token_holder(&db, "UNCONFIRMED").await;
+
+            from_token_set_account_state(
+                &db,
+                &user.id,
+                false,
+                Some(DeletionInfo::WaitingForVerification {
+                    token: "unconfirmed".to_string(),
+                    expiry: guest_far_future(),
+                }),
+            )
+            .await;
+
+            for hint in [UserHint::User, UserHint::Any] {
+                let case = format!("{hint:?}");
+                let (found, session_id) = User::from_token(&db, &session.token, hint)
+                    .await
+                    .unwrap_or_else(|error| panic!("{case}: {:?}", error.error_type));
+                assert_eq!(found.id, user.id, "{case}");
+                assert_eq!(session_id, session.id, "{case}");
+            }
+        });
+    }
+
+    /// Fails if: `from_token` lets a session through that has no account
+    /// row, or answers it with anything but `InvalidSession` (the account
+    /// read's own `UnknownUser` would reach the client as a server error).
+    #[tokio::test]
+    async fn from_token_refuses_a_session_with_no_account_row() {
+        use crate::UserHint;
+
+        database_test!(|db| async move {
+            let user = User::create(&db, "Holder".to_string(), None, None)
+                .await
+                .unwrap();
+            let session = from_token_session(
+                "01SESSIONFROMTOKENNOACCOUNT",
+                &user.id,
+                "token-from-token-no-account",
+            );
+            db.save_session(&session).await.unwrap();
+            assert_eq!(
+                db.fetch_session_by_token(&session.token).await.unwrap().id,
+                session.id,
+                "the control: the session is stored"
+            );
+            assert_eq!(
+                db.fetch_user(&user.id).await.unwrap().id,
+                user.id,
+                "the control: the user is stored"
+            );
+            match db.fetch_account(&user.id).await {
+                Err(error) => assert!(
+                    matches!(error.error_type, revolt_result::ErrorType::UnknownUser),
+                    "the control: expected UnknownUser, got {:?}",
+                    error.error_type
+                ),
+                Ok(_) => panic!("the control: there is an account row"),
+            }
+
+            for hint in [UserHint::User, UserHint::Any] {
+                let case = format!("{hint:?}");
+                from_token_assert_invalid_session(
+                    User::from_token(&db, &session.token, hint).await,
+                    &case,
+                );
+            }
         });
     }
 
@@ -2908,6 +3372,7 @@ mod tests {
                 .await
                 .unwrap();
             assert!(!user.is_guest(), "the control: the user is not a guest");
+            from_token_plant_account(&db, &user.id).await;
             let session = crate::Session {
                 guest: true,
                 ..from_token_session(
@@ -2950,6 +3415,7 @@ mod tests {
                 Some(guest_info(guest_far_future())),
                 "the control: the guest details are stored"
             );
+            from_token_plant_account(&db, &user.id).await;
             let session = from_token_session(
                 "01SESSIONFROMTOKENGUESTU000",
                 &user.id,
@@ -3400,7 +3866,8 @@ mod tests {
     }
 
     /// A stored user named "Visitor" behind a stored session, each with the
-    /// guest mark it is given
+    /// guest mark it is given, and the account row that lets the session
+    /// through
     async fn events_pair(
         db: &crate::Database,
         tag: &str,
@@ -3418,6 +3885,7 @@ mod tests {
         )
         .await
         .unwrap();
+        from_token_plant_account(db, &user.id).await;
         let session = crate::Session {
             guest: session_guest,
             ..from_token_session(
@@ -3499,13 +3967,15 @@ mod tests {
             let (bot, _) = Bot::create(&db, "Bot".to_string(), &owner, None::<PartialBot>)
                 .await
                 .unwrap();
-            // The session's user doc never existed
+            // The session's user doc never existed. Its account does, so
+            // the lookup gets as far as the user.
             let orphan = from_token_session(
                 "01SESSIONEVENTSORPHAN",
                 "01USEREVENTSMISSING0000000",
                 "token-events-orphan",
             );
             db.save_session(&orphan).await.unwrap();
+            from_token_plant_account(&db, &orphan.user_id).await;
 
             for guests_enabled in [None, Some(true), Some(false)] {
                 for hint in [UserHint::User, UserHint::Any] {
@@ -3721,6 +4191,9 @@ mod tests {
             .await
             .unwrap();
             assert!(user.guest_expired(), "the control: the guest has expired");
+            // The account lets the session through, so the refusal below is
+            // the guest rule's
+            from_token_plant_account(&db, &user.id).await;
             let session = crate::Session {
                 guest: true,
                 ..from_token_session("01SESSIONEVENTSEXPIRED", &user.id, &bot.token)
@@ -3751,6 +4224,199 @@ mod tests {
                     "GuestsDisabled",
                     "{case}"
                 );
+            }
+        });
+    }
+
+    /// A live bot, and an ordinary user behind a session that carries the
+    /// bot's token. The user gets an account row only when asked for. A
+    /// lookup that gave up on the session and tried the token as a bot
+    /// token would answer with the bot.
+    async fn events_session_sharing_a_bot_token(
+        db: &crate::Database,
+        tag: &str,
+        with_account: bool,
+    ) -> (User, crate::Session, crate::Bot) {
+        let owner = User::create(db, "Owner".to_string(), None, None)
+            .await
+            .unwrap();
+        let (bot, _) = crate::Bot::create(db, "Bot".to_string(), &owner, None::<crate::PartialBot>)
+            .await
+            .unwrap();
+        let (found, session_id) = User::from_token_for_events(db, &bot.token, crate::UserHint::Bot)
+            .await
+            .expect("the control: the token is a live bot token");
+        assert_eq!(found.id, bot.id, "{tag}");
+        assert!(session_id.is_empty(), "{tag}");
+
+        let user = User::create(db, "Holder".to_string(), None, None)
+            .await
+            .unwrap();
+        if with_account {
+            from_token_plant_account(db, &user.id).await;
+        }
+        let session = from_token_session(&format!("01SESSIONEVENTS{tag}"), &user.id, &bot.token);
+        db.save_session(&session).await.unwrap();
+
+        (user, session, bot)
+    }
+
+    /// The token is answered with `InvalidSession` on both hints, whatever
+    /// the guest switch says, and the session lookup gives that answer as
+    /// its inner verdict (an outer error is what gets a token tried as a
+    /// bot token)
+    async fn events_assert_refused_as_a_session(db: &crate::Database, token: &str, case: &str) {
+        for guests_enabled in [None, Some(true), Some(false)] {
+            for hint in [crate::UserHint::User, crate::UserHint::Any] {
+                let case = format!("{case} {hint:?} {guests_enabled:?}");
+                assert_eq!(
+                    events_outcome(
+                        &User::from_token_for_events_with(db, token, hint, guests_enabled).await
+                    ),
+                    "InvalidSession",
+                    "{case}"
+                );
+            }
+
+            let case = format!("{case} {guests_enabled:?}");
+            match User::session_user_for_events(db, token, guests_enabled).await {
+                Ok(Err(error)) => assert!(
+                    matches!(error.error_type, revolt_result::ErrorType::InvalidSession),
+                    "{case}: expected InvalidSession, got {:?}",
+                    error.error_type
+                ),
+                Ok(Ok((user, _))) => panic!("{case}: user {} was let through", user.id),
+                Err(error) => panic!(
+                    "{case}: the refusal came back as a failed lookup: {:?}",
+                    error.error_type
+                ),
+            }
+        }
+
+        // The entry the events server calls
+        assert_eq!(
+            events_outcome(&User::from_token_for_events(db, token, crate::UserHint::Any).await),
+            "InvalidSession",
+            "{case}"
+        );
+    }
+
+    /// Fails if: the events entry lets a session through whose account is
+    /// disabled or has a confirmed or finished deletion, answers it with
+    /// anything but `InvalidSession`, or has its token retried as a bot
+    /// token. Each session here shares its token with a live bot, so a
+    /// retry would answer with the bot.
+    #[tokio::test]
+    async fn events_token_session_refused_by_its_account_is_not_retried_as_a_bot() {
+        use crate::{DeletionInfo, UserHint};
+
+        database_test!(|db| async move {
+            for (tag, disabled, deletion) in [
+                ("DISABLED", true, None),
+                (
+                    "SCHEDULED",
+                    false,
+                    Some(DeletionInfo::Scheduled {
+                        after: guest_far_future(),
+                    }),
+                ),
+                ("DELETED", false, Some(DeletionInfo::Deleted)),
+            ] {
+                let (user, session, bot) =
+                    events_session_sharing_a_bot_token(&db, tag, true).await;
+
+                // The control: while the account lets the session through,
+                // the token answers as the session, not as the bot
+                for hint in [UserHint::User, UserHint::Any] {
+                    let case = format!("{tag} {hint:?}");
+                    let (found, session_id) =
+                        User::from_token_for_events_with(&db, &session.token, hint, Some(true))
+                            .await
+                            .unwrap_or_else(|error| {
+                                panic!("{case}: the control: refused: {:?}", error.error_type)
+                            });
+                    assert_eq!(found.id, user.id, "{case}");
+                    assert_eq!(session_id, session.id, "{case}");
+                }
+
+                from_token_set_account_state(&db, &user.id, disabled, deletion).await;
+
+                events_assert_refused_as_a_session(&db, &session.token, tag).await;
+
+                // The bot behind the same token is left alone
+                let (found, session_id) =
+                    User::from_token_for_events(&db, &bot.token, UserHint::Bot)
+                        .await
+                        .unwrap_or_else(|error| {
+                            panic!("{tag}: the bot was refused: {:?}", error.error_type)
+                        });
+                assert_eq!(found.id, bot.id, "{tag}");
+                assert!(session_id.is_empty(), "{tag}");
+            }
+        });
+    }
+
+    /// Fails if: the events entry lets a session through that has no
+    /// account row, answers it with anything but `InvalidSession`, or has
+    /// its token retried as a bot token. The session shares its token with
+    /// a live bot, so a retry would answer with the bot.
+    #[tokio::test]
+    async fn events_token_session_with_no_account_row_is_not_retried_as_a_bot() {
+        database_test!(|db| async move {
+            let (user, session, _) =
+                events_session_sharing_a_bot_token(&db, "NOACCOUNT", false).await;
+            assert_eq!(
+                db.fetch_user(&user.id).await.unwrap().id,
+                user.id,
+                "the control: the user is stored"
+            );
+            match db.fetch_account(&user.id).await {
+                Err(error) => assert!(
+                    matches!(error.error_type, revolt_result::ErrorType::UnknownUser),
+                    "the control: expected UnknownUser, got {:?}",
+                    error.error_type
+                ),
+                Ok(_) => panic!("the control: there is an account row"),
+            }
+
+            events_assert_refused_as_a_session(&db, &session.token, "no account row").await;
+        });
+    }
+
+    /// Fails if: asking for an account's deletion, without confirming it,
+    /// closes the events entry to its sessions.
+    #[tokio::test]
+    async fn events_token_accepts_a_session_while_deletion_is_unconfirmed() {
+        use crate::{DeletionInfo, UserHint};
+
+        database_test!(|db| async move {
+            let (user, session) = events_pair(&db, "UNCONFIRMED", None, false).await;
+
+            from_token_set_account_state(
+                &db,
+                &user.id,
+                false,
+                Some(DeletionInfo::WaitingForVerification {
+                    token: "unconfirmed".to_string(),
+                    expiry: guest_far_future(),
+                }),
+            )
+            .await;
+
+            for guests_enabled in [None, Some(true), Some(false)] {
+                for hint in [UserHint::User, UserHint::Any] {
+                    let case = format!("{hint:?} {guests_enabled:?}");
+                    let (found, session_id) = User::from_token_for_events_with(
+                        &db,
+                        &session.token,
+                        hint,
+                        guests_enabled,
+                    )
+                    .await
+                    .unwrap_or_else(|error| panic!("{case}: {:?}", error.error_type));
+                    assert_eq!(found.id, user.id, "{case}");
+                    assert_eq!(session_id, session.id, "{case}");
+                }
             }
         });
     }

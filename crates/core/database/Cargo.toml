@@ -33,6 +33,14 @@ voice = ["livekit-api", "livekit-protocol", "livekit-runtime"]
 # v3 resolver keeps out of non-test builds.
 test-teardown = ["mongodb", "tokio/rt", "tokio/time"]
 
+# The whole-document writes `save_account` and `save_session` (and
+# `Account::save`, `Session::save`), which test fixtures store rows through.
+# Off by default so no production code can call them: each writes every field
+# of the copy it is given and creates the row if it is gone. A crate whose
+# tests need them enables this from its `[dev-dependencies]`, which the v3
+# resolver keeps out of non-test builds.
+test-fixtures = []
+
 # Default Features
 default = ["mongodb", "tokio-runtime", "tasks"]
 

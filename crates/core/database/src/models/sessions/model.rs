@@ -73,18 +73,25 @@ auto_derived!(
 
 impl Session {
     /// Save model
+    #[cfg(any(test, feature = "test-fixtures"))]
     pub async fn save(&self, db: &Database) -> Result<()> {
         db.save_session(self).await
     }
 
     /// Delete session
+    ///
+    /// Once the row is gone the `DeleteSession` event is always published.
+    /// An error from revoking the session's devices is returned after it.
     pub async fn delete(self, db: &Database) -> Result<()> {
         // Delete from database
         db.delete_session(&self.id).await?;
 
         // An E2EE device dies with the session it is bound to: remove its
-        // keys and queued envelopes and notify peers
-        E2EEIdentity::revoke_devices_for_session(db, &self.user_id, &self.id).await?;
+        // keys and queued envelopes and notify peers. The result is kept
+        // for the end: the row is gone already, so the event below is due
+        // whether this worked or not
+        let devices_revoked =
+            E2EEIdentity::revoke_devices_for_session(db, &self.user_id, &self.id).await;
 
         // Create and push event
         EventV1::DeleteSession {
@@ -94,7 +101,7 @@ impl Session {
         .private(self.user_id)
         .await;
 
-        Ok(())
+        devices_revoked
     }
 }
 
@@ -204,6 +211,189 @@ mod tests {
 
         let back: WebPushSubscription = api.into();
         assert_eq!(back, sub);
+    }
+}
+
+#[cfg(test)]
+mod delete_tests {
+    use iso8601_timestamp::Timestamp;
+
+    use super::Session;
+    use crate::{E2EEIdentity, E2EESignedKey, User};
+
+    const USER: &str = "01JA0000000000000000000SD1";
+
+    fn session(id: &str) -> Session {
+        Session {
+            id: id.to_string(),
+            user_id: USER.to_string(),
+            token: format!("token-{id}"),
+            name: "test".to_string(),
+            last_seen: Timestamp::now_utc(),
+            origin: None,
+            subscription: None,
+            guest: false,
+        }
+    }
+
+    /// A device of `USER` whose keys were last published from `session_id`
+    fn device(device_id: &str, session_id: &str) -> E2EEIdentity {
+        E2EEIdentity {
+            id: E2EEIdentity::composite_id(USER, device_id),
+            user_id: USER.to_string(),
+            device_id: device_id.to_string(),
+            protocol_version: 1,
+            ed25519_key: "ed25519".to_string(),
+            curve25519_key: "curve25519".to_string(),
+            signature: "signature".to_string(),
+            fallback_key: E2EESignedKey {
+                key_id: "fallback0".to_string(),
+                key: "fallback".to_string(),
+                signature: "signature".to_string(),
+            },
+            previous_fallback_key: None,
+            created_at: Timestamp::now_utc(),
+            last_seen_at: Timestamp::now_utc(),
+            last_session_id: session_id.to_string(),
+            features: 0,
+            features_signature: None,
+        }
+    }
+
+    /// Fails if: deleting a session leaves its row or a device bound to it,
+    /// takes another session or that session's device with it, or answers
+    /// an error for a session that is already gone.
+    #[tokio::test]
+    async fn delete_removes_the_session_and_the_devices_bound_to_it() {
+        database_test!(|db| async move {
+            // A revocation writes the device flag, which is stored on the user
+            db.insert_user(&User {
+                id: USER.to_string(),
+                username: "SessionDelete".to_string(),
+                discriminator: "1007".to_string(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+
+            let gone = session("01JA000000000000000000SDS1");
+            let kept = session("01JA000000000000000000SDS2");
+            db.insert_session(&gone).await.unwrap();
+            db.insert_session(&kept).await.unwrap();
+
+            let gone_device = device("0a", &gone.id);
+            let kept_device = device("0b", &kept.id);
+            db.insert_e2ee_identity(&gone_device).await.unwrap();
+            db.insert_e2ee_identity(&kept_device).await.unwrap();
+            assert_eq!(
+                db.fetch_sessions(USER).await.unwrap().len(),
+                2,
+                "the control: both sessions are stored"
+            );
+            assert_eq!(
+                db.fetch_e2ee_identities(USER).await.unwrap().len(),
+                2,
+                "the control: both devices are stored"
+            );
+
+            gone.clone()
+                .delete(&db)
+                .await
+                .expect("the session is deleted");
+
+            assert!(db.fetch_session(&gone.id).await.is_err(), "the row was left");
+            assert!(
+                db.fetch_session_by_token(&gone.token).await.is_err(),
+                "the token still finds a session"
+            );
+            assert!(
+                db.fetch_e2ee_identity(USER, &gone_device.device_id)
+                    .await
+                    .is_err(),
+                "the device outlived its session"
+            );
+
+            assert!(db.fetch_session(&kept.id).await.is_ok(), "another session went with it");
+            assert!(
+                db.fetch_e2ee_identity(USER, &kept_device.device_id)
+                    .await
+                    .is_ok(),
+                "another session's device went with it"
+            );
+
+            // A session that is already gone: nothing to remove, no error
+            gone.delete(&db)
+                .await
+                .expect("deleting it again is not an error");
+            assert_eq!(db.fetch_sessions(USER).await.unwrap().len(), 1);
+            assert_eq!(db.fetch_e2ee_identities(USER).await.unwrap().len(), 1);
+        });
+    }
+
+    /// The body of `Session::delete` as written above, comment lines and
+    /// all whitespace dropped
+    fn delete_body() -> String {
+        const SOURCE: &str = include_str!("model.rs");
+        // Braces are written as escapes here so that the ones in this
+        // module still pair up for a scan that counts them
+        const SIGNATURE: &str = "pub async fn delete(self, db: &Database) -> Result<()> \u{7b}\n";
+        const END: &str = "\n    \u{7d}\n";
+
+        // The first match is the method: this module comes after it
+        let start = SOURCE.find(SIGNATURE).expect("`Session::delete`") + SIGNATURE.len();
+        let end = start + SOURCE[start..].find(END).expect("the end of `Session::delete`");
+
+        SOURCE[start..end]
+            .lines()
+            .filter(|line| !line.trim_start().starts_with("//"))
+            .flat_map(str::chars)
+            .filter(|ch| !ch.is_whitespace())
+            .collect()
+    }
+
+    /// Nothing here can make the device revocation fail (the reference
+    /// driver's calls behind it never do) or read a published event, so the
+    /// order inside `Session::delete` is pinned on the source instead.
+    ///
+    /// Fails if: the row delete is no longer the first step or no longer
+    /// ends the call on its own error; the event is published before the
+    /// revocation was tried; a failed revocation ends the call (`?`,
+    /// `return`) before the event is published; the publish is put under a
+    /// condition; or the call answers something other than what the
+    /// revocation gave.
+    #[test]
+    fn delete_publishes_the_event_whatever_the_device_revocation_answers() {
+        let code = delete_body();
+
+        const ROW: &str = "db.delete_session(&self.id).await?;";
+        const DEVICES: &str = "letdevices_revoked=\
+            E2EEIdentity::revoke_devices_for_session(db,&self.user_id,&self.id).await;";
+        const EVENT: &str = "EventV1::DeleteSession";
+        const PUBLISH: &str = ".private(self.user_id).await;";
+
+        let at = |needle: &str| {
+            assert_eq!(code.matches(needle).count(), 1, "`{}` once", needle);
+            code.find(needle).unwrap()
+        };
+
+        assert!(code.starts_with(ROW), "{}", code);
+        assert!(at(ROW) < at(DEVICES));
+        assert!(at(DEVICES) < at(EVENT));
+        assert!(at(EVENT) < at(PUBLISH));
+
+        // Nothing between the row delete and the publish may return early
+        let published = at(PUBLISH) + PUBLISH.len();
+        let between = &code[at(ROW) + ROW.len()..published];
+        assert!(!between.contains('?'), "an early return: {}", between);
+        assert!(!between.contains("return"), "an early return: {}", between);
+
+        // The publish is the last statement, and the revocation's result
+        // is the answer
+        assert_eq!(&code[published..], "devices_revoked", "{}", code);
+
+        assert_eq!(code.matches("delete_session(").count(), 1);
+        assert_eq!(code.matches("revoke_devices_for_session(").count(), 1);
+        assert_eq!(code.matches(".private(").count(), 1);
     }
 }
 

@@ -1798,6 +1798,7 @@ pub(crate) mod tests {
             db.save_session(&session(session_id, user_id))
                 .await
                 .unwrap();
+            crate::e2ee::tests::store_account(db, user_id).await;
         }
 
         let granted = entitlement(ChannelEntitlementState::Active);

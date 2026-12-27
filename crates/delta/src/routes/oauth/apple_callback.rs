@@ -8,13 +8,13 @@ use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
 use nanoid::nanoid;
 use redis_kiss::{get_connection, redis, AsyncCommands};
 use revolt_config::config;
-use revolt_database::{Account, Database, EmailVerification, MFATicket};
+use revolt_database::{Account, Database, MFATicket};
 use revolt_models::v0;
 use rocket::form::Form;
 use rocket::response::Redirect;
 use rocket::State;
 
-use super::google_callback::account_for_verified_email;
+use super::google_callback::{account_for_verified_email, verify_pending_email};
 
 #[derive(FromForm)]
 pub struct AppleCallbackForm {
@@ -179,10 +179,8 @@ async fn callback_inner(
     let mut account =
         if let Some(account) = fetch_by_apple_id(db, &claims.sub).await? {
             account
-        } else if let Some(mut account) = account_for_verified_email(db, &email).await? {
-            account.apple_id = Some(claims.sub.clone());
-            account.save(db).await.map_err(|_| "internal")?;
-            account
+        } else if let Some(account) = account_for_verified_email(db, &email).await? {
+            link_apple_id(db, &account, &claims.sub).await?
         } else {
             Account::new_from_apple(db, email, claims.sub.clone())
                 .await
@@ -196,12 +194,7 @@ async fn callback_inner(
     // Apple has verified ownership of this email. That says nothing about
     // an account that has no email (found by its Apple id): it is stored
     // `Verified` already, and is not written here in any case.
-    if matches!(account.verification, EmailVerification::Pending { .. })
-        && account.real_email().is_some()
-    {
-        account.verification = EmailVerification::Verified;
-        account.save(db).await.map_err(|_| "internal")?;
-    }
+    verify_pending_email(db, &mut account).await?;
 
     // Never bypass a second factor: mirror the password login flow
     let response_login = if account.mfa.is_active() {
@@ -292,4 +285,59 @@ async fn fetch_by_apple_id(
     db.fetch_account_by_apple_id(apple_id)
         .await
         .map_err(|_| "internal")
+}
+
+/// Store the Apple id on the account a verified email found, and return the
+/// account as it is stored after that write.
+///
+/// Only the id is written, and the caller goes on with the returned account,
+/// as in the Google callback (`link_google_id`).
+async fn link_apple_id(
+    db: &Database,
+    account: &Account,
+    apple_id: &str,
+) -> std::result::Result<Account, &'static str> {
+    db.link_account_apple(&account.id, apple_id)
+        .await
+        .map_err(|_| "internal")
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::util::test::TestHarness;
+
+    /// Fails if: linking writes more of the copy it was given than the
+    /// Apple id (a copy read before a password change or a suspension would
+    /// put the old values back), or answers with that copy instead of the
+    /// stored account.
+    #[test]
+    fn linking_writes_only_the_apple_id() {
+        crate::util::test::rt().block_on(async {
+            let harness = TestHarness::new().await;
+            let (stale, _, _) = harness.new_user().await;
+
+            // The row changes after the copy was read
+            assert!(harness
+                .db
+                .replace_account_password(&stale.id, &stale.password, "newer-hash")
+                .await
+                .unwrap());
+            assert!(harness
+                .db
+                .set_account_disabled(&stale.id, true)
+                .await
+                .unwrap());
+
+            let apple_id = TestHarness::rand_string();
+            let linked = super::link_apple_id(&harness.db, &stale, &apple_id)
+                .await
+                .expect("the stored account");
+            assert_eq!(linked.apple_id, Some(apple_id));
+            assert_eq!(linked.password, "newer-hash");
+            assert!(linked.disabled, "the callback must see the stored flag");
+
+            let stored = harness.db.fetch_account(&stale.id).await.unwrap();
+            assert_eq!(stored, linked);
+        })
+    }
 }
