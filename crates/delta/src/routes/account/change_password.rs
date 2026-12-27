@@ -36,7 +36,7 @@ pub struct DataChangePassword {
 pub async fn change_password(
     db: &State<Database>,
     validated_ticket: Option<ValidatedTicket>,
-    mut account: Account,
+    account: Account,
     data: Json<DataChangePassword>,
 ) -> Result<EmptyResponse> {
     let data = data.into_inner();
@@ -86,16 +86,28 @@ pub async fn change_password(
         return Err(create_error!(InvalidCredentials));
     }
 
-    // Hash and replace password
-    account.password = hash_password(data.password)?;
+    // Hash the new password
+    let new_hash = hash_password(data.password)?;
 
-    // The account has a password its owner knows from here on. Cleared in
-    // the same save as the hash, so the flag and the hash it describes
-    // never disagree in storage
-    account.password_absent = false;
+    // Commit to database. Either write stores the hash and clears
+    // `password_absent` together, so the flag and the hash it describes
+    // never disagree in storage, and writes nothing else on the account.
+    //
+    // It applies only while the stored account is still as it was read: it
+    // holds the hash the current password was checked against, or still has
+    // no password. A password set or changed in the meantime is not
+    // replaced, and the refusal reads as a wrong password does. No attempt
+    // is counted: what was sent was right when the account was read.
+    let replaced = if account.password_absent {
+        db.set_first_account_password(&account.id, &new_hash).await?
+    } else {
+        db.replace_account_password(&account.id, &account.password, &new_hash)
+            .await?
+    };
 
-    // Commit to database
-    account.save(db).await?;
+    if !replaced {
+        return Err(create_error!(InvalidCredentials));
+    }
 
     tv_cascade("a password change", tv_on_password_changed(db, &account.id))
         .await
@@ -107,7 +119,9 @@ pub async fn change_password(
 #[cfg(test)]
 mod tests {
     use crate::{rocket, util::test::TestHarness};
-    use revolt_database::{Account, MFATicket, Session, Totp};
+    use revolt_database::{
+        util::password::hash_password, Account, MFATicket, Session, Totp, ValidatedTicket,
+    };
     use revolt_models::v0;
     use revolt_result::{Error, ErrorType};
     use rocket::http::{ContentType, Header, Status};
@@ -158,7 +172,7 @@ mod tests {
 
     /// An account with no password sets its first one with a validated
     /// ticket and no current password. The flag is cleared in the same
-    /// save, and the new password then logs in and mints a ticket.
+    /// write, and the new password then logs in and mints a ticket.
     #[test]
     fn change_clears_the_password_absent_flag() {
         crate::util::test::rt().block_on(async {
@@ -620,6 +634,136 @@ mod tests {
             let after = stored(&harness, &account).await;
             assert!(after.verify_password("password_insecure").is_ok());
             assert_eq!(attempts(&after), None, "nothing was guessed");
+        })
+    }
+
+    /// The route itself, with `account` as the copy its guard loaded and
+    /// `ticket` as the ticket guard's value. No request can hold a copy
+    /// still while the stored account changes, so the tests below hand one
+    /// over. The error type comes back on failure.
+    async fn change_with_copy(
+        harness: &TestHarness,
+        account: Account,
+        ticket: Option<ValidatedTicket>,
+        current_password: Option<&str>,
+        password: &str,
+    ) -> Option<ErrorType> {
+        super::change_password(
+            rocket::State::from(&harness.db),
+            ticket,
+            account,
+            rocket::serde::json::Json(super::DataChangePassword {
+                password: password.to_string(),
+                current_password: current_password.map(str::to_string),
+            }),
+        )
+        .await
+        .err()
+        .map(|error| error.error_type)
+    }
+
+    /// Fails if: a request that read the account before another password
+    /// change replaces the newer password with its own, gets any answer but
+    /// the wrong-password one, or has an attempt counted; or the route
+    /// called this way cannot change a password at all (the control).
+    #[test]
+    fn a_copy_read_before_another_change_cannot_replace_the_newer_password() {
+        crate::util::test::rt().block_on(async {
+            let harness = TestHarness::new().await;
+            let (account, _, _) = harness.new_user().await;
+
+            // The copy a request holds once its guard has loaded the account
+            let stale = stored(&harness, &account).await;
+
+            // Another request changes the password before that one writes
+            let newer = hash_password("newer password".to_string()).unwrap();
+            assert!(
+                harness
+                    .db
+                    .replace_account_password(&account.id, &stale.password, &newer)
+                    .await
+                    .unwrap(),
+                "the control: the change in between applies"
+            );
+
+            // The old password is right for the copy, so the check passes
+            let error = change_with_copy(
+                &harness,
+                stale,
+                None,
+                Some("password_insecure"),
+                "late password",
+            )
+            .await;
+            assert!(
+                matches!(error, Some(ErrorType::InvalidCredentials)),
+                "expected `InvalidCredentials`, got {:?}",
+                error
+            );
+
+            let after = stored(&harness, &account).await;
+            assert_eq!(after.password, newer, "the newer password was replaced");
+            assert!(!after.password_absent);
+            assert_eq!(attempts(&after), None, "no attempt may be counted");
+
+            // The control: with the copy as stored, the same call applies
+            let fresh = stored(&harness, &account).await;
+            let error = change_with_copy(
+                &harness,
+                fresh,
+                None,
+                Some("newer password"),
+                "third password",
+            )
+            .await;
+            assert!(error.is_none(), "the control: got {:?}", error);
+            assert!(stored(&harness, &account)
+                .await
+                .verify_password("third password")
+                .is_ok());
+        })
+    }
+
+    /// Fails if: a request that read an account with no password, and holds
+    /// a validated ticket, replaces a first password that was set after it
+    /// read the account, or gets any answer but the wrong-password one.
+    #[test]
+    fn a_copy_read_before_the_first_password_was_set_cannot_replace_it() {
+        crate::util::test::rt().block_on(async {
+            let harness = TestHarness::new().await;
+            let (account, _) = without_password(&harness).await;
+
+            let stale = stored(&harness, &account).await;
+            assert!(
+                stale.password_absent,
+                "the control: the copy has no password"
+            );
+
+            // Another request sets the first password before that one writes
+            let newer = hash_password("newer password".to_string()).unwrap();
+            assert!(
+                harness
+                    .db
+                    .set_first_account_password(&account.id, &newer)
+                    .await
+                    .unwrap(),
+                "the control: the first password is set in between"
+            );
+
+            // The account's own validated ticket, as the guard hands it over
+            let ticket = ValidatedTicket(MFATicket::new(account.id.to_string(), true));
+            let error =
+                change_with_copy(&harness, stale, Some(ticket), None, "late password").await;
+            assert!(
+                matches!(error, Some(ErrorType::InvalidCredentials)),
+                "expected `InvalidCredentials`, got {:?}",
+                error
+            );
+
+            let after = stored(&harness, &account).await;
+            assert_eq!(after.password, newer, "the first password was replaced");
+            assert!(!after.password_absent);
+            assert_eq!(attempts(&after), None, "no attempt may be counted");
         })
     }
 }

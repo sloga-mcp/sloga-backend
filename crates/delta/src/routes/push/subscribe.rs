@@ -6,9 +6,9 @@ use base64::{
     },
     Engine,
 };
-use revolt_database::{is_invalid_session, Database, Session, User};
+use revolt_database::{is_invalid_session, Database, Session, User, WebPushSubscription};
 use revolt_models::v0;
-use revolt_result::{create_database_error, create_error, Error, Result};
+use revolt_result::{create_error, Error, Result};
 use rocket::{serde::json::Json, State};
 use rocket_empty::EmptyResponse;
 
@@ -142,7 +142,7 @@ fn must_drop_chats_only(user: &User, session: &Session) -> bool {
 #[post("/subscribe", data = "<data>")]
 pub async fn subscribe(
     db: &State<Database>,
-    mut session: Session,
+    session: Session,
     user: std::result::Result<User, Error>,
     data: Json<v0::WebPushSubscription>,
 ) -> Result<EmptyResponse> {
@@ -169,12 +169,15 @@ pub async fn subscribe(
         Err(error) => return Err(error),
     };
 
-    session.subscription = Some(sanitize_push_preferences(data, drop_chats_only).into());
-    session
-        .save(db)
-        .await
-        .map(|_| EmptyResponse)
-        .map_err(|_| create_database_error!("save", "session"))
+    // Only the subscription is written, and only to a session that is still
+    // stored: the copy in hand was read before the body came in, and the
+    // session may have been signed out or changed since
+    let subscription: WebPushSubscription = sanitize_push_preferences(data, drop_chats_only).into();
+    if !db.set_session_subscription(&session.id, &subscription).await? {
+        return Err(create_error!(InvalidSession));
+    }
+
+    Ok(EmptyResponse)
 }
 
 #[cfg(test)]
@@ -191,6 +194,7 @@ mod tests {
     use crate::util::test::TestHarness;
     use revolt_result::Error;
     use rocket::http::{ContentType, Header, Status};
+    use rocket::serde::json::Json;
 
     #[test]
     fn accepts_every_endpoint_shape_seen_in_prod() {
@@ -822,6 +826,134 @@ mod tests {
         assert_eq!(
             stored_preferences(&harness, &session, ON, ON).await,
             (None, ON)
+        );
+    }
+
+    /// What `subscribe_body(BROWSER_ENDPOINT, None)` posts, as the handler
+    /// is handed it
+    fn browser_subscription() -> v0::WebPushSubscription {
+        v0::WebPushSubscription {
+            endpoint: BROWSER_ENDPOINT.to_string(),
+            kind: None,
+            ..valid()
+        }
+    }
+
+    /// The type of the error, or "ok"
+    fn outcome<T>(result: revolt_result::Result<T>) -> String {
+        match result {
+            Ok(_) => "ok".to_string(),
+            Err(error) => format!("{:?}", error.error_type),
+        }
+    }
+
+    #[test]
+    fn a_session_deleted_before_the_write_is_not_stored_again() {
+        crate::util::test::rt()
+            .block_on(a_session_deleted_before_the_write_is_not_stored_again_case())
+    }
+
+    /// The session is deleted (a sign-out) after the guard read it and
+    /// before the handler writes. No request can time that, so the handler
+    /// is called with the copy the guard had read.
+    ///
+    /// Fails if: the subscribe answers anything but `InvalidSession`, or a
+    /// session is stored afterwards under the id, the token or the user.
+    /// The control: the same call subscribes a session that is still stored.
+    async fn a_session_deleted_before_the_write_is_not_stored_again_case() {
+        let harness = TestHarness::new().await;
+        let db = &harness.db;
+        let (_, session, user) = harness.new_user().await;
+        let (_, live, live_user) = harness.new_user().await;
+
+        db.delete_session(&session.id)
+            .await
+            .expect("the session removed");
+        assert!(
+            db.fetch_session(&session.id).await.is_err(),
+            "the control: the row is gone"
+        );
+
+        let answer = super::subscribe(
+            rocket::State::from(db),
+            session.clone(),
+            Ok(user),
+            Json(browser_subscription()),
+        )
+        .await;
+        assert_eq!(outcome(answer), "InvalidSession");
+
+        assert!(
+            db.fetch_session(&session.id).await.is_err(),
+            "a session is stored under the id again"
+        );
+        assert!(
+            db.fetch_session_by_token(&session.token).await.is_err(),
+            "a session is stored under the token again"
+        );
+        assert!(db
+            .fetch_sessions(&session.user_id)
+            .await
+            .expect("the sessions")
+            .is_empty());
+
+        let answer = super::subscribe(
+            rocket::State::from(db),
+            live.clone(),
+            Ok(live_user),
+            Json(browser_subscription()),
+        )
+        .await;
+        assert_eq!(outcome(answer), "ok");
+        let stored = stored_subscription(&harness, &live.id)
+            .await
+            .expect("subscription should be stored");
+        assert_eq!(stored.endpoint, BROWSER_ENDPOINT);
+    }
+
+    #[test]
+    fn a_subscribe_writes_nothing_but_the_subscription() {
+        crate::util::test::rt().block_on(a_subscribe_writes_nothing_but_the_subscription_case())
+    }
+
+    /// The session is renamed after the guard read it.
+    ///
+    /// Fails if: the subscribe writes back the name of the copy it was
+    /// handed, or anything else of it, along with the subscription.
+    async fn a_subscribe_writes_nothing_but_the_subscription_case() {
+        let harness = TestHarness::new().await;
+        let db = &harness.db;
+        let (_, session, user) = harness.new_user().await;
+
+        assert!(
+            db.rename_session(&session.id, &session.user_id, "Renamed since")
+                .await
+                .expect("the rename"),
+            "the control: the session is renamed"
+        );
+        assert_ne!(session.name, "Renamed since", "the copy is the older one");
+
+        let answer = super::subscribe(
+            rocket::State::from(db),
+            session.clone(),
+            Ok(user),
+            Json(browser_subscription()),
+        )
+        .await;
+        assert_eq!(outcome(answer), "ok");
+
+        let stored = db
+            .fetch_session(&session.id)
+            .await
+            .expect("session should exist");
+        assert_eq!(stored.name, "Renamed since");
+        assert_eq!(stored.token, session.token);
+        assert_eq!(
+            stored
+                .subscription
+                .expect("subscription should be stored")
+                .endpoint,
+            BROWSER_ENDPOINT
         );
     }
 }

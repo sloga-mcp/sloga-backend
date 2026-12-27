@@ -105,8 +105,10 @@ revolt-config = { workspace = true, features = ["test"] }
 ed25519-dalek = { workspace = true }
 # `TestHarness`'s `Drop` deletes the throwaway database it created. Declared
 # here rather than in `[dependencies]` so the teardown path is not compiled
-# into the delta binary.
-revolt-database = { workspace = true, features = ["test-teardown"] }
+# into the delta binary. `test-fixtures` is here for the same reason: the
+# whole-document account and session saves the tests store rows through are
+# not compiled into it either.
+revolt-database = { workspace = true, features = ["test-teardown", "test-fixtures"] }
 # `MockStripe` for `TestHarness::stripe`, so route tests script Stripe
 # instead of reaching the network. Test builds only.
 revolt-payments = { workspace = true, features = ["test-mock"] }

@@ -1,7 +1,6 @@
-use crate::{Account, Database, Session};
+use crate::{models::sessions::live_account, Account, Session};
 use revolt_result::Error;
 use rocket::{
-    http::Status,
     request::{FromRequest, Outcome},
     Request,
 };
@@ -11,20 +10,11 @@ impl<'r> FromRequest<'r> for Account {
     type Error = Error;
 
     async fn from_request(request: &'r Request<'_>) -> Outcome<Self, Self::Error> {
+        // The `Session` guard goes first: it refuses a guest. The lookup it
+        // ran has read the account already, so that copy is taken and the
+        // account is not read a second time.
         match request.guard::<Session>().await {
-            Outcome::Success(session) => {
-                if let Ok(account) = request
-                    .rocket()
-                    .state::<Database>()
-                    .expect("`Database`")
-                    .fetch_account(&session.user_id)
-                    .await
-                {
-                    Outcome::Success(account)
-                } else {
-                    Outcome::Error((Status::InternalServerError, create_error!(InternalError)))
-                }
-            }
+            Outcome::Success(_) => live_account(request).await,
             Outcome::Forward(_) => unreachable!(),
             Outcome::Error(err) => Outcome::Error(err),
         }

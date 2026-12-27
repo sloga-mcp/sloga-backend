@@ -645,6 +645,8 @@ mod tests {
     async fn claimed_deletion_is_refused_case() {
         let harness = TestHarness::new().await;
         let (mut account, session, _) = harness.new_user().await;
+        // The account as a request let in just before the claim holds it
+        let mut before = account.clone();
 
         // What a claim leaves behind, seeded through the targeted write
         // (`save_account` never writes `deletion`); the session is kept
@@ -670,11 +672,19 @@ mod tests {
         let ticket = validated_ticket(&harness, &account.id).await;
         let (status, error) = request_deletion(&harness, &session, Some(&ticket.token)).await;
 
-        assert_eq!(status, Status::BadRequest, "{:?}", error);
+        // The session of a claimed account is turned away before the route
+        // runs, as an unknown token is. A refused guard puts only its status
+        // on the wire, so there is no error type to read here
+        assert_eq!(status, Status::Unauthorized, "{:?}", error);
+
+        // A request that got in just before the claim still holds the
+        // account as it was. The write behind the route answers by what is
+        // stored, not by that copy
+        let refused = before.start_account_deletion(&harness.db).await;
         assert!(
-            matches!(error, Some(ErrorType::InvalidOperation)),
+            matches!(&refused, Err(error) if matches!(error.error_type, ErrorType::InvalidOperation)),
             "{:?}",
-            error
+            refused
         );
 
         let stored = harness.db.fetch_account(&account.id).await.unwrap();

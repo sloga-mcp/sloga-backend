@@ -681,6 +681,24 @@ mod tests {
         }
     }
 
+    /// The account row behind a stored session. A session without one is
+    /// refused before any guest rule is looked at, so every fixture that
+    /// stores a session stores this for its user id too
+    async fn stored_account(db: &Database, user_id: &str) {
+        let address = format!("{}@example.com", user_id.to_lowercase());
+        let account: crate::Account = serde_json::from_value(serde_json::json!({
+            "_id": user_id,
+            "email": address,
+            "email_normalised": address,
+            "password": "x",
+            "disabled": false,
+            "verification": { "status": "Verified" },
+            "mfa": { "totp_token": { "status": "Disabled" } },
+        }))
+        .expect("test account");
+        db.insert_account(&account).await.unwrap();
+    }
+
     async fn client(db: &Database, with_catcher: bool) -> Client {
         let mut app = rocket::build().manage(db.clone()).mount(
             "/",
@@ -725,6 +743,7 @@ mod tests {
             let ordinary = stored_user("01GUARDHTTPORDINARY0000000", None);
             for user in [&guest, &lapsed, &ordinary] {
                 db.insert_user(user).await.unwrap();
+                stored_account(&db, &user.id).await;
             }
 
             // Both marks, the mark on the session only, the mark on the user
@@ -1117,6 +1136,7 @@ mod tests {
         let ordinary = stored_user("01PAIRHTTPORDINARY00000000", None);
         for user in [&guest, &lapsed, &ordinary] {
             db.insert_user(user).await.unwrap();
+            stored_account(db, &user.id).await;
         }
 
         let plain = stored_session("01PAIRHTTPSESSIONPLAIN0000", &ordinary.id, false);
@@ -1679,6 +1699,9 @@ mod tests {
             );
             for session in [&marked, &unmarked] {
                 db.save_session(session).await.unwrap();
+                // The account is there, so the answers below are about the
+                // user row and nothing else
+                stored_account(&db, &session.user_id).await;
                 assert!(
                     db.fetch_user(&session.user_id).await.is_err(),
                     "the control: session {} has no user row",

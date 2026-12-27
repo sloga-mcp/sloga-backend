@@ -17,11 +17,21 @@ pub async fn verify_email(
     db: &State<Database>,
     code: String,
 ) -> Result<Json<v0::ResponseVerify>> {
-    // Find the account
-    let mut account = db
+    // Find the account. This lookup is also the expiry check: the writes
+    // that spend the token match the token and not its expiry.
+    let account = db
         .fetch_account_with_email_verification(&code)
         .await?;
 
+    confirm_code(db, account, &code).await.map(Json)
+}
+
+/// Spend the token `code` on `account`, the copy the lookup returned.
+///
+/// The copy only picks the branch and names the new address. Whether the
+/// token is still good is settled by the stored account, in the write, so
+/// a copy read before the token was spent changes nothing and gets nothing.
+async fn confirm_code(db: &Database, account: Account, code: &str) -> Result<v0::ResponseVerify> {
     // This link is for accounts that already have an email (password and
     // OAuth accounts). An account with no email gets its first address
     // through a code typed into the app, never through a link, and is never
@@ -35,7 +45,7 @@ pub async fn verify_email(
     // Whether this confirms a move to a new address, not a first address
     let moved = matches!(account.verification, EmailVerification::Moving { .. });
 
-    // Update account email
+    // Spend the token first, and hand something out only if that applied
     let response = if let EmailVerification::Moving { new_email, .. } = &account.verification {
         // Nobody moves to a `.invalid` address
         if is_invalid_tld_address(new_email) {
@@ -43,30 +53,42 @@ pub async fn verify_email(
         }
 
         // Another account may have taken the address since the link was
-        // mailed. Saving would then fail with a server error (on the unique
-        // index, or the reference driver's same check in `save_account`), so
-        // look first and answer as an unknown token does.
+        // mailed: look first and answer as an unknown token does. The write
+        // below refuses a taken address too, with the same answer, should
+        // one be taken between this lookup and it.
         if let Some(holder) = Account::fetch_by_email(db, new_email).await? {
             if holder.id != account.id {
                 return Err(create_error!(InvalidToken));
             }
         }
 
-        account.email = new_email.clone();
-        account.email_normalised = normalise_email(new_email.clone());
+        // Store the new address, verified. It applies only while the
+        // account is still moving with this token, so a link works once
+        let normalised = normalise_email(new_email.clone());
+        if !db
+            .confirm_email_move(&account.id, code, new_email, &normalised)
+            .await?
+        {
+            return Err(create_error!(InvalidToken));
+        }
+
         v0::ResponseVerify::NoTicket
     } else {
+        // Mark as verified. It applies only while this token is still the
+        // pending one, so of any number of requests with one link a single
+        // one gets past here
+        if !db.confirm_email_verification(&account.id, code).await? {
+            return Err(create_error!(InvalidToken));
+        }
+
+        // The login ticket is made only once the token is spent. Should
+        // saving it fail, the token is gone and the person asks for a new
+        // link.
         let mut ticket = MFATicket::new(account.id.to_string(), false);
         ticket.authorised = true;
         ticket.save(db).await?;
         v0::ResponseVerify::WithTicket { ticket: ticket.into() }
     };
-
-    // Mark as verified
-    account.verification = EmailVerification::Verified;
-
-    // Save to database
-    account.save(db).await?;
 
     // A passkey recovery link mailed to the old address must not outlive
     // the move. The move is already stored, so a failure here is logged
@@ -83,7 +105,7 @@ pub async fn verify_email(
         );
     }
 
-    Ok(Json(response))
+    Ok(response)
 }
 
 #[cfg(test)]
@@ -414,6 +436,205 @@ mod tests {
                 recover_token_is_live(&tokens[2]).await,
                 "a first verification withdrew the link"
             );
+        })
+    }
+
+    /// How many MFA tickets the account has. Counting removes them, so the
+    /// next count starts from none.
+    async fn take_tickets(harness: &TestHarness, account_id: &str) -> usize {
+        harness
+            .db
+            .delete_mfa_tickets_for_account(account_id)
+            .await
+            .unwrap()
+    }
+
+    /// A user waiting for its first verification, with `token` as the code
+    async fn pending_user(harness: &TestHarness, token: &str) -> Account {
+        let (mut account, _, _) = harness.new_user().await;
+        account.verification = EmailVerification::Pending {
+            token: token.to_string(),
+            expiry: soon(),
+        };
+        account.save(&harness.db).await.unwrap();
+        account
+    }
+
+    /// Fails if: a code that is wrong, or one that was already used, makes
+    /// a login ticket for the account or answers differently from an
+    /// unknown token; or the right code makes anything but one ticket.
+    #[test]
+    fn a_wrong_or_used_code_mints_no_ticket() {
+        crate::util::test::rt().block_on(async {
+            let harness = TestHarness::new().await;
+            let unknown = unknown_token_answer(&harness).await;
+
+            let token = TestHarness::rand_string();
+            let account = pending_user(&harness, &token).await;
+            assert_eq!(
+                take_tickets(&harness, &account.id).await,
+                0,
+                "the control: the account starts with no ticket"
+            );
+
+            // A wrong code
+            assert_eq!(
+                verify_answer(&harness, &TestHarness::rand_string()).await,
+                unknown
+            );
+            assert_eq!(take_tickets(&harness, &account.id).await, 0);
+            assert!(
+                matches!(
+                    harness
+                        .db
+                        .fetch_account(&account.id)
+                        .await
+                        .unwrap()
+                        .verification,
+                    EmailVerification::Pending { .. }
+                ),
+                "a wrong code verified the account"
+            );
+
+            // The right code makes one ticket
+            let (status, body) = verify_answer(&harness, &token).await;
+            assert_eq!(status, Status::Ok, "{body}");
+            assert_eq!(
+                take_tickets(&harness, &account.id).await,
+                1,
+                "the control: the count sees the ticket the right code made"
+            );
+
+            // The same code again
+            assert_eq!(verify_answer(&harness, &token).await, unknown);
+            assert_eq!(
+                take_tickets(&harness, &account.id).await,
+                0,
+                "a used code made a ticket"
+            );
+        })
+    }
+
+    /// Fails if: a request that read the account before another request
+    /// spent its code still gets a login ticket, or any answer but
+    /// `InvalidToken`. No request can hold its copy still while the code is
+    /// spent, so the copy is handed to the code behind the route.
+    #[test]
+    fn a_copy_read_before_the_code_was_spent_mints_no_ticket() {
+        crate::util::test::rt().block_on(async {
+            let harness = TestHarness::new().await;
+
+            let token = TestHarness::rand_string();
+            let account = pending_user(&harness, &token).await;
+
+            // The copy a second request holds after its lookup
+            let stale = harness
+                .db
+                .fetch_account_with_email_verification(&token)
+                .await
+                .expect("the control: the code is stored and found");
+
+            // The first request spends the code and gets its ticket
+            let (status, body) = verify_answer(&harness, &token).await;
+            assert_eq!(status, Status::Ok, "{body}");
+            assert_eq!(
+                take_tickets(&harness, &account.id).await,
+                1,
+                "the control: the first request got a ticket"
+            );
+
+            let late = super::confirm_code(&harness.db, stale, &token).await;
+            assert!(
+                matches!(
+                    late.as_ref().map_err(|error| &error.error_type),
+                    Err(ErrorType::InvalidToken)
+                ),
+                "expected `InvalidToken`, got {:?}",
+                late
+            );
+            assert_eq!(
+                take_tickets(&harness, &account.id).await,
+                0,
+                "the copy read before the code was spent got a ticket"
+            );
+            assert!(matches!(
+                harness
+                    .db
+                    .fetch_account(&account.id)
+                    .await
+                    .unwrap()
+                    .verification,
+                EmailVerification::Verified
+            ));
+        })
+    }
+
+    /// Fails if: a request that read the account before its move was
+    /// confirmed writes that move a second time later. Here a second move
+    /// has started since, which the late write would cancel.
+    #[test]
+    fn a_copy_read_before_the_move_was_confirmed_changes_nothing() {
+        crate::util::test::rt().block_on(async {
+            let harness = TestHarness::new().await;
+            let (mut mover, _, _) = harness.new_user().await;
+
+            let first_token = TestHarness::rand_string();
+            let first_email = format!("{}@stoat.chat", TestHarness::rand_string());
+            mover.verification = EmailVerification::Moving {
+                new_email: first_email.clone(),
+                token: first_token.clone(),
+                expiry: soon(),
+            };
+            mover.save(&harness.db).await.unwrap();
+
+            // The copy a second request holds after its lookup
+            let stale = harness
+                .db
+                .fetch_account_with_email_verification(&first_token)
+                .await
+                .expect("the control: the code is stored and found");
+
+            // The first request confirms the move
+            let (status, body) = verify_answer(&harness, &first_token).await;
+            assert_eq!(status, Status::Ok, "{body}");
+
+            // Then a second move starts
+            let second_token = TestHarness::rand_string();
+            let second_email = format!("{}@stoat.chat", TestHarness::rand_string());
+            harness
+                .db
+                .set_email_verification(
+                    &mover.id,
+                    &EmailVerification::Moving {
+                        new_email: second_email.clone(),
+                        token: second_token.clone(),
+                        expiry: soon(),
+                    },
+                )
+                .await
+                .unwrap();
+
+            let late = super::confirm_code(&harness.db, stale, &first_token).await;
+            assert!(
+                matches!(
+                    late.as_ref().map_err(|error| &error.error_type),
+                    Err(ErrorType::InvalidToken)
+                ),
+                "expected `InvalidToken`, got {:?}",
+                late
+            );
+
+            let after = harness.db.fetch_account(&mover.id).await.unwrap();
+            assert_eq!(after.email, first_email, "the confirmed address stays");
+            match after.verification {
+                EmailVerification::Moving {
+                    new_email, token, ..
+                } => {
+                    assert_eq!(new_email, second_email);
+                    assert_eq!(token, second_token);
+                }
+                other => panic!("the second move was cancelled: {:?}", other),
+            }
         })
     }
 }

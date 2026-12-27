@@ -132,7 +132,10 @@ mod fixtures {
         /// Another sign-in of this person: another app, with a rate limit
         /// counter of its own
         pub(super) async fn signs_in(&self, harness: &TestHarness, name: &str) -> Session {
-            self.account
+            // Read again: the password may have changed since
+            let account = harness.db.fetch_account(self.id()).await;
+            account
+                .expect("`Account`")
                 .create_session(&harness.db, name.to_string())
                 .await
                 .expect("`Session`")

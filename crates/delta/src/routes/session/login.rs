@@ -58,8 +58,7 @@ pub async fn login(
 
                 // Attempts are counted atomically in the database (3 free,
                 // then locked for 1 minute, 5 minutes on the 4th and 1 hour
-                // on each subsequent one); `account.save` never writes the
-                // lockout
+                // on each subsequent one)
                 if !account.mfa.is_active() {
                     // The password is the only factor: count the attempt
                     // BEFORE verifying it, so concurrent guesses cannot
@@ -89,9 +88,7 @@ pub async fn login(
                     assert_login_allowed(&account, &password).await?;
 
                     // Create a new ticket
-                    let mut ticket = MFATicket::new(account.id, false);
-                    ticket.populate(&account.mfa).await;
-                    ticket.save(db).await?;
+                    let ticket = store_login_ticket(db, &account).await?;
 
                     // Return applicable methods
                     return Ok(Json(v0::ResponseLogin::MFA {
@@ -198,10 +195,9 @@ pub(crate) async fn complete_login(
     let name = name.unwrap_or_else(|| "Unknown".to_string());
 
     // A confirmed (or finished) deletion refuses the login exactly as a
-    // disabled account does. This runs BEFORE the `disabled` check: a stale
-    // whole-document save can write `disabled` back to false while the
-    // deletion stays Scheduled, and the suspension branch below could lift
-    // `disabled` itself. Only a pending (WaitingForVerification) request is
+    // disabled account does. This runs BEFORE the `disabled` check, so the
+    // answer does not depend on what `disabled` says, or on the suspension
+    // branch below. Only a pending (WaitingForVerification) request is
     // cancelled by signing in, in `create_session`
     if matches!(
         account.deletion,
@@ -243,6 +239,26 @@ fn login_refused(user_id: String, suspended_until: Option<Timestamp>) -> v0::Res
         user_id,
         suspended_until,
     }
+}
+
+/// Stores the ticket for the second step of a sign-in whose password was
+/// checked against `account`
+///
+/// `InvalidCredentials`, with no ticket left, if the password was changed
+/// since `account` was read. A reset stores the new hash first and removes
+/// the tickets after, so either the read here sees the new hash or the reset
+/// removes this ticket.
+async fn store_login_ticket(db: &Database, account: &Account) -> Result<MFATicket> {
+    let mut ticket = MFATicket::new(account.id.clone(), false);
+    ticket.populate(&account.mfa).await;
+    ticket.save(db).await?;
+
+    if db.fetch_account(&account.id).await?.password != account.password {
+        db.delete_ticket(&ticket.id).await.ok();
+        return Err(create_error!(InvalidCredentials));
+    }
+
+    Ok(ticket)
 }
 
 /// Checks that only an existing account can fail, so they run once its
@@ -496,6 +512,46 @@ mod tests {
         } else {
             panic!("expected `ResponseLogin::MFA`")
         }
+    }
+
+    /// Fails if: a copy of the account read before its password changed can
+    /// still get a ticket, or the refusal leaves the ticket stored. The
+    /// control: the copy read after the change gets one.
+    #[test]
+    fn a_login_ticket_needs_the_stored_password_hash() {
+        crate::util::test::rt().block_on(async {
+            let harness = TestHarness::new().await;
+            let db = &harness.db;
+            let (stale, _, _) = harness.new_user().await;
+            assert!(db
+                .replace_account_password(&stale.id, &stale.password, "hash-newer")
+                .await
+                .unwrap());
+
+            let refusal = super::store_login_ticket(db, &stale)
+                .await
+                .err()
+                .map(|error| error.error_type);
+            assert!(
+                matches!(refusal, Some(ErrorType::InvalidCredentials)),
+                "expected `InvalidCredentials`, got {:?}",
+                refusal
+            );
+            assert_eq!(
+                db.delete_mfa_tickets_for_account(&stale.id).await.unwrap(),
+                0,
+                "a refused login must leave no ticket"
+            );
+
+            let fresh = db.fetch_account(&stale.id).await.unwrap();
+            let ticket = super::store_login_ticket(db, &fresh)
+                .await
+                .expect("an up to date copy gets a ticket");
+            assert_eq!(
+                db.fetch_ticket_by_token(&ticket.token).await.unwrap().id,
+                ticket.id
+            );
+        })
     }
 
     #[test]
@@ -1171,8 +1227,7 @@ mod tests {
     }
 
     /// A confirmed or finished deletion refuses the login, even with
-    /// `disabled` false (a stale whole-document save can write it back), and
-    /// stores no session
+    /// `disabled` false, and stores no session
     ///
     /// A confirmed deletion answers as a disabled account does. A finished
     /// one has no email any more (`Account::real_email`), so the email

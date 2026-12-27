@@ -328,6 +328,7 @@ impl Totp {
 
 impl Account {
     /// Save model
+    #[cfg(any(test, feature = "test-fixtures"))]
     pub async fn save(&self, db: &Database) -> Result<()> {
         db.save_account(self).await
     }
@@ -566,14 +567,15 @@ impl Account {
                 email_absent: false,
             };
 
-            // Send email verification, then insert the account; the
-            // targeted write in `start_email_verification` needs an
-            // existing document, so the first write here stays a full save
+            // Send email verification, then insert the account with the
+            // pending state already on it: the targeted write in
+            // `start_email_verification` needs a document that exists. An
+            // insert, so an id that is taken is refused, never overwritten
             if verify_email {
                 account.prepare_email_verification().await?;
             }
 
-            account.save(db).await?;
+            db.insert_account(&account).await?;
 
             // Create and push event
             EventV1::CreateAccount {
@@ -652,7 +654,7 @@ impl Account {
             email_absent: false,
         };
 
-        account.save(db).await?;
+        db.insert_account(&account).await?;
 
         EventV1::CreateAccount {
             account: account.clone(),
@@ -668,7 +670,8 @@ impl Account {
     /// Signing in cancels a pending account deletion. If the account's
     /// deletion has been confirmed (or the account deleted) by the time the
     /// session is stored, the session is removed again and the login fails
-    /// with `InvalidSession`.
+    /// with `InvalidSession`. The same if the account's password was changed
+    /// since this copy of the account was read.
     ///
     /// A guest account is refused with `GuestNotAllowed`, whichever way it
     /// signed in: the sessions made here are ordinary ones, and a guest's
@@ -712,26 +715,32 @@ impl Account {
             guest: false,
         };
 
-        // Save to database
-        db.save_session(&session).await?;
+        // A new row: an insert never writes over a session that exists
+        db.insert_session(&session).await?;
 
         // A confirm that claimed the deletion before the cancel above leaves
         // the account Scheduled (and disabled in the same write). Read it
         // again now that the session exists, so a login racing a confirm
-        // can never keep a session. `disabled` alone is not checked here:
+        // can never keep a session. The same for a password that is no
+        // longer the one this sign-in was checked against: a reset that
+        // signs out everywhere stores the new hash first and removes the
+        // sessions after, so either this read sees the new hash or the reset
+        // removes this session. `disabled` alone is not checked here:
         // suspension is handled by the callers
-        let deletion = match db.fetch_account(&self.id).await {
-            Ok(account) => account.deletion,
+        let stored = match db.fetch_account(&self.id).await {
+            Ok(account) => account,
             Err(error) => {
                 Account::discard_session(db, &session.id).await;
                 return Err(error);
             }
         };
 
-        if matches!(
-            deletion,
-            Some(DeletionInfo::Scheduled { .. } | DeletionInfo::Deleted)
-        ) {
+        if stored.password != self.password
+            || matches!(
+                stored.deletion,
+                Some(DeletionInfo::Scheduled { .. } | DeletionInfo::Deleted)
+            )
+        {
             Account::discard_session(db, &session.id).await;
             return Err(create_error!(InvalidSession));
         }
@@ -838,8 +847,8 @@ impl Account {
             guest: true,
         };
 
-        // Save to database
-        db.save_session(&session).await?;
+        // A new row, as in `create_session`
+        db.insert_session(&session).await?;
 
         Ok(session)
     }
@@ -949,6 +958,22 @@ impl Account {
 
     /// Send account verification to new email
     pub async fn start_email_move(&mut self, db: &Database, new_email: String) -> Result<()> {
+        let mail_configured = !config().await.api.smtp.host.is_empty();
+
+        self.start_email_move_with(db, new_email, mail_configured)
+            .await
+    }
+
+    /// `start_email_move`, with whether the server sends mail passed in
+    ///
+    /// With no mail there is no link to confirm: the new address is stored
+    /// at once.
+    async fn start_email_move_with(
+        &mut self,
+        db: &Database,
+        new_email: String,
+        mail_configured: bool,
+    ) -> Result<()> {
         // This method should and will never be called on an unverified account,
         // but just validate this just in case.
         if let EmailVerification::Pending { .. } = self.verification {
@@ -971,7 +996,7 @@ impl Account {
 
         let config = config().await;
 
-        if !config.api.smtp.host.is_empty() {
+        if mail_configured {
             let templates = email_templates().await;
 
             let token = nanoid!(32);
@@ -1005,9 +1030,19 @@ impl Account {
             self.email_normalised = normalise_email(new_email.clone());
             self.email = new_email;
 
-            // No targeted op covers the email fields, and no SMTP round
-            // trip happens on this branch
-            self.save(db).await
+            // Write only the two email fields, so a stale copy cannot
+            // revert the rest of the account
+            let applied = db
+                .set_account_email(&self.id, &self.email, &self.email_normalised)
+                .await?;
+
+            // Not applied: the account is gone. A copy with no email never
+            // gets here, it is refused above
+            if applied {
+                Ok(())
+            } else {
+                Err(create_error!(UnknownUser))
+            }
         }
     }
 
@@ -1291,8 +1326,8 @@ impl Account {
             // ticket is verified in delta (`routes/mfa/create_ticket.rs`),
             // which takes that response itself and never passes it here.
             // What does arrive here is a passkey offered to the login second
-            // step, and that step must never accept one (plan rule R8). No
-            // lockout attempt is counted for it.
+            // step, and that step must never accept one. No lockout attempt
+            // is counted for it.
             v0::MFAResponse::Passkey { .. } => {
                 return Err(create_error!(DisallowedMFAMethod));
             }
@@ -1416,9 +1451,16 @@ impl Account {
     /// `disabled` is stored BEFORE the sessions and devices go: a failed
     /// revocation then answers its error with the account already disabled,
     /// never a user logged out who can sign straight back in
+    ///
+    /// Only `disabled` is written, so a copy read before another change
+    /// cannot revert it. `UnknownUser` if the account is gone, and then no
+    /// row is made for it.
     pub async fn disable(&mut self, db: &Database) -> Result<()> {
+        if !db.set_account_disabled(&self.id, true).await? {
+            return Err(create_error!(UnknownUser));
+        }
+
         self.disabled = true;
-        self.save(db).await?;
         self.delete_all_sessions(db, None).await
     }
 
@@ -1430,8 +1472,8 @@ impl Account {
                 .unwrap(),
         });
 
-        // `save_account` never writes `deletion`, so it goes through the
-        // targeted op; `disable` then saves the rest
+        // Two targeted writes: `deletion` here, then `disabled` in
+        // `disable`. Nothing else on the account is written
         db.set_account_deletion(&self.id, deletion.clone()).await?;
         self.deletion = deletion;
 
@@ -1440,12 +1482,21 @@ impl Account {
 
     /// Removes all information from the account and marks it as fully deleted
     pub async fn mark_deleted(&mut self, db: &Database) -> Result<()> {
-        // An account with no email keeps its stand-in in the stored row:
-        // `save_account` does not write the email fields of such a copy
-        self.email = format!("Deleted User {}", &self.id);
-        self.email_normalised = format!("Deleted User {}", &self.id);
-
-        self.save(db).await?;
+        // Only the two email fields are written, so a copy read before
+        // another change cannot revert the rest. The write is tried whatever
+        // this copy says about having an email, and it is the stored row
+        // that decides: an account stored with no email never matches, and
+        // keeps its stand-in there and in this copy. A write that matched
+        // nothing is not an error here: for an account that is gone, the
+        // next write answers `UnknownUser`
+        let tombstone = format!("Deleted User {}", &self.id);
+        if db
+            .set_account_email(&self.id, &tombstone, &tombstone)
+            .await?
+        {
+            self.email = tombstone.clone();
+            self.email_normalised = tombstone;
+        }
 
         // The Google and Apple ids go too, or a returning user's OAuth
         // sign-in finds this dead account forever. `save_account` cannot
@@ -1667,6 +1718,40 @@ mod tests {
         });
     }
 
+    /// Fails if: a copy of the account read before its password changed can
+    /// still get a session, or the refusal leaves the session stored. The
+    /// control: the copy read after the change gets one.
+    #[tokio::test]
+    async fn create_session_needs_the_stored_password_hash() {
+        database_test!(|db| async move {
+            let id = "01ACCOUNTSIGNINNEWHASH0000";
+            let stale = seed(&db, id, None).await;
+            assert!(db
+                .replace_account_password(id, "hash-original", "hash-newer")
+                .await
+                .unwrap());
+            assert_eq!(stale.password, "hash-original", "the control: a stale copy");
+
+            let error = stale
+                .create_session(&db, "web".to_string())
+                .await
+                .expect_err("a stale copy must get no session");
+            assert!(
+                matches!(error.error_type, ErrorType::InvalidSession),
+                "expected InvalidSession, got {:?}",
+                error.error_type
+            );
+            assert!(
+                session_ids(&db, id).await.is_empty(),
+                "a refused login must leave no session"
+            );
+
+            let fresh = db.fetch_account(id).await.unwrap();
+            let session = fresh.create_session(&db, "web".to_string()).await.unwrap();
+            assert_eq!(session_ids(&db, id).await, vec![session.id]);
+        });
+    }
+
     #[tokio::test]
     async fn create_session_clears_an_expired_pending_deletion() {
         database_test!(|db| async move {
@@ -1717,8 +1802,8 @@ mod tests {
         });
     }
 
-    /// The re-check looks at the deletion only; refusing suspended accounts
-    /// is the callers' job
+    /// The re-check looks at the deletion and the password hash only;
+    /// refusing suspended accounts is the callers' job
     #[tokio::test]
     async fn create_session_does_not_check_disabled() {
         database_test!(|db| async move {
@@ -2862,6 +2947,210 @@ mod tests {
             assert!(acct.ticket_methods(&db).await.unwrap().is_empty());
         });
     }
+
+    /// Fails if: `disable` writes back anything but `disabled` from the copy
+    /// it is called on. The copy here was read before a password change.
+    #[tokio::test]
+    async fn disable_with_a_stale_copy_keeps_a_newer_password() {
+        database_test!(|db| async move {
+            let id = "01ACCOUNTDISABLESTALE00000";
+            let mut stale = seed(&db, id, None).await;
+            stale.create_session(&db, "web".to_string()).await.unwrap();
+
+            // The password changes after this copy was read
+            assert!(db
+                .replace_account_password(id, "hash-original", "hash-newer")
+                .await
+                .unwrap());
+            assert_eq!(stale.password, "hash-original", "the control: a stale copy");
+
+            stale.disable(&db).await.unwrap();
+
+            let stored = db.fetch_account(id).await.unwrap();
+            assert_eq!(
+                stored.password, "hash-newer",
+                "disabling must not put an older password back"
+            );
+            assert!(stored.disabled, "the account must be stored disabled");
+            assert!(stale.disabled, "memory and storage must agree");
+            assert!(
+                session_ids(&db, id).await.is_empty(),
+                "a disabled account keeps no session"
+            );
+        });
+    }
+
+    /// Fails if: `mark_deleted` writes back the password or the MFA state of
+    /// the copy it is called on. The copy here was read before both changed.
+    #[tokio::test]
+    async fn mark_deleted_with_a_stale_copy_keeps_a_newer_password_and_totp() {
+        database_test!(|db| async move {
+            let id = "01ACCOUNTMARKDELETEDSTALE0";
+            let scheduled = DeletionInfo::Scheduled { after: long_ago() };
+            let mut stale = seed(&db, id, Some(scheduled)).await;
+
+            // Both change after this copy was read
+            assert!(db
+                .replace_account_password(id, "hash-original", "hash-newer")
+                .await
+                .unwrap());
+            assert!(db.begin_totp_setup(id, "secret-newer").await.unwrap());
+            assert!(db.enable_totp(id, "secret-newer").await.unwrap());
+            assert_eq!(stale.password, "hash-original", "the control: a stale copy");
+            assert_eq!(stale.mfa.totp_token, Totp::Disabled, "the control: a stale copy");
+
+            stale.mark_deleted(&db).await.unwrap();
+
+            let enabled = Totp::Enabled {
+                secret: "secret-newer".to_string(),
+            };
+            let stored = db.fetch_account(id).await.unwrap();
+            assert_eq!(
+                stored.password, "hash-newer",
+                "deleting must not put an older password back"
+            );
+            assert_eq!(
+                stored.mfa.totp_token, enabled,
+                "deleting must not turn a newer authenticator off"
+            );
+            assert_eq!(stored.deletion, Some(DeletionInfo::Deleted));
+            assert_eq!(stored.email, format!("Deleted User {id}"));
+            assert_eq!(stored.email_normalised, format!("Deleted User {id}"));
+            assert_eq!(stale.email, stored.email, "memory and storage must agree");
+        });
+    }
+
+    /// Fails if: an email move on a server that sends no mail writes back
+    /// anything but the address from the copy it is called on. The copy here
+    /// was read before the account was disabled.
+    ///
+    /// The switch is passed in: the test config has mail on, and this
+    /// crate's tests cannot overwrite the config.
+    #[tokio::test]
+    async fn an_email_move_without_mail_writes_only_the_address() {
+        database_test!(|db| async move {
+            let id = "01ACCOUNTMOVENOMAILSTALE00";
+            let mut stale = seed(&db, id, None).await;
+
+            // The account is disabled after this copy was read
+            assert!(db.set_account_disabled(id, true).await.unwrap());
+            assert!(!stale.disabled, "the control: a stale copy");
+
+            stale
+                .start_email_move_with(&db, "Moved.Address@example.test".to_string(), false)
+                .await
+                .unwrap();
+
+            let stored = db.fetch_account(id).await.unwrap();
+            assert_eq!(stored.email, "Moved.Address@example.test");
+            assert_eq!(stored.email_normalised, "movedaddress@example.test");
+            assert!(stored.disabled, "moving the address must not enable the account");
+            assert_eq!(stored.verification, EmailVerification::Verified);
+            assert_eq!(stored.password, "hash-original");
+
+            // Memory agrees with what was stored
+            assert_eq!(stale.email, stored.email);
+            assert_eq!(stale.email_normalised, stored.email_normalised);
+        });
+    }
+
+    /// Each sign-in stores a session of its own and leaves the earlier ones
+    /// as they were
+    #[tokio::test]
+    async fn create_session_twice_stores_two_sessions() {
+        database_test!(|db| async move {
+            let id = "01ACCOUNTSIGNINTWICE000000";
+            let acct = seed(&db, id, None).await;
+
+            let first = acct.create_session(&db, "web".to_string()).await.unwrap();
+            let second = acct.create_session(&db, "phone".to_string()).await.unwrap();
+            assert_ne!(first.id, second.id);
+            assert_ne!(first.token, second.token);
+
+            let mut stored = session_ids(&db, id).await;
+            stored.sort();
+            let mut expected = vec![first.id.clone(), second.id.clone()];
+            expected.sort();
+            assert_eq!(stored, expected);
+
+            // The second sign-in left the first session as it was
+            let kept = db.fetch_session(&first.id).await.unwrap();
+            assert_eq!(kept.name, "web");
+            assert_eq!(kept.token, first.token);
+
+            let found = db.fetch_session_by_token(&second.token).await.unwrap();
+            assert_eq!(found.id, second.id);
+            assert_eq!(found.name, "phone");
+        });
+    }
+
+    /// Assert that a write for an account with no stored row was refused
+    /// with `UnknownUser`, and that it stored no row
+    async fn assert_gone_stays_gone(
+        db: &crate::Database,
+        id: &str,
+        result: revolt_result::Result<()>,
+    ) {
+        let error = result.expect_err("a write for an account that is gone must be refused");
+        assert!(
+            matches!(error.error_type, ErrorType::UnknownUser),
+            "{id}: expected UnknownUser, got {:?}",
+            error.error_type
+        );
+        assert!(db.fetch_account(id).await.is_err(), "{id}: no row may be stored");
+    }
+
+    /// Fails if: disabling, moving the address of or deleting an account
+    /// whose row is gone stores a row for it out of the copy in hand.
+    #[tokio::test]
+    async fn a_write_for_an_account_that_is_gone_stores_no_row() {
+        database_test!(|db| async move {
+            let mut gone = account("01ACCOUNTGONEDISABLE000000");
+            let result = gone.disable(&db).await;
+            assert_gone_stays_gone(&db, &gone.id, result).await;
+
+            let mut gone = account("01ACCOUNTGONEEMAILMOVE0000");
+            let result = gone
+                .start_email_move_with(&db, "gone@example.test".to_string(), false)
+                .await;
+            assert_gone_stays_gone(&db, &gone.id, result).await;
+
+            let mut gone = account("01ACCOUNTGONEMARKDELETED00");
+            let result = gone.mark_deleted(&db).await;
+            assert_gone_stays_gone(&db, &gone.id, result).await;
+        });
+    }
+
+    /// Fails if: creating an account under an id that is taken writes over
+    /// the account that holds it.
+    #[tokio::test]
+    async fn new_with_id_refuses_an_id_that_is_taken() {
+        database_test!(|db| async move {
+            let id = "01ACCOUNTNEWIDTAKEN0000000";
+            let holder = seed(&db, id, None).await;
+
+            let error = Account::new_with_id(
+                &db,
+                id.to_string(),
+                "newcomer@example.test".to_string(),
+                "password_insecure".to_string(),
+                false,
+            )
+            .await
+            .expect_err("an id that is taken must be refused");
+            assert!(
+                matches!(error.error_type, ErrorType::DatabaseError { .. }),
+                "expected DatabaseError, got {:?}",
+                error.error_type
+            );
+
+            let stored = db.fetch_account(id).await.unwrap();
+            assert_eq!(stored, holder, "the holder of the id must be left as it was");
+
+            let newcomer = Account::fetch_by_email(&db, "newcomer@example.test").await;
+            assert_eq!(newcomer.unwrap(), None, "no account for the refused address");
+        });
+    }
 }
 
 #[cfg(test)]
@@ -3474,8 +3763,9 @@ mod no_email_tests {
 
     /// Fails if: `mark_deleted` on an account with no email fails, leaves
     /// the row not `Deleted`, overwrites the stored stand-in (the row keeps
-    /// it: `save_account` does not write the email fields of such a copy),
-    /// clears `email_absent`, or the deleted row hands out an address.
+    /// it: no email write is made for such an account, and the copy in hand
+    /// keeps it too), clears `email_absent`, or the deleted row hands out an
+    /// address.
     #[tokio::test]
     async fn mark_deleted_keeps_the_stand_in_of_a_no_email_account() {
         database_test!(|db| async move {
@@ -3501,6 +3791,7 @@ mod no_email_tests {
             // The copy in hand is deleted too, and has no address either
             assert_eq!(acct.deletion, Some(DeletionInfo::Deleted));
             assert_eq!(acct.real_email(), None);
+            assert_eq!(acct.email, stored.email, "memory and storage must agree");
         });
     }
 }

@@ -24,10 +24,11 @@ use futures::{
 use redis_kiss::{get_connection, AsyncCommands, PayloadType, REDIS_PAYLOAD_TYPE, REDIS_URI};
 use revolt_config::report_internal_error;
 use revolt_database::{
+    account_admits_session,
     events::{client::EventV1, server::ClientMessage},
     iso8601_timestamp::Timestamp,
     voice::remote_control::remote_control_active_snapshot,
-    Database, Member, User, UserHint,
+    Account, Database, Member, Session, User, UserHint,
 };
 use revolt_presence::{create_session, delete_session};
 
@@ -405,6 +406,25 @@ fn slow_reader(addr: SocketAddr) {
     info!("User {addr:?} stopped reading, closing the connection");
 }
 
+/// Tell the client it is signed out. The caller ends the connection next,
+/// whether or not the frame got through.
+async fn send_logout(
+    write: &Mutex<WsWriter>,
+    config: &ProtocolConfiguration,
+    limit: Duration,
+    addr: SocketAddr,
+) {
+    let sent = send_bounded(
+        &mut *write.lock().await,
+        config.encode(&EventV1::Logout),
+        limit,
+    )
+    .await;
+    if matches!(sent, Sent::TimedOut) {
+        slow_reader(addr);
+    }
+}
+
 /// When an authenticated socket last showed signs of life
 #[derive(Clone, Copy, Debug)]
 struct Liveness {
@@ -619,6 +639,176 @@ fn guest_check_delay(expires_at: Timestamp, now: Timestamp, recheck: Duration) -
     left.saturating_add(GUEST_CHECK_SLACK).min(recheck)
 }
 
+/// The longest any connection goes without its sign-in being read again
+const AUTH_RECHECK: Duration = Duration::from_secs(300);
+
+/// How long after connecting the worker first reads a connection's sign-in
+/// again. Short, because the look that follows the first subscribe may have
+/// got no answer, and then this one is the first to decide.
+const AUTH_FIRST_CHECK: Duration = Duration::from_secs(30);
+
+/// Added on top of `AUTH_FIRST_CHECK` and of `AUTH_RECHECK`, a different
+/// amount for each connection, so that connections made together do not all
+/// read at the same moment
+const AUTH_RECHECK_JITTER: Duration = Duration::from_secs(60);
+
+/// When a sign-in check that could not read the database is tried again
+const AUTH_CHECK_RETRY: Duration = Duration::from_secs(30);
+
+/// Bound on the reads of one sign-in check. The worker answers no client
+/// ping while a look runs, and the client gives up on a pong after 10 s.
+const AUTH_CHECK_DEADLINE: Duration = Duration::from_secs(5);
+
+/// Bound on the sign-in check that follows the first subscribe
+const POST_SUBSCRIBE_DEADLINE: Duration = Duration::from_secs(10);
+
+/// What the worker keeps to check that a connection is still signed in
+#[derive(Clone, Debug)]
+struct AuthWatch {
+    /// Set for a bot socket only: it has no session row and is looked up by token
+    bot_token: Option<String>,
+    /// How long after connecting the first look comes (already includes
+    /// this socket's jitter)
+    first: Duration,
+    /// How long between looks after that (already includes this socket's
+    /// jitter)
+    recheck: Duration,
+    /// When a look that could not read the database is tried again
+    retry: Duration,
+}
+
+/// What the worker keeps for a connection that came in with `token` under
+/// `session_id`. A bot has no session row (its session id is empty) and is
+/// looked up by its token instead. `jitter` is this connection's own share
+/// of `AUTH_RECHECK_JITTER`, the same on the first look and on later ones.
+fn auth_watch_for(session_id: &str, token: &str, jitter: Duration) -> AuthWatch {
+    AuthWatch {
+        bot_token: session_id.is_empty().then(|| token.to_string()),
+        first: AUTH_FIRST_CHECK + jitter,
+        recheck: AUTH_RECHECK + jitter,
+        retry: AUTH_CHECK_RETRY,
+    }
+}
+
+/// What a fresh look at a connection's sign-in decides
+#[derive(Debug, PartialEq, Eq)]
+enum SocketCheck {
+    /// Still signed in
+    Keep,
+    /// No longer signed in: send `Logout`, then close
+    Logout,
+    /// The database did not answer. Nobody is signed out over that.
+    Retry,
+}
+
+/// Decide what happens to an ordinary connection from a fresh read of its
+/// session row and of its account row.
+///
+/// - The session row is gone, or belongs to someone else: `Logout`.
+/// - The session row could not be read: `Retry`, whatever the account says.
+/// - The account row is gone, or no longer lets its sessions in
+///   (`account_admits_session`): `Logout`.
+/// - The account row could not be read: `Retry`.
+fn still_allowed(
+    session: &revolt_result::Result<Session>,
+    account: &revolt_result::Result<Account>,
+    user_id: &str,
+) -> SocketCheck {
+    match session {
+        Ok(session) if session.user_id != user_id => return SocketCheck::Logout,
+        Ok(_) => {}
+        Err(err) if matches!(err.error_type, ErrorType::UnknownUser) => return SocketCheck::Logout,
+        Err(_) => return SocketCheck::Retry,
+    }
+
+    match account {
+        Ok(account) if account_admits_session(account) => SocketCheck::Keep,
+        Ok(_) => SocketCheck::Logout,
+        Err(err) if matches!(err.error_type, ErrorType::UnknownUser) => SocketCheck::Logout,
+        Err(_) => SocketCheck::Retry,
+    }
+}
+
+/// Decide what happens to a bot connection from a fresh lookup of its
+/// token. A refusal the door would answer (`auth_refusal_frame`) or a token
+/// that now finds someone else is `Logout`; any other failure is `Retry`.
+fn bot_still_allowed(found: &revolt_result::Result<(User, String)>, user_id: &str) -> SocketCheck {
+    match found {
+        Ok((user, _)) if user.id == user_id => SocketCheck::Keep,
+        Ok(_) => SocketCheck::Logout,
+        Err(err) if auth_refusal_frame(err).is_some() => SocketCheck::Logout,
+        Err(_) => SocketCheck::Retry,
+    }
+}
+
+/// Decide what happens to a connection from the token lookup made right
+/// after its first subscribe; `None` when the lookup ran out of time.
+///
+/// - The same user and the same session (both empty for a bot): `Keep`.
+/// - Someone else, another session, or a refusal the door would answer
+///   (`auth_refusal_frame`): `Logout`.
+/// - Any other failure, or no answer in time: `Retry`. The listener keeps
+///   the connection, and the worker's first look decides.
+fn post_subscribe_check(
+    found: Option<&revolt_result::Result<(User, String)>>,
+    user_id: &str,
+    session_id: &str,
+) -> SocketCheck {
+    match found {
+        Some(Ok((user, session))) if user.id == user_id && session == session_id => {
+            SocketCheck::Keep
+        }
+        Some(Ok(_)) => SocketCheck::Logout,
+        Some(Err(err)) if auth_refusal_frame(err).is_some() => SocketCheck::Logout,
+        Some(Err(_)) | None => SocketCheck::Retry,
+    }
+}
+
+/// What a look made under a deadline decides: its own answer, or `Retry`
+/// when the deadline passed first (`None`). Nobody is signed out because
+/// the database was slow.
+fn look_in_time(found: Option<SocketCheck>) -> SocketCheck {
+    found.unwrap_or(SocketCheck::Retry)
+}
+
+/// One look at whether a connection is still signed in. Its reads share one
+/// deadline, and running out of time is `Retry` (`look_in_time`).
+async fn auth_check(
+    db: &Database,
+    watch: &AuthWatch,
+    user_id: &str,
+    session_id: &str,
+) -> SocketCheck {
+    let look = async {
+        match &watch.bot_token {
+            Some(token) => {
+                let found = User::from_token_for_events(db, token, UserHint::Bot).await;
+                bot_still_allowed(&found, user_id)
+            }
+            None => {
+                let session = db.fetch_session(session_id).await;
+                let account = db.fetch_account(user_id).await;
+                still_allowed(&session, &account, user_id)
+            }
+        }
+    };
+
+    let found = tokio::time::timeout(AUTH_CHECK_DEADLINE, look).await;
+    look_in_time(found.ok())
+}
+
+/// When the worker's check timer fires next: at the earlier of its two
+/// looks, or never when it has neither
+fn next_check(
+    auth: Option<tokio::time::Instant>,
+    guest: Option<tokio::time::Instant>,
+) -> Option<tokio::time::Instant> {
+    match (auth, guest) {
+        (Some(auth), Some(guest)) => Some(auth.min(guest)),
+        (auth, guest) => auth.or(guest),
+    }
+}
+
 /// Start a new WebSocket client worker given access to the database,
 /// the relevant TCP stream and the remote address of the client.
 pub async fn client(db: &'static Database, stream: TcpStream, addr: SocketAddr) {
@@ -719,12 +909,23 @@ pub async fn client(db: &'static Database, stream: TcpStream, addr: SocketAddr) 
     }
 
     // A guest connection is looked at again while it lives: see
-    // `guest_check`. Nobody else is.
+    // `guest_check`. That is on top of the look every connection gets.
     let guest_watch = user.guest.as_ref().map(|guest| GuestWatch {
         expires_at: guest.expires_at,
         server: guest.server.clone(),
         recheck: GUEST_RECHECK,
     });
+
+    // Every connection has its sign-in read again while it lives: see
+    // `still_allowed`. A bot is looked up by its token instead: see
+    // `auth_watch_for`.
+    let auth_watch = {
+        // `ThreadRng` is not Send: draw the value before any await.
+        use rand::Rng;
+        let jitter_ms = rand::thread_rng().gen_range(0..=AUTH_RECHECK_JITTER.as_millis() as u64);
+
+        auth_watch_for(&session_id, token, Duration::from_millis(jitter_ms))
+    };
 
     // Create local state.
     let mut state = State::from(user, session_id);
@@ -868,6 +1069,7 @@ pub async fn client(db: &'static Database, stream: TcpStream, addr: SocketAddr) 
             &mut state,
             addr,
             &config,
+            token,
             topic_signal_r,
             kill_signal_1_r,
             &write,
@@ -889,6 +1091,7 @@ pub async fn client(db: &'static Database, stream: TcpStream, addr: SocketAddr) 
             &write,
             KEEP_ALIVE,
             guest_watch,
+            Some(auth_watch),
             kill_signal_1_s,
         );
 
@@ -909,6 +1112,7 @@ async fn listener_with_kill_signal(
     state: &mut State,
     addr: SocketAddr,
     config: &ProtocolConfiguration,
+    token: &str,
     topic_signal_r: async_channel::Receiver<ListenerSignal>,
     kill_signal_r: async_channel::Receiver<()>,
     write: &Mutex<WsWriter>,
@@ -919,6 +1123,7 @@ async fn listener_with_kill_signal(
         state,
         addr,
         config,
+        token,
         topic_signal_r,
         kill_signal_r,
         write,
@@ -927,11 +1132,13 @@ async fn listener_with_kill_signal(
     kill_signal_s.send(()).await.ok();
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn listener(
     db: &'static Database,
     state: &mut State,
     addr: SocketAddr,
     config: &ProtocolConfiguration,
+    token: &str,
     topic_signal_r: async_channel::Receiver<ListenerSignal>,
     kill_signal_r: async_channel::Receiver<()>,
     write: &Mutex<WsWriter>,
@@ -974,6 +1181,10 @@ async fn listener(
     });
 
     let mut message_rx = subscriber.message_rx();
+
+    // Whether the sign-in has been read again since the first subscribe
+    let mut checked_after_subscribe = false;
+
     'out: loop {
         // Check for state changes for subscriptions.
         match state.apply_state().await {
@@ -988,9 +1199,46 @@ async fn listener(
                         break 'out;
                     }
                 }
+                // Not held across the lookup below
+                drop(subscribed);
 
                 #[cfg(debug_assertions)]
                 info!("{addr:?} has reset their subscriptions");
+
+                // The token was checked before Ready was built, and nothing
+                // was subscribed until now. Read it once more now that
+                // events arrive, and require the same user and session.
+                if !checked_after_subscribe {
+                    checked_after_subscribe = true;
+
+                    let found = tokio::time::timeout(
+                        POST_SUBSCRIBE_DEADLINE,
+                        User::from_token_for_events(db, token, UserHint::Any),
+                    )
+                    .await;
+
+                    match post_subscribe_check(
+                        found.as_ref().ok(),
+                        &state.cache.user_id,
+                        &state.session_id,
+                    ) {
+                        SocketCheck::Keep => {}
+                        SocketCheck::Logout => {
+                            info!("User {addr:?} is no longer signed in, logging it out");
+                            send_logout(write, config, SEND_TIMEOUT, addr).await;
+                            break 'out;
+                        }
+                        // The connection is kept. It has been sent Ready, so
+                        // a client closed here connects again at once, and
+                        // would keep doing so for as long as the database
+                        // is slow. The worker's first look follows shortly.
+                        SocketCheck::Retry => {
+                            warn!(
+                                "User {addr:?} could not be checked again, a periodic look decides"
+                            );
+                        }
+                    }
+                }
             }
             SubscriptionStateChange::Change { add, remove } => {
                 for id in remove {
@@ -1144,6 +1392,7 @@ async fn worker_with_kill_signal(
     write: &Mutex<WsWriter>,
     keep_alive: KeepAlive,
     guest: Option<GuestWatch>,
+    auth: Option<AuthWatch>,
     kill_signal_s: async_channel::Sender<()>,
 ) {
     worker(
@@ -1160,6 +1409,7 @@ async fn worker_with_kill_signal(
         write,
         keep_alive,
         guest,
+        auth,
     )
     .await;
     kill_signal_s.send(()).await.ok();
@@ -1180,6 +1430,7 @@ async fn worker(
     write: &Mutex<WsWriter>,
     keep_alive: KeepAlive,
     mut guest: Option<GuestWatch>,
+    auth: Option<AuthWatch>,
 ) {
     let revolt_config = revolt_config::config().await;
 
@@ -1213,20 +1464,29 @@ async fn worker(
     ping.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
 
     // When a guest connection is next looked at: at its expiry, and at
-    // least every `recheck`. `None` for everyone else, who has no such timer.
+    // least every `recheck`. `None` for everyone else.
     let mut guest_check_at = guest.as_ref().map(|watch| {
         tokio::time::Instant::now()
             + guest_check_delay(watch.expires_at, Timestamp::now_utc(), watch.recheck)
     });
+
+    // When the connection's sign-in is next read again: `first` after
+    // connecting, then every `recheck`. The first look comes early because
+    // the listener's look after its first subscribe may have got no answer.
+    // `None` only without a watch.
+    let mut auth_check_at = auth
+        .as_ref()
+        .map(|watch| tokio::time::Instant::now() + watch.first);
 
     loop {
         let t1 = read.try_next().fuse();
         let t2 = kill_signal_r.recv().fuse();
         let t3 = ping.tick().fuse();
         let t4 = tokio::time::sleep_until(liveness.deadline().into()).fuse();
-        let guest_check_due = guest_check_at;
+        // One timer serves both looks
+        let check_due = next_check(auth_check_at, guest_check_at);
         let t5 = async move {
-            match guest_check_due {
+            match check_due {
                 Some(at) => tokio::time::sleep_until(at).await,
                 None => std::future::pending::<()>().await,
             }
@@ -1244,7 +1504,34 @@ async fn worker(
             },
             // Ahead of the reads, so a stream of frames cannot put it off
             _ = t5 => {
-                let Some(watch) = guest.as_mut() else {
+                let fired = tokio::time::Instant::now();
+
+                // The sign-in look first: once it says `Logout` there is
+                // nothing left for the guest look to decide
+                if let (Some(watch), Some(at)) = (auth.as_ref(), auth_check_at) {
+                    if at <= fired {
+                        match auth_check(db, watch, &user_id, &session_id).await {
+                            SocketCheck::Keep => {
+                                auth_check_at = Some(tokio::time::Instant::now() + watch.recheck);
+                            }
+                            SocketCheck::Retry => {
+                                auth_check_at = Some(
+                                    tokio::time::Instant::now() + watch.retry.min(watch.recheck),
+                                );
+                            }
+                            SocketCheck::Logout => {
+                                info!("User {addr:?} is no longer signed in, logging it out");
+
+                                send_logout(write, config, keep_alive.send_timeout, addr).await;
+                                return;
+                            }
+                        }
+                    }
+                }
+
+                // The guest look, when its own time has come
+                let guest_due = guest_check_at.is_some_and(|at| at <= fired);
+                let Some(watch) = guest.as_mut().filter(|_| guest_due) else {
                     continue;
                 };
 
@@ -1268,15 +1555,7 @@ async fn worker(
                     GuestCheck::Logout => {
                         info!("Guest {addr:?} is no longer accepted, logging it out");
 
-                        let sent = send_bounded(
-                            &mut *write.lock().await,
-                            config.encode(&EventV1::Logout),
-                            keep_alive.send_timeout,
-                        )
-                        .await;
-                        if matches!(sent, Sent::TimedOut) {
-                            slow_reader(addr);
-                        }
+                        send_logout(write, config, keep_alive.send_timeout, addr).await;
                         return;
                     }
                     GuestCheck::Close => {
@@ -1589,7 +1868,9 @@ mod tests {
         sync::atomic::{AtomicUsize, Ordering},
     };
 
-    use revolt_database::{events::client::ReadyPayloadFields, Channel, DatabaseInfo};
+    use revolt_database::{
+        events::client::ReadyPayloadFields, Bot, Channel, DatabaseInfo, DeletionInfo, PartialBot,
+    };
     use tokio::io::{AsyncWriteExt, DuplexStream};
 
     use super::*;
@@ -1941,18 +2222,21 @@ mod tests {
         ));
 
         run_worker_as(
-            db, "user", None, server, addr, limit, keep_alive, subscribed, stall,
+            db, "user", "session", None, None, server, addr, limit, keep_alive, subscribed, stall,
         )
         .await
     }
 
-    /// As `run_worker_with`, on `db` and as `user_id`; a guest connection
-    /// when `guest` is set
+    /// As `run_worker_with`, on `db`, as `user_id` and under `session_id`;
+    /// a guest connection when `guest` is set, and one whose sign-in is
+    /// read again when `auth` is set
     #[allow(clippy::too_many_arguments)]
     async fn run_worker_as(
         db: &'static Database,
         user_id: &str,
+        session_id: &str,
         guest: Option<GuestWatch>,
+        auth: Option<AuthWatch>,
         server: WebSocketStream<Compat<TcpStream>>,
         addr: SocketAddr,
         limit: Duration,
@@ -1988,7 +2272,7 @@ mod tests {
                 Arc::new(RwLock::new(subscribed)),
                 Arc::new(Mutex::new(ActiveServers::new(5, Duration::from_secs(900)))),
                 user_id.to_string(),
-                "session".to_string(),
+                session_id.to_string(),
                 &config,
                 topic_signal_s,
                 kill_signal_r,
@@ -1996,6 +2280,7 @@ mod tests {
                 &write,
                 keep_alive,
                 guest,
+                auth,
             ),
         );
         let (ran, ()) = tokio::join!(run, release);
@@ -2577,7 +2862,8 @@ mod tests {
         assert_eq!(guest_check_delay(at(0), now, short), short);
     }
 
-    /// No pings and no idle drop, so only the guest check can end the worker
+    /// No pings and no idle drop, so only a check on the timer (the guest
+    /// one or the sign-in one) can end the worker
     const QUIET_KEEP_ALIVE: KeepAlive = KeepAlive {
         ping_interval: Duration::from_secs(3600),
         idle_timeout: Duration::from_secs(3600),
@@ -2611,7 +2897,9 @@ mod tests {
         let (ran, _signals) = run_worker_as(
             db,
             SELF_ID,
+            "session",
             Some(watch(tomorrow())),
+            None,
             server,
             addr,
             limit,
@@ -2746,7 +3034,9 @@ mod tests {
             let (ran, _signals) = run_worker_as(
                 db,
                 SELF_ID,
+                "session",
                 watch,
+                None,
                 server,
                 addr,
                 Duration::from_millis(500),
@@ -2764,6 +3054,1146 @@ mod tests {
                 .any(|f| f.contains(r#""type":"E2EEChallenge""#));
             assert!(ponged, "guest={guest}: Ping went unanswered: {frames:?}");
             assert_eq!(challenged, !guest, "guest={guest}: {frames:?}");
+        }
+    }
+
+    // ====================================================================
+    // Every connection: its sign-in is read again right after the first
+    // subscribe, and then on a timer for as long as it lives
+    // ====================================================================
+
+    type SessionRead = revolt_result::Result<Session>;
+    type AccountRead = revolt_result::Result<Account>;
+    type TokenRead = revolt_result::Result<(User, String)>;
+
+    /// The session row the sign-in tests run `SELF_ID` under
+    const SESSION_ID: &str = "01SESSION0000000000000SELF";
+
+    /// The token the bot in the bot tests connected with
+    const BOT_TOKEN: &str = "bot-token-as-connected";
+
+    /// A time far ahead, as it is stored
+    const FAR_AHEAD: &str = "2100-01-01T00:00:00.000Z";
+
+    /// How long the worker tests leave a connection's rows alone before
+    /// changing them: time for a look or two that keeps it
+    const UNDISTURBED: Duration = Duration::from_millis(250);
+
+    /// No deletion, as it is stored
+    fn no_deletion() -> serde_json::Value {
+        serde_json::Value::Null
+    }
+
+    /// A deletion the owner asked for and has not confirmed, as it is stored
+    fn deletion_waiting() -> serde_json::Value {
+        serde_json::json!({
+            "status": "WaitingForVerification",
+            "token": "deletion-token",
+            "expiry": FAR_AHEAD,
+        })
+    }
+
+    /// A deletion the owner confirmed, as it is stored
+    fn deletion_scheduled() -> serde_json::Value {
+        serde_json::json!({ "status": "Scheduled", "after": FAR_AHEAD })
+    }
+
+    /// A deletion that was carried out, as it is stored
+    fn deletion_done() -> serde_json::Value {
+        serde_json::json!({ "status": "Deleted" })
+    }
+
+    /// The account row of `SELF_ID`. Deserialized, so that fields with a
+    /// default can be left out.
+    fn account_row(disabled: bool, deletion: serde_json::Value) -> Account {
+        let address = format!("{}@example.test", SELF_ID.to_lowercase());
+        serde_json::from_value(serde_json::json!({
+            "_id": SELF_ID,
+            "email": address,
+            "email_normalised": address,
+            "password": "hash",
+            "disabled": disabled,
+            "verification": { "status": "Verified" },
+            "deletion": deletion,
+            "mfa": { "totp_token": { "status": "Disabled" } },
+        }))
+        .expect("account")
+    }
+
+    /// The session row `SESSION_ID`, of `user_id`
+    fn session_row(user_id: &str, guest: bool) -> Session {
+        serde_json::from_value(serde_json::json!({
+            "_id": SESSION_ID,
+            "user_id": user_id,
+            "token": "session-token",
+            "name": "test",
+            "last_seen": "1970-01-01T00:00:00.000Z",
+            "guest": guest,
+        }))
+        .expect("session")
+    }
+
+    /// What a token lookup that found `user_id` under `session_id` gives
+    fn token_found(user_id: &str, session_id: &str) -> TokenRead {
+        let user = User {
+            id: user_id.to_string(),
+            ..Default::default()
+        };
+        Ok((user, session_id.to_string()))
+    }
+
+    /// Every pairing of what the session read and the account read can
+    /// say.
+    #[test]
+    fn still_allowed_table() {
+        use SocketCheck::{Keep, Logout, Retry};
+
+        let own: SessionRead = Ok(session_row(SELF_ID, false));
+        let foreign: SessionRead = Ok(session_row(FRIEND_ID, false));
+        let no_session: SessionRead = Err(create_error!(UnknownUser));
+        let session_unread: [SessionRead; 3] = [
+            Err(create_error!(InternalError)),
+            Err(revolt_result::create_database_error!("find_one", "sessions")),
+            Err(create_error!(NotFound)),
+        ];
+
+        let plain: AccountRead = Ok(account_row(false, no_deletion()));
+        let waiting: AccountRead = Ok(account_row(false, deletion_waiting()));
+        let disabled: AccountRead = Ok(account_row(true, no_deletion()));
+        let scheduled: AccountRead = Ok(account_row(false, deletion_scheduled()));
+        let deleted: AccountRead = Ok(account_row(false, deletion_done()));
+        let disabled_and_scheduled: AccountRead = Ok(account_row(true, deletion_scheduled()));
+        let no_account: AccountRead = Err(create_error!(UnknownUser));
+        let account_unread: [AccountRead; 3] = [
+            Err(create_error!(InternalError)),
+            Err(revolt_result::create_database_error!("find_one", "accounts")),
+            Err(create_error!(NotFound)),
+        ];
+
+        // Prove the fixtures: each row is in the state its name says
+        let state = |account: &AccountRead| {
+            let account = account.as_ref().expect("an account");
+            (account.disabled, account.deletion.clone())
+        };
+        assert_eq!(state(&plain), (false, None));
+        assert!(matches!(
+            state(&waiting),
+            (false, Some(DeletionInfo::WaitingForVerification { .. }))
+        ));
+        assert_eq!(state(&disabled), (true, None));
+        assert!(matches!(
+            state(&scheduled),
+            (false, Some(DeletionInfo::Scheduled { .. }))
+        ));
+        assert_eq!(state(&deleted), (false, Some(DeletionInfo::Deleted)));
+        assert!(matches!(
+            state(&disabled_and_scheduled),
+            (true, Some(DeletionInfo::Scheduled { .. }))
+        ));
+
+        // The session row is there and is this user's: the account decides
+        for (case, account, expected) in [
+            ("in good standing", &plain, Keep),
+            ("deletion not confirmed yet", &waiting, Keep),
+            ("disabled", &disabled, Logout),
+            ("deletion confirmed", &scheduled, Logout),
+            ("deleted", &deleted, Logout),
+            ("disabled, deletion confirmed", &disabled_and_scheduled, Logout),
+            ("no account row", &no_account, Logout),
+        ] {
+            assert_eq!(still_allowed(&own, account, SELF_ID), expected, "{case}");
+        }
+        for unread in &account_unread {
+            assert_eq!(still_allowed(&own, unread, SELF_ID), Retry, "{unread:?}");
+        }
+
+        let every_account: Vec<&AccountRead> = [
+            &plain,
+            &waiting,
+            &disabled,
+            &scheduled,
+            &deleted,
+            &disabled_and_scheduled,
+            &no_account,
+        ]
+        .into_iter()
+        .chain(account_unread.iter())
+        .collect();
+
+        for account in every_account {
+            // No session row, or one that is someone else's: signed out,
+            // whatever the account read says
+            assert_eq!(
+                still_allowed(&no_session, account, SELF_ID),
+                Logout,
+                "no session row, {account:?}"
+            );
+            assert_eq!(
+                still_allowed(&foreign, account, SELF_ID),
+                Logout,
+                "session of another user, {account:?}"
+            );
+
+            // The session row could not be read: nobody is signed out,
+            // and nobody counts as checked either
+            for unread in &session_unread {
+                assert_eq!(
+                    still_allowed(unread, account, SELF_ID),
+                    Retry,
+                    "{unread:?}, {account:?}"
+                );
+            }
+        }
+    }
+
+    /// A bot is kept while its token still finds it.
+    #[test]
+    fn bot_still_allowed_table() {
+        assert_eq!(
+            bot_still_allowed(&token_found(SELF_ID, ""), SELF_ID),
+            SocketCheck::Keep
+        );
+        assert_eq!(
+            bot_still_allowed(&token_found(FRIEND_ID, ""), SELF_ID),
+            SocketCheck::Logout,
+            "the token finds someone else"
+        );
+
+        // What the door answers with a frame ends the connection too
+        for refusal in [
+            create_error!(InvalidSession),
+            create_error!(GuestsDisabled),
+            create_error!(GuestNotAllowed),
+        ] {
+            assert!(auth_refusal_frame(&refusal).is_some());
+            let found: TokenRead = Err(refusal);
+            assert_eq!(
+                bot_still_allowed(&found, SELF_ID),
+                SocketCheck::Logout,
+                "{found:?}"
+            );
+        }
+
+        // Anything else may be the database: nobody is signed out
+        for failure in [
+            create_error!(InternalError),
+            revolt_result::create_database_error!("find_one", "bots"),
+            create_error!(NotFound),
+        ] {
+            let found: TokenRead = Err(failure);
+            assert_eq!(
+                bot_still_allowed(&found, SELF_ID),
+                SocketCheck::Retry,
+                "{found:?}"
+            );
+        }
+    }
+
+    /// The lookup after the first subscribe must find the same user under
+    /// the same session.
+    #[test]
+    fn post_subscribe_check_table() {
+        let check = |found: Option<&TokenRead>| post_subscribe_check(found, SELF_ID, SESSION_ID);
+
+        assert_eq!(
+            check(Some(&token_found(SELF_ID, SESSION_ID))),
+            SocketCheck::Keep
+        );
+        assert_eq!(
+            check(Some(&token_found(SELF_ID, "01SESSION000000000000OTHER"))),
+            SocketCheck::Logout,
+            "the same user under another session"
+        );
+        assert_eq!(
+            check(Some(&token_found(FRIEND_ID, SESSION_ID))),
+            SocketCheck::Logout,
+            "another user under the same session"
+        );
+        assert_eq!(
+            check(Some(&token_found(SELF_ID, ""))),
+            SocketCheck::Logout,
+            "a session token that now finds a bot"
+        );
+
+        // A bot has no session id on either side
+        assert_eq!(
+            post_subscribe_check(Some(&token_found(SELF_ID, "")), SELF_ID, ""),
+            SocketCheck::Keep
+        );
+        assert_eq!(
+            post_subscribe_check(Some(&token_found(SELF_ID, SESSION_ID)), SELF_ID, ""),
+            SocketCheck::Logout,
+            "a bot token that now finds a session"
+        );
+
+        // What the door answers with a frame
+        for refusal in [
+            create_error!(InvalidSession),
+            create_error!(GuestsDisabled),
+            create_error!(GuestNotAllowed),
+        ] {
+            let found: TokenRead = Err(refusal);
+            assert_eq!(check(Some(&found)), SocketCheck::Logout, "{found:?}");
+        }
+
+        // The database did not answer, or not in time. The listener keeps
+        // the connection on this answer and the worker's first look decides.
+        for failure in [
+            create_error!(InternalError),
+            revolt_result::create_database_error!("find_one", "sessions"),
+            create_error!(NotFound),
+        ] {
+            let found: TokenRead = Err(failure);
+            assert_eq!(check(Some(&found)), SocketCheck::Retry, "{found:?}");
+        }
+        assert_eq!(check(None), SocketCheck::Retry, "the deadline passed");
+    }
+
+    /// A look that ran out of time decides nothing: it is tried again, and
+    /// a look that answered in time is passed on as it is.
+    #[test]
+    fn look_in_time_table() {
+        assert_eq!(look_in_time(None), SocketCheck::Retry, "the deadline passed");
+
+        assert_eq!(look_in_time(Some(SocketCheck::Keep)), SocketCheck::Keep);
+        assert_eq!(look_in_time(Some(SocketCheck::Logout)), SocketCheck::Logout);
+        assert_eq!(look_in_time(Some(SocketCheck::Retry)), SocketCheck::Retry);
+    }
+
+    /// What `client()` hands the worker: a bot (no session id) is watched
+    /// by its token and everyone else by their rows, and the first look
+    /// comes early.
+    #[test]
+    fn auth_watch_for_table() {
+        let jitter = Duration::from_secs(7);
+
+        let bot = auth_watch_for("", BOT_TOKEN, jitter);
+        assert_eq!(bot.bot_token.as_deref(), Some(BOT_TOKEN));
+
+        let session = auth_watch_for(SESSION_ID, "session-token", jitter);
+        assert_eq!(session.bot_token, None, "a session is read by its rows");
+
+        for watch in [bot, session] {
+            assert_eq!(watch.first, AUTH_FIRST_CHECK + jitter);
+            assert_eq!(watch.recheck, AUTH_RECHECK + jitter);
+            assert_eq!(watch.retry, AUTH_CHECK_RETRY);
+        }
+
+        // No jitter and all of it: the first look is the early one
+        for jitter in [Duration::ZERO, AUTH_RECHECK_JITTER] {
+            let watch = auth_watch_for(SESSION_ID, "session-token", jitter);
+            assert_eq!(watch.first, AUTH_FIRST_CHECK + jitter);
+            assert_eq!(watch.recheck, AUTH_RECHECK + jitter);
+            assert!(watch.first < watch.recheck, "{watch:?}");
+        }
+    }
+
+    /// The times the client depends on. The first look comes half a minute
+    /// in, and one look is over in half the 10 s a client waits for a pong,
+    /// because the worker answers no ping while it looks.
+    #[test]
+    fn sign_in_look_times() {
+        assert_eq!(AUTH_FIRST_CHECK, Duration::from_secs(30));
+        assert_eq!(AUTH_CHECK_DEADLINE, Duration::from_secs(5));
+    }
+
+    /// The one timer fires for whichever look is due first.
+    #[test]
+    fn check_timer_fires_at_the_earlier_look() {
+        let sooner = tokio::time::Instant::now();
+        let later = sooner + Duration::from_secs(1);
+
+        assert_eq!(next_check(None, None), None);
+        assert_eq!(next_check(Some(sooner), None), Some(sooner));
+        assert_eq!(next_check(None, Some(later)), Some(later));
+        assert_eq!(next_check(Some(sooner), Some(later)), Some(sooner));
+        assert_eq!(next_check(Some(later), Some(sooner)), Some(sooner));
+    }
+
+    /// A connection whose sign-in is read again 100 ms after connecting
+    /// and every 100 ms from then on; a bot's when `bot_token` is set
+    fn auth_watch(bot_token: Option<&str>) -> AuthWatch {
+        AuthWatch {
+            bot_token: bot_token.map(str::to_string),
+            first: Duration::from_millis(100),
+            recheck: Duration::from_millis(100),
+            retry: Duration::from_millis(100),
+        }
+    }
+
+    /// Store `account`, and its deletion state too, which an insert leaves
+    /// out; then check that the row reads back as given
+    async fn plant_account(db: &Database, account: &Account) {
+        db.insert_account(account).await.expect("insert account");
+        if account.deletion.is_some() {
+            db.set_account_deletion(&account.id, account.deletion.clone())
+                .await
+                .expect("set deletion");
+        }
+
+        let stored = db.fetch_account(&account.id).await.expect("account");
+        assert_eq!(stored.disabled, account.disabled);
+        assert_eq!(stored.deletion, account.deletion);
+    }
+
+    /// Store the session row `SESSION_ID` of `SELF_ID`
+    async fn plant_session(db: &Database, guest: bool) {
+        db.insert_session(&session_row(SELF_ID, guest))
+            .await
+            .expect("insert session");
+    }
+
+    /// Run the worker for `SELF_ID` under `session_id` with the given
+    /// watches, while `meanwhile` runs beside it; how long it ran (`None`
+    /// if it was still running after `limit`) and the text frames the
+    /// client got
+    async fn run_watched_worker<F>(
+        db: &'static Database,
+        session_id: &str,
+        guest: Option<GuestWatch>,
+        auth: AuthWatch,
+        limit: Duration,
+        meanwhile: F,
+    ) -> (Option<Duration>, Vec<String>)
+    where
+        F: Future<Output = ()>,
+    {
+        let (server, mut client, addr) = tcp_pair().await;
+        let run = run_worker_as(
+            db,
+            SELF_ID,
+            session_id,
+            guest,
+            Some(auth),
+            server,
+            addr,
+            limit,
+            QUIET_KEEP_ALIVE,
+            HashSet::new(),
+            Duration::ZERO,
+        );
+        let ((ran, _signals), ()) = tokio::join!(run, meanwhile);
+
+        (ran, text_frames(&mut client).await)
+    }
+
+    /// The worker ended by itself, after the rows were changed and well
+    /// inside its limit, and the client was told it is signed out
+    fn assert_logged_out_after_the_change(ran: Option<Duration>, frames: &[String]) {
+        let ran = ran.expect("the worker kept a connection that is no longer signed in");
+        assert!(
+            ran >= UNDISTURBED / 2,
+            "left after {ran:?}, before anything changed"
+        );
+        assert!(ran < Duration::from_secs(3), "took {ran:?}");
+        assert!(frames.iter().any(is_logout), "no Logout: {frames:?}");
+    }
+
+    /// Control for the worker tests below: an account in good standing
+    /// behind its session row is looked at several times and kept.
+    #[tokio::test]
+    async fn worker_keeps_a_connection_that_is_still_signed_in() {
+        let db = leaked_db().await;
+        plant_account(db, &account_row(false, no_deletion())).await;
+        plant_session(db, false).await;
+
+        let (ran, frames) = run_watched_worker(
+            db,
+            SESSION_ID,
+            None,
+            auth_watch(None),
+            Duration::from_millis(800),
+            async {},
+        )
+        .await;
+        assert!(ran.is_none(), "a signed-in connection was dropped after {ran:?}");
+        assert!(frames.is_empty(), "a frame was sent: {frames:?}");
+    }
+
+    /// The session row is deleted and no event reaches the connection (it
+    /// was lost while Redis reconnected, say): the next look finds the row
+    /// gone, sends `Logout` and ends the worker.
+    #[tokio::test]
+    async fn worker_logs_out_once_the_session_row_is_deleted() {
+        let db = leaked_db().await;
+        plant_account(db, &account_row(false, no_deletion())).await;
+        plant_session(db, false).await;
+
+        let (ran, frames) = run_watched_worker(
+            db,
+            SESSION_ID,
+            None,
+            auth_watch(None),
+            Duration::from_secs(5),
+            async {
+                tokio::time::sleep(UNDISTURBED).await;
+                db.delete_session(SESSION_ID).await.expect("delete session");
+            },
+        )
+        .await;
+        assert_logged_out_after_the_change(ran, &frames);
+    }
+
+    /// The account is disabled and its session row stays: the same ending.
+    #[tokio::test]
+    async fn worker_logs_out_once_the_account_is_disabled() {
+        let db = leaked_db().await;
+        plant_account(db, &account_row(false, no_deletion())).await;
+        plant_session(db, false).await;
+
+        let (ran, frames) = run_watched_worker(
+            db,
+            SESSION_ID,
+            None,
+            auth_watch(None),
+            Duration::from_secs(5),
+            async {
+                tokio::time::sleep(UNDISTURBED).await;
+                let disabled = db.set_account_disabled(SELF_ID, true).await;
+                assert!(disabled.expect("disable"), "no account to disable");
+            },
+        )
+        .await;
+        assert_logged_out_after_the_change(ran, &frames);
+
+        let session = db.fetch_session(SESSION_ID).await;
+        assert!(session.is_ok(), "the session row was meant to stay");
+    }
+
+    /// A session row with no account row behind it: logged out at the
+    /// first look.
+    #[tokio::test]
+    async fn worker_logs_out_a_connection_with_no_account_row() {
+        let db = leaked_db().await;
+        plant_session(db, false).await;
+
+        let (ran, frames) = run_watched_worker(
+            db,
+            SESSION_ID,
+            None,
+            auth_watch(None),
+            Duration::from_secs(5),
+            async {},
+        )
+        .await;
+        let ran = ran.expect("the worker kept a connection with no account row");
+        assert!(ran < Duration::from_secs(3), "took {ran:?}");
+        assert!(frames.iter().any(is_logout), "no Logout: {frames:?}");
+    }
+
+    /// The first look comes `first` after connecting, whatever `recheck`
+    /// says, and nothing is read before it.
+    #[tokio::test]
+    async fn worker_first_look_comes_after_first_and_not_after_recheck() {
+        // A session row with no account row: logged out at the first look
+        let db = leaked_db().await;
+        plant_session(db, false).await;
+
+        // An early first look, an hour between looks after it
+        let early = AuthWatch {
+            recheck: Duration::from_secs(3600),
+            ..auth_watch(None)
+        };
+        let (ran, frames) = run_watched_worker(
+            db,
+            SESSION_ID,
+            None,
+            early,
+            Duration::from_secs(5),
+            async {},
+        )
+        .await;
+        let ran = ran.expect("the first look waited for `recheck`");
+        assert!(ran < Duration::from_secs(3), "took {ran:?}");
+        assert!(frames.iter().any(is_logout), "no Logout: {frames:?}");
+
+        // The first look an hour away, 100 ms between looks after it:
+        // the same rows are not read at all
+        let late = AuthWatch {
+            first: Duration::from_secs(3600),
+            ..auth_watch(None)
+        };
+        let (ran, frames) = run_watched_worker(
+            db,
+            SESSION_ID,
+            None,
+            late,
+            Duration::from_millis(800),
+            async {},
+        )
+        .await;
+        assert!(ran.is_none(), "a look came before `first`, after {ran:?}");
+        assert!(frames.is_empty(), "a frame was sent: {frames:?}");
+    }
+
+    /// A deletion the owner has not confirmed yet changes nothing: the
+    /// account is in use until then. Once it is confirmed the connection
+    /// is logged out.
+    #[tokio::test]
+    async fn worker_keeps_an_unconfirmed_deletion_and_logs_out_a_confirmed_one() {
+        let db = leaked_db().await;
+        plant_account(db, &account_row(false, deletion_waiting())).await;
+        plant_session(db, false).await;
+
+        let (ran, frames) = run_watched_worker(
+            db,
+            SESSION_ID,
+            None,
+            auth_watch(None),
+            Duration::from_millis(800),
+            async {},
+        )
+        .await;
+        assert!(ran.is_none(), "an account still in use was dropped after {ran:?}");
+        assert!(frames.is_empty(), "a frame was sent: {frames:?}");
+
+        let db = leaked_db().await;
+        plant_account(db, &account_row(false, deletion_scheduled())).await;
+        plant_session(db, false).await;
+
+        let (ran, frames) = run_watched_worker(
+            db,
+            SESSION_ID,
+            None,
+            auth_watch(None),
+            Duration::from_secs(5),
+            async {},
+        )
+        .await;
+        let ran = ran.expect("the worker kept an account whose deletion is confirmed");
+        assert!(ran < Duration::from_secs(3), "took {ran:?}");
+        assert!(frames.iter().any(is_logout), "no Logout: {frames:?}");
+    }
+
+    /// A bot has no session row and no account row, and is kept while its
+    /// token still finds it. Once the token is reset it is logged out.
+    #[tokio::test]
+    #[allow(clippy::disallowed_methods)]
+    async fn bot_worker_is_kept_until_its_token_is_reset() {
+        let db = leaked_db().await;
+        db.insert_user(&user_row(None)).await.expect("insert user");
+        db.insert_bot(&Bot {
+            id: SELF_ID.to_string(),
+            owner: FRIEND_ID.to_string(),
+            token: BOT_TOKEN.to_string(),
+            ..Default::default()
+        })
+        .await
+        .expect("insert bot");
+
+        let (ran, frames) = run_watched_worker(
+            db,
+            "",
+            None,
+            auth_watch(Some(BOT_TOKEN)),
+            Duration::from_millis(800),
+            async {},
+        )
+        .await;
+        assert!(ran.is_none(), "a bot with a good token was dropped after {ran:?}");
+        assert!(frames.is_empty(), "a frame was sent: {frames:?}");
+
+        let (ran, frames) = run_watched_worker(
+            db,
+            "",
+            None,
+            auth_watch(Some(BOT_TOKEN)),
+            Duration::from_secs(5),
+            async {
+                tokio::time::sleep(UNDISTURBED).await;
+                let reset = PartialBot {
+                    token: Some("bot-token-after-the-reset".to_string()),
+                    ..Default::default()
+                };
+                db.update_bot(SELF_ID, &reset, vec![])
+                    .await
+                    .expect("reset the token");
+            },
+        )
+        .await;
+        assert_logged_out_after_the_change(ran, &frames);
+    }
+
+    /// A guest of the server until `expires_at`: its user, member, account
+    /// and session rows
+    #[allow(clippy::disallowed_methods)]
+    async fn plant_guest(db: &Database, expires_at: Timestamp) {
+        db.insert_user(&user_row(Some(expires_at)))
+            .await
+            .expect("insert user");
+        db.insert_or_merge_member(&member_row(None))
+            .await
+            .expect("insert member");
+        plant_account(db, &account_row(false, no_deletion())).await;
+        plant_session(db, true).await;
+    }
+
+    /// A guest connection has both looks on the one timer, and either can
+    /// end it.
+    #[tokio::test]
+    async fn guest_worker_with_both_watches_is_ended_by_either_look() {
+        // Control: nothing wrong, both looks come round several times
+        let db = leaked_db().await;
+        plant_guest(db, tomorrow()).await;
+
+        let (ran, frames) = run_watched_worker(
+            db,
+            SESSION_ID,
+            Some(watch(tomorrow())),
+            auth_watch(None),
+            Duration::from_millis(800),
+            async {},
+        )
+        .await;
+        assert!(ran.is_none(), "a live guest was dropped after {ran:?}");
+        assert!(frames.is_empty(), "a frame was sent: {frames:?}");
+
+        // The session row goes while the guest look is an hour away: the
+        // timer still fires for the sign-in look
+        let guest_look_far_off = GuestWatch {
+            recheck: Duration::from_secs(3600),
+            ..watch(tomorrow())
+        };
+        let (ran, frames) = run_watched_worker(
+            db,
+            SESSION_ID,
+            Some(guest_look_far_off),
+            auth_watch(None),
+            Duration::from_secs(5),
+            async {
+                tokio::time::sleep(UNDISTURBED).await;
+                db.delete_session(SESSION_ID).await.expect("delete session");
+            },
+        )
+        .await;
+        assert_logged_out_after_the_change(ran, &frames);
+
+        // The stored expiry was lowered while the sign-in look is an hour
+        // away: the timer still fires for the guest look
+        let db = leaked_db().await;
+        plant_guest(db, at(0)).await;
+
+        let sign_in_look_far_off = AuthWatch {
+            first: Duration::from_secs(3600),
+            recheck: Duration::from_secs(3600),
+            ..auth_watch(None)
+        };
+        let (ran, frames) = run_watched_worker(
+            db,
+            SESSION_ID,
+            Some(watch(tomorrow())),
+            sign_in_look_far_off,
+            Duration::from_secs(5),
+            async {},
+        )
+        .await;
+        let ran = ran.expect("the worker kept a guest whose time is up");
+        assert!(ran < Duration::from_secs(3), "took {ran:?}");
+        assert!(frames.iter().any(is_logout), "no Logout: {frames:?}");
+    }
+
+    /// The token lookup alone, with nothing around it
+    const LOOKUP: &str = "User::from_token_for_events(db, token, UserHint::Any).await;";
+
+    /// The lookup with everything the listener writes around it after its
+    /// subscribe loop, cut down to what the scan reads
+    fn guarded_lookup() -> String {
+        [
+            "if !checked_after_subscribe {",
+            "    checked_after_subscribe = true;",
+            "    let found = tokio::time::timeout(",
+            "        POST_SUBSCRIBE_DEADLINE,",
+            "        User::from_token_for_events(db, token, UserHint::Any),",
+            "    )",
+            "    .await;",
+            "    match post_subscribe_check(found.as_ref().ok(), user_id, session_id) {",
+            "        SocketCheck::Keep => {}",
+            "        SocketCheck::Logout => {",
+            "            send_logout(write, config, SEND_TIMEOUT, addr).await;",
+            "            break 'out;",
+            "        }",
+            "        SocketCheck::Retry => {",
+            "            warn!(\"could not be checked again\");",
+            "        }",
+            "    }",
+            "}",
+        ]
+        .join("\n")
+    }
+
+    /// `text` with `from` rewritten to `to`, which must change something
+    fn rewritten(text: &str, from: &str, to: &str) -> String {
+        assert!(text.contains(from), "nothing to rewrite: {from}");
+        text.replace(from, to)
+    }
+
+    /// The code of the listener in `source`: from `async fn listener(` to
+    /// the next function, comment lines dropped. Everything from the test
+    /// module on is cut off first, so the tests' own text is never scanned.
+    fn listener_code(source: &str) -> Option<String> {
+        let code = source.split("\n#[cfg(test)]\nmod tests {").next()?;
+        let start = code.find("\nasync fn listener(")? + 1;
+        let body = &code[start..];
+        let end = body.find("\nasync fn ").unwrap_or(body.len());
+
+        Some(
+            body[..end]
+                .lines()
+                .filter(|line| !line.trim_start().starts_with("//"))
+                .collect::<Vec<_>>()
+                .join("\n"),
+        )
+    }
+
+    /// Where the block that opens at the first `{` of `code` closes: the
+    /// index just past its `}`
+    fn block_end(code: &str) -> Option<usize> {
+        let mut depth = 0_usize;
+        for (at, character) in code.char_indices() {
+            match character {
+                '{' => depth += 1,
+                '}' => {
+                    depth = depth.checked_sub(1)?;
+                    if depth == 0 {
+                        return Some(at + 1);
+                    }
+                }
+                _ => {}
+            }
+        }
+        None
+    }
+
+    /// Whether the listener in `source` looks its token up again in the
+    /// one right place and acts on the answer as it should:
+    ///
+    /// - once, in the `Reset` arm, after the loop that subscribes every
+    ///   topic has closed;
+    /// - behind the flag that makes it run once, under a deadline, and
+    ///   judged by `post_subscribe_check`, in that order;
+    /// - `Logout` leaves the loop, and `Keep` and `Retry` stay in it.
+    fn post_subscribe_lookup_in_place(source: &str) -> Result<(), String> {
+        const CALL: &str = "from_token_for_events(";
+        const GUARD: &str = "if !checked_after_subscribe";
+        const LEAVE: &str = "break 'out";
+
+        let listener = listener_code(source).ok_or("no listener")?;
+
+        let calls = listener.matches(CALL).count();
+        if calls != 1 {
+            return Err(format!("the listener looks the token up {calls} times"));
+        }
+
+        let arm = listener
+            .find("SubscriptionStateChange::Reset =>")
+            .map(|at| &listener[at..])
+            .ok_or("no Reset arm")?;
+        let arm = arm
+            .find("SubscriptionStateChange::Change {")
+            .map(|at| &arm[..at])
+            .ok_or("no Change arm after the Reset arm")?;
+
+        let loop_start = arm
+            .find("for id in subscribed.iter()")
+            .ok_or("no subscribe loop in the Reset arm")?;
+        let loop_end = loop_start
+            + block_end(&arm[loop_start..]).ok_or("the subscribe loop never closes")?;
+        if !arm[loop_start..loop_end].contains("subscriber.subscribe(") {
+            return Err("the loop in the Reset arm subscribes nothing".to_string());
+        }
+
+        match arm.find(CALL) {
+            Some(at) if at >= loop_end => {}
+            Some(_) => return Err("the lookup comes before every topic is subscribed".to_string()),
+            None => return Err("the lookup is outside the Reset arm".to_string()),
+        }
+
+        // The lookup and all that is done with it sit in the guard's block
+        let after_loop = &arm[loop_end..];
+        let guard_start = after_loop
+            .find(GUARD)
+            .ok_or("no once-only guard after the subscribe loop")?;
+        let guard_end = guard_start
+            + block_end(&after_loop[guard_start..]).ok_or("the once-only guard never closes")?;
+
+        let mut rest = &after_loop[guard_start..guard_end];
+        for step in [
+            "checked_after_subscribe = true;",
+            "tokio::time::timeout(",
+            CALL,
+            "post_subscribe_check(",
+        ] {
+            let at = rest
+                .find(step)
+                .ok_or_else(|| format!("the guarded lookup has no `{step}` where it belongs"))?;
+            rest = &rest[at + step.len()..];
+        }
+
+        // What each answer does, read up to where the next answer starts:
+        // only `Logout` leaves the loop
+        for (outcome, leaves) in [("Keep", false), ("Logout", true), ("Retry", false)] {
+            let arm_start = format!("SocketCheck::{outcome} =>");
+            let at = rest
+                .find(&arm_start)
+                .ok_or_else(|| format!("nothing is decided for `{outcome}`"))?;
+            let body = &rest[at + arm_start.len()..];
+            let body = &body[..body.find("SocketCheck::").unwrap_or(body.len())];
+
+            if leaves && !body.contains(LEAVE) {
+                return Err(format!("`{outcome}` does not leave the loop"));
+            }
+            if !leaves && body.contains(LEAVE) {
+                return Err(format!("`{outcome}` leaves the loop"));
+            }
+        }
+
+        Ok(())
+    }
+
+    /// A file with a listener that has `before`, `inside` and `after`
+    /// placed before its subscribe loop, in it and after it, and `change`
+    /// in its `Change` arm, followed by another function that holds `later`
+    fn listener_sketch(
+        before: &str,
+        inside: &str,
+        after: &str,
+        change: &str,
+        later: &str,
+    ) -> String {
+        [
+            "use somewhere::User;",
+            "",
+            "async fn listener(",
+            "    token: &str,",
+            ") {",
+            "    'out: loop {",
+            "        match state.apply_state().await {",
+            "            SubscriptionStateChange::Reset => {",
+            before,
+            "                for id in subscribed.iter() {",
+            "                    subscriber.subscribe(id).await;",
+            inside,
+            "                }",
+            after,
+            "            }",
+            "            SubscriptionStateChange::Change { add, remove } => {",
+            change,
+            "            }",
+            "        }",
+            "    }",
+            "}",
+            "",
+            "async fn worker(",
+            ") {",
+            later,
+            "}",
+            "",
+        ]
+        .join("\n")
+    }
+
+    /// The listener cannot run here (it needs Redis), so its source is
+    /// read instead: the token is looked up again once, after every topic
+    /// is subscribed and before the first event is read, a refusal leaves
+    /// the loop, and a lookup that got no answer does not.
+    #[test]
+    fn listener_looks_the_token_up_again_after_the_first_subscribe() {
+        assert_eq!(
+            post_subscribe_lookup_in_place(include_str!("websocket.rs")),
+            Ok(())
+        );
+    }
+
+    /// The source of the function that starts with `start`, up to the next
+    /// line that closes a block at the left margin
+    fn source_of(start: &str) -> &'static str {
+        let source = include_str!("websocket.rs");
+        let from = source.find(start).expect("the function is in this file");
+        let body = &source[from..];
+        &body[..body.find("\n\u{7d}").expect("the function ends")]
+    }
+
+    /// Fails if: a connection is served without the regular look at its
+    /// sign-in, or a look has no deadline. `client` needs a socket and
+    /// Redis, so its source is read instead.
+    #[test]
+    fn every_connection_is_looked_at_again_within_a_deadline() {
+        let client = source_of("pub async fn client(");
+        assert_eq!(client.matches("worker_with_kill_signal(").count(), 1);
+        assert_eq!(client.matches("Some(auth_watch),").count(), 1);
+
+        let look = source_of("async fn auth_check(");
+        assert_eq!(
+            look.matches("tokio::time::timeout(AUTH_CHECK_DEADLINE, look)")
+                .count(),
+            1
+        );
+    }
+
+    /// The scan above accepts the lookup in one place only. Without this a
+    /// scan that accepts anything would pass unnoticed.
+    #[test]
+    fn listener_scan_accepts_the_lookup_only_after_the_subscribe_loop() {
+        let scan = |source: String| post_subscribe_lookup_in_place(&source);
+        let whole = guarded_lookup();
+        let commented_out = format!("// {LOOKUP}");
+
+        // Control: where it belongs, written as it should be
+        assert_eq!(scan(listener_sketch("", "", &whole, "", "")), Ok(()));
+
+        for (case, source, reason) in [
+            ("no lookup", listener_sketch("", "", "", "", ""), "0 times"),
+            (
+                "before the subscribe loop",
+                listener_sketch(LOOKUP, "", "", "", ""),
+                "before every topic",
+            ),
+            (
+                "inside the subscribe loop",
+                listener_sketch("", LOOKUP, "", "", ""),
+                "before every topic",
+            ),
+            (
+                "in the Change arm",
+                listener_sketch("", "", "", LOOKUP, ""),
+                "outside the Reset arm",
+            ),
+            (
+                "in another function",
+                listener_sketch("", "", "", "", LOOKUP),
+                "0 times",
+            ),
+            (
+                "twice",
+                listener_sketch("", "", LOOKUP, LOOKUP, ""),
+                "2 times",
+            ),
+            (
+                "commented out",
+                listener_sketch("", "", &commented_out, "", ""),
+                "0 times",
+            ),
+            (
+                "whole, before the subscribe loop",
+                listener_sketch(&whole, "", "", "", ""),
+                "before every topic",
+            ),
+            (
+                "whole, inside the subscribe loop",
+                listener_sketch("", &whole, "", "", ""),
+                "before every topic",
+            ),
+            (
+                "whole, in the Change arm",
+                listener_sketch("", "", "", &whole, ""),
+                "outside the Reset arm",
+            ),
+            (
+                "whole, in another function",
+                listener_sketch("", "", "", "", &whole),
+                "0 times",
+            ),
+            (
+                "whole, twice",
+                listener_sketch("", "", &whole, &whole, ""),
+                "2 times",
+            ),
+        ] {
+            match scan(source) {
+                Err(why) => assert!(why.contains(reason), "{case}: refused for: {why}"),
+                Ok(()) => panic!("{case}: accepted"),
+            }
+        }
+
+        // Only the code above the test module is read
+        let in_the_tests = format!(
+            "\n#[cfg(test)]\nmod tests {{\n{}",
+            listener_sketch("", "", &whole, "", "")
+        );
+        assert_eq!(scan(in_the_tests), Err("no listener".to_string()));
+    }
+
+    /// The scan also reads how the lookup is written: each thing it needs,
+    /// taken away or turned round, is refused, and for that reason. Without
+    /// this the scan could stop reading at the lookup's place unnoticed.
+    #[test]
+    fn listener_scan_refuses_a_lookup_that_is_not_guarded_or_not_acted_on() {
+        let whole = guarded_lookup();
+
+        let alone = LOOKUP.to_string();
+        let no_guard = rewritten(&whole, "if !checked_after_subscribe {", "{");
+        let flag_never_set = rewritten(&whole, "checked_after_subscribe = true;", "");
+        let no_deadline = rewritten(&whole, "tokio::time::timeout(", "no_deadline(");
+        let deadline_after_the_lookup = rewritten(
+            &no_deadline,
+            "match post_subscribe_check(",
+            "tokio::time::timeout(LATER, other()).await;\nmatch post_subscribe_check(",
+        );
+        let never_judged = rewritten(
+            &whole,
+            "match post_subscribe_check(found.as_ref().ok(), user_id, session_id) {",
+            "match found {",
+        );
+        // The verdict is asked for, and nothing is done with it
+        let (until_the_match, _) = whole
+            .split_once("match post_subscribe_check(")
+            .expect("the match");
+        let verdict_ignored =
+            format!("{until_the_match}let _ = post_subscribe_check(found.as_ref().ok());\n}}");
+        let logout_stays = rewritten(&whole, "break 'out;", "");
+        let retry_leaves = rewritten(&whole, "warn!(", "break 'out;\nwarn!(");
+        let keep_leaves = rewritten(
+            &whole,
+            "SocketCheck::Keep => {}",
+            "SocketCheck::Keep => break 'out,",
+        );
+        let retry_not_named = rewritten(&whole, "SocketCheck::Retry => {", "_ => {");
+        // After the match, so whatever the answer was
+        let every_answer_leaves = rewritten(&whole, "    }\n}", "    }\n    break 'out;\n}");
+
+        for (case, lookup, reason) in [
+            ("the lookup alone", &alone, "once-only guard"),
+            ("guard removed", &no_guard, "once-only guard"),
+            (
+                "flag never set",
+                &flag_never_set,
+                "no `checked_after_subscribe = true;`",
+            ),
+            ("no deadline", &no_deadline, "no `tokio::time::timeout(`"),
+            (
+                "deadline after the lookup",
+                &deadline_after_the_lookup,
+                "no `from_token_for_events(`",
+            ),
+            (
+                "answer never judged",
+                &never_judged,
+                "no `post_subscribe_check(`",
+            ),
+            ("verdict ignored", &verdict_ignored, "decided for `Keep`"),
+            (
+                "Logout stays in the loop",
+                &logout_stays,
+                "`Logout` does not leave",
+            ),
+            ("Retry leaves the loop", &retry_leaves, "`Retry` leaves"),
+            ("Keep leaves the loop", &keep_leaves, "`Keep` leaves"),
+            (
+                "Retry not decided by name",
+                &retry_not_named,
+                "decided for `Retry`",
+            ),
+            (
+                "every answer leaves the loop",
+                &every_answer_leaves,
+                "`Retry` leaves",
+            ),
+        ] {
+            let source = listener_sketch("", "", lookup, "", "");
+            match post_subscribe_lookup_in_place(&source) {
+                Err(why) => assert!(why.contains(reason), "{case}: refused for: {why}"),
+                Ok(()) => panic!("{case}: accepted"),
+            }
         }
     }
 

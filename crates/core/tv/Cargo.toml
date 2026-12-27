@@ -74,7 +74,8 @@ tokio-rustls = { version = "0.26.4", default-features = false, features = ["ring
 [dev-dependencies]
 # This crate's own tests cover the simulator
 revolt-tv = { path = ".", features = ["simulator"] }
-# Drops the throwaway Mongo test databases even when a test panics
-revolt-database = { workspace = true, features = ["test-teardown"] }
+# Drops the throwaway Mongo test databases even when a test panics, and has
+# the whole-document account and session saves the tests store rows through
+revolt-database = { workspace = true, features = ["test-teardown", "test-fixtures"] }
 iso8601-timestamp = { workspace = true }
 tokio = { workspace = true, features = ["rt", "macros", "time"] }

@@ -1180,6 +1180,27 @@ pub(crate) mod tests {
         }
     }
 
+    /// The account row behind a signed-in test user. A session without one
+    /// is refused, so a fixture that stores a session stores this too. Safe
+    /// to call again for the same user
+    pub(crate) async fn store_account(db: &Database, user_id: &str) {
+        if db.fetch_account(user_id).await.is_ok() {
+            return;
+        }
+        let address = format!("{}@example.com", user_id.to_lowercase());
+        let account: revolt_database::Account = serde_json::from_value(serde_json::json!({
+            "_id": user_id,
+            "email": address,
+            "email_normalised": address,
+            "password": "x",
+            "disabled": false,
+            "verification": { "status": "Verified" },
+            "mfa": { "totp_token": { "status": "Disabled" } },
+        }))
+        .expect("test account");
+        db.insert_account(&account).await.unwrap();
+    }
+
     /// A signed-in device: an identity bound to its own session
     pub(crate) async fn sign_in(db: &Database, user_id: &str, device_id: &str) -> (User, Session) {
         let session = session(user_id, &format!("{user_id}-{device_id}"));
@@ -1620,6 +1641,7 @@ pub(crate) mod tests {
             for (user, session) in [&alice, &mallory] {
                 db.insert_user(user).await.unwrap();
                 db.save_session(session).await.unwrap();
+                store_account(&db, &session.user_id).await;
             }
             let blob = stored_blob(&db, &[(BOB, 1)]).await;
             let path = format!("/e2ee/{}", blob.id);
@@ -3589,6 +3611,7 @@ pub(crate) mod tests {
             for (user, session) in [&bob, &carol, &mallory] {
                 db.insert_user(user).await.unwrap();
                 db.save_session(session).await.unwrap();
+                store_account(&db, &session.user_id).await;
             }
             let blob = chunked_blob(&db, &pseudo_random(SIZE, 39), &[(BOB, 1), (CAROL, 1)]).await;
             let blob_path = format!("/e2ee/{}", blob.id);
@@ -3694,6 +3717,7 @@ pub(crate) mod tests {
             for (user, session) in [&bob, &carol] {
                 db.insert_user(user).await.unwrap();
                 db.save_session(session).await.unwrap();
+                store_account(&db, &session.user_id).await;
             }
             let blob = chunked_blob(&db, &pseudo_random(SIZE, 40), &[(BOB, 1), (CAROL, 1)]).await;
             let path = format!("/e2ee/{}", blob.id);

@@ -72,8 +72,10 @@ revolt-tv = { workspace = true }
 [dev-dependencies]
 # The Stoat reconcile tests run on the driver TEST_DB names and drop their
 # throwaway Mongo database through `TestDatabaseGuard`. Dev-only, so no code
-# able to drop a database reaches the crond binary.
-revolt-database = { workspace = true, features = ["tasks", "mongodb", "voice", "test-teardown"] }
+# able to drop a database reaches the crond binary. `test-fixtures` is the
+# whole-document account and session saves the tests store rows through,
+# dev-only for the same reason.
+revolt-database = { workspace = true, features = ["tasks", "mongodb", "voice", "test-teardown", "test-fixtures"] }
 # `#[tokio::test]` needs these; without them the crate's tests only build when
 # another workspace crate happens to unify the features in.
 tokio = { workspace = true, features = ["rt", "macros", "time"] }

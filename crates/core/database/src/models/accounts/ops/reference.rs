@@ -1,9 +1,10 @@
 use crate::{
     AbstractAccounts, Account, DeletionInfo, EmailVerification, Lockout, PasswordReset,
-    ReferenceDb,
+    ReferenceDb, Totp,
 };
 use iso8601_timestamp::{Duration, Timestamp};
 use revolt_result::Result;
+use std::collections::HashMap;
 
 #[async_trait]
 impl AbstractAccounts for ReferenceDb {
@@ -106,6 +107,7 @@ impl AbstractAccounts for ReferenceDb {
     }
 
     // Save account
+    #[cfg(any(test, feature = "test-fixtures"))]
     async fn save_account(&self, account: &Account) -> Result<()> {
         let mut accounts = self.accounts.lock().await;
         let mut account = account.clone();
@@ -427,12 +429,329 @@ impl AbstractAccounts for ReferenceDb {
             Ok(false)
         }
     }
+
+    /// Insert a new account; an id or an address that is taken is an error
+    async fn insert_account(&self, account: &Account) -> Result<()> {
+        let mut accounts = self.accounts.lock().await;
+
+        // The MongoDB driver's `_id` index and its two unique email
+        // indexes: either refusal is the error that driver's insert gives,
+        // and stores nothing
+        if accounts.contains_key(&account.id)
+            || address_taken(
+                &accounts,
+                &account.id,
+                &account.email,
+                &account.email_normalised,
+            )
+        {
+            return Err(create_database_error!("insert_one", "accounts"));
+        }
+
+        // As an insert through `save_account`: a new row stores no lockout
+        // and no deletion
+        let mut account = account.clone();
+        account.lockout = None;
+        account.deletion = None;
+
+        accounts.insert(account.id.to_string(), account);
+        Ok(())
+    }
+
+    /// Replace the password, if the stored hash is still the expected one
+    async fn replace_account_password(
+        &self,
+        id: &str,
+        expected_hash: &str,
+        new_hash: &str,
+    ) -> Result<bool> {
+        // The same conditions as the MongoDB filter, checked and applied
+        // under one lock
+        let mut accounts = self.accounts.lock().await;
+
+        match accounts.get_mut(id) {
+            Some(account) if account.password == expected_hash && !account.password_absent => {
+                account.password = new_hash.to_string();
+                account.password_absent = false;
+                Ok(true)
+            }
+            _ => Ok(false),
+        }
+    }
+
+    /// Give an account that has no usable password its first one
+    async fn set_first_account_password(&self, id: &str, new_hash: &str) -> Result<bool> {
+        let mut accounts = self.accounts.lock().await;
+
+        // As the MongoDB filter: only while the flag is still set
+        match accounts.get_mut(id) {
+            Some(account) if account.password_absent => {
+                account.password = new_hash.to_string();
+                account.password_absent = false;
+                Ok(true)
+            }
+            _ => Ok(false),
+        }
+    }
+
+    /// Spend a password reset token: set the password and clear the reset
+    async fn complete_password_reset(
+        &self,
+        id: &str,
+        token: &str,
+        new_hash: &str,
+        now: Timestamp,
+    ) -> Result<bool> {
+        let mut accounts = self.accounts.lock().await;
+        let Some(account) = accounts.get_mut(id) else {
+            return Ok(false);
+        };
+
+        // The same conditions as the MongoDB filter: this token, and an
+        // expiry not yet passed (inclusive, as `$gte` is). The expiry is
+        // checked here although `fetch_account_with_password_reset` in this
+        // driver does not look at it.
+        let live = matches!(
+            &account.password_reset,
+            Some(reset) if reset.token == token && reset.expiry >= now
+        );
+        if !live {
+            return Ok(false);
+        }
+
+        account.password = new_hash.to_string();
+        account.password_absent = false;
+        account.password_reset = None;
+        Ok(true)
+    }
+
+    /// Mark the email verified, if a verification is pending
+    async fn verify_account_email_if_pending(&self, id: &str) -> Result<bool> {
+        let mut accounts = self.accounts.lock().await;
+
+        // As the MongoDB filter: only `Pending`, never a move in progress
+        match accounts.get_mut(id) {
+            Some(account) if matches!(account.verification, EmailVerification::Pending { .. }) => {
+                account.verification = EmailVerification::Verified;
+                Ok(true)
+            }
+            _ => Ok(false),
+        }
+    }
+
+    /// Spend a pending email verification token
+    async fn confirm_email_verification(&self, id: &str, token: &str) -> Result<bool> {
+        let mut accounts = self.accounts.lock().await;
+        let Some(account) = accounts.get_mut(id) else {
+            return Ok(false);
+        };
+
+        // The same conditions as the MongoDB filter, checked and applied
+        // under one lock
+        let pending = matches!(
+            &account.verification,
+            EmailVerification::Pending { token: stored, .. } if stored == token
+        );
+        if !pending {
+            return Ok(false);
+        }
+
+        account.verification = EmailVerification::Verified;
+        Ok(true)
+    }
+
+    /// Spend an email move token: store the new address, verified
+    async fn confirm_email_move(
+        &self,
+        id: &str,
+        token: &str,
+        email: &str,
+        email_normalised: &str,
+    ) -> Result<bool> {
+        // The same conditions as the MongoDB filter and its two unique
+        // indexes, checked and applied under one lock
+        let mut accounts = self.accounts.lock().await;
+
+        let moving = accounts.get(id).is_some_and(|account| {
+            !account.email_absent
+                && matches!(
+                    &account.verification,
+                    EmailVerification::Moving { token: stored, .. } if stored == token
+                )
+        });
+        if !moving || address_taken(&accounts, id, email, email_normalised) {
+            return Ok(false);
+        }
+
+        let Some(account) = accounts.get_mut(id) else {
+            return Ok(false);
+        };
+
+        account.email = email.to_string();
+        account.email_normalised = email_normalised.to_string();
+        account.verification = EmailVerification::Verified;
+        Ok(true)
+    }
+
+    /// Overwrite the email of an account that has one
+    async fn set_account_email(
+        &self,
+        id: &str,
+        email: &str,
+        email_normalised: &str,
+    ) -> Result<bool> {
+        let mut accounts = self.accounts.lock().await;
+
+        // As the MongoDB filter: a row that exists and has an email. The
+        // filter is looked at before the indexes, so a missing row is
+        // `Ok(false)` whatever the address.
+        let has_email = accounts
+            .get(id)
+            .is_some_and(|account| !account.email_absent);
+        if !has_email {
+            return Ok(false);
+        }
+
+        // The unique indexes: an address another account holds fails with
+        // the error that driver's write gives, and stores nothing
+        if address_taken(&accounts, id, email, email_normalised) {
+            return Err(create_database_error!("update_one", "accounts"));
+        }
+
+        let Some(account) = accounts.get_mut(id) else {
+            return Ok(false);
+        };
+
+        account.email = email.to_string();
+        account.email_normalised = email_normalised.to_string();
+        Ok(true)
+    }
+
+    /// Store a new pending TOTP secret, unless TOTP is enabled
+    async fn begin_totp_setup(&self, id: &str, secret: &str) -> Result<bool> {
+        let mut accounts = self.accounts.lock().await;
+
+        // As the MongoDB filter: refused once TOTP is on
+        match accounts.get_mut(id) {
+            Some(account) if !matches!(account.mfa.totp_token, Totp::Enabled { .. }) => {
+                account.mfa.totp_token = Totp::Pending {
+                    secret: secret.to_string(),
+                };
+                Ok(true)
+            }
+            _ => Ok(false),
+        }
+    }
+
+    /// Turn the pending TOTP secret into the enabled one
+    async fn enable_totp(&self, id: &str, secret: &str) -> Result<bool> {
+        let mut accounts = self.accounts.lock().await;
+        let Some(account) = accounts.get_mut(id) else {
+            return Ok(false);
+        };
+
+        // As the MongoDB filter: pending, with the secret the code was
+        // checked against
+        let pending = matches!(
+            &account.mfa.totp_token,
+            Totp::Pending { secret: stored } if stored == secret
+        );
+        if !pending {
+            return Ok(false);
+        }
+
+        account.mfa.totp_token = Totp::Enabled {
+            secret: secret.to_string(),
+        };
+        Ok(true)
+    }
+
+    /// Remove TOTP, and nothing else
+    async fn disable_totp(&self, id: &str) -> Result<bool> {
+        let mut accounts = self.accounts.lock().await;
+        let Some(account) = accounts.get_mut(id) else {
+            return Ok(false);
+        };
+
+        account.mfa.totp_token = Totp::Disabled;
+        Ok(true)
+    }
+
+    /// Overwrite the recovery codes, and nothing else
+    async fn set_recovery_codes(&self, id: &str, codes: &[String]) -> Result<bool> {
+        let mut accounts = self.accounts.lock().await;
+        let Some(account) = accounts.get_mut(id) else {
+            return Ok(false);
+        };
+
+        account.mfa.recovery_codes = codes.to_vec();
+        Ok(true)
+    }
+
+    /// Overwrite `disabled`; enabling is refused once deletion is confirmed
+    async fn set_account_disabled(&self, id: &str, disabled: bool) -> Result<bool> {
+        let mut accounts = self.accounts.lock().await;
+        let Some(account) = accounts.get_mut(id) else {
+            return Ok(false);
+        };
+
+        // As the MongoDB filter: an account whose deletion is confirmed or
+        // done stays disabled until it is purged
+        let held = matches!(
+            account.deletion,
+            Some(DeletionInfo::Scheduled { .. } | DeletionInfo::Deleted)
+        );
+        if !disabled && held {
+            return Ok(false);
+        }
+
+        account.disabled = disabled;
+        Ok(true)
+    }
+
+    /// Store the linked Google account id, and return the stored account
+    async fn link_account_google(&self, id: &str, google_id: &str) -> Result<Account> {
+        let mut accounts = self.accounts.lock().await;
+        let account = accounts
+            .get_mut(id)
+            .filter(|account| account.deletion != Some(DeletionInfo::Deleted))
+            .ok_or_else(|| create_error!(UnknownUser))?;
+
+        account.google_id = Some(google_id.to_string());
+        Ok(account.clone())
+    }
+
+    /// Store the linked Apple user id, and return the stored account
+    async fn link_account_apple(&self, id: &str, apple_id: &str) -> Result<Account> {
+        let mut accounts = self.accounts.lock().await;
+        let account = accounts
+            .get_mut(id)
+            .filter(|account| account.deletion != Some(DeletionInfo::Deleted))
+            .ok_or_else(|| create_error!(UnknownUser))?;
+
+        account.apple_id = Some(apple_id.to_string());
+        Ok(account.clone())
+    }
 }
 
 /// Whether two addresses are the same to the unique email indexes, which
 /// ignore letter case (collation strength 2)
 fn same_address(a: &str, b: &str) -> bool {
     a.to_lowercase() == b.to_lowercase()
+}
+
+/// Whether an account other than `id` holds the address, in either field
+fn address_taken(
+    accounts: &HashMap<String, Account>,
+    id: &str,
+    email: &str,
+    email_normalised: &str,
+) -> bool {
+    accounts.values().any(|other| {
+        other.id != id
+            && (same_address(&other.email, email)
+                || same_address(&other.email_normalised, email_normalised))
+    })
 }
 
 /// Whether the account holds a pending deletion with this token that has not

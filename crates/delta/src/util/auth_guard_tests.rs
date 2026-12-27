@@ -16,6 +16,15 @@
 //! switched on. There is no route that creates a guest, so the fixtures mark
 //! a session row and a user row directly.
 //!
+//! The third half pins the account check end to end: a session is only as
+//! good as the account behind it. One whose account is disabled, scheduled
+//! for deletion, deleted or missing is answered exactly as an unknown token
+//! is, on every guard and on a real route, while the session row is still
+//! there. A deletion that is only waiting for its confirmation link changes
+//! nothing. The read that fails (a 500, never a 401) is covered in
+//! `revolt-database` (`sessions::live`, on the verdict itself: no driver
+//! fails on demand).
+//!
 //! A refused guard puts only its status on the wire: Rocket drops the guard's
 //! error value and delta registers no catcher. Each guard therefore has two
 //! probes. `/<guard>` takes the guard itself and shows the status a client
@@ -24,7 +33,7 @@
 
 use iso8601_timestamp::{Duration, Timestamp};
 use revolt_database::{
-    Account, Bot, GuestInfo, GuestOrUser, PartialUser, RawSession, Session, User,
+    Account, Bot, DeletionInfo, GuestInfo, GuestOrUser, PartialUser, RawSession, Session, User,
 };
 use revolt_result::Error;
 use rocket::http::{Header, Status};
@@ -539,4 +548,280 @@ async fn auth_guard_bot_token_is_unchanged_case() {
     for guard in ["session", "account", "raw"] {
         assert_answer(&client, guard, &headers, missing, "MissingHeaders", case).await;
     }
+}
+
+/// Every guard that reads a session token
+const SESSION_GUARDS: [&str; 5] = ["session", "user", "account", "raw", "guest_or_user"];
+
+/// `token` is answered on every guard as a token nobody holds is
+async fn assert_signed_out(client: &Client, token: &str, case: &str) {
+    let headers = [("x-session-token", token)];
+    for guard in SESSION_GUARDS {
+        assert_answer(client, guard, &headers, Status::Unauthorized, "InvalidSession", case).await;
+    }
+}
+
+/// `token` passes every guard
+async fn assert_signed_in(client: &Client, token: &str, case: &str) {
+    let headers = [("x-session-token", token)];
+    for guard in SESSION_GUARDS {
+        assert_answer(client, guard, &headers, Status::Ok, "ok", case).await;
+    }
+}
+
+/// The status of GET /users/@me on the real server
+async fn fetch_self_status(harness: &TestHarness, token: &str) -> Status {
+    harness
+        .client
+        .get("/users/@me")
+        .header(Header::new("x-session-token", token.to_string()))
+        .dispatch()
+        .await
+        .status()
+}
+
+#[test]
+fn auth_guard_disabled_account_is_signed_out() {
+    crate::util::test::rt().block_on(auth_guard_disabled_account_is_signed_out_case())
+}
+
+/// The flag alone, with the session row left where it is: the flag decides,
+/// whether or not the session was removed
+async fn auth_guard_disabled_account_is_signed_out_case() {
+    let harness = TestHarness::new().await;
+    let (account, session, _) = harness.new_user().await;
+    let client = probe_client(&harness).await;
+    let token = session.token.as_str();
+
+    // The control: signed in until the flag is set
+    assert_signed_in(&client, token, "before the account is disabled").await;
+    assert_eq!(fetch_self_status(&harness, token).await, Status::Ok);
+
+    assert!(harness
+        .db
+        .set_account_disabled(&account.id, true)
+        .await
+        .expect("the disabled flag"));
+    assert!(
+        harness.db.fetch_session(&session.id).await.is_ok(),
+        "the control: the session row is still there"
+    );
+
+    assert_signed_out(&client, token, "a session of a disabled account").await;
+    assert_eq!(
+        fetch_self_status(&harness, token).await,
+        Status::Unauthorized,
+        "a session of a disabled account, on a real route"
+    );
+
+    // The same answer a token nobody holds gets, so nothing tells the two apart
+    let unknown = unknown_token();
+    assert_signed_out(&client, &unknown, "an unknown token").await;
+    assert_eq!(
+        fetch_self_status(&harness, &unknown).await,
+        Status::Unauthorized
+    );
+
+    // It was the flag and nothing else: cleared, the same session is back in
+    assert!(harness
+        .db
+        .set_account_disabled(&account.id, false)
+        .await
+        .expect("the disabled flag"));
+    assert_signed_in(&client, token, "after the account is enabled again").await;
+}
+
+#[test]
+fn auth_guard_account_being_deleted_is_signed_out() {
+    crate::util::test::rt().block_on(auth_guard_account_being_deleted_is_signed_out_case())
+}
+
+/// A deletion that was confirmed, and one that was carried out, with the
+/// disabled flag left alone so that the deletion state is what refuses.
+async fn auth_guard_account_being_deleted_is_signed_out_case() {
+    let harness = TestHarness::new().await;
+    let client = probe_client(&harness).await;
+
+    for (deletion, case) in [
+        (
+            DeletionInfo::Scheduled { after: in_an_hour() },
+            "a session of an account scheduled for deletion",
+        ),
+        (DeletionInfo::Deleted, "a session of a deleted account"),
+    ] {
+        let (account, session, _) = harness.new_user().await;
+        let token = session.token.as_str();
+        assert_signed_in(&client, token, "before the deletion").await;
+
+        harness
+            .db
+            .set_account_deletion(&account.id, Some(deletion))
+            .await
+            .expect("the deletion state");
+        let stored = harness.db.fetch_account(&account.id).await.expect("`Account`");
+        assert!(!stored.disabled, "the control: the flag is not what refuses");
+        assert!(
+            harness.db.fetch_session(&session.id).await.is_ok(),
+            "the control: the session row is still there"
+        );
+
+        assert_signed_out(&client, token, case).await;
+        assert_eq!(
+            fetch_self_status(&harness, token).await,
+            Status::Unauthorized,
+            "{}, on a real route",
+            case
+        );
+    }
+}
+
+#[test]
+fn auth_guard_pending_deletion_stays_signed_in() {
+    crate::util::test::rt().block_on(auth_guard_pending_deletion_stays_signed_in_case())
+}
+
+/// Asking for a deletion mails a link and changes nothing until the link is
+/// used: the person who asked is still signed in, and so is anyone whose
+/// link ran out.
+async fn auth_guard_pending_deletion_stays_signed_in_case() {
+    let harness = TestHarness::new().await;
+    let client = probe_client(&harness).await;
+
+    for (expiry, case) in [
+        (in_an_hour(), "a deletion waiting for its link"),
+        (an_hour_ago(), "a deletion whose link ran out"),
+    ] {
+        let (account, session, _) = harness.new_user().await;
+        harness
+            .db
+            .set_account_deletion(
+                &account.id,
+                Some(DeletionInfo::WaitingForVerification {
+                    token: TestHarness::rand_string(),
+                    expiry,
+                }),
+            )
+            .await
+            .expect("the deletion state");
+
+        assert_signed_in(&client, session.token.as_str(), case).await;
+        assert_eq!(
+            fetch_self_status(&harness, session.token.as_str()).await,
+            Status::Ok,
+            "{}, on a real route",
+            case
+        );
+    }
+}
+
+#[test]
+fn auth_guard_session_without_account_is_signed_out() {
+    crate::util::test::rt().block_on(auth_guard_session_without_account_is_signed_out_case())
+}
+
+/// A session row whose account is gone: a 401 like an unknown token, never a
+/// 500 and never a pass.
+async fn auth_guard_session_without_account_is_signed_out_case() {
+    let harness = TestHarness::new().await;
+    let (_, session, _) = harness.new_user().await;
+    let client = probe_client(&harness).await;
+
+    // A stored session for an id that has no account, made from a real one
+    let mut orphan = session.clone();
+    orphan.id = ulid::Ulid::new().to_string();
+    orphan.user_id = ulid::Ulid::new().to_string();
+    orphan.token = unknown_token();
+    harness
+        .db
+        .insert_session(&orphan)
+        .await
+        .expect("the orphaned session");
+    assert!(
+        harness.db.fetch_account(&orphan.user_id).await.is_err(),
+        "the control: no account behind the session"
+    );
+    assert!(
+        harness
+            .db
+            .fetch_session_by_token(&orphan.token)
+            .await
+            .is_ok(),
+        "the control: the session row is stored"
+    );
+
+    assert_signed_out(&client, &orphan.token, "a session with no account").await;
+    assert_eq!(
+        fetch_self_status(&harness, &orphan.token).await,
+        Status::Unauthorized
+    );
+
+    // The session it was copied from is untouched
+    assert_signed_in(&client, session.token.as_str(), "the real session").await;
+}
+
+#[test]
+fn auth_guard_bot_needs_no_account() {
+    crate::util::test::rt().block_on(auth_guard_bot_needs_no_account_case())
+}
+
+/// A bot has a user row and a token, and no account. The account check is
+/// for session tokens only.
+async fn auth_guard_bot_needs_no_account_case() {
+    let harness = TestHarness::new().await;
+    let (_, _, owner) = harness.new_user().await;
+    let (bot, _) = Bot::create(&harness.db, TestHarness::rand_string(), &owner, None)
+        .await
+        .expect("`Bot`");
+    let client = probe_client(&harness).await;
+    assert!(
+        harness.db.fetch_account(&bot.id).await.is_err(),
+        "the control: a bot has no account row"
+    );
+
+    let headers = [("x-bot-token", bot.token.as_str())];
+    for guard in ["user", "guest_or_user"] {
+        assert_answer(&client, guard, &headers, Status::Ok, "ok", "a bot token").await;
+    }
+}
+
+#[test]
+fn auth_guard_guest_of_a_disabled_account_is_signed_out() {
+    crate::util::test::rt().block_on(auth_guard_guest_of_a_disabled_account_is_signed_out_case())
+}
+
+/// The account check comes before the guest rule: a guest whose account is
+/// disabled is signed out (401), where a guest in good standing is only
+/// refused (403).
+async fn auth_guard_guest_of_a_disabled_account_is_signed_out_case() {
+    let harness = TestHarness::new().await;
+    assert_guests_are_off().await;
+    let session = marked_session(&harness, true, Some(in_an_hour())).await;
+    let client = probe_client(&harness).await;
+    let headers = [("x-session-token", session.token.as_str())];
+
+    // The control: refused as a guest, not signed out
+    for guard in ["session", "user", "account"] {
+        assert_answer(
+            &client,
+            guard,
+            &headers,
+            Status::Forbidden,
+            "GuestNotAllowed",
+            "a guest in good standing",
+        )
+        .await;
+    }
+
+    assert!(harness
+        .db
+        .set_account_disabled(&session.user_id, true)
+        .await
+        .expect("the disabled flag"));
+
+    assert_signed_out(
+        &client,
+        session.token.as_str(),
+        "a guest whose account is disabled",
+    )
+    .await;
 }

@@ -2,7 +2,7 @@ use axum::{extract::{FromRef, FromRequestParts}, http::request::Parts};
 
 use revolt_result::{create_error, Error, Result};
 
-use crate::{credential_lookup_error, Database, User};
+use crate::{credential_lookup_error, models::sessions::live_session_from_parts, Database, User};
 
 #[async_trait::async_trait]
 impl<S> FromRequestParts<S> for User
@@ -36,13 +36,14 @@ where
             }
 
             Ok(user)
-        } else if let Some(Ok(session_token)) =
-            parts.headers.get("x-session-token").map(|v| v.to_str())
-        {
-            let session = db
-                .fetch_session_by_token(session_token)
-                .await
-                .map_err(credential_lookup_error)?;
+        } else {
+            // The session is live and its account admits it, or the lookup
+            // has already answered: a dead or refused session as
+            // `InvalidSession`, a database failure as a 500. No session
+            // token at all is the only case left to answer here.
+            let Some((session, _)) = live_session_from_parts(parts, &db).await? else {
+                return Err(create_error!(NotAuthenticated));
+            };
 
             // The mark on the session and the mark on the user are each
             // enough to refuse, so a guest account behind an unmarked
@@ -61,8 +62,6 @@ where
             }
 
             Ok(user)
-        } else {
-            Err(create_error!(NotAuthenticated))
         }
     }
 }
@@ -77,7 +76,10 @@ mod tests {
     use iso8601_timestamp::{Duration, Timestamp};
     use revolt_result::{ErrorType, Result};
 
-    use crate::{Bot, GuestInfo, PartialBot, PartialUser, Session, User};
+    use crate::{
+        Account, Bot, Database, DeletionInfo, EmailVerification, GuestInfo, PartialBot,
+        PartialUser, Session, User,
+    };
 
     /// Guest details that run out on 2100-01-01
     fn guest_info() -> GuestInfo {
@@ -110,6 +112,75 @@ mod tests {
             origin: None,
             subscription: None,
             guest,
+        }
+    }
+
+    /// An account that lets its sessions through
+    fn account_row(id: &str) -> Account {
+        Account {
+            id: id.to_string(),
+            email: format!("{id}@example.test"),
+            email_normalised: format!("{id}@example.test"),
+            password: "hash".to_string(),
+            disabled: false,
+            verification: EmailVerification::Verified,
+            password_reset: None,
+            deletion: None,
+            lockout: None,
+            mfa: Default::default(),
+            google_id: None,
+            apple_id: None,
+            password_absent: false,
+            email_absent: false,
+        }
+    }
+
+    /// An ordinary user with an account row, behind a session the guard is
+    /// checked to accept
+    async fn holder(db: &Database, tag: &str) -> (User, Session) {
+        let ordinary = user(&format!("01USERAXUM{tag}"), None);
+        db.insert_user(&ordinary).await.unwrap();
+        db.insert_account(&account_row(&ordinary.id)).await.unwrap();
+        let held = session(&format!("01SESSIONAXUM{tag}"), &ordinary.id, false);
+        db.save_session(&held).await.unwrap();
+
+        let mut parts = request("x-session-token", &held.token);
+        let found = User::from_request_parts(&mut parts, db)
+            .await
+            .unwrap_or_else(|error| panic!("{tag}: the control: refused: {:?}", error.error_type));
+        assert_eq!(found.id, ordinary.id, "{tag}");
+
+        (ordinary, held)
+    }
+
+    /// The session token is refused exactly as a token nobody holds is:
+    /// `InvalidSession`, with the same status
+    async fn assert_refused_as_an_unknown_token(db: &Database, token: &str, case: &str) {
+        let mut parts = request("x-session-token", "token-nobody-holds");
+        let unknown = match User::from_request_parts(&mut parts, db).await {
+            Err(error) => {
+                assert!(
+                    matches!(error.error_type, ErrorType::InvalidSession),
+                    "{case}: the control: expected InvalidSession, got {:?}",
+                    error.error_type
+                );
+                error.into_response().status()
+            }
+            Ok(user) => panic!("{case}: an unknown token found user {}", user.id),
+        };
+        assert_eq!(unknown, StatusCode::UNAUTHORIZED, "{case}: the control");
+
+        let mut parts = request("x-session-token", token);
+        match User::from_request_parts(&mut parts, db).await {
+            Err(error) => {
+                assert!(
+                    matches!(error.error_type, ErrorType::InvalidSession),
+                    "{case}: expected InvalidSession, got {:?}",
+                    error.error_type
+                );
+                assert_eq!(error.into_response().status(), unknown, "{case}");
+            }
+            Ok(user) => panic!("{case}: user {} was let through", user.id),
         }
     }
 
@@ -162,6 +233,9 @@ mod tests {
                     user_guest,
                     "{case}: the control: the user is stored as described"
                 );
+                // The account row lets the session through, so the refusal
+                // below is the guest rule's
+                db.insert_account(&account_row(&account.id)).await.unwrap();
 
                 let held = session(
                     &format!("01SESSIONAXUMGUEST0000000{index}"),
@@ -219,6 +293,7 @@ mod tests {
         database_test!(|db| async move {
             let account = user("01USERAXUMORDINARY00000000", None);
             db.insert_user(&account).await.unwrap();
+            db.insert_account(&account_row(&account.id)).await.unwrap();
             let held = session("01SESSIONAXUMORDINARYUSER0", &account.id, false);
             db.save_session(&held).await.unwrap();
 
@@ -255,6 +330,137 @@ mod tests {
                     Ok(user) => panic!("{name}: an unknown token found user {}", user.id),
                 }
             }
+        });
+    }
+
+    /// Fails if: a session is let through after its account is disabled,
+    /// or once the account's deletion is confirmed or finished, or is
+    /// answered differently from a token nobody holds.
+    #[tokio::test]
+    async fn session_refused_by_its_account_answers_as_an_unknown_token() {
+        database_test!(|db| async move {
+            for (tag, disabled, deletion) in [
+                ("DISABLED", true, None),
+                (
+                    "SCHEDULED",
+                    false,
+                    Some(DeletionInfo::Scheduled {
+                        after: guest_info().expires_at,
+                    }),
+                ),
+                ("DELETED", false, Some(DeletionInfo::Deleted)),
+            ] {
+                let (ordinary, held) = holder(&db, tag).await;
+
+                if disabled {
+                    assert!(
+                        db.set_account_disabled(&ordinary.id, true).await.unwrap(),
+                        "{tag}: the control: there is an account to disable"
+                    );
+                }
+                let deleting = deletion.is_some();
+                if deleting {
+                    db.set_account_deletion(&ordinary.id, deletion)
+                        .await
+                        .unwrap();
+                }
+                let stored = db.fetch_account(&ordinary.id).await.unwrap();
+                assert_eq!(stored.disabled, disabled, "{tag}: the control: `disabled`");
+                assert_eq!(
+                    stored.deletion.is_some(),
+                    deleting,
+                    "{tag}: the control: the deletion state is stored"
+                );
+
+                assert_refused_as_an_unknown_token(&db, &held.token, tag).await;
+            }
+        });
+    }
+
+    /// Fails if: a session with no account row is let through, or is
+    /// answered differently from a token nobody holds (the account read's
+    /// own `UnknownUser` would not be a 401).
+    #[tokio::test]
+    async fn session_with_no_account_row_answers_as_an_unknown_token() {
+        database_test!(|db| async move {
+            let ordinary = user("01USERAXUMNOACCOUNT0000000", None);
+            db.insert_user(&ordinary).await.unwrap();
+            let held = session("01SESSIONAXUMNOACCOUNT0000", &ordinary.id, false);
+            db.save_session(&held).await.unwrap();
+            assert_eq!(
+                db.fetch_session_by_token(&held.token).await.unwrap().id,
+                held.id,
+                "the control: the session is stored"
+            );
+            match db.fetch_account(&ordinary.id).await {
+                Err(error) => assert!(
+                    matches!(error.error_type, ErrorType::UnknownUser),
+                    "the control: expected UnknownUser, got {:?}",
+                    error.error_type
+                ),
+                Ok(_) => panic!("the control: there is an account row"),
+            }
+
+            assert_refused_as_an_unknown_token(&db, &held.token, "no account row").await;
+        });
+    }
+
+    /// Fails if: asking for an account's deletion, without confirming it,
+    /// signs its sessions out.
+    #[tokio::test]
+    async fn session_is_accepted_while_deletion_is_unconfirmed() {
+        database_test!(|db| async move {
+            let (ordinary, held) = holder(&db, "UNCONFIRMED").await;
+
+            db.set_account_deletion(
+                &ordinary.id,
+                Some(DeletionInfo::WaitingForVerification {
+                    token: "unconfirmed".to_string(),
+                    expiry: guest_info().expires_at,
+                }),
+            )
+            .await
+            .unwrap();
+            assert!(
+                matches!(
+                    db.fetch_account(&ordinary.id).await.unwrap().deletion,
+                    Some(DeletionInfo::WaitingForVerification { .. })
+                ),
+                "the control: the deletion request is stored"
+            );
+
+            let mut parts = request("x-session-token", &held.token);
+            let found = User::from_request_parts(&mut parts, &db)
+                .await
+                .expect("a session is accepted while the deletion is unconfirmed");
+            assert_eq!(found.id, ordinary.id);
+        });
+    }
+
+    /// Fails if: a bot token starts to need an account row. A bot has none.
+    #[tokio::test]
+    async fn bot_token_is_accepted_with_no_account_row() {
+        database_test!(|db| async move {
+            let owner = User::create(&db, "Owner".to_string(), None, None)
+                .await
+                .unwrap();
+            let (bot, _) = Bot::create(&db, "Bot".to_string(), &owner, None::<PartialBot>)
+                .await
+                .unwrap();
+            match db.fetch_account(&bot.id).await {
+                Err(error) => assert!(
+                    matches!(error.error_type, ErrorType::UnknownUser),
+                    "the control: expected UnknownUser, got {:?}",
+                    error.error_type
+                ),
+                Ok(_) => panic!("the control: the bot has an account row"),
+            }
+
+            let mut parts = request("x-bot-token", &bot.token);
+            let found = User::from_request_parts(&mut parts, &db)
+                .await
+                .expect("a bot token needs no account row");
+            assert_eq!(found.id, bot.id);
         });
     }
 }
