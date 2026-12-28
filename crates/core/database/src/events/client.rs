@@ -14,7 +14,7 @@ use revolt_models::v0::{
     Sticker, User, UserSettings, UserVoiceState, WatchSession, Webhook,
 };
 
-use crate::{Account, Database, Session};
+use crate::Database;
 
 /// Ping Packet
 #[derive(Serialize, Deserialize, Debug, Clone)]
@@ -518,12 +518,6 @@ pub enum EventV1 {
     },
 
     /// Auth events
-    CreateAccount {
-        account: Account,
-    },
-    CreateSession {
-        session: Session,
-    },
     DeleteSession {
         user_id: String,
         session_id: String,
@@ -1685,7 +1679,8 @@ mod call_tests {
     /// middle would renumber every later variant, and a daemon still on the
     /// older build would read each of them as a different event. Appending is
     /// the one change that is safe either way, so this event has to stay
-    /// where it was added.
+    /// where it was added. Removing a variant renumbers the later ones just as
+    /// an insertion does, so a removal is safe only while the tag is there.
     ///
     /// Appending a newer event after this one is fine: move this pin to it.
     /// (Moved from ChannelStatus to TvUpdate when that was appended;

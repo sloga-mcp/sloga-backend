@@ -43,7 +43,7 @@ Redis topics are plain strings keyed by ID:
 | `<user_id>!` | the user's **private** topic |
 | `<channel_id>` | a channel the user can see |
 | `<server_id>u` | per-server member events |
-| `global` | broadcast |
+| `global` | staff sessions only; carries new reports |
 
 Subscriptions are **diffed, not reset**: `apply_state()` returns a
 `SubscriptionStateChange` (`None` / `Reset` / `Change { add, remove }`) so the listener
@@ -129,7 +129,7 @@ and bonfire.
   ticket guards answer 403 otherwise, without consuming the ticket, and refuse any
   request that carries `x-bot-token`.
 - Disabled accounts → `ResponseLogin::Disabled`. Success → `account.create_session()`,
-  which also emits an `EventV1::CreateSession` over the event bus.
+  which stores the session.
 
 ### Rate limiting
 Separate from auth — a Rocket fairing (`revolt-ratelimits` + `util/ratelimits.rs::

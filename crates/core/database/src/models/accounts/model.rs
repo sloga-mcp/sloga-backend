@@ -66,8 +66,10 @@ auto_derived_partial!(
         #[serde(skip_serializing_if = "Option::is_none", default)]
         pub apple_id: Option<String>,
 
-        /// Whether the account has no usable password: it was created with a
-        /// random one (OAuth) and none has been set since
+        /// Whether the account has no usable password: it holds the hash of a
+        /// random string (made by a passkey sign-up or for a guest, made or
+        /// claimed through Google or Apple, or started over by another
+        /// sign-up) and none has been set since
         ///
         /// Always serialised: `save_account` writes a `$set`, which can only
         /// turn this off again if `false` is part of the document
@@ -529,63 +531,162 @@ impl Account {
             }));
         }
 
+        // The mail library refuses a few addresses `validate_email` lets
+        // through (two dots in a row, say). Refused before the lookup, so the
+        // answer is the same whether or not the address has an account.
+        if email.parse::<lettre::Address>().is_err() {
+            return Err(create_error!(IncorrectData {
+                with: "email".to_string()
+            }));
+        }
+
         // Get a normalised representation of the user's email
         let email_normalised = normalise_email(email.clone());
 
+        // Hash the user's password before the lookup, so every sign-up
+        // costs a hash, whether or not the address has an account
+        let password = hash_password(plaintext_password.clone())?;
+
+        // With no mail server there is no link to send
+        let mail_configured = !config().await.api.smtp.host.is_empty();
+
         // Try to find an existing account
-        if let Some(mut account) = Account::fetch_by_email(db, &email).await? {
-            // Resend account verification or send password reset
-            if let EmailVerification::Pending { .. } = &account.verification {
-                account.start_email_verification(db).await?;
-            } else {
-                account.start_password_reset(db, true).await?;
+        if let Some(existing) = Account::fetch_by_email(db, &email).await? {
+            let answered =
+                Account::sign_up_over(db, existing, &email, &plaintext_password, mail_configured)
+                    .await?;
+
+            if let Some(account) = answered {
+                return Ok(account);
+            }
+        }
+
+        // Create a new account
+        let mut account = Account {
+            id,
+
+            email,
+            email_normalised,
+            password,
+
+            disabled: false,
+            verification: EmailVerification::Verified,
+            password_reset: None,
+            deletion: None,
+            lockout: None,
+
+            mfa: Default::default(),
+            google_id: None,
+            apple_id: None,
+            password_absent: false,
+            email_absent: false,
+        };
+
+        // Send email verification, then insert the account with the
+        // pending state already on it: an account whose link could not be
+        // mailed is not stored. An insert, so an id that is taken is
+        // refused, never overwritten
+        if verify_email && mail_configured {
+            let (token, verification) = Account::mint_email_verification().await;
+            Account::send_verification_email(account.email.clone(), &token).await?;
+            account.verification = verification;
+        }
+
+        match db.insert_account(&account).await {
+            Ok(()) => Ok(account),
+            Err(error) => {
+                Account::sign_up_not_stored(
+                    db,
+                    &account.email,
+                    &plaintext_password,
+                    mail_configured,
+                    error,
+                )
+                .await
+            }
+        }
+    }
+
+    /// Answer a sign-up whose new account was refused by the insert
+    ///
+    /// If another sign-up took the address after this one looked it up, the
+    /// answer is the one that a lookup a moment later would have led to. If
+    /// nothing holds the address, or that cannot be read, it is `error`, the
+    /// one the insert gave.
+    async fn sign_up_not_stored(
+        db: &Database,
+        email: &str,
+        plaintext_password: &str,
+        mail_configured: bool,
+        error: revolt_result::Error,
+    ) -> Result<Account> {
+        let Ok(Some(existing)) = Account::fetch_by_email(db, email).await else {
+            return Err(error);
+        };
+
+        Account::sign_up_over(db, existing, email, plaintext_password, mail_configured)
+            .await?
+            .ok_or(error)
+    }
+
+    /// Answer a sign-up for an address that already has an account
+    ///
+    /// `account` is the copy the lookup returned. While it waits for its
+    /// first verification it gets a new link; if the password typed is not
+    /// the one it has, it is also left with no usable password, because
+    /// either of the two people may be the one who reads the address. The
+    /// link signs its reader in, and a password reset sets a password. A
+    /// waiting account that has a sign-in or an authenticator attached is
+    /// not started over like that. It gets the password reset mail and keeps
+    /// its password, as does every account that is not waiting.
+    ///
+    /// `None` if the account was removed since it was read: nothing holds
+    /// the address then. With no mail server a waiting account is left as it
+    /// is.
+    async fn sign_up_over(
+        db: &Database,
+        mut account: Account,
+        email: &str,
+        plaintext_password: &str,
+        mail_configured: bool,
+    ) -> Result<Option<Account>> {
+        if let EmailVerification::Pending { .. } = &account.verification {
+            if !mail_configured {
+                return Ok(Some(account));
             }
 
-            Ok(account)
-        } else {
-            // Hash the user's password
-            let password = hash_password(plaintext_password)?;
+            let same_password =
+                !account.password_absent && account.verify_password(plaintext_password).is_ok();
 
-            // Create a new account
-            let mut account = Account {
-                id,
-
-                email,
-                email_normalised,
-                password,
-
-                disabled: false,
-                verification: EmailVerification::Verified,
-                password_reset: None,
-                deletion: None,
-                lockout: None,
-
-                mfa: Default::default(),
-                google_id: None,
-                apple_id: None,
-                password_absent: false,
-                email_absent: false,
+            let mailed = if same_password {
+                account.renew_email_verification(db).await?
+            } else {
+                account.restart_sign_up(db).await?
             };
 
-            // Send email verification, then insert the account with the
-            // pending state already on it: the targeted write in
-            // `start_email_verification` needs a document that exists. An
-            // insert, so an id that is taken is refused, never overwritten
-            if verify_email {
-                account.prepare_email_verification().await?;
+            if mailed {
+                return Ok(Some(account));
             }
 
-            db.insert_account(&account).await?;
-
-            // Create and push event
-            EventV1::CreateAccount {
-                account: account.clone(),
-            }
-            .global()
-            .await;
-
-            Ok(account)
+            // Nothing was written or mailed: the account was verified since
+            // it was read, or is not one that can be started over
+            account = match Account::fetch_by_email(db, email).await? {
+                Some(stored) => stored,
+                None => return Ok(None),
+            };
         }
+
+        account.start_password_reset(db, true).await?;
+
+        Ok(Some(account))
+    }
+
+    /// The hash of a random string nobody knows, for an account with no
+    /// usable password
+    ///
+    /// Store it together with `password_absent`.
+    pub async fn unusable_password_hash() -> Result<String> {
+        hash_password(nanoid!(64))
     }
 
     /// Create a new account from a verified Google OAuth identity
@@ -631,7 +732,7 @@ impl Account {
         }
 
         let email_normalised = normalise_email(email.clone());
-        let password = hash_password(nanoid!(64))?;
+        let password = Account::unusable_password_hash().await?;
 
         let account = Account {
             id: ulid::Ulid::new().to_string(),
@@ -655,12 +756,6 @@ impl Account {
         };
 
         db.insert_account(&account).await?;
-
-        EventV1::CreateAccount {
-            account: account.clone(),
-        }
-        .global()
-        .await;
 
         Ok(account)
     }
@@ -751,13 +846,6 @@ impl Account {
             self.send_deletion_cancelled_email().await;
         }
 
-        // Create and push event
-        EventV1::CreateSession {
-            session: session.clone(),
-        }
-        .global()
-        .await;
-
         Ok(session)
     }
 
@@ -775,9 +863,8 @@ impl Account {
     /// mark a session of an ordinary account, and is no way around signing
     /// in. A refusal writes nothing.
     ///
-    /// Unlike `create_session` it cancels no deletion and sends no
-    /// `CreateSession` event: that event carries the session, token
-    /// included, on the global topic, and a guest is not a sign-in.
+    /// Unlike `create_session` it cancels no deletion: a guest is not a
+    /// sign-in.
     pub async fn create_guest_session(
         &self,
         db: &Database,
@@ -906,54 +993,105 @@ impl Account {
         });
     }
 
-    /// Send account verification email
+    /// Mail a new verification link to an account that waits for its first
+    /// verification
     ///
-    /// Writes only `verification`, so a stale copy cannot revert other fields
-    pub async fn start_email_verification(&mut self, db: &Database) -> Result<()> {
-        self.prepare_email_verification().await?;
-        db.set_email_verification(&self.id, &self.verification).await
-    }
-
-    /// Send the verification email and update `verification` in memory
+    /// The link is stored before it is mailed, and only while the stored
+    /// account is still waiting. Writes only `verification`, so a stale copy
+    /// can neither revert other fields nor undo a verification.
     ///
-    /// An account with no email is left as it is: there is nothing to mail
-    /// and nothing to verify.
-    async fn prepare_email_verification(&mut self) -> Result<()> {
+    /// `Ok(true)` once the link is stored and mailed; older links stop
+    /// working. `Ok(false)`, with nothing written or mailed, if the stored
+    /// account is not waiting any more or is gone (read it again to tell),
+    /// if this account has no email, or if the server sends no mail.
+    pub async fn renew_email_verification(&mut self, db: &Database) -> Result<bool> {
         let Some(email) = self.real_email().map(str::to_string) else {
-            return Ok(());
+            return Ok(false);
         };
 
-        let config = config().await;
-
-        if !config.api.smtp.host.is_empty() {
-            let templates = email_templates().await;
-
-            let token = nanoid!(32);
-            let url = format!("{}{}", templates.verify.url, token);
-
-            send_email(
-                &config.api.smtp,
-                email.clone(),
-                &templates.verify,
-                json!({
-                    "email": email,
-                    "url": url
-                }),
-            )?;
-
-            self.verification = EmailVerification::Pending {
-                token,
-                expiry: Timestamp::now_utc()
-                    .checked_add(Duration::seconds(
-                        config.api.smtp.expiry.expire_verification,
-                    ))
-                    .unwrap(),
-            };
-        } else {
-            self.verification = EmailVerification::Verified;
+        if config().await.api.smtp.host.is_empty() {
+            return Ok(false);
         }
 
-        Ok(())
+        let (token, verification) = Account::mint_email_verification().await;
+
+        if !db
+            .renew_pending_verification(&self.id, &verification)
+            .await?
+        {
+            return Ok(false);
+        }
+
+        self.verification = verification;
+
+        Account::send_verification_email(email, &token).await?;
+        Ok(true)
+    }
+
+    /// Leave an account that waits for its first verification with no usable
+    /// password, and mail it a new link
+    ///
+    /// One conditional write (see `reset_pending_signup`), then the mail.
+    /// The result reads as that of `renew_email_verification`; `Ok(false)`
+    /// also for an account with a sign-in or an authenticator attached.
+    async fn restart_sign_up(&mut self, db: &Database) -> Result<bool> {
+        let Some(email) = self.real_email().map(str::to_string) else {
+            return Ok(false);
+        };
+
+        let password = Account::unusable_password_hash().await?;
+        let (token, verification) = Account::mint_email_verification().await;
+
+        if !db
+            .reset_pending_signup(&self.id, &password, &verification)
+            .await?
+        {
+            return Ok(false);
+        }
+
+        self.password = password;
+        self.password_absent = true;
+        self.password_reset = None;
+        self.verification = verification;
+
+        Account::send_verification_email(email, &token).await?;
+        Ok(true)
+    }
+
+    /// Make a new verification token, and the pending state that holds it
+    ///
+    /// Stores nothing and mails nothing.
+    async fn mint_email_verification() -> (String, EmailVerification) {
+        let token = nanoid!(32);
+        let verification = EmailVerification::Pending {
+            token: token.clone(),
+            expiry: Timestamp::now_utc()
+                .checked_add(Duration::seconds(
+                    config().await.api.smtp.expiry.expire_verification,
+                ))
+                .unwrap(),
+        };
+
+        (token, verification)
+    }
+
+    /// Mail the verification link that carries `token`
+    ///
+    /// Only for a server that sends mail: the caller checks.
+    async fn send_verification_email(email: String, token: &str) -> Result<()> {
+        let config = config().await;
+        let templates = email_templates().await;
+        let url = format!("{}{}", templates.verify.url, token);
+
+        send_email(
+            &config.api.smtp,
+            email.clone(),
+            &templates.verify,
+            json!({
+                "email": email,
+                "url": url
+            }),
+        )
     }
 
     /// Send account verification to new email
@@ -1446,6 +1584,25 @@ impl Account {
         }
     }
 
+    /// Remove everything that could sign in to the account, or act for it,
+    /// without its password: sessions, passkeys and MFA tickets
+    ///
+    /// For the first verification of an account, before anything is handed
+    /// to the person who made it. Not for a move to a new address, whose
+    /// owner stays signed in.
+    ///
+    /// All three are tried even when one fails, so one failure does not
+    /// spare the others; then the first error is returned. The passkeys go
+    /// first and the sessions last, so a sign-in that races this finds no
+    /// passkey and cannot put a ticket or a session back.
+    pub async fn clear_sign_in_state(&self, db: &Database) -> Result<()> {
+        let passkeys_removed = db.delete_passkeys_for_user(&self.id).await;
+        let tickets_removed = db.delete_mfa_tickets_for_account(&self.id).await;
+        let sessions_removed = self.delete_all_sessions(db, None).await;
+
+        passkeys_removed.and(tickets_removed).and(sessions_removed)
+    }
+
     /// Disable an account
     ///
     /// `disabled` is stored BEFORE the sessions and devices go: a failed
@@ -1537,7 +1694,8 @@ mod tests {
 
     use crate::{
         util::password::hash_password, Account, DeletionInfo, E2EEIdentity, E2EESignedKey,
-        EmailVerification, GuestInfo, MFAMethod, MFATicket, MfaPurpose, Passkey, Totp, User,
+        EmailVerification, GuestInfo, MFAMethod, MFATicket, MfaPurpose, Passkey, PasswordReset,
+        Totp, User,
     };
 
     /// An identity row for the session bookkeeping below; the keys are never
@@ -3121,6 +3279,47 @@ mod tests {
         });
     }
 
+    /// Fails if: an address no mail can be sent to is answered differently
+    /// when another spelling of it has an account, or either answer is not a
+    /// refusal.
+    #[tokio::test]
+    async fn new_with_id_refuses_an_address_no_mail_can_reach() {
+        database_test!(|db| async move {
+            let sign_up = |id: &'static str, email: &'static str| {
+                let db = db.clone();
+                async move {
+                    Account::new_with_id(
+                        &db,
+                        id.to_string(),
+                        email.to_string(),
+                        "password_insecure".to_string(),
+                        false,
+                    )
+                    .await
+                }
+            };
+            let refused = |answer: revolt_result::Result<Account>, row: &str| {
+                let error = answer.expect_err(row);
+                assert!(
+                    matches!(error.error_type, ErrorType::IncorrectData { .. }),
+                    "{row}: {:?}",
+                    error.error_type
+                );
+            };
+
+            let typed = "two..dots@example.test";
+            refused(sign_up("01ACCOUNTNOMAILFREE0000000", typed).await, "free");
+
+            let holder = sign_up("01ACCOUNTNOMAILTAKEN000000", "two.dots@example.test")
+                .await
+                .expect("an ordinary address");
+            refused(sign_up("01ACCOUNTNOMAILAGAIN000000", typed).await, "taken");
+
+            let stored = db.fetch_account(&holder.id).await.unwrap();
+            assert_eq!(stored, holder, "the account must be left as it was");
+        });
+    }
+
     /// Fails if: creating an account under an id that is taken writes over
     /// the account that holds it.
     #[tokio::test]
@@ -3150,6 +3349,627 @@ mod tests {
             let newcomer = Account::fetch_by_email(&db, "newcomer@example.test").await;
             assert_eq!(newcomer.unwrap(), None, "no account for the refused address");
         });
+    }
+
+    /// The password a waiting account was signed up with
+    const FIRST_PASSWORD: &str = "the first password typed";
+    /// The password of a later sign-up for the same address
+    const OTHER_PASSWORD: &str = "another password typed later";
+
+    fn old_token(id: &str) -> String {
+        format!("old-{id}")
+    }
+
+    /// An account that signed up with `FIRST_PASSWORD` and has not opened
+    /// its link, with a password reset under way
+    fn waiting_account(id: &str) -> Account {
+        let email = format!("{}@example.test", id.to_lowercase());
+        Account {
+            email: email.clone(),
+            email_normalised: email,
+            password: hash_password(FIRST_PASSWORD.to_string()).unwrap(),
+            verification: EmailVerification::Pending {
+                token: old_token(id),
+                expiry: far_future(),
+            },
+            password_reset: Some(PasswordReset {
+                token: format!("reset-{id}"),
+                expiry: far_future(),
+            }),
+            ..account(id)
+        }
+    }
+
+    /// Store `acct` and read it back
+    async fn stored_copy(db: &crate::Database, acct: &Account) -> Account {
+        db.save_account(acct).await.unwrap();
+        let stored = db.fetch_account(&acct.id).await.unwrap();
+        assert_eq!(&stored, acct, "the control: the seed is stored");
+        stored
+    }
+
+    /// The token of a pending verification
+    fn pending_token(acct: &Account) -> &str {
+        match &acct.verification {
+            EmailVerification::Pending { token, .. } => token,
+            other => panic!("{}: expected Pending, got {other:?}", acct.id),
+        }
+    }
+
+    /// Fails if: a sign-up over an account that waits for its verification
+    /// leaves a password on it that one of the two people typed, whichever
+    /// of them signs up last; keeps an older link or reset alive; makes a
+    /// second account; or changes anything else.
+    #[tokio::test]
+    async fn a_sign_up_with_another_password_leaves_no_usable_password() {
+        database_test!(|db| async move {
+            let id = "01ACCOUNTSIGNUPOTHERPW0000";
+            let mut before = stored_copy(&db, &waiting_account(id)).await;
+            assert!(
+                before.verify_password(FIRST_PASSWORD).is_ok(),
+                "the control: the first password is the stored one"
+            );
+
+            for typed in [OTHER_PASSWORD, OTHER_PASSWORD, FIRST_PASSWORD] {
+                let returned = Account::new(&db, before.email.clone(), typed.to_string(), true)
+                    .await
+                    .unwrap();
+                assert_eq!(returned.id, id, "no second account");
+
+                let stored = db.fetch_account(id).await.unwrap();
+                for known in [FIRST_PASSWORD, OTHER_PASSWORD] {
+                    assert!(
+                        stored.verify_password(known).is_err(),
+                        "{known:?} still opens the account after a sign-up with {typed:?}"
+                    );
+                }
+                assert!(stored.password_absent);
+                assert_ne!(stored.password, before.password, "a hash of its own");
+
+                let replaced = pending_token(&before);
+                assert_ne!(pending_token(&stored), replaced);
+                assert!(
+                    db.fetch_account_with_email_verification(replaced)
+                        .await
+                        .is_err(),
+                    "the replaced link must stop working"
+                );
+
+                assert_eq!(returned.password, stored.password, "memory and storage");
+                assert_eq!(pending_token(&returned), pending_token(&stored));
+                assert_eq!(
+                    stored,
+                    Account {
+                        password: stored.password.clone(),
+                        password_absent: true,
+                        password_reset: None,
+                        verification: stored.verification.clone(),
+                        ..before
+                    },
+                    "nothing else changes"
+                );
+
+                before = stored;
+            }
+        });
+    }
+
+    /// Fails if: signing up again with the password the account already has
+    /// takes that password away, sends no new link, or changes anything but
+    /// the verification.
+    #[tokio::test]
+    async fn a_sign_up_with_the_same_password_only_renews_the_link() {
+        database_test!(|db| async move {
+            let id = "01ACCOUNTSIGNUPSAMEPW00000";
+            let before = stored_copy(&db, &waiting_account(id)).await;
+
+            let returned =
+                Account::new(&db, before.email.clone(), FIRST_PASSWORD.to_string(), true)
+                    .await
+                    .unwrap();
+            assert_eq!(returned.id, id);
+
+            let stored = db.fetch_account(id).await.unwrap();
+            assert_ne!(pending_token(&stored), old_token(id));
+            assert_eq!(pending_token(&returned), pending_token(&stored));
+            assert!(stored.verify_password(FIRST_PASSWORD).is_ok());
+            assert_eq!(
+                stored,
+                Account {
+                    verification: stored.verification.clone(),
+                    ..before
+                },
+                "only the verification changes"
+            );
+        });
+    }
+
+    /// Fails if: a stored hash counts as the account's password although the
+    /// account is marked as having none.
+    #[tokio::test]
+    async fn a_sign_up_never_matches_a_password_marked_absent() {
+        database_test!(|db| async move {
+            let id = "01ACCOUNTSIGNUPABSENTPW000";
+            let before = stored_copy(
+                &db,
+                &Account {
+                    password_absent: true,
+                    ..waiting_account(id)
+                },
+            )
+            .await;
+            assert!(
+                before.verify_password(FIRST_PASSWORD).is_ok(),
+                "the control: the hash alone would match"
+            );
+
+            Account::new(&db, before.email.clone(), FIRST_PASSWORD.to_string(), true)
+                .await
+                .unwrap();
+
+            let stored = db.fetch_account(id).await.unwrap();
+            assert!(stored.password_absent);
+            assert!(stored.verify_password(FIRST_PASSWORD).is_err());
+            assert_ne!(pending_token(&stored), old_token(id));
+        });
+    }
+
+    /// Fails if: a sign-up that read the account before it was verified puts
+    /// it back to pending or touches its password, instead of answering as
+    /// for any verified account.
+    #[tokio::test]
+    async fn a_sign_up_over_an_account_verified_meanwhile_starts_a_reset() {
+        database_test!(|db| async move {
+            for (id, typed) in [
+                ("01ACCOUNTSIGNUPLATESAME000", FIRST_PASSWORD),
+                ("01ACCOUNTSIGNUPLATEOTHER00", OTHER_PASSWORD),
+            ] {
+                let stale = stored_copy(&db, &waiting_account(id)).await;
+
+                // Verified after this copy was read
+                assert!(db
+                    .confirm_email_verification(id, &old_token(id))
+                    .await
+                    .unwrap());
+                let verified = db.fetch_account(id).await.unwrap();
+
+                let email = stale.email.clone();
+                let returned = Account::sign_up_over(&db, stale, &email, typed, true)
+                    .await
+                    .unwrap()
+                    .expect("the account is still there");
+                assert_eq!(returned.id, id);
+                assert_eq!(returned.verification, EmailVerification::Verified, "{id}");
+
+                let stored = db.fetch_account(id).await.unwrap();
+                assert_eq!(stored.verification, EmailVerification::Verified, "{id}");
+                assert!(stored.verify_password(FIRST_PASSWORD).is_ok(), "{id}");
+                assert!(stored.password_reset.is_some(), "{id}: a reset was started");
+                assert_ne!(stored.password_reset, verified.password_reset, "{id}");
+                assert_eq!(
+                    stored,
+                    Account {
+                        password_reset: stored.password_reset.clone(),
+                        ..verified
+                    },
+                    "{id}: nothing else changes"
+                );
+            }
+        });
+    }
+
+    /// Fails if: a sign-up with another password takes the password from, or
+    /// replaces the link of, an account that already has a sign-in or an
+    /// authenticator attached. Such an account gets a password reset.
+    #[tokio::test]
+    async fn a_sign_up_over_an_account_with_something_attached_starts_a_reset() {
+        database_test!(|db| async move {
+            let google = Account {
+                google_id: Some("google-sub-sign-up".to_string()),
+                ..waiting_account("01ACCOUNTSIGNUPGOOGLE00000")
+            };
+            let apple = Account {
+                apple_id: Some("apple-sub-sign-up".to_string()),
+                ..waiting_account("01ACCOUNTSIGNUPAPPLE000000")
+            };
+            let totp = with_totp(waiting_account("01ACCOUNTSIGNUPTOTP0000000"), true);
+
+            for acct in [google, apple, totp] {
+                let id = &acct.id;
+                let before = stored_copy(&db, &acct).await;
+
+                Account::new(&db, before.email.clone(), OTHER_PASSWORD.to_string(), true)
+                    .await
+                    .unwrap();
+
+                let stored = db.fetch_account(id).await.unwrap();
+                assert!(stored.password_reset.is_some(), "{id}: a reset was started");
+                assert_ne!(stored.password_reset, before.password_reset, "{id}");
+                assert_eq!(
+                    stored,
+                    Account {
+                        password_reset: stored.password_reset.clone(),
+                        ..before
+                    },
+                    "{id}: nothing else changes"
+                );
+            }
+        });
+    }
+
+    /// Fails if: a sign-up mistakes an account stored before the newer
+    /// fields existed (MongoDB: the keys removed from the stored document)
+    /// for one with no password or with something attached.
+    #[tokio::test]
+    async fn a_sign_up_over_an_older_row_goes_by_its_password() {
+        database_test!(|db| async move {
+            for (id, typed) in [
+                ("01ACCOUNTSIGNUPOLDSAME0000", FIRST_PASSWORD),
+                ("01ACCOUNTSIGNUPOLDOTHER000", OTHER_PASSWORD),
+            ] {
+                let before = stored_copy(
+                    &db,
+                    &Account {
+                        password_reset: None,
+                        ..waiting_account(id)
+                    },
+                )
+                .await;
+
+                #[cfg(feature = "mongodb")]
+                {
+                    if let crate::Database::MongoDb(mongo) = &db {
+                        let accounts = mongo.col::<bson::Document>("accounts");
+                        accounts
+                            .update_one(
+                                bson::doc! { "_id": id },
+                                bson::doc! { "$unset": {
+                                    "disabled": "",
+                                    "password_reset": "",
+                                    "deletion": "",
+                                    "lockout": "",
+                                    "google_id": "",
+                                    "apple_id": "",
+                                    "password_absent": "",
+                                    "email_absent": ""
+                                } },
+                            )
+                            .await
+                            .unwrap();
+
+                        // Prove the control: the keys are gone
+                        let raw = accounts
+                            .find_one(bson::doc! { "_id": id })
+                            .await
+                            .unwrap()
+                            .expect("account exists");
+                        assert!(raw.get("password_absent").is_none());
+                        assert!(raw.get("google_id").is_none());
+                    }
+                }
+
+                Account::new(&db, before.email.clone(), typed.to_string(), true)
+                    .await
+                    .unwrap();
+
+                let same = typed == FIRST_PASSWORD;
+                let stored = db.fetch_account(id).await.unwrap();
+                assert_ne!(pending_token(&stored), old_token(id), "{id}");
+                assert_eq!(stored.password_absent, !same, "{id}");
+                assert_eq!(stored.password == before.password, same, "{id}");
+                assert!(stored.verify_password(OTHER_PASSWORD).is_err(), "{id}");
+                assert_eq!(stored.password_reset, None, "{id}: no reset was started");
+            }
+        });
+    }
+
+    /// Fails if: a server that sends no mail verifies a waiting account, or
+    /// changes it in any other way, because its address signed up again.
+    ///
+    /// The switch is passed in: the test config has mail on, and this
+    /// crate's tests cannot overwrite the config.
+    #[tokio::test]
+    async fn a_sign_up_without_mail_leaves_a_waiting_account_alone() {
+        database_test!(|db| async move {
+            let id = "01ACCOUNTSIGNUPNOMAIL00000";
+            let before = stored_copy(&db, &waiting_account(id)).await;
+
+            for typed in [FIRST_PASSWORD, OTHER_PASSWORD] {
+                let returned =
+                    Account::sign_up_over(&db, before.clone(), &before.email, typed, false)
+                        .await
+                        .unwrap();
+                assert_eq!(returned.as_ref(), Some(&before), "{typed:?}");
+                assert_eq!(db.fetch_account(id).await.unwrap(), before, "{typed:?}");
+            }
+        });
+    }
+
+    /// Fails if: a sign-up over an account that was removed since it was
+    /// read stores a row out of the copy, or does not say that the address
+    /// is free.
+    #[tokio::test]
+    async fn a_sign_up_over_a_removed_account_finds_the_address_free() {
+        database_test!(|db| async move {
+            for (id, typed) in [
+                ("01ACCOUNTSIGNUPGONESAME000", FIRST_PASSWORD),
+                ("01ACCOUNTSIGNUPGONEOTHER00", OTHER_PASSWORD),
+            ] {
+                // Never stored
+                let gone = waiting_account(id);
+                let email = gone.email.clone();
+
+                let answered = Account::sign_up_over(&db, gone, &email, typed, true)
+                    .await
+                    .unwrap();
+                assert_eq!(answered, None, "{id}");
+                assert!(db.fetch_account(id).await.is_err(), "{id}: no row");
+            }
+        });
+    }
+
+    /// Fails if: a sign-up that lost the address to another one while its
+    /// mail was sent leaves the other password on the account, makes a second
+    /// account, or fails; takes away the password when both typed the same;
+    /// or hides why the insert failed when nothing holds the address.
+    #[tokio::test]
+    async fn a_sign_up_that_loses_the_address_is_answered_like_a_later_one() {
+        database_test!(|db| async move {
+            let refused = || create_database_error!("insert_one", "accounts");
+
+            let id = "01ACCOUNTSIGNUPLOSTOTHER00";
+            let first = stored_copy(&db, &waiting_account(id)).await;
+            let returned =
+                Account::sign_up_not_stored(&db, &first.email, OTHER_PASSWORD, true, refused())
+                    .await
+                    .unwrap();
+            assert_eq!(returned.id, id, "no second account");
+
+            let stored = db.fetch_account(id).await.unwrap();
+            assert!(stored.password_absent);
+            for known in [FIRST_PASSWORD, OTHER_PASSWORD] {
+                assert!(stored.verify_password(known).is_err(), "{known:?}");
+            }
+            assert_ne!(pending_token(&stored), old_token(id), "a new link");
+
+            let id = "01ACCOUNTSIGNUPLOSTSAME000";
+            let first = stored_copy(&db, &waiting_account(id)).await;
+            Account::sign_up_not_stored(&db, &first.email, FIRST_PASSWORD, true, refused())
+                .await
+                .unwrap();
+            let stored = db.fetch_account(id).await.unwrap();
+            assert!(stored.verify_password(FIRST_PASSWORD).is_ok());
+            assert_ne!(pending_token(&stored), old_token(id), "a new link");
+
+            let error = Account::sign_up_not_stored(
+                &db,
+                "nobody.signed.up@example.test",
+                FIRST_PASSWORD,
+                true,
+                refused(),
+            )
+            .await
+            .expect_err("nothing holds the address");
+            assert!(
+                matches!(error.error_type, ErrorType::DatabaseError { .. }),
+                "{:?}",
+                error.error_type
+            );
+        });
+
+        let code = method_code("pub async fn new_with_id(");
+        let stored = only_at(&code, "db.insert_account(");
+        let lost = only_at(&code, "Account::sign_up_not_stored(");
+        assert!(stored < lost, "{code}");
+    }
+
+    /// Fails if: renewing the link of an account verified since it was read
+    /// puts it back to pending, renewing stores a row for an account that is
+    /// gone, or either is reported as done. The control: an account still
+    /// waiting is renewed, and nothing else on it changes.
+    #[tokio::test]
+    async fn a_link_is_renewed_only_while_the_account_waits() {
+        database_test!(|db| async move {
+            let id = "01ACCOUNTRENEWLATE00000000";
+            let mut stale = stored_copy(&db, &waiting_account(id)).await;
+            assert!(db
+                .confirm_email_verification(id, &old_token(id))
+                .await
+                .unwrap());
+            let verified = db.fetch_account(id).await.unwrap();
+
+            assert!(!stale.renew_email_verification(&db).await.unwrap());
+            assert_eq!(db.fetch_account(id).await.unwrap(), verified);
+            assert_eq!(verified.verification, EmailVerification::Verified);
+            assert_eq!(
+                pending_token(&stale),
+                old_token(id),
+                "the copy is as it was"
+            );
+
+            let mut gone = waiting_account("01ACCOUNTRENEWGONE00000000");
+            assert!(!gone.renew_email_verification(&db).await.unwrap());
+            assert!(db.fetch_account(&gone.id).await.is_err(), "no row");
+
+            let id = "01ACCOUNTRENEWWAITING00000";
+            let mut waits = stored_copy(&db, &waiting_account(id)).await;
+            let before = waits.clone();
+            assert!(waits.renew_email_verification(&db).await.unwrap());
+
+            let stored = db.fetch_account(id).await.unwrap();
+            assert_ne!(pending_token(&stored), old_token(id));
+            assert_eq!(pending_token(&stored), pending_token(&waits));
+            assert_eq!(
+                stored,
+                Account {
+                    verification: stored.verification.clone(),
+                    ..before
+                }
+            );
+        });
+    }
+
+    /// The code of one method of this file, without comment lines and
+    /// whitespace
+    fn method_code(signature: &str) -> String {
+        const SOURCE: &str = include_str!("model.rs");
+
+        let (_, rest) = SOURCE.split_once(signature).expect("the method");
+        let (method, _) = rest.split_once("\n    \u{7d}\n").expect("the end of the method");
+        method
+            .lines()
+            .filter(|line| !line.trim_start().starts_with("//"))
+            .flat_map(|line| line.split_whitespace())
+            .collect()
+    }
+
+    /// Where `needle` stands in `code`; it must appear exactly once
+    fn only_at(code: &str, needle: &str) -> usize {
+        assert_eq!(code.matches(needle).count(), 1, "`{needle}` in {code}");
+        code.find(needle).expect("counted above")
+    }
+
+    /// Fails if: a sign-up hashes its password only for some addresses, so
+    /// that the time it takes tells whether the address has an account.
+    #[test]
+    fn a_sign_up_hashes_the_password_before_the_lookup() {
+        let code = method_code("pub async fn new_with_id(");
+
+        let hashed = only_at(&code, "hash_password(");
+        let looked_up = only_at(&code, "Account::fetch_by_email(");
+        assert!(hashed < looked_up, "{code}");
+    }
+
+    /// Fails if: a link is mailed before the write that stores it applied,
+    /// or, for a fresh address, an account is stored whose link could not be
+    /// mailed.
+    #[test]
+    fn a_link_is_stored_before_it_is_mailed_except_for_a_new_account() {
+        for (signature, write) in [
+            (
+                "pub async fn renew_email_verification(",
+                ".renew_pending_verification(",
+            ),
+            ("async fn restart_sign_up(", ".reset_pending_signup("),
+        ] {
+            let code = method_code(signature);
+            let stored = only_at(&code, write);
+            let mailed = only_at(&code, "Account::send_verification_email(");
+            assert!(stored < mailed, "{signature}");
+            assert!(
+                code[stored..mailed].contains(".await?{returnOk(false);}"),
+                "{signature}: a write that did not apply must end here"
+            );
+        }
+
+        let code = method_code("pub async fn new_with_id(");
+        let mailed = only_at(&code, "Account::send_verification_email(");
+        let stored = only_at(&code, "db.insert_account(");
+        assert!(mailed < stored, "{code}");
+    }
+
+    /// Fails if: a session, a device, a passkey or an MFA ticket of the
+    /// account is left, or one of another account is removed.
+    #[tokio::test]
+    async fn clear_sign_in_state_leaves_no_way_in() {
+        database_test!(|db| async move {
+            let acct = seed(&db, "01ACCOUNTCLEARSIGNIN000000", None).await;
+            let other = seed(&db, "01ACCOUNTCLEAROTHER0000000", None).await;
+
+            let mut tickets = Vec::new();
+            for (n, owner) in [&acct, &other].into_iter().enumerate() {
+                let session = owner.create_session(&db, "web".to_string()).await.unwrap();
+                owner
+                    .create_session(&db, "phone".to_string())
+                    .await
+                    .unwrap();
+                add_passkey(&db, &owner.id, 1).await;
+                add_passkey(&db, &owner.id, 2).await;
+                db.insert_e2ee_identity(&identity(&owner.id, &n.to_string(), &session.id))
+                    .await
+                    .unwrap();
+
+                for validated in [true, false] {
+                    let ticket = MFATicket::new(owner.id.clone(), validated);
+                    ticket.save(&db).await.unwrap();
+                    db.fetch_ticket_by_token(&ticket.token)
+                        .await
+                        .expect("the control: the ticket is stored");
+                    tickets.push(ticket);
+                }
+            }
+            assert_eq!(session_ids(&db, &acct.id).await.len(), 2, "the control");
+            assert_eq!(db.count_passkeys(&acct.id).await.unwrap(), 2, "the control");
+
+            acct.clear_sign_in_state(&db).await.unwrap();
+
+            for (owner, left) in [(&acct, 0), (&other, 2)] {
+                let id = &owner.id;
+                assert_eq!(session_ids(&db, id).await.len(), left, "{id}: sessions");
+                assert_eq!(
+                    db.fetch_passkeys(id).await.unwrap().len(),
+                    left,
+                    "{id}: passkeys"
+                );
+                assert_eq!(
+                    db.fetch_e2ee_identities(id).await.unwrap().len(),
+                    left / 2,
+                    "{id}: devices"
+                );
+                for ticket in tickets.iter().filter(|ticket| &ticket.account_id == id) {
+                    assert_eq!(
+                        db.fetch_ticket_by_token(&ticket.token).await.is_ok(),
+                        left > 0,
+                        "{id}: tickets"
+                    );
+                }
+            }
+
+            // Nothing left to remove is not an error
+            acct.clear_sign_in_state(&db).await.unwrap();
+        });
+    }
+
+    /// Fails if: `clear_sign_in_state` returns after a failed step, which
+    /// would leave the steps after it undone; or removes the sessions before
+    /// a passkey or a ticket that could still make one.
+    #[test]
+    fn clear_sign_in_state_tries_every_step() {
+        let code = method_code("pub async fn clear_sign_in_state(");
+
+        let steps = [
+            "db.delete_passkeys_for_user(&self.id).await;",
+            "db.delete_mfa_tickets_for_account(&self.id).await;",
+            "self.delete_all_sessions(db,None).await;",
+        ]
+        .map(|step| only_at(&code, step));
+        assert!(steps[0] < steps[1] && steps[1] < steps[2], "{code}");
+        assert!(!code.contains('?') && !code.contains("return"), "{code}");
+        assert!(
+            code.ends_with("passkeys_removed.and(tickets_removed).and(sessions_removed)"),
+            "the first error is the answer: {code}"
+        );
+    }
+
+    /// Fails if: two accounts could share a hash, or a password a person
+    /// could type opens one.
+    #[tokio::test]
+    async fn an_unusable_password_hash_is_random() {
+        let mut acct = account("01ACCOUNTUNUSABLEHASH00000");
+        acct.password = Account::unusable_password_hash().await.unwrap();
+        assert_ne!(
+            acct.password,
+            Account::unusable_password_hash().await.unwrap()
+        );
+
+        assert!(acct.password.starts_with("$argon2"), "{}", acct.password);
+        for guess in ["", "password", acct.password.as_str(), acct.id.as_str()] {
+            assert!(acct.verify_password(guess).is_err(), "{guess:?}");
+        }
+
+        // Two hashes of one string differ too, so the string is checked here
+        let code = method_code("pub async fn unusable_password_hash(");
+        assert!(code.ends_with("{hash_password(nanoid!(64))"), "{code}");
     }
 }
 
@@ -3607,7 +4427,7 @@ mod no_email_tests {
 
             acct.start_password_reset(&db, true).await.unwrap();
             acct.start_password_reset(&db, false).await.unwrap();
-            acct.start_email_verification(&db).await.unwrap();
+            assert!(!acct.renew_email_verification(&db).await.unwrap());
             acct.start_account_deletion(&db).await.unwrap();
 
             let error = acct

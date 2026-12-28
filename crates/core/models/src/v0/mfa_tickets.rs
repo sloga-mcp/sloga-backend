@@ -62,8 +62,8 @@ auto_derived!(
         pub security_key_mfa: bool,
         #[serde(skip_serializing_if = "crate::if_false", default)]
         pub recovery_active: bool,
-        /// The account has no usable password (created through OAuth or a
-        /// passkey and never given one)
+        /// The account has no usable password: none was ever set, or it was
+        /// removed before the address was verified
         #[serde(skip_serializing_if = "crate::if_false", default)]
         pub password_absent: bool,
     }

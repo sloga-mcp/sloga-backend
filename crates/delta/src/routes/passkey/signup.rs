@@ -13,7 +13,6 @@ use std::collections::HashMap;
 use rand::RngCore;
 use revolt_config::config;
 use revolt_database::{
-    events::client::EventV1,
     util::{
         captcha::check_captcha,
         email::{email_templates, send_email_safe, validate_email},
@@ -125,16 +124,29 @@ async fn checked_onboarding(
 /// Mail the code to `email`. When the address already has an account, the
 /// notice that says so goes out instead and the code goes nowhere, so that
 /// sign-up can never be confirmed. The caller answers the same either way.
+///
+/// The notice goes to the address stored on the account, never to the one
+/// that was typed: the lookup ignores dots and a `+tag` at every host, so
+/// the typed one can be another mailbox. One mail is sent in both cases.
 async fn mail_code(db: &Database, username: &str, email: &str, code: String) -> Result<()> {
+    // `validate_email` lets a few addresses through that `send_email_safe`
+    // refuses (two dots in a row). Refused here with the same error, before
+    // the lookup, because the notice is not sent to the typed address.
+    if email.parse::<lettre::Address>().is_err() {
+        return Err(create_error!(InvalidOperation));
+    }
+
     let templates = email_templates().await;
-
     let mut variables = HashMap::new();
-    variables.insert("email", email.to_string());
 
-    if Account::fetch_by_email(db, email).await?.is_some() {
+    // The lookup returns no account without an address of its own
+    let account = Account::fetch_by_email(db, email).await?;
+    if let Some(stored) = account.as_ref().and_then(Account::real_email) {
+        variables.insert("email", stored.to_string());
         variables.insert("url", templates.signup_existing.url.clone());
-        send_email_safe(email, &templates.signup_existing, variables).await
+        send_email_safe(stored, &templates.signup_existing, variables).await
     } else {
+        variables.insert("email", email.to_string());
         variables.insert("username", username.to_string());
         variables.insert("code", code);
         send_email_safe(email, &templates.email_code, variables).await
@@ -443,8 +455,8 @@ struct Written {
 /// after the account insert fails, what was written is removed again and
 /// the first error is the answer.
 ///
-/// The referral row, the welcome-server join and `CreateAccount` wait until
-/// nothing can fail any more, so an undone sign-up is never announced.
+/// The referral row and the welcome-server join wait until nothing can fail
+/// any more, so an undone sign-up leaves neither behind.
 async fn write_signup(
     db: &Database,
     account: Account,
@@ -481,8 +493,6 @@ async fn write_signup(
             // The account as this sign-up wrote it: an account with no
             // email is not joined to the welcome server
             onboarded.settle(db, account.has_confirmed_email()).await;
-
-            EventV1::CreateAccount { account }.global().await;
 
             Ok(answer)
         }
@@ -612,8 +622,7 @@ mod tests {
     use chrono::Utc;
     use redis_kiss::{get_connection, redis};
     use revolt_database::{
-        events::client::EventV1, Account, AccountInvite, EmailVerification, User,
-        DISCRIMINATOR_SEARCH_SPACE,
+        Account, AccountInvite, EmailVerification, User, DISCRIMINATOR_SEARCH_SPACE,
     };
     use revolt_models::v0;
     use rocket::http::{ContentType, Status};
@@ -783,9 +792,9 @@ mod tests {
     /// Fails if: the code that was mailed does not confirm the sign-up, the
     /// account is stored without the address or flagged `email_absent`, the
     /// passkey, the user or the session is missing or under another id than
-    /// the account's, or `CreateAccount` is not sent.
+    /// the account's, or the session handed out is not the stored one.
     async fn signup_with_an_email_makes_an_account_with_that_email_case() {
-        let mut harness = harness_with_signup(None).await;
+        let harness = harness_with_signup(None).await;
         let email = mailbox();
         let username = TestHarness::rand_string();
 
@@ -830,15 +839,8 @@ mod tests {
         let sessions = harness.db.fetch_sessions(&account.id).await.unwrap();
         assert_eq!(sessions.len(), 1);
         assert_eq!(sessions[0].id, session.id);
+        assert_eq!(sessions[0].token, session.token);
         assert_eq!(sessions[0].name, "Test phone");
-
-        let id = account.id.clone();
-        harness
-            .wait_for_event(
-                "global",
-                |event| matches!(event, EventV1::CreateAccount { account } if account.id == id),
-            )
-            .await;
     }
 
     #[test]
@@ -1677,6 +1679,201 @@ mod tests {
         )
         .await;
         assert_eq!(status, Status::NoContent, "{body}");
+    }
+
+    /// `address` with `with` put in after the third character of its name
+    fn respelled(address: &str, with: &str) -> String {
+        let (head, tail) = address.split_at(3);
+        format!("{head}{with}{tail}")
+    }
+
+    #[test]
+    fn another_spelling_of_a_taken_address_gets_the_same_answer_and_no_mail_of_its_own() {
+        rt().block_on(another_spelling_of_a_taken_address_gets_the_same_answer_and_no_mail_case())
+    }
+
+    /// The address typed is a dotted spelling of an account's address, at a
+    /// host where the two can be two mailboxes. Every step is compared with
+    /// the same step for a new address.
+    ///
+    /// Fails if: `mail_code` mails anything to the typed address, at start or
+    /// at a resend, or anything but one notice each time to the address
+    /// stored on the account; a step answers differently than for a new
+    /// address; the start or the resend counts differently against the
+    /// address or stores something else; or the account changes.
+    async fn another_spelling_of_a_taken_address_gets_the_same_answer_and_no_mail_case() {
+        let harness = harness_with_signup(None).await;
+
+        let taken = mailbox();
+        let existing = Account::new(
+            &harness.db,
+            taken.clone(),
+            "password_insecure".into(),
+            false,
+        )
+        .await
+        .expect("an account");
+        let stored = |account: Account| serde_json::to_value(account).expect("an account");
+        let before = stored(harness.db.fetch_account(&existing.id).await.unwrap());
+
+        let dotted = respelled(&taken, ".");
+        let found = Account::fetch_by_email(&harness.db, &dotted)
+            .await
+            .expect("the lookup")
+            .expect("the control: the lookup matches the dotted spelling");
+        assert_eq!(found.id, existing.id);
+
+        let fresh = mailbox();
+        let start = |email: &str| json!({ "username": TestHarness::rand_string(), "email": email });
+        let fresh_answer = post(&harness, START, start(&fresh)).await;
+        let answer = post(&harness, START, start(&dotted)).await;
+        assert_eq!(fresh_answer.0, Status::Ok, "{}", fresh_answer.1);
+        assert_eq!(answer.0, fresh_answer.0, "{}", answer.1);
+        assert_eq!(keys(&answer.1), keys(&fresh_answer.1));
+        assert_eq!(
+            answer.1["email_code_required"],
+            fresh_answer.1["email_code_required"]
+        );
+        let fresh_id = fresh_answer.1["signup_id"].as_str().expect("an id");
+        let signup_id = answer.1["signup_id"].as_str().expect("an id");
+
+        // One mail each: the code to the new address, the notice to the
+        // address stored on the account
+        assert_eq!(settled_mail_count(&dotted).await, 0, "a mail was sent");
+        assert_eq!(mail_count(&fresh).await, 1);
+        assert_eq!(mail_count(&taken).await, 1);
+        let (mail, _) = harness.assert_email(&fresh).await;
+        assert_eq!(mail.subject, "email_code");
+        let (mail, token) = harness.assert_email(&taken).await;
+        assert_eq!(mail.subject, "signup_existing");
+        assert_eq!(token, "", "the notice carries no code");
+        assert!(mail.text.contains(&taken), "the notice names its mailbox");
+        assert!(!mail.text.contains(&dotted), "the typed address is in it");
+
+        // Both starts stored a sign-up, began its minute and took one mail
+        // from their address
+        for (row, email, id) in [("new", &fresh, fresh_id), ("dotted", &dotted, signup_id)] {
+            passkey_signup::load(id).await.expect(row);
+            assert!(
+                email_code::cooling_down(&super::pending_key(id))
+                    .await
+                    .expect("redis"),
+                "{}",
+                row
+            );
+
+            let (window, day) = email_code::address_keys(email);
+            assert_eq!(stored_under(&window).await.as_deref(), Some("1"), "{row}");
+            assert_eq!(stored_under(&day).await.as_deref(), Some("1"), "{row}");
+        }
+
+        // A resend once the minute is over
+        end_the_resend_wait(fresh_id).await;
+        end_the_resend_wait(signup_id).await;
+        let fresh_resend = post(&harness, RESEND, json!({ "signup_id": fresh_id })).await;
+        let resend = post(&harness, RESEND, json!({ "signup_id": signup_id })).await;
+        assert_eq!(fresh_resend.0, Status::NoContent, "{}", fresh_resend.1);
+        assert_eq!(resend, fresh_resend);
+
+        assert_eq!(settled_mail_count(&dotted).await, 0, "a mail was sent");
+        assert_eq!(mail_count(&fresh).await, 1);
+        assert_eq!(mail_count(&taken).await, 1);
+        let (_, code) = harness.assert_email(&fresh).await;
+        let (mail, _) = harness.assert_email(&taken).await;
+        assert_eq!(mail.subject, "signup_existing");
+        for (row, email) in [("new", &fresh), ("dotted", &dotted)] {
+            let (window, day) = email_code::address_keys(email);
+            assert_eq!(stored_under(&window).await.as_deref(), Some("2"), "{row}");
+            assert_eq!(stored_under(&day).await.as_deref(), Some("2"), "{row}");
+        }
+
+        // The steps after it answer as for a code nobody typed right
+        let wrong = if code == "00000000" {
+            "00000001"
+        } else {
+            "00000000"
+        };
+        for (path, body) in [(CODE, json!({ "code": wrong })), (OPTIONS, json!({}))] {
+            let with_id = |id: &str| {
+                let mut body = body.clone();
+                body["signup_id"] = json!(id);
+                body
+            };
+
+            let expected = post(&harness, path, with_id(fresh_id)).await;
+            assert_refused(&expected, Status::Unauthorized, "InvalidCredentials", path);
+            assert_eq!(
+                post(&harness, path, with_id(signup_id)).await,
+                expected,
+                "{path}"
+            );
+        }
+
+        // Two dots in a row pass the first check of an address and no mail
+        // can go to it: the same refusal with and without an account
+        let refused = post(&harness, START, start(&respelled(&mailbox(), ".."))).await;
+        assert_refused(&refused, Status::BadRequest, "InvalidOperation", "new");
+        let taken_refused = post(&harness, START, start(&respelled(&taken, ".."))).await;
+        assert_eq!(taken_refused, refused);
+        assert_eq!(settled_mail_count(&taken).await, 0, "a notice was sent");
+
+        assert_eq!(
+            stored(harness.db.fetch_account(&existing.id).await.unwrap()),
+            before
+        );
+    }
+
+    #[test]
+    fn the_notice_goes_to_the_address_stored_on_the_account() {
+        rt().block_on(the_notice_goes_to_the_address_stored_on_the_account_case())
+    }
+
+    /// Fails if: a start for any spelling the lookup matches sends the
+    /// notice to the spelling that was typed, or sends the address stored on
+    /// the account anything but one notice.
+    async fn the_notice_goes_to_the_address_stored_on_the_account_case() {
+        let harness = harness_with_signup(None).await;
+        let gmail = || format!("{}@gmail.com", TestHarness::rand_string());
+        let upper = |email: &str| {
+            let (name, host) = email.split_once('@').expect("an address");
+            format!("{}@{host}", name.to_uppercase())
+        };
+        let dotted = |email: &str| respelled(email, ".");
+        let tagged = |email: &str| email.replace('@', "+tag@");
+
+        let [exact, cased, dots, tag] = [mailbox(), mailbox(), mailbox(), mailbox()];
+        let [gmail_dots, gmail_tag] = [gmail(), gmail()];
+
+        for (row, stored, typed) in [
+            ("exact", &exact, exact.clone()),
+            ("letter case", &cased, upper(&cased)),
+            ("dotted", &dots, dotted(&dots)),
+            ("tagged", &tag, tagged(&tag)),
+            ("Gmail, dotted", &gmail_dots, dotted(&gmail_dots)),
+            ("Gmail, tagged", &gmail_tag, tagged(&gmail_tag)),
+        ] {
+            Account::new(
+                &harness.db,
+                stored.clone(),
+                "password_insecure".into(),
+                false,
+            )
+            .await
+            .expect(row);
+            started(
+                &harness,
+                json!({ "username": TestHarness::rand_string(), "email": typed }),
+            )
+            .await;
+
+            assert_eq!(settled_mail_count(stored).await, 1, "{row}");
+            if &typed != stored {
+                assert_eq!(mail_count(&typed).await, 0, "{row}: the typed address");
+            }
+            let (mail, token) = harness.assert_email(stored).await;
+            assert_eq!(mail.subject, "signup_existing", "{row}");
+            assert_eq!(token, "", "{row}: the notice carries no code");
+        }
     }
 
     #[test]

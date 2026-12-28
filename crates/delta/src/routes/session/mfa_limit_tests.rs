@@ -1,18 +1,13 @@
-//! Regression tests for the MFA attempt limits (SEC-006) and the stale
-//! account saves on the SMTP paths.
+//! Tests for the MFA attempt limits and for the account writes on the paths
+//! that send mail:
 //!
-//! Every test here fails on `05b50d57`, the commit before the fix:
-//!
-//!  * a login ticket took unlimited TOTP guesses and was never consumed;
-//!  * an `authorised` ticket could mint any number of sessions;
-//!  * a failed MFA attempt never touched the account lockout, and a correct
-//!    password cleared it before MFA;
-//!  * `PUT /auth/mfa/ticket` and `change_password` had no lockout at all;
-//!  * `start_email_verification` and `start_password_reset` saved the whole
-//!    account document, so a stale copy reverted newer fields.
-//!
-//! The file uses only APIs that exist at `05b50d57`, so it can be copied
-//! into a tree at that commit to show the failures.
+//!  * a login ticket takes a limited number of codes and is used up;
+//!  * an `authorised` ticket makes one session;
+//!  * a failed MFA attempt counts towards the account lockout, and a correct
+//!    password does not clear it before MFA;
+//!  * `PUT /auth/mfa/ticket` and `change_password` go through the lockout;
+//!  * the methods that mail a verification or a password reset link write
+//!    their own fields only, so a stale copy reverts nothing.
 //!
 //! Requests per test stay under the `auth` bucket (15 per 10 s; sessionless
 //! requests share one key per harness, session requests are keyed per
@@ -458,10 +453,10 @@ async fn change_password_lockout_case() {
 /// stale password and recovery codes back.
 ///
 /// The test config points SMTP at the compose maildev (localhost:14025).
-/// With SMTP on, both methods send mail and then write. With SMTP off,
-/// `start_email_verification` still writes and `start_password_reset`
-/// returns `OperationFailed` before writing. If neither returns `Ok`, the
-/// test cannot tell a fix from a revert and fails.
+/// With SMTP on, both methods write and send mail. With SMTP off, neither
+/// writes: `renew_email_verification` returns `Ok(false)` and
+/// `start_password_reset` returns `OperationFailed`. If neither reached its
+/// write, the test cannot tell a fix from a revert and fails.
 #[test]
 fn smtp_start_does_not_revert() {
     crate::util::test::rt().block_on(smtp_start_does_not_revert_case())
@@ -469,7 +464,17 @@ fn smtp_start_does_not_revert() {
 
 async fn smtp_start_does_not_revert_case() {
     let harness = TestHarness::new().await;
-    let (account, _, _) = harness.new_user().await;
+    let (mut account, _, _) = harness.new_user().await;
+
+    // `renew_email_verification` writes only to an account that waits for
+    // its verification, so the account is stored as one that does
+    account.verification = EmailVerification::Pending {
+        token: "mfa-limit-tests-planted-token".to_string(),
+        expiry: Timestamp::now_utc()
+            .checked_add(Duration::minutes(10))
+            .unwrap(),
+    };
+    account.save(&harness.db).await.unwrap();
 
     // The stale copy is read before the change below
     let mut stale = harness.db.fetch_account(&account.id).await.unwrap();
@@ -481,10 +486,10 @@ async fn smtp_start_does_not_revert_case() {
     assert_ne!(fresh.password, stale.password);
     assert_ne!(fresh.mfa.recovery_codes, stale.mfa.recovery_codes);
 
-    let verification = stale.start_email_verification(&harness.db).await;
+    let verification = stale.renew_email_verification(&harness.db).await;
     let reset = stale.start_password_reset(&harness.db, true).await;
     assert!(
-        verification.is_ok() || reset.is_ok(),
+        matches!(verification, Ok(true)) || reset.is_ok(),
         "neither method reached its write, so this proves nothing; is maildev up \
          on localhost:14025? (verification: {:?}, reset: {:?})",
         verification,
@@ -501,6 +506,11 @@ async fn smtp_start_does_not_revert_case() {
         "a stale SMTP write reverted the recovery codes"
     );
 
+    assert!(
+        !matches!(verification, Ok(false)),
+        "the stored account waits for its verification, so its link must be renewed"
+    );
+
     // Each method that returned `Ok` wrote its own field. Compare tokens,
     // not expiries: MongoDB keeps timestamps to the millisecond.
     if verification.is_ok() {
@@ -508,7 +518,10 @@ async fn smtp_start_does_not_revert_case() {
             (
                 EmailVerification::Pending { token: a, .. },
                 EmailVerification::Pending { token: b, .. },
-            ) => assert_eq!(a, b),
+            ) => {
+                assert_eq!(a, b);
+                assert_ne!(a, "mfa-limit-tests-planted-token", "a new token");
+            }
             (a, b) => assert_eq!(a, b),
         }
     }

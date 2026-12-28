@@ -130,7 +130,8 @@ mod tests {
         util::test::{without_comments, without_whitespace, Mail, TestHarness},
     };
     use revolt_config::overwrite_config;
-    use revolt_database::{events::client::EventV1, Account, AccountInvite};
+    use revolt_database::{Account, AccountInvite, EmailVerification};
+    use revolt_models::v0;
     use revolt_result::{Error, ErrorType};
     use rocket::http::{ContentType, Status};
 
@@ -140,7 +141,7 @@ mod tests {
     }
 
     async fn success_case() {
-        let mut harness = TestHarness::new().await;
+        let harness = TestHarness::new().await;
 
         let res = harness
             .client
@@ -157,17 +158,22 @@ mod tests {
             .await;
 
         assert_eq!(res.status(), Status::NoContent);
-        drop(res);
 
-        harness
-            // Match on the address, not just the variant: `global` on the
-            // shared redis also carries CreateAccount from every other test
-            // process, so a bare variant check can pass on someone else's
-            // event. See the note in routes::session::login::tests::success.
-            .wait_for_event("global", |e| {
-                matches!(e, EventV1::CreateAccount { account } if account.email == "success@validemail.com")
-            })
-            .await;
+        // Stored under the address and with the password that were sent
+        let account = account_at(&harness, "success@validemail.com")
+            .await
+            .expect("`Account`");
+        assert_eq!(account.email, "success@validemail.com");
+        assert!(account.verify_password("valid password").is_ok());
+        assert!(!account.password_absent);
+
+        // Signing up is not signing in
+        assert!(harness
+            .db
+            .fetch_sessions(&account.id)
+            .await
+            .unwrap()
+            .is_empty());
     }
 
     #[test]
@@ -421,6 +427,318 @@ mod tests {
                     .any(|to| to.address.eq_ignore_ascii_case(mailbox))
             })
             .collect()
+    }
+
+    /// The mails maildev holds for `mailbox`, once there are `count` or more
+    async fn mails_once_there_are(mailbox: &str, count: usize) -> Vec<Mail> {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+
+        loop {
+            let mails = mail_to(mailbox).await;
+            if mails.len() >= count {
+                return mails;
+            }
+
+            assert!(
+                std::time::Instant::now() < deadline,
+                "{} of {} mails delivered to {} within 15s",
+                mails.len(),
+                count,
+                mailbox
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+    }
+
+    /// Sign up for `address` with `password`, for the `nth` time (from 1).
+    /// The account must be waiting for its verification afterwards, and each
+    /// sign-up so far must have sent one mail, the last with the link that
+    /// is stored now. Returns the token of that link.
+    async fn sign_up_for_link(
+        harness: &TestHarness,
+        address: &str,
+        password: &str,
+        nth: usize,
+    ) -> String {
+        let res = harness
+            .client
+            .post("/auth/account/create")
+            .header(ContentType::JSON)
+            .body(json!({ "email": address, "password": password }).to_string())
+            .dispatch()
+            .await;
+        assert_eq!(res.status(), Status::NoContent, "sign-up {}", nth);
+
+        let account = account_at(harness, address).await.expect("the account");
+        let EmailVerification::Pending { token, .. } = account.verification else {
+            panic!("sign-up {}: the account is not waiting for a link", nth)
+        };
+
+        let mails = mails_once_there_are(address, nth).await;
+        assert_eq!(mails.len(), nth, "one mail per sign-up");
+        assert_eq!(
+            mails.iter().filter(|mail| mail.text.contains(&token)).count(),
+            1,
+            "sign-up {}: the stored link is in one mail",
+            nth
+        );
+
+        token
+    }
+
+    /// Check that `address` was sent `count` mails and no more. A mail to
+    /// another address is awaited first, so a late one would be here by now.
+    async fn assert_mail_count(harness: &TestHarness, address: &str, count: usize) {
+        sign_up_for_link(harness, &fresh_address("smtp.test"), "valid password", 1).await;
+        assert_eq!(mail_to(address).await.len(), count, "mails to {}", address);
+    }
+
+    /// Follow the verification link for `token`
+    async fn follow_link(
+        harness: &TestHarness,
+        token: &str,
+    ) -> Result<v0::ResponseVerify, ErrorType> {
+        let res = harness
+            .client
+            .post(format!("/auth/account/verify/{token}"))
+            .dispatch()
+            .await;
+
+        if res.status() == Status::Ok {
+            Ok(res.into_json().await.expect("`ResponseVerify`"))
+        } else {
+            Err(res.into_json::<Error>().await.expect("`Error`").error_type)
+        }
+    }
+
+    /// Sign in with this request body
+    async fn log_in(harness: &TestHarness, body: String) -> Result<v0::Session, ErrorType> {
+        let res = harness
+            .client
+            .post("/auth/session/login")
+            .header(ContentType::JSON)
+            .body(body)
+            .dispatch()
+            .await;
+
+        if res.status() == Status::Ok {
+            Ok(res.into_json().await.expect("`Session`"))
+        } else {
+            Err(res.into_json::<Error>().await.expect("`Error`").error_type)
+        }
+    }
+
+    /// Sign in to `address` with `password`
+    async fn log_in_with_password(
+        harness: &TestHarness,
+        address: &str,
+        password: &str,
+    ) -> Result<v0::Session, ErrorType> {
+        log_in(
+            harness,
+            json!({ "email": address, "password": password }).to_string(),
+        )
+        .await
+    }
+
+    /// The token of the login ticket in a verification answer
+    fn login_ticket(answer: Result<v0::ResponseVerify, ErrorType>) -> String {
+        match answer {
+            Ok(v0::ResponseVerify::WithTicket { ticket }) => ticket.token,
+            other => panic!("expected `ResponseVerify::WithTicket`, got {:?}", other),
+        }
+    }
+
+    /// Sign up for one address `count` times, each time with a password of
+    /// its own, then follow the newest link: no password signs in, and the
+    /// link's login ticket does
+    async fn sign_ups_with_different_passwords(count: usize) {
+        let harness = TestHarness::new().await;
+        let address = fresh_address("smtp.test");
+
+        let mut passwords = vec![];
+        let mut links = vec![];
+        for nth in 1..=count {
+            let password = format!("password {}", TestHarness::rand_string());
+            links.push(sign_up_for_link(&harness, &address, &password, nth).await);
+            passwords.push(password);
+        }
+        assert_mail_count(&harness, &address, count).await;
+
+        let newest = links.pop().expect("a link");
+        let ticket = login_ticket(follow_link(&harness, &newest).await);
+
+        for (at, password) in passwords.iter().enumerate() {
+            let answer = log_in_with_password(&harness, &address, password).await;
+            assert!(
+                matches!(answer, Err(ErrorType::InvalidCredentials)),
+                "the password of sign-up {} of {}: {:?}",
+                at + 1,
+                count,
+                answer
+            );
+        }
+
+        let account = account_at(&harness, &address).await.expect("the account");
+        let session = log_in(&harness, json!({ "mfa_ticket": ticket }).to_string())
+            .await
+            .expect("the ticket signs in");
+        assert_eq!(session.user_id, account.id);
+    }
+
+    /// Fails if: after two sign-ups for one address with different
+    /// passwords, either password signs in once the newest link is
+    /// followed; the link's own login ticket does not; or a sign-up sends
+    /// anything but one mail. A second sign-up with the same password must
+    /// leave that password working.
+    #[test]
+    fn a_second_sign_up_with_another_password_leaves_no_password() {
+        crate::util::test::rt().block_on(async {
+            sign_ups_with_different_passwords(2).await;
+
+            // The same password twice
+            let harness = TestHarness::new().await;
+            let address = fresh_address("smtp.test");
+            let first = sign_up_for_link(&harness, &address, "valid password", 1).await;
+            let second = sign_up_for_link(&harness, &address, "valid password", 2).await;
+            assert_ne!(first, second, "a new link is made");
+
+            login_ticket(follow_link(&harness, &second).await);
+            log_in_with_password(&harness, &address, "valid password")
+                .await
+                .expect("the password both sign-ups gave signs in");
+        })
+    }
+
+    /// Fails if: a sign-up that spells a waiting account's address another
+    /// way (a tag, dots) mails the link to the address typed, which can be
+    /// someone else's mailbox, and not to the one the account has.
+    #[test]
+    fn a_repeated_sign_up_mails_the_address_the_account_has() {
+        crate::util::test::rt().block_on(async {
+            let harness = TestHarness::new().await;
+            let address = fresh_address("smtp.test");
+            sign_up_for_link(&harness, &address, "valid password", 1).await;
+
+            let (local, domain) = address.split_once('@').expect("an address");
+            let (head, tail) = local.split_at(2);
+            for (nth, typed, password) in [
+                (2, format!("{local}+tag@{domain}"), "valid password"),
+                (3, format!("{head}.{tail}@{domain}"), "another password"),
+            ] {
+                let res = harness
+                    .client
+                    .post("/auth/account/create")
+                    .header(ContentType::JSON)
+                    .body(json!({ "email": typed, "password": password }).to_string())
+                    .dispatch()
+                    .await;
+                assert_eq!(res.status(), Status::NoContent, "{}", typed);
+
+                let account = account_at(&harness, &address).await.expect("the account");
+                assert_eq!(account.email, address);
+                let EmailVerification::Pending { token, .. } = account.verification else {
+                    panic!("{}: the account is not waiting for a link", typed)
+                };
+                let mails = mails_once_there_are(&address, nth).await;
+                assert!(
+                    mails.iter().any(|mail| mail.text.contains(&token)),
+                    "{}: the stored link goes to the stored address",
+                    typed
+                );
+
+                assert_mail_count(&harness, &typed, 0).await;
+                assert_mail_count(&harness, &address, nth).await;
+            }
+        })
+    }
+
+    /// Fails if: a third sign-up, made after two with different passwords,
+    /// puts a password that signs in back on the account: the first one,
+    /// the second one or its own.
+    #[test]
+    fn a_third_sign_up_brings_no_password_back() {
+        crate::util::test::rt().block_on(sign_ups_with_different_passwords(3))
+    }
+
+    /// Fails if: after a second sign-up with another password, the first
+    /// link still verifies the account; the second password signs in; the
+    /// first one does before it is set again through the reset mail, or
+    /// does not after; or the newest link's login ticket does not sign in.
+    #[test]
+    fn the_first_password_works_again_only_after_a_reset() {
+        crate::util::test::rt().block_on(async {
+            let harness = TestHarness::new().await;
+            let address = fresh_address("smtp.test");
+
+            let first_password = format!("password {}", TestHarness::rand_string());
+            let second_password = format!("password {}", TestHarness::rand_string());
+            let first = sign_up_for_link(&harness, &address, &first_password, 1).await;
+            let second = sign_up_for_link(&harness, &address, &second_password, 2).await;
+
+            let answer = follow_link(&harness, &first).await;
+            assert!(
+                matches!(answer, Err(ErrorType::InvalidToken)),
+                "the first link: {:?}",
+                answer
+            );
+
+            let ticket = login_ticket(follow_link(&harness, &second).await);
+            for password in [&second_password, &first_password] {
+                let answer = log_in_with_password(&harness, &address, password).await;
+                assert!(
+                    matches!(answer, Err(ErrorType::InvalidCredentials)),
+                    "{} before the reset: {:?}",
+                    password,
+                    answer
+                );
+            }
+            log_in(&harness, json!({ "mfa_ticket": ticket }).to_string())
+                .await
+                .expect("the ticket signs in");
+
+            // The reset mail
+            let res = harness
+                .client
+                .post("/auth/account/reset_password")
+                .header(ContentType::JSON)
+                .body(json!({ "email": address }).to_string())
+                .dispatch()
+                .await;
+            assert_eq!(res.status(), Status::NoContent);
+            let reset = account_at(&harness, &address)
+                .await
+                .expect("the account")
+                .password_reset
+                .expect("a stored reset")
+                .token;
+            assert!(
+                mails_once_there_are(&address, 3)
+                    .await
+                    .iter()
+                    .any(|mail| mail.text.contains(&reset)),
+                "the reset link was mailed"
+            );
+
+            let res = harness
+                .client
+                .patch("/auth/account/reset_password")
+                .header(ContentType::JSON)
+                .body(json!({ "token": reset, "password": first_password }).to_string())
+                .dispatch()
+                .await;
+            assert_eq!(res.status(), Status::NoContent);
+
+            log_in_with_password(&harness, &address, &first_password)
+                .await
+                .expect("the password set through the reset signs in");
+            let answer = log_in_with_password(&harness, &address, &second_password).await;
+            assert!(
+                matches!(answer, Err(ErrorType::InvalidCredentials)),
+                "the second password after the reset: {:?}",
+                answer
+            );
+        })
     }
 
     /// Fails if: an invite that is already used up still lets a sign-up

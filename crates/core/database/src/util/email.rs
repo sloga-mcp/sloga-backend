@@ -41,6 +41,39 @@ pub fn normalise_email(original: String) -> String {
     clean.to_lowercase()
 }
 
+/// Whether two addresses name the same mailbox.
+///
+/// The two must be the same address, ignoring the case of ASCII letters
+/// only (a full case fold maps a few other letters onto ASCII ones): at
+/// most mail hosts `a.b@host` and `ab@host`, or `ab+c@host` and `ab@host`,
+/// can belong to two people. Gmail is the one exception made here, because
+/// Gmail itself delivers every dotted or tagged spelling of a name to one
+/// mailbox.
+///
+/// Stricter than comparing `normalise_email` of both, which is how an
+/// account is looked up and drops dots and `+tag` at every host.
+pub fn names_the_same_mailbox(a: &str, b: &str) -> bool {
+    let a = a.to_ascii_lowercase();
+    let b = b.to_ascii_lowercase();
+    if a == b {
+        return true;
+    }
+
+    let (Some((a_name, a_host)), Some((b_name, b_host))) = (a.rsplit_once('@'), b.rsplit_once('@'))
+    else {
+        return false;
+    };
+
+    a_host == b_host
+        && matches!(a_host, "gmail.com" | "googlemail.com")
+        && gmail_name(a_name) == gmail_name(b_name)
+}
+
+/// The part of a Gmail name that picks the mailbox: no dots, no `+tag`
+fn gmail_name(name: &str) -> String {
+    name.split('+').next().unwrap_or_default().replace('.', "")
+}
+
 /// Domain of the address stored on an account that has no email
 pub const NO_EMAIL_DOMAIN: &str = "noemail.invalid";
 
@@ -1153,6 +1186,48 @@ mod placeholder_tests {
 
         // The control: an ordinary address still passes
         validate_email("someone@sloga.gg").expect("an ordinary address");
+    }
+}
+
+#[cfg(test)]
+mod mailbox_tests {
+    use super::{names_the_same_mailbox, normalise_email};
+
+    /// Fails if: the comparison treats two different mailboxes as one, or
+    /// depends on which address comes first.
+    #[test]
+    fn names_the_same_mailbox_table() {
+        for (a, b, same) in [
+            ("ab@host.example", "ab@host.example", true),
+            ("ab@host.example", "AB@Host.Example", true),
+            ("ab@host.example", "a.b@host.example", false),
+            ("a.b@host.example", "ab@host.example", false),
+            ("ab@host.example", "ab+c@host.example", false),
+            ("ab@host.example", "ab@other.example", false),
+            ("ab@gmail.com", "a.b@gmail.com", true),
+            ("a.b+c@gmail.com", "ab@gmail.com", true),
+            ("ab@googlemail.com", "a.b@googlemail.com", true),
+            // One name at two hosts is never matched here, Google's two
+            // included: a lookup by address would not have found it either
+            ("ab@gmail.com", "ab@googlemail.com", false),
+            ("ab@gmail.com", "ac@gmail.com", false),
+            ("ab@gmail.com.example", "a.b@gmail.com.example", false),
+            // The Kelvin sign folds to `k` in a full case fold
+            ("k@host.example", "\u{212a}@host.example", false),
+            ("no-at-sign", "no.at-sign", false),
+        ] {
+            assert_eq!(names_the_same_mailbox(a, b), same, "{a} / {b}");
+            assert_eq!(names_the_same_mailbox(b, a), same, "{b} / {a}");
+        }
+
+        // The control: the form an account is looked up by cannot tell
+        // these apart
+        for other in ["a.b@host.example", "ab+c@host.example"] {
+            assert_eq!(
+                normalise_email(other.to_string()),
+                normalise_email("ab@host.example".to_string())
+            );
+        }
     }
 }
 

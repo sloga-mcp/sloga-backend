@@ -35,9 +35,9 @@ pub async fn login(
             // an account that has no email, so the stand-in address of such
             // an account answers as a missing email does
             if let Some(mut account) = Account::fetch_by_email(db, &email).await? {
-                // An account with no password (created through Google or
-                // Apple) answers as a missing email does: there is nothing
-                // to verify, and counting the attempt would let anyone who
+                // An account with no password (see `password_absent`)
+                // answers as a missing email does: there is nothing to
+                // verify, and counting the attempt would let anyone who
                 // knows the email lock its owner out. This sits before the
                 // lockout check, so the answer is the same while locked.
                 //
@@ -281,7 +281,6 @@ mod tests {
     use revolt_database::{
         Account, DeletionInfo, EmailVerification, Lockout, MFAMethod, MFATicket, PartialUser,
         Passkey, Totp,
-        events::client::EventV1,
     };
     use crate::{
         rocket,
@@ -297,7 +296,7 @@ mod tests {
     }
 
     async fn success_case() {
-        let mut harness = TestHarness::new().await;
+        let harness = TestHarness::new().await;
 
         let account = Account::new(
             &harness.db,
@@ -308,18 +307,19 @@ mod tests {
         .await
         .unwrap();
 
-        // Both waits below MUST match on this account. The harness
-        // psubscribes `*` against a SHARED redis, so `global` also carries
-        // events published by every other test process nextest is running in
-        // parallel — with a `|_| true` predicate this wait swallowed a
-        // neighbouring test's account/session event, leaving our own
-        // CreateAccount queued, and the CreateSession assertion at the bottom
-        // then popped that stale CreateAccount and failed.
-        harness
-            .wait_for_event("global", |event| {
-                matches!(event, EventV1::CreateAccount { account: created } if created.id == account.id)
-            })
-            .await;
+        // The account is stored, and has no session until the login below
+        let stored = harness
+            .db
+            .fetch_account(&account.id)
+            .await
+            .expect("`Account`");
+        assert_eq!(stored.email, "example@validemail.com");
+        assert!(harness
+            .db
+            .fetch_sessions(&account.id)
+            .await
+            .unwrap()
+            .is_empty());
 
         let res = harness.client
             .post("/auth/session/login")
@@ -335,17 +335,15 @@ mod tests {
             .await;
 
         assert_eq!(res.status(), Status::Ok);
-        assert!(res.into_json::<v0::Session>().await.is_some());
+        let session = res.into_json::<v0::Session>().await.expect("`Session`");
+        assert_eq!(session.user_id, account.id);
 
-        let event = harness
-            .wait_for_event("global", |event| {
-                matches!(event, EventV1::CreateSession { session } if session.user_id == account.id)
-            })
-            .await;
-
-        if !matches!(event, EventV1::CreateSession { .. }) {
-            panic!("Received incorrect event type. {:?}", event);
-        }
+        // The session handed out is the stored one, and the only one
+        let sessions = harness.db.fetch_sessions(&account.id).await.unwrap();
+        assert_eq!(sessions.len(), 1);
+        assert_eq!(sessions[0].id, session.id);
+        assert_eq!(sessions[0].user_id, account.id);
+        assert_eq!(sessions[0].token, session.token);
     }
 
     #[test]

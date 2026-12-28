@@ -122,8 +122,8 @@ async fn withdraw_if_passkey_gone(
 async fn discard_session(db: &Database, session_id: &str) {
     for _ in 0..2 {
         let removed = match db.fetch_session(session_id).await {
-            // Through the model, so the event that announced the session is
-            // followed by the one that takes it back
+            // Through the model, which also removes any device bound to the
+            // session
             Ok(session) => session.delete(db).await,
             Err(error) => Err(error),
         };
