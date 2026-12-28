@@ -433,6 +433,12 @@ pub struct E2EEFeature {
     pub split_from: bool,
     /// Encrypted-only chats. Always sent by a server that has the setting
     pub only: E2EEOnlyFeature,
+    /// Whether this server stores and serves device ledgers (an account's
+    /// signed statements about its own devices). The effective value: true
+    /// only when E2EE is enabled as well, which is when the ledger routes
+    /// answer. A reader that finds it missing must treat it as false and
+    /// send no ledger request
+    pub device_ledger: bool,
 }
 
 /// # Encrypted-only Chats
@@ -908,6 +914,9 @@ pub fn root_config(config: Settings, passkeys_usable: bool) -> RevoltConfig {
                     available: config.features.e2ee_enabled && config.features.e2ee.only_available,
                     enforced: config.features.e2ee.only_enforced,
                 },
+                // The effective switch as well: the ledger routes answer
+                // FeatureDisabled unless E2EE and the ledger are both on
+                device_ledger: config.features.e2ee_enabled && config.features.e2ee.device_ledger,
             },
             prot,
             passkeys,
@@ -2493,8 +2502,46 @@ mod test {
         }
     }
 
+    /// `features.e2ee.device_ledger` is the effective switch: true only with
+    /// E2EE and the ledger setting both on. It moves neither `split_from`
+    /// nor `only`, and nothing else sits under `features.e2ee`.
+    ///
+    /// An advert that carried the ledger setting alone would fail the row
+    /// with E2EE off.
+    #[test]
+    fn root_advertises_e2ee_device_ledger() {
+        let config = crate::util::test::rt().block_on(revolt_config::config());
+
+        // (e2ee_enabled, device_ledger, advertised)
+        let table: [(bool, bool, bool); 4] = [
+            (true, true, true),
+            (true, false, false),
+            (false, true, false),
+            (false, false, false),
+        ];
+        for (e2ee, ledger, advertised) in table {
+            let mut config = config.clone();
+            config.features.e2ee_enabled = e2ee;
+            config.features.e2ee.device_ledger = ledger;
+            let only_available = e2ee && config.features.e2ee.only_available;
+            let only_enforced = config.features.e2ee.only_enforced;
+
+            let body = serde_json::to_value(super::root_config(config, false)).unwrap();
+            assert_eq!(
+                body["features"]["e2ee"],
+                serde_json::json!({
+                    "split_from": true,
+                    "only": { "available": only_available, "enforced": only_enforced },
+                    "device_ledger": advertised,
+                }),
+                "e2ee {e2ee}, device_ledger {ledger}"
+            );
+        }
+    }
+
     /// `GET /` carries the advert for the node's own config, next to
-    /// `split_from`, and nothing else under `features.e2ee`
+    /// `split_from` and `device_ledger`, and nothing else under
+    /// `features.e2ee`
     #[test]
     fn root_serves_e2ee_only() {
         crate::util::test::rt().block_on(root_serves_e2ee_only_case())
@@ -2511,7 +2558,7 @@ mod test {
         let e2ee = body["features"]["e2ee"].as_object().expect("e2ee object");
         let mut keys: Vec<&str> = e2ee.keys().map(String::as_str).collect();
         keys.sort_unstable();
-        assert_eq!(keys, ["only", "split_from"]);
+        assert_eq!(keys, ["device_ledger", "only", "split_from"]);
 
         let config = revolt_config::config().await;
         assert_eq!(
@@ -2520,6 +2567,10 @@ mod test {
                 "available": config.features.e2ee_enabled && config.features.e2ee.only_available,
                 "enforced": config.features.e2ee.only_enforced,
             })
+        );
+        assert_eq!(
+            body["features"]["e2ee"]["device_ledger"],
+            serde_json::json!(config.features.e2ee_enabled && config.features.e2ee.device_ledger)
         );
 
         // The shipped defaults: nobody can turn it on, and marks are enforced

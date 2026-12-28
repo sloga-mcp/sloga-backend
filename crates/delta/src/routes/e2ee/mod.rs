@@ -5,6 +5,16 @@ use revolt_rocket_okapi::revolt_okapi::openapi3::OpenApi;
 use rocket::Route;
 
 mod delete_backup;
+#[cfg(test)]
+mod device_ledger_channel_tests;
+mod device_ledger_fetch;
+#[cfg(test)]
+mod device_ledger_fetch_tests;
+mod device_ledger_put;
+#[cfg(test)]
+mod device_ledger_put_tests;
+#[cfg(test)]
+pub(crate) mod device_ledger_test_support;
 mod dm_marks;
 mod fetch_devices;
 mod fetch_keys;
@@ -84,6 +94,20 @@ pub async fn require_e2ee_enabled() -> Result<()> {
     if !revolt_config::config().await.features.e2ee_enabled {
         return Err(create_error!(FeatureDisabled {
             feature: "e2ee".to_string()
+        }));
+    }
+
+    Ok(())
+}
+
+/// The device ledger routes answer only while E2EE is on and
+/// `[features.e2ee] device_ledger` is on
+pub async fn require_device_ledger() -> Result<()> {
+    require_e2ee_enabled().await?;
+
+    if !revolt_config::config().await.features.e2ee.device_ledger {
+        return Err(create_error!(FeatureDisabled {
+            feature: "e2ee_device_ledger".to_string()
         }));
     }
 
@@ -202,5 +226,8 @@ pub fn routes() -> (Vec<Route>, OpenApi) {
         set_only::set_only,
         dm_marks::fetch_dm_marks,
         dm_marks::clear_dm_mark,
+        device_ledger_put::put_device_ledger,
+        device_ledger_fetch::fetch_device_ledger,
+        device_ledger_fetch::fetch_device_ledgers,
     ]
 }

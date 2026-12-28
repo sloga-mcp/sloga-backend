@@ -11,6 +11,7 @@ mod channels;
 mod discord_import_jobs;
 mod donations;
 mod e2ee;
+mod e2ee_device_ledger;
 mod e2ee_dm_marks;
 mod emojis;
 mod file_hashes;
@@ -75,6 +76,7 @@ pub use channels::*;
 pub use discord_import_jobs::*;
 pub use donations::*;
 pub use e2ee::*;
+pub use e2ee_device_ledger::*;
 pub use e2ee_dm_marks::*;
 pub use emojis::*;
 pub use file_hashes::*;
@@ -150,6 +152,7 @@ pub trait AbstractDatabase:
     + discord_import_jobs::AbstractDiscordImportJobs
     + donations::AbstractDonations
     + e2ee::AbstractE2EE
+    + e2ee_device_ledger::AbstractE2EEDeviceLedgers
     + e2ee_dm_marks::AbstractE2EEDmMarks
     + emojis::AbstractEmojis
     + mls::AbstractMls

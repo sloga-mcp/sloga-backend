@@ -724,6 +724,15 @@ only_enforced = true
 # Revolt.overrides.toml, or with REVOLT__FEATURES__E2EE__DM_MARK, and RESTART
 # delta AND crond.
 dm_mark = false
+# Device ledger: lets an app store and fetch its signed device statements.
+# Ships OFF, and a config without the key keeps it off; it is only read while
+# e2ee_enabled is on. Set it under an explicit [features.e2ee] header in
+# Revolt.overrides.toml, or with REVOLT__FEATURES__E2EE__DEVICE_LEDGER, but
+# only once bonfire, delta AND crond all run a build that knows device
+# ledgers (an older bonfire closes the connections of apps that would get the
+# event; an older crond leaves the ledger behind when it deletes an account).
+# Then RESTART delta.
+device_ledger = false
 
 # Chunked E2EE attachments (phase 4 slice 2): DM and Protected channel files
 # above the one-shot cap, uploaded in parts. Ships OFF: there is no live table

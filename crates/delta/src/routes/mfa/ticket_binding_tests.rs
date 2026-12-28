@@ -76,6 +76,7 @@ const TICKET_ROUTES: &[(&str, &str)] = &[
         "foreign_ticket_protected_entitlement_grant",
     ),
     ("e2ee/delete_backup.rs", "foreign_ticket_delete_backup"),
+    ("e2ee/device_ledger_put.rs", "foreign_ticket_device_ledger"),
     ("e2ee/dm_marks.rs", "foreign_ticket_clear_dm_mark"),
     ("e2ee/get_backup.rs", "foreign_ticket_get_backup"),
     ("e2ee/publish_keys.rs", "foreign_ticket_publish_keys"),
@@ -925,6 +926,98 @@ async fn foreign_ticket_clear_dm_mark_case() {
             .await
             .expect("the mark read"),
         None
+    );
+}
+
+#[test]
+fn foreign_ticket_device_ledger() {
+    rt().block_on(foreign_ticket_device_ledger_case())
+}
+
+/// PUT /e2ee/device_ledger with a first statement creates the account's
+/// device ledger. The route takes `Option<ValidatedTicket>`; with no ticket
+/// a first statement for an account that has no ledger is InvalidToken
+/// (401). Account A has one published device, bound to the session that
+/// sends the statement, and the statement is a valid first one, so a ticket
+/// of A's own is all that is missing: the same request with one is stored,
+/// as the second half shows. The ticket sent first belongs to account B and
+/// is still there afterwards. E2EE and `[features.e2ee] device_ledger` are
+/// switched on before the harness reads the config (once per process:
+/// nextest).
+async fn foreign_ticket_device_ledger_case() {
+    use crate::routes::e2ee::device_ledger_test_support::{genesis, member, put_ledger};
+
+    revolt_config::overwrite_config(|settings| {
+        settings.features.e2ee_enabled = true;
+        settings.features.e2ee.device_ledger = true;
+    })
+    .await;
+
+    let harness = TestHarness::new().await;
+    let db = &harness.db;
+
+    // Account A: one session, and one published device bound to it
+    let a = member(&harness).await;
+    let a_id = a.user.id.clone();
+    let devices = db
+        .fetch_e2ee_identities(&a_id)
+        .await
+        .expect("A's E2EE devices");
+    assert_eq!(devices.len(), 1, "setup: A has one published device");
+    assert_eq!(devices[0].device_id, a.device.device_id);
+    assert!(
+        db.fetch_e2ee_device_ledger_head(&a_id)
+            .await
+            .expect("the ledger read")
+            .is_none(),
+        "setup: A has no ledger"
+    );
+
+    // Account B, and a ticket validated for it
+    let (b, _, _) = harness.new_user().await;
+    let b_ticket = saved_ticket(&harness, &b.id, true).await;
+    assert!(ticket_exists(&harness, &b_ticket).await);
+
+    let first = genesis(&a_id, &a.device);
+
+    let (status, body) =
+        put_ledger(&harness, &a.token, Some(b_ticket.token.as_str()), &first).await;
+
+    assert_eq!(status, Status::Unauthorized, "device_ledger: {body}");
+    assert_eq!(body["type"], "InvalidToken", "device_ledger: {body}");
+    assert!(
+        db.fetch_e2ee_device_ledger_head(&a_id)
+            .await
+            .expect("the ledger read")
+            .is_none(),
+        "device_ledger: a ledger was created for A"
+    );
+    assert!(
+        ticket_exists(&harness, &b_ticket).await,
+        "device_ledger: B's ticket was consumed by a request it could not authorize"
+    );
+
+    // The same statement with A's own ticket is stored
+    let own = saved_ticket(&harness, &a_id, true).await;
+    let (status, body) = put_ledger(&harness, &a.token, Some(own.token.as_str()), &first).await;
+
+    assert_eq!(status, Status::Ok, "device_ledger: A's own ticket: {body}");
+    assert_eq!(body["unchanged"], false, "device_ledger: {body}");
+    let stored = db
+        .fetch_e2ee_device_ledger_head(&a_id)
+        .await
+        .expect("the ledger read")
+        .expect("device_ledger: A's ledger exists");
+    assert_eq!(stored.seq, 1);
+    assert_eq!(stored.statements.len(), 1);
+    assert_eq!(stored.statements[0].body, first.body);
+    assert_eq!(stored.statements[0].signature, first.signature);
+    assert_eq!(body["seq"], json!(1), "device_ledger: {body}");
+    assert_eq!(body["root"], stored.root, "device_ledger: {body}");
+    assert_eq!(body["hash"], stored.head_hash, "device_ledger: {body}");
+    assert!(
+        !ticket_exists(&harness, &own).await,
+        "a validated ticket is consumed on use"
     );
 }
 

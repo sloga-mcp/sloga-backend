@@ -254,6 +254,128 @@ auto_derived!(
         pub channels: Vec<String>,
     }
 
+    /// Data to store the next statement of the current user's device ledger
+    /// (`PUT /e2ee/device_ledger`)
+    pub struct DataPutE2EEDeviceLedger {
+        /// Statement body, the exact text that was signed
+        pub body: String,
+        /// Signature over the body, unpadded base64
+        pub signature: String,
+    }
+
+    /// The newest stored statement of the current user's device ledger.
+    /// Answer to storing a statement: with 200 when the request was
+    /// accepted, with 409 when it was refused because the stored ledger
+    /// does not continue the way the request expected.
+    ///
+    /// `root` and `hash` are always written, as `null` when the user has no
+    /// ledger, so "no ledger" never looks like a missing field
+    pub struct ResponseE2EEDeviceLedgerHead {
+        /// Hash of the first statement, 64 lowercase hex characters; `null`
+        /// when the user has no ledger
+        pub root: Option<String>,
+        /// Sequence number of the newest stored statement; 0 when the user
+        /// has no ledger
+        pub seq: u32,
+        /// Hash of the newest stored statement, 64 lowercase hex characters;
+        /// `null` when the user has no ledger
+        pub hash: Option<String>,
+        /// True when the statement in the request was already stored, so
+        /// the request wrote nothing
+        pub unchanged: bool,
+    }
+
+    /// One statement of a device ledger
+    pub struct E2EEDeviceLedgerStatementInfo {
+        /// Sequence number, starting at 1
+        pub seq: u32,
+        /// Statement body, the exact text that was signed
+        pub body: String,
+        /// Signature over the body, unpadded base64
+        pub signature: String,
+    }
+
+    /// Device ledger of one user (`GET /e2ee/device_ledger/<user>`).
+    ///
+    /// `root` and `hash` are always written, as `null` when the user has no
+    /// ledger, so "no ledger" never looks like a missing field
+    pub struct ResponseE2EEDeviceLedger {
+        /// User this ledger belongs to
+        pub user_id: String,
+        /// Hash of the first statement, 64 lowercase hex characters; `null`
+        /// when the user has no ledger
+        pub root: Option<String>,
+        /// Sequence number of the newest stored statement, which may be
+        /// later than the last one in `statements`; 0 when the user has no
+        /// ledger
+        pub seq: u32,
+        /// Hash of the newest stored statement, 64 lowercase hex characters;
+        /// `null` when the user has no ledger
+        pub hash: Option<String>,
+        /// Statements, oldest first; empty when the user has no ledger
+        pub statements: Vec<E2EEDeviceLedgerStatementInfo>,
+        /// True when more statements exist after the ones in this answer
+        pub more: bool,
+    }
+
+    /// One ledger wanted by a request for several
+    pub struct DataE2EEDeviceLedgerTarget {
+        /// User whose ledger is wanted
+        pub user_id: String,
+        /// Sequence number to read from; absent means 0
+        #[serde(default)]
+        pub from: u32,
+    }
+
+    /// Data to read the device ledgers of several users
+    /// (`POST /e2ee/device_ledgers/fetch`)
+    pub struct DataFetchE2EEDeviceLedgers {
+        /// Channel the request is made for; absent means none
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub channel_id: Option<String>,
+        /// Ledgers wanted. Required: a body without it does not parse
+        pub targets: Vec<DataE2EEDeviceLedgerTarget>,
+    }
+
+    /// What a request for several ledgers found for one of its targets
+    #[serde(tag = "type")]
+    pub enum E2EEDeviceLedgerResult {
+        /// The user has a ledger
+        Ledger {
+            /// User this ledger belongs to
+            user_id: String,
+            /// Hash of the first statement, 64 lowercase hex characters
+            root: String,
+            /// Sequence number of the newest stored statement, which may be
+            /// later than the last one in `statements`
+            seq: u32,
+            /// Hash of the newest stored statement, 64 lowercase hex
+            /// characters
+            hash: String,
+            /// Statements, oldest first
+            statements: Vec<E2EEDeviceLedgerStatementInfo>,
+            /// True when more statements exist after the ones in this
+            /// result
+            more: bool,
+        },
+        /// The user has no ledger
+        NoLedger {
+            /// User that was asked for
+            user_id: String,
+        },
+        /// No ledger is given to the caller for this user
+        NotFound {
+            /// User that was asked for
+            user_id: String,
+        },
+    }
+
+    /// Answer to a request for the device ledgers of several users
+    pub struct ResponseFetchE2EEDeviceLedgers {
+        /// One result per target, in the order of the request
+        pub results: Vec<E2EEDeviceLedgerResult>,
+    }
+
     /// Data to upload (upsert) this device's key-backup blob (slice 5.5 §5).
     pub struct DataPutE2EEBackup {
         /// Device this backup belongs to (must be a bound device of the
@@ -800,6 +922,260 @@ mod tests {
         assert_eq!(
             value,
             serde_json::json!({ "channels": ["01JA00000000000000000000DM"] })
+        );
+    }
+
+    fn ledger_statement(seq: u32) -> super::E2EEDeviceLedgerStatementInfo {
+        super::E2EEDeviceLedgerStatementInfo {
+            seq,
+            body: format!("b{seq}"),
+            signature: format!("s{seq}"),
+        }
+    }
+
+    /// A statement to store is a body and a signature under exactly these
+    /// keys
+    #[test]
+    fn device_ledger_put_body_parses_from_body_and_signature() {
+        let parsed: super::DataPutE2EEDeviceLedger =
+            serde_json::from_str(r#"{"body":"b","signature":"s"}"#)
+                .expect("a body and a signature parse");
+        assert_eq!(
+            parsed,
+            super::DataPutE2EEDeviceLedger {
+                body: "b".to_string(),
+                signature: "s".to_string(),
+            }
+        );
+    }
+
+    /// The head answer always carries its four keys: `root` and `hash` are
+    /// `null` (not absent) without a ledger, and `unchanged` is written when
+    /// false
+    #[test]
+    fn device_ledger_head_always_writes_all_four_keys() {
+        let empty = super::ResponseE2EEDeviceLedgerHead {
+            root: None,
+            seq: 0,
+            hash: None,
+            unchanged: false,
+        };
+        assert_eq!(
+            serde_json::to_string(&empty).unwrap(),
+            r#"{"root":null,"seq":0,"hash":null,"unchanged":false}"#
+        );
+
+        let root = "a".repeat(64);
+        let hash = "b".repeat(64);
+        let filled = super::ResponseE2EEDeviceLedgerHead {
+            root: Some(root.clone()),
+            seq: 3,
+            hash: Some(hash.clone()),
+            unchanged: true,
+        };
+        let text = serde_json::to_string(&filled).unwrap();
+        assert_eq!(
+            text,
+            format!(r#"{{"root":"{root}","seq":3,"hash":"{hash}","unchanged":true}}"#)
+        );
+        assert_eq!(
+            serde_json::from_str::<super::ResponseE2EEDeviceLedgerHead>(&text).unwrap(),
+            filled
+        );
+    }
+
+    /// The single-ledger answer for a user without a ledger writes every
+    /// key, with `root` and `hash` as `null`; with a ledger, a statement
+    /// carries exactly `seq`, `body` and `signature`
+    #[test]
+    fn device_ledger_answer_always_writes_root_and_hash() {
+        let empty = super::ResponseE2EEDeviceLedger {
+            user_id: "U".to_string(),
+            root: None,
+            seq: 0,
+            hash: None,
+            statements: vec![],
+            more: false,
+        };
+        assert_eq!(
+            serde_json::to_string(&empty).unwrap(),
+            r#"{"user_id":"U","root":null,"seq":0,"hash":null,"statements":[],"more":false}"#
+        );
+
+        let root = "a".repeat(64);
+        let hash = "b".repeat(64);
+        let filled = super::ResponseE2EEDeviceLedger {
+            user_id: "U".to_string(),
+            root: Some(root.clone()),
+            seq: 2,
+            hash: Some(hash.clone()),
+            statements: vec![ledger_statement(1)],
+            more: true,
+        };
+        let text = serde_json::to_string(&filled).unwrap();
+        assert_eq!(
+            text,
+            format!(
+                r#"{{"user_id":"U","root":"{root}","seq":2,"hash":"{hash}","statements":[{{"seq":1,"body":"b1","signature":"s1"}}],"more":true}}"#
+            )
+        );
+
+        let value = serde_json::to_value(&filled).unwrap();
+        let mut keys: Vec<&str> = value["statements"][0]
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect();
+        keys.sort_unstable();
+        assert_eq!(keys, ["body", "seq", "signature"]);
+        assert_eq!(
+            serde_json::from_value::<super::ResponseE2EEDeviceLedger>(value).unwrap(),
+            filled
+        );
+    }
+
+    /// A request for several ledgers parses with only a user id per target
+    /// (`channel_id` none, `from` 0) and with every key given
+    #[test]
+    fn device_ledger_fetch_request_defaults_channel_and_from() {
+        let short: super::DataFetchE2EEDeviceLedgers =
+            serde_json::from_str(r#"{"targets":[{"user_id":"U"}]}"#)
+                .expect("a request with only a user id per target parses");
+        assert_eq!(
+            short,
+            super::DataFetchE2EEDeviceLedgers {
+                channel_id: None,
+                targets: vec![super::DataE2EEDeviceLedgerTarget {
+                    user_id: "U".to_string(),
+                    from: 0,
+                }],
+            }
+        );
+
+        let full: super::DataFetchE2EEDeviceLedgers = serde_json::from_str(
+            r#"{"channel_id":"C","targets":[{"user_id":"U","from":4},{"user_id":"V"}]}"#,
+        )
+        .expect("a request with every key parses");
+        assert_eq!(
+            full,
+            super::DataFetchE2EEDeviceLedgers {
+                channel_id: Some("C".to_string()),
+                targets: vec![
+                    super::DataE2EEDeviceLedgerTarget {
+                        user_id: "U".to_string(),
+                        from: 4,
+                    },
+                    super::DataE2EEDeviceLedgerTarget {
+                        user_id: "V".to_string(),
+                        from: 0,
+                    },
+                ],
+            }
+        );
+    }
+
+    /// A request for several ledgers without `targets` does not parse
+    #[test]
+    fn device_ledger_fetch_request_requires_targets() {
+        for body in ["{}", r#"{"channel_id":"C"}"#] {
+            assert!(
+                serde_json::from_str::<super::DataFetchE2EEDeviceLedgers>(body).is_err(),
+                "a request without targets parsed: {body}"
+            );
+        }
+    }
+
+    /// Each result variant is tagged by `type` with its own name, carries
+    /// exactly its fields, and parses back
+    #[test]
+    fn device_ledger_result_variants_are_tagged_by_type() {
+        let root = "a".repeat(64);
+        let hash = "b".repeat(64);
+        let cases = [
+            (
+                super::E2EEDeviceLedgerResult::Ledger {
+                    user_id: "U".to_string(),
+                    root: root.clone(),
+                    seq: 2,
+                    hash: hash.clone(),
+                    statements: vec![ledger_statement(2)],
+                    more: false,
+                },
+                format!(
+                    r#"{{"type":"Ledger","user_id":"U","root":"{root}","seq":2,"hash":"{hash}","statements":[{{"seq":2,"body":"b2","signature":"s2"}}],"more":false}}"#
+                ),
+            ),
+            (
+                super::E2EEDeviceLedgerResult::NoLedger {
+                    user_id: "U".to_string(),
+                },
+                r#"{"type":"NoLedger","user_id":"U"}"#.to_string(),
+            ),
+            (
+                super::E2EEDeviceLedgerResult::NotFound {
+                    user_id: "U".to_string(),
+                },
+                r#"{"type":"NotFound","user_id":"U"}"#.to_string(),
+            ),
+        ];
+
+        for (result, text) in cases {
+            assert_eq!(serde_json::to_string(&result).unwrap(), text);
+            assert_eq!(
+                serde_json::from_str::<super::E2EEDeviceLedgerResult>(&text).unwrap(),
+                result
+            );
+        }
+    }
+
+    /// The answer for several ledgers lists its results in the order they
+    /// were given, and parses back in that order
+    #[test]
+    fn device_ledger_fetch_answer_keeps_the_order_of_results() {
+        let answer = super::ResponseFetchE2EEDeviceLedgers {
+            results: vec![
+                super::E2EEDeviceLedgerResult::NotFound {
+                    user_id: "V".to_string(),
+                },
+                super::E2EEDeviceLedgerResult::Ledger {
+                    user_id: "W".to_string(),
+                    root: "a".repeat(64),
+                    seq: 1,
+                    hash: "a".repeat(64),
+                    statements: vec![ledger_statement(1)],
+                    more: false,
+                },
+                super::E2EEDeviceLedgerResult::NoLedger {
+                    user_id: "U".to_string(),
+                },
+            ],
+        };
+
+        let value = serde_json::to_value(&answer).unwrap();
+        let order: Vec<(&str, &str)> = value["results"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|result| {
+                (
+                    result["type"].as_str().unwrap(),
+                    result["user_id"].as_str().unwrap(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            order,
+            [("NotFound", "V"), ("Ledger", "W"), ("NoLedger", "U")]
+        );
+        assert_eq!(
+            value.as_object().unwrap().len(),
+            1,
+            "the answer carries only its results: {value}"
+        );
+        assert_eq!(
+            serde_json::from_value::<super::ResponseFetchE2EEDeviceLedgers>(value).unwrap(),
+            answer
         );
     }
 }

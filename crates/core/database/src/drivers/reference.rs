@@ -28,6 +28,7 @@ use crate::{
     ProtectedChannelBlob, ProtectedChannelEgress, ProtectedChannelStorage, ProtectedUploadRelease,
 };
 use crate::{StaffAuditEntry, TakedownRequest, UploadHashBlock};
+use crate::E2EEDeviceLedger;
 use crate::E2EEDmMark;
 use crate::{
     ChannelReservation, ProtectedServerEgress, ProtectedServerStorage, ServerProtection,
@@ -131,6 +132,9 @@ database_derived!(
         /// Keyed by `E2eeDayCounter::key`; its own lock, never held with
         /// another (no TTL here: the reference store keeps every day)
         pub e2ee_day_counters: Arc<Mutex<HashMap<String, crate::E2eeDayCounter>>>,
+        /// Keyed by `_id` (the user id); its own lock, never held with
+        /// another
+        pub e2ee_device_ledgers: Arc<Mutex<HashMap<String, E2EEDeviceLedger>>>,
         /// Keyed by `_id` (the direct message channel id); its own lock,
         /// never held with another
         pub e2ee_dm_marks: Arc<Mutex<HashMap<String, E2EEDmMark>>>,

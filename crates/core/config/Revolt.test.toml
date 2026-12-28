@@ -22,6 +22,10 @@ screen_leg = true
 # Timed DM messages on for the send-path tests (off tests pass the flag)
 ephemeral_dm = true
 
+# Device ledger on for the route tests (needs e2ee_enabled above)
+[features.e2ee]
+device_ledger = true
+
 # Protected channels growth ON for the route tests (needs e2ee_enabled above).
 # An explicit header: a bare key under [features] is silently ignored.
 [features.protected_channels]

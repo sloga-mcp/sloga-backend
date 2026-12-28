@@ -849,7 +849,7 @@ const NO_AFK: &str = "a guest is never moved to the AFK channel, which takes no 
 /// Why the routes of a ringing call are closed
 const NO_RINGING: &str = "calls ring in direct messages and groups, and a guest is in neither";
 
-/// Why the MLS routes are closed
+/// Why the MLS routes and the device ledger routes are closed
 const NO_DEVICE: &str = "a guest has no encryption device, so no part in an encrypted call or chat";
 
 /// Routes named here so that opening one cannot go unnoticed, each with why
@@ -1006,6 +1006,10 @@ const CLOSED_TO_GUESTS: &[(Method, &str, &str)] = &[
         "/mls/channels/<channel_id>/text_group",
         NO_DEVICE,
     ),
+    // The device ledger: a guest publishes no device, so it has none to list
+    (Method::Put, "/e2ee/device_ledger", NO_DEVICE),
+    (Method::Get, "/e2ee/device_ledger/<target>", NO_DEVICE),
+    (Method::Post, "/e2ee/device_ledgers/fetch", NO_DEVICE),
 ];
 
 /// A method and a path as one key, with the names of the dynamic segments

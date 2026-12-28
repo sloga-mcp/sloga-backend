@@ -471,6 +471,32 @@ impl<'a> RatelimitResolver<Request<'a>> for DeltaRatelimits {
                         ("e2ee_backup_get", None)
                     }
                 }
+                // The device ledger. Each of its three routes has a counter
+                // of its own, so none of them spends or is starved by the
+                // 10-per-window `e2ee` bucket of the key publish and backup
+                // routes, or by one another. The bucket is chosen from the
+                // path and the method before the body is read, which is why
+                // the batch read has a path of its own (`device_ledgers`,
+                // plural). Whole segments are compared, so neither spelling
+                // matches the other. Everything else on these paths (a GET
+                // that names no user, a PUT that names one, any other
+                // method) falls through to the `e2ee` arm, so these arms
+                // must sit ABOVE it.
+                //
+                // Storing a statement (PUT /e2ee/device_ledger).
+                ("e2ee", Some("device_ledger"), Method::Put) if extra.is_none() => {
+                    ("e2ee_device_ledger_put", None)
+                }
+                // One user's ledger (GET /e2ee/device_ledger/<user>). One
+                // counter for every user read, as for the device listing.
+                ("e2ee", Some("device_ledger"), Method::Get) if extra.is_some() => {
+                    ("e2ee_device_ledger_get", None)
+                }
+                // Many users' ledgers in one request (POST
+                // /e2ee/device_ledgers/fetch).
+                ("e2ee", Some("device_ledgers"), Method::Post) if extra == Some("fetch") => {
+                    ("e2ee_device_ledgers_fetch", None)
+                }
                 ("e2ee", _, _) => ("e2ee", None),
                 // The MLS delivery service used to fall through to the shared
                 // `any` bucket (20 per window), competing with every unmapped
@@ -675,6 +701,22 @@ impl<'a> RatelimitResolver<Request<'a>> for DeltaRatelimits {
             // client shows the mixed-call banner with publishing paused
             // until the 5 s admit re-drive lands in a later window.
             "e2ee_devices" => 120,
+            // Device ledger: see the resolver. A statement is stored when an
+            // account's devices change, which is a person's action, so the
+            // write is sized like the plain `e2ee` bucket: room to send it
+            // again after a refused write, and a bound on a script.
+            "e2ee_device_ledger_put" => 10,
+            // One user's ledger per request, so an app that reads the
+            // ledger of every member of a large conversation one by one
+            // makes as many requests as it makes device listing reads: the
+            // same size as `e2ee_devices`.
+            "e2ee_device_ledger_get" => 120,
+            // The batch read names many users in one request and a long
+            // answer is continued with further requests, so a few calls
+            // cover a large conversation. Its answers are the largest of
+            // the three, hence the smaller count. Named here so it does not
+            // depend on the default below, which happens to be the same.
+            "e2ee_device_ledgers_fetch" => 20,
             // MLS delivery service: see the resolver. The busiest member of
             // a ten-member bring-up is the lowest-leaf admitter: probe +
             // create + KeyPackage publish (3), then a claim and a commit per
@@ -1492,6 +1534,280 @@ mod tests {
         }
         assert_eq!(DeltaRatelimits.resolve_bucket_limit("e2ee_controls"), 60);
         assert_eq!(DeltaRatelimits.resolve_bucket_limit("e2ee_messages"), 30);
+    }
+
+    #[rocket::put("/device_ledger")]
+    fn device_ledger_put() -> &'static str {
+        "{}"
+    }
+
+    #[rocket::get("/device_ledger/<_target>?<from>")]
+    fn device_ledger_get(_target: &str, from: Option<u32>) -> &'static str {
+        let _ = from;
+        "{}"
+    }
+
+    #[rocket::post("/device_ledgers/fetch")]
+    fn device_ledgers_fetch() -> &'static str {
+        "{}"
+    }
+
+    /// The device ledger routes next to the device listing and the key
+    /// publish, on the same database-free Rocket as `client()`
+    fn device_ledger_client() -> Client {
+        let rocket = rocket::build()
+            .manage(RatelimitStorage::new(DeltaRatelimits))
+            .attach(RatelimitFairing)
+            .mount("/", revolt_ratelimits::rocket::routes())
+            .mount(
+                "/e2ee",
+                rocket::routes![
+                    device_ledger_put,
+                    device_ledger_get,
+                    device_ledgers_fetch,
+                    devices,
+                    keys
+                ],
+            );
+        Client::untracked(rocket).expect("rocket builds without a database")
+    }
+
+    /// The three device ledger routes each resolve to a bucket of their own,
+    /// with and without the version prefix: the write 10 per window, one
+    /// user's ledger 120 (the device listing's size), the batch read 20. Any
+    /// other method or shape on those paths stays on the plain `e2ee` bucket,
+    /// and the E2EE routes next to them keep theirs.
+    ///
+    /// Fails if: an arm is dropped or moved below the `e2ee` arm (its row
+    /// reads "e2ee"), an arm matches a prefix instead of the whole segment,
+    /// ignores the method or ignores whether a user is named, or two of the
+    /// routes share a counter. The batch read's limit equals the default, so
+    /// only its bucket key shows that it has a counter of its own.
+    #[test]
+    fn device_ledger_routes_have_their_own_buckets() {
+        use revolt_ratelimits::ratelimiter::RatelimitResolver;
+
+        let client = device_ledger_client();
+
+        // The resolver, including the versioned prefix
+        for (method, path, expected) in [
+            ("PUT", "/e2ee/device_ledger", "e2ee_device_ledger_put"),
+            ("GET", "/e2ee/device_ledger/01USR", "e2ee_device_ledger_get"),
+            ("GET", "/e2ee/device_ledger/01USR?from=5", "e2ee_device_ledger_get"),
+            ("POST", "/e2ee/device_ledgers/fetch", "e2ee_device_ledgers_fetch"),
+            // The write path with another method, or with a user named
+            ("GET", "/e2ee/device_ledger", "e2ee"),
+            ("GET", "/e2ee/device_ledger/", "e2ee"),
+            ("POST", "/e2ee/device_ledger", "e2ee"),
+            ("PATCH", "/e2ee/device_ledger", "e2ee"),
+            ("DELETE", "/e2ee/device_ledger", "e2ee"),
+            ("PUT", "/e2ee/device_ledger/01USR", "e2ee"),
+            // The read path with another method
+            ("HEAD", "/e2ee/device_ledger/01USR", "e2ee"),
+            ("POST", "/e2ee/device_ledger/01USR", "e2ee"),
+            ("DELETE", "/e2ee/device_ledger/01USR", "e2ee"),
+            // The batch path with another method, or without `fetch`
+            ("GET", "/e2ee/device_ledgers/fetch", "e2ee"),
+            ("PUT", "/e2ee/device_ledgers/fetch", "e2ee"),
+            ("DELETE", "/e2ee/device_ledgers/fetch", "e2ee"),
+            ("POST", "/e2ee/device_ledgers", "e2ee"),
+            ("POST", "/e2ee/device_ledgers/01USR", "e2ee"),
+            // A whole segment is matched: the singular arms do not take the
+            // plural path, and the plural arm does not take the singular one
+            ("PUT", "/e2ee/device_ledgers", "e2ee"),
+            ("GET", "/e2ee/device_ledgers/01USR", "e2ee"),
+            ("POST", "/e2ee/device_ledger/fetch", "e2ee"),
+            ("GET", "/e2ee/device_ledger_old/01USR", "e2ee"),
+            // The E2EE routes next to them are as they were
+            ("GET", "/e2ee/devices/01USR", "e2ee_devices"),
+            ("PUT", "/e2ee/keys", "e2ee"),
+            ("POST", "/e2ee/messages", "e2ee_messages"),
+            ("POST", "/e2ee/messages/control", "e2ee_controls"),
+            ("GET", "/e2ee/backup", "e2ee_backup_get"),
+            ("GET", "/e2ee/backup/status", "e2ee"),
+        ] {
+            for prefix in ["", "/0.8"] {
+                let path = format!("{prefix}{path}");
+                let request = match method {
+                    "POST" => client.post(path.as_str()),
+                    "PUT" => client.put(path.as_str()),
+                    "PATCH" => client.patch(path.as_str()),
+                    "DELETE" => client.delete(path.as_str()),
+                    "HEAD" => client.head(path.as_str()),
+                    _ => client.get(path.as_str()),
+                };
+                assert_eq!(
+                    DeltaRatelimits.resolve_bucket(&*request),
+                    (expected, None),
+                    "{method} {path}"
+                );
+            }
+        }
+        // Key fetches stay keyed by the user they name
+        assert_eq!(
+            DeltaRatelimits.resolve_bucket(&*client.get("/e2ee/keys/01USR")),
+            ("e2ee_fetch_keys", Some("01USR"))
+        );
+        for (name, expected) in [
+            ("e2ee_device_ledger_put", 10),
+            ("e2ee_device_ledger_get", 120),
+            ("e2ee_device_ledgers_fetch", 20),
+            ("e2ee", 10),
+        ] {
+            assert_eq!(
+                DeltaRatelimits.resolve_bucket_limit(name),
+                expected,
+                "{name}"
+            );
+        }
+        assert_eq!(
+            DeltaRatelimits.resolve_bucket_limit("e2ee_device_ledger_get"),
+            DeltaRatelimits.resolve_bucket_limit("e2ee_devices"),
+            "sized like the device listing"
+        );
+
+        // Through the fairing: three counters, apart from each other, from
+        // the plain `e2ee` bucket and from the device listing
+        let put = client.put("/e2ee/device_ledger").dispatch();
+        assert_eq!(put.status(), Status::Ok);
+        assert_eq!(limit(&put), 10);
+        let read = client.get("/e2ee/device_ledger/01AAA").dispatch();
+        assert_eq!(read.status(), Status::Ok);
+        assert_eq!(limit(&read), 120);
+        let fetch = client.post("/e2ee/device_ledgers/fetch").dispatch();
+        assert_eq!(fetch.status(), Status::Ok);
+        assert_eq!(limit(&fetch), 20);
+        let keys = client.put("/e2ee/keys").dispatch();
+        assert_eq!(keys.status(), Status::Ok);
+        assert_eq!(limit(&keys), 10);
+        let devices = client.get("/e2ee/devices/01AAA").dispatch();
+        assert_eq!(devices.status(), Status::Ok);
+        assert_eq!(limit(&devices), 120);
+        let buckets = [
+            bucket(&put),
+            bucket(&read),
+            bucket(&fetch),
+            bucket(&keys),
+            bucket(&devices),
+        ];
+        for (i, a) in buckets.iter().enumerate() {
+            for b in &buckets[i + 1..] {
+                assert_ne!(
+                    a, b,
+                    "the three ledger counters, e2ee and the listing must be distinct"
+                );
+            }
+        }
+
+        // Reads of different users' ledgers spend one counter
+        let other = client.get("/e2ee/device_ledger/01BBB?from=3").dispatch();
+        assert_eq!(other.status(), Status::Ok);
+        assert_eq!(bucket(&other), bucket(&read));
+        assert_eq!(
+            other.headers().get_one("X-RateLimit-Remaining"),
+            Some("118"),
+            "the second user's read spent the first one's counter"
+        );
+
+        // One method off, or no user named, spends the plain `e2ee` counter.
+        // No route here answers these, so each is counted by the fairing
+        // and then finds nothing to run.
+        for request in [
+            client.get("/e2ee/device_ledgers/fetch"),
+            client.post("/e2ee/device_ledger"),
+            client.get("/e2ee/device_ledger"),
+        ] {
+            let response = request.dispatch();
+            assert_ne!(response.status(), Status::Ok);
+            assert_eq!(limit(&response), 10);
+            assert_eq!(bucket(&response), bucket(&keys));
+        }
+        let keys = client.put("/e2ee/keys").dispatch();
+        assert_eq!(keys.status(), Status::Ok);
+        assert_eq!(
+            keys.headers().get_one("X-RateLimit-Remaining"),
+            Some("5"),
+            "two key publishes and the three requests above spent the e2ee counter"
+        );
+
+        // None of that spent a ledger counter
+        let put = client.put("/e2ee/device_ledger").dispatch();
+        assert_eq!(
+            put.headers().get_one("X-RateLimit-Remaining"),
+            Some("8"),
+            "two ledger writes spent"
+        );
+        let fetch = client.post("/e2ee/device_ledgers/fetch").dispatch();
+        assert_eq!(
+            fetch.headers().get_one("X-RateLimit-Remaining"),
+            Some("18"),
+            "two batch reads spent"
+        );
+    }
+
+    /// Spending one device ledger counter to the end leaves the other two,
+    /// the plain `e2ee` bucket and the device listing with all they had.
+    #[test]
+    fn exhausting_one_device_ledger_bucket_leaves_the_others_untouched() {
+        let client = device_ledger_client();
+
+        // Ten writes fill the window; the next is refused
+        for _ in 0..10 {
+            assert_eq!(
+                client.put("/e2ee/device_ledger").dispatch().status(),
+                Status::Ok
+            );
+        }
+        assert_eq!(
+            client.put("/e2ee/device_ledger").dispatch().status(),
+            Status::TooManyRequests
+        );
+        let keys = client.put("/e2ee/keys").dispatch();
+        assert_eq!(keys.status(), Status::Ok);
+        assert_eq!(
+            keys.headers().get_one("X-RateLimit-Remaining"),
+            Some("9"),
+            "the e2ee bucket has spent exactly this one request"
+        );
+
+        // Twenty batch reads fill their window; the next is refused
+        for _ in 0..20 {
+            assert_eq!(
+                client.post("/e2ee/device_ledgers/fetch").dispatch().status(),
+                Status::Ok
+            );
+        }
+        assert_eq!(
+            client.post("/e2ee/device_ledgers/fetch").dispatch().status(),
+            Status::TooManyRequests
+        );
+
+        // 120 reads, each of another user's ledger, fill theirs; the next is
+        // refused whoever it names
+        for n in 0..120 {
+            let path = format!("/e2ee/device_ledger/01U{n:03}");
+            assert_eq!(client.get(path.as_str()).dispatch().status(), Status::Ok);
+        }
+        assert_eq!(
+            client.get("/e2ee/device_ledger/01ZZZ").dispatch().status(),
+            Status::TooManyRequests
+        );
+
+        // The device listing and the key publish still have what they had
+        let devices = client.get("/e2ee/devices/01AAA").dispatch();
+        assert_eq!(devices.status(), Status::Ok);
+        assert_eq!(
+            devices.headers().get_one("X-RateLimit-Remaining"),
+            Some("119"),
+            "the listing bucket has spent exactly this one request"
+        );
+        let keys = client.put("/e2ee/keys").dispatch();
+        assert_eq!(keys.status(), Status::Ok);
+        assert_eq!(
+            keys.headers().get_one("X-RateLimit-Remaining"),
+            Some("8"),
+            "the e2ee bucket has spent exactly its own two requests"
+        );
     }
 
     #[test]

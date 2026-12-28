@@ -1923,6 +1923,10 @@ impl User {
         // design; they die with the account.
         db.delete_all_e2ee_removed_devices(&self.id).await?;
 
+        // The account's device ledger document dies with it. Most accounts
+        // have none, which is not an error.
+        db.delete_e2ee_device_ledger(&self.id).await?;
+
         // Encrypted marks on the account's direct messages die with it.
         db.delete_e2ee_dm_marks_for_user(&self.id).await?;
 
@@ -5069,6 +5073,102 @@ mod tests {
                     .unwrap()
                     .is_some(),
                 "a mark between two other accounts was removed"
+            );
+        });
+    }
+
+    /// Deleting the account removes its device ledger document, and no other
+    /// account's. An account that has no document is deleted all the same
+    #[tokio::test]
+    async fn delete_removes_the_accounts_device_ledger() {
+        database_test!(|db| async move {
+            const OTHER: &str = "01JA00000000000000000OTHLG";
+            let mut user = User {
+                id: "01JA0000000000000000000LDG".to_string(),
+                username: "Ledgered".to_string(),
+                discriminator: "1009".to_string(),
+                ..Default::default()
+            };
+            db.insert_user(&user).await.unwrap();
+            let mut without = User {
+                id: "01JA0000000000000000000NLG".to_string(),
+                username: "Unledgered".to_string(),
+                discriminator: "1010".to_string(),
+                ..Default::default()
+            };
+            db.insert_user(&without).await.unwrap();
+
+            // Made-up text: the store does not read a statement
+            let statement_of = |user_id: &str, fill: &str| crate::E2EEDeviceLedgerStatement {
+                seq: 1,
+                body: format!("body of {user_id}"),
+                signature: format!("signature of {user_id}"),
+                hash: fill.repeat(64),
+            };
+            for (user_id, fill) in [(user.id.as_str(), "a"), (OTHER, "b")] {
+                assert!(
+                    db.insert_e2ee_device_ledger(&crate::E2EEDeviceLedger::first(
+                        user_id.to_string(),
+                        statement_of(user_id, fill),
+                    ))
+                    .await
+                    .unwrap(),
+                    "the control: a first document is stored for {user_id}"
+                );
+            }
+            assert!(
+                db.fetch_e2ee_device_ledger_head(&user.id)
+                    .await
+                    .unwrap()
+                    .is_some(),
+                "the control: the account's document is stored"
+            );
+            assert!(
+                db.fetch_e2ee_device_ledger_head(&without.id)
+                    .await
+                    .unwrap()
+                    .is_none(),
+                "the control: the third account has no document"
+            );
+            let other_before = db
+                .fetch_e2ee_device_ledger_range(OTHER, 1, crate::MAX_LEDGER_RANGE)
+                .await
+                .unwrap()
+                .expect("the control: the other account's document is stored");
+            assert_eq!(
+                other_before.statements,
+                [statement_of(OTHER, "b")],
+                "the control: the range read gives the whole document"
+            );
+
+            user.delete(&db).await.unwrap();
+
+            assert!(
+                db.fetch_e2ee_device_ledger_head(&user.id)
+                    .await
+                    .unwrap()
+                    .is_none(),
+                "the deleted account's device ledger survived"
+            );
+
+            without
+                .delete(&db)
+                .await
+                .expect("an account without a device ledger is deleted");
+
+            assert!(
+                db.fetch_e2ee_device_ledger_head(&without.id)
+                    .await
+                    .unwrap()
+                    .is_none(),
+                "a deletion stored a document for an account that had none"
+            );
+            assert_eq!(
+                db.fetch_e2ee_device_ledger_range(OTHER, 1, crate::MAX_LEDGER_RANGE)
+                    .await
+                    .unwrap(),
+                Some(other_before),
+                "another account's device ledger was changed"
             );
         });
     }

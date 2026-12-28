@@ -192,6 +192,7 @@ const OTHERWISE: &[(&str, &[&str])] = &[
             "channels/message_search::search",
             "channels/poll_fetch::polls_fetch_bulk",
             "channels/softres_fetch::softres_fetch_bulk",
+            "e2ee/device_ledger_fetch::fetch_device_ledgers",
         ],
     ),
     (
@@ -326,6 +327,7 @@ const OTHERWISE: &[(&str, &[&str])] = &[
         "about one account or a direct message, and writes into no \
          server",
         &[
+            "e2ee/device_ledger_put::put_device_ledger",
             "e2ee/dm_marks::clear_dm_mark",
             "onboard/complete::complete",
             "session/logout::logout",

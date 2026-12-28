@@ -1124,6 +1124,15 @@ pub enum EventV1 {
     /// never says what changed. Sent when its grant, its size or its state
     /// changes; a change of seats has the channel's own event.
     ServerProtectionChanged { server_id: String },
+
+    /// A user's device ledger gained a statement. `root` identifies the
+    /// ledger and `seq` is the number of its newest statement. The event
+    /// carries no statement: a client fetches the ones it does not have.
+    E2EEDeviceLedgerUpdate {
+        user_id: String,
+        root: String,
+        seq: u32,
+    },
 }
 
 /// Redis topic that reaches exactly one session's bonfire connection
@@ -1503,6 +1512,34 @@ mod tests {
             }
         }
     }
+
+    /// Clients read exactly `{ type, user_id, root, seq }`, in that order
+    /// on the wire, and the event carries nothing else: no statement. A
+    /// rename still compiles here and silently stops clients hearing that a
+    /// ledger grew.
+    #[test]
+    fn the_device_ledger_update_wire_shape_is_type_user_root_seq() {
+        let root = "0123456789abcdef".repeat(4);
+        let event = EventV1::E2EEDeviceLedgerUpdate {
+            user_id: "U".to_string(),
+            root: root.clone(),
+            seq: 7,
+        };
+        let wire = serde_json::to_string(&event).expect("serializes");
+        assert_eq!(
+            wire,
+            format!(r#"{{"type":"E2EEDeviceLedgerUpdate","user_id":"U","root":"{root}","seq":7}}"#)
+        );
+
+        match serde_json::from_str::<EventV1>(&wire).expect("deserializes") {
+            EventV1::E2EEDeviceLedgerUpdate {
+                user_id,
+                root: read_root,
+                seq,
+            } => assert_eq!((user_id.as_str(), read_root, seq), ("U", root, 7)),
+            other => panic!("deserialized to another event: {other:?}"),
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1689,11 +1726,12 @@ mod call_tests {
     /// an insertion does, so a removal is safe only while the tag is there.
     ///
     /// Appending a newer event after this one is fine: move this pin to it.
-    /// (Moved from TvUpdate to ServerProtectionChanged when that was appended;
-    /// VoiceCallDeclined, ChannelStatus and TvUpdate must stay directly
+    /// (Moved from TvUpdate to ServerProtectionChanged and then to
+    /// E2EEDeviceLedgerUpdate, as each was appended; VoiceCallDeclined,
+    /// ChannelStatus, TvUpdate and ServerProtectionChanged must stay directly
     /// before it, in that order.)
     #[test]
-    fn server_protection_changed_is_the_last_event_variant() {
+    fn e2ee_device_ledger_update_is_the_last_event_variant() {
         let variants = event_variants_in_source_order();
 
         // The scan has to be reading the real enum, or "last" proves nothing.
@@ -1734,18 +1772,31 @@ mod call_tests {
             1,
             "{variants:?}"
         );
+        assert_eq!(
+            variants
+                .iter()
+                .filter(|name| **name == "E2EEDeviceLedgerUpdate")
+                .count(),
+            1,
+            "{variants:?}"
+        );
 
         assert_eq!(
             variants.last(),
-            Some(&"ServerProtectionChanged"),
-            "an EventV1 variant is declared after ServerProtectionChanged, or it was \
+            Some(&"E2EEDeviceLedgerUpdate"),
+            "an EventV1 variant is declared after E2EEDeviceLedgerUpdate, or it was \
              moved up: {variants:?}"
         );
         assert_eq!(
-            &variants[variants.len() - 4..variants.len() - 1],
-            ["VoiceCallDeclined", "ChannelStatus", "TvUpdate"],
-            "VoiceCallDeclined, ChannelStatus and TvUpdate moved from their place before \
-             ServerProtectionChanged: {variants:?}"
+            &variants[variants.len() - 5..variants.len() - 1],
+            [
+                "VoiceCallDeclined",
+                "ChannelStatus",
+                "TvUpdate",
+                "ServerProtectionChanged"
+            ],
+            "VoiceCallDeclined, ChannelStatus, TvUpdate and ServerProtectionChanged moved \
+             from their place before E2EEDeviceLedgerUpdate: {variants:?}"
         );
     }
 

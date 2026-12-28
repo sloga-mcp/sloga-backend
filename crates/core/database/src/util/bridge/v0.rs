@@ -2715,6 +2715,17 @@ impl From<crate::E2EEEnvelope> for E2EEMessage {
     }
 }
 
+impl From<crate::E2EEDeviceLedgerStatement> for E2EEDeviceLedgerStatementInfo {
+    fn from(value: crate::E2EEDeviceLedgerStatement) -> Self {
+        // The stored hash is not sent
+        E2EEDeviceLedgerStatementInfo {
+            seq: value.seq,
+            body: value.body,
+            signature: value.signature,
+        }
+    }
+}
+
 impl From<crate::MlsRemovalReason> for MlsRemovalReason {
     fn from(value: crate::MlsRemovalReason) -> Self {
         match value {
@@ -5320,6 +5331,37 @@ mod voice_mode_bridge_tests {
         assert_ne!(
             v0::FieldsChannel::from(crate::FieldsChannel::VoiceMaxUsers),
             v0::FieldsChannel::Voice
+        );
+    }
+}
+
+#[cfg(test)]
+mod device_ledger_bridge_tests {
+    use revolt_models::v0;
+
+    /// A stored statement is served with its sequence number, body and
+    /// signature, and without its hash
+    #[test]
+    fn a_stored_statement_is_served_without_its_hash() {
+        let row = crate::E2EEDeviceLedgerStatement {
+            seq: 3,
+            body: "body".to_string(),
+            signature: "signature".to_string(),
+            hash: "ab".repeat(32),
+        };
+
+        let info = v0::E2EEDeviceLedgerStatementInfo::from(row);
+        assert_eq!(
+            info,
+            v0::E2EEDeviceLedgerStatementInfo {
+                seq: 3,
+                body: "body".to_string(),
+                signature: "signature".to_string(),
+            }
+        );
+        assert_eq!(
+            serde_json::to_value(&info).unwrap(),
+            serde_json::json!({ "seq": 3, "body": "body", "signature": "signature" })
         );
     }
 }
