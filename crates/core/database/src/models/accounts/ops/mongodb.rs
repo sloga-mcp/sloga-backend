@@ -124,6 +124,46 @@ fn verified_bson() -> Result<Bson> {
     to_bson(&EmailVerification::Verified).map_err(|_| create_database_error!("to_bson", COL))
 }
 
+/// Give an account that waits for its first verification to a provider
+/// sign-in. `own` is the key this provider's id is stored under, `other` the
+/// key of the other provider's.
+async fn claim_pending_account(
+    db: &MongoDb,
+    id: &str,
+    own: &str,
+    other: &str,
+    provider_id: &str,
+    random_hash: &str,
+) -> Result<Account> {
+    // Every condition is in the filter, so an account that was verified,
+    // linked or deleted since it was read matches nothing. `null` matches a
+    // row with no such key and one that stores an explicit null, and each
+    // `$ne` matches a row with no such key.
+    let mut filter = doc! {
+        "_id": id,
+        "verification.status": "Pending",
+        "mfa.totp_token.status": { "$ne": "Enabled" },
+        "deletion.status": { "$ne": "Deleted" }
+    };
+    filter.insert(own, doc! { "$in": [Bson::Null, provider_id] });
+    filter.insert(other, Bson::Null);
+
+    let mut fields = doc! {
+        "verification": verified_bson()?,
+        "password": random_hash,
+        "password_absent": true,
+        "password_reset": Bson::Null
+    };
+    fields.insert(own, provider_id);
+
+    db.col::<Account>(COL)
+        .find_one_and_update(filter, doc! { "$set": fields })
+        .with_options(return_after())
+        .await
+        .map_err(|_| create_database_error!("find_one_and_update", COL))?
+        .ok_or_else(|| create_error!(UnknownUser))
+}
+
 #[async_trait]
 impl AbstractAccounts for MongoDb {
     /// Find account by id
@@ -784,6 +824,62 @@ impl AbstractAccounts for MongoDb {
         .await
     }
 
+    /// Replace a pending email verification with a new one
+    async fn renew_pending_verification(
+        &self,
+        id: &str,
+        verification: &EmailVerification,
+    ) -> Result<bool> {
+        let verification =
+            to_bson(verification).map_err(|_| create_database_error!("to_bson", COL))?;
+
+        // The status is in the filter, so an account verified since it was
+        // read is not put back to pending
+        update_where(
+            self,
+            doc! {
+                "_id": id,
+                "verification.status": "Pending"
+            },
+            doc! { "$set": { "verification": verification } },
+        )
+        .await
+    }
+
+    /// Start the sign-up of an unverified account over
+    async fn reset_pending_signup(
+        &self,
+        id: &str,
+        random_hash: &str,
+        verification: &EmailVerification,
+    ) -> Result<bool> {
+        let verification =
+            to_bson(verification).map_err(|_| create_database_error!("to_bson", COL))?;
+
+        // `null` matches a row with no such key and one that stores an
+        // explicit null; `$ne` also matches a row with no `totp_token`,
+        // which is how a disabled one is stored
+        update_where(
+            self,
+            doc! {
+                "_id": id,
+                "verification.status": "Pending",
+                "google_id": null,
+                "apple_id": null,
+                "mfa.totp_token.status": { "$ne": "Enabled" }
+            },
+            doc! {
+                "$set": {
+                    "password": random_hash,
+                    "password_absent": true,
+                    "verification": verification,
+                    "password_reset": Bson::Null
+                }
+            },
+        )
+        .await
+    }
+
     /// Spend a pending email verification token
     async fn confirm_email_verification(&self, id: &str, token: &str) -> Result<bool> {
         // The token is in the filter and the write replaces it, so it is
@@ -973,5 +1069,25 @@ impl AbstractAccounts for MongoDb {
             .await
             .map_err(|_| create_database_error!("find_one_and_update", COL))?
             .ok_or_else(|| create_error!(UnknownUser))
+    }
+
+    /// Give an unverified account to a Google sign-in
+    async fn claim_pending_account_google(
+        &self,
+        id: &str,
+        google_id: &str,
+        random_hash: &str,
+    ) -> Result<Account> {
+        claim_pending_account(self, id, "google_id", "apple_id", google_id, random_hash).await
+    }
+
+    /// Give an unverified account to a Sign in with Apple
+    async fn claim_pending_account_apple(
+        &self,
+        id: &str,
+        apple_id: &str,
+        random_hash: &str,
+    ) -> Result<Account> {
+        claim_pending_account(self, id, "apple_id", "google_id", apple_id, random_hash).await
     }
 }

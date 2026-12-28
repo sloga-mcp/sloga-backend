@@ -38,22 +38,12 @@ pub async fn resend_verification(
     // and never matches an account that has no email. Such an account is
     // stored `Verified`, which below would mean "send a password reset":
     // the filter keeps it out if the lookup ever changes.
-    if let Ok(Some(mut account)) = Account::fetch_by_email(db, &data.email)
+    if let Ok(Some(account)) = Account::fetch_by_email(db, &data.email)
         .await
         .map(|found| found.filter(|account| account.real_email().is_some()))
     {
-        match account.verification {
-            EmailVerification::Verified => {
-                // Send password reset if already verified
-                account.start_password_reset(db, true).await?;
-            }
-            EmailVerification::Pending { .. } => {
-                // Resend if not verified yet
-                account.start_email_verification(db).await?;
-            }
-            // Ignore if pending for another email,
-            // this should be re-initiated from settings.
-            EmailVerification::Moving { .. } => {}
+        if let Err(error) = mail_link(db, account, &data.email).await {
+            revolt_config::capture_error(&error);
         }
     }
 
@@ -62,9 +52,42 @@ pub async fn resend_verification(
     Ok(EmptyResponse)
 }
 
+/// Mail the link that `account`, the copy the lookup returned, calls for.
+///
+/// An account can be verified between the lookup and the write. It then
+/// stays verified and gets what a verified account gets here.
+async fn mail_link(db: &Database, mut account: Account, email: &str) -> Result<()> {
+    if let EmailVerification::Pending { .. } = account.verification {
+        // Resend if not verified yet
+        if account.renew_email_verification(db).await? {
+            return Ok(());
+        }
+
+        // Nothing was written or mailed, so go by what is stored now. An
+        // account that is gone, or a failed read, answers like an unknown
+        // address.
+        match Account::fetch_by_email(db, email).await {
+            Ok(Some(stored)) => account = stored,
+            _ => return Ok(()),
+        }
+    }
+
+    match account.verification {
+        EmailVerification::Verified => {
+            // Send password reset if already verified
+            account.start_password_reset(db, true).await
+        }
+        // Still pending after the attempt above: this server sends no mail
+        EmailVerification::Pending { .. } => Ok(()),
+        // Ignore if pending for another email,
+        // this should be re-initiated from settings.
+        EmailVerification::Moving { .. } => Ok(()),
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use iso8601_timestamp::Timestamp;
+    use iso8601_timestamp::{Duration, Timestamp};
     use revolt_database::{Account, EmailVerification};
     use crate::{
         rocket,
@@ -202,6 +225,146 @@ mod tests {
                     .any(|to| to.address.eq_ignore_ascii_case(mailbox))
             })
             .collect()
+    }
+
+    /// Store an account that waits for its verification under `token`, and
+    /// return the copy read back
+    async fn waiting_account(harness: &TestHarness, mailbox: &str, token: &str) -> Account {
+        let mut account = Account::new(&harness.db, mailbox.into(), "password".into(), false)
+            .await
+            .unwrap();
+        account.verification = EmailVerification::Pending {
+            token: token.into(),
+            expiry: Timestamp::now_utc()
+                .checked_add(Duration::minutes(10))
+                .unwrap(),
+        };
+        account.save(&harness.db).await.unwrap();
+
+        harness.db.fetch_account(&account.id).await.unwrap()
+    }
+
+    /// Fails if: a resend that read the account before it was verified puts
+    /// it back to pending, mails a verification link for it, or skips the
+    /// password reset a verified account gets here.
+    #[test]
+    fn an_account_verified_since_the_lookup_stays_verified() {
+        crate::util::test::rt().block_on(async {
+            let harness = TestHarness::new().await;
+            let mailbox = format!("{}@smtp.test", TestHarness::rand_string());
+            let token = TestHarness::rand_string();
+            let stale = waiting_account(&harness, &mailbox, &token).await;
+
+            assert!(harness
+                .db
+                .confirm_email_verification(&stale.id, &token)
+                .await
+                .unwrap());
+            assert!(
+                matches!(stale.verification, EmailVerification::Pending { .. }),
+                "the control: a stale copy"
+            );
+
+            let id = stale.id.clone();
+            super::mail_link(&harness.db, stale, &mailbox)
+                .await
+                .expect("the answer must not tell the two states apart");
+
+            let stored = harness.db.fetch_account(&id).await.unwrap();
+            assert_eq!(stored.verification, EmailVerification::Verified);
+
+            // One mail, and it is the reset. A verification mail would have
+            // been sent before it.
+            let mut mail = mail_to(&mailbox).await;
+            for _ in 0..100 {
+                if !mail.is_empty() {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                mail = mail_to(&mailbox).await;
+            }
+            let subjects: Vec<&str> = mail.iter().map(|mail| mail.subject.as_str()).collect();
+            assert_eq!(subjects, ["reset_existing"]);
+
+            let (_, code) = harness.assert_email(&mailbox).await;
+            assert_eq!(
+                stored.password_reset.map(|reset| reset.token),
+                Some(code),
+                "the mailed token is the stored one"
+            );
+        })
+    }
+
+    /// Fails if: a resend that read the account before it began a move to
+    /// another address overwrites the move or starts a reset, or one for an
+    /// account that is gone stores a row or answers with an error.
+    #[test]
+    fn a_moving_or_missing_account_is_left_alone() {
+        crate::util::test::rt().block_on(async {
+            let harness = TestHarness::new().await;
+            let mailbox = format!("{}@smtp.test", TestHarness::rand_string());
+            let token = TestHarness::rand_string();
+            let stale = waiting_account(&harness, &mailbox, &token).await;
+
+            let mut gone = stale.clone();
+            gone.id = "01ACCOUNTRESENDGONE0000000".to_string();
+            gone.email = format!("{}@smtp.test", TestHarness::rand_string());
+            gone.email_normalised = gone.email.clone();
+            let address = gone.email.clone();
+            super::mail_link(&harness.db, gone, &address)
+                .await
+                .expect("an account that is gone answers like an unknown address");
+            assert!(harness
+                .db
+                .fetch_account("01ACCOUNTRESENDGONE0000000")
+                .await
+                .is_err());
+
+            harness
+                .db
+                .set_email_verification(
+                    &stale.id,
+                    &EmailVerification::Moving {
+                        new_email: format!("{}@smtp.test", TestHarness::rand_string()),
+                        token: TestHarness::rand_string(),
+                        expiry: Timestamp::now_utc(),
+                    },
+                )
+                .await
+                .unwrap();
+            let before = harness.db.fetch_account(&stale.id).await.unwrap();
+
+            super::mail_link(&harness.db, stale, &mailbox)
+                .await
+                .unwrap();
+            assert_eq!(
+                harness.db.fetch_account(&before.id).await.unwrap(),
+                before,
+                "nothing may be written"
+            );
+        })
+    }
+
+    /// Fails if: a mail that cannot be sent, or a write that fails, gives an
+    /// answer an unknown address does not get.
+    #[test]
+    fn a_failure_after_the_lookup_is_not_answered() {
+        let source = include_str!("resend_verification.rs");
+        let (_, route) = source
+            .split_once("pub async fn resend_verification(")
+            .expect("the route");
+        let (route, _) = route.split_once("\n\u{7d}\n").expect("the end of the route");
+        let code = without_whitespace(&without_comments(route));
+
+        let (_, after) = code
+            .split_once("Account::fetch_by_email(db,&data.email)")
+            .expect("the lookup");
+        assert!(after.contains(
+            "ifletErr(error)=mail_link(db,account,&data.email).await{\
+             revolt_config::capture_error(&error);}"
+        ));
+        assert!(!after.contains('?'), "{after}");
+        assert!(!after.contains("return"), "{after}");
     }
 
     /// Fails if: typing the stand-in address of an account with no email

@@ -512,6 +512,15 @@ async fn typing_event_checked(
     Some(event)
 }
 
+/// The topic every privileged connection is subscribed to
+const GLOBAL_TOPIC: &str = "global";
+
+/// Whether `event` is passed on to clients when it arrives on
+/// `GLOBAL_TOPIC`: new reports, and nothing else
+fn global_topic_forwards(event: &EventV1) -> bool {
+    matches!(event, EventV1::ReportCreate(_))
+}
+
 /// The `Error` frame a refused token is answered with before the socket
 /// closes, or `None` to close without one.
 ///
@@ -1296,33 +1305,54 @@ async fn listener(
                     Err(_) => break 'out
                 };
 
+                let is_global = message.channel == GLOBAL_TOPIC;
+                let length = message.value.as_bytes().map_or(0, |bytes| bytes.len());
+
+                // A decoder's error text can quote the message, so it is
+                // dropped here and not reported
                 let event = match *REDIS_PAYLOAD_TYPE {
                     PayloadType::Json => message
                         .value
                         .as_str()
-                        .and_then(|s| report_internal_error!(serde_json::from_str::<EventV1>(s.as_ref())).ok()),
+                        .and_then(|s| serde_json::from_str::<EventV1>(s.as_ref()).ok()),
                     PayloadType::Msgpack => message
                         .value
                         .as_bytes()
-                        .and_then(|b| report_internal_error!(rmp_serde::from_slice::<EventV1>(b)).ok()),
+                        .and_then(|b| rmp_serde::from_slice::<EventV1>(b).ok()),
                     PayloadType::Bincode => message
                         .value
                         .as_bytes()
-                        .and_then(|b| report_internal_error!(bincode::deserialize::<EventV1>(b)).ok()),
+                        .and_then(|b| bincode::deserialize::<EventV1>(b).ok()),
                 };
 
                 let Some(mut event) = event else {
                     let err = format!(
-                        "Failed to deserialise event for {}: `{:?}`",
-                        message.channel,
-                        message
-                            .value
+                        "Failed to deserialise event for {}: {length} bytes",
+                        message.channel
                     );
 
                     error!("{}", err);
+
+                    // Shared by every privileged connection: one message
+                    // that cannot be read must not close them all
+                    if is_global {
+                        sentry::capture_message(
+                            "Failed to deserialise event for the global topic",
+                            Level::Error,
+                        );
+                        continue;
+                    }
+
                     sentry::capture_message(&err, Level::Error);
                     break 'out;
                 };
+
+                // Ahead of the rewrite below, which would turn an event that
+                // is not passed on into a `Logout`
+                if is_global && !global_topic_forwards(&event) {
+                    warn!("Skipped an event that is not passed on from {}", message.channel);
+                    continue;
+                }
 
                 if let EventV1::DeleteSession { session_id, .. } = &event {
                     if &state.session_id == session_id {
@@ -4191,6 +4221,369 @@ mod tests {
         ] {
             let source = listener_sketch("", "", lookup, "", "");
             match post_subscribe_lookup_in_place(&source) {
+                Err(why) => assert!(why.contains(reason), "{case}: refused for: {why}"),
+                Ok(()) => panic!("{case}: accepted"),
+            }
+        }
+    }
+
+    /// Fails if: anything but a new report is passed on from the global
+    /// topic, or a new report is not
+    #[test]
+    fn global_topic_forwards_table() {
+        let report = || {
+            EventV1::ReportCreate(v0::Report {
+                id: "01REPORT0000000000000000RP".to_string(),
+                author_id: SELF_ID.to_string(),
+                content: v0::ReportedContent::User {
+                    id: FRIEND_ID.to_string(),
+                    report_reason: v0::UserReportReason::NoneSpecified,
+                    message_id: None,
+                },
+                additional_context: String::new(),
+                status: v0::ReportStatus::Created {},
+                notes: String::new(),
+            })
+        };
+
+        for (event, forwarded) in [
+            (report(), true),
+            // Not opened to see what is inside
+            (EventV1::Bulk { v: vec![report()] }, false),
+            (
+                EventV1::Error {
+                    data: create_error!(InvalidSession),
+                },
+                false,
+            ),
+            (EventV1::Authenticated, false),
+            (EventV1::Logout, false),
+            (
+                EventV1::DeleteSession {
+                    user_id: SELF_ID.to_string(),
+                    session_id: "session".to_string(),
+                },
+                false,
+            ),
+            (
+                EventV1::DeleteAllSessions {
+                    user_id: SELF_ID.to_string(),
+                    exclude_session_id: None,
+                },
+                false,
+            ),
+            (
+                EventV1::MessageDelete {
+                    id: "message".to_string(),
+                    channel: TEXT_ID.to_string(),
+                },
+                false,
+            ),
+            (
+                EventV1::ChannelDelete {
+                    id: TEXT_ID.to_string(),
+                },
+                false,
+            ),
+            (
+                EventV1::UserPlatformWipe {
+                    user_id: FRIEND_ID.to_string(),
+                    flags: 0,
+                },
+                false,
+            ),
+        ] {
+            assert_eq!(global_topic_forwards(&event), forwarded, "{event:?}");
+        }
+    }
+
+    const FILTER: &str = "if is_global && !global_topic_forwards(&event) {";
+    const DECODE: &str = "let event = match *REDIS_PAYLOAD_TYPE {";
+    const DECODE_FAILURE: &str = "let Some(mut event) = event else {";
+
+    /// This file's code above the test module
+    fn code_above_the_tests() -> &'static str {
+        include_str!("websocket.rs")
+            .split("\n#[cfg(test)]\nmod tests {")
+            .next()
+            .expect("the code")
+    }
+
+    /// The block of `code` that starts with `start`, which must be there
+    /// exactly once
+    fn block_of<'a>(code: &'a str, start: &str) -> Result<&'a str, String> {
+        let found = code.matches(start).count();
+        if found != 1 {
+            return Err(format!("`{start}` is there {found} times"));
+        }
+
+        let from = code.find(start).ok_or("no block")?;
+        let end = block_end(&code[from..]).ok_or("the block never closes")?;
+        Ok(&code[from..from + end])
+    }
+
+    /// Whether the listener in `source` skips what `global_topic_forwards`
+    /// refuses, naming only the topic, before it rewrites, handles or sends
+    /// the event
+    fn global_topic_filter_in_place(source: &str) -> Result<(), String> {
+        let listener = listener_code(source).ok_or("no listener")?;
+
+        if !listener.contains("let is_global = message.channel == GLOBAL_TOPIC;") {
+            return Err("the topic is not compared".to_string());
+        }
+
+        let filter = block_of(&listener, FILTER)?;
+        if filter.matches("continue;").count() != 1 || filter.contains("break") {
+            return Err("the filter does not skip the event".to_string());
+        }
+        if filter.matches("warn!(").count() != 1 || !filter.contains("message.channel") {
+            return Err("the filter does not name the topic".to_string());
+        }
+        let body = &filter[FILTER.len()..];
+        for shown in [".value", ":?", "{event", "event)", "event,"] {
+            if body.contains(shown) {
+                return Err(format!("the filter shows the event: `{shown}`"));
+            }
+        }
+
+        let after = listener.find(FILTER).ok_or("no filter")? + filter.len();
+        for step in [
+            "EventV1::DeleteSession {",
+            "EventV1::DeleteAllSessions {",
+            "event = EventV1::Logout;",
+            "handle_incoming_event_v1(",
+            "config.encode(&event)",
+        ] {
+            let at = listener
+                .find(step)
+                .ok_or_else(|| format!("the listener has no `{step}`"))?;
+            if at < after {
+                return Err(format!("`{step}` comes before the filter"));
+            }
+        }
+
+        Ok(())
+    }
+
+    /// Whether the listener in `source` keeps a message it cannot decode out
+    /// of its logs and reports, stays on after one on the global topic, and
+    /// leaves after one on any other
+    fn decode_failure_in_place(source: &str) -> Result<(), String> {
+        const LENGTH: &str =
+            "let length = message.value.as_bytes().map_or(0, |bytes| bytes.len());";
+        const ON_GLOBAL: &str = "if is_global {";
+
+        let listener = listener_code(source).ok_or("no listener")?;
+
+        // A macro in here could only log or report the decoder's error
+        let decode = block_of(&listener, DECODE)?;
+        for format in ["Json", "Msgpack", "Bincode"] {
+            if !decode.contains(&format!("PayloadType::{format} =>")) {
+                return Err(format!("`{format}` is not decoded"));
+            }
+        }
+        if decode.contains("!(") || decode.contains("_err(") {
+            return Err("the decoder's error is used".to_string());
+        }
+
+        // Beside decoding it, the message is only ever measured
+        if listener.matches(LENGTH).count() != 1
+            || listener.matches(".value").count() != decode.matches(".value").count() + 1
+        {
+            return Err("the message is used beyond its length".to_string());
+        }
+
+        let failure = block_of(&listener, DECODE_FAILURE)?;
+        if failure.contains("value") || failure.contains(":?") {
+            return Err("the failure shows the message".to_string());
+        }
+        if failure.matches("error!(").count() != 1
+            || !failure.contains("message.channel")
+            || !failure.contains("{length} bytes")
+        {
+            return Err("the failure does not name the topic and the length".to_string());
+        }
+
+        let on_global = block_of(failure, ON_GLOBAL)?;
+        if on_global.matches("continue;").count() != 1 || on_global.contains("break") {
+            return Err("a failure on the global topic does not stay".to_string());
+        }
+        let body = &on_global[ON_GLOBAL.len()..];
+        if body.matches("sentry::capture_message(").count() != 1
+            || ["{", "format!", "err", "message."]
+                .iter()
+                .any(|part| body.contains(part))
+        {
+            return Err("the report for the global topic is not fixed".to_string());
+        }
+
+        let elsewhere = failure.replace(on_global, "");
+        if elsewhere.matches("break 'out;").count() != 1 || elsewhere.contains("continue") {
+            return Err("a failure on another topic does not leave".to_string());
+        }
+
+        Ok(())
+    }
+
+    /// Fails if: an event on the global topic is rewritten, handled or sent
+    /// before `global_topic_forwards` has let it through
+    #[test]
+    fn listener_filters_the_global_topic_before_it_uses_the_event() {
+        assert_eq!(
+            global_topic_filter_in_place(include_str!("websocket.rs")),
+            Ok(())
+        );
+    }
+
+    /// Fails if: a message that cannot be decoded reaches a log or a report,
+    /// or one on the global topic ends the connection
+    #[test]
+    fn listener_never_shows_a_message_it_cannot_decode() {
+        assert_eq!(
+            decode_failure_in_place(include_str!("websocket.rs")),
+            Ok(())
+        );
+    }
+
+    /// The filter scan refuses a filter that is missing, late, or does
+    /// something other than skip. Without this a scan that accepts anything
+    /// would pass unnoticed.
+    #[test]
+    fn listener_scan_refuses_a_global_topic_filter_that_is_late_or_not_acted_on() {
+        const SEND: &str = "let result =\n";
+
+        let code = code_above_the_tests();
+        let filter = block_of(code, FILTER).expect("the filter");
+        let with = |from: &str, to: &str| rewritten(code, filter, &rewritten(filter, from, to));
+
+        let removed = rewritten(code, filter, "");
+        let before_the_send = rewritten(&removed, SEND, &format!("{filter}\n{SEND}"));
+        let after_the_send = rewritten(
+            &removed,
+            "if let EventV1::Logout = event {",
+            &format!("{filter}\nif let EventV1::Logout = event {{"),
+        );
+
+        // Control: the code as it is
+        assert_eq!(global_topic_filter_in_place(code), Ok(()));
+
+        for (case, source, reason) in [
+            ("removed", removed, "0 times"),
+            (
+                "after the rewrite",
+                before_the_send,
+                "`EventV1::DeleteSession {` comes before",
+            ),
+            (
+                "after the send",
+                after_the_send,
+                "`EventV1::DeleteSession {` comes before",
+            ),
+            (
+                "commented out",
+                rewritten(code, FILTER, &format!("// {FILTER}\n{{")),
+                "0 times",
+            ),
+            (
+                "another topic",
+                rewritten(code, "message.channel == GLOBAL_TOPIC", "false"),
+                "not compared",
+            ),
+            ("not skipped", with("continue;", ""), "does not skip"),
+            ("leaves", with("continue;", "break 'out;"), "does not skip"),
+            ("silent", with("warn!(", "drop("), "does not name"),
+            (
+                "shows the event",
+                with("from {}\"", "from {}: {event:?}\""),
+                "shows the event",
+            ),
+        ] {
+            match global_topic_filter_in_place(&source) {
+                Err(why) => assert!(why.contains(reason), "{case}: refused for: {why}"),
+                Ok(()) => panic!("{case}: accepted"),
+            }
+        }
+    }
+
+    /// The same for the decode scan: each thing it reads, turned round, is
+    /// refused, and for that reason
+    #[test]
+    fn listener_scan_refuses_a_decode_failure_that_shows_the_message() {
+        let code = code_above_the_tests();
+        let failure = block_of(code, DECODE_FAILURE).expect("the failure block");
+        let with = |from: &str, to: &str| rewritten(code, failure, &rewritten(failure, from, to));
+
+        // Control: the code as it is
+        assert_eq!(decode_failure_in_place(code), Ok(()));
+
+        let reported = |decoder: &str| {
+            rewritten(
+                code,
+                &format!("{decoder}.ok()"),
+                &format!("report_internal_error!({decoder}).ok()"),
+            )
+        };
+
+        for (case, source, reason) in [
+            (
+                "Json error reported",
+                reported("serde_json::from_str::<EventV1>(s.as_ref())"),
+                "error is used",
+            ),
+            (
+                "Msgpack error reported",
+                reported("rmp_serde::from_slice::<EventV1>(b)"),
+                "error is used",
+            ),
+            (
+                "Bincode error reported",
+                reported("bincode::deserialize::<EventV1>(b)"),
+                "error is used",
+            ),
+            (
+                "message printed",
+                with("error!(\"{}\", err);", "error!(\"{:?}\", message.value);"),
+                "beyond its length",
+            ),
+            (
+                "message printed under another name",
+                rewritten(
+                    code,
+                    DECODE,
+                    &format!("let raw = message.value.clone();\n{DECODE}"),
+                ),
+                "beyond its length",
+            ),
+            (
+                "whole message printed",
+                with("error!(\"{}\", err);", "error!(\"{message:?}\");"),
+                "shows the message",
+            ),
+            (
+                "no length",
+                with("{length} bytes", "no length"),
+                "topic and the length",
+            ),
+            (
+                "leaves on the global topic",
+                with("continue;", "break 'out;"),
+                "does not stay",
+            ),
+            (
+                "global report not fixed",
+                with(
+                    "\"Failed to deserialise event for the global topic\"",
+                    "&err",
+                ),
+                "is not fixed",
+            ),
+            (
+                "stays on another topic",
+                with("break 'out;", "continue;"),
+                "does not leave",
+            ),
+        ] {
+            match decode_failure_in_place(&source) {
                 Err(why) => assert!(why.contains(reason), "{case}: refused for: {why}"),
                 Ok(()) => panic!("{case}: accepted"),
             }

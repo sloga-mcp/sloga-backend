@@ -5,7 +5,9 @@ use rocket::serde::json::Json;
 use rocket::State;
 use rocket_empty::EmptyResponse;
 use revolt_database::util::password::{hash_password, assert_safe};
-use revolt_database::{tv_cascade, tv_on_password_changed, tv_on_sign_out_everywhere, Database};
+use revolt_database::{
+    tv_cascade, tv_on_password_changed, tv_on_sign_out_everywhere, Database, EmailVerification,
+};
 use revolt_models::v0;
 use revolt_result::{create_error, Result};
 
@@ -15,7 +17,8 @@ use revolt_result::{create_error, Result};
 ///
 /// Every completed reset removes the account's passkeys and its MFA
 /// tickets, and withdraws a lost-passkey link mailed before it. Its
-/// sessions are removed only when `remove_sessions` is set.
+/// sessions are removed when `remove_sessions` is set, and always when the
+/// account's email was not verified before the reset.
 #[openapi(tag = "Account")]
 #[patch("/reset_password", data = "<data>")]
 pub async fn password_reset(
@@ -77,6 +80,17 @@ pub async fn password_reset(
     // nothing here proves that address.
     let email_verified = db.verify_account_email_if_pending(&account.id).await;
 
+    // Nobody had proven the address of an account that was still unverified,
+    // so a reset that verifies it signs out everywhere, whatever the request
+    // says. The write above tells whether it did. The copy read at the start
+    // counts as well: that write may have failed, or a verification link may
+    // have been used since the copy was read, and a session made in between
+    // must not stay either. An account verified before the reset began is
+    // neither, and a move to a new address is not a first verification.
+    let remove_sessions = data.remove_sessions
+        || matches!(email_verified, Ok(true))
+        || matches!(account.verification, EmailVerification::Pending { .. });
+
     // A lost-passkey link mailed before the reset stops working: it would
     // register a new passkey on the account after this one took them away
     let recover_tokens_removed =
@@ -96,7 +110,7 @@ pub async fn password_reset(
     let tickets_removed = db.delete_mfa_tickets_for_account(&account.id).await;
 
     // Delete all sessions if required
-    let sessions_removed = if data.remove_sessions {
+    let sessions_removed = if remove_sessions {
         account.delete_all_sessions(db, None).await
     } else {
         Ok(())
@@ -110,7 +124,7 @@ pub async fn password_reset(
     let lockout_cleared = db.set_lockout(&account.id, None).await;
 
     // Signs out the TVs too, or only leaves a notice on the home servers
-    if data.remove_sessions {
+    if remove_sessions {
         tv_cascade("a password reset", tv_on_sign_out_everywhere(db, &account.id))
             .await
             .ok();
@@ -457,9 +471,10 @@ mod tests {
     /// pinned on the source instead.
     ///
     /// What it pins, in this order: the purge stamp, the commit, the email
-    /// verification, the recovery link, the passkeys, the MFA tickets, the
-    /// sessions (only with `remove_sessions`), the lockout clear, then the
-    /// first error. The passkeys go before the tickets and the sessions so
+    /// verification, whether the sessions go, the recovery link, the
+    /// passkeys, the MFA tickets, the sessions (only with `remove_sessions`
+    /// or on a first verification), the lockout clear, then the first
+    /// error. The passkeys go before the tickets and the sessions so
     /// that a passkey sign-in, or a ticket minted with a passkey, racing
     /// the reset finds no passkey once those two purges have run.
     ///
@@ -469,7 +484,10 @@ mod tests {
     /// longer answers `InvalidToken`; the account is saved whole again; the
     /// email verification or the recovery link is dropped, or moves before
     /// the commit; the passkey purge moves after the ticket or the session
-    /// purge, or under `remove_sessions`; a step after the commit returns
+    /// purge, or under `remove_sessions`; a first verification is told by
+    /// the write alone or by the copy alone, or the request's own
+    /// `remove_sessions` is read past that point (the sessions and the TVs
+    /// both follow the combined value); a step after the commit returns
     /// early (`?`) before the ones after it are tried; the lockout clear
     /// moves ahead of a purge; an error is returned before the lockout
     /// clear was tried; or a step is left out of the answer.
@@ -495,13 +513,16 @@ mod tests {
             {returnErr(create_error!(InvalidToken));}";
         const VERIFIED: &str =
             "letemail_verified=db.verify_account_email_if_pending(&account.id).await;";
+        const REMOVE: &str = "letremove_sessions=data.remove_sessions\
+            ||matches!(email_verified,Ok(true))\
+            ||matches!(account.verification,EmailVerification::Pending{..});";
         const RECOVER: &str = "letrecover_tokens_removed=\
             crate::util::passkey_signup::revoke_recover_tokens(&account.id).await;";
         const PASSKEYS: &str =
             "letpasskeys_removed=db.delete_passkeys_for_user(&account.id).await;";
         const TICKETS: &str =
             "lettickets_removed=db.delete_mfa_tickets_for_account(&account.id).await;";
-        const SESSIONS: &str = "letsessions_removed=ifdata.remove_sessions{\
+        const SESSIONS: &str = "letsessions_removed=ifremove_sessions{\
             account.delete_all_sessions(db,None).await}else{Ok(())};";
         const LOCKOUT: &str = "letlockout_cleared=db.set_lockout(&account.id,None).await;";
         const ANSWER: &str = "email_verified.and(recover_tokens_removed).and(passkeys_removed)\
@@ -514,7 +535,8 @@ mod tests {
 
         assert!(at(STAMP) < at(SAVE));
         assert!(at(SAVE) < at(VERIFIED));
-        assert!(at(VERIFIED) < at(RECOVER));
+        assert!(at(VERIFIED) < at(REMOVE));
+        assert!(at(REMOVE) < at(RECOVER));
         assert!(at(RECOVER) < at(PASSKEYS));
         assert!(at(PASSKEYS) < at(TICKETS));
         assert!(at(TICKETS) < at(SESSIONS));
@@ -532,6 +554,11 @@ mod tests {
         assert_eq!(code.matches("verify_account_email_if_pending(").count(), 1);
         assert!(!code.contains(".save("), "the account is saved whole");
         assert!(!code.contains("save_account("), "the account is saved whole");
+
+        // One value decides for the sessions and for the TVs
+        assert_eq!(code.matches("data.remove_sessions").count(), 1);
+        assert_eq!(code.matches("letremove_sessions=").count(), 1);
+        assert_eq!(code.matches("ifremove_sessions{").count(), 2);
 
         assert_eq!(code.matches("mark_passkeys_purged(").count(), 1);
         assert_eq!(code.matches("revoke_recover_tokens(").count(), 1);
@@ -935,6 +962,67 @@ mod tests {
                     assert_eq!(stored_token, link_token);
                 }
                 other => panic!("the pending move was touched: {:?}", other),
+            }
+        })
+    }
+
+    /// Fails if: a reset that is also the account's first verification
+    /// keeps a session because `remove_sessions` is not set; or such a
+    /// reset removes a session of an account that was verified before, or
+    /// of one that is moving to a new address.
+    #[test]
+    fn a_reset_that_verifies_the_account_removes_its_sessions() {
+        crate::util::test::rt().block_on(async {
+            let harness = TestHarness::new().await;
+            let expiry = Timestamp::now_utc() + Duration::seconds(100);
+
+            for (row, verification, kept) in [
+                (
+                    "pending",
+                    EmailVerification::Pending {
+                        token: TestHarness::rand_string(),
+                        expiry,
+                    },
+                    false,
+                ),
+                ("verified", EmailVerification::Verified, true),
+                (
+                    "moving",
+                    EmailVerification::Moving {
+                        new_email: format!("{}@stoat.chat", TestHarness::rand_string()),
+                        token: TestHarness::rand_string(),
+                        expiry,
+                    },
+                    true,
+                ),
+            ] {
+                let (mut account, session, _) = harness.new_user().await;
+                let token = TestHarness::rand_string();
+                account.verification = verification;
+                account.password_reset = Some(PasswordReset {
+                    token: token.clone(),
+                    expiry,
+                });
+                account.save(&harness.db).await.unwrap();
+                assert!(
+                    harness.db.fetch_session(&session.id).await.is_ok(),
+                    "{}: the control: the session is stored",
+                    row
+                );
+
+                assert_eq!(
+                    reset(&harness, &token, false).await,
+                    Status::NoContent,
+                    "{}",
+                    row
+                );
+
+                assert_eq!(
+                    harness.db.fetch_session(&session.id).await.is_ok(),
+                    kept,
+                    "{}: whether the session is kept",
+                    row
+                );
             }
         })
     }

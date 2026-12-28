@@ -245,8 +245,35 @@ pub trait AbstractAccounts: Sync + Send {
     /// Mark the email verified, if a verification is pending
     ///
     /// For a caller that has proof the person reads the address (a reset
-    /// link, an OAuth sign-in). A move in progress is left alone.
+    /// link). A move in progress is left alone.
     async fn verify_account_email_if_pending(&self, id: &str) -> Result<bool>;
+
+    /// Replace a pending email verification with a new one
+    ///
+    /// Writes `verification` only, and only while the stored one is still
+    /// `Pending`: an account verified since the caller read it stays
+    /// verified, and a move in progress keeps its token. Older links stop
+    /// working. The caller sends the new link only if the write applied.
+    async fn renew_pending_verification(
+        &self,
+        id: &str,
+        verification: &EmailVerification,
+    ) -> Result<bool>;
+
+    /// Start the sign-up of an unverified account over, with no usable
+    /// password
+    ///
+    /// Stores `random_hash`, sets `password_absent`, replaces the
+    /// verification and clears the password reset in one write. Applies
+    /// only while the verification is `Pending`, neither a Google nor an
+    /// Apple id is linked and TOTP is not enabled. The lockout, a pending
+    /// TOTP setup and the recovery codes are left as they are.
+    async fn reset_pending_signup(
+        &self,
+        id: &str,
+        random_hash: &str,
+        verification: &EmailVerification,
+    ) -> Result<bool>;
 
     /// Spend a pending email verification token
     ///
@@ -326,6 +353,39 @@ pub trait AbstractAccounts: Sync + Send {
     ///
     /// As `link_account_google`.
     async fn link_account_apple(&self, id: &str, apple_id: &str) -> Result<Account>;
+
+    /// Give an unverified account to the person Google verified its address
+    /// for
+    ///
+    /// Stores the Google id and `Verified`, puts `random_hash` in place of
+    /// the password, sets `password_absent` and clears the password reset in
+    /// one write. Applies only while the verification is `Pending`, TOTP is
+    /// not enabled, no Apple id is linked and the stored Google id is none
+    /// or this one. The lockout, a pending TOTP setup and the recovery codes
+    /// are left as they are.
+    ///
+    /// Returns the account as stored after the write. `UnknownUser` if it
+    /// did not apply, whichever condition failed, and nothing changed; a
+    /// missing account and a deleted one are `UnknownUser` too, as for
+    /// `link_account_google`.
+    async fn claim_pending_account_google(
+        &self,
+        id: &str,
+        google_id: &str,
+        random_hash: &str,
+    ) -> Result<Account>;
+
+    /// Give an unverified account to the person Apple verified its address
+    /// for
+    ///
+    /// As `claim_pending_account_google`, with the two ids the other way
+    /// round.
+    async fn claim_pending_account_apple(
+        &self,
+        id: &str,
+        apple_id: &str,
+        random_hash: &str,
+    ) -> Result<Account>;
 }
 
 #[cfg(test)]
@@ -3287,6 +3347,14 @@ mod tests {
                 .unwrap());
             assert!(!db.verify_account_email_if_pending(id).await.unwrap());
             assert!(!db
+                .renew_pending_verification(id, &verification_pending("new-token"))
+                .await
+                .unwrap());
+            assert!(!db
+                .reset_pending_signup(id, "hash-new", &verification_pending("new-token"))
+                .await
+                .unwrap());
+            assert!(!db
                 .confirm_email_verification(id, "verify-token")
                 .await
                 .unwrap());
@@ -3306,10 +3374,14 @@ mod tests {
             assert!(!db.set_account_disabled(id, true).await.unwrap());
             assert!(!db.set_account_disabled(id, false).await.unwrap());
 
-            // The two that return the account fail as `fetch_account` does
+            // Those that return the account fail as `fetch_account` does
             for result in [
                 db.link_account_google(id, "google-sub-missing").await,
                 db.link_account_apple(id, "apple-sub-missing").await,
+                db.claim_pending_account_google(id, "google-sub-missing", "hash-new")
+                    .await,
+                db.claim_pending_account_apple(id, "apple-sub-missing", "hash-new")
+                    .await,
             ] {
                 let error = result.expect_err("a missing account must fail");
                 assert!(
@@ -3630,6 +3702,620 @@ mod tests {
 
                 assert_eq!(db.fetch_account(id).await.unwrap(), other);
                 assert_eq!(db.fetch_account(&named.id).await.unwrap(), named);
+            }
+        });
+    }
+
+    /// One account as it is stored: the model, and on MongoDB the raw
+    /// document as well, which also shows a key the model does not read
+    #[derive(Debug, PartialEq)]
+    struct Stored {
+        account: Account,
+        #[cfg(feature = "mongodb")]
+        raw: Option<bson::Document>,
+    }
+
+    async fn stored(db: &crate::Database, id: &str) -> Stored {
+        Stored {
+            account: db.fetch_account(id).await.unwrap(),
+            #[cfg(feature = "mongodb")]
+            raw: match db {
+                crate::Database::Reference(_) => None,
+                crate::Database::MongoDb(mongo) => Some(raw_account(mongo, id).await),
+            },
+        }
+    }
+
+    /// `before` once it reads as `account`, with only `keys` of the raw
+    /// document replaced
+    fn changed(before: &Stored, account: Account, keys: &[&str]) -> Stored {
+        #[cfg(feature = "mongodb")]
+        let raw = before.raw.clone().map(|mut raw| {
+            let document = bson::to_document(&account).expect("a document");
+            for key in keys {
+                let value = document.get(*key).expect("a stored key").clone();
+                raw.insert(*key, value);
+            }
+            raw
+        });
+
+        Stored {
+            account,
+            #[cfg(feature = "mongodb")]
+            raw,
+        }
+    }
+
+    /// An account that waits for its first verification, with something in
+    /// every field a write could clear by mistake
+    fn unverified_account(id: &str) -> Account {
+        let mut acct = Account {
+            verification: verification_pending(&format!("old-{id}")),
+            password_reset: reset(&format!("reset-{id}"), far_future()),
+            deletion: waiting(&format!("delete-{id}"), far_future()),
+            lockout: Some(Lockout {
+                attempts: 4,
+                expiry: Some(far_future()),
+            }),
+            ..account(id)
+        };
+        acct.mfa.totp_token = totp_pending("secret-pending");
+        acct.mfa.recovery_codes = vec!["aaaa".to_string()];
+        acct
+    }
+
+    /// Store an account with its lockout and deletion, which `save_account`
+    /// leaves out
+    async fn store(db: &crate::Database, acct: &Account) -> Stored {
+        db.save_account(acct).await.unwrap();
+        db.set_lockout(&acct.id, acct.lockout.clone())
+            .await
+            .unwrap();
+        db.set_account_deletion(&acct.id, acct.deletion.clone())
+            .await
+            .unwrap();
+
+        let stored = stored(db, &acct.id).await;
+        assert_eq!(&stored.account, acct, "the control: stored as given");
+        stored
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Provider {
+        Google,
+        Apple,
+    }
+
+    impl Provider {
+        const BOTH: [Provider; 2] = [Provider::Google, Provider::Apple];
+
+        fn other(self) -> Provider {
+            match self {
+                Provider::Google => Provider::Apple,
+                Provider::Apple => Provider::Google,
+            }
+        }
+
+        /// The key the id is stored under
+        fn key(self) -> &'static str {
+            match self {
+                Provider::Google => "google_id",
+                Provider::Apple => "apple_id",
+            }
+        }
+
+        fn link(self, mut acct: Account, provider_id: &str) -> Account {
+            match self {
+                Provider::Google => acct.google_id = Some(provider_id.to_string()),
+                Provider::Apple => acct.apple_id = Some(provider_id.to_string()),
+            }
+            acct
+        }
+
+        async fn claim(
+            self,
+            db: &crate::Database,
+            id: &str,
+            provider_id: &str,
+        ) -> revolt_result::Result<Account> {
+            match self {
+                Provider::Google => {
+                    db.claim_pending_account_google(id, provider_id, "hash-random")
+                        .await
+                }
+                Provider::Apple => {
+                    db.claim_pending_account_apple(id, provider_id, "hash-random")
+                        .await
+                }
+            }
+        }
+
+        /// The account a claim leaves
+        fn claimed(self, acct: Account, provider_id: &str) -> Account {
+            self.link(
+                Account {
+                    verification: EmailVerification::Verified,
+                    password: "hash-random".to_string(),
+                    password_absent: true,
+                    password_reset: None,
+                    ..acct
+                },
+                provider_id,
+            )
+        }
+
+        /// The keys a claim writes
+        fn claimed_keys(self) -> [&'static str; 5] {
+            [
+                "verification",
+                "password",
+                "password_absent",
+                "password_reset",
+                self.key(),
+            ]
+        }
+    }
+
+    fn assert_unknown_user(result: revolt_result::Result<Account>, why: &str) {
+        let error = result.expect_err(why);
+        assert!(
+            matches!(error.error_type, ErrorType::UnknownUser),
+            "{why}: expected UnknownUser, got {:?}",
+            error.error_type
+        );
+    }
+
+    /// Fails if: a pending verification is not replaced, the link it
+    /// replaces still works, or the write changes any other field or
+    /// another account.
+    #[tokio::test]
+    async fn pending_verification_is_renewed_alone() {
+        database_test!(|db| async move {
+            // Stored first, so a write that does not name its account would
+            // land here
+            let other = store(&db, &unverified_account("01ACCOUNTRENEWOTHER0000000")).await;
+
+            // Only the status decides: a linked account with TOTP on is
+            // renewed as well
+            let plain = unverified_account("01ACCOUNTRENEWPLAIN0000000");
+            let mut linked = Provider::Google.link(
+                unverified_account("01ACCOUNTRENEWLINKED000000"),
+                "google-sub-renew",
+            );
+            linked.mfa.totp_token = totp_enabled("secret-on");
+
+            for acct in [plain, linked] {
+                let id = &acct.id;
+                let before = store(&db, &acct).await;
+
+                let token = format!("new-{id}");
+                let renewed = verification_pending(&token);
+                assert!(
+                    db.renew_pending_verification(id, &renewed).await.unwrap(),
+                    "{id}"
+                );
+
+                let expected = Account {
+                    verification: renewed,
+                    ..acct.clone()
+                };
+                assert_eq!(
+                    stored(&db, id).await,
+                    changed(&before, expected, &["verification"]),
+                    "{id}: only the verification changes"
+                );
+
+                assert_invalid_token(
+                    db.fetch_account_with_email_verification(&format!("old-{id}"))
+                        .await,
+                    "a replaced link must be refused",
+                );
+                assert_eq!(
+                    &db.fetch_account_with_email_verification(&token)
+                        .await
+                        .unwrap()
+                        .id,
+                    id
+                );
+            }
+
+            assert_eq!(stored(&db, &other.account.id).await, other);
+        });
+    }
+
+    /// Fails if: a request that read the account while it was pending puts
+    /// an account verified since then back to pending, or replaces the token
+    /// of a move in progress.
+    #[tokio::test]
+    async fn verification_is_renewed_only_while_pending() {
+        database_test!(|db| async move {
+            let other = store(&db, &unverified_account("01ACCOUNTRENEWREFOTHER0000")).await;
+
+            let verified = Account {
+                verification: EmailVerification::Verified,
+                ..unverified_account("01ACCOUNTRENEWREFVERIFIED0")
+            };
+            let moving = Account {
+                verification: verification_moving("move-token", "next@example.test"),
+                ..unverified_account("01ACCOUNTRENEWREFMOVING000")
+            };
+
+            for acct in [verified, moving] {
+                let id = &acct.id;
+                let before = store(&db, &acct).await;
+
+                assert!(
+                    !db.renew_pending_verification(id, &verification_pending("new-token"))
+                        .await
+                        .unwrap(),
+                    "{id}"
+                );
+                assert_eq!(
+                    stored(&db, id).await,
+                    before,
+                    "{id}: a refusal changes nothing"
+                );
+            }
+
+            assert_eq!(stored(&db, &other.account.id).await, other);
+        });
+    }
+
+    /// Fails if: starting a sign-up over leaves the old password, the old
+    /// link or the password reset in place, does not mark the account as
+    /// having no password, or changes any other field or another account.
+    #[tokio::test]
+    async fn pending_signup_is_reset_with_no_usable_password() {
+        database_test!(|db| async move {
+            // Stored first, so a write that does not name its account would
+            // land here
+            let other = store(&db, &unverified_account("01ACCOUNTSIGNUPOTHER000000")).await;
+
+            let acct = unverified_account("01ACCOUNTSIGNUPRESET000000");
+            let id = &acct.id;
+            let before = store(&db, &acct).await;
+
+            let renewed = verification_pending("new-token");
+            assert!(db
+                .reset_pending_signup(id, "hash-random", &renewed)
+                .await
+                .unwrap());
+
+            let expected = Account {
+                password: "hash-random".to_string(),
+                password_absent: true,
+                verification: renewed,
+                password_reset: None,
+                ..acct.clone()
+            };
+            assert_eq!(
+                stored(&db, id).await,
+                changed(
+                    &before,
+                    expected,
+                    &[
+                        "password",
+                        "password_absent",
+                        "verification",
+                        "password_reset"
+                    ],
+                ),
+                "the password, its flag, the verification and the reset change, and nothing else"
+            );
+
+            assert_invalid_token(
+                db.fetch_account_with_email_verification(&format!("old-{id}"))
+                    .await,
+                "a replaced link must be refused",
+            );
+            assert_invalid_token(
+                db.fetch_account_with_password_reset(&format!("reset-{id}"))
+                    .await,
+                "a cleared reset must be refused",
+            );
+            assert_eq!(
+                &db.fetch_account_with_email_verification("new-token")
+                    .await
+                    .unwrap()
+                    .id,
+                id
+            );
+
+            assert_eq!(stored(&db, &other.account.id).await, other);
+        });
+    }
+
+    /// Fails if: a sign-up is started over on an account that is verified or
+    /// moving, that Google or Apple is linked to, or that has TOTP on; or a
+    /// refusal changes anything.
+    #[tokio::test]
+    async fn pending_signup_is_reset_only_with_nothing_attached() {
+        database_test!(|db| async move {
+            let other = store(&db, &unverified_account("01ACCOUNTSIGNUPREFOTHER000")).await;
+
+            let verified = Account {
+                verification: EmailVerification::Verified,
+                ..unverified_account("01ACCOUNTSIGNUPREFVERIFIED")
+            };
+            let moving = Account {
+                verification: verification_moving("move-token", "next@example.test"),
+                ..unverified_account("01ACCOUNTSIGNUPREFMOVING00")
+            };
+            let google = Provider::Google.link(
+                unverified_account("01ACCOUNTSIGNUPREFGOOGLE00"),
+                "google-sub-signup",
+            );
+            let apple = Provider::Apple.link(
+                unverified_account("01ACCOUNTSIGNUPREFAPPLE000"),
+                "apple-sub-signup",
+            );
+            let mut totp = unverified_account("01ACCOUNTSIGNUPREFTOTP0000");
+            totp.mfa.totp_token = totp_enabled("secret-on");
+
+            for acct in [verified, moving, google, apple, totp] {
+                let id = &acct.id;
+                let before = store(&db, &acct).await;
+
+                assert!(
+                    !db.reset_pending_signup(id, "hash-random", &verification_pending("new-token"))
+                        .await
+                        .unwrap(),
+                    "{id}"
+                );
+                assert_eq!(
+                    stored(&db, id).await,
+                    before,
+                    "{id}: a refusal changes nothing"
+                );
+            }
+
+            assert_eq!(stored(&db, &other.account.id).await, other);
+        });
+    }
+
+    /// Fails if: a claim leaves the old password, the open verification or
+    /// the password reset in place, does not mark the account as having no
+    /// password, does not store the provider id, refuses an account that
+    /// holds this same id already, returns anything but the stored row, or
+    /// changes any other field or another account.
+    #[tokio::test]
+    async fn pending_account_is_claimed_with_no_usable_password() {
+        database_test!(|db| async move {
+            // Stored first, so a write that does not name its account would
+            // land here
+            let other = store(&db, &unverified_account("01ACCOUNTCLAIMOTHER0000000")).await;
+
+            for provider in Provider::BOTH {
+                let fresh = unverified_account(&format!("01ACCOUNTCLAIMFRESH{provider:?}"));
+                let linked = provider.link(
+                    unverified_account(&format!("01ACCOUNTCLAIMLINKED{provider:?}")),
+                    &format!("sub-01ACCOUNTCLAIMLINKED{provider:?}"),
+                );
+
+                for acct in [fresh, linked] {
+                    let id = &acct.id;
+                    let provider_id = format!("sub-{id}");
+                    let before = store(&db, &acct).await;
+
+                    let returned = provider.claim(&db, id, &provider_id).await.unwrap();
+
+                    let expected = provider.claimed(acct.clone(), &provider_id);
+                    assert_eq!(returned, expected, "{id}");
+                    assert_eq!(
+                        stored(&db, id).await,
+                        changed(&before, expected, &provider.claimed_keys()),
+                        "{id}: nothing else changes"
+                    );
+
+                    assert_invalid_token(
+                        db.fetch_account_with_email_verification(&format!("old-{id}"))
+                            .await,
+                        "the open link must be refused",
+                    );
+                    assert_invalid_token(
+                        db.fetch_account_with_password_reset(&format!("reset-{id}"))
+                            .await,
+                        "a cleared reset must be refused",
+                    );
+                }
+            }
+
+            assert_eq!(stored(&db, &other.account.id).await, other);
+        });
+    }
+
+    /// Fails if: a claim applies to an account that is verified or moving,
+    /// has TOTP on, holds another id of this provider or any id of the other
+    /// one, or was deleted; answers that with anything but `UnknownUser`; or
+    /// a refusal changes anything.
+    #[tokio::test]
+    async fn pending_account_is_claimed_only_with_nothing_else_attached() {
+        database_test!(|db| async move {
+            let other = store(&db, &unverified_account("01ACCOUNTCLAIMREFOTHER0000")).await;
+
+            for provider in Provider::BOTH {
+                let row =
+                    |state: &str| unverified_account(&format!("01CLAIMREF{state}{provider:?}"));
+
+                let verified = Account {
+                    verification: EmailVerification::Verified,
+                    ..row("VERIFIED")
+                };
+                let moving = Account {
+                    verification: verification_moving("move-token", "next@example.test"),
+                    ..row("MOVING")
+                };
+                let mut totp = row("TOTP");
+                totp.mfa.totp_token = totp_enabled("secret-on");
+                let another_id = provider.link(row("ANOTHERID"), "sub-another");
+                // The same id under the other provider's key is not this id
+                let other_provider = provider.other().link(row("OTHERPROVIDER"), "sub-claim");
+                let deleted = Account {
+                    deletion: Some(DeletionInfo::Deleted),
+                    ..row("DELETED")
+                };
+
+                for acct in [verified, moving, totp, another_id, other_provider, deleted] {
+                    let id = &acct.id;
+                    let before = store(&db, &acct).await;
+
+                    assert_unknown_user(provider.claim(&db, id, "sub-claim").await, id);
+                    assert_eq!(
+                        stored(&db, id).await,
+                        before,
+                        "{id}: a refusal changes nothing"
+                    );
+                }
+            }
+
+            assert_eq!(stored(&db, &other.account.id).await, other);
+        });
+    }
+
+    /// Fails if: a Google and an Apple claim racing for one account both
+    /// apply, or a claimed account can still be renewed, reset or claimed.
+    #[tokio::test]
+    async fn pending_account_is_claimed_once() {
+        database_test!(|db| async move {
+            let acct = unverified_account("01ACCOUNTCLAIMRACE00000000");
+            let id = &acct.id;
+            store(&db, &acct).await;
+
+            let (google, apple) = tokio::join!(
+                Provider::Google.claim(&db, id, "google-sub-race"),
+                Provider::Apple.claim(&db, id, "apple-sub-race"),
+            );
+            let (winner, provider_id, loser) = if google.is_ok() {
+                (Provider::Google, "google-sub-race", apple)
+            } else {
+                apple.expect("one of the two claims must apply");
+                (Provider::Apple, "apple-sub-race", google)
+            };
+            assert_unknown_user(loser, "only one claim may apply");
+
+            let claimed = stored(&db, id).await;
+            assert_eq!(claimed.account, winner.claimed(acct.clone(), provider_id));
+
+            // Nothing is pending any more
+            let renewed = verification_pending("new-token");
+            assert!(!db.renew_pending_verification(id, &renewed).await.unwrap());
+            assert!(!db
+                .reset_pending_signup(id, "hash-late", &renewed)
+                .await
+                .unwrap());
+            assert_unknown_user(
+                winner.claim(&db, id, provider_id).await,
+                "a second claim must be refused",
+            );
+            assert_eq!(stored(&db, id).await, claimed);
+        });
+    }
+
+    /// MongoDB only: an unverified row with no `totp_token`, `google_id`,
+    /// `apple_id`, `deletion` or flags, and one that stores nulls instead,
+    /// must be matched by every write that filters on them. The reference
+    /// driver has no raw document to leave keys out of.
+    #[cfg(feature = "mongodb")]
+    #[tokio::test]
+    async fn legacy_unverified_row_is_matched() {
+        database_test!(|db| async move {
+            let crate::Database::MongoDb(mongo) = &db else {
+                return;
+            };
+
+            for nulls in [false, true] {
+                for write in ["renew", "reset", "google", "apple"] {
+                    let id = format!("01LEGACYUNVERIFIED{write}{nulls}");
+                    let mut row = bson::doc! {
+                        "_id": &id,
+                        "email": format!("{id}@example.test"),
+                        "email_normalised": format!("{id}@example.test"),
+                        "password": "hash-original",
+                        "verification": bson::to_bson(&verification_pending("old-token")).unwrap(),
+                        "mfa": {}
+                    };
+                    let optional = [
+                        "password_reset",
+                        "deletion",
+                        "lockout",
+                        "google_id",
+                        "apple_id",
+                    ];
+                    if nulls {
+                        for key in optional {
+                            row.insert(key, bson::Bson::Null);
+                        }
+                    }
+                    mongo
+                        .col::<bson::Document>("accounts")
+                        .insert_one(row.clone())
+                        .await
+                        .unwrap();
+
+                    // Prove the control: the row is stored in this shape
+                    let before = stored(&db, &id).await;
+                    assert_eq!(before.raw.as_ref(), Some(&row), "{id}");
+                    for key in optional {
+                        assert_eq!(row.contains_key(key), nulls, "{id}: {key}");
+                    }
+
+                    let acct = before.account.clone();
+                    let renewed = verification_pending("new-token");
+                    let expected = match write {
+                        "renew" => {
+                            assert!(
+                                db.renew_pending_verification(&id, &renewed).await.unwrap(),
+                                "{id}"
+                            );
+                            changed(
+                                &before,
+                                Account {
+                                    verification: renewed,
+                                    ..acct
+                                },
+                                &["verification"],
+                            )
+                        }
+                        "reset" => {
+                            assert!(
+                                db.reset_pending_signup(&id, "hash-random", &renewed)
+                                    .await
+                                    .unwrap(),
+                                "{id}"
+                            );
+                            changed(
+                                &before,
+                                Account {
+                                    password: "hash-random".to_string(),
+                                    password_absent: true,
+                                    verification: renewed,
+                                    ..acct
+                                },
+                                &[
+                                    "password",
+                                    "password_absent",
+                                    "verification",
+                                    "password_reset",
+                                ],
+                            )
+                        }
+                        _ => {
+                            let provider = if write == "google" {
+                                Provider::Google
+                            } else {
+                                Provider::Apple
+                            };
+                            let claimed = provider.claimed(acct, "sub-legacy");
+                            assert_eq!(
+                                provider.claim(&db, &id, "sub-legacy").await.unwrap(),
+                                claimed,
+                                "{id}"
+                            );
+                            changed(&before, claimed, &provider.claimed_keys())
+                        }
+                    };
+                    assert_eq!(stored(&db, &id).await, expected, "{id}");
+                }
             }
         });
     }

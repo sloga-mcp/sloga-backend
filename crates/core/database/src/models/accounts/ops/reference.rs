@@ -539,6 +539,51 @@ impl AbstractAccounts for ReferenceDb {
         }
     }
 
+    /// Replace a pending email verification with a new one
+    async fn renew_pending_verification(
+        &self,
+        id: &str,
+        verification: &EmailVerification,
+    ) -> Result<bool> {
+        let mut accounts = self.accounts.lock().await;
+
+        // As the MongoDB filter: only while the stored one is `Pending`
+        match accounts.get_mut(id) {
+            Some(account) if matches!(account.verification, EmailVerification::Pending { .. }) => {
+                account.verification = verification.clone();
+                Ok(true)
+            }
+            _ => Ok(false),
+        }
+    }
+
+    /// Start the sign-up of an unverified account over
+    async fn reset_pending_signup(
+        &self,
+        id: &str,
+        random_hash: &str,
+        verification: &EmailVerification,
+    ) -> Result<bool> {
+        // The same conditions as the MongoDB filter, checked and applied
+        // under one lock
+        let mut accounts = self.accounts.lock().await;
+
+        match accounts.get_mut(id) {
+            Some(account)
+                if pending_without_totp(account)
+                    && account.google_id.is_none()
+                    && account.apple_id.is_none() =>
+            {
+                account.password = random_hash.to_string();
+                account.password_absent = true;
+                account.verification = verification.clone();
+                account.password_reset = None;
+                Ok(true)
+            }
+            _ => Ok(false),
+        }
+    }
+
     /// Spend a pending email verification token
     async fn confirm_email_verification(&self, id: &str, token: &str) -> Result<bool> {
         let mut accounts = self.accounts.lock().await;
@@ -732,6 +777,76 @@ impl AbstractAccounts for ReferenceDb {
         account.apple_id = Some(apple_id.to_string());
         Ok(account.clone())
     }
+
+    /// Give an unverified account to a Google sign-in
+    async fn claim_pending_account_google(
+        &self,
+        id: &str,
+        google_id: &str,
+        random_hash: &str,
+    ) -> Result<Account> {
+        // The same conditions as the MongoDB filter, checked and applied
+        // under one lock
+        let mut accounts = self.accounts.lock().await;
+        let account = accounts
+            .get_mut(id)
+            .filter(|account| {
+                pending_without_totp(account)
+                    && account.deletion != Some(DeletionInfo::Deleted)
+                    && account.apple_id.is_none()
+                    && none_or_this_id(&account.google_id, google_id)
+            })
+            .ok_or_else(|| create_error!(UnknownUser))?;
+
+        account.google_id = Some(google_id.to_string());
+        verify_without_password(account, random_hash);
+        Ok(account.clone())
+    }
+
+    /// Give an unverified account to a Sign in with Apple
+    async fn claim_pending_account_apple(
+        &self,
+        id: &str,
+        apple_id: &str,
+        random_hash: &str,
+    ) -> Result<Account> {
+        // The same conditions as the MongoDB filter, checked and applied
+        // under one lock
+        let mut accounts = self.accounts.lock().await;
+        let account = accounts
+            .get_mut(id)
+            .filter(|account| {
+                pending_without_totp(account)
+                    && account.deletion != Some(DeletionInfo::Deleted)
+                    && account.google_id.is_none()
+                    && none_or_this_id(&account.apple_id, apple_id)
+            })
+            .ok_or_else(|| create_error!(UnknownUser))?;
+
+        account.apple_id = Some(apple_id.to_string());
+        verify_without_password(account, random_hash);
+        Ok(account.clone())
+    }
+}
+
+/// Whether the account waits for its first verification and TOTP is not on
+fn pending_without_totp(account: &Account) -> bool {
+    matches!(account.verification, EmailVerification::Pending { .. })
+        && !matches!(account.mfa.totp_token, Totp::Enabled { .. })
+}
+
+/// Whether no provider id is stored, or the one that is stored is this one
+fn none_or_this_id(stored: &Option<String>, provider_id: &str) -> bool {
+    stored.as_deref().is_none_or(|stored| stored == provider_id)
+}
+
+/// Mark the account verified and leave it with no usable password and no
+/// password reset
+fn verify_without_password(account: &mut Account, random_hash: &str) {
+    account.verification = EmailVerification::Verified;
+    account.password = random_hash.to_string();
+    account.password_absent = true;
+    account.password_reset = None;
 }
 
 /// Whether two addresses are the same to the unique email indexes, which

@@ -81,13 +81,24 @@ async fn confirm_code(db: &Database, account: Account, code: &str) -> Result<v0:
             return Err(create_error!(InvalidToken));
         }
 
-        // The login ticket is made only once the token is spent. Should
-        // saving it fail, the token is gone and the person asks for a new
-        // link.
-        let mut ticket = MFATicket::new(account.id.to_string(), false);
-        ticket.authorised = true;
-        ticket.save(db).await?;
-        v0::ResponseVerify::WithTicket { ticket: ticket.into() }
+        // The address is proven only now, so nothing from before may sign
+        // in: the sessions, the passkeys and the MFA tickets go before the
+        // login ticket is made. Should that fail, or saving the ticket
+        // below, no ticket is handed out, the token is gone and the person
+        // signs in with the password or resets it.
+        account.clear_sign_in_state(db).await?;
+
+        // The login ticket skips the second factor, so an account that has
+        // one gets none. Read again now that no session is left to turn it
+        // on, as the copy above may be older than that.
+        if db.fetch_account(&account.id).await?.mfa.is_active() {
+            v0::ResponseVerify::NoTicket
+        } else {
+            let mut ticket = MFATicket::new(account.id.to_string(), false);
+            ticket.authorised = true;
+            ticket.save(db).await?;
+            v0::ResponseVerify::WithTicket { ticket: ticket.into() }
+        }
     };
 
     // A passkey recovery link mailed to the old address must not outlive
@@ -111,8 +122,11 @@ async fn confirm_code(db: &Database, account: Account, code: &str) -> Result<v0:
 #[cfg(test)]
 mod tests {
     use iso8601_timestamp::{Timestamp, Duration};
-    use revolt_database::{Account, EmailVerification};
-    use crate::{rocket, util::test::TestHarness};
+    use revolt_database::{Account, EmailVerification, MFATicket, Passkey, Totp};
+    use crate::{
+        rocket,
+        util::test::{without_comments, without_whitespace, TestHarness},
+    };
     use rocket::http::{ContentType, Status};
     use revolt_models::v0;
     use revolt_result::{Error, ErrorType};
@@ -567,6 +581,231 @@ mod tests {
                 EmailVerification::Verified
             ));
         })
+    }
+
+    /// Store a passkey for `user_id`; the credential is never verified here
+    async fn add_passkey(harness: &TestHarness, user_id: &str) {
+        harness
+            .db
+            .insert_passkey(&Passkey::new(
+                user_id.to_string(),
+                format!("credential-{}", TestHarness::rand_string()),
+                webauthn_rs::prelude::Uuid::new_v4().to_string(),
+                "{}".to_string(),
+                "Phone".to_string(),
+            ))
+            .await
+            .unwrap();
+    }
+
+    /// Fails if: a session, a passkey or an MFA ticket the account had
+    /// before its first verification is still there after it; or a
+    /// confirmed move to a new address removes any of the three.
+    #[test]
+    fn a_first_verification_removes_what_could_sign_in_before_it() {
+        crate::util::test::rt().block_on(async {
+            let harness = TestHarness::new().await;
+
+            let first_token = TestHarness::rand_string();
+            let newcomer = pending_user(&harness, &first_token).await;
+
+            let move_token = TestHarness::rand_string();
+            let (mut mover, _, _) = harness.new_user().await;
+            mover.verification = EmailVerification::Moving {
+                new_email: format!("{}@stoat.chat", TestHarness::rand_string()),
+                token: move_token.clone(),
+                expiry: soon(),
+            };
+            mover.save(&harness.db).await.unwrap();
+
+            let mut tickets = vec![];
+            for id in [&newcomer.id, &mover.id] {
+                add_passkey(&harness, id).await;
+                let ticket = MFATicket::new(id.to_string(), true);
+                ticket.save(&harness.db).await.unwrap();
+
+                assert_eq!(
+                    harness.db.fetch_sessions(id).await.unwrap().len(),
+                    1,
+                    "the control: a session is stored"
+                );
+                assert_eq!(
+                    harness.db.count_passkeys(id).await.unwrap(),
+                    1,
+                    "the control: a passkey is stored"
+                );
+                assert!(
+                    harness.db.fetch_ticket_by_token(&ticket.token).await.is_ok(),
+                    "the control: a ticket is stored"
+                );
+                tickets.push(ticket.token);
+            }
+
+            // The first verification
+            let (status, body) = verify_answer(&harness, &first_token).await;
+            assert_eq!(status, Status::Ok, "{body}");
+            assert!(
+                harness
+                    .db
+                    .fetch_sessions(&newcomer.id)
+                    .await
+                    .unwrap()
+                    .is_empty(),
+                "a session outlived the first verification"
+            );
+            assert_eq!(
+                harness.db.count_passkeys(&newcomer.id).await.unwrap(),
+                0,
+                "a passkey outlived the first verification"
+            );
+            assert!(
+                harness.db.fetch_ticket_by_token(&tickets[0]).await.is_err(),
+                "a ticket outlived the first verification"
+            );
+
+            // The move, and what the mover has after both
+            let (status, body) = verify_answer(&harness, &move_token).await;
+            assert_eq!(status, Status::Ok, "{body}");
+            assert_eq!(harness.db.fetch_sessions(&mover.id).await.unwrap().len(), 1);
+            assert_eq!(harness.db.count_passkeys(&mover.id).await.unwrap(), 1);
+            assert!(harness.db.fetch_ticket_by_token(&tickets[1]).await.is_ok());
+        })
+    }
+
+    /// Fails if: the link's login ticket is made before the old one is
+    /// removed, so that it is removed as well and signs nobody in, or the
+    /// account ends up with any session but the one the ticket made.
+    #[test]
+    fn the_login_ticket_signs_in_after_the_old_sessions_are_gone() {
+        crate::util::test::rt().block_on(async {
+            let harness = TestHarness::new().await;
+
+            let token = TestHarness::rand_string();
+            let account = pending_user(&harness, &token).await;
+
+            let (status, body) = verify_answer(&harness, &token).await;
+            assert_eq!(status, Status::Ok, "{body}");
+            let v0::ResponseVerify::WithTicket { ticket } =
+                serde_json::from_str::<v0::ResponseVerify>(&body).expect("`ResponseVerify`")
+            else {
+                panic!("expected `ResponseVerify::WithTicket`")
+            };
+
+            let res = harness
+                .client
+                .post("/auth/session/login")
+                .header(ContentType::JSON)
+                .body(json!({ "mfa_ticket": ticket.token }).to_string())
+                .dispatch()
+                .await;
+            assert_eq!(res.status(), Status::Ok);
+            let session = res.into_json::<v0::Session>().await.expect("`Session`");
+
+            let stored = harness.db.fetch_sessions(&account.id).await.unwrap();
+            assert_eq!(
+                stored.iter().map(|session| &session.id).collect::<Vec<_>>(),
+                [&session.id],
+                "the only session is the one the ticket made"
+            );
+        })
+    }
+
+    /// Fails if: verifying an account that has an authenticator turned on
+    /// hands out a login ticket, which would sign in without it, whether
+    /// the copy the request read shows the authenticator or is older; or
+    /// the account is not verified.
+    #[test]
+    fn an_account_with_a_second_factor_gets_no_ticket() {
+        crate::util::test::rt().block_on(async {
+            let harness = TestHarness::new().await;
+
+            for older_copy in [false, true] {
+                let token = TestHarness::rand_string();
+                let mut account = pending_user(&harness, &token).await;
+
+                // The copy a request holds that read the account just before
+                let copy = harness
+                    .db
+                    .fetch_account_with_email_verification(&token)
+                    .await
+                    .expect("the control: the code is stored and found");
+
+                account.mfa.totp_token = Totp::Enabled {
+                    secret: "secret".to_string(),
+                };
+                account.save(&harness.db).await.unwrap();
+                assert!(
+                    harness
+                        .db
+                        .fetch_account(&account.id)
+                        .await
+                        .unwrap()
+                        .mfa
+                        .is_active(),
+                    "the control: the authenticator is stored"
+                );
+
+                if older_copy {
+                    let answer = super::confirm_code(&harness.db, copy, &token).await;
+                    assert!(
+                        matches!(answer, Ok(v0::ResponseVerify::NoTicket)),
+                        "expected `NoTicket`, got {:?}",
+                        answer
+                    );
+                } else {
+                    // The answer a confirmed move gets
+                    assert_eq!(
+                        verify_answer(&harness, &token).await,
+                        (Status::Ok, "null".to_string())
+                    );
+                }
+
+                assert_eq!(
+                    take_tickets(&harness, &account.id).await,
+                    0,
+                    "older copy {}: a login ticket was made",
+                    older_copy
+                );
+                assert!(matches!(
+                    harness
+                        .db
+                        .fetch_account(&account.id)
+                        .await
+                        .unwrap()
+                        .verification,
+                    EmailVerification::Verified
+                ));
+            }
+        })
+    }
+
+    /// No seam makes the removal fail in a test, so what happens then is
+    /// pinned on the source instead.
+    ///
+    /// Fails if: the old sign-in state is removed before the token is
+    /// spent, or on a move; its failure no longer ends the request (`?`)
+    /// before a ticket is made; or a ticket is made anywhere else.
+    #[test]
+    fn a_failed_removal_hands_out_no_ticket() {
+        let source = include_str!("verify_email.rs");
+        let route = source
+            .split("#[cfg(test)]")
+            .next()
+            .expect("the code above the tests");
+        let code = without_whitespace(&without_comments(route));
+
+        const FIRST_VERIFICATION: &str =
+            "}else{if!db.confirm_email_verification(&account.id,code).await?\
+             {returnErr(create_error!(InvalidToken));}\
+             account.clear_sign_in_state(db).await?;\
+             ifdb.fetch_account(&account.id).await?.mfa.is_active()\
+             {v0::ResponseVerify::NoTicket}\
+             else{letmutticket=MFATicket::new(account.id.to_string(),false);";
+
+        assert_eq!(code.matches(FIRST_VERIFICATION).count(), 1);
+        assert_eq!(code.matches("clear_sign_in_state(").count(), 1);
+        assert_eq!(code.matches("MFATicket::new(").count(), 1);
+        assert_eq!(code.matches("WithTicket{").count(), 1);
     }
 
     /// Fails if: a request that read the account before its move was

@@ -4,9 +4,10 @@ use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
 use nanoid::nanoid;
 use redis_kiss::{get_connection, redis, AsyncCommands};
 use revolt_config::config;
-use revolt_database::util::email::is_invalid_tld_address;
-use revolt_database::{Account, Database, EmailVerification, MFATicket};
+use revolt_database::util::email::{is_invalid_tld_address, names_the_same_mailbox};
+use revolt_database::{Account, Database, DeletionInfo, EmailVerification, MFATicket};
 use revolt_models::v0;
+use revolt_result::ErrorType;
 use rocket::response::Redirect;
 use rocket::State;
 
@@ -138,28 +139,9 @@ async fn callback_inner(
     }
     let email = claims.email.clone().ok_or("email_unverified")?;
 
-    // Find or create the account: by Google id, then by verified email
-    // (auto-link), then a brand new account. The auto-link never picks an
-    // account that has no email (see `account_for_verified_email`).
-    let mut account =
-        if let Some(account) = fetch_by_google_id(db, &claims.sub).await? {
-            account
-        } else if let Some(account) = account_for_verified_email(db, &email).await? {
-            link_google_id(db, &account, &claims.sub).await?
-        } else {
-            Account::new_from_google(db, email, claims.sub.clone())
-                .await
-                .map_err(|_| "internal")?
-        };
-
-    if account.disabled {
-        return Err("disabled_account");
-    }
-
-    // Google has verified ownership of this email. That says nothing about
-    // an account that has no email (found by its Google id): it is stored
-    // `Verified` already, and is not written here in any case.
-    verify_pending_email(db, &mut account).await?;
+    // Google has verified ownership of this email. Which account that signs
+    // in, and whether it may, is decided in one place for both providers.
+    let account = resolve_oauth_account(db, OauthProvider::Google, &claims.sub, &email).await?;
 
     // Never bypass a second factor: mirror the password login flow
     let response_login = if account.mfa.is_active() {
@@ -217,21 +199,229 @@ fn decode_claims(id_token: &str) -> Option<IdTokenClaims> {
     serde_json::from_slice(&bytes).ok()
 }
 
-async fn fetch_by_google_id(
-    db: &State<Database>,
-    google_id: &str,
-) -> std::result::Result<Option<Account>, &'static str> {
-    db.fetch_account_by_google_id(google_id)
+/// The sign-in providers `resolve_oauth_account` serves, and the account
+/// writes that differ between them only in the id they store
+#[derive(Clone, Copy, Debug)]
+pub(super) enum OauthProvider {
+    Google,
+    Apple,
+}
+
+impl OauthProvider {
+    /// The account this provider id is linked to
+    async fn find(
+        self,
+        db: &Database,
+        sub: &str,
+    ) -> std::result::Result<Option<Account>, &'static str> {
+        let found = match self {
+            OauthProvider::Google => db.fetch_account_by_google_id(sub).await,
+            OauthProvider::Apple => db.fetch_account_by_apple_id(sub).await,
+        };
+
+        found.map_err(|_| "internal")
+    }
+
+    /// The id of this provider that is stored on `account`
+    fn linked_id(self, account: &Account) -> Option<&str> {
+        match self {
+            OauthProvider::Google => account.google_id.as_deref(),
+            OauthProvider::Apple => account.apple_id.as_deref(),
+        }
+    }
+
+    /// Store the provider id on the account a verified email found, and
+    /// return the account as it is stored after that write.
+    ///
+    /// Only the id is written. The copy passed in may have been read before a
+    /// password change or a suspension, so nothing else of it is stored, and
+    /// the caller goes on with the returned account: its `disabled` and
+    /// second factor are the stored ones.
+    async fn link(
+        self,
+        db: &Database,
+        account: &Account,
+        sub: &str,
+    ) -> std::result::Result<Account, &'static str> {
+        let linked = match self {
+            OauthProvider::Google => db.link_account_google(&account.id, sub).await,
+            OauthProvider::Apple => db.link_account_apple(&account.id, sub).await,
+        };
+
+        linked.map_err(|_| "internal")
+    }
+
+    /// Verify a pending account, link it and replace its password, in one
+    /// write. `UnknownUser` if that did not apply.
+    async fn claim(
+        self,
+        db: &Database,
+        id: &str,
+        sub: &str,
+        random_hash: &str,
+    ) -> revolt_result::Result<Account> {
+        match self {
+            OauthProvider::Google => db.claim_pending_account_google(id, sub, random_hash).await,
+            OauthProvider::Apple => db.claim_pending_account_apple(id, sub, random_hash).await,
+        }
+    }
+
+    /// Store a brand new account for this provider id
+    async fn create(
+        self,
+        db: &Database,
+        email: &str,
+        sub: &str,
+    ) -> std::result::Result<Account, &'static str> {
+        let (email, sub) = (email.to_string(), sub.to_string());
+        let created = match self {
+            OauthProvider::Google => Account::new_from_google(db, email, sub).await,
+            OauthProvider::Apple => Account::new_from_apple(db, email, sub).await,
+        };
+
+        created.map_err(|_| "internal")
+    }
+}
+
+/// The account a completed provider sign-in belongs to: `sub` is the
+/// provider's id for the person, `email` the address it has verified.
+///
+/// Shared by the Google and Apple callbacks, which decide nothing about the
+/// account themselves. Finds or creates it: by provider id, then by verified
+/// email (auto-link), then a brand new account. The auto-link never picks an
+/// account that has no email (see `account_for_verified_email`).
+///
+/// An account that still waits for its first verification, however it was
+/// found, is only handed out through `claim_pending`. Any other account keeps
+/// its password and sessions, and one that is moving to a new address keeps
+/// the move open. A disabled account is refused, also when a suspension of it
+/// has run out: only the password and passkey sign-ins lift one.
+pub(super) async fn resolve_oauth_account(
+    db: &Database,
+    provider: OauthProvider,
+    sub: &str,
+    email: &str,
+) -> std::result::Result<Account, &'static str> {
+    let account = if let Some(account) = provider.find(db, sub).await? {
+        if is_pending(&account) {
+            claim_pending(db, provider, &account, sub, email).await?
+        } else {
+            account
+        }
+    } else if let Some(account) = account_for_verified_email(db, email).await? {
+        if is_pending(&account) {
+            claim_pending(db, provider, &account, sub, email).await?
+        } else {
+            provider.link(db, &account, sub).await?
+        }
+    } else {
+        provider.create(db, email, sub).await?
+    };
+
+    if account.disabled {
+        return Err("disabled_account");
+    }
+
+    Ok(account)
+}
+
+/// Whether the account waits for its first email verification
+fn is_pending(account: &Account) -> bool {
+    matches!(account.verification, EmailVerification::Pending { .. })
+}
+
+/// Give an account that waits for its first verification to the person the
+/// provider has verified the address for.
+///
+/// Nobody has shown yet that they read the address of such an account, so
+/// the password it was made with is not kept: one write verifies it, links
+/// the provider id and stores the hash of a random string. Everything that
+/// could already be signed in to the account goes before it is returned, and
+/// if that fails, so does the sign-in. The owner sets a password through a
+/// password reset.
+///
+/// An account that is disabled or being deleted, or whose address is not the
+/// one the provider has verified, is refused before the write and stays as it
+/// is. So does one the write does not apply to: it has a second factor, or is
+/// linked to another id. If it was verified since `account` was read, it is
+/// an ordinary account by now and is linked as one.
+async fn claim_pending(
+    db: &Database,
+    provider: OauthProvider,
+    account: &Account,
+    sub: &str,
+    email: &str,
+) -> std::result::Result<Account, &'static str> {
+    if account.disabled {
+        return Err("disabled_account");
+    }
+
+    // The answer such an account gets from `create_session` as well
+    if matches!(
+        account.deletion,
+        Some(DeletionInfo::Scheduled { .. } | DeletionInfo::Deleted)
+    ) {
+        return Err("internal");
+    }
+
+    // The claim marks the stored address verified, and `email` is the only
+    // address the provider has verified. An account found by its provider id
+    // may hold another one.
+    if !account
+        .real_email()
+        .is_some_and(|address| names_the_same_mailbox(address, email))
+    {
+        return Err("email_mismatch");
+    }
+
+    let random_hash = Account::unusable_password_hash()
         .await
-        .map_err(|_| "internal")
+        .map_err(|_| "internal")?;
+
+    match provider.claim(db, &account.id, sub, &random_hash).await {
+        Ok(claimed) => {
+            claimed
+                .clear_sign_in_state(db)
+                .await
+                .map_err(|_| "internal")?;
+            return Ok(claimed);
+        }
+        // Not applied: the stored account decides below
+        Err(error) if matches!(error.error_type, ErrorType::UnknownUser) => {}
+        Err(_) => return Err("internal"),
+    }
+
+    let stored = db
+        .fetch_account(&account.id)
+        .await
+        .map_err(|_| "internal")?;
+
+    if is_pending(&stored) {
+        return Err("account_unverified");
+    }
+
+    // Linked to this id by now, say by the same sign-in sent twice
+    if provider.linked_id(&stored) == Some(sub) {
+        return Ok(stored);
+    }
+
+    // The address may have changed as well, so it is compared again
+    if !stored
+        .real_email()
+        .is_some_and(|address| names_the_same_mailbox(address, email))
+    {
+        return Err("email_mismatch");
+    }
+
+    provider.link(db, &stored, sub).await
 }
 
 /// The existing account a sign-in with this provider-verified email is
 /// linked to, if there is one. `Ok(None)` means: create a new account.
 ///
-/// Shared by the Google and Apple callbacks. An account that has no email is
-/// never the answer: the lookup goes through `Account::fetch_by_email`, which
-/// cannot match one, and what it returns is checked again here. `.invalid`
+/// The same for every provider. An account that has no email is never the
+/// answer: the lookup goes through `Account::fetch_by_email`, which cannot
+/// match one, and what it returns is checked again here. `.invalid`
 /// is where such accounts keep their stand-in, and no provider can have
 /// verified an address there, so a sign-in that claims any `.invalid` address
 /// is refused outright (`email_unverified`) and neither links nor creates
@@ -243,7 +433,7 @@ async fn fetch_by_google_id(
 /// answer when the provider's address names the same mailbox
 /// (`names_the_same_mailbox`). Otherwise the sign-in is refused
 /// (`email_mismatch`) and neither links nor creates anything.
-pub(super) async fn account_for_verified_email(
+async fn account_for_verified_email(
     db: &Database,
     email: &str,
 ) -> std::result::Result<Option<Account>, &'static str> {
@@ -266,89 +456,23 @@ pub(super) async fn account_for_verified_email(
     Ok(Some(account))
 }
 
-/// Whether the address a provider verified is the mailbox the stored
-/// address names.
-///
-/// The two must be the same address, ignoring the case of ASCII letters
-/// only (a full case fold maps a few other letters onto ASCII ones): at
-/// most mail hosts `a.b@host` and `ab@host`, or `ab+c@host` and `ab@host`,
-/// can belong to two people. Gmail is the one exception made here, because
-/// Gmail itself delivers every dotted or tagged spelling of a name to one
-/// mailbox.
-fn names_the_same_mailbox(stored: &str, verified: &str) -> bool {
-    let stored = stored.to_ascii_lowercase();
-    let verified = verified.to_ascii_lowercase();
-    if stored == verified {
-        return true;
-    }
-
-    let (Some((stored_name, stored_host)), Some((verified_name, verified_host))) =
-        (stored.rsplit_once('@'), verified.rsplit_once('@'))
-    else {
-        return false;
-    };
-
-    stored_host == verified_host
-        && matches!(stored_host, "gmail.com" | "googlemail.com")
-        && gmail_name(stored_name) == gmail_name(verified_name)
-}
-
-/// The part of a Gmail name that picks the mailbox: no dots, no `+tag`
-fn gmail_name(name: &str) -> String {
-    name.split('+').next().unwrap_or_default().replace('.', "")
-}
-
-/// Store the Google id on the account a verified email found, and return
-/// the account as it is stored after that write.
-///
-/// Only the id is written. The copy passed in may have been read before a
-/// password change or a suspension, so nothing else of it is stored, and the
-/// caller goes on with the returned account: its `disabled` and second
-/// factor are the stored ones.
-async fn link_google_id(
-    db: &Database,
-    account: &Account,
-    google_id: &str,
-) -> std::result::Result<Account, &'static str> {
-    db.link_account_google(&account.id, google_id)
-        .await
-        .map_err(|_| "internal")
-}
-
-/// Mark the account's email verified if it is waiting for its first
-/// verification: the provider has verified the address.
-///
-/// Shared by the Google and Apple callbacks. Only the verification is
-/// written, and only while the stored one is still pending. The copy passed
-/// in follows a write that applied and is left as it was otherwise.
-pub(super) async fn verify_pending_email(
-    db: &Database,
-    account: &mut Account,
-) -> std::result::Result<(), &'static str> {
-    if matches!(account.verification, EmailVerification::Pending { .. })
-        && account.real_email().is_some()
-        && db
-            .verify_account_email_if_pending(&account.id)
-            .await
-            .map_err(|_| "internal")?
-    {
-        account.verification = EmailVerification::Verified;
-    }
-
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
     //! The callbacks cannot be driven here: they exchange a code with Google
     //! or Apple. So the marker is pinned on the source of every file in this
-    //! directory instead.
+    //! directory instead. The account they sign in comes from
+    //! `resolve_oauth_account`, which is driven directly.
     use std::path::Path;
 
     use iso8601_timestamp::Timestamp;
-    use revolt_database::{Account, EmailVerification};
+    use revolt_database::{
+        mongodb::bson::{doc, Document},
+        Account, Database, DeletionInfo, EmailVerification, MFATicket, PartialUser, Passkey,
+        PasswordReset, Totp,
+    };
 
-    use crate::util::test::{without_comments, without_whitespace, TestHarness};
+    use super::{resolve_oauth_account, OauthProvider};
+    use crate::util::test::{statement_at, without_comments, without_whitespace, TestHarness};
 
     const CREATE: &str = ".create_session(";
     const BOUND: &str = "letsession=account";
@@ -652,192 +776,729 @@ mod tests {
         })
     }
 
-    /// Fails if: the comparison treats two different mailboxes as one.
-    #[test]
-    fn names_the_same_mailbox_table() {
-        for (stored, verified, same) in [
-            ("ab@host.example", "ab@host.example", true),
-            ("ab@host.example", "AB@Host.Example", true),
-            ("ab@host.example", "a.b@host.example", false),
-            ("a.b@host.example", "ab@host.example", false),
-            ("ab@host.example", "ab+c@host.example", false),
-            ("ab@host.example", "ab@other.example", false),
-            ("ab@gmail.com", "a.b@gmail.com", true),
-            ("a.b+c@gmail.com", "ab@gmail.com", true),
-            ("ab@googlemail.com", "a.b@googlemail.com", true),
-            // One name at two hosts is never matched here, Google's two
-            // included: the lookup would not have found it either
-            ("ab@gmail.com", "ab@googlemail.com", false),
-            ("ab@gmail.com", "ac@gmail.com", false),
-            ("ab@gmail.com.example", "a.b@gmail.com.example", false),
-            // The Kelvin sign folds to `k` in a full case fold
-            ("k@host.example", "\u{212a}@host.example", false),
-            ("no-at-sign", "no.at-sign", false),
-        ] {
-            assert_eq!(
-                super::names_the_same_mailbox(stored, verified),
-                same,
-                "{stored} / {verified}"
-            );
+    const PROVIDERS: [OauthProvider; 2] = [OauthProvider::Google, OauthProvider::Apple];
+
+    /// The password `TestHarness` gives every account
+    const PASSWORD: &str = "password_insecure";
+
+    fn pending() -> EmailVerification {
+        EmailVerification::Pending {
+            token: TestHarness::rand_string(),
+            expiry: Timestamp::now_utc(),
         }
     }
 
-    /// Fails if: either callback looks the provider's address up in the
-    /// stored email fields again instead of through
-    /// `account_for_verified_email`, or that stops using
-    /// `Account::fetch_by_email`.
+    /// `account`, linked to this id of the provider
+    fn linked(provider: OauthProvider, mut account: Account, sub: &str) -> Account {
+        match provider {
+            OauthProvider::Google => account.google_id = Some(sub.to_string()),
+            OauthProvider::Apple => account.apple_id = Some(sub.to_string()),
+        }
+        account
+    }
+
+    /// An account with a password, a user and one session, stored after
+    /// `change`, as it reads back
+    async fn stored_account(harness: &TestHarness, change: impl FnOnce(&mut Account)) -> Account {
+        let (mut account, _, _) = harness.new_user().await;
+        change(&mut account);
+        account.save(&harness.db).await.unwrap();
+        harness.db.fetch_account(&account.id).await.unwrap()
+    }
+
+    /// Store a passkey and an MFA ticket for the account, next to the session
+    /// it has. Returns the token of the ticket.
+    async fn attach(harness: &TestHarness, account: &Account) -> String {
+        harness
+            .db
+            .insert_passkey(&Passkey::new(
+                account.id.clone(),
+                format!("credential-{}", TestHarness::rand_string()),
+                format!("handle-{}", account.id),
+                "{}".to_string(),
+                "Phone".to_string(),
+            ))
+            .await
+            .unwrap();
+
+        let ticket = MFATicket::new(account.id.clone(), true);
+        ticket.save(&harness.db).await.unwrap();
+
+        assert_eq!(
+            attached(harness, account, &ticket.token).await,
+            (1, 1, true),
+            "the control: a session, a passkey and a ticket are stored"
+        );
+        ticket.token
+    }
+
+    /// How many sessions and passkeys the account has, and whether the ticket
+    /// is still there
+    async fn attached(
+        harness: &TestHarness,
+        account: &Account,
+        ticket: &str,
+    ) -> (usize, u64, bool) {
+        (
+            harness.db.fetch_sessions(&account.id).await.unwrap().len(),
+            harness.db.count_passkeys(&account.id).await.unwrap(),
+            harness.db.fetch_ticket_by_token(ticket).await.is_ok(),
+        )
+    }
+
+    /// Resolve `before`, a pending account with nothing in the way, and check
+    /// what is returned and what is stored
+    async fn assert_claimed(
+        harness: &TestHarness,
+        provider: OauthProvider,
+        before: Account,
+        sub: &str,
+    ) {
+        assert!(super::is_pending(&before), "the seed must be stored");
+        assert!(
+            before.verify_password(PASSWORD).is_ok(),
+            "the control: the password of the seed is known"
+        );
+
+        let found = resolve_oauth_account(&harness.db, provider, sub, &before.email)
+            .await
+            .expect("no refusal");
+        assert!(
+            found.verify_password(PASSWORD).is_err(),
+            "{:?}: the old password must stop working",
+            provider
+        );
+        assert_ne!(found.password, before.password, "{provider:?}");
+
+        let stored = harness.db.fetch_account(&before.id).await.unwrap();
+        assert_eq!(
+            stored, found,
+            "{provider:?}: the stored account is returned"
+        );
+
+        let expected = Account {
+            verification: EmailVerification::Verified,
+            password: found.password.clone(),
+            password_absent: true,
+            password_reset: None,
+            ..linked(provider, before, sub)
+        };
+        assert_eq!(found, expected, "{provider:?}: nothing else changes");
+
+        // The callback creates its session from this copy
+        found
+            .create_session(&harness.db, "OAuth".to_string())
+            .await
+            .expect("the sign-in goes on");
+    }
+
+    /// Resolving `before` with its own address is refused with `refusal`, and
+    /// changes neither the account nor what is attached to it
+    async fn assert_refused(
+        harness: &TestHarness,
+        provider: OauthProvider,
+        before: Account,
+        sub: &str,
+        refusal: &'static str,
+    ) {
+        let email = before.email.clone();
+        assert_refused_for(harness, provider, before, sub, &email, refusal).await;
+    }
+
+    /// The same, with `email` as the address the provider has verified
+    async fn assert_refused_for(
+        harness: &TestHarness,
+        provider: OauthProvider,
+        before: Account,
+        sub: &str,
+        email: &str,
+        refusal: &'static str,
+    ) {
+        assert!(super::is_pending(&before), "the seed must be stored");
+        let ticket = attach(harness, &before).await;
+
+        let answer = resolve_oauth_account(&harness.db, provider, sub, email).await;
+        assert_eq!(
+            answer.map(|account| account.id),
+            Err(refusal),
+            "{provider:?}"
+        );
+
+        let stored = harness.db.fetch_account(&before.id).await.unwrap();
+        assert_eq!(stored, before, "{provider:?}: a refusal changes nothing");
+        assert_eq!(
+            attached(harness, &before, &ticket).await,
+            (1, 1, true),
+            "{provider:?}: a refusal removes nothing"
+        );
+    }
+
+    /// Fails if: a pending account found by its address keeps the password it
+    /// was made with, is not verified or linked, is not marked as having no
+    /// password, or keeps an open password reset.
     #[test]
-    fn both_callbacks_link_through_the_wrapper() {
+    fn a_pending_account_found_by_its_address_gets_a_new_password() {
+        crate::util::test::rt().block_on(async {
+            let harness = TestHarness::new().await;
+
+            for provider in PROVIDERS {
+                let before = stored_account(&harness, |account| {
+                    account.verification = pending();
+                    account.password_reset = Some(PasswordReset {
+                        token: TestHarness::rand_string(),
+                        expiry: Timestamp::now_utc(),
+                    });
+                })
+                .await;
+
+                assert_claimed(&harness, provider, before, &TestHarness::rand_string()).await;
+            }
+        })
+    }
+
+    /// Fails if: a pending account that is linked to this provider id already
+    /// keeps the password it was made with.
+    #[test]
+    fn a_pending_account_found_by_provider_id_gets_a_new_password() {
+        crate::util::test::rt().block_on(async {
+            let harness = TestHarness::new().await;
+
+            for provider in PROVIDERS {
+                let sub = TestHarness::rand_string();
+                let before = stored_account(&harness, |account| {
+                    account.verification = pending();
+                    *account = linked(provider, account.clone(), &sub);
+                })
+                .await;
+
+                assert_eq!(
+                    provider
+                        .find(&harness.db, &sub)
+                        .await
+                        .unwrap()
+                        .map(|found| found.id),
+                    Some(before.id.clone()),
+                    "the control: the id finds the account"
+                );
+
+                assert_claimed(&harness, provider, before, &sub).await;
+            }
+        })
+    }
+
+    /// Fails if: a session, a passkey or an MFA ticket made before the first
+    /// verification still works after a provider sign-in, or those of another
+    /// account go with them.
+    #[test]
+    fn a_claimed_account_keeps_no_earlier_sign_in() {
+        crate::util::test::rt().block_on(async {
+            let harness = TestHarness::new().await;
+            let other = stored_account(&harness, |_| {}).await;
+            let other_ticket = attach(&harness, &other).await;
+
+            for provider in PROVIDERS {
+                let by_address =
+                    stored_account(&harness, |account| account.verification = pending()).await;
+                let sub = TestHarness::rand_string();
+                let by_id = stored_account(&harness, |account| {
+                    account.verification = pending();
+                    *account = linked(provider, account.clone(), &sub);
+                })
+                .await;
+
+                for (before, sub) in [(by_address, TestHarness::rand_string()), (by_id, sub)] {
+                    let ticket = attach(&harness, &before).await;
+
+                    let found = resolve_oauth_account(&harness.db, provider, &sub, &before.email)
+                        .await
+                        .expect("no refusal");
+                    assert_eq!(found.id, before.id, "{provider:?}");
+                    assert_eq!(
+                        attached(&harness, &before, &ticket).await,
+                        (0, 0, false),
+                        "{provider:?}"
+                    );
+                }
+            }
+
+            assert_eq!(
+                attached(&harness, &other, &other_ticket).await,
+                (1, 1, true),
+                "another account is left alone"
+            );
+        })
+    }
+
+    /// Fails if: the sign-in goes on although what was signed in to the
+    /// account could not be removed. MONGODB only: the reference store cannot
+    /// fail a write.
+    #[test]
+    fn a_claim_that_cannot_clear_the_account_is_refused() {
+        crate::util::test::rt().block_on(async {
+            let harness = TestHarness::new().await;
+            let Database::MongoDb(mongo) = &harness.db else {
+                return;
+            };
+
+            // Nothing can be deleted from a view
+            mongo
+                .db()
+                .collection::<Document>("mfa_tickets")
+                .drop()
+                .await
+                .expect("drop mfa_tickets");
+            mongo
+                .db()
+                .run_command(doc! {
+                    "create": "mfa_tickets",
+                    "viewOn": "accounts",
+                    "pipeline": []
+                })
+                .await
+                .expect("a view in its place");
+
+            for provider in PROVIDERS {
+                let before =
+                    stored_account(&harness, |account| account.verification = pending()).await;
+                assert!(
+                    harness
+                        .db
+                        .delete_mfa_tickets_for_account(&before.id)
+                        .await
+                        .is_err(),
+                    "the control: the tickets cannot be removed"
+                );
+
+                let sub = TestHarness::rand_string();
+                let answer =
+                    resolve_oauth_account(&harness.db, provider, &sub, &before.email).await;
+                assert_eq!(
+                    answer.map(|account| account.id),
+                    Err("internal"),
+                    "{provider:?}"
+                );
+            }
+        })
+    }
+
+    /// Fails if: a pending account with TOTP on is verified, linked or handed
+    /// out, whether its address or its provider id found it.
+    #[test]
+    fn a_pending_account_with_totp_is_refused_and_unchanged() {
+        crate::util::test::rt().block_on(async {
+            let harness = TestHarness::new().await;
+
+            for provider in PROVIDERS {
+                let totp = |account: &mut Account| {
+                    account.verification = pending();
+                    account.mfa.totp_token = Totp::Enabled {
+                        secret: "secret".to_string(),
+                    };
+                };
+
+                let by_address = stored_account(&harness, totp).await;
+                let sub = TestHarness::rand_string();
+                assert_refused(&harness, provider, by_address, &sub, "account_unverified").await;
+
+                let sub = TestHarness::rand_string();
+                let by_id = stored_account(&harness, |account| {
+                    totp(account);
+                    *account = linked(provider, account.clone(), &sub);
+                })
+                .await;
+                assert_refused(&harness, provider, by_id, &sub, "account_unverified").await;
+            }
+        })
+    }
+
+    /// Fails if: a pending account that is linked to the other provider, or
+    /// to another id of this one, is verified, linked or handed out.
+    #[test]
+    fn a_pending_account_linked_to_another_id_is_refused_and_unchanged() {
+        crate::util::test::rt().block_on(async {
+            let harness = TestHarness::new().await;
+
+            for (provider, other) in [
+                (OauthProvider::Google, OauthProvider::Apple),
+                (OauthProvider::Apple, OauthProvider::Google),
+            ] {
+                for holder in [other, provider] {
+                    let before = stored_account(&harness, |account| {
+                        account.verification = pending();
+                        *account = linked(holder, account.clone(), &TestHarness::rand_string());
+                    })
+                    .await;
+
+                    let sub = TestHarness::rand_string();
+                    assert_refused(&harness, provider, before, &sub, "account_unverified").await;
+                }
+            }
+        })
+    }
+
+    /// Fails if: a pending account linked to this provider id is verified
+    /// while the provider has verified another address than the stored one.
+    #[test]
+    fn a_pending_account_is_only_claimed_for_its_own_address() {
+        crate::util::test::rt().block_on(async {
+            let harness = TestHarness::new().await;
+
+            for provider in PROVIDERS {
+                let sub = TestHarness::rand_string();
+                let before = stored_account(&harness, |account| {
+                    account.verification = pending();
+                    *account = linked(provider, account.clone(), &sub);
+                })
+                .await;
+
+                let other = format!("{}@example.test", TestHarness::rand_string());
+                assert_refused_for(&harness, provider, before, &sub, &other, "email_mismatch")
+                    .await;
+            }
+        })
+    }
+
+    /// Fails if: a suspended pending account, or one whose deletion is
+    /// scheduled, is verified, linked or handed out, or a suspension that has
+    /// run out is lifted here.
+    #[test]
+    fn a_suspended_pending_account_is_refused_and_unchanged() {
+        crate::util::test::rt().block_on(async {
+            let harness = TestHarness::new().await;
+
+            for provider in PROVIDERS {
+                let suspended = |account: &mut Account| {
+                    account.verification = pending();
+                    account.disabled = true;
+                };
+
+                let by_address = stored_account(&harness, suspended).await;
+                let sub = TestHarness::rand_string();
+                assert_refused(&harness, provider, by_address, &sub, "disabled_account").await;
+
+                let sub = TestHarness::rand_string();
+                let by_id = stored_account(&harness, |account| {
+                    suspended(account);
+                    *account = linked(provider, account.clone(), &sub);
+                })
+                .await;
+                assert_refused(&harness, provider, by_id, &sub, "disabled_account").await;
+
+                let run_out = stored_account(&harness, suspended).await;
+                harness
+                    .db
+                    .fetch_user(&run_out.id)
+                    .await
+                    .unwrap()
+                    .update(
+                        &harness.db,
+                        PartialUser {
+                            suspended_until: Some(Timestamp::UNIX_EPOCH),
+                            ..Default::default()
+                        },
+                        vec![],
+                    )
+                    .await
+                    .unwrap();
+                let sub = TestHarness::rand_string();
+                assert_refused(&harness, provider, run_out, &sub, "disabled_account").await;
+
+                let deleting =
+                    stored_account(&harness, |account| account.verification = pending()).await;
+                harness
+                    .db
+                    .set_account_deletion(
+                        &deleting.id,
+                        Some(DeletionInfo::Scheduled {
+                            after: Timestamp::now_utc(),
+                        }),
+                    )
+                    .await
+                    .unwrap();
+                let deleting = harness.db.fetch_account(&deleting.id).await.unwrap();
+                let sub = TestHarness::rand_string();
+                assert_refused(&harness, provider, deleting, &sub, "internal").await;
+            }
+        })
+    }
+
+    /// Fails if: a sign-in that read the account while it was pending removes
+    /// the password or the sessions of an account verified since then, does
+    /// not go on when the same sign-in has linked it already, or links it
+    /// although it is at another address by now.
+    #[test]
+    fn an_account_verified_meanwhile_is_not_claimed() {
+        crate::util::test::rt().block_on(async {
+            let harness = TestHarness::new().await;
+            let db = &harness.db;
+
+            for provider in PROVIDERS {
+                let stale =
+                    stored_account(&harness, |account| account.verification = pending()).await;
+                let ticket = attach(&harness, &stale).await;
+                db.set_email_verification(&stale.id, &EmailVerification::Verified)
+                    .await
+                    .unwrap();
+
+                // The second round finds the id stored by the first
+                let sub = TestHarness::rand_string();
+                let expected = Account {
+                    verification: EmailVerification::Verified,
+                    ..linked(provider, stale.clone(), &sub)
+                };
+                for round in ["linked", "linked already"] {
+                    let found = super::claim_pending(db, provider, &stale, &sub, &stale.email)
+                        .await
+                        .expect("no refusal");
+                    assert_eq!(found, expected, "{provider:?}: {round}");
+                    let stored = db.fetch_account(&stale.id).await.unwrap();
+                    assert_eq!(stored, expected, "{provider:?}: {round}");
+                    assert_eq!(
+                        attached(&harness, &stale, &ticket).await,
+                        (1, 1, true),
+                        "{provider:?}: {round}"
+                    );
+                }
+
+                // Verified, and moved to a new address after that
+                let stale =
+                    stored_account(&harness, |account| account.verification = pending()).await;
+                db.set_email_verification(&stale.id, &EmailVerification::Verified)
+                    .await
+                    .unwrap();
+                let address = format!("{}@stoat.chat", TestHarness::rand_string());
+                assert!(db
+                    .set_account_email(&stale.id, &address, &address)
+                    .await
+                    .unwrap());
+                let before = db.fetch_account(&stale.id).await.unwrap();
+
+                let sub = TestHarness::rand_string();
+                let answer = super::claim_pending(db, provider, &stale, &sub, &stale.email).await;
+                assert_eq!(
+                    answer.map(|account| account.id),
+                    Err("email_mismatch"),
+                    "{provider:?}"
+                );
+                let stored = db.fetch_account(&stale.id).await.unwrap();
+                assert_eq!(stored, before, "{provider:?}: a refusal changes nothing");
+            }
+        })
+    }
+
+    /// Fails if: a sign-in to an account that is not pending writes anything
+    /// but the provider id, or removes a session, passkey or ticket; a move to
+    /// a new address is closed; a suspended account is handed out; or a
+    /// person nobody knows does not get one new account.
+    #[test]
+    fn an_ordinary_sign_in_only_links_or_creates() {
+        crate::util::test::rt().block_on(async {
+            let harness = TestHarness::new().await;
+            let db = &harness.db;
+
+            for provider in PROVIDERS {
+                let verified = stored_account(&harness, |_| {}).await;
+                let moving = stored_account(&harness, |account| {
+                    account.verification = EmailVerification::Moving {
+                        new_email: format!("{}@stoat.chat", TestHarness::rand_string()),
+                        token: TestHarness::rand_string(),
+                        expiry: Timestamp::now_utc(),
+                    };
+                })
+                .await;
+
+                for before in [verified, moving] {
+                    let ticket = attach(&harness, &before).await;
+                    let sub = TestHarness::rand_string();
+                    let expected = linked(provider, before.clone(), &sub);
+
+                    // First by the address, then by the id that stored, with
+                    // an address the provider has changed since
+                    let changed = format!("{}@stoat.chat", TestHarness::rand_string());
+                    for email in [&before.email, &changed] {
+                        let found = resolve_oauth_account(db, provider, &sub, email)
+                            .await
+                            .expect("no refusal");
+                        assert_eq!(found, expected, "{provider:?}");
+                        assert!(
+                            found.verify_password(PASSWORD).is_ok(),
+                            "{:?}: the password is kept",
+                            provider
+                        );
+                        let stored = db.fetch_account(&before.id).await.unwrap();
+                        assert_eq!(stored, expected, "{provider:?}");
+                        assert_eq!(
+                            attached(&harness, &before, &ticket).await,
+                            (1, 1, true),
+                            "{provider:?}"
+                        );
+                    }
+                }
+
+                let suspended = stored_account(&harness, |account| account.disabled = true).await;
+                let sub = TestHarness::rand_string();
+                let answer = resolve_oauth_account(db, provider, &sub, &suspended.email).await;
+                assert_eq!(
+                    answer.map(|account| account.id),
+                    Err("disabled_account"),
+                    "{provider:?}"
+                );
+
+                let sub = TestHarness::rand_string();
+                let email = format!("{}@stoat.chat", TestHarness::rand_string());
+                let created = resolve_oauth_account(db, provider, &sub, &email)
+                    .await
+                    .expect("a new account");
+                assert_eq!(created.email, email, "{provider:?}");
+                assert_eq!(created.verification, EmailVerification::Verified);
+                assert_eq!(provider.linked_id(&created), Some(sub.as_str()));
+                assert!(created.password_absent, "a new account has no password");
+
+                let again = resolve_oauth_account(db, provider, &sub, &email)
+                    .await
+                    .expect("the same account");
+                assert_eq!(again.id, created.id, "{provider:?}");
+            }
+        })
+    }
+
+    /// The part of `code` from `from` up to the next `to`
+    fn between<'a>(code: &'a str, from: &str, to: &str) -> &'a str {
+        let start = code
+            .find(from)
+            .unwrap_or_else(|| panic!("no `{}` in the code", from));
+        let length = code[start..]
+            .find(to)
+            .unwrap_or_else(|| panic!("no `{}` after `{}`", to, from));
+        &code[start..start + length]
+    }
+
+    /// Fails if: either callback finds, creates, links or verifies an account
+    /// itself instead of taking the one `resolve_oauth_account` answers with,
+    /// or hands out a session or an MFA ticket before that.
+    #[test]
+    fn both_callbacks_only_resolve_the_account() {
         let google = shipping(include_str!("google_callback.rs"));
         let apple = shipping(include_str!("apple_callback.rs"));
 
-        for (file, code) in [("google_callback.rs", &google), ("apple_callback.rs", &apple)] {
-            assert_eq!(
-                code.matches("=account_for_verified_email(db,&email).await?{").count(),
-                1,
-                "{file}: the auto-link must go through `account_for_verified_email`"
+        for (file, code, provider) in [
+            (
+                "google_callback.rs",
+                between(&google, "asyncfncallback_inner(", "fndecode_claims("),
+                "Google",
+            ),
+            ("apple_callback.rs", apple.as_str(), "Apple"),
+        ] {
+            let resolved = statement_at(
+                code,
+                &format!(
+                    "letaccount=resolve_oauth_account(db,OauthProvider::{provider},&claims.sub,&email).await?;"
+                ),
             );
-            assert!(
-                !code.contains("fetch_account_by_normalised_email"),
-                "{}: a raw lookup by email",
-                file
-            );
-            assert!(!code.contains("normalise_email"), "{}", file);
+            for hand_out in [CREATE, "MFATicket::new("] {
+                let at = code
+                    .find(hand_out)
+                    .unwrap_or_else(|| panic!("{}: no `{}`", file, hand_out));
+                assert!(resolved < at, "{}: `{}` comes too early", file, hand_out);
+            }
+
+            assert_eq!(code.matches("resolve_oauth_account(").count(), 1, "{file}");
+            assert_eq!(code.matches("letaccount=").count(), 1, "{file}");
+            // No other read or write of the database, and no other source of
+            // an account
+            for other in [
+                "db.",
+                "Account::",
+                "OauthProvider::Google.",
+                "OauthProvider::Apple.",
+                "mutaccount",
+                "claim_pending(",
+                "account_for_verified_email(",
+            ] {
+                assert!(!code.contains(other), "{}: `{}`", file, other);
+            }
+        }
+    }
+
+    /// Fails if: the shared code looks an address up without
+    /// `Account::fetch_by_email`, writes a whole account, verifies an account
+    /// outside the claim, links in a third place, or goes on when what was
+    /// signed in to a claimed account could not be removed.
+    #[test]
+    fn the_shared_code_claims_and_links_through_the_helpers() {
+        let google = shipping(include_str!("google_callback.rs"));
+
+        assert_eq!(
+            google.matches("Account::fetch_by_email(db,email)").count(),
+            1
+        );
+        for other in [
+            "fetch_account_by_normalised_email",
+            "normalise_email",
+            "account.save(",
+            "save_account(",
+            "verify_account_email_if_pending",
+            "set_email_verification",
+            "EmailVerification::Verified",
+        ] {
+            assert!(!google.contains(other), "`{}`", other);
         }
 
-        assert!(google.contains("Account::fetch_by_email(db,email)"));
+        for (once, count) in [
+            ("db.link_account_google(&account.id,sub)", 1),
+            ("db.link_account_apple(&account.id,sub)", 1),
+            ("db.claim_pending_account_google(id,sub,random_hash)", 1),
+            ("db.claim_pending_account_apple(id,sub,random_hash)", 1),
+            ("db.link_account_", 2),
+            ("db.claim_pending_account_", 2),
+            ("provider.claim(", 1),
+            ("provider.link(", 2),
+        ] {
+            assert_eq!(google.matches(once).count(), count, "`{once}`");
+        }
+
+        statement_at(
+            &google,
+            "claimed.clear_sign_in_state(db).await.map_err(|_|\"internal\")?;",
+        );
     }
 
     /// Fails if: linking writes more of the copy it was given than the
-    /// Google id (a copy read before a password change or a suspension would
-    /// put the old values back), or answers with that copy instead of the
-    /// stored account.
+    /// provider id (a copy read before a password change or a suspension
+    /// would put the old values back), or answers with that copy instead of
+    /// the stored account.
     #[test]
-    fn linking_writes_only_the_google_id() {
+    fn linking_writes_only_the_provider_id() {
         crate::util::test::rt().block_on(async {
             let harness = TestHarness::new().await;
-            let (stale, _, _) = harness.new_user().await;
 
-            // The row changes after the copy was read
-            assert!(harness
-                .db
-                .replace_account_password(&stale.id, &stale.password, "newer-hash")
-                .await
-                .unwrap());
-            assert!(harness
-                .db
-                .set_account_disabled(&stale.id, true)
-                .await
-                .unwrap());
+            for provider in PROVIDERS {
+                let (stale, _, _) = harness.new_user().await;
 
-            let google_id = TestHarness::rand_string();
-            let linked = super::link_google_id(&harness.db, &stale, &google_id)
-                .await
-                .expect("the stored account");
-            assert_eq!(linked.google_id, Some(google_id));
-            assert_eq!(linked.password, "newer-hash");
-            assert!(linked.disabled, "the callback must see the stored flag");
+                // The row changes after the copy was read
+                assert!(harness
+                    .db
+                    .replace_account_password(&stale.id, &stale.password, "newer-hash")
+                    .await
+                    .unwrap());
+                assert!(harness
+                    .db
+                    .set_account_disabled(&stale.id, true)
+                    .await
+                    .unwrap());
 
-            let stored = harness.db.fetch_account(&stale.id).await.unwrap();
-            assert_eq!(stored, linked);
+                let sub = TestHarness::rand_string();
+                let linked = provider
+                    .link(&harness.db, &stale, &sub)
+                    .await
+                    .expect("the stored account");
+                assert_eq!(provider.linked_id(&linked), Some(sub.as_str()));
+                assert_eq!(linked.password, "newer-hash");
+                assert!(linked.disabled, "the callback must see the stored flag");
+
+                let stored = harness.db.fetch_account(&stale.id).await.unwrap();
+                assert_eq!(stored, linked);
+            }
         })
-    }
-
-    /// Fails if: marking the email verified writes more of the copy it was
-    /// given than the verification, leaves that copy pending after the
-    /// write, or overwrites a stored verification that is no longer pending.
-    #[test]
-    fn verifying_writes_only_a_pending_verification() {
-        crate::util::test::rt().block_on(async {
-            let harness = TestHarness::new().await;
-            let (account, _, _) = harness.new_user().await;
-
-            let pending = EmailVerification::Pending {
-                token: TestHarness::rand_string(),
-                expiry: Timestamp::now_utc(),
-            };
-            harness
-                .db
-                .set_email_verification(&account.id, &pending)
-                .await
-                .unwrap();
-            let mut stale = harness.db.fetch_account(&account.id).await.unwrap();
-            assert!(matches!(stale.verification, EmailVerification::Pending { .. }));
-
-            // The row changes after the copy was read
-            assert!(harness
-                .db
-                .replace_account_password(&stale.id, &stale.password, "newer-hash")
-                .await
-                .unwrap());
-
-            super::verify_pending_email(&harness.db, &mut stale)
-                .await
-                .expect("no refusal");
-            assert_eq!(stale.verification, EmailVerification::Verified);
-
-            let stored = harness.db.fetch_account(&account.id).await.unwrap();
-            assert_eq!(stored.verification, EmailVerification::Verified);
-            assert_eq!(stored.password, "newer-hash");
-
-            // A copy that is still pending, of a row that is moving to a
-            // new address by now: the move is left alone
-            let moving = EmailVerification::Moving {
-                new_email: format!("{}@stoat.chat", TestHarness::rand_string()),
-                token: TestHarness::rand_string(),
-                expiry: Timestamp::now_utc(),
-            };
-            harness
-                .db
-                .set_email_verification(&account.id, &moving)
-                .await
-                .unwrap();
-            let mut stale = Account {
-                verification: pending,
-                ..stored
-            };
-
-            super::verify_pending_email(&harness.db, &mut stale)
-                .await
-                .expect("no refusal");
-
-            let stored = harness.db.fetch_account(&account.id).await.unwrap();
-            assert!(
-                matches!(stored.verification, EmailVerification::Moving { .. }),
-                "{:?}",
-                stored.verification
-            );
-        })
-    }
-
-    /// Fails if: either callback writes the whole account again, or stops
-    /// writing through the helpers the two tests above and the one in
-    /// `apple_callback.rs` drive.
-    #[test]
-    fn both_callbacks_write_through_the_helpers() {
-        let google = shipping(include_str!("google_callback.rs"));
-        let apple = shipping(include_str!("apple_callback.rs"));
-
-        for (file, code, link) in [
-            ("google_callback.rs", &google, "link_google_id(db,&account,&claims.sub).await?"),
-            ("apple_callback.rs", &apple, "link_apple_id(db,&account,&claims.sub).await?"),
-        ] {
-            assert!(!code.contains("account.save("), "{}: a whole-account write", file);
-            assert!(!code.contains("save_account("), "{file}: a whole-account write");
-            assert_eq!(
-                code.matches(link).count(),
-                1,
-                "{file}: the auto-link must store the id through its helper"
-            );
-            assert_eq!(
-                code.matches("verify_pending_email(db,&mutaccount).await?;").count(),
-                1,
-                "{file}: the verification must be stored through `verify_pending_email`"
-            );
-        }
-
-        assert!(google.contains("db.link_account_google(&account.id,google_id)"));
-        assert!(apple.contains("db.link_account_apple(&account.id,apple_id)"));
-        assert!(google.contains("db.verify_account_email_if_pending(&account.id)"));
     }
 }
