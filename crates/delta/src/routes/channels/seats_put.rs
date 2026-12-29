@@ -3404,7 +3404,8 @@ mod test {
 
     /// The owner's own seat comes back with the owner's next list while the
     /// switch is off: it adds nobody, and no removal could land without it.
-    /// Control: drop `adds_nobody`.
+    /// Control: drop `adds_nobody` and, in `plan_seat_list_write`, the
+    /// signer's exemption from `allow_claims`; either alone is enough.
     #[test]
     fn with_the_switch_off_a_removal_still_gives_the_owner_their_seat_back() {
         crate::util::test::rt().block_on(Box::pin(async {

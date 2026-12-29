@@ -786,7 +786,10 @@ pub(crate) fn egress_window(now_secs: i64) -> Option<EgressWindow> {
 }
 
 /// What a fetch answers for the outcome of the egress add: over the budget
-/// is a 429 until the next UTC midnight; a rejected add is a server bug
+/// is a 429 until the next UTC midnight; a rejected add is a server bug.
+///
+/// Only a day's download limit may answer `InSlowmode` on these routes: apps
+/// tell it by that type from the request rate limit, whose 429 has no type
 pub(crate) fn egress_verdict(charged: Result<bool>, retry_after: u64) -> Result<()> {
     match charged {
         Ok(true) => Ok(()),

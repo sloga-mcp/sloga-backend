@@ -39,19 +39,20 @@ impl fmt::Display for RatelimitEventType {
 }
 
 impl RatelimitEventType {
-    /// How long an event of this kind is stored; `None` = it stays.
+    /// How long an event of this kind is stored; `None` = it stays. Never
+    /// shorter than the limit it is read for.
     ///
     /// Those of a seat request say who asked in which server, so they go
     /// when the request itself does. The limits they are read for are a day
-    /// and an hour
+    /// and an hour. Claims are many, two for each device in every encrypted
+    /// call, and their limit looks back one minute
     pub fn keep_for(&self) -> Option<Duration> {
         match self {
             RatelimitEventType::ServerSeatRequest | RatelimitEventType::ServerSeatRequestNotice => {
                 Some(Duration::from_secs(SEAT_REQUEST_DAYS as u64 * 24 * 60 * 60))
             }
-            RatelimitEventType::DiscriminatorChange | RatelimitEventType::MlsKeyPackageClaim => {
-                None
-            }
+            RatelimitEventType::MlsKeyPackageClaim => Some(Duration::from_secs(60 * 60)),
+            RatelimitEventType::DiscriminatorChange => None,
         }
     }
 }

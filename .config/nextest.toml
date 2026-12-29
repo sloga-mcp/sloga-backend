@@ -79,3 +79,22 @@ package(revolt-autumn) & (
 )
 '''
 slow-timeout = { period = "15s", terminate-after = 20 }
+
+[[profile.default.overrides]]
+# Waits for MongoDB's own expiry run, which comes once a minute, before it can
+# say what stays: up to 90s, plus its setup under load.
+filter = 'package(revolt-database) & test(=models::ratelimit_events::ops::tests::the_database_deletes_the_rows_past_their_date_and_no_other)'
+slow-timeout = { period = "15s", terminate-after = 20 }
+
+[[profile.default.overrides]]
+# These repeat a race or a write 500 to 1,000 times against MongoDB: seconds in
+# memory, 80s and more for the shortest with a real replica set, and past the
+# 120s cap next to three other tests.
+filter = '''
+package(revolt-database) & (
+    test(=models::server_protection::tests::two_channels_race_for_the_last_seat)
+  | test(=models::server_protection::tests::a_new_channel_is_never_seen_unprotected)
+  | test(=models::prot::tanks::tests::prot_tank_ledger_is_conserved)
+)
+'''
+slow-timeout = { period = "30s", terminate-after = 20 }

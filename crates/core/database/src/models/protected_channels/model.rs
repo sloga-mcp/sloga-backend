@@ -2392,16 +2392,20 @@ pub fn plan_seat_list_write(input: &SeatListWriteInput<'_>) -> Result<SeatListWr
 
     // Decision 5 (W2): with the growth flag off, a list that claims or
     // reactivates a seat is refused; a removal-only or `device_cap`-only
-    // list still lands. This runs after the byte-identical return of step
-    // 4, so the retry of a list that landed while the flag was on keeps
-    // succeeding (W0-fix8).
-    if !input.allow_claims && !claimed.is_empty() {
+    // list still lands, and so does one that only brings the signer back
+    // (above), or the owner could remove nobody. This runs after the
+    // byte-identical return of step 4, so the retry of a list that landed
+    // while the flag was on keeps succeeding (W0-fix8).
+    if !input.allow_claims && !claimed.is_empty() && !signer_returns {
         return Err(create_error!(FeatureDisabled {
             feature: "protected_channels".to_string()
         }));
     }
 
-    if !claimed.is_empty() {
+    // The signer's return (above) needs no active entitlement either: in a
+    // server that is no longer paid for, or closed, the owner still removes
+    // people
+    if !claimed.is_empty() && !signer_returns {
         let entitlement = input
             .entitlement
             .filter(|entitlement| entitlement.is_active())
@@ -2409,7 +2413,7 @@ pub fn plan_seat_list_write(input: &SeatListWriteInput<'_>) -> Result<SeatListWr
 
         // Count check only when slots are consumed, so a removal-only list
         // (or a pure reactivation) is never refused by an over-cap state
-        if new_slots > 0 && !signer_returns {
+        if new_slots > 0 {
             let used = channel_seats_used(input.seats, now);
             if used + new_slots > entitlement.slot_cap as usize {
                 return Err(create_error!(SeatCapReached {

@@ -1093,8 +1093,8 @@ impl MongoDb {
         }
 
         // Decision 13 (W2): every newly claimed or reactivated user is a
-        // member of the server at commit. Claims need an active
-        // entitlement (the planner refused otherwise), whose server it is.
+        // member of the server at commit. Claims need an entitlement (the
+        // planner refused otherwise), whose server it is.
         if let SeatListWriteDecision::Apply(plan) = &decision {
             if !plan.claimed.is_empty() {
                 let server_id = protect_server

@@ -8,7 +8,7 @@ use iso8601_timestamp::Timestamp;
 use revolt_database::{
     events::rabbit::{InternalProtectedSeatRequestPayload, ProtectedSeatRequestPayload},
     util::protected_access::barred_privileged,
-    Database, RatelimitEvent, RatelimitEventType, User, AMQP,
+    Database, RatelimitEvent, RatelimitEventType, ServerProtectionState, User, AMQP,
 };
 use revolt_result::{create_error, Result};
 use rocket::tokio::{sync::Mutex, time::timeout};
@@ -16,6 +16,7 @@ use rocket::State;
 use rocket_empty::EmptyResponse;
 
 use super::protected_state::{has_seat, server_as_member};
+use crate::routes::channels::protected_seat_validation::require_protected_server_growth;
 
 /// How often one person may ask in one server
 const ASK_EVERY: Duration = Duration::from_secs(24 * 60 * 60);
@@ -76,11 +77,15 @@ impl Drop for Sending<'_> {
 ///
 /// Ask the owner of a Protected server for a seat, at most once a day: a
 /// second request that day is refused with the time left. The owner reads
-/// who asked, and gets at most one notification an hour.
+/// who asked, and gets at most one notification an hour. A request that went
+/// meanwhile, because the caller left or had a seat, is stored again when
+/// they ask again that day, and the owner isn't notified of it.
 ///
 /// Members only: a missing server and one the caller is not in get the same
-/// 404. Refused for an ordinary server, for someone who has a seat, and for
-/// an account that can't be given one (a bot, and staff but for the owner).
+/// 404. Refused for an ordinary server, for someone who has a seat, for an
+/// account that can't be given one (a bot, and staff but for the owner), and
+/// while the owner can give nobody a seat: the server's grant is missing or
+/// not active, or Protected servers take nobody new.
 #[openapi(tag = "E2EE")]
 #[post("/<target>/seat_request")]
 pub async fn request_seat(
@@ -104,6 +109,9 @@ pub async fn request_seat(
     if barred_privileged(&user, &server) {
         return Err(create_error!(InvalidOperation));
     }
+    if !takes_new_people(db, &server.id).await? {
+        return Err(create_error!(InvalidOperation));
+    }
     if has_seat(db, &user, &server).await? {
         return Err(create_error!(InvalidOperation));
     }
@@ -120,43 +128,67 @@ pub async fn request_seat(
     Ok(EmptyResponse)
 }
 
-/// Store the request of `user_id` and then notify the owner with `send`.
-/// The server's lock is given back in between, so a notification that takes
-/// long holds up nobody else.
+/// Whether a seat list that adds someone would be taken from the owner: the
+/// switch that `PUT /channels/:id/seats` asks, and an active grant. A server
+/// whose seats are all in use counts, as the owner can take one back.
+async fn takes_new_people(db: &Database, server_id: &str) -> Result<bool> {
+    if require_protected_server_growth().await.is_err() {
+        return Ok(false);
+    }
+    Ok(db
+        .fetch_server_protection(server_id)
+        .await?
+        .is_some_and(|row| row.state == ServerProtectionState::Active))
+}
+
+/// Store the request of `user_id` and then notify the owner with `send`,
+/// unless it is one they were notified of before. The server's lock is given
+/// back in between, so a notification that takes long holds up nobody else.
 async fn ask_owner<E: Debug>(
     db: &Database,
     server_id: &str,
     user_id: &str,
     send: impl Future<Output = std::result::Result<(), E>>,
 ) -> Result<()> {
-    {
+    let is_new = {
         let lock = lock_of(server_id);
         let _held = lock.lock().await;
-        store_request(db, server_id, user_id).await?;
+        store_request(db, server_id, user_id).await?
+    };
+    if is_new {
+        notify_owner(db, server_id, send).await;
     }
-    notify_owner(db, server_id, send).await;
     Ok(())
 }
 
 /// Store the request of `user_id` within their limit, which is kept apart
-/// from it: the request goes when the person leaves. The caller holds the
-/// server's lock.
-async fn store_request(db: &Database, server_id: &str, user_id: &str) -> Result<()> {
+/// from it: the request goes when the person leaves or is seated. Within the
+/// limit it is then stored again with the time they first asked at, so the
+/// owner finds it, but `false` is answered: it is no new one. The caller
+/// holds the server's lock.
+async fn store_request(db: &Database, server_id: &str, user_id: &str) -> Result<bool> {
     let asked = format!("{server_id}:{user_id}");
     let kind = RatelimitEventType::ServerSeatRequest;
     if let Some(last) = db
         .fetch_last_limited_at(&asked, kind.clone(), ASK_EVERY)
         .await?
     {
-        return Err(create_error!(InSlowmode {
-            retry_after: seconds_left(last, SystemTime::now())
-        }));
+        if db.has_server_seat_request(server_id, user_id).await? {
+            return Err(create_error!(InSlowmode {
+                retry_after: seconds_left(last, SystemTime::now())
+            }));
+        }
+        db.put_server_seat_request(server_id, user_id, Timestamp::from(last))
+            .await?;
+        return Ok(false);
     }
-    // Decides again that they are a member without a seat. It comes before
-    // the limit is used up: a request that failed may be sent again.
+    // Decides again that they are a member without a seat, in a server that
+    // takes new people. It comes before the limit is used up: a request that
+    // failed may be sent again.
     db.put_server_seat_request(server_id, user_id, Timestamp::now_utc())
         .await?;
-    RatelimitEvent::create(db, asked, kind).await
+    RatelimitEvent::create(db, asked, kind).await?;
+    Ok(true)
 }
 
 /// How long someone who last asked at `last` has to wait, in whole seconds
@@ -224,14 +256,18 @@ async fn notify_owner<E: Debug>(
 #[cfg(test)]
 mod tests {
     //! On whichever driver `TEST_DB` names. "Control" says what has to be
-    //! taken out of the code for the test to fail.
+    //! taken out of the code for the test to fail. Run under nextest (one
+    //! process per test): the tests that send requests overwrite the config.
 
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::{Duration, SystemTime};
 
+    use iso8601_timestamp::Timestamp;
     use revolt_database::{
         BotInformation, Database, PartialUser, RatelimitEvent, RatelimitEventType,
+        ServerProtectionState,
     };
+    use revolt_result::ErrorType;
     use rocket::http::{Method, Status};
     use rocket::tokio::time::timeout;
     use serde_json::Value;
@@ -239,9 +275,15 @@ mod tests {
 
     use super::{ask_owner, lock_of, notify_owner, seconds_left, ASK_EVERY, NOTIFY_EVERY};
     use crate::routes::servers::protected_state::fixture::{
-        assert_refused, store_server, world, Lists, Person, World,
+        assert_refused, store_server, switches_on, world, Lists, Person, World, DEVICES, SEATS,
     };
     use crate::util::test::rt;
+
+    /// The fixture's world while Protected servers take new people
+    async fn growing() -> World {
+        switches_on(|_| {}).await;
+        world(Lists::Second).await
+    }
 
     async fn ask(world: &World, person: &Person, server_id: &str) -> (Status, Value) {
         let path = format!("/servers/{}/seat_request", server_id);
@@ -333,23 +375,39 @@ mod tests {
             .is_some()
     }
 
+    /// Give `server_id` a grant of the fixture's size
+    async fn granted(world: &World, server_id: &str) {
+        world
+            .db()
+            .upsert_server_grant(
+                server_id,
+                SEATS,
+                DEVICES,
+                &world.owner.user.id,
+                Timestamp::now_utc(),
+            )
+            .await
+            .expect("the grant");
+    }
+
     /// Two members ask: both are stored, the owner is notified once, and in
-    /// another server once more. Asking again the same day is refused, also
-    /// after leaving, which deletes the request, and coming back; whoever has
-    /// left is no member any more.
+    /// another server once more. Asking again the same day is refused. After
+    /// leaving, which deletes the request, and coming back it is stored
+    /// again, once, and the owner isn't notified again; whoever has left is
+    /// no member any more.
     ///
     /// Controls: `ASK_EVERY` limit not asked (the second request of the day
-    /// is taken); the limit read from the stored request instead (it is
-    /// taken after coming back); the `NOTIFY_EVERY` limit not asked (two
-    /// notices); the server left out of either target.
+    /// is taken); the stored request not looked for in `store_request` (the
+    /// one after coming back is refused); the `NOTIFY_EVERY` limit not asked
+    /// (two notices); the server left out of either target.
     #[test]
     fn a_member_asks_once_a_day_and_the_owner_is_notified_once_an_hour() {
         rt().block_on(Box::pin(a_member_asks_once_a_day_case()))
     }
 
     async fn a_member_asks_once_a_day_case() {
+        let world = growing().await;
         declare_exchange().await;
-        let world = world(Lists::First).await;
         let id = &world.server.id;
         let other = world.new_member().await;
         for person in [&world.member, &other] {
@@ -385,14 +443,194 @@ mod tests {
             .join_server(&world.server, &world.member.user)
             .await;
         let again = ask(&world, &world.member, id).await;
-        assert_refused(&again, "InSlowmode", "after coming back");
-        assert_eq!(asking(&world, id).await, [other.user.id.clone()]);
+        assert_eq!(again.0, Status::NoContent, "after coming back: {:?}", again);
+        let mut stored = asking(&world, id).await;
+        stored.sort();
+        assert_eq!(stored, both);
+        assert_eq!(notices(&world, id).await, 1);
+        let again = ask(&world, &world.member, id).await;
+        assert_refused(&again, "InSlowmode", "twice after coming back");
 
         let (second, _) = store_server(&world.harness, &world.owner.user).await;
+        granted(&world, &second.id).await;
         world.harness.join_server(&second, &world.member.user).await;
         let answer = ask(&world, &world.member, &second.id).await;
         assert_eq!(answer.0, Status::NoContent, "{:?}", answer);
         assert_eq!(notices(&world, &second.id).await, 1);
+    }
+
+    /// Whoever asked within the day and whose request is gone, because they
+    /// left or had a seat meanwhile, has it stored again with the time they
+    /// asked at. The owner is not notified, however often that happens and
+    /// though no other notice holds it back, and the wait gets no longer.
+    ///
+    /// Controls: `is_new` not asked in `ask_owner` (the owner is notified);
+    /// the stored request not looked for in `store_request` (refused);
+    /// the current time stored instead of the first one.
+    #[test]
+    fn a_request_that_went_comes_back_without_a_notification() {
+        rt().block_on(Box::pin(a_request_that_went_comes_back_case()))
+    }
+
+    async fn a_request_that_went_comes_back_case() {
+        let world = growing().await;
+        let db = world.db();
+        let id = &world.server.id;
+        let member = &world.member.user.id;
+        let sent = AtomicUsize::new(0);
+        let send = || {
+            let sent = &sent;
+            async move {
+                sent.fetch_add(1, Ordering::SeqCst);
+                Ok::<(), &'static str>(())
+            }
+        };
+
+        // Two hours ago, longer than a notice holds back the next one
+        let event = Ulid::from_datetime(SystemTime::now() - Duration::from_secs(2 * 60 * 60));
+        db.insert_ratelimit_event(&RatelimitEvent {
+            id: event.to_string(),
+            target_id: format!("{}:{}", id, member),
+            event_type: RatelimitEventType::ServerSeatRequest,
+        })
+        .await
+        .expect("the event");
+
+        for round in 0..3 {
+            ask_owner(db, id, member, send())
+                .await
+                .expect("stored again");
+            let stored = db.fetch_server_seat_requests(id).await.expect("read");
+            assert_eq!(stored.len(), 1, "round {}", round);
+            assert_eq!(&stored[0].user_id, member);
+            assert_eq!(stored[0].at, Timestamp::from(event.datetime()));
+
+            let error = ask_owner(db, id, member, send())
+                .await
+                .expect_err("it is there");
+            let ErrorType::InSlowmode { retry_after } = error.error_type else {
+                panic!("round {}: {:?}", round, error);
+            };
+            assert!(retry_after <= 22 * 60 * 60, "{} seconds", retry_after);
+            db.delete_server_seat_requests(member, Some(id))
+                .await
+                .expect("it goes");
+        }
+        assert_eq!(sent.load(Ordering::SeqCst), 0);
+        assert_eq!(notices(&world, id).await, 0);
+
+        // Someone else's is a new one
+        let other = world.new_member().await;
+        ask_owner(db, id, &other.user.id, send())
+            .await
+            .expect("a request");
+        assert_eq!(sent.load(Ordering::SeqCst), 1);
+    }
+
+    /// `person` is refused, and it changes nothing: no request, no limit
+    /// used, no notice
+    async fn assert_nothing_asked(world: &World, person: &Person, server_id: &str, case: &str) {
+        let had = counted(world, person, server_id).await;
+        let before = (
+            asking(world, server_id).await,
+            notices(world, server_id).await,
+        );
+        let answer = ask(world, person, server_id).await;
+        assert_refused(&answer, "InvalidOperation", case);
+        let after = (
+            asking(world, server_id).await,
+            notices(world, server_id).await,
+        );
+        assert_eq!(after, before, "{}", case);
+        assert_eq!(counted(world, person, server_id).await, had, "{}", case);
+    }
+
+    /// Where the owner can give nobody a seat nobody asks for one: before
+    /// the first grant, in its grace period, frozen, expired, closed by staff
+    /// and while the server is being deleted. The try is not used up: once
+    /// the grant is active again the same person asks. That every seat is in
+    /// use stops nobody.
+    ///
+    /// Controls: `takes_new_people` not asked in `request_seat` (someone who
+    /// asked before is told to wait in the expired server); that, and the
+    /// state not asked by the driver either (each request is stored); the
+    /// free seats asked as well
+    #[test]
+    fn nobody_asks_where_no_seat_can_be_given() {
+        rt().block_on(Box::pin(nobody_asks_where_no_seat_can_be_given_case()))
+    }
+
+    async fn nobody_asks_where_no_seat_can_be_given_case() {
+        use ServerProtectionState::{Active, Expired, Frozen, Grace};
+
+        let world = growing().await;
+        let db = world.db();
+        let now = Timestamp::now_utc();
+        let member = &world.member;
+
+        let mut others = Vec::new();
+        for _ in 0..3 {
+            let (server, _) = store_server(&world.harness, &world.owner.user).await;
+            world.harness.join_server(&server, &member.user).await;
+            others.push(server.id);
+        }
+        let [never, closed, ending] = &others[..] else {
+            unreachable!()
+        };
+        granted(&world, closed).await;
+        db.terminate_server_protection(closed, &world.staff.user.id, "abuse", now)
+            .await
+            .expect("closed");
+        granted(&world, ending).await;
+        db.begin_server_ending(ending, now).await.expect("ending");
+        assert_nothing_asked(&world, member, never, "never granted").await;
+        assert_nothing_asked(&world, member, closed, "closed by staff").await;
+        assert_nothing_asked(&world, member, ending, "being deleted").await;
+
+        let id = &world.server.id;
+        for (from, to) in [(Active, Grace), (Grace, Frozen)] {
+            assert!(db
+                .set_server_protection_state(id, from, to, now)
+                .await
+                .expect("the state"));
+            assert_nothing_asked(&world, member, id, &format!("{:?}", to)).await;
+        }
+
+        assert!(db
+            .set_server_protection_state(id, Frozen, Active, now)
+            .await
+            .expect("the state"));
+        // As many as are in use: the owner's and the one of `seated`
+        db.upsert_server_grant(id, 2, DEVICES, &world.owner.user.id, now)
+            .await
+            .expect("a smaller grant");
+        let answer = ask(&world, member, id).await;
+        assert_eq!(answer.0, Status::NoContent, "{:?}", answer);
+        assert_eq!(asking(&world, id).await, [member.user.id.clone()]);
+
+        assert!(db
+            .set_server_protection_state(id, Active, Expired, now)
+            .await
+            .expect("the state"));
+        let other = world.new_member().await;
+        for person in [member, &other] {
+            assert_nothing_asked(&world, person, id, "expired").await;
+        }
+    }
+
+    /// While Protected servers take nobody new, asking is refused as well,
+    /// though the grant is active.
+    ///
+    /// Control: the switch not asked in `takes_new_people`
+    #[test]
+    fn nobody_asks_while_nobody_new_is_taken() {
+        rt().block_on(Box::pin(nobody_asks_while_nobody_new_is_taken_case()))
+    }
+
+    async fn nobody_asks_while_nobody_new_is_taken_case() {
+        switches_on(|settings| settings.features.protected_channels.servers = false).await;
+        let world = world(Lists::Second).await;
+        assert_nothing_asked(&world, &world.member, &world.server.id, "switched off").await;
     }
 
     /// What the two limits read is still stored for as long as they look
@@ -431,8 +669,13 @@ mod tests {
         assert_eq!(seconds_left(ago(25 * HOUR * 1_000), now), 0);
         assert_eq!(seconds_left(now + Duration::from_secs(9), now), 24 * HOUR);
 
-        let world = world(Lists::First).await;
+        let world = growing().await;
         let id = &world.server.id;
+        world
+            .db()
+            .put_server_seat_request(id, &world.member.user.id, Timestamp::from(now))
+            .await
+            .expect("the request");
         let asked_ago = |person: &Person, hours: u64| RatelimitEvent {
             id: Ulid::from_datetime(now - Duration::from_secs(hours * HOUR)).to_string(),
             target_id: format!("{}:{}", id, person.user.id),
@@ -476,9 +719,10 @@ mod tests {
     }
 
     async fn requests_wait_only_for_their_own_server_case() {
-        let world = world(Lists::First).await;
+        let world = growing().await;
         let id = &world.server.id;
         let (second, _) = store_server(&world.harness, &world.owner.user).await;
+        granted(&world, &second.id).await;
         world.harness.join_server(&second, &world.member.user).await;
 
         let lock = lock_of(id);
@@ -511,7 +755,7 @@ mod tests {
     }
 
     async fn a_notification_that_failed_does_not_count_case() {
-        let world = world(Lists::First).await;
+        let world = growing().await;
         let id = &world.server.id;
         let sent = AtomicUsize::new(0);
         let send = |answer: Result<(), &'static str>| {
@@ -544,7 +788,7 @@ mod tests {
     }
 
     async fn a_stuck_notification_case() {
-        let world = world(Lists::First).await;
+        let world = growing().await;
         let id = &world.server.id;
         let sent = AtomicUsize::new(0);
         let stuck = || {
@@ -604,8 +848,8 @@ mod tests {
     }
 
     async fn requests_at_the_same_moment_count_each_case() {
+        let world = growing().await;
         declare_exchange().await;
-        let world = world(Lists::First).await;
         let id = &world.server.id;
         let other = world.new_member().await;
         // The logins first, so that nothing but the requests takes time
@@ -647,7 +891,7 @@ mod tests {
     }
 
     async fn an_account_that_cannot_be_seated_case() {
-        let world = world(Lists::First).await;
+        let world = growing().await;
         let id = &world.server.id;
         let bot = world.new_member().await;
         let partial = PartialUser {
@@ -683,7 +927,7 @@ mod tests {
     }
 
     async fn someone_with_a_seat_does_not_ask_case() {
-        let world = world(Lists::First).await;
+        let world = growing().await;
         let id = &world.server.id;
         for (person, case) in [(&world.seated, "seated"), (&world.owner, "the owner")] {
             let answer = ask(&world, person, id).await;

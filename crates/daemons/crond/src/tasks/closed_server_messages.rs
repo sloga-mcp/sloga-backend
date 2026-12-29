@@ -434,14 +434,20 @@ mod tests {
     //! Run on the driver `TEST_DB` names, REFERENCE and MONGODB, never
     //! without it: `DatabaseInfo::Test` panics then.
 
-    use std::cell::{Cell, RefCell};
+    use std::{
+        cell::{Cell, RefCell},
+        collections::BTreeMap,
+    };
 
+    use futures::TryStreamExt;
     use iso8601_timestamp::Duration as Span;
     use revolt_database::{
-        test_teardown::TestDatabaseGuard, ungranted_protection, Channel, ChannelEntitlement,
-        ChannelEntitlementSource, ChannelEntitlementState, DatabaseInfo, Message, MlsGroup,
-        MlsGroupKind, MlsMemberDevice, Server, ServerLegalHold, ServerProtection,
-        ServerProtectionState,
+        mongodb::bson::{doc, Document},
+        test_teardown::TestDatabaseGuard,
+        ungranted_protection, Channel, ChannelEntitlement, ChannelEntitlementSource,
+        ChannelEntitlementState, DatabaseInfo, File, Message, MlsCommit, MlsGroup, MlsGroupKind,
+        MlsHistoryLink, MlsJoinIntent, MlsMemberDevice, Poll, PollVote, Server, ServerLegalHold,
+        ServerProtection, ServerProtectionState, SoftResReserveRow, SoftResSheet,
     };
     use serde_json::json;
 
@@ -451,6 +457,7 @@ mod tests {
     const FIRST: &str = "01CSMSERVER00000000000000A";
     const SECOND: &str = "01CSMSERVER00000000000000B";
     const THIRD: &str = "01CSMSERVER00000000000000C";
+    const DEVICE: &str = "00000000000000000000000000000001";
     /// What the messages say
     const SAID: &str = "a secret";
 
@@ -517,17 +524,35 @@ mod tests {
 
     /// Let `channel_id` say that it is still in use
     async fn still_live(db: &Database, server_id: &str, channel_id: &str) {
+        entitle(
+            db,
+            server_id,
+            channel_id,
+            ChannelEntitlementState::Active,
+            true,
+        )
+        .await;
+    }
+
+    /// Store an entitlement of `channel_id`, of its own or of its server
+    async fn entitle(
+        db: &Database,
+        server_id: &str,
+        channel_id: &str,
+        state: ChannelEntitlementState,
+        server_scope: bool,
+    ) {
         let entitlement = ChannelEntitlement {
-            id: format!("{server_id}-entitlement"),
+            id: format!("{channel_id}-entitlement"),
             channel_id: channel_id.to_string(),
             server_id: server_id.to_string(),
             source: ChannelEntitlementSource::AdminGrant,
             slot_cap: 10,
             device_cap: Some(4),
-            state: ChannelEntitlementState::Active,
+            state,
             granted_by: STAFF.to_string(),
             created_at: at(0),
-            server_scope: true,
+            server_scope,
         };
         store!(
             db,
@@ -535,6 +560,35 @@ mod tests {
             entitlement,
             entitlement.id.clone()
         );
+    }
+
+    /// Store a Text group of `channel_id`
+    async fn add_group(db: &Database, id: &str, channel_id: &str, open: bool) {
+        let device = MlsMemberDevice {
+            user_id: STAFF.to_string(),
+            device_id: DEVICE.to_string(),
+        };
+        let group = MlsGroup {
+            id: id.to_string(),
+            channel_id: channel_id.to_string(),
+            open,
+            created_by: device.clone(),
+            created_at: at(0),
+            current_epoch: 0,
+            members: vec![device],
+            closed_at: (!open).then(|| at(0)),
+            superseded_by: None,
+            kind: MlsGroupKind::Text,
+            generation: None,
+            seat_list_ad_sha256: None,
+            pending_removals: vec![],
+            member_added: vec![],
+            pending_device_removals: vec![],
+            signer_lost: None,
+            rejoin_readd: vec![],
+            history_visible_at_create: None,
+        };
+        store!(db, mls_groups, group, group.id.clone());
     }
 
     /// A Protected server in `state` with one channel that holds `messages`
@@ -560,32 +614,246 @@ mod tests {
         let row: ServerProtection = ungranted_protection(id, state, STAFF, at(0));
         store!(db, server_protections, row, id.to_string());
 
-        let device = MlsMemberDevice {
-            user_id: STAFF.to_string(),
-            device_id: "00000000000000000000000000000001".to_string(),
-        };
-        let group = MlsGroup {
-            id: format!("group-of-{id}"),
-            channel_id: channel_id.clone(),
-            open: false,
-            created_by: device.clone(),
-            created_at: at(0),
-            current_epoch: 0,
-            members: vec![device],
-            closed_at: Some(at(0)),
-            superseded_by: None,
-            kind: MlsGroupKind::Text,
-            generation: None,
-            seat_list_ad_sha256: None,
-            pending_removals: vec![],
-            member_added: vec![],
-            pending_device_removals: vec![],
-            signer_lost: None,
-            rejoin_readd: vec![],
-            history_visible_at_create: None,
-        };
-        store!(db, mls_groups, group, group.id.clone());
+        add_group(db, &format!("group-of-{id}"), &channel_id, false).await;
         channel_id
+    }
+
+    /// A row from what is stored of it
+    fn read<T: serde::de::DeserializeOwned>(row: serde_json::Value) -> T {
+        serde_json::from_value(row).expect("a row")
+    }
+
+    /// Give a channel a message with a file, a poll with a vote and a sheet
+    /// with a reserve, each on a message of its own
+    async fn add_plain_messages(db: &Database, server_id: &str, channel_id: &str) {
+        let message = |what: &str| Message {
+            id: format!("{channel_id}-{what}"),
+            channel: channel_id.to_string(),
+            author: STAFF.to_string(),
+            content: Some(SAID.to_string()),
+            ..Default::default()
+        };
+
+        let mut with_file = message("file");
+        let file: File = read(json!({
+            "_id": format!("file-of-{channel_id}"),
+            "tag": "attachments",
+            "filename": "notes.txt",
+            "metadata": { "type": "Text" },
+            "content_type": "text/plain",
+            "size": 5,
+            "used_for": { "type": "Message", "id": &with_file.id },
+        }));
+        db.insert_attachment(&file).await.expect("a file");
+        with_file.attachments = Some(vec![file]);
+
+        let with_poll = message("poll");
+        let poll: Poll = read(json!({
+            "_id": format!("poll-of-{channel_id}"),
+            "message": &with_poll.id,
+            "channel": channel_id,
+            "server": server_id,
+            "author": STAFF,
+            "question": "When?",
+            "answers": [{ "id": 0, "text": "Now" }, { "id": 1, "text": "Later" }],
+            "expires_at": 0,
+        }));
+        let vote = PollVote {
+            id: format!("{}:{STAFF}", poll.id),
+            poll: poll.id.clone(),
+            user: STAFF.to_string(),
+            channel: channel_id.to_string(),
+            answer_ids: vec![1],
+        };
+        store!(db, polls, poll, poll.id.clone());
+        store!(db, poll_votes, vote, vote.id.clone());
+
+        let with_sheet = message("sheet");
+        let sheet: SoftResSheet = read(json!({
+            "_id": format!("sheet-of-{channel_id}"),
+            "message": &with_sheet.id,
+            "channel": channel_id,
+            "server": server_id,
+            "creator": STAFF,
+            "title": "Raid",
+            "edition": "era",
+            "raids": ["molten_core"],
+            "reserves_per_user": 2,
+            "created_at": 0,
+        }));
+        let reserve: SoftResReserveRow = read(json!({
+            "_id": format!("{}:{STAFF}", sheet.id),
+            "sheet": &sheet.id,
+            "user": STAFF,
+            "channel": channel_id,
+            "character_name": "Someone",
+            "class": "warrior",
+            "items": [1],
+            "plus_ones": 0,
+            "edited_at": 0,
+        }));
+        store!(db, softres_sheets, sheet, sheet.id.clone());
+        store!(db, softres_reserves, reserve, reserve.id.clone());
+
+        for message in [with_file, with_poll, with_sheet] {
+            store!(db, messages, message, message.id.clone());
+        }
+    }
+
+    /// Give a channel a Text group with a commit, a history link and a join
+    /// intent, and an encrypted message of that group
+    async fn add_encrypted_messages(db: &Database, channel_id: &str, open: bool) {
+        let group = format!("group-of-{channel_id}");
+        add_group(db, &group, channel_id, open).await;
+
+        let commit: MlsCommit = read(json!({
+            "_id": MlsCommit::composite_id(&group, 1),
+            "group_id": &group,
+            "epoch": 1,
+            "committer": { "user_id": STAFF, "device_id": DEVICE },
+            "commit": "AAAA",
+            "size": 3,
+            "added": [],
+            "removed": [],
+            "created_at": at(0),
+        }));
+        store!(db, mls_commits, commit, commit.id.clone());
+        let link: MlsHistoryLink = read(json!({
+            "_id": MlsHistoryLink::composite_id(&group, 1, STAFF),
+            "group_id": &group,
+            "epoch": 1,
+            "prev_group_id": &group,
+            "prev_epoch": 0,
+            "nonce": "AAAA",
+            "ciphertext": "AAAA",
+            "writer_user_id": STAFF,
+            "writer_device_id": DEVICE,
+            "signature": "AAAA",
+            "size": 3,
+            "created_at": at(0),
+        }));
+        store!(db, mls_history_links, link, link.id.clone());
+        let intent: MlsJoinIntent = read(json!({
+            "_id": MlsJoinIntent::composite_id(&group, STAFF, DEVICE),
+            "group_id": &group,
+            "user_id": STAFF,
+            "device_id": DEVICE,
+            "key_package_ref": "ref",
+            "signature": "AAAA",
+            "created_at": at(0),
+        }));
+        store!(db, mls_join_intents, intent, intent.id.clone());
+
+        let message = Message {
+            id: format!("{channel_id}-encrypted"),
+            channel: channel_id.to_string(),
+            author: STAFF.to_string(),
+            encrypted: Some(read(json!({
+                "v": 1,
+                "group_id": &group,
+                "epoch": 1,
+                "sender_device_id": DEVICE,
+                "nonce": "AAAA",
+                "ciphertext": "AAAA",
+                "sig": "AAAA",
+            }))),
+            ..Default::default()
+        };
+        store!(db, messages, message, message.id.clone());
+    }
+
+    /// An ordinary server with `channels`: the name of each and, if it is
+    /// protected, the state of the entitlement it has of its own
+    async fn ordinary_server(
+        db: &Database,
+        id: &str,
+        channels: &[(&str, Option<ChannelEntitlementState>)],
+    ) {
+        let mut ids = Vec::new();
+        for (name, state) in channels {
+            let channel_id = format!("{id}-{name}");
+            let channel: Channel = read(json!({
+                "channel_type": "TextChannel",
+                "_id": &channel_id,
+                "server": id,
+                "name": name,
+                "protected": state.is_some(),
+            }));
+            store!(db, channels, channel, channel_id.clone());
+            // A protected channel keeps those from before it was protected
+            add_plain_messages(db, id, &channel_id).await;
+            if let Some(state) = state {
+                entitle(db, id, &channel_id, state.clone(), false).await;
+                let open = *state == ChannelEntitlementState::Active;
+                add_encrypted_messages(db, &channel_id, open).await;
+            }
+            ids.push(channel_id);
+        }
+        let server: Server = read(json!({
+            "_id": id,
+            "owner": STAFF,
+            "name": "ordinary",
+            "channels": ids,
+            "default_permissions": 0,
+        }));
+        assert!(!server.protected_mode);
+        db.insert_server(&server).await.expect("server");
+    }
+
+    /// Every row of the database, by collection. In memory, of all those a
+    /// server, its messages or its protected channels have rows in
+    async fn everything(db: &Database) -> BTreeMap<String, Vec<String>> {
+        let mut all = BTreeMap::new();
+        match db {
+            Database::Reference(reference) => {
+                macro_rules! keep {
+                    ($($rows:ident)+) => {$({
+                        let rows = reference.$rows.lock().await;
+                        let rows = rows.values().map(|row| format!("{row:?}")).collect();
+                        all.insert(stringify!($rows).to_string(), rows);
+                    })+};
+                }
+                keep!(
+                    servers server_protections server_legal_holds server_slots
+                    channels channel_entitlements channel_seats channel_seat_lists
+                    channel_reservations protected_channel_blobs protected_channel_storage
+                    protected_server_storage messages message_expiries files polls poll_votes
+                    softres_sheets softres_reserves mls_groups mls_commits mls_history_links
+                    mls_join_intents history_wipe_leases ratelimit_events
+                );
+            }
+            Database::MongoDb(mongo) => {
+                let names = mongo.db().list_collection_names().await;
+                for name in names.expect("the collections") {
+                    let rows = mongo.col::<Document>(&name).find(doc! {}).await;
+                    let rows: Vec<Document> =
+                        rows.expect("find").try_collect().await.expect("every row");
+                    let rows = rows.iter().map(|row| row.to_string()).collect();
+                    all.insert(name, rows);
+                }
+            }
+        }
+        for rows in all.values_mut() {
+            let rows: &mut Vec<String> = rows;
+            rows.sort();
+        }
+        all
+    }
+
+    /// The same rows without `txn_serial` of the MLS groups. Nothing reads
+    /// it: a transaction raises it to lock the row, also one that refuses
+    fn without_lock_counter(
+        mut all: BTreeMap<String, Vec<String>>,
+    ) -> BTreeMap<String, Vec<String>> {
+        const COUNTER: &str = ", \"txn_serial\": ";
+        for row in all.get_mut("mls_groups").into_iter().flatten() {
+            if let Some(start) = row.find(COUNTER) {
+                let value = &row[start + COUNTER.len()..];
+                let digits = value.chars().take_while(char::is_ascii_digit).count();
+                row.replace_range(start..start + COUNTER.len() + digits, "");
+            }
+        }
+        all
     }
 
     /// How many messages and Text groups a server has
@@ -828,6 +1096,104 @@ mod tests {
         assert_eq!(fake.alerts(), Vec::<String>::new());
         assert_eq!(left(&db, SECOND).await, (2, 1));
         assert_eq!(row(&db, SECOND).await.messages_delete_after, None);
+    }
+
+    /// Deleting is on while nobody can make a Protected server, and there are
+    /// only ordinary servers, with ordinary channels and with protected ones
+    /// of their own in every state. However late it is, no run deletes a
+    /// row, writes a date or reports anything: the database is the same to
+    /// the last field. When the list of closed servers is wrong and names
+    /// them, every piece is refused, and all that changes is the counter by
+    /// which a group row is locked. A closed Protected server that is added in the end
+    /// loses its messages, so the runs do work, and no ordinary row changes.
+    ///
+    /// Controls: the conditions on the server and on its row left out where
+    /// a piece is claimed (`ended_server_stop`, `claim_ended_server`), which
+    /// empties the channels without an entitlement; the answer of
+    /// `schedule_ended_server` not looked at in `schedule` (reports); the
+    /// messages of a piece not filtered by channel
+    #[tokio::test]
+    async fn ordinary_servers_and_their_protected_channels_keep_everything() {
+        use ChannelEntitlementState::{Active, Deleted, Frozen, Grace};
+
+        let protected = revolt_config::config().await.features.protected_channels;
+        assert!(
+            !protected.servers,
+            "this test is about the switch being off"
+        );
+
+        let (db, _guard) = test_db().await;
+        ordinary_server(&db, FIRST, &[("general", None), ("more", None)]).await;
+        ordinary_server(
+            &db,
+            SECOND,
+            &[
+                ("general", None),
+                ("active", Some(Active)),
+                ("grace", Some(Grace)),
+                ("frozen", Some(Frozen)),
+                ("ended", Some(Deleted)),
+            ],
+        )
+        .await;
+        let before = everything(&db).await;
+        // Three plain ones in each channel, and one of each group
+        assert_eq!(before["messages"].len(), 7 * 3 + 4);
+        assert_eq!(before["mls_groups"].len(), 4);
+        assert_eq!(before["mls_history_links"].len(), 4);
+
+        // From the first look to more than ten years later
+        let fake = Fake::new(&db, at(0));
+        let mut said = Said::default();
+        for hours in [0, 23, 24, 25, 1_000, 100_000] {
+            fake.now.set(at(hours));
+            let counts = run(&fake, RUN_LIMIT, &mut said).await.expect("a run");
+            assert_eq!(counts, Counts::default(), "{hours} hours");
+            assert_eq!(everything(&db).await, before, "{hours} hours");
+        }
+        // As in production, with the time it is
+        let live = Live { db: &db };
+        let counts = run(&live, RUN_LIMIT, &mut said).await.expect("a run");
+        assert_eq!(counts, Counts::default());
+        assert_eq!(everything(&db).await, before);
+        assert_eq!(fake.lists.get(), 6);
+        assert_eq!(fake.alerts(), Vec::<String>::new());
+        assert_eq!(fake.told(), Vec::<String>::new());
+        assert!(said.0.is_empty());
+
+        // A wrong list
+        for id in [FIRST, SECOND] {
+            assert!(!schedule(&fake, id).await.expect("an answer"));
+            let mut limit = RUN_LIMIT;
+            let reached = clear_server(&fake, id, &mut limit, &mut said).await;
+            assert_eq!(reached.expect("an answer"), Reached::Refused);
+            assert_eq!(limit, RUN_LIMIT);
+        }
+        let refused = everything(&db).await;
+        assert_eq!(without_lock_counter(refused.clone()), before);
+        let before = refused;
+        assert_eq!(fake.alerts(), Vec::<String>::new());
+        assert_eq!(fake.told(), Vec::<String>::new());
+
+        server(&db, THIRD, ServerProtectionState::Terminated, 3).await;
+        for (hours, scheduled, rows, done) in [(0, 1, 0, 0), (24, 0, 4, 1), (1_000, 0, 0, 0)] {
+            fake.now.set(at(hours));
+            let counts = run(&fake, RUN_LIMIT, &mut said).await.expect("a run");
+            let wanted = Counts {
+                scheduled,
+                rows,
+                done,
+                ..Default::default()
+            };
+            assert_eq!(counts, wanted, "{hours} hours");
+        }
+        assert_eq!(left(&db, THIRD).await, (0, 0));
+        let after = everything(&db).await;
+        for (collection, rows) in &before {
+            for row in rows {
+                assert!(after[collection].contains(row), "{collection}: {row}");
+            }
+        }
     }
 
     /// The limit is for the whole run. What it leaves goes in the next one,

@@ -102,7 +102,17 @@ where
     .await
 }
 
+/// Make `user(n)` a member, if they are none: a second `insert` fails. Rows
+/// from the round before may be there, because the Reference driver deletes
+/// a server without its members, and a server's row can go alone
 async fn join(db: &Database, n: u32) {
+    match db.fetch_member(SERVER, &user(n)).await {
+        Ok(_) => return,
+        Err(error) => assert!(
+            matches!(error.error_type, ErrorType::NotFound),
+            "a member: {error:?}"
+        ),
+    }
     db.insert_or_merge_member(&Member {
         id: MemberCompositeKey {
             server: SERVER.to_string(),
@@ -217,6 +227,22 @@ async fn put(
     store::put_list(db, channel_id, &next, now).await
 }
 
+/// `put` while adding people is switched off
+async fn put_with_adding_off(
+    db: &Database,
+    channel_id: &str,
+    seats: &[u32],
+    now: Timestamp,
+) -> Result<SeatListWriteOutcome> {
+    let stored = db
+        .fetch_seat_list(channel_id)
+        .await
+        .expect("fetch")
+        .expect("a list");
+    let next = list(channel_id, stored.version + 1, seats);
+    store::put_list_with(db, channel_id, &next, false, now).await
+}
+
 /// The one place here that writes a list without the signer's directory
 /// facts, in a module of its own that is marked as test code: a scan of the
 /// sources checks that no other code does
@@ -230,7 +256,17 @@ mod store {
         list: &SeatListSubmission,
         now: Timestamp,
     ) -> Result<SeatListWriteOutcome> {
-        db.put_seat_list_unchecked(channel_id, list, true, now, Some("test"))
+        put_list_with(db, channel_id, list, true, now).await
+    }
+
+    pub async fn put_list_with(
+        db: &Database,
+        channel_id: &str,
+        list: &SeatListSubmission,
+        allow_claims: bool,
+        now: Timestamp,
+    ) -> Result<SeatListWriteOutcome> {
+        db.put_seat_list_unchecked(channel_id, list, allow_claims, now, Some("test"))
             .await
     }
 }
@@ -1446,10 +1482,10 @@ async fn deleting_a_channel_keeps_the_cooldowns() {
 /// Removing people works in every state of the server and of the channel's
 /// row, over the limit, and with no grant row at all, by a list, by leaving
 /// and by losing access. Seating someone works in one state only, but the
-/// owner's own seat comes back in every state.
+/// owner's own seat comes back in every state, alone.
 /// Control: a list or a release that needs the grant to be readable or
 /// active, or the server to be within its limit, whatever it does; for the
-/// owner, their seat refused like anyone's
+/// owner, their seat refused like anyone's, or someone let in with them
 #[tokio::test]
 async fn people_can_always_be_removed() {
     use ServerProtectionState::{Active, Ending, Expired, Frozen, Grace, Terminated};
@@ -1507,6 +1543,11 @@ async fn people_can_always_be_removed() {
                     .release_channel_seat(&id, &user(0), seated_at, cause, at(0))
                     .await
                     .unwrap_or_else(|error| panic!("{what}: {error:?}")));
+                if state != Active {
+                    let error = error_of(put(&db, &id, &[0, 3], at(0)).await);
+                    assert!(matches!(error, ErrorType::InvalidOperation), "{what}");
+                    assert_eq!(holds(&db, 3).await, Default::default(), "{what}");
+                }
                 put(&db, &id, &[0], at(0))
                     .await
                     .unwrap_or_else(|error| panic!("{what}: {error:?}"));
@@ -1546,6 +1587,64 @@ async fn people_can_always_be_removed() {
                 .count(),
             0
         );
+    });
+}
+
+/// With adding switched off, a list that removes someone lands in every
+/// state of the server, also when it brings the owner's own seat back.
+/// Nobody else is let in with it: not a new person, and not one who was
+/// seated before.
+/// Control: the signer's return refused like any claim while adding is off,
+/// or the switch not asked at all (the active server lets person 3 in)
+#[tokio::test]
+async fn the_owner_removes_people_while_adding_is_off() {
+    use ServerProtectionState::{Active, Ending, Expired, Frozen, Grace, Terminated};
+
+    database_test!(|db| async move {
+        granted(&db, 10).await;
+        let id = create(&db, &[0], at(0)).await;
+        for state in [Active, Grace, Frozen, Expired, Terminated, Ending] {
+            put_state(&db, &id, Active, 10).await;
+            for people in [&[0][..], &[0, 1, 2]] {
+                put(&db, &id, people, at(0)).await.expect("seat");
+            }
+            put_state(&db, &id, state, 10).await;
+
+            let seated_at = seat_of(&db, &id, 0).await.expect("a seat").seated_at;
+            let cause = SeatReleaseCause::AccessLost;
+            assert!(db
+                .release_channel_seat(&id, &user(0), seated_at, cause, at(0))
+                .await
+                .expect("release"));
+
+            let refused = |error: &ErrorType| match state {
+                Active => matches!(error, ErrorType::FeatureDisabled { .. }),
+                _ => matches!(error, ErrorType::InvalidOperation),
+            };
+            for people in [&[0, 1, 3][..], &[0, 3]] {
+                let error = error_of(put_with_adding_off(&db, &id, people, at(0)).await);
+                assert!(refused(&error), "{state:?}: {error:?}");
+                assert_eq!(holds(&db, 0).await, Default::default(), "{state:?}");
+                assert_eq!(holds(&db, 3).await, Default::default(), "{state:?}");
+            }
+
+            let outcome = put_with_adding_off(&db, &id, &[0, 1], at(0))
+                .await
+                .unwrap_or_else(|error| panic!("{state:?}: {error:?}"));
+            assert_eq!(outcome.claimed, vec![user(0)], "{state:?}");
+            assert_eq!(outcome.released, vec![user(2)], "{state:?}");
+            assert_eq!(holds(&db, 0).await.0, only(&[&id]), "{state:?}");
+            assert_eq!(holds(&db, 2).await, Default::default(), "{state:?}");
+
+            // Person 2 was seated a moment ago, and is an addition all the
+            // same. A removal alone lands
+            let error = error_of(put_with_adding_off(&db, &id, &[0, 1, 2], at(0)).await);
+            assert!(refused(&error), "{state:?}: {error:?}");
+            let outcome = put_with_adding_off(&db, &id, &[0], at(0))
+                .await
+                .unwrap_or_else(|error| panic!("{state:?}: {error:?}"));
+            assert_eq!(outcome.released, vec![user(1)], "{state:?}");
+        }
     });
 }
 
@@ -2476,6 +2575,48 @@ async fn a_seat_request_is_kept_once_per_member() {
             .await
             .expect("delete");
         assert_eq!(asking(db.clone()).await, vec![]);
+    });
+}
+
+/// A request is stored only while the owner can give a seat, whatever the
+/// caller looked at before. How many seats are free is not asked: the owner
+/// can take one back.
+///
+/// Control: `claim_active_grant` left out of `put_seat_request_attempt`
+/// (Mongo), `active` not asked in `put_server_seat_request` (Reference)
+#[tokio::test]
+async fn a_seat_is_asked_for_only_where_one_can_be_given() {
+    use ServerProtectionState::{Active, Ending, Expired, Frozen, Grace, Terminated};
+
+    database_test!(|db| async move {
+        ungranted(&db).await;
+        let ask =
+            |db: Database| async move { db.put_server_seat_request(SERVER, &user(2), at(0)).await };
+        let asks = |db: Database, n: u32| async move {
+            db.has_server_seat_request(SERVER, &user(n))
+                .await
+                .expect("read")
+        };
+
+        let error = error_of(ask(db.clone()).await);
+        assert!(
+            matches!(error, ErrorType::InvalidOperation),
+            "never granted: {error:?}"
+        );
+        for state in [Grace, Frozen, Expired, Terminated, Ending] {
+            put_protection(&db, &protection(SERVER, state)).await;
+            let error = error_of(ask(db.clone()).await);
+            assert!(
+                matches!(error, ErrorType::InvalidOperation),
+                "{state:?}: {error:?}"
+            );
+            assert!(!asks(db.clone(), 2).await, "{state:?}");
+        }
+
+        put_protection(&db, &protection(SERVER, Active)).await;
+        assert!(ask(db.clone()).await.expect("a request"));
+        assert!(asks(db.clone(), 2).await);
+        assert!(!asks(db.clone(), 3).await);
     });
 }
 

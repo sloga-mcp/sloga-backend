@@ -741,8 +741,8 @@ impl AbstractProtectedChannels for ReferenceDb {
             caller,
             now,
         })?;
-        // Claims need an active entitlement (the planner refused
-        // otherwise), whose server it is; without one nobody is a member
+        // Claims need an entitlement (the planner refused otherwise), whose
+        // server it is; without one nobody is a member
         let server_id = entitlement
             .as_ref()
             .map(|entitlement| entitlement.server_id.as_str())

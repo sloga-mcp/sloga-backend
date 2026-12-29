@@ -14208,6 +14208,12 @@ mod permission_tests {
             "the moderation topic; names no server",
         ),
         (
+            "core/database/src/models/servers/model.rs",
+            1,
+            "who may create a Protected server; it refuses all but staff, and there is no \
+             server yet",
+        ),
+        (
             "core/database/src/models/users/ops/reference.rs",
             1,
             "a query over new accounts",
@@ -14260,6 +14266,11 @@ mod permission_tests {
         ),
         (
             "delta/src/routes/admin/prot_terminate.rs",
+            1,
+            "a staff-only route",
+        ),
+        (
+            "delta/src/routes/admin/server_terminate.rs",
             1,
             "a staff-only route",
         ),
@@ -14318,6 +14329,16 @@ mod permission_tests {
             "delta/src/routes/safety/user_unsuspend.rs",
             1,
             "a staff-only route",
+        ),
+        (
+            "delta/src/routes/servers/protected_grant.rs",
+            1,
+            "an owner's own server; it refuses all but staff, and staff who did not create it",
+        ),
+        (
+            "delta/src/routes/servers/protected_state.rs",
+            1,
+            "tells the app whether the owner is staff; allows nothing",
         ),
         (
             "delta/src/routes/servers/server_edit.rs",

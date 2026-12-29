@@ -563,17 +563,21 @@ impl AbstractServerProtection for ReferenceDb {
         user_id: &str,
         now: Timestamp,
     ) -> Result<bool> {
+        let protections = self.server_protections.lock().await;
         let members = self.server_members.lock().await;
         let slots = self.server_slots.lock().await;
         let mut requests = self.server_seat_requests.lock().await;
 
+        let active = protections
+            .get(server_id)
+            .is_some_and(|row| row.state == ServerProtectionState::Active);
         let member = members.contains_key(&MemberCompositeKey {
             server: server_id.to_string(),
             user: user_id.to_string(),
         });
         let id = ServerSlot::composite_id(server_id, user_id);
         let seated = slots.get(&id).is_some_and(|slot| !slot.channels.is_empty());
-        if !member || seated {
+        if !active || !member || seated {
             return Err(create_error!(InvalidOperation));
         }
         let request = ServerSeatRequest {
@@ -583,6 +587,11 @@ impl AbstractServerProtection for ReferenceDb {
             at: now,
         };
         Ok(requests.insert(id, request).is_none())
+    }
+
+    async fn has_server_seat_request(&self, server_id: &str, user_id: &str) -> Result<bool> {
+        let requests = self.server_seat_requests.lock().await;
+        Ok(requests.contains_key(&ServerSlot::composite_id(server_id, user_id)))
     }
 
     async fn fetch_server_seat_requests(&self, server_id: &str) -> Result<Vec<ServerSeatRequest>> {

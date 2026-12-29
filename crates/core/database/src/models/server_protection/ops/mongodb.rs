@@ -980,6 +980,10 @@ impl MongoDb {
         user_id: &str,
         now: Timestamp,
     ) -> Attempt<bool> {
+        // Held first, so a server that is closed at this moment takes no
+        // request any more
+        self.claim_active_grant(session, server_id).await?;
+
         // The membership is written, so leaving or being seated at this
         // moment meets this transaction on it
         let member = self
@@ -1720,6 +1724,15 @@ impl AbstractServerProtection for MongoDb {
             user_id,
             now
         ))
+    }
+
+    async fn has_server_seat_request(&self, server_id: &str, user_id: &str) -> Result<bool> {
+        self.col::<Document>(COL_SEAT_REQUESTS)
+            .find_one(doc! { "_id": ServerSlot::composite_id(server_id, user_id) })
+            .projection(doc! { "_id": 1 })
+            .await
+            .map(|row| row.is_some())
+            .map_err(|_| create_database_error!("find_one", COL_SEAT_REQUESTS))
     }
 
     async fn fetch_server_seat_requests(&self, server_id: &str) -> Result<Vec<ServerSeatRequest>> {

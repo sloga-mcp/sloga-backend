@@ -26,10 +26,14 @@ pub trait AbstractServerLegalHolds: Sync + Send {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
+    use futures::future::BoxFuture;
     use iso8601_timestamp::{Duration, Timestamp};
     use revolt_models::v0::{DataCreateServer, DataCreateServerChannel, LegacyServerChannelType};
+    use revolt_result::Result;
 
-    use crate::{Channel, Database, Server, ServerLegalHold, User};
+    use crate::{server_steps, Channel, Database, Server, ServerLegalHold, ServerStep, User};
 
     const OTHER_SERVER: &str = "01OTHERSERVER000000000000000";
 
@@ -161,47 +165,89 @@ mod tests {
         });
     }
 
+    /// Answer deleting the server's row with an error; with `back`, the row
+    /// is there again by then, as if it had never gone
+    fn row_delete_fails(db: &Database, back: Option<Server>) -> server_steps::Hook {
+        let db = db.clone();
+        Arc::new(move |step: ServerStep| -> BoxFuture<'static, Result<()>> {
+            let (db, back) = (db.clone(), back.clone());
+            Box::pin(async move {
+                if step != ServerStep::RowAnswer {
+                    return Ok(());
+                }
+                if let Some(server) = back {
+                    db.insert_server(&server).await?;
+                }
+                Err(create_error!(InternalError))
+            })
+        })
+    }
+
     /// A server delete that fails keeps the hold: the clear runs only after
     /// the server row is gone, so no failure leaves a surviving server
-    /// without its hold. Reference: the row delete fails (the row was
-    /// removed underneath); MongoDb: the protected cascade fails on a Text
-    /// group that cannot decode. Control: the clear moved above the row
-    /// delete (Reference) or above the cascades (both).
+    /// without its hold. MongoDb: the protected cascade fails on a Text
+    /// group that cannot decode; both: the row delete fails and the row is
+    /// still there. If the row went in spite of the error, the server is
+    /// deleted and its hold goes with it.
+    /// Control: the clear moved above the cascades (MongoDb) or above the
+    /// check that the row is gone (both).
     #[tokio::test]
     async fn a_failed_server_delete_keeps_the_hold() {
         database_test!(|db| async move {
             let server = server_with_a_channel(&db).await;
             let server_id = server.id.clone();
-            let channel_id = server.channels[0].clone();
             let held = hold(&server_id, "01ADMINA", 1_790_812_800_000, Some("case 7"));
             db.set_server_legal_hold(&held).await.expect("set");
 
-            match &db {
-                Database::Reference(reference) => {
-                    reference.servers.lock().await.remove(&server_id);
-                }
-                #[cfg(feature = "mongodb")]
-                Database::MongoDb(mongo) => {
-                    mongo
-                        .col::<bson::Document>("mls_groups")
-                        .insert_one(bson::doc! {
-                            "_id": "ee".repeat(32),
-                            "channel_id": &channel_id,
-                            "kind": "Text",
-                        })
-                        .await
-                        .expect("corrupt group");
-                }
+            #[cfg(feature = "mongodb")]
+            if let Database::MongoDb(mongo) = &db {
+                let groups = mongo.col::<bson::Document>("mls_groups");
+                groups
+                    .insert_one(bson::doc! {
+                        "_id": "ee".repeat(32),
+                        "channel_id": &server.channels[0],
+                        "kind": "Text",
+                    })
+                    .await
+                    .expect("corrupt group");
+                server
+                    .clone()
+                    .delete(&db)
+                    .await
+                    .expect_err("the cascade must fail");
+                db.fetch_server(&server_id)
+                    .await
+                    .expect("the server is still there");
+                assert_eq!(
+                    db.fetch_server_legal_hold(&server_id).await.expect("fetch"),
+                    Some(held.clone())
+                );
+                groups
+                    .delete_one(bson::doc! { "_id": "ee".repeat(32) })
+                    .await
+                    .expect("remove the group");
             }
-            let _ = &channel_id;
 
-            server
-                .delete(&db)
+            let stays = row_delete_fails(&db, Some(server.clone()));
+            let (deleted, _) = server_steps::watch(stays, server.clone().delete(&db)).await;
+            deleted.expect_err("the delete must fail");
+            db.fetch_server(&server_id)
                 .await
-                .expect_err("the delete must fail");
+                .expect("the server is still there");
             assert_eq!(
                 db.fetch_server_legal_hold(&server_id).await.expect("fetch"),
                 Some(held)
+            );
+
+            let gone = row_delete_fails(&db, None);
+            let (deleted, _) = server_steps::watch(gone, server.delete(&db)).await;
+            deleted.expect("the server is gone");
+            db.fetch_server(&server_id)
+                .await
+                .expect_err("the server is gone");
+            assert_eq!(
+                db.fetch_server_legal_hold(&server_id).await.expect("fetch"),
+                None
             );
         });
     }

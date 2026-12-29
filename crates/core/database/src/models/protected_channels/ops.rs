@@ -320,10 +320,11 @@ pub trait AbstractProtectedChannels: Sync + Send {
     /// Then: with `allow_claims == false` (the growth flag is
     /// off, decision 5 (W2)) a list that claims or reactivates any seat is
     /// `FeatureDisabled { feature: "protected_channels" }`, while a
-    /// removal-only or `device_cap`-only list still lands. Every newly
-    /// claimed or reactivated user must be a member of the entitlement's
-    /// server (its membership is claimed, else `FailedValidation`;
-    /// decision 13 (W2)).
+    /// removal-only or `device_cap`-only list still lands, and in a
+    /// Protected server one that claims only the signer's own seat while the
+    /// stored list names them. Every newly claimed or reactivated user must
+    /// be a member of the entitlement's server (its membership is claimed,
+    /// else `FailedValidation`; decision 13 (W2)).
     ///
     /// S4: `history_setting` is read from the config too. Flag on or off,
     /// the list keeps the stored boundary and `pre_history` and never moves

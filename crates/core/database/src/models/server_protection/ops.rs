@@ -154,14 +154,18 @@ pub trait AbstractServerProtection: Sync + Send {
     async fn stamp_no_text(&self, channel_id: &str) -> Result<bool>;
 
     /// Store a member's request for a seat; `true` when they had none.
-    /// `InvalidOperation` for someone who is no member or is seated already.
-    /// How often one may ask is the caller's business.
+    /// `InvalidOperation` for someone who is no member or is seated already,
+    /// and in a server whose grant is not active: its owner can give nobody a
+    /// seat. How often one may ask is the caller's business.
     async fn put_server_seat_request(
         &self,
         server_id: &str,
         user_id: &str,
         now: Timestamp,
     ) -> Result<bool>;
+
+    /// Whether a request of `user_id` is stored
+    async fn has_server_seat_request(&self, server_id: &str, user_id: &str) -> Result<bool>;
 
     /// The requests of a server, oldest first
     async fn fetch_server_seat_requests(&self, server_id: &str) -> Result<Vec<ServerSeatRequest>>;
