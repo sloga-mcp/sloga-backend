@@ -5,7 +5,10 @@ mod timed;
 
 pub use renderer::render_notification_content;
 pub use consumer::{Consumer, Delegate};
-pub use protected::{is_content_hidden, without_timed_content, PROTECTED_PUSH_TITLE};
+pub use protected::{
+    is_content_hidden, without_timed_content, PROTECTED_PUSH_TITLE, SEAT_REQUEST_PUSH_BODY,
+    SEAT_REQUEST_PUSH_TITLE,
+};
 pub use timed::{message_push_still_wanted, push_still_wanted};
 
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -34,6 +37,8 @@ pub enum PushClass {
     MassMention,
     /// An invitation, cancellation or reminder for a server's calendar event
     CalendarEvent,
+    /// Somebody asked for a seat in a Protected server
+    SeatRequest,
     /// A friend request, received or accepted
     // No preference silences a friend request or a generic push, so their consumers never
     // ask. The two classes exist so that rule is written down and tested with the others.
@@ -61,9 +66,10 @@ pub fn session_wants(sub: &WebPushSubscription, class: PushClass, scope_enabled:
     // Every class is named, with no catch-all: a new class has to be placed on purpose.
     match class {
         PushClass::Call => sub.no_ring != Some(true),
-        PushClass::ServerMessage | PushClass::MassMention | PushClass::CalendarEvent => {
-            sub.chats_only != Some(true)
-        }
+        PushClass::ServerMessage
+        | PushClass::MassMention
+        | PushClass::CalendarEvent
+        | PushClass::SeatRequest => sub.chats_only != Some(true),
         PushClass::ChatMessage | PushClass::FriendRequest | PushClass::Generic => true,
     }
 }
@@ -192,7 +198,7 @@ mod tests {
     }
 
     /// The whole rule, one row per class
-    const RULES: [(PushClass, Silencer); 7] = [
+    const RULES: [(PushClass, Silencer); 8] = [
         (PushClass::ChatMessage, Silencer::Nothing),
         (PushClass::ServerMessage, Silencer::ChatsOnly),
         (PushClass::MassMention, Silencer::ChatsOnly),
@@ -200,6 +206,7 @@ mod tests {
         (PushClass::FriendRequest, Silencer::Nothing),
         (PushClass::Call, Silencer::NoRing),
         (PushClass::Generic, Silencer::Nothing),
+        (PushClass::SeatRequest, Silencer::ChatsOnly),
     ];
 
     /// The row of `RULES` a class sits in. It stops compiling when a class is added, so a
@@ -213,6 +220,7 @@ mod tests {
             PushClass::FriendRequest => 4,
             PushClass::Call => 5,
             PushClass::Generic => 6,
+            PushClass::SeatRequest => 7,
         }
     }
 
@@ -287,7 +295,7 @@ mod tests {
             }
         }
 
-        assert_eq!(cases, 7 * 3 * 3 * 2);
+        assert_eq!(cases, 8 * 3 * 3 * 2);
     }
 
     /// The switch is the way back to how pushes worked before the preferences: with it
@@ -329,6 +337,7 @@ mod tests {
             assert!(!session_wants(&sub, PushClass::ServerMessage, true));
             assert!(!session_wants(&sub, PushClass::MassMention, true));
             assert!(!session_wants(&sub, PushClass::CalendarEvent, true));
+            assert!(!session_wants(&sub, PushClass::SeatRequest, true));
 
             assert!(session_wants(&sub, PushClass::ChatMessage, true));
             assert!(session_wants(&sub, PushClass::FriendRequest, true));
@@ -350,6 +359,7 @@ mod tests {
             assert!(session_wants(&sub, PushClass::ServerMessage, true));
             assert!(session_wants(&sub, PushClass::MassMention, true));
             assert!(session_wants(&sub, PushClass::CalendarEvent, true));
+            assert!(session_wants(&sub, PushClass::SeatRequest, true));
             assert!(session_wants(&sub, PushClass::FriendRequest, true));
             assert!(session_wants(&sub, PushClass::Generic, true));
         }
@@ -739,6 +749,6 @@ mod tests {
             skipping += 1;
         }
 
-        assert_eq!((filtered_lookup, skipping), (4, 4));
+        assert_eq!((filtered_lookup, skipping), (5, 4));
     }
 }

@@ -20,6 +20,7 @@
 //! keeps the two drivers from drifting apart on any rule.
 
 use std::collections::BTreeSet;
+use std::result::Result as StdResult;
 
 use base64::Engine as _;
 use iso8601_timestamp::{Duration, Timestamp};
@@ -28,8 +29,8 @@ use sha2::{Digest, Sha256};
 
 use crate::{
     is_valid_group_id, is_valid_key_package_ref, Channel, HistoryWipe, MlsGroup, MlsGroupKind,
-    MlsMemberAdded, MlsPendingDeviceRemoval, MlsPendingRemoval, MlsSignerLost, MlsSignerLostCause,
-    ProtectedHistory,
+    MlsJoinIntent, MlsMemberAdded, MlsPendingDeviceRemoval, MlsPendingRemoval, MlsSignerLost,
+    MlsSignerLostCause, ProtectedHistory,
 };
 
 /// How long a released seat keeps counting against the slot cap (2.3)
@@ -169,6 +170,10 @@ auto_derived!(
         pub granted_by: String,
         /// When it was first granted
         pub created_at: Timestamp,
+        /// Whether this row mirrors its Protected server's grant
+        /// (`server_protections`) instead of being a grant of its own
+        #[serde(default, skip_serializing_if = "crate::if_false")]
+        pub server_scope: bool,
     }
 
     /// One user's seat in one protected channel (2.3, `channel_seats`)
@@ -315,6 +320,55 @@ pub struct SeatListSnapshot {
     pub list: Option<SeatList>,
     /// The channel's open Text group, if any (`as_of_epoch`, `as_of_group_id`)
     pub text_group: Option<MlsGroup>,
+}
+
+/// A row that is stored but can't be decoded. Whoever meets one can't tell
+/// what it says, which is not the same as there being none.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct UnreadableRow;
+
+/// The rows behind the state of one protected channel, each kind by itself:
+/// one that can't be decoded spoils nothing else
+/// (`fetch_protected_channel_rows`)
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProtectedChannelRows {
+    /// Newest stored seat list
+    pub list: StdResult<Option<SeatList>, UnreadableRow>,
+    /// The channel's open Text group
+    pub text_group: StdResult<Option<MlsGroup>, UnreadableRow>,
+    /// Every stored join intent of that group
+    pub join_intents: StdResult<Vec<MlsJoinIntent>, UnreadableRow>,
+    /// Every seat row of the channel that can be decoded (active, cooling
+    /// and expired)
+    pub seats: Vec<ChannelSeat>,
+    /// The ids of its seat rows that can't: `{channel_id}:{user_id}`, so
+    /// each still names one person ([`composite_id_may_name`])
+    pub unreadable_seats: Vec<String>,
+}
+
+/// Whether the row id `id`, `{first}:{second}`, may be that of `second`: only
+/// one that names someone else is surely not
+pub fn composite_id_may_name(id: &str, first: &str, second: &str) -> bool {
+    match id
+        .strip_prefix(first)
+        .and_then(|rest| rest.strip_prefix(':'))
+    {
+        Some(named) if !named.is_empty() => named == second,
+        _ => true,
+    }
+}
+
+impl ProtectedChannelRows {
+    /// Of a channel with nothing stored
+    pub fn none() -> ProtectedChannelRows {
+        ProtectedChannelRows {
+            list: Ok(None),
+            text_group: Ok(None),
+            join_intents: Ok(Vec::new()),
+            seats: Vec::new(),
+            unreadable_seats: Vec::new(),
+        }
+    }
 }
 
 fn invalid(error: &str) -> revolt_result::Error {
@@ -1755,6 +1809,11 @@ pub struct SeatListWriteInput<'a> {
     /// Whether the list may claim seats (the growth flag, decision 5 (W2));
     /// protect always passes `true`, its route is growth-gated
     pub allow_claims: bool,
+    /// Protected servers only: whether the server's grant is active and the
+    /// driver checks, in this same transaction, that everyone this list
+    /// claims a seat for has a slot in the server or can take one
+    /// (`check_slot_claims`). `false` = the list may add nobody
+    pub server_slots: bool,
     /// S2 `formats_v2` (7.1, #218): whether this write may ENTER v2 (a v2
     /// genesis, a v1-to-v2 upgrade). A channel whose stored list is v2 keeps
     /// v2 whatever it says (4.3 step 1).
@@ -1777,7 +1836,8 @@ pub struct SeatListWriteInput<'a> {
     pub removal_reason: Option<&'a str>,
     /// `recovery_signer_rule` (7.1), read from the configuration by the
     /// driver: whether the signer continuity rule ([`signer_continuity`])
-    /// refuses a list. The handover floor is worked out either way.
+    /// refuses a list. A `server_scope` entitlement applies the rule
+    /// whatever this says. The handover floor is worked out either way.
     pub recovery_signer_rule: bool,
     /// What the route read from the identity directory about the submitting
     /// device and the caller's other devices. `None` is a caller that read
@@ -1994,6 +2054,9 @@ pub struct SeatListWritePlan {
     pub seat_rows: Vec<ChannelSeat>,
     pub claimed: Vec<String>,
     pub released: Vec<String>,
+    /// In a Protected server: the one person claimed is the signer, whom the
+    /// stored list names already. No one is added, so no slot is counted
+    pub signer_returns: bool,
     /// Entries to append to the open Text group's `pending_removals`
     pub pending_added: Vec<MlsPendingRemoval>,
     /// New `seat_list_ad_sha256` for the open Text group
@@ -2086,6 +2149,11 @@ impl SeatListWriteDecision {
 pub fn plan_seat_list_write(input: &SeatListWriteInput<'_>) -> Result<SeatListWriteDecision> {
     let submission = input.submission;
     let now = input.now;
+    // The channel is one of a Protected server, whose seats are given for
+    // the whole server
+    let server_scope = input
+        .entitlement
+        .is_some_and(|entitlement| entitlement.server_scope);
 
     // Step 1: strict parse; the route channel and the declared signer
     // device must match the signed body
@@ -2186,7 +2254,8 @@ pub fn plan_seat_list_write(input: &SeatListWriteInput<'_>) -> Result<SeatListWr
     // The signer continuity rule and the handover floor, against the stored
     // row this transaction read (a genesis has none and is exempt). The
     // rule binds only the stored list's signer user and only while
-    // `recovery_signer_rule` is on; a list it does not admit is `NotOwner`.
+    // `recovery_signer_rule` is on, or always in a Protected server; a list
+    // it does not admit is `NotOwner`.
     // The floor is worked out on every write, whatever the flag says: a
     // list from a device that is neither the stored signer nor the target
     // of the last handover sets it to the length of the stored chain,
@@ -2206,7 +2275,7 @@ pub fn plan_seat_list_write(input: &SeatListWriteInput<'_>) -> Result<SeatListWr
                     &body.signer_device_id,
                     caller,
                 );
-                if input.recovery_signer_rule
+                if (input.recovery_signer_rule || server_scope)
                     && stored.signer_user_id == body.signer_user_id
                     && !continuity.admits_write(input.kind)
                 {
@@ -2300,6 +2369,22 @@ pub fn plan_seat_list_write(input: &SeatListWriteInput<'_>) -> Result<SeatListWr
         return Err(invalid("the history wipe changes no seat"));
     }
 
+    // In a Protected server a list adds only people the driver finds a slot
+    // for. The signer's own seat may always come back while the stored list
+    // names them: that adds no one, so nothing is counted for it, and
+    // without it the owner could publish nothing at all.
+    let mut signer_returns = false;
+    if server_scope && claimed == [body.signer_user_id.as_str()] {
+        if let Some(stored) = input.stored {
+            signer_returns = SeatListBody::parse(&stored.body)?
+                .seats
+                .contains(&body.signer_user_id);
+        }
+    }
+    if server_scope && !input.server_slots && !claimed.is_empty() && !signer_returns {
+        return Err(create_error!(InvalidOperation));
+    }
+
     // Step 4d (S2-D20): a list that releases anyone carries a reason. Here,
     // after the step-4 retry return, so the retry of a list that landed
     // succeeds without the header.
@@ -2324,7 +2409,7 @@ pub fn plan_seat_list_write(input: &SeatListWriteInput<'_>) -> Result<SeatListWr
 
         // Count check only when slots are consumed, so a removal-only list
         // (or a pure reactivation) is never refused by an over-cap state
-        if new_slots > 0 {
+        if new_slots > 0 && !signer_returns {
             let used = channel_seats_used(input.seats, now);
             if used + new_slots > entitlement.slot_cap as usize {
                 return Err(create_error!(SeatCapReached {
@@ -2436,6 +2521,7 @@ pub fn plan_seat_list_write(input: &SeatListWriteInput<'_>) -> Result<SeatListWr
         seat_rows,
         claimed,
         released,
+        signer_returns,
         pending_added,
         seat_list_ad_sha256,
         pending_device_removals,

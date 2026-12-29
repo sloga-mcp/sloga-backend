@@ -525,6 +525,9 @@ impl Consumer for VapidOutboundConsumer {
             PayloadKind::BadgeUpdate(_) => {
                 bail!("Vapid cannot handle badge updates and they should not be sent here.");
             }
+            // Never queued for a browser: its push code has no words for this
+            // kind and would show an empty message
+            PayloadKind::ProtectedSeatRequest(_) => return Ok(()),
         };
 
         let this = self;

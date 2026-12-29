@@ -90,6 +90,11 @@ pub async fn import_legacy_events(
         .await
         .throw_if_lacking_channel_permission(ChannelPermission::ManageChannel)?;
 
+    // No calendar in a Protected server, so nothing is imported into one
+    if server.protected_mode {
+        return Err(create_error!(InvalidOperation));
+    }
+
     // The source channel must belong to this server AND be viewable by the caller —
     // a manager denied ViewChannel on a private channel must not be able to turn its
     // tagged content into server-visible events. A thread is judged by its parent;

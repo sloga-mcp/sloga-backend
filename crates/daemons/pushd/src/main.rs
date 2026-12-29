@@ -19,6 +19,7 @@ use consumers::{
         ack::AckConsumer, calendar_event::CalendarEventConsumer, dm_call::DmCallConsumer,
         fr_accepted::FRAcceptedConsumer, fr_received::FRReceivedConsumer, generic::GenericConsumer,
         mass_mention::MassMessageConsumer, message::MessageConsumer,
+        protected_seat_request::ProtectedSeatRequestConsumer,
     },
     outbound::{
         apn::ApnsOutboundConsumer,
@@ -150,6 +151,18 @@ async fn main() {
             &config,
             &config.pushd.calendar_event_queue,
             &config.pushd.get_calendar_event_routing_key(),
+            None,
+        )
+        .await,
+    );
+
+    channels.push(
+        make_queue_and_consume::<ProtectedSeatRequestConsumer>(
+            &db,
+            &connection,
+            &config,
+            &config.pushd.protected_seat_request_queue,
+            &config.pushd.get_protected_seat_request_routing_key(),
             None,
         )
         .await,

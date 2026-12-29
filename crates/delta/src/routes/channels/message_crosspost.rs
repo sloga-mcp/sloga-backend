@@ -56,6 +56,9 @@ pub async fn message_crosspost(
         permissions.throw_if_lacking_channel_permission(ChannelPermission::ManageMessages)?;
     }
 
+    // A voice channel without a text chat publishes nothing.
+    source_channel.refuse_no_text()?;
+
     // A protected channel never publishes: every copy is a plaintext,
     // webhook-authored message. Only reachable through a stored channel that
     // breaks the announcement/protected exclusion, so this holds it here too.
@@ -150,9 +153,10 @@ pub async fn message_crosspost(
             }
         };
 
-        // A protected follower never receives a plaintext copy. Skipped
-        // before any delivery or reaping: the follow and its webhook stay.
-        if target_channel.is_protected() {
+        // A protected follower never receives a plaintext copy, nor does a
+        // voice channel without a text chat. Skipped before any delivery or
+        // reaping: the follow and its webhook stay.
+        if target_channel.is_protected() || target_channel.refuse_no_text().is_err() {
             log::info!(
                 "crosspost {}: skipped protected follower channel {} (follow {})",
                 origin.id,

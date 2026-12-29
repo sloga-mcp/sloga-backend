@@ -5046,6 +5046,7 @@ mod tests {
                     name: "LegModeServer".to_string(),
                     description: None,
                     nsfw: None,
+                    protected_mode: None,
                 },
                 &owner,
                 false,
@@ -5076,6 +5077,105 @@ mod tests {
                         .expect("the re-check reads"),
                     expected,
                     "a leg minted under {minted:?} on an Encrypted-only channel"
+                );
+            }
+        });
+    }
+
+    /// The leg re-check in a call of a Protected server: a member's leg may
+    /// publish. A staff account that is a member is refused, although its
+    /// permissions and its leg are the member's, and a staff account that is
+    /// not a member is refused too. Controls: the `refuse_call_outsider` call
+    /// dropped from `voice_mode_gate_with` in the database crate (the staff
+    /// member's leg is admitted); `voice_mode_gate` dropped from the re-check
+    /// (the same). Reference database.
+    #[test]
+    fn a_staff_leg_in_a_protected_servers_call_is_refused() {
+        use super::screen_leg_owner_may_publish;
+        use revolt_database::{Member, MemberCompositeKey, PartialUser, Server, User};
+        use revolt_models::v0::DataCreateServer;
+
+        rt().block_on(async {
+            let db = Database::Reference(Default::default());
+            let mut people = Vec::new();
+            for (name, staff) in [
+                ("CallsOwner", false),
+                ("CallsMember", false),
+                ("CallsStaff", true),
+                ("CallsStranger", true),
+            ] {
+                let mut user = User::create(&db, name.to_string(), None, None)
+                    .await
+                    .expect("`User`");
+                if staff {
+                    let partial = PartialUser {
+                        privileged: Some(true),
+                        ..Default::default()
+                    };
+                    user.update(&db, partial, vec![]).await.expect("staff");
+                }
+                people.push(user);
+            }
+
+            let ordinary = Server::create(
+                &db,
+                DataCreateServer {
+                    name: "CallsServer".to_string(),
+                    description: None,
+                    nsfw: None,
+                    protected_mode: None,
+                },
+                &people[0],
+                false,
+            )
+            .await
+            .expect("`Server`")
+            .0;
+            let server = Server {
+                id: "RCALLSSERVER".to_string(),
+                channels: vec!["RCALLS".to_string()],
+                system_messages: None,
+                protected_mode: true,
+                ..ordinary
+            };
+            db.insert_server(&server).await.expect("`Server`");
+            db.insert_channel(&channel_row(serde_json::json!({
+                "channel_type": "TextChannel",
+                "_id": "RCALLS",
+                "server": server.id.clone(),
+                "name": "calls",
+                "voice": { "e2ee_mode": "EncryptedOnly" },
+                "no_text": true,
+            })))
+            .await
+            .expect("`Channel`");
+            for member in &people[..3] {
+                db.insert_or_merge_member(&Member {
+                    id: MemberCompositeKey {
+                        server: server.id.clone(),
+                        user: member.id.clone(),
+                    },
+                    ..Default::default()
+                })
+                .await
+                .expect("`Member`");
+            }
+
+            for (user, expected) in people.iter().zip([true, true, false, false]) {
+                let leg = format!("{}:D1:screen", user.id);
+                assert_eq!(
+                    screen_leg_owner_may_publish(
+                        &db,
+                        "RCALLS",
+                        &user.id,
+                        &leg,
+                        Some("EncryptedOnly")
+                    )
+                    .await
+                    .expect("the re-check reads"),
+                    expected,
+                    "{}",
+                    user.username
                 );
             }
         });

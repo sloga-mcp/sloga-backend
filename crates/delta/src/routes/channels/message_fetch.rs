@@ -7,6 +7,8 @@ use revolt_permissions::{calculate_channel_permissions, ChannelPermission};
 use revolt_result::{create_error, Result};
 use rocket::{serde::json::Json, State};
 
+use crate::util::prot_gate::closed_by_staff;
+
 /// # Fetch Message
 ///
 /// Retrieves a message by its id.
@@ -36,6 +38,11 @@ pub async fn fetch(
     // member already received live.
     if matches!(channel, Channel::Thread { .. }) {
         permissions.throw_if_lacking_channel_permission(ChannelPermission::ReadMessageHistory)?;
+    }
+
+    // Staff ended the server: no message of it is there any more, for anyone
+    if closed_by_staff(db, &channel, &permission_channel).await? {
+        return Err(create_error!(NotFound));
     }
 
     // A protected channel serves encrypted rows and, while its history is

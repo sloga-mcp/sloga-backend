@@ -17,6 +17,9 @@ impl AbstractRatelimitEvents for ReferenceDb {
         if ratelimit_events.contains_key(&event.id) {
             Err(create_database_error!("insert", "message"))
         } else {
+            // As the index does on Mongo
+            let now = SystemTime::now();
+            ratelimit_events.retain(|_, row| row.expires_at().is_none_or(|at| at > now));
             ratelimit_events.insert(event.id.to_string(), event.clone());
             Ok(())
         }

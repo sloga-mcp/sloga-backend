@@ -596,6 +596,7 @@ mod tests {
             afk_timeout: None,
             guest_voice_channel: None,
             owner_is_creator: None,
+            protected_mode: false,
         }
     }
 

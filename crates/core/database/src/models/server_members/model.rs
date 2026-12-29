@@ -201,7 +201,8 @@ impl Member {
     ///
     /// Every join goes through here, so this is where a guest account is
     /// held to its one server and kept out of the Welcome server (see
-    /// `guest_join_refusal`).
+    /// `guest_join_refusal`), and where a bot is kept out of a Protected
+    /// server.
     pub async fn create(
         db: &Database,
         server: &Server,
@@ -247,6 +248,12 @@ impl Member {
                 GuestJoinRefusal::GuestsDisabled => create_error!(GuestsDisabled),
                 GuestJoinRefusal::GuestNotAllowed => create_error!(GuestNotAllowed),
             });
+        }
+
+        // A Protected server takes neither bots nor guests, whatever its
+        // guest setting says
+        if server.protected_mode && (user.bot.is_some() || user.is_guest()) {
+            return Err(create_error!(InvalidOperation));
         }
 
         if db.fetch_ban(&server.id, &user.id).await.is_ok() {
@@ -517,6 +524,21 @@ impl Member {
             Self::publish_seat_release(second).await;
         }
 
+        // Someone who is gone no longer asks for a seat. Only a Protected
+        // server keeps such requests. A failure is logged, never handed
+        // back: the member is already removed.
+        if server.protected_mode {
+            if let Err(error) = db
+                .delete_server_seat_requests(&self.id.user, Some(&self.id.server))
+                .await
+            {
+                error!(
+                    "a removed member's seat request stayed in {}: {error}",
+                    self.id.server
+                );
+            }
+        }
+
         // Calendar cascade (slice F): drop the member's RSVP rows for this server so
         // they stop appearing as attendees/counts. Best-effort — a leave/kick/ban must
         // never fail on calendar cleanup; crond reminder + cancel delivery also
@@ -676,10 +698,10 @@ mod tests {
 
     use super::{guest_join_refusal, GuestJoinRefusal};
     use crate::{
-        Channel, ChannelEntitlement, ChannelEntitlementSource, ChannelEntitlementState,
-        ChannelSeat, Database, GuestInfo, Member, MessageFilter, MessageQuery, MessageTimePeriod,
-        PartialMember, PartialUser, RemovalIntention, RemovalOutcome, SeatReleaseCause, Server,
-        SystemMessage, SystemMessageChannels, User,
+        BotInformation, Channel, ChannelEntitlement, ChannelEntitlementSource,
+        ChannelEntitlementState, ChannelSeat, Database, GuestInfo, Member, MessageFilter,
+        MessageQuery, MessageTimePeriod, PartialMember, PartialUser, RemovalIntention,
+        RemovalOutcome, SeatReleaseCause, Server, SystemMessage, SystemMessageChannels, User,
     };
 
     #[tokio::test]
@@ -703,6 +725,7 @@ mod tests {
                     name: "Server".to_string(),
                     description: None,
                     nsfw: None,
+                    protected_mode: None,
                 },
                 &owner,
                 false,
@@ -761,6 +784,7 @@ mod tests {
                 name: name.to_string(),
                 description: None,
                 nsfw: None,
+                protected_mode: None,
             };
             let server = Server::create(&db, new_server("01MRT S"), &owner, false)
                 .await
@@ -858,6 +882,7 @@ mod tests {
             name: name.to_string(),
             description: None,
             nsfw: None,
+            protected_mode: None,
         }
     }
 
@@ -876,6 +901,7 @@ mod tests {
                 state: ChannelEntitlementState::Active,
                 granted_by: "admin".to_string(),
                 created_at: now,
+                server_scope: false,
             },
             now,
         )
@@ -2302,6 +2328,91 @@ mod tests {
             at_in(&remove, "EventV1::ServerMemberLeave") < quiet,
             "the leave event goes out for a guest as for anyone: {remove}"
         );
+    }
+
+    /// A bot and a guest are refused a Protected server with nothing stored,
+    /// also where the server's row lets guests in; a person joins it, and all
+    /// three join the same server when it is not Protected. Control: the
+    /// Protected server check dropped from `create_with_guest_settings`, or
+    /// either half of it.
+    #[tokio::test]
+    async fn a_protected_server_takes_no_bot_and_no_guest() {
+        database_test!(|db| async move {
+            let owner = User::create(&db, "01MPS Owner".to_string(), None, None)
+                .await
+                .unwrap();
+            let (created, _) = Server::create(&db, new_server("01MPS S"), &owner, false)
+                .await
+                .unwrap();
+
+            for protected_mode in [false, true] {
+                let server = Server {
+                    id: ulid::Ulid::new().to_string(),
+                    allow_guests: true,
+                    protected_mode,
+                    ..created.clone()
+                };
+                db.insert_server(&server).await.unwrap();
+
+                let person = User::create(&db, "01MPS Person".to_string(), None, None)
+                    .await
+                    .unwrap();
+                let bot = User::create(
+                    &db,
+                    "01MPS Bot".to_string(),
+                    None,
+                    PartialUser {
+                        bot: Some(BotInformation {
+                            owner: owner.id.clone(),
+                        }),
+                        ..Default::default()
+                    },
+                )
+                .await
+                .unwrap();
+                let guest =
+                    User::create(&db, "01MPS Visitor".to_string(), None, guest_of(&server.id))
+                        .await
+                        .unwrap();
+                assert!(bot.bot.is_some() && guest.is_guest());
+
+                for (user, refused) in [
+                    (&person, false),
+                    (&bot, protected_mode),
+                    (&guest, protected_mode),
+                ] {
+                    let joined =
+                        Member::create_with_guest_settings(&db, &server, user, None, None, true)
+                            .await;
+                    assert_eq!(
+                        db.fetch_member(&server.id, &user.id).await.is_ok(),
+                        !refused,
+                        "{}, Protected: {protected_mode}",
+                        user.username
+                    );
+                    if refused {
+                        let error = refusal_of(joined);
+                        assert!(matches!(error, ErrorType::InvalidOperation), "{error:?}");
+                    } else {
+                        joined.expect("the join");
+                    }
+                }
+            }
+        });
+    }
+
+    /// The Protected server check sits after the guest rules and before the
+    /// ban lookup, so before every write. Control: the check moved below the
+    /// insert
+    #[test]
+    fn create_refuses_a_bot_before_it_reads_or_writes() {
+        let body = body_from("async fn create_with_guest_settings(");
+        let check = at_in(
+            &body,
+            "if server.protected_mode&&(user.bot.is_some()||user.is_guest()){\
+             return Err(create_error!(InvalidOperation));}if db.fetch_ban(",
+        );
+        assert!(at_in(&body, "guest_join_refusal(") < check, "{body}");
     }
 
     /// A leave, a kick and a ban each mark a guest expired at once (the row

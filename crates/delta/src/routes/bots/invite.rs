@@ -43,6 +43,11 @@ pub async fn invite_bot(
                 .await
                 .throw_if_lacking_channel_permission(ChannelPermission::ManageServer)?;
 
+            // A Protected server takes no bots
+            if server.protected_mode {
+                return Err(create_error!(InvalidOperation));
+            }
+
             Member::create(db, &server, &bot_user, None)
                 .await
                 .map(|_| EmptyResponse)

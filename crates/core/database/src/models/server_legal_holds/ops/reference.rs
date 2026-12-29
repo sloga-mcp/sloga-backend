@@ -5,7 +5,8 @@ use crate::{ReferenceDb, ServerLegalHold};
 use super::AbstractServerLegalHolds;
 
 /// Each fn takes the `server_legal_holds` lock alone and never holds it
-/// together with another (design 2.9).
+/// together with another (design 2.9). Deleting the messages of a server
+/// that is over takes it last, after all its other locks.
 #[async_trait]
 impl AbstractServerLegalHolds for ReferenceDb {
     /// Fetch the hold on a server, if one is set

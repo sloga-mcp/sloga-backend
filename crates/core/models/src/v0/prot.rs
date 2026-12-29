@@ -239,8 +239,9 @@ auto_derived!(
     }
 
     /// What a tank pays for (S10 adds Server tanks; no migration)
-    #[derive(Copy)]
+    #[derive(Copy, Default)]
     pub enum ProtPlan {
+        #[default]
         Channel,
         Server,
     }

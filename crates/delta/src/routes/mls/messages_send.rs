@@ -3,8 +3,8 @@ use std::sync::Mutex;
 
 use iso8601_timestamp::Timestamp;
 use revolt_database::{
-    events::client::EventV1, is_valid_device_id, Database, E2EEContentType, E2EEEnvelope, MlsGroup,
-    Session, User, E2EE_PROTOCOL_VERSION,
+    events::client::EventV1, is_valid_device_id, Database, E2EEContentType, E2EEEnvelope,
+    E2EEMailbox, MlsGroup, Session, User, E2EE_PROTOCOL_VERSION,
 };
 use revolt_models::v0;
 use revolt_result::{create_error, Result};
@@ -150,10 +150,10 @@ pub async fn send_message(
         }
 
         let depth = db
-            .count_e2ee_envelopes(&member.user_id, &member.device_id)
+            .count_e2ee_envelopes_in(&member.user_id, &member.device_id, E2EEMailbox::Ordinary)
             .await?;
         let bytes = db
-            .sum_e2ee_envelope_bytes(&member.user_id, &member.device_id)
+            .sum_e2ee_envelope_bytes_in(&member.user_id, &member.device_id, E2EEMailbox::Ordinary)
             .await?;
         if depth >= MAX_QUEUE_DEPTH
             || bytes + data.ciphertext.len() as u64 > MAX_QUEUE_BYTES
@@ -188,6 +188,7 @@ pub async fn send_message(
             rejoin_intents: vec![],
             removed_reasons: vec![],
             control: false,
+            scope: None,
         });
     }
 
@@ -242,8 +243,9 @@ mod tests {
     use base64::{engine::general_purpose::STANDARD_NO_PAD, Engine as _};
     use iso8601_timestamp::Timestamp;
     use revolt_database::{
-        events::client::EventV1, BotInformation, E2EEContentType, MlsCommit, MlsCommitOutcome,
-        MlsGroup, MlsMemberDevice, PartialChannel, PartialUser, Session, User,
+        events::client::EventV1, BotInformation, E2EEContentType, E2EEEnvelope, EnvelopeScope,
+        MlsCommit, MlsCommitOutcome, MlsGroup, MlsGroupCreateOutcome, MlsGroupKind,
+        MlsMemberDevice, PartialChannel, PartialUser, Session, User, E2EE_PROTOCOL_VERSION,
     };
     use revolt_models::v0;
     use revolt_permissions::{ChannelPermission, OverrideField};
@@ -720,5 +722,112 @@ mod tests {
             .await;
             hidden_and_deleted_text_groups_answer_as_unknown().await
         })
+    }
+
+    /// A call's ctl message is queued for a device whose text mailbox holds
+    /// 512 rows, and skipped for one whose ordinary mailbox does.
+    ///
+    /// Control: `count_e2ee_envelopes` back in the fan-out skips the first.
+    #[test]
+    fn a_text_backlog_never_skips_a_ctl_message() {
+        crate::util::test::rt().block_on(Box::pin(a_text_backlog_never_skips_a_ctl_message_case()))
+    }
+
+    async fn a_text_backlog_never_skips_a_ctl_message_case() {
+        let harness = TestHarness::new().await;
+        let db = &harness.db;
+        let (_, owner_session, owner) = harness.new_user().await;
+        let (_, _, text_full) = harness.new_user().await;
+        let (_, _, ordinary_full) = harness.new_user().await;
+        let (_, channel) = harness.new_protectable_channel(&owner).await;
+        let sender = harness
+            .new_e2ee_device(&owner, &owner_session.id, 0x61)
+            .await;
+        let mut members = vec![MlsMemberDevice {
+            user_id: owner.id.clone(),
+            device_id: sender.device_id.clone(),
+        }];
+        for (user, seed, scope) in [
+            (&text_full, 0x62, Some(EnvelopeScope::Text)),
+            (&ordinary_full, 0x63, None),
+        ] {
+            let device = harness
+                .new_e2ee_device(user, &Ulid::new().to_string(), seed)
+                .await;
+            let rows: Vec<E2EEEnvelope> = (0..512)
+                .map(|sequence| E2EEEnvelope {
+                    id: Ulid::new().to_string(),
+                    recipient_user_id: user.id.clone(),
+                    recipient_device_id: device.device_id.clone(),
+                    sender_user_id: owner.id.clone(),
+                    sender_device_id: sender.device_id.clone(),
+                    protocol_version: E2EE_PROTOCOL_VERSION,
+                    sequence,
+                    ciphertext: "AAAA".to_string(),
+                    timestamp: Timestamp::now_utc(),
+                    content_type: E2EEContentType::Olm,
+                    group_id: None,
+                    epoch: None,
+                    committer: None,
+                    added: vec![],
+                    removed: vec![],
+                    rejoin_intents: vec![],
+                    removed_reasons: vec![],
+                    control: false,
+                    scope,
+                })
+                .collect();
+            db.insert_e2ee_envelopes(&rows).await.expect("the backlog");
+            members.push(MlsMemberDevice {
+                user_id: user.id.clone(),
+                device_id: device.device_id,
+            });
+        }
+
+        let group = MlsGroup {
+            id: random_group_id(),
+            channel_id: channel.id().to_string(),
+            open: true,
+            created_by: members[0].clone(),
+            created_at: Timestamp::now_utc(),
+            current_epoch: 0,
+            members,
+            closed_at: None,
+            superseded_by: None,
+            kind: MlsGroupKind::Call,
+            generation: None,
+            seat_list_ad_sha256: None,
+            pending_removals: vec![],
+            member_added: vec![],
+            pending_device_removals: vec![],
+            signer_lost: None,
+            rejoin_readd: vec![],
+            history_visible_at_create: None,
+        };
+        assert!(matches!(
+            db.create_mls_group(&group, None).await.expect("the call"),
+            MlsGroupCreateOutcome::Created
+        ));
+
+        let answer = send(
+            &harness,
+            &owner_session,
+            &group.id,
+            &ctl_body(&sender.device_id),
+        )
+        .await;
+        assert_eq!(answer.0, Status::NoContent, "{}", answer.1);
+
+        for (member, expected) in group.members[1..].iter().zip([1, 0]) {
+            let queued = db
+                .fetch_e2ee_envelopes(&member.user_id, &member.device_id, 1024)
+                .await
+                .expect("the mailbox")
+                .into_iter()
+                .filter(|envelope| envelope.content_type == E2EEContentType::MlsCtl)
+                .collect::<Vec<_>>();
+            assert_eq!(queued.len(), expected, "{}", member.user_id);
+            assert!(queued.iter().all(|envelope| envelope.scope.is_none()));
+        }
     }
 }

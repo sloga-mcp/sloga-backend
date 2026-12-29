@@ -179,6 +179,7 @@ fn text_channel(last_message_id: Option<String>) -> Channel {
         announcement: None,
         protected: false,
         protected_history: None,
+        no_text: false,
     }
 }
 
@@ -193,7 +194,32 @@ fn entitlement(slot_cap: u32) -> ChannelEntitlement {
         state: ChannelEntitlementState::Active,
         granted_by: "admin".to_string(),
         created_at: at(0),
+        server_scope: false,
     }
+}
+
+/// `server_scope` is left out when `false`, and a row stored before it reads
+/// `false`
+#[test]
+fn the_entitlement_server_scope_is_additive() {
+    let row = entitlement(10);
+    let value = serde_json::to_value(&row).unwrap();
+    assert!(value.get("server_scope").is_none());
+    assert_eq!(
+        serde_json::from_value::<ChannelEntitlement>(value).unwrap(),
+        row
+    );
+
+    let mirrored = ChannelEntitlement {
+        server_scope: true,
+        ..row
+    };
+    let value = serde_json::to_value(&mirrored).unwrap();
+    assert_eq!(value["server_scope"], true);
+    assert_eq!(
+        serde_json::from_value::<ChannelEntitlement>(value).unwrap(),
+        mirrored
+    );
 }
 
 /// A server owned by `owner` (protect claims it, decision 13 (W2))
@@ -3512,6 +3538,7 @@ async fn squat(db: &Database, group_id: &str, call_channel: &str) {
         rejoin_intents: vec![],
         removed_reasons: vec![],
         control: false,
+        scope: None,
     }])
     .await
     .unwrap();
@@ -5478,6 +5505,7 @@ fn plan_with_reason(
         seats,
         text_group: None,
         allow_claims: true,
+        server_slots: false,
         formats_v2,
         // S2's tests: the S4 flag off, as in the test configuration
         history_setting: false,
@@ -7998,6 +8026,7 @@ fn plan_s4(
         seats,
         text_group,
         allow_claims: kind != SeatListWriteKind::Wipe,
+        server_slots: false,
         formats_v2: true,
         history_setting,
         wipe_history: None,
@@ -9850,6 +9879,7 @@ fn channel_blob(channel_id: &str, size: i64) -> crate::ProtectedChannelBlob {
         reserved_until: None,
         created_at: at(0),
         updated_at: at(0),
+        pool: None,
     }
 }
 
@@ -10291,6 +10321,8 @@ struct RuleRun<'a> {
     stored: &'a SeatList,
     text_group: Option<&'a MlsGroup>,
     rule: bool,
+    /// The channel is one of a Protected server
+    server_scope: bool,
     formats_v2: bool,
 }
 
@@ -10301,6 +10333,7 @@ fn put_over(stored: &SeatList) -> RuleRun<'_> {
         stored,
         text_group: None,
         rule: true,
+        server_scope: false,
         formats_v2: true,
     }
 }
@@ -10318,7 +10351,10 @@ impl RuleRun<'_> {
         submission: &SeatListSubmission,
         caller: Option<&SeatListCaller>,
     ) -> revolt_result::Result<SeatListWriteDecision> {
-        let entitlement = entitlement(100);
+        let entitlement = ChannelEntitlement {
+            server_scope: self.server_scope,
+            ..entitlement(100)
+        };
         plan_seat_list_write(&SeatListWriteInput {
             kind: self.kind,
             channel_id: CHANNEL,
@@ -10328,6 +10364,7 @@ impl RuleRun<'_> {
             seats: &active_seats(&[USER_A]),
             text_group: self.text_group,
             allow_claims: self.kind != SeatListWriteKind::Wipe,
+            server_slots: false,
             formats_v2: self.formats_v2,
             history_setting: true,
             wipe_history: None,
@@ -13195,4 +13232,575 @@ fn no_production_build_turns_on_the_test_only_seat_list_writes() {
         dev_uses >= 1,
         "no dev-dependency turns {FEATURE} on: the scan reads the wrong files"
     );
+}
+
+// ---------------------------------------------------------------------------
+// Channels of a Protected server
+// ---------------------------------------------------------------------------
+
+use crate::models::prot::test_rows::{protect_server, scope_entitlement};
+
+async fn active_seat_ids(db: &Database) -> Vec<String> {
+    db.fetch_channel_seats(CHANNEL)
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|seat| seat.is_active())
+        .map(|seat| seat.user_id)
+        .collect()
+}
+
+/// Without an active grant of its Protected server a channel's list seats
+/// nobody new, whatever else it changes: the answer is `InvalidOperation`,
+/// never `SeatCapReached`. Lists that only remove people and identical
+/// retries land. (With a grant, `server_protection/tests.rs`.) Control: drop
+/// the `server_scope` test on the claims (the list with C in B's place
+/// lands; the one adding C is `SeatCapReached`).
+#[tokio::test]
+async fn a_server_entitlement_adds_no_seat_but_every_other_list_lands() {
+    database_test!(|db| async move {
+        setup(&db, 2).await;
+        db.protect_channel(CHANNEL, &submit(1, &[USER_A, USER_B]), at(0))
+            .await
+            .unwrap();
+        scope_entitlement(&db, CHANNEL).await;
+        let before = (
+            db.fetch_seat_list(CHANNEL).await.unwrap(),
+            db.fetch_channel_seats(CHANNEL).await.unwrap(),
+        );
+
+        for allow_claims in [true, false] {
+            for seats in [&[USER_A, USER_B, USER_C][..], &[USER_A, USER_C][..]] {
+                let error = db
+                    .put_seat_list_unchecked(
+                        CHANNEL,
+                        &submit(2, seats),
+                        allow_claims,
+                        at(1),
+                        Some(SEAT_PUT_REASON),
+                    )
+                    .await
+                    .unwrap_err();
+                assert!(is_invalid_operation(&error), "{seats:?}: {error:?}");
+            }
+        }
+        assert_eq!(
+            (
+                db.fetch_seat_list(CHANNEL).await.unwrap(),
+                db.fetch_channel_seats(CHANNEL).await.unwrap(),
+            ),
+            before
+        );
+
+        // B is removed; the retry of that list changes nothing
+        let removal = submit(2, &[USER_A]);
+        let outcome = db
+            .put_seat_list_unchecked(CHANNEL, &removal, true, at(1), Some(SEAT_PUT_REASON))
+            .await
+            .unwrap();
+        assert_eq!(outcome.released, vec![USER_B]);
+        let retry = db
+            .put_seat_list_unchecked(CHANNEL, &removal, true, at(1), None)
+            .await
+            .unwrap();
+        assert!(retry.unchanged);
+        assert_eq!(active_seat_ids(&db).await, vec![USER_A]);
+
+        // B was seated before, and is still an addition
+        let error = db
+            .put_seat_list_unchecked(
+                CHANNEL,
+                &submit(3, &[USER_A, USER_B]),
+                true,
+                at(2),
+                Some(SEAT_PUT_REASON),
+            )
+            .await
+            .unwrap_err();
+        assert!(is_invalid_operation(&error), "{error:?}");
+        assert_eq!(active_seat_ids(&db).await, vec![USER_A]);
+    });
+}
+
+/// The signer's own released seat comes back with the next list, as in any
+/// channel: the stored list names them, so nobody is added, and the owner can
+/// still remove people. Control: refuse every claim (the owner is locked
+/// out).
+#[tokio::test]
+async fn the_signers_own_seat_comes_back_in_a_protected_server() {
+    database_test!(|db| async move {
+        setup(&db, 10).await;
+        db.protect_channel(CHANNEL, &submit(1, &[USER_A, USER_B]), at(0))
+            .await
+            .unwrap();
+        scope_entitlement(&db, CHANNEL).await;
+        db.release_channel_seats_for_user(USER_A, Some(SERVER), at(1))
+            .await
+            .unwrap();
+        assert_eq!(active_seat_ids(&db).await, vec![USER_B]);
+
+        let outcome = db
+            .put_seat_list_unchecked(
+                CHANNEL,
+                &submit(2, &[USER_A]),
+                true,
+                at(1),
+                Some(SEAT_PUT_REASON),
+            )
+            .await
+            .unwrap();
+        assert_eq!(outcome.claimed, vec![USER_A]);
+        assert_eq!(outcome.released, vec![USER_B]);
+    });
+}
+
+/// A genesis list seats its owner, so a channel of a Protected server is not
+/// protected on its own. Control: drop the `server_scope` test on the claims.
+#[tokio::test]
+async fn a_server_entitlement_protects_no_single_channel() {
+    database_test!(|db| async move {
+        setup(&db, 10).await;
+        scope_entitlement(&db, CHANNEL).await;
+        let error = db
+            .protect_channel(CHANNEL, &submit(1, &[USER_A]), at(0))
+            .await
+            .unwrap_err();
+        assert!(is_invalid_operation(&error), "{error:?}");
+        assert!(!db.fetch_channel(CHANNEL).await.unwrap().is_protected());
+        assert!(db.fetch_seat_list(CHANNEL).await.unwrap().is_none());
+        assert!(db.fetch_channel_seats(CHANNEL).await.unwrap().is_empty());
+    });
+}
+
+/// With `recovery_signer_rule` off, a channel of a Protected server still
+/// takes a list only from (a) the stored signer, (b) a listed device or (d)
+/// another device once the signer is lost and no listed one is left; an
+/// ordinary channel takes any device's. Control: read only the flag.
+#[test]
+fn a_server_entitlement_always_follows_the_signer_rule() {
+    let v1 = stored_row(&KA.list(1, &[USER_A]));
+    let list = KA2.list(2, &[USER_A]);
+    let everyone = [KA, KA2, KC];
+    let ordinary = RuleRun {
+        rule: false,
+        ..put_over(&v1)
+    };
+    let scoped = RuleRun {
+        server_scope: true,
+        ..ordinary
+    };
+    ordinary.lands(&list, &KA2.caller(&everyone));
+    scoped.refuses(&list, &KA2.caller(&everyone), "the signer is registered");
+    scoped.lands(&KA.list(2, &[USER_A]), &KA.caller(&everyone));
+    scoped.lands(&list, &KA2.caller(&[KA2, KC]));
+
+    let authority = authority_of(1, &KA, &[KA, KA2], None);
+    let v2 = stored_row(&KA.list_v2(1, v2_lines(GROUP_SALT), Some(&authority)));
+    let ordinary = RuleRun {
+        rule: false,
+        ..put_over(&v2)
+    };
+    let scoped = RuleRun {
+        server_scope: true,
+        ..ordinary
+    };
+    let unlisted = KC.list_v2(2, v2_lines(GROUP_SALT), Some(&authority));
+    ordinary.lands(&unlisted, &KC.caller(&[KA2, KC]));
+    scoped.refuses(
+        &unlisted,
+        &KC.caller(&[KA2, KC]),
+        "the signer is lost and a listed device is left",
+    );
+    scoped.lands(&unlisted, &KC.caller(&[KC]));
+    scoped.lands(
+        &KA2.list_v2(2, v2_lines(GROUP_SALT), Some(&authority)),
+        &KA2.caller(&everyone),
+    );
+}
+
+/// The same rule through both drivers, with the flag off: another device's
+/// list is `NotOwner` while the signer is registered and lands once it is
+/// gone. Control: the driver hands the planner no entitlement.
+#[tokio::test]
+async fn a_protected_server_list_needs_the_signer_with_the_rule_off() {
+    database_test!(|db| async move {
+        with_flags(RULE_OFF, async {
+            protected_by_ka(&db).await;
+            scope_entitlement(&db, CHANNEL).await;
+            assert_put_is_not_owner(
+                &db,
+                &KA2.list(2, BOTH),
+                &KA2,
+                &[KA, KA2],
+                "the signer is registered",
+            )
+            .await;
+            put_as(&db, &KA.list(2, BOTH), &KA, &[KA, KA2])
+                .await
+                .unwrap();
+            let outcome = put_as(&db, &KA2.list(3, BOTH), &KA2, &[KA2]).await.unwrap();
+            assert_eq!(outcome.list.signer_device_id, DEVICE_A2);
+        })
+        .await;
+    });
+}
+
+/// And for the history wipe, which is never a recovery: with the flag off
+/// another device's wipe is `NotOwner` and writes nothing, and the signer's
+/// own lands. Control: the wipe hands the planner no entitlement.
+#[tokio::test]
+async fn a_protected_server_wipe_needs_the_signer_with_the_rule_off() {
+    database_test!(|db| async move {
+        let flags = SeatListFlags {
+            recovery_signer_rule: false,
+            ..S4_ON
+        };
+        with_flags(flags, async {
+            let ids = busy_setup(&db, &[-1_000]).await;
+            let b = &ids[0];
+            db.protect_channel(
+                CHANNEL,
+                &KA.list_v2(1, s4_lines(Some(b), SeatListPreHistory::Kept), None),
+                at(0),
+            )
+            .await
+            .unwrap();
+            scope_entitlement(&db, CHANNEL).await;
+            let before = (stored_list(&db).await, protected_history_of(&db).await);
+
+            let wipe = KA2.list_v2(2, s4_lines(Some(b), SeatListPreHistory::Wiped), None);
+            let error = db
+                .request_history_wipe_as(CHANNEL, &wipe, at(1), Some(&KA2.caller(&[KA2])))
+                .await
+                .unwrap_err();
+            assert!(is_not_owner(&error), "{error:?}");
+            assert_eq!(
+                (stored_list(&db).await, protected_history_of(&db).await),
+                before
+            );
+
+            let own = KA.list_v2(2, s4_lines(Some(b), SeatListPreHistory::Wiped), None);
+            db.request_history_wipe_as(CHANNEL, &own, at(1), Some(&KA.caller(&[KA])))
+                .await
+                .unwrap();
+            assert_eq!(protected_history_of(&db).await, Some(requested(b, at(1))));
+        })
+        .await;
+    });
+}
+
+/// `SERVER` as a Protected server with a grant, and a channel its owner has
+/// reserved the id of and not created yet
+async fn reserved_channel(db: &Database) -> Channel {
+    server_ready(db).await;
+    protect_server(db, SERVER).await;
+    db.upsert_server_grant(SERVER, 5, 4, "admin", at(0))
+        .await
+        .unwrap();
+    let reservation = db.reserve_channel(SERVER, USER_A, at(0)).await.unwrap();
+    let mut channel = text_channel(None);
+    if let Channel::TextChannel { id, .. } = &mut channel {
+        *id = reservation.id;
+    }
+    channel
+}
+
+/// A list of `channel_id` for its server's four devices, signed by the
+/// owner's first one; v2 when it has `lines`
+fn server_channel_list(
+    channel_id: &str,
+    version: i64,
+    seats: &[&str],
+    lines: Option<SeatListV2Lines>,
+    authority: Option<&SignedAuthority>,
+) -> SeatListSubmission {
+    SeatListSubmission {
+        body: SeatListBody {
+            channel_id: channel_id.to_string(),
+            version,
+            device_cap: 4,
+            issued_at: AT0_MS,
+            signer_user_id: USER_A.to_string(),
+            signer_device_id: DEVICE_A.to_string(),
+            seats: seats.iter().map(|seat| seat.to_string()).collect(),
+            v2: lines,
+        }
+        .build()
+        .unwrap(),
+        signature: signature(version),
+        signer_device_id: DEVICE_A.to_string(),
+        handover: None,
+        authority: authority.cloned(),
+    }
+}
+
+/// That nothing of a channel whose create was refused is there
+async fn assert_nothing_created(db: &Database, channel_id: &str) {
+    assert!(db.fetch_channel(channel_id).await.is_err());
+    assert_eq!(db.fetch_seat_list(channel_id).await.unwrap(), None);
+    assert_eq!(db.fetch_channel_seats(channel_id).await.unwrap(), vec![]);
+    let entitlement = db.fetch_channel_entitlement(channel_id).await.unwrap();
+    assert_eq!(entitlement, None);
+    assert_eq!(db.fetch_server_slots(SERVER).await.unwrap(), vec![]);
+}
+
+/// A channel of a Protected server is created with the first list a current
+/// app sends: a v2 one that names the owner's devices, while `formats_v2` is
+/// on. The next list builds on it. Both drivers read the flag themselves.
+/// Controls: a create that plans with `formats_v2` off refuses it; one that
+/// plans with it always on takes it before its time; a list stored without
+/// its authority fails the comparison.
+#[tokio::test]
+async fn a_channel_is_created_with_a_v2_list_and_the_owners_devices() {
+    database_test!(|db| async move {
+        let on = SeatListFlags {
+            formats_v2: true,
+            history_setting: false,
+            recovery_signer_rule: false,
+        };
+        let off = SeatListFlags {
+            formats_v2: false,
+            ..on
+        };
+        let channel = reserved_channel(&db).await;
+        let id = channel.id().to_string();
+        let authority = signed_authority(&ChannelAuthorityBody {
+            channel_id: id.clone(),
+            ..test_authority(1, DEVICE_A, None)
+        });
+        let lines = Some(lines_naming(&authority));
+        let two = [USER_A, USER_B];
+        let first = server_channel_list(&id, 1, &two, lines.clone(), Some(&authority));
+
+        // Each format only while the flag says so
+        let v1 = server_channel_list(&id, 1, &two, None, None);
+        for (flags, list, reason) in [
+            (off, &first, "a v2 genesis list needs formats_v2"),
+            (on, &v1, "a genesis list must be v2 while formats_v2 is on"),
+        ] {
+            let create = db.create_protected_channel(&channel, list, None, at(0));
+            assert_refused_exactly(with_flags(flags, create).await, reason, "create");
+            assert_nothing_created(&db, &id).await;
+        }
+
+        let create = db.create_protected_channel(&channel, &first, None, at(0));
+        let outcome = with_flags(on, create).await.unwrap();
+        assert_eq!(outcome.claimed, vec![USER_A, USER_B]);
+        assert!(db.fetch_channel(&id).await.unwrap().is_protected());
+        let stored = db.fetch_seat_list(&id).await.unwrap().unwrap();
+        assert!(stored.is_v2());
+        assert_eq!(stored.body, first.body);
+        assert_eq!(stored.authority.as_ref(), Some(&authority));
+
+        // The same bytes again, as after a lost answer
+        let create = db.create_protected_channel(&channel, &first, None, at(0));
+        assert!(with_flags(on, create).await.unwrap().unchanged);
+
+        let three = [USER_A, USER_B, USER_C];
+        let next = server_channel_list(&id, 2, &three, lines, Some(&authority));
+        let put = db.put_seat_list_unchecked(&id, &next, true, at(0), Some(SEAT_PUT_REASON));
+        assert_eq!(with_flags(on, put).await.unwrap().claimed, vec![USER_C]);
+        let slots = db.fetch_server_slots(SERVER).await.unwrap();
+        assert_eq!(slots.len(), 3);
+        assert!(slots.iter().all(|slot| slot.channels == [id.clone()]));
+    });
+}
+
+/// Create a channel whose first list has `lines`, with every flag on, so
+/// that nothing but the rule for new channels refuses it
+async fn refuses_first_lines(db: &Database, lines: SeatListV2Lines) {
+    let channel = reserved_channel(db).await;
+    let id = channel.id().to_string();
+    let list = server_channel_list(&id, 1, &[USER_A], Some(lines), None);
+    let create = db.create_protected_channel(&channel, &list, None, at(0));
+    let error = with_flags(S4_ON, create).await.unwrap_err();
+    assert!(is_invalid_operation(&error), "{error:?}");
+    assert_nothing_created(db, &id).await;
+
+    // The reservation is still there for a list without them
+    let list = server_channel_list(&id, 1, &[USER_A], Some(v2_lines(GROUP_SALT)), None);
+    let create = db.create_protected_channel(&channel, &list, None, at(0));
+    with_flags(S4_ON, create).await.unwrap();
+}
+
+/// A new channel has no history, so its first list names no boundary.
+/// Control: drop the check of `history_boundary`; the list lands
+#[tokio::test]
+async fn a_new_channel_starts_without_a_history_boundary() {
+    database_test!(|db| async move {
+        let lines = SeatListV2Lines {
+            history_boundary: Some(message_id_at(-1_000, 1)),
+            ..v2_lines(GROUP_SALT)
+        };
+        refuses_first_lines(&db, lines).await;
+    });
+}
+
+/// Nor is there anything to wipe. Control: drop the whole check of the
+/// history lines (a list that says `wiped` always names a boundary, so
+/// either half of the check refuses this one)
+#[tokio::test]
+async fn a_new_channel_starts_without_a_wipe() {
+    database_test!(|db| async move {
+        let lines = SeatListV2Lines {
+            history_boundary: Some(message_id_at(-1_000, 1)),
+            pre_history: SeatListPreHistory::Wiped,
+            ..v2_lines(GROUP_SALT)
+        };
+        refuses_first_lines(&db, lines).await;
+    });
+}
+
+/// No channel of a Protected server gets an entitlement or another cap, on
+/// the server row alone: the channel may have no row of its own. A row that
+/// follows its server is neither written nor changed, whatever the server
+/// row says, and is no unused grant. Controls: drop the server read; drop
+/// the `server_scope` tests; drop `server_scope` from the unused grants.
+#[tokio::test]
+async fn a_protected_server_takes_no_channel_entitlement() {
+    database_test!(|db| async move {
+        setup(&db, 5).await;
+        let ordinary = db.fetch_channel_entitlement(CHANNEL).await.unwrap();
+        let other = race_channel(910);
+        let grant = ChannelEntitlement {
+            channel_id: other.clone(),
+            ..entitlement(5)
+        };
+
+        // The rows say it, in a server that does not
+        let error = db
+            .upsert_channel_entitlement(
+                &ChannelEntitlement {
+                    server_scope: true,
+                    ..grant.clone()
+                },
+                at(0),
+            )
+            .await
+            .unwrap_err();
+        assert!(is_invalid_operation(&error), "{error:?}");
+        scope_entitlement(&db, CHANNEL).await;
+        let scoped = db.fetch_channel_entitlement(CHANNEL).await.unwrap();
+        assert_ne!(scoped, ordinary);
+        let error = db
+            .upsert_channel_entitlement(&entitlement(9), at(0))
+            .await
+            .unwrap_err();
+        assert!(is_invalid_operation(&error), "{error:?}");
+        assert!(db
+            .delete_unused_admin_grants(SERVER, "admin")
+            .await
+            .unwrap()
+            .is_empty());
+        assert_eq!(db.fetch_channel_entitlement(CHANNEL).await.unwrap(), scoped);
+
+        // The server says it, for a channel with no row
+        protect_server(&db, SERVER).await;
+        let error = db
+            .upsert_channel_entitlement(&grant, at(0))
+            .await
+            .unwrap_err();
+        assert!(is_invalid_operation(&error), "{error:?}");
+        assert!(db
+            .fetch_channel_entitlement(&other)
+            .await
+            .unwrap()
+            .is_none());
+    });
+}
+
+/// The rows of several channels in one call: for each what the single reads
+/// find, and an entry for a channel with nothing. On Mongo, a row that can't
+/// be decoded is reported for its own channel and its own kind only.
+/// Controls: match the join intents by anything but the group; leave a
+/// channel with nothing out; drop an undecodable row as `fetch_channels`
+/// does; the seats of one channel for another.
+#[tokio::test]
+async fn the_rows_of_many_channels_are_those_of_each() {
+    database_test!(|db| async move {
+        server_ready(&db).await;
+        let (one, two, bare) = (race_channel(920), race_channel(921), race_channel(922));
+        for id in [&one, &two] {
+            protected_in(&db, id, 5).await;
+        }
+        let group = MlsGroup {
+            channel_id: one.clone(),
+            ..text_group(0xe1, &device(USER_A, DEVICE_A), 0)
+        };
+        db.create_text_mls_group(&group, None).await.unwrap();
+        for group_id in [&group.id, &"e2".repeat(32)] {
+            db.upsert_mls_join_intent(&crate::MlsJoinIntent {
+                id: crate::MlsJoinIntent::composite_id(group_id, USER_B, DEVICE_B),
+                group_id: group_id.clone(),
+                user_id: USER_B.to_string(),
+                device_id: DEVICE_B.to_string(),
+                key_package_ref: "cmVm".to_string(),
+                signature: signature(1),
+                created_at: at(0),
+                generation: None,
+                issued_at: None,
+                protocol: None,
+            })
+            .await
+            .unwrap();
+        }
+
+        let ids = [one.clone(), two.clone(), bare.clone()];
+        let rows = db.fetch_protected_channel_rows(&ids).await.unwrap();
+        assert_eq!(rows.len(), 3);
+        for id in [&one, &two] {
+            let snapshot = db.fetch_seat_list_snapshot(id).await.unwrap();
+            assert!(snapshot.list.is_some());
+            assert_eq!(rows[id].list, Ok(snapshot.list), "{id}");
+            assert_eq!(rows[id].text_group, Ok(snapshot.text_group), "{id}");
+            let seats = db.fetch_channel_seats(id).await.unwrap();
+            assert_eq!(seats.len(), 1);
+            assert_eq!(rows[id].seats, seats, "{id}");
+            assert!(rows[id].unreadable_seats.is_empty(), "{id}");
+        }
+        assert!(matches!(&rows[&one].text_group, Ok(Some(open)) if open.id == group.id));
+        let intents = db.fetch_mls_join_intents_for_group(&group.id).await;
+        let intents = intents.unwrap();
+        assert_eq!(intents.len(), 1);
+        assert_eq!(rows[&one].join_intents, Ok(intents));
+        assert_eq!(rows[&two].join_intents, Ok(vec![]));
+        assert_eq!(rows[&bare], crate::ProtectedChannelRows::none());
+        let nothing = db.fetch_protected_channel_rows(&[]).await.unwrap();
+        assert!(nothing.is_empty());
+
+        #[cfg(feature = "mongodb")]
+        if let Database::MongoDb(mongo) = &db {
+            let unreadable = crate::UnreadableRow;
+            for (collection, filter) in [
+                ("channel_seat_lists", doc! { "_id": &two }),
+                ("mls_groups", doc! { "_id": &group.id }),
+                ("channel_seats", doc! { "channel_id": &two }),
+            ] {
+                // Each has a required field that is no document
+                let field = match collection {
+                    "channel_seat_lists" => "version",
+                    "mls_groups" => "current_epoch",
+                    _ => "user_id",
+                };
+                let written = mongo
+                    .col::<bson::Document>(collection)
+                    .update_one(filter, doc! { "$set": { field: { "not": "this" } } })
+                    .await
+                    .unwrap();
+                assert_eq!(written.modified_count, 1, "{collection}");
+            }
+            let spoiled = db.fetch_protected_channel_rows(&ids).await.unwrap();
+            assert_eq!(spoiled[&two].list, Err(unreadable));
+            assert_eq!(spoiled[&two].seats, vec![]);
+            assert_eq!(
+                spoiled[&two].unreadable_seats,
+                [ChannelSeat::composite_id(&two, USER_A)]
+            );
+            assert_eq!(spoiled[&two].text_group, Ok(None));
+            assert_eq!(spoiled[&one].text_group, Err(unreadable));
+            assert_eq!(spoiled[&one].list, rows[&one].list);
+            assert_eq!(spoiled[&one].seats, rows[&one].seats);
+            assert_eq!(spoiled[&bare], rows[&bare]);
+        }
+    });
 }

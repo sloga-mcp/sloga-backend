@@ -15,7 +15,9 @@ pub trait AbstractServerLegalHolds: Sync + Send {
     async fn fetch_server_legal_hold(&self, server_id: &str) -> Result<Option<ServerLegalHold>>;
 
     /// Set the hold on `hold.id`, replacing any stored row whole (a hold
-    /// set again without a note stores no note)
+    /// set again without a note stores no note). Once this has returned,
+    /// crond deletes no more messages of a Protected server that is over.
+    /// After an error the hold may be stored all the same: set it again
     async fn set_server_legal_hold(&self, hold: &ServerLegalHold) -> Result<()>;
 
     /// Clear the hold on a server; clearing a server with no hold succeeds
@@ -58,6 +60,7 @@ mod tests {
                 name: "Held".to_string(),
                 description: None,
                 nsfw: None,
+                protected_mode: None,
             },
             &owner,
             false,

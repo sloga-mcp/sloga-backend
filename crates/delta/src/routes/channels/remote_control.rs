@@ -144,6 +144,9 @@ async fn assert_offer_predicate(
             let permissions = calculate_channel_permissions(&mut query).await;
             permissions
                 .throw_if_lacking_channel_permission(ChannelPermission::UseRemoteControl)?;
+            // No remote control in a voice channel without a text chat: the
+            // key exchange passes through the server
+            channel.refuse_no_text()?;
         }
         _ => return Err(create_error!(NotAVoiceChannel)),
     }

@@ -88,6 +88,11 @@ pub async fn annotation_allow(
     let channel = target.as_channel(db).await?;
     let voice_channel = require_call_participant(db, &user, &channel).await?;
 
+    // Nobody can draw in a voice channel without a text chat
+    // (`annotations_send`), so nobody is allowed to either. Revoking stays
+    // open everywhere.
+    channel.refuse_no_text()?;
+
     // Allowing yourself is a confused client, and must not seed a
     // "self-consent" precedent the send route would then have to reason
     // about.

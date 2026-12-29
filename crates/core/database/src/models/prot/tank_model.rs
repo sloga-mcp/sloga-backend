@@ -130,6 +130,10 @@ auto_derived!(
         pub version: u64,
         pub created_at: i64,
         pub updated_at: i64,
+        /// What the goal pays for. A row without it is a Channel goal, and a
+        /// Channel goal is stored without it
+        #[serde(default, skip_serializing_if = "plan_is_channel")]
+        pub plan: v0::ProtPlan,
     }
 
     /// `prot_pledges` (audit BLOCKER 1): every way out of a hold CASes state/remaining in the
@@ -187,6 +191,90 @@ auto_derived!(
         pub version: u64,
     }
 );
+
+/// Whether a goal pays for a channel, the plan a stored goal leaves out
+fn plan_is_channel(plan: &v0::ProtPlan) -> bool {
+    *plan == v0::ProtPlan::Channel
+}
+
+impl ProtGoal {
+    /// Whether the goal pays for a whole server. This release only runs
+    /// channel goals: a server goal is never created, pledged to, launched,
+    /// captured or applied here. While its pledges are still in its hold it
+    /// can be withdrawn from and closed, which returns them.
+    pub fn is_server_plan(&self) -> bool {
+        !plan_is_channel(&self.plan)
+    }
+}
+
+impl ProtTank {
+    /// Whether the tank pays for a whole server. This release only runs
+    /// channel tanks: a server tank is never topped up, billed, settled,
+    /// ended or purged here.
+    pub fn is_server_plan(&self) -> bool {
+        !plan_is_channel(&self.plan) || !matches!(self.target, ProtTankTarget::Channel { .. })
+    }
+}
+
+/// `InvalidOperation` for a server goal, logged: `operation` only knows
+/// channel goals
+pub(in crate::models::prot) fn refuse_server_goal(goal: &ProtGoal, operation: &str) -> Result<()> {
+    if goal.is_server_plan() {
+        log::error!("PROT_SERVER_PLAN_REFUSED op={operation} goal={}", goal.id);
+        return Err(create_error!(InvalidOperation));
+    }
+    Ok(())
+}
+
+/// `InvalidOperation` for a server tank, logged: `operation` only knows
+/// channel tanks
+pub(in crate::models::prot) fn refuse_server_tank(tank: &ProtTank, operation: &str) -> Result<()> {
+    if tank.is_server_plan() {
+        log::error!("PROT_SERVER_PLAN_REFUSED op={operation} tank={}", tank.id);
+        return Err(create_error!(InvalidOperation));
+    }
+    Ok(())
+}
+
+/// `InvalidOperation` for channel Prot in a Protected server, logged. Such a
+/// server is granted or funded as a whole, never one channel at a time.
+pub(in crate::models::prot) fn protected_server_refusal(
+    server_id: &str,
+    operation: &str,
+) -> revolt_result::Error {
+    log::warn!("PROT_PROTECTED_SERVER_REFUSED op={operation} server={server_id}");
+    create_error!(InvalidOperation)
+}
+
+/// A server tank after a pause that began at `paused_at` and ended at `now`:
+/// its deadlines move by the length of the pause and its next billed day is
+/// tomorrow, so no program bills or ends it for paused days. Dates only: no
+/// Prot moves and the stage stays.
+pub(in crate::models::prot) fn server_tank_after_pause(
+    tank: &ProtTank,
+    paused_at: i64,
+    now: i64,
+) -> Result<ProtTank> {
+    let shift = now.saturating_sub(paused_at).max(0);
+    let tomorrow = prot_next_day(&prot_utc_day(now))?;
+    let mut next = tank.clone();
+    next.exhausted_at = tank.exhausted_at.map(|at| at.saturating_add(shift));
+    next.final_warning_at = tank.final_warning_at.map(|at| at.saturating_add(shift));
+    next.pause_shift_for = Some(paused_at);
+    let billed = matches!(
+        tank.stage,
+        v0::ProtTankStage::Active | v0::ProtTankStage::Grace
+    );
+    if billed
+        && tank
+            .next_burn_day
+            .as_deref()
+            .is_some_and(|day| day < tomorrow.as_str())
+    {
+        next.next_burn_day = Some(tomorrow);
+    }
+    Ok(next)
+}
 
 /// `_id` of the `prot_runtime` singleton
 pub const PROT_RUNTIME_ID: &str = "runtime";
@@ -1932,5 +2020,39 @@ mod tests {
             serde_json::to_value(ProtSettleCause::OwnerDelete).unwrap(),
             serde_json::json!("OwnerDelete")
         );
+    }
+
+    /// A goal stored without a plan is a Channel goal and is written back
+    /// without one; a Server goal names its plan
+    #[test]
+    fn a_goal_without_a_plan_is_a_channel_goal() {
+        let stored = serde_json::json!({
+            "_id": "01GOAL",
+            "kind": "Launch",
+            "server_id": "01SERVER",
+            "created_by": "01OWNER",
+            "create_nonce": "nonce",
+            "slots": 10,
+            "daily_cost": 40,
+            "target_prot": 1200,
+            "pledged_total": 0,
+            "state": "Funding",
+            "deadline_at": NOV_1,
+            "refund7_done": false,
+            "version": 1,
+            "created_at": NOV_1,
+            "updated_at": NOV_1,
+        });
+        let goal: ProtGoal = serde_json::from_value(stored.clone()).unwrap();
+        assert_eq!(goal.plan, v0::ProtPlan::Channel);
+        assert_eq!(serde_json::to_value(&goal).unwrap(), stored);
+
+        let server = ProtGoal {
+            plan: v0::ProtPlan::Server,
+            ..goal
+        };
+        let value = serde_json::to_value(&server).unwrap();
+        assert_eq!(value["plan"], "Server");
+        assert_eq!(serde_json::from_value::<ProtGoal>(value).unwrap(), server);
     }
 }

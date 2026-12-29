@@ -67,6 +67,14 @@ auto_derived!(
             /// invite right now
             #[serde(default, skip_serializing_if = "crate::if_false")]
             guests_allowed: bool,
+            /// Whether this is a Protected server
+            #[serde(default, skip_serializing_if = "crate::if_false")]
+            server_protected: bool,
+            /// Whether the owner has a Sloga staff account. Absent for an
+            /// ordinary server, and for a Protected one whose owner's
+            /// account is gone: an app then says that it can't tell
+            #[serde(default, skip_serializing_if = "Option::is_none")]
+            server_owner_staff: Option<bool>,
         },
         /// Group channel invite
         Group {
@@ -158,6 +166,36 @@ mod tests {
         let value = serde_json::to_value(&invite).expect("`Value`");
         assert_eq!(value["guests_allowed"], true);
         assert_eq!(value, input);
+    }
+
+    /// An ordinary server's reply has neither key. A Protected server's
+    /// always says whether the owner is staff, `false` included
+    #[test]
+    fn a_protected_server_always_says_who_owns_it() {
+        for (staff, wire) in [
+            (None, server_invite_json()),
+            (Some(true), json!(true)),
+            (Some(false), json!(false)),
+        ] {
+            let mut input = server_invite_json();
+            if staff.is_some() {
+                input["server_protected"] = json!(true);
+                input["server_owner_staff"] = wire;
+            }
+            let invite: InviteResponse =
+                serde_json::from_value(input.clone()).expect("`InviteResponse`");
+            let InviteResponse::Server {
+                server_protected,
+                server_owner_staff,
+                ..
+            } = &invite
+            else {
+                panic!("a server invite");
+            };
+            assert_eq!(*server_protected, staff.is_some());
+            assert_eq!(*server_owner_staff, staff);
+            assert_eq!(serde_json::to_value(&invite).expect("`Value`"), input);
+        }
     }
 
     /// Guests join servers only: a group invite never carries the key

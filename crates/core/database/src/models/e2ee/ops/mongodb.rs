@@ -9,7 +9,7 @@ use futures::StreamExt;
 
 use super::{day_alert_counter_id, day_counter_expires_at, day_counter_id, malformed_day_counter};
 use crate::{
-    AbstractE2EE, E2EEBackup, E2EEBlob, E2EEEnvelope, E2EEIdentity, E2EEOneTimeKey,
+    AbstractE2EE, E2EEBackup, E2EEBlob, E2EEEnvelope, E2EEIdentity, E2EEMailbox, E2EEOneTimeKey,
     E2EERemovedDevice, E2eeDayScope, E2eeServedCharge, MongoDb,
 };
 
@@ -110,6 +110,65 @@ fn entry_served(entry: &Document, blob_id: &str) -> Result<i64> {
     }
 }
 
+/// The rows of one mailbox of a device. Ordinary is "not text", so rows
+/// without a `scope` and rows with an unknown one are in it, as in
+/// `E2EEEnvelope::mailbox`
+fn mailbox_filter(
+    recipient_user_id: &str,
+    recipient_device_id: &str,
+    mailbox: E2EEMailbox,
+) -> Document {
+    let scope = match mailbox {
+        E2EEMailbox::Ordinary => doc! { "$ne": "text" },
+        E2EEMailbox::Text => doc! { "$eq": "text" },
+    };
+    doc! {
+        "recipient_user_id": recipient_user_id,
+        "recipient_device_id": recipient_device_id,
+        "scope": scope
+    }
+}
+
+impl MongoDb {
+    /// Count the queued envelopes `filter` matches
+    async fn count_e2ee_queue(&self, filter: Document) -> Result<u64> {
+        self.col::<E2EEEnvelope>(COL_QUEUE)
+            .count_documents(filter)
+            .await
+            .map_err(|_| create_database_error!("count_documents", COL_QUEUE))
+    }
+
+    /// Sum the encoded ciphertext bytes of the queued envelopes `filter`
+    /// matches
+    async fn sum_e2ee_queue_bytes(&self, filter: Document) -> Result<u64> {
+        // $strLenBytes on the stored base64 text: the budget is accounted in
+        // ENCODED bytes (documented at the enforcement site)
+        let mut cursor = self
+            .col::<Document>(COL_QUEUE)
+            .aggregate(vec![
+                doc! { "$match": filter },
+                doc! {
+                    "$group": {
+                        "_id": null,
+                        "total": { "$sum": { "$strLenBytes": "$ciphertext" } }
+                    }
+                },
+            ])
+            .await
+            .map_err(|_| create_database_error!("aggregate", COL_QUEUE))?;
+
+        let total = match cursor.next().await {
+            Some(Ok(document)) => document
+                .get_i64("total")
+                .or_else(|_| document.get_i32("total").map(i64::from))
+                .unwrap_or(0),
+            _ => 0,
+        };
+
+        Ok(total.max(0) as u64)
+    }
+}
+
 #[async_trait]
 impl AbstractE2EE for MongoDb {
     async fn fetch_e2ee_identity(&self, user_id: &str, device_id: &str) -> Result<E2EEIdentity> {
@@ -134,6 +193,27 @@ impl AbstractE2EE for MongoDb {
                 "user_id": user_id
             }
         )
+    }
+
+    async fn fetch_e2ee_devices_told_apart(
+        &self,
+        user_id: &str,
+    ) -> Result<(HashSet<String>, Vec<String>)> {
+        let mut device_ids = HashSet::new();
+        let mut unreadable = Vec::new();
+        let filter = doc! { "user_id": user_id };
+        for (_, id, row) in self
+            .find_told_apart::<E2EEIdentity>(COL_IDENTITY, "user_id", filter)
+            .await?
+        {
+            match row {
+                Ok(identity) => {
+                    device_ids.insert(identity.device_id);
+                }
+                Err(_) => unreadable.push(id),
+            }
+        }
+        Ok((device_ids, unreadable))
     }
 
     async fn fetch_e2ee_user_ids_with_identity(
@@ -389,13 +469,11 @@ impl AbstractE2EE for MongoDb {
         recipient_user_id: &str,
         recipient_device_id: &str,
     ) -> Result<u64> {
-        self.col::<E2EEEnvelope>(COL_QUEUE)
-            .count_documents(doc! {
-                "recipient_user_id": recipient_user_id,
-                "recipient_device_id": recipient_device_id
-            })
-            .await
-            .map_err(|_| create_database_error!("count_documents", COL_QUEUE))
+        self.count_e2ee_queue(doc! {
+            "recipient_user_id": recipient_user_id,
+            "recipient_device_id": recipient_device_id
+        })
+        .await
     }
 
     async fn sum_e2ee_envelope_bytes(
@@ -403,36 +481,39 @@ impl AbstractE2EE for MongoDb {
         recipient_user_id: &str,
         recipient_device_id: &str,
     ) -> Result<u64> {
-        // $strLenBytes on the stored base64 text: the budget is accounted in
-        // ENCODED bytes (documented at the enforcement site)
-        let mut cursor = self
-            .col::<Document>(COL_QUEUE)
-            .aggregate(vec![
-                doc! {
-                    "$match": {
-                        "recipient_user_id": recipient_user_id,
-                        "recipient_device_id": recipient_device_id
-                    }
-                },
-                doc! {
-                    "$group": {
-                        "_id": null,
-                        "total": { "$sum": { "$strLenBytes": "$ciphertext" } }
-                    }
-                },
-            ])
-            .await
-            .map_err(|_| create_database_error!("aggregate", COL_QUEUE))?;
+        self.sum_e2ee_queue_bytes(doc! {
+            "recipient_user_id": recipient_user_id,
+            "recipient_device_id": recipient_device_id
+        })
+        .await
+    }
 
-        let total = match cursor.next().await {
-            Some(Ok(document)) => document
-                .get_i64("total")
-                .or_else(|_| document.get_i32("total").map(i64::from))
-                .unwrap_or(0),
-            _ => 0,
-        };
+    async fn count_e2ee_envelopes_in(
+        &self,
+        recipient_user_id: &str,
+        recipient_device_id: &str,
+        mailbox: E2EEMailbox,
+    ) -> Result<u64> {
+        self.count_e2ee_queue(mailbox_filter(
+            recipient_user_id,
+            recipient_device_id,
+            mailbox,
+        ))
+        .await
+    }
 
-        Ok(total.max(0) as u64)
+    async fn sum_e2ee_envelope_bytes_in(
+        &self,
+        recipient_user_id: &str,
+        recipient_device_id: &str,
+        mailbox: E2EEMailbox,
+    ) -> Result<u64> {
+        self.sum_e2ee_queue_bytes(mailbox_filter(
+            recipient_user_id,
+            recipient_device_id,
+            mailbox,
+        ))
+        .await
     }
 
     async fn fetch_e2ee_envelopes(

@@ -554,6 +554,7 @@ mod tests {
             announcement: None,
             protected: false,
             protected_history: None,
+            no_text: false,
         }
     }
 
@@ -619,6 +620,7 @@ mod tests {
                     state: ChannelEntitlementState::Active,
                     granted_by: "admin".to_string(),
                     created_at: at(0),
+                    server_scope: false,
                 },
                 at(0),
             )

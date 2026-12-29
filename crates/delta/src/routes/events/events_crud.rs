@@ -103,6 +103,12 @@ pub async fn create_event(
         .await
         .map_err(|_| create_error!(NotFound))?;
 
+    // An event's title and description are readable text, so a Protected
+    // server has no calendar.
+    if server.protected_mode {
+        return Err(create_error!(InvalidOperation));
+    }
+
     // The channel must belong to the server (InvalidOperation) and be visible to
     // the caller (NotFound); a thread or forum post is judged by its parent.
     if let Some(channel_id) = &data.channel {
@@ -293,6 +299,11 @@ pub async fn edit_event(
     let mut event = db.fetch_event(target.id).await?;
     // Manage rights first, so the cancelled state is only reported to managers.
     super::authorize_manage(db, &user, &event).await?;
+    // No calendar in a Protected server (see `create_event`). A failed read of
+    // the server refuses.
+    if db.fetch_server(&event.server).await?.protected_mode {
+        return Err(create_error!(InvalidOperation));
+    }
     if event.cancelled {
         return Err(create_error!(InvalidOperation));
     }

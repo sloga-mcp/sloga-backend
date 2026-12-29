@@ -113,6 +113,10 @@ const EXEMPT: &[(&str, &str)] = &[
          reason to the audit log",
     ),
     (
+        "servers/protected_state.rs",
+        "server channels only: reads what protects a server and its channels, writes nothing",
+    ),
+    (
         "servers/server_edit.rs",
         "server channels only: server settings, writes no message",
     ),

@@ -305,6 +305,7 @@ mod tests {
                 version: 0,
                 created_at: now,
                 updated_at: now,
+                plan: v0::ProtPlan::Channel,
             })
             .await
             .expect("launch goal")

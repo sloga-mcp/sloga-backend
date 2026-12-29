@@ -9,8 +9,8 @@
 
 use revolt_config::ProtectedChannelFeatures;
 use revolt_database::{
-    util::permissions::perms, Channel, ChannelEntitlement, Database, E2EEIdentity, MlsGroup,
-    MlsGroupKind, Session, User,
+    refuse_call_outsider, util::permissions::perms, Channel, ChannelEntitlement, Database,
+    E2EEIdentity, MlsGroup, MlsGroupKind, Session, User,
 };
 use revolt_permissions::{calculate_channel_permissions, ChannelPermission, PermissionValue};
 use revolt_result::{create_error, ErrorType, Result};
@@ -89,9 +89,22 @@ pub const MIN_JOIN_INTENT_INTERVAL_SECONDS: i64 = 5;
 /// do not remove the aging check.
 pub const REJOIN_OUTSTANDING_WINDOW_SECONDS: i64 = 30;
 
-/// KeyPackage claims allowed per (claimer, target device) per minute. Racing
-/// admitters cost one claim each per contested join (plan §1.4) and the
-/// admitter stagger keeps races rare, so a small budget suffices.
+/// Most text-channel envelopes that may wait for one device. They have a
+/// mailbox of their own, so they never take room from private messages and
+/// calls, nor the other way round. Together with `MAX_QUEUE_DEPTH` it stays
+/// under what one connection hands over (`E2EE_DRAIN_LIMIT` in bonfire),
+/// with room for senders that race past a limit
+pub const MAX_TEXT_QUEUE_DEPTH: u64 = 448;
+
+/// Most encoded ciphertext bytes of text-channel envelopes that may wait for
+/// one device
+pub const MAX_TEXT_QUEUE_BYTES: u64 = 8 * 1024 * 1024;
+
+/// KeyPackage claims allowed per (claimer, group, target device) per minute.
+/// Racing admitters cost one claim each per contested join (plan §1.4) and
+/// the admitter stagger keeps races rare, so a small budget suffices. What
+/// one claimer may take from one person over all groups is
+/// `ProtectedChannelFeatures::key_package_claims_per_minute`.
 pub const MAX_CLAIMS_PER_TARGET_PER_MINUTE: usize = 5;
 
 /// KeyPackage lifetime for one-time packages (matches envelope TTL)
@@ -376,7 +389,30 @@ pub async fn require_channel_access(
     Ok(permissions)
 }
 
-/// Resolve a group and authorize the calling user against its channel.
+/// Whether `user` may be in the calls of `channel` as far as
+/// `refuse_call_outsider` goes. It only refuses in a voice channel without a
+/// text chat and adds to the access check, never replaces it. A failed read
+/// is an error, never a yes.
+pub(crate) async fn call_insider(db: &Database, user: &User, channel: &Channel) -> Result<bool> {
+    Ok(refuse_call_outsider(db, user, channel).await?.is_ok())
+}
+
+/// [`call_insider`] for the caller of a call route: a refusal is the error
+/// [`require_channel_access`] gives
+pub(crate) async fn require_call_insider(
+    db: &Database,
+    user: &User,
+    channel: &Channel,
+) -> Result<()> {
+    if !call_insider(db, user, channel).await? {
+        return Err(create_error!(MissingPermission {
+            permission: ChannelPermission::ViewChannel.to_string()
+        }));
+    }
+    Ok(())
+}
+
+/// Resolve a call group and authorize the calling user against its channel.
 /// Returns (group, channel).
 pub async fn fetch_authorized_group(
     db: &Database,
@@ -388,6 +424,7 @@ pub async fn fetch_authorized_group(
         .as_channel(db)
         .await?;
     require_channel_access(db, user, &channel).await?;
+    require_call_insider(db, user, &channel).await?;
     Ok((group, channel))
 }
 
@@ -644,6 +681,7 @@ mod protected_gates {
                     state: ChannelEntitlementState::Active,
                     granted_by: owner.id.clone(),
                     created_at: now,
+                    server_scope: false,
                 },
                 now,
             )
@@ -1277,6 +1315,7 @@ mod protected_gates {
                 state,
                 granted_by: fixture.owner_id.clone(),
                 created_at: now,
+                server_scope: false,
             },
             now,
         )
@@ -1442,6 +1481,7 @@ mod protected_gates {
             state: ChannelEntitlementState::Active,
             granted_by: Ulid::new().to_string(),
             created_at: Timestamp::now_utc(),
+            server_scope: false,
         }
     }
 
@@ -1481,5 +1521,729 @@ mod protected_gates {
             effective_device_cap(&entitlement_with(None), &config_with(0)),
             0
         );
+    }
+}
+
+/// Who may be in the calls of a voice channel without a text chat
+/// (`refuse_call_outsider`), on every call route, over HTTP. The fixture
+/// writes such a channel and its server straight to the store: nothing
+/// creates one yet.
+#[cfg(test)]
+mod call_outsiders {
+    use base64::{engine::general_purpose::STANDARD_NO_PAD, Engine as _};
+    use iso8601_timestamp::{Duration, Timestamp};
+    use revolt_database::{
+        mls_join_intent_payload,
+        voice::{create_voice_state, UserVoiceChannel},
+        Channel, ChannelEntitlementSource, Database, MlsGroup, MlsGroupCreateOutcome, MlsGroupKind,
+        MlsKeyPackage, MlsMemberDevice, PartialUser, RelationshipStatus, Server, ServerProtection,
+        ServerProtectionState, Session, User,
+    };
+    use revolt_models::v0;
+    use rocket::http::{ContentType, Header, Method, Status};
+    use serde_json::{json, Value};
+    use ulid::Ulid;
+
+    use super::{call_insider, require_channel_access};
+    use crate::util::test::{TestE2EEDevice, TestHarness};
+
+    /// An account with one registered device, bound to its session
+    struct Person {
+        user: User,
+        session: Session,
+        device: TestE2EEDevice,
+    }
+
+    impl Person {
+        fn leaf(&self) -> MlsMemberDevice {
+            MlsMemberDevice {
+                user_id: self.user.id.clone(),
+                device_id: self.device.device_id.clone(),
+            }
+        }
+
+        fn target(&self) -> Value {
+            json!({ "user_id": self.user.id, "device_id": self.device.device_id })
+        }
+    }
+
+    struct Calls {
+        harness: TestHarness,
+        server: Server,
+        /// The channel without a text chat, and an ordinary voice channel of
+        /// the same server
+        channel: Channel,
+        ordinary: Channel,
+        /// Created the server; a staff account
+        owner: Person,
+        member: Person,
+        /// A staff account that is a member
+        staff: Person,
+        /// Not a member, but a friend of the owner
+        friend: Person,
+    }
+
+    async fn person(harness: &TestHarness, seed: u8) -> Person {
+        let (_, session, user) = harness.new_user().await;
+        let device = harness.new_e2ee_device(&user, &session.id, seed).await;
+        Person {
+            user,
+            session,
+            device,
+        }
+    }
+
+    async fn make_staff(db: &Database, person: &mut Person) {
+        db.update_user(
+            &person.user.id,
+            &PartialUser {
+                privileged: Some(true),
+                ..Default::default()
+            },
+            vec![],
+        )
+        .await
+        .expect("the staff flag");
+        person.user = db.fetch_user(&person.user.id).await.expect("`User`");
+        assert!(person.user.privileged);
+    }
+
+    /// Mark the server as Protected and the channel as one without a text
+    /// chat, past the methods that refuse both
+    async fn mark_protected(db: &Database, server_id: &str, channel_id: &str) {
+        match db {
+            Database::Reference(reference) => {
+                reference
+                    .servers
+                    .lock()
+                    .await
+                    .get_mut(server_id)
+                    .expect("the server")
+                    .protected_mode = true;
+                match reference
+                    .channels
+                    .lock()
+                    .await
+                    .get_mut(channel_id)
+                    .expect("the channel")
+                {
+                    Channel::TextChannel { no_text, .. } => *no_text = true,
+                    _ => panic!("not a server channel"),
+                }
+            }
+            Database::MongoDb(mongo) => {
+                use revolt_database::mongodb::bson::{doc, Document};
+
+                for (collection, id, field) in [
+                    ("servers", server_id, "protected_mode"),
+                    ("channels", channel_id, "no_text"),
+                ] {
+                    let result = mongo
+                        .col::<Document>(collection)
+                        .update_one(doc! { "_id": id }, doc! { "$set": { field: true } })
+                        .await
+                        .expect("the raw write");
+                    assert_eq!(result.matched_count, 1, "{collection}");
+                }
+            }
+        }
+    }
+
+    async fn put_protection(db: &Database, server_id: &str, state: ServerProtectionState) {
+        let row = ServerProtection {
+            id: server_id.to_string(),
+            source: ChannelEntitlementSource::AdminGrant,
+            tank_id: None,
+            slot_cap: 10,
+            device_cap: 4,
+            state,
+            granted_by: Ulid::new().to_string(),
+            txn_serial: 0,
+            created_at: Timestamp::now_utc(),
+            ending_from: None,
+            ending_is_final: false,
+            ending_since: None,
+            termination: None,
+            messages_delete_after: None,
+            messages_deleted_at: None,
+        };
+        match db {
+            Database::Reference(reference) => {
+                reference
+                    .server_protections
+                    .lock()
+                    .await
+                    .insert(row.id.clone(), row);
+            }
+            Database::MongoDb(mongo) => {
+                use revolt_database::mongodb::bson::doc;
+
+                let rows = mongo.col::<ServerProtection>("server_protections");
+                rows.delete_one(doc! { "_id": server_id })
+                    .await
+                    .expect("the old row");
+                rows.insert_one(&row).await.expect("the row");
+            }
+        }
+    }
+
+    async fn fixture() -> Calls {
+        let harness = TestHarness::new().await;
+        let db = &harness.db;
+        let mut owner = person(&harness, 0x51).await;
+        let member = person(&harness, 0x52).await;
+        let mut staff = person(&harness, 0x53).await;
+        let mut friend = person(&harness, 0x54).await;
+
+        let (server, _) = harness.new_server(&owner.user).await;
+        for user in [&owner.user, &member.user, &staff.user] {
+            harness.join_server(&server, user).await;
+        }
+        let channel = harness
+            .new_voice_channel_with(&server, Some(v0::VoiceE2eeMode::EncryptedOnly), None)
+            .await;
+        let ordinary = harness.new_voice_channel(&server).await;
+        mark_protected(db, &server.id, channel.id()).await;
+
+        owner
+            .user
+            .apply_relationship(
+                db,
+                &mut friend.user,
+                RelationshipStatus::Friend,
+                RelationshipStatus::Friend,
+                None,
+            )
+            .await
+            .expect("friendship");
+        make_staff(db, &mut owner).await;
+        make_staff(db, &mut staff).await;
+
+        // Where a voice server is configured, the creator of a call group has
+        // to be in a call of the server
+        for channel in [&channel, &ordinary] {
+            for person in [&owner, &member, &staff] {
+                create_voice_state(
+                    &UserVoiceChannel::from_channel(channel),
+                    &person.user.id,
+                    Timestamp::now_utc(),
+                )
+                .await
+                .expect("the voice state");
+            }
+        }
+
+        let server = db.fetch_server(&server.id).await.expect("`Server`");
+        assert!(server.protected_mode);
+        let channel = db.fetch_channel(channel.id()).await.expect("`Channel`");
+        assert!(matches!(
+            channel,
+            Channel::TextChannel { no_text: true, .. }
+        ));
+
+        Calls {
+            harness,
+            server,
+            channel,
+            ordinary,
+            owner,
+            member,
+            staff,
+            friend,
+        }
+    }
+
+    /// An open call group of `channel` with `people` in it, straight to the
+    /// store
+    async fn call_group(db: &Database, channel: &Channel, people: &[&Person]) -> String {
+        let members: Vec<MlsMemberDevice> = people.iter().map(|person| person.leaf()).collect();
+        let group = MlsGroup {
+            id: random_group_id(),
+            channel_id: channel.id().to_string(),
+            open: true,
+            created_by: members[0].clone(),
+            created_at: Timestamp::now_utc(),
+            current_epoch: 0,
+            members,
+            closed_at: None,
+            superseded_by: None,
+            kind: MlsGroupKind::Call,
+            generation: None,
+            seat_list_ad_sha256: None,
+            pending_removals: vec![],
+            member_added: vec![],
+            pending_device_removals: vec![],
+            signer_lost: None,
+            rejoin_readd: vec![],
+            history_visible_at_create: None,
+        };
+        assert!(matches!(
+            db.create_mls_group(&group, None).await.expect("the group"),
+            MlsGroupCreateOutcome::Created
+        ));
+        group.id
+    }
+
+    fn random_group_id() -> String {
+        format!("{:032x}{:032x}", Ulid::new().0, Ulid::new().0)
+    }
+
+    /// One one-time KeyPackage of `person`
+    async fn publish(db: &Database, person: &Person) {
+        let now = Timestamp::now_utc();
+        let reference = Ulid::new().to_string();
+        let (user_id, device_id) = (&person.user.id, &person.device.device_id);
+        db.insert_mls_key_packages(&[MlsKeyPackage {
+            id: MlsKeyPackage::composite_id(user_id, device_id, &reference),
+            user_id: user_id.clone(),
+            device_id: device_id.clone(),
+            key_package_ref: reference,
+            key_package: "package".to_string(),
+            mls_signature_key: "signature key".to_string(),
+            binding_signature: "binding signature".to_string(),
+            last_resort: false,
+            expires_at: now.checked_add(Duration::days(1)).expect("an expiry"),
+            created_at: now,
+        }])
+        .await
+        .expect("`MlsKeyPackage`");
+    }
+
+    async fn packages_left(db: &Database, person: &Person) -> u64 {
+        db.count_mls_key_packages(&person.user.id, &person.device.device_id)
+            .await
+            .expect("a package count")
+    }
+
+    /// A request of `person`: the status and the JSON body
+    async fn ask(
+        harness: &TestHarness,
+        person: &Person,
+        method: Method,
+        path: String,
+        body: Value,
+    ) -> (Status, Value) {
+        let response = harness
+            .client
+            .req(method, path)
+            .header(ContentType::JSON)
+            .header(Header::new("x-session-token", person.session.token.clone()))
+            .body(body.to_string())
+            .dispatch()
+            .await;
+        let status = response.status();
+        let body = response
+            .into_string()
+            .await
+            .and_then(|body| serde_json::from_str(&body).ok())
+            .unwrap_or(Value::Null);
+        (status, body)
+    }
+
+    async fn create(calls: &Calls, person: &Person, channel: &Channel) -> (Status, Value) {
+        ask(
+            &calls.harness,
+            person,
+            Method::Post,
+            "/mls/groups".to_string(),
+            json!({
+                "group_id": random_group_id(),
+                "channel_id": channel.id(),
+                "device_id": person.device.device_id,
+            }),
+        )
+        .await
+    }
+
+    async fn join(calls: &Calls, person: &Person, group_id: &str) -> (Status, Value) {
+        let reference = "aabbccdd";
+        let payload = mls_join_intent_payload(
+            &person.user.id,
+            &person.device.device_id,
+            group_id,
+            reference,
+        );
+        ask(
+            &calls.harness,
+            person,
+            Method::Post,
+            format!("/mls/groups/{group_id}/join_intent"),
+            json!({
+                "device_id": person.device.device_id,
+                "key_package_ref": reference,
+                "signature": person.device.sign(&payload),
+            }),
+        )
+        .await
+    }
+
+    async fn commit(
+        calls: &Calls,
+        person: &Person,
+        group_id: &str,
+        epoch: i64,
+        added: &[&Person],
+    ) -> (Status, Value) {
+        let added: Vec<Value> = added.iter().map(|person| person.target()).collect();
+        let welcome = (!added.is_empty()).then(|| STANDARD_NO_PAD.encode(b"opaque welcome"));
+        ask(
+            &calls.harness,
+            person,
+            Method::Post,
+            format!("/mls/groups/{group_id}/commits"),
+            json!({
+                "device_id": person.device.device_id,
+                "epoch": epoch,
+                "commit": STANDARD_NO_PAD.encode(b"opaque commit"),
+                "welcome": welcome,
+                "added": added,
+                "removed": [],
+            }),
+        )
+        .await
+    }
+
+    async fn announce(calls: &Calls, person: &Person, group_id: &str) -> (Status, Value) {
+        ask(
+            &calls.harness,
+            person,
+            Method::Post,
+            format!("/mls/groups/{group_id}/messages"),
+            json!({
+                "device_id": person.device.device_id,
+                "ciphertext": STANDARD_NO_PAD.encode(b"opaque announce"),
+            }),
+        )
+        .await
+    }
+
+    async fn fetch(calls: &Calls, person: &Person, group_id: &str) -> (Status, Value) {
+        ask(
+            &calls.harness,
+            person,
+            Method::Get,
+            format!("/mls/groups/{group_id}/commits?from_epoch=0"),
+            Value::Null,
+        )
+        .await
+    }
+
+    async fn claim(
+        calls: &Calls,
+        person: &Person,
+        group_id: &str,
+        targets: &[&Person],
+    ) -> (Status, Value) {
+        let targets: Vec<Value> = targets.iter().map(|person| person.target()).collect();
+        ask(
+            &calls.harness,
+            person,
+            Method::Post,
+            "/mls/key_packages/claim".to_string(),
+            json!({
+                "device_id": person.device.device_id,
+                "group_id": group_id,
+                "targets": targets,
+            }),
+        )
+        .await
+    }
+
+    /// The `status` tag of each claimed target, in order
+    #[track_caller]
+    fn claimed(answer: &(Status, Value)) -> Vec<String> {
+        assert_eq!(answer.0, Status::Ok, "{}", answer.1);
+        answer.1["results"]
+            .as_array()
+            .expect("the results")
+            .iter()
+            .map(|result| result["status"].as_str().expect("a status tag").to_string())
+            .collect()
+    }
+
+    async fn open(calls: &Calls, person: &Person, channel: &Channel) -> (Status, Value) {
+        ask(
+            &calls.harness,
+            person,
+            Method::Get,
+            format!("/mls/channels/{}/open_group", channel.id()),
+            Value::Null,
+        )
+        .await
+    }
+
+    /// Every call route `person` can call on `group_id`, by name
+    async fn every_route(
+        calls: &Calls,
+        person: &Person,
+        channel: &Channel,
+        group_id: &str,
+    ) -> Vec<(&'static str, (Status, Value))> {
+        vec![
+            ("create", create(calls, person, channel).await),
+            ("join", join(calls, person, group_id).await),
+            ("commit", commit(calls, person, group_id, 1, &[]).await),
+            ("announce", announce(calls, person, group_id).await),
+            ("fetch", fetch(calls, person, group_id).await),
+            ("open", open(calls, person, channel).await),
+            ("claim", claim(calls, person, group_id, &[person]).await),
+        ]
+    }
+
+    /// A staff account passes the access check of a server it is a member of
+    /// and is refused on every call route all the same, with the answer a
+    /// person who cannot see the channel gets. Its device is put in the
+    /// group, so nothing but the rule stands in its way.
+    ///
+    /// Controls: dropping `require_call_insider` in `create_group`, in
+    /// `fetch_authorized_group`, in `open_group` or in
+    /// `claim_for_call_group` serves that route's case.
+    #[test]
+    fn a_staff_member_is_refused_like_a_stranger() {
+        crate::util::test::rt().block_on(async {
+            let calls = Box::pin(fixture()).await;
+            let db = &calls.harness.db;
+            assert!(
+                require_channel_access(db, &calls.staff.user, &calls.channel)
+                    .await
+                    .is_ok(),
+                "the access check alone lets it in"
+            );
+            assert!(
+                require_channel_access(db, &calls.friend.user, &calls.channel)
+                    .await
+                    .is_err()
+            );
+
+            let group_id = call_group(
+                db,
+                &calls.channel,
+                &[&calls.owner, &calls.staff, &calls.friend],
+            )
+            .await;
+            let refusal = json!({ "type": "MissingPermission", "permission": "ViewChannel" });
+            let staff =
+                Box::pin(every_route(&calls, &calls.staff, &calls.channel, &group_id)).await;
+            let stranger = Box::pin(every_route(
+                &calls,
+                &calls.friend,
+                &calls.channel,
+                &group_id,
+            ))
+            .await;
+            for ((route, staff), (_, stranger)) in staff.into_iter().zip(stranger) {
+                assert_eq!(staff.0, Status::Forbidden, "{route}: {}", staff.1);
+                assert_eq!(staff.1, refusal, "{route}");
+                assert_eq!(staff, stranger, "{route}");
+            }
+
+            let group = db.fetch_mls_group(&group_id).await.expect("the group");
+            assert_eq!(group.current_epoch, 0, "no commit won");
+            assert!(db
+                .fetch_mls_join_intents_for_group(&group_id)
+                .await
+                .expect("the intents")
+                .is_empty());
+        })
+    }
+
+    /// The staff account that created the server, and an ordinary member,
+    /// are served; so is a staff member in an ordinary voice channel of the
+    /// same server.
+    ///
+    /// Control: refusing every staff account; dropping the `no_text` half of
+    /// the rule.
+    #[test]
+    fn the_creator_and_the_members_are_served() {
+        crate::util::test::rt().block_on(async {
+            let calls = Box::pin(fixture()).await;
+            let db = &calls.harness.db;
+
+            let answer = create(&calls, &calls.owner, &calls.channel).await;
+            assert_eq!(answer.0, Status::Ok, "{}", answer.1);
+            let group = db
+                .fetch_open_mls_group_for_channel(calls.channel.id(), MlsGroupKind::Call)
+                .await
+                .expect("the read")
+                .expect("the group");
+
+            let answer = open(&calls, &calls.member, &calls.channel).await;
+            assert_eq!(answer.0, Status::Ok, "{}", answer.1);
+            let answer = join(&calls, &calls.member, &group.id).await;
+            assert_eq!(answer.0, Status::NoContent, "{}", answer.1);
+            publish(db, &calls.member).await;
+            let answer = claim(&calls, &calls.owner, &group.id, &[&calls.member]).await;
+            assert_eq!(claimed(&answer), ["Claimed"]);
+            let answer = commit(&calls, &calls.owner, &group.id, 1, &[&calls.member]).await;
+            assert_eq!(answer.0, Status::Ok, "{}", answer.1);
+            let answer = announce(&calls, &calls.member, &group.id).await;
+            assert_eq!(answer.0, Status::NoContent, "{}", answer.1);
+
+            let answer = create(&calls, &calls.staff, &calls.ordinary).await;
+            assert_eq!(answer.0, Status::Ok, "{}", answer.1);
+        })
+    }
+
+    /// A target the rule keeps out is reported as unknown to a claim, keeps
+    /// its KeyPackage, and is refused by an Add: a staff member, whom the
+    /// access check lets in, and a friend of the caller who is no member,
+    /// whom the friend check lets in.
+    ///
+    /// Controls: dropping `call_insider` for the targets of the claim
+    /// (`Claimed`), and of the Add (both win).
+    #[test]
+    fn an_outsider_is_neither_claimed_nor_added() {
+        crate::util::test::rt().block_on(async {
+            let calls = Box::pin(fixture()).await;
+            let db = &calls.harness.db;
+            let group_id = call_group(db, &calls.channel, &[&calls.owner]).await;
+            for person in [&calls.staff, &calls.friend, &calls.member] {
+                publish(db, person).await;
+            }
+
+            let answer = claim(
+                &calls,
+                &calls.owner,
+                &group_id,
+                &[&calls.staff, &calls.friend, &calls.member],
+            )
+            .await;
+            assert_eq!(claimed(&answer), ["NotFound", "NotFound", "Claimed"]);
+            assert_eq!(packages_left(db, &calls.staff).await, 1);
+            assert_eq!(packages_left(db, &calls.friend).await, 1);
+
+            for outsider in [&calls.staff, &calls.friend] {
+                let answer = commit(&calls, &calls.owner, &group_id, 1, &[outsider]).await;
+                assert_eq!(answer.0, Status::BadRequest, "{}", answer.1);
+                assert_eq!(answer.1["type"], "FailedValidation");
+                assert_eq!(
+                    answer.1["error"],
+                    "added device is not eligible for this call"
+                );
+            }
+
+            // In an ordinary voice channel both are served, as before
+            let group_id = call_group(db, &calls.ordinary, &[&calls.owner]).await;
+            let answer = claim(
+                &calls,
+                &calls.owner,
+                &group_id,
+                &[&calls.staff, &calls.friend],
+            )
+            .await;
+            assert_eq!(claimed(&answer), ["Claimed", "Claimed"]);
+            let answer = commit(
+                &calls,
+                &calls.owner,
+                &group_id,
+                1,
+                &[&calls.staff, &calls.friend],
+            )
+            .await;
+            assert_eq!(answer.0, Status::Ok, "{}", answer.1);
+        })
+    }
+
+    /// Once the server is terminated nobody is in its calls, the creator
+    /// included; a server that is only frozen keeps them. An ordinary voice
+    /// channel does not read the state.
+    ///
+    /// Control: dropping `require_call_insider` in `fetch_authorized_group`.
+    #[test]
+    fn a_terminated_server_has_no_calls() {
+        crate::util::test::rt().block_on(async {
+            let calls = Box::pin(fixture()).await;
+            let db = &calls.harness.db;
+            let group_id = call_group(db, &calls.channel, &[&calls.owner]).await;
+
+            put_protection(db, &calls.server.id, ServerProtectionState::Frozen).await;
+            let answer = join(&calls, &calls.member, &group_id).await;
+            assert_eq!(answer.0, Status::NoContent, "{}", answer.1);
+
+            put_protection(db, &calls.server.id, ServerProtectionState::Terminated).await;
+            for person in [&calls.owner, &calls.member] {
+                for (route, answer) in
+                    Box::pin(every_route(&calls, person, &calls.channel, &group_id)).await
+                {
+                    assert_eq!(answer.0, Status::Forbidden, "{route}: {}", answer.1);
+                }
+            }
+
+            let group_id = call_group(db, &calls.ordinary, &[&calls.owner]).await;
+            let answer = join(&calls, &calls.member, &group_id).await;
+            assert_eq!(answer.0, Status::NoContent, "{}", answer.1);
+        })
+    }
+
+    /// A state that cannot be read refuses, for the caller and for a target.
+    /// It takes a broken stored row, which the Reference driver cannot hold.
+    ///
+    /// Control: `unwrap_or(true)` in `call_insider`.
+    #[test]
+    fn an_unread_state_refuses() {
+        crate::util::test::rt().block_on(async {
+            let calls = Box::pin(fixture()).await;
+            let db = &calls.harness.db;
+            let Database::MongoDb(mongo) = db else {
+                return;
+            };
+            use revolt_database::mongodb::bson::{doc, Document};
+            mongo
+                .col::<Document>("server_protections")
+                .insert_one(doc! { "_id": &calls.server.id, "state": "active" })
+                .await
+                .expect("a broken row");
+
+            assert!(call_insider(db, &calls.member.user, &calls.channel)
+                .await
+                .is_err());
+            let group_id = call_group(db, &calls.channel, &[&calls.owner]).await;
+            let answer = join(&calls, &calls.member, &group_id).await;
+            assert_eq!(answer.0, Status::InternalServerError, "{}", answer.1);
+            assert!(db
+                .fetch_mls_join_intents_for_group(&group_id)
+                .await
+                .expect("the intents")
+                .is_empty());
+        })
+    }
+}
+
+/// The limits that are written down in more than one crate
+#[cfg(test)]
+mod shared_limits {
+    use revolt_config::{PROTECTED_SERVER_GROUP_DEVICES, PROTECTED_SERVER_SEAT_TIERS};
+    use revolt_database::{MAX_MLS_TEXT_GROUP_MEMBERS, PROT_SLOT_TIERS};
+
+    use super::MAX_TEXT_QUEUE_DEPTH;
+    use crate::routes::e2ee::MAX_QUEUE_DEPTH;
+    use crate::util::test::{without_comments, without_whitespace};
+
+    /// The config crate cannot see the database crate, so it repeats two of
+    /// its limits. Control: changing either side alone
+    #[test]
+    fn the_server_sizes_are_checked_against_the_real_limits() {
+        assert_eq!(PROTECTED_SERVER_SEAT_TIERS, PROT_SLOT_TIERS);
+        assert_eq!(
+            PROTECTED_SERVER_GROUP_DEVICES as usize,
+            MAX_MLS_TEXT_GROUP_MEMBERS
+        );
+    }
+
+    /// One connection hands over every row two full mailboxes hold, with
+    /// room to spare. Control: a text limit of 513
+    #[test]
+    fn two_full_mailboxes_fit_one_connection() {
+        let code = without_whitespace(&without_comments(include_str!(
+            "../../../../bonfire/src/websocket.rs"
+        )));
+        let (_, rest) = code
+            .split_once("constE2EE_DRAIN_LIMIT:i64=")
+            .expect("the limit of one connection");
+        let (limit, _) = rest.split_once(';').expect("its end");
+        let limit: u64 = limit.parse().expect("a number");
+
+        assert!(MAX_QUEUE_DEPTH + MAX_TEXT_QUEUE_DEPTH < limit);
+        assert_eq!(MAX_QUEUE_DEPTH + MAX_TEXT_QUEUE_DEPTH, 960);
     }
 }

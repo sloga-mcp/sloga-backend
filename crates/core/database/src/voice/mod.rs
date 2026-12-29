@@ -14,8 +14,8 @@ use crate::{
     Database, Server, MAX_MLS_GROUP_MEMBERS,
 };
 use crate::{
-    voice_mode_admits, voice_seat_of_identity, VoiceAdmission, VoiceE2eeMode, VoiceModeRefusal,
-    VoiceSeat, VOICE_MODE_DEVICE_REQUIRED,
+    refuse_call_outsider, voice_mode_admits, voice_seat_of_identity, VoiceAdmission, VoiceE2eeMode,
+    VoiceModeRefusal, VoiceSeat, VOICE_MODE_DEVICE_REQUIRED,
 };
 use iso8601_timestamp::{Duration, Timestamp};
 use livekit_protocol::{ParticipantInfo, ParticipantPermission, TrackSource};
@@ -194,7 +194,10 @@ pub async fn assert_call_caps_admit(
 /// set is switched on: that switch is never read here.
 ///
 /// For a member the answer is in the channel alone. For a guest the
-/// channel's server and its open Call group are read as well.
+/// channel's server and its open Call group are read as well. A voice
+/// channel without a text chat also asks [`refuse_call_outsider`], which
+/// reads the server, the member and the server's protection; no other
+/// channel costs those reads.
 /// `Ok(Err(refusal))` is a refusal, `Err` a failed read.
 pub async fn voice_mode_gate(
     db: &Database,
@@ -225,9 +228,28 @@ pub async fn voice_mode_gate_with(
     guests_enabled: bool,
     welcome_server: Option<&str>,
 ) -> Result<std::result::Result<(), VoiceModeRefusal>> {
-    // A member: nothing is read. The guest fields are not looked at for one.
-    if !user.is_guest() {
-        return Ok(voice_mode_admits(&VoiceAdmission::for_channel(
+    let admitted = if user.is_guest() {
+        let server = match channel.server() {
+            Some(server_id) => Some(db.fetch_server(server_id).await?),
+            None => None,
+        };
+        let call_group_open = db
+            .fetch_open_mls_group_for_channel(channel.id(), crate::MlsGroupKind::Call)
+            .await?
+            .is_some();
+
+        voice_mode_admits(&VoiceAdmission::for_channel(
+            channel,
+            server.as_ref(),
+            guests_enabled,
+            welcome_server,
+            true,
+            seat,
+            call_group_open,
+        ))
+    } else {
+        // A member: nothing is read. The guest fields are not looked at for one.
+        voice_mode_admits(&VoiceAdmission::for_channel(
             channel,
             None,
             guests_enabled,
@@ -235,33 +257,21 @@ pub async fn voice_mode_gate_with(
             false,
             seat,
             false,
-        )));
+        ))
+    };
+    if admitted.is_err() {
+        return Ok(admitted);
     }
 
-    let server = match channel.server() {
-        Some(server_id) => Some(db.fetch_server(server_id).await?),
-        None => None,
-    };
-    let call_group_open = db
-        .fetch_open_mls_group_for_channel(channel.id(), crate::MlsGroupKind::Call)
-        .await?
-        .is_some();
-
-    Ok(voice_mode_admits(&VoiceAdmission::for_channel(
-        channel,
-        server.as_ref(),
-        guests_enabled,
-        welcome_server,
-        true,
-        seat,
-        call_group_open,
-    )))
+    // Who may be in the calls of a channel without a text chat. Any other
+    // channel answers at once, without a read.
+    refuse_call_outsider(db, user, channel).await
 }
 
 /// The error a route answers for a refusal: DeviceRequired ->
 /// FailedValidation { VOICE_MODE_DEVICE_REQUIRED }, GuestChannelNotOpen ->
-/// GuestCallEncrypted, GuestsOffHere -> GuestNotAllowed, MalformedSeat and
-/// UnknownMode -> InvalidOperation
+/// GuestCallEncrypted, GuestsOffHere -> GuestNotAllowed, MalformedSeat,
+/// UnknownMode and CallOutsider -> InvalidOperation
 pub fn voice_mode_refusal_error(refusal: VoiceModeRefusal) -> revolt_result::Error {
     match refusal {
         VoiceModeRefusal::DeviceRequired => create_error!(FailedValidation {
@@ -271,6 +281,7 @@ pub fn voice_mode_refusal_error(refusal: VoiceModeRefusal) -> revolt_result::Err
         VoiceModeRefusal::GuestsOffHere => create_error!(GuestNotAllowed),
         VoiceModeRefusal::MalformedSeat => create_error!(InvalidOperation),
         VoiceModeRefusal::UnknownMode => create_error!(InvalidOperation),
+        VoiceModeRefusal::CallOutsider => create_error!(InvalidOperation),
     }
 }
 
@@ -3256,6 +3267,14 @@ async fn admit_voice_move(
     // gate has to hold for them rather than merely be representable to them.
     permissions.throw_if_lacking_channel_permission(ChannelPermission::ViewChannel)?;
 
+    // A voice channel without a text chat takes only the people its calls are
+    // for, whoever asks for the move: a moderator or the AFK sweep cannot put
+    // someone there who is refused at the join. Any other channel answers
+    // without a read.
+    if let Err(refusal) = refuse_call_outsider(db, target, destination).await? {
+        return Err(voice_mode_refusal_error(refusal));
+    }
+
     // A guest is moved only where a guest could join: an Open channel that
     // takes guests, in a server that does. For every policy, a moderator's
     // included. Asked for a guest alone, and as a bare seat, the only one a
@@ -3375,14 +3394,17 @@ pub async fn assert_voice_move_admissible(
 /// the key (it needs Connect to be admitted at all), and the `moved_to`
 /// marker is a roster label, never an admission.
 ///
-/// THE CALL MODE. A channel with a stored call encryption mode, and any
-/// guest, is held to [`voice_mode_gate`] first, with the seat read off the
-/// joining `identity` ([`voice_seat_of_identity`]) and the channel as read
-/// here, never as it was when the token was minted. It comes before both
+/// THE CALL MODE. A channel with a stored call encryption mode, a voice
+/// channel without a text chat whatever it stores, and any guest, is held to
+/// [`voice_mode_gate`] first, with the seat read off the joining `identity`
+/// ([`voice_seat_of_identity`]) and the channel as read here, never as it was
+/// when the token was minted. It comes before both
 /// admissions, so neither Connect nor a move's key carries a bare seat into
-/// an Encrypted-only channel or a guest into a channel that does not take
-/// guests. A refusal is `Ok(false)`; a failed read is returned. A member in
-/// a channel with no mode set is not asked and takes the path it always did.
+/// an Encrypted-only channel, a guest into a channel that does not take
+/// guests, or anyone [`refuse_call_outsider`] keeps out into a channel without
+/// a text chat. A refusal is `Ok(false)`; a failed read is returned. A member
+/// in a channel that has a text chat and no mode set is not asked and takes
+/// the path it always did.
 ///
 /// THE MINTED MODE (final audit FA-M1). `minted_mode` is the joining
 /// connection's `VOICE_MODE_ATTRIBUTE` as the join event reports it: the call
@@ -3430,7 +3452,7 @@ pub async fn voice_connect_still_allowed(
     }
 
     // The call mode and the guest rules, ahead of both admissions below.
-    if (channel.voice_mode() != VoiceE2eeMode::Automatic || user.is_guest())
+    if (channel.voice_mode() != VoiceE2eeMode::Automatic || channel.is_no_text() || user.is_guest())
         && voice_mode_gate(db, &user, &channel, voice_seat_of_identity(identity))
             .await?
             .is_err()
@@ -8277,6 +8299,10 @@ mod permission_tests {
             error_of(VoiceModeRefusal::UnknownMode).error_type,
             ErrorType::InvalidOperation
         ));
+        assert!(matches!(
+            error_of(VoiceModeRefusal::CallOutsider).error_type,
+            ErrorType::InvalidOperation
+        ));
     }
 
     /// The identities this file mints or derives are read back as the seats
@@ -8911,7 +8937,12 @@ mod permission_tests {
     /// Where the other seating paths of this file ask the mode gate: the
     /// move's admission for a guest, after the view check and before it
     /// admits; and the connect re-check ahead of the permission calculus,
-    /// so ahead of both of its admissions.
+    /// so ahead of both of its admissions. The move's admission also asks
+    /// who may be in the calls of a channel without a text chat, for every
+    /// target and policy, between the view check and the guest rule; the
+    /// re-check always asks the gate for such a channel. Controls: that
+    /// question asked for a guest or under one policy only; the
+    /// `is_no_text` term dropped.
     #[test]
     fn the_admission_and_the_connect_recheck_ask_the_mode_gate() {
         let shipping = own_shipping_text();
@@ -8923,6 +8954,11 @@ mod permission_tests {
         assert_eq!(admit.matches(GUEST).count(), 1, "{admit}");
         assert_eq!(admit.matches("voice_mode_gate(").count(), 1, "{admit}");
         let guest = first(&admit, GUEST);
+        const OUTSIDER: &str = "(ChannelPermission::ViewChannel)?; if let Err(refusal) = \
+             refuse_call_outsider(db, target, destination).await? \u{7b} \
+             return Err(voice_mode_refusal_error(refusal)); \u{7d} if target.is_guest()";
+        assert_eq!(admit.matches(OUTSIDER).count(), 1, "{admit}");
+        assert_eq!(admit.matches("refuse_call_outsider(").count(), 1, "{admit}");
         assert!(
             first(
                 &admit,
@@ -8934,7 +8970,7 @@ mod permission_tests {
 
         let recheck = flat_fn_body(&shipping, "pub async fn voice_connect_still_allowed(");
         const MODE: &str = "if (channel.voice_mode() != VoiceE2eeMode::Automatic || \
-             user.is_guest()) && voice_mode_gate(db, &user, &channel, \
+             channel.is_no_text() || user.is_guest()) && voice_mode_gate(db, &user, &channel, \
              voice_seat_of_identity(identity)) .await? .is_err() \u{7b} return Ok(false); \u{7d}";
         assert_eq!(recheck.matches(MODE).count(), 1, "{recheck}");
         assert_eq!(recheck.matches("voice_mode_gate(").count(), 1, "{recheck}");
@@ -10612,6 +10648,7 @@ mod permission_tests {
                 name: "SyncGoneServer".to_string(),
                 description: None,
                 nsfw: None,
+                protected_mode: None,
             },
             &owner,
             false,
@@ -13093,6 +13130,7 @@ mod permission_tests {
                     name: "AfkGateServer".to_string(),
                     description: None,
                     nsfw: None,
+                    protected_mode: None,
                 },
                 &owner,
                 false,
@@ -13268,6 +13306,7 @@ mod permission_tests {
                 name: "AfkGateGuardServer".to_string(),
                 description: None,
                 nsfw: None,
+                protected_mode: None,
             },
             &owner,
             false,
@@ -13831,6 +13870,7 @@ mod permission_tests {
                 name: "VoiceMoveServer".to_string(),
                 description: None,
                 nsfw: None,
+                protected_mode: None,
             },
             &owner,
             false,
@@ -14155,6 +14195,300 @@ mod permission_tests {
             assert!(moderator.is_ok(), "a moderator's move bypasses max_users");
             assert!(sweep.is_ok(), "the sweep moves under moderator rules");
         });
+    }
+
+    /// Shipping code that reads the staff flag of an account by itself:
+    /// (file, how many reads, why it does not ask `staff_shortcut`). Code that
+    /// decides what a staff account may do in a server asks
+    /// `staff_shortcut(user, server)`, which is off in a Protected server.
+    const STAFF_FLAG_READS: &[(&str, usize, &str)] = &[
+        (
+            "bonfire/src/events/state.rs",
+            1,
+            "the moderation topic; names no server",
+        ),
+        (
+            "core/database/src/models/users/ops/reference.rs",
+            1,
+            "a query over new accounts",
+        ),
+        (
+            "core/database/src/util/antispam.rs",
+            3,
+            "staff are left out of the spam checks",
+        ),
+        (
+            "core/database/src/util/bridge/v0.rs",
+            6,
+            "copies the field between user models",
+        ),
+        (
+            "core/database/src/util/noemail_guard.rs",
+            2,
+            "staff need no confirmed email",
+        ),
+        (
+            "core/database/src/util/permissions.rs",
+            1,
+            "an account that is not staff has no shortcut; for one that is, `staff_shortcut` \
+             decides",
+        ),
+        (
+            "core/database/src/util/protected_access.rs",
+            2,
+            "the rules themselves: `barred_privileged` and `staff_shortcut`",
+        ),
+        (
+            "core/payments/src/engine/tank.rs",
+            1,
+            "a server a staff account owns takes no money; it refuses staff",
+        ),
+        (
+            "delta/src/routes/admin/prot_adjust.rs",
+            1,
+            "a staff-only route",
+        ),
+        (
+            "delta/src/routes/admin/prot_orders.rs",
+            1,
+            "a staff-only route",
+        ),
+        (
+            "delta/src/routes/admin/prot_store.rs",
+            1,
+            "a staff-only route",
+        ),
+        (
+            "delta/src/routes/admin/prot_terminate.rs",
+            1,
+            "a staff-only route",
+        ),
+        (
+            "delta/src/routes/admin/takedown_common.rs",
+            1,
+            "staff-only routes",
+        ),
+        (
+            "delta/src/routes/channels/channel_protect.rs",
+            1,
+            "a staff owner protects on a grant only; it refuses staff",
+        ),
+        (
+            "delta/src/routes/channels/protected_entitlement_grant.rs",
+            1,
+            "a staff-only route",
+        ),
+        (
+            "delta/src/routes/discover/requests_list.rs",
+            1,
+            "a staff-only route",
+        ),
+        ("delta/src/routes/kofi/admin.rs", 3, "staff-only routes"),
+        (
+            "delta/src/routes/push/subscribe.rs",
+            2,
+            "a push setting staff cannot use; names no server",
+        ),
+        (
+            "delta/src/routes/referrals/milestones.rs",
+            1,
+            "a staff-only route",
+        ),
+        (
+            "delta/src/routes/safety/report_fetch.rs",
+            1,
+            "a staff-only route",
+        ),
+        (
+            "delta/src/routes/safety/report_list.rs",
+            1,
+            "a staff-only route",
+        ),
+        (
+            "delta/src/routes/safety/report_review.rs",
+            1,
+            "a staff-only route",
+        ),
+        (
+            "delta/src/routes/safety/user_suspend.rs",
+            2,
+            "a staff-only route, and staff cannot be suspended by it",
+        ),
+        (
+            "delta/src/routes/safety/user_unsuspend.rs",
+            1,
+            "a staff-only route",
+        ),
+        (
+            "delta/src/routes/servers/server_edit.rs",
+            2,
+            "the server's flags and its Discover listing, which only staff set, in a \
+             Protected server too",
+        ),
+        ("delta/src/routes/tv/app.rs", 1, "a staff-only route"),
+        (
+            "delta/src/routes/users/boost_grant.rs",
+            1,
+            "a staff-only route",
+        ),
+        (
+            "delta/src/routes/users/boost_revoke.rs",
+            1,
+            "a staff-only route",
+        ),
+        (
+            "delta/src/routes/users/custom_badge.rs",
+            2,
+            "staff-only routes",
+        ),
+        (
+            "delta/src/routes/users/edit_user.rs",
+            2,
+            "badges, flags and other accounts, which only staff edit; names no server",
+        ),
+        (
+            "delta/src/routes/users/fetch_profile.rs",
+            1,
+            "a friends-only profile",
+        ),
+        (
+            "delta/src/routes/users/fetch_user_boosts.rs",
+            1,
+            "another account's boosts",
+        ),
+        (
+            "delta/src/routes/users/referral_revoke.rs",
+            1,
+            "a staff-only route",
+        ),
+        (
+            "delta/src/routes/users/respect_delete.rs",
+            1,
+            "a post on an account's own wall",
+        ),
+        (
+            "delta/src/routes/users/respect_fetch.rs",
+            1,
+            "a friends-only wall",
+        ),
+        (
+            "services/autumn/src/api/evidence.rs",
+            1,
+            "a staff-only file",
+        ),
+    ];
+
+    /// How often `shipping` reads `privileged`: every whole word outside
+    /// comments and literals, except a declaration or a struct field being
+    /// given a value (`privileged:`) and an assignment. A pattern that renames
+    /// the field (`User { privileged: staff, .. }`) and a database query that
+    /// names it in a string are not seen.
+    fn staff_flag_reads(shipping: &str) -> usize {
+        const NAME: &str = "privileged";
+        let word = |ch: char| ch.is_alphanumeric() || ch == '_';
+        let code = blanked("staff_flag_reads", shipping, true);
+        code.match_indices(NAME)
+            .filter(|(at, _)| {
+                let after = &code[at + NAME.len()..];
+                if code[..*at].ends_with(word) || after.starts_with(word) {
+                    return false;
+                }
+                let next = after.trim_start();
+                let declares = next.starts_with(':') && !next.starts_with("::");
+                let assigns =
+                    next.starts_with('=') && !next.starts_with("==") && !next.starts_with("=>");
+                !declares && !assigns
+            })
+            .count()
+    }
+
+    /// A file that is a test module as a whole: its `#[cfg(test)]` stands in
+    /// the parent, where [`strip_test_items`] does not look for it
+    fn is_test_file(rel: &str) -> bool {
+        let name = rel.rsplit('/').next().unwrap_or(rel);
+        name == "test.rs" || name == "tests.rs" || name.ends_with("_tests.rs")
+    }
+
+    /// No shipping code reads the staff flag outside [`STAFF_FLAG_READS`], and
+    /// no entry there is out of date. Controls: `user.privileged` in place of
+    /// `staff_shortcut(..)` in `member_edit.rs` or `bulk_permissions.rs` (a
+    /// file that is not listed); one more read in `server_edit.rs` (3 for 2);
+    /// an entry for a file that reads nothing.
+    #[test]
+    fn only_listed_code_reads_the_staff_flag_by_itself() {
+        use std::collections::BTreeMap;
+
+        // The count on its own, on both sides of every rule it has
+        for (code, reads) in [
+            ("if user.privileged { x() }", 1),
+            ("if db.fetch(id).await?.privileged {}", 1),
+            ("let User { privileged, .. } = user;", 1),
+            ("if a.privileged == b.privileged {}", 2),
+            ("Row { privileged: user.privileged }", 1),
+            ("struct User { pub privileged: bool }", 0),
+            ("user.privileged = true;", 0),
+            (
+                "query.are_we_privileged(); is_owner_or_privileged(); privileged_x",
+                0,
+            ),
+            ("// user.privileged\nlet a = \"user.privileged\";", 0),
+        ] {
+            assert_eq!(staff_flag_reads(code), reads, "`{code}`");
+        }
+
+        let found: BTreeMap<String, usize> = shipping_sources()
+            .into_iter()
+            .filter(|(rel, _)| !is_test_file(rel))
+            .map(|(rel, shipping)| {
+                let reads = staff_flag_reads(&shipping);
+                (rel, reads)
+            })
+            .filter(|(_, reads)| *reads > 0)
+            .collect();
+        let listed: BTreeMap<String, usize> = STAFF_FLAG_READS
+            .iter()
+            .map(|(file, reads, _)| (file.to_string(), *reads))
+            .collect();
+
+        assert_eq!(
+            listed.len(),
+            STAFF_FLAG_READS.len(),
+            "a file is listed twice"
+        );
+        assert_eq!(
+            found, listed,
+            "code that acts on a server asks `staff_shortcut`; a read of the flag that has \
+             nothing to do with a server is added to `STAFF_FLAG_READS` with its reason"
+        );
+    }
+
+    /// A membership is written by `Member::create` alone, which refuses a bot
+    /// and a guest account in a Protected server; the test data loader is the
+    /// other caller. Control: a route that calls `insert_or_merge_member`
+    /// itself.
+    #[test]
+    fn only_member_create_writes_a_membership() {
+        let mut callers: Vec<(String, usize)> = shipping_sources()
+            .into_iter()
+            .filter(|(rel, _)| !is_test_file(rel))
+            .map(|(rel, shipping)| {
+                let calls = call_sites(&shipping, "insert_or_merge_member(").len();
+                (rel, calls)
+            })
+            .filter(|(_, calls)| *calls > 0)
+            .collect();
+        callers.sort();
+
+        assert_eq!(
+            callers,
+            [
+                (
+                    "core/database/src/models/server_members/model.rs".to_string(),
+                    1
+                ),
+                ("core/database/src/util/test_fixtures.rs".to_string(), 1),
+            ]
+        );
     }
 }
 
@@ -15815,6 +16149,38 @@ pub async fn end_voice_channel_call(
     }
 
     Ok(())
+}
+
+/// Ends the calls in these channels of a server, whether or not anybody is
+/// recorded in them. One that cannot be ended does not keep the others
+/// running: it is reported with its channel and its node, and the first such
+/// error is returned once every channel was tried. Safe to run again.
+pub async fn end_server_calls(
+    db: &Database,
+    voice_client: &VoiceClient,
+    server_id: &str,
+    channel_ids: &[String],
+) -> Result<()> {
+    let mut failed = None;
+    for id in channel_ids {
+        let channel = UserVoiceChannel {
+            id: id.clone(),
+            server_id: Some(server_id.to_string()),
+        };
+        if let Err(error) = end_voice_channel_call(db, voice_client, &channel).await {
+            // Still recorded: the voice state is cleared last
+            let node = get_channel_node(id).await.ok().flatten();
+            let message = format!(
+                "call not ended: server={server_id} channel={id} node={} error={:?}",
+                node.as_deref().unwrap_or("unknown"),
+                error.error_type
+            );
+            log::error!("{message}");
+            revolt_config::capture_message(&message, revolt_config::Level::Error);
+            failed.get_or_insert(error);
+        }
+    }
+    failed.map_or(Ok(()), Err)
 }
 
 /// Removes every guest seated in this channel (the recorded roster and one
@@ -18411,6 +18777,7 @@ mod tests {
                 name: "RaTwoServer".to_string(),
                 description: None,
                 nsfw: None,
+                protected_mode: None,
             },
             &owner,
             false,
@@ -18547,6 +18914,7 @@ mod tests {
                 name: "RecheckServer".to_string(),
                 description: None,
                 nsfw: None,
+                protected_mode: None,
             },
             &owner,
             false,
@@ -18720,6 +19088,7 @@ mod tests {
                 name: format!("B1Server{tag}"),
                 description: None,
                 nsfw: None,
+                protected_mode: None,
             },
             &owner,
             false,
@@ -20866,6 +21235,7 @@ mod tests {
                 name: format!("F15Server{tag}"),
                 description: None,
                 nsfw: None,
+                protected_mode: None,
             },
             &owner,
             false,
@@ -22511,6 +22881,7 @@ mod tests {
                 name: "StaffCaseServer".to_string(),
                 description: None,
                 nsfw: None,
+                protected_mode: None,
             },
             &owner,
             false,
@@ -22727,6 +23098,7 @@ mod tests {
                 name: format!("ModeServer{tag}"),
                 description: None,
                 nsfw: None,
+                protected_mode: None,
             },
             &owner,
             false,
@@ -23691,6 +24063,263 @@ mod tests {
         assert!(!after_still_up.2, "the group is closed first");
     }
 
+    /// An SFU whose every room is there with `users` in it, and deletes it.
+    fn sfu_with(users: &[&str]) -> stub::Stub {
+        let listed: Vec<(&str, &str)> = users.iter().map(|user| (*user, "")).collect();
+        stub::Stub::serve(stub::routes(vec![
+            (
+                stub::LIST,
+                stub::ok(stub::list_participants_response(&listed)),
+            ),
+            (stub::DELETE_ROOM, stub::ok(Vec::new())),
+        ]))
+    }
+
+    /// A node no client of these tests has.
+    const NO_SUCH_NODE: &str = "end-server-calls-no-such-node";
+
+    /// Ending the calls of a server goes through every channel. The first
+    /// can't be ended, as its node is not known: its error is the answer and
+    /// its state stays, and the ones after it are ended, the one with a room
+    /// nobody is recorded in as well as the one with a roster. A channel
+    /// without a call asks the SFU nothing.
+    ///
+    /// Controls: a return at the first error; the error dropped; a channel
+    /// without a roster passed over.
+    #[test]
+    fn the_calls_of_a_server_are_ended_past_one_that_cannot_be() {
+        rt().block_on(the_calls_of_a_server_are_ended_case())
+    }
+
+    async fn the_calls_of_a_server_are_ended_case() {
+        let db = Database::Reference(Default::default());
+        let (stuck, user, server) = connection_case_ids("SRVA");
+        let of_server = |tag: &str| UserVoiceChannel {
+            id: connection_case_ids(tag).0.id,
+            server_id: Some(server.clone()),
+        };
+        let [unrecorded, recorded, idle] = ["SRVB", "SRVC", "SRVD"].map(of_server);
+        for (channel, node) in [
+            (&stuck, NO_SUCH_NODE),
+            (&unrecorded, stub::NODE),
+            (&recorded, stub::NODE),
+        ] {
+            set_channel_node(&channel.id, node).await.unwrap();
+        }
+        for channel in [&stuck, &recorded] {
+            create_voice_state(channel, &user, Timestamp::now_utc())
+                .await
+                .unwrap();
+        }
+
+        let sfu = sfu_with(&[&user]);
+        let ids = [&stuck, &unrecorded, &recorded, &idle].map(|channel| channel.id.clone());
+        let ended = end_server_calls(&db, &stub::voice_client(sfu.url()), &server, &ids).await;
+        let seen = sfu.finish();
+
+        let mut left = Vec::new();
+        for channel in [&stuck, &unrecorded, &recorded] {
+            left.push((
+                get_voice_channel_members(channel).await.unwrap(),
+                get_channel_node(&channel.id).await.unwrap(),
+            ));
+        }
+        delete_channel_voice_state(&stuck, &[user.clone()])
+            .await
+            .expect("cleanup");
+        delete_channel_node(&stuck.id).await.expect("cleanup");
+
+        let error = ended.expect_err("one call could not be ended");
+        assert!(
+            matches!(error.error_type, revolt_result::ErrorType::UnknownNode),
+            "{error:?}"
+        );
+        assert_eq!(
+            left,
+            [
+                (Some(vec![user]), Some(NO_SUCH_NODE.to_string())),
+                (None, None),
+                (None, None),
+            ]
+        );
+        assert_eq!(requested(&seen, stub::LIST).len(), 2, "{seen:?}");
+        assert_eq!(requested(&seen, stub::DELETE_ROOM).len(), 2, "{seen:?}");
+    }
+
+    /// A Protected server of a staff account that is a member of it, with
+    /// `channels` voice channels.
+    async fn protected_server_with_calls(
+        db: &Database,
+        channels: usize,
+    ) -> (crate::User, Server, Vec<Channel>) {
+        let owner = crate::User {
+            id: ulid::Ulid::new().to_string(),
+            username: "Owner".to_string(),
+            privileged: true,
+            ..Default::default()
+        };
+        let data = v0::DataCreateServer {
+            name: "Protected".to_string(),
+            protected_mode: Some(true),
+            ..Default::default()
+        };
+        let (mut server, mut made) = Server::create_with_growth(db, data, &owner, true, true)
+            .await
+            .expect("a Protected server");
+        while made.len() < channels {
+            let data = v0::DataCreateServerChannel {
+                channel_type: v0::LegacyServerChannelType::Voice,
+                name: "voice".to_string(),
+                ..Default::default()
+            };
+            let channel = Channel::create_server_channel(db, &mut server, data, true)
+                .await
+                .expect("a voice channel");
+            made.push(channel);
+        }
+        db.insert_or_merge_member(&crate::Member {
+            id: crate::MemberCompositeKey {
+                server: server.id.clone(),
+                user: owner.id.clone(),
+            },
+            ..Default::default()
+        })
+        .await
+        .expect("the owner's membership");
+        (owner, server, made)
+    }
+
+    /// Someone joins again after a server's calls were ended and before its
+    /// deletion is final: that call is ended too, once the row is gone. From
+    /// the final mark on nobody is let in. The first call has nobody recorded
+    /// in it, and is ended all the same.
+    ///
+    /// Controls: the second ending of the calls dropped from
+    /// `Server::delete` (the roster stays, and one room is deleted);
+    /// `ending_is_final` not asked in `calls_stopped` (still let in).
+    #[test]
+    fn a_call_joined_while_its_server_is_deleted_is_ended() {
+        rt().block_on(Box::pin(async {
+            database_test!(|db| async move { a_call_joined_during_a_delete_case(db).await });
+        }))
+    }
+
+    async fn a_call_joined_during_a_delete_case(db: Database) {
+        use crate::{server_steps, ServerStep};
+        use std::sync::{Arc, Mutex};
+
+        let (owner, server, channels) = protected_server_with_calls(&db, 1).await;
+        let call = UserVoiceChannel::from_channel(&channels[0]);
+        set_channel_node(&call.id, stub::NODE).await.unwrap();
+
+        let admitted = Arc::new(Mutex::new(Vec::new()));
+        let (hook_db, person, channel) = (db.clone(), owner.clone(), channels[0].clone());
+        let (hook_call, note) = (call.clone(), admitted.clone());
+        let hook: server_steps::Hook = Arc::new(
+            move |step: ServerStep| -> futures::future::BoxFuture<'static, Result<()>> {
+                let (db, person, channel) = (hook_db.clone(), person.clone(), channel.clone());
+                let (call, note) = (hook_call.clone(), note.clone());
+                Box::pin(async move {
+                    // Right after the calls were ended, and after the mark
+                    if !matches!(step, ServerStep::Settle | ServerStep::Cascades) {
+                        return Ok(());
+                    }
+                    let let_in = refuse_call_outsider(&db, &person, &channel).await?.is_ok();
+                    let roster = get_voice_channel_members(&call).await?;
+                    note.lock().unwrap().push((step, let_in, roster));
+                    if let_in {
+                        create_voice_state(&call, &person.id, Timestamp::now_utc()).await?;
+                        set_channel_node(&call.id, stub::NODE).await?;
+                    }
+                    Ok(())
+                })
+            },
+        );
+
+        let sfu = sfu_with(&[&owner.id]);
+        let client = Arc::new(stub::voice_client(sfu.url()));
+        let delete = server_steps::with_voice_client(client, server.clone().delete(&db));
+        let (deleted, _) = server_steps::watch(hook, delete).await;
+        let seen = sfu.finish();
+        let left = get_voice_channel_members(&call).await.unwrap();
+        let node = get_channel_node(&call.id).await.unwrap();
+        delete_channel_voice_state(&call, &[owner.id.clone()])
+            .await
+            .expect("cleanup");
+        delete_channel_node(&call.id).await.expect("cleanup");
+
+        deleted.expect("the delete");
+        assert_eq!(
+            *admitted.lock().unwrap(),
+            [
+                (ServerStep::Settle, true, None),
+                (ServerStep::Cascades, false, Some(vec![owner.id.clone()])),
+            ]
+        );
+        assert_eq!((left, node), (None, None), "the second call goes too");
+        assert_eq!(requested(&seen, stub::DELETE_ROOM).len(), 2, "{seen:?}");
+        assert!(db.fetch_server(&server.id).await.is_err());
+    }
+
+    /// A call that can't be ended stops the delete of its server before
+    /// anything is gone; the calls after it are ended all the same. Deleting
+    /// again once it can be ended finishes.
+    ///
+    /// Controls: a return at the first error in `end_server_calls` (the
+    /// second roster stays); its error dropped (the server goes).
+    #[test]
+    fn a_delete_stopped_by_one_call_ends_the_others() {
+        rt().block_on(Box::pin(async {
+            database_test!(|db| async move { a_delete_stopped_by_one_call_case(db).await });
+        }))
+    }
+
+    async fn a_delete_stopped_by_one_call_case(db: Database) {
+        use crate::server_steps;
+
+        let (owner, server, mut channels) = protected_server_with_calls(&db, 2).await;
+        // In the order they are ended in
+        channels.sort_by(|a, b| a.id().cmp(b.id()));
+        let calls: Vec<UserVoiceChannel> = channels
+            .iter()
+            .map(UserVoiceChannel::from_channel)
+            .collect();
+        for (call, node) in calls.iter().zip([NO_SUCH_NODE, stub::NODE]) {
+            create_voice_state(call, &owner.id, Timestamp::now_utc())
+                .await
+                .unwrap();
+            set_channel_node(&call.id, node).await.unwrap();
+        }
+
+        let sfu = sfu_with(&[&owner.id]);
+        let client = std::sync::Arc::new(stub::voice_client(sfu.url()));
+        let stopped =
+            server_steps::with_voice_client(client.clone(), server.clone().delete(&db)).await;
+        let kept = db.fetch_server(&server.id).await;
+        let row = db.fetch_server_protection(&server.id).await;
+        let rosters = [
+            get_voice_channel_members(&calls[0]).await.unwrap(),
+            get_voice_channel_members(&calls[1]).await.unwrap(),
+        ];
+        delete_channel_voice_state(&calls[0], &[owner.id.clone()])
+            .await
+            .expect("cleanup");
+        delete_channel_node(&calls[0].id).await.expect("cleanup");
+        let again = server_steps::with_voice_client(client, server.clone().delete(&db)).await;
+        sfu.finish();
+
+        let error = stopped.expect_err("a call could not be ended");
+        assert!(
+            matches!(error.error_type, revolt_result::ErrorType::UnknownNode),
+            "{error:?}"
+        );
+        assert_eq!(kept.expect("the server stays"), server);
+        assert_eq!(row.expect("a read"), None, "the state is put back");
+        assert_eq!(rosters, [Some(vec![owner.id.clone()]), None]);
+        again.expect("deleted");
+        assert!(db.fetch_server(&server.id).await.is_err());
+    }
+
     /// Removing the guests of a call: the recorded roster and ONE listing
     /// name who is seated, and only the guests among them are removed. A
     /// guest the roster does not name is reached through the listing; a
@@ -23778,5 +24407,441 @@ mod tests {
             "the member keeps the seat; the guest's state is gone"
         );
         assert!(again.is_ok(), "a second run is success: {again:?}");
+    }
+
+    // ---- calls of a channel without a text chat ----
+    //
+    // The gate, the move's admission and the connect re-check, on the
+    // database `TEST_DB` names, with Redis on the shared runtime.
+
+    /// A stored account
+    async fn calls_user(db: &Database, name: &str, privileged: bool) -> User {
+        let user = User {
+            id: ulid::Ulid::new().to_string(),
+            username: name.to_string(),
+            discriminator: "0001".to_string(),
+            privileged,
+            ..Default::default()
+        };
+        db.insert_user(&user).await.expect("`User`");
+        user
+    }
+
+    /// A voice channel of `server_id` with this stored mode
+    fn calls_channel(server_id: &str, mode: Option<VoiceE2eeMode>, no_text: bool) -> Channel {
+        Channel::TextChannel {
+            id: ulid::Ulid::new().to_string(),
+            server: server_id.to_string(),
+            name: "Calls".to_string(),
+            description: None,
+            icon: None,
+            last_message_id: None,
+            default_permissions: None,
+            role_permissions: Default::default(),
+            nsfw: false,
+            spoiler: false,
+            voice: Some(crate::VoiceInformation {
+                e2ee_mode: mode,
+                ..Default::default()
+            }),
+            slowmode: None,
+            announcement: None,
+            protected: false,
+            protected_history: None,
+            no_text,
+        }
+    }
+
+    /// Store a Protected server with `channels`, created and owned by
+    /// `owner`, whose members are `owner` and `members`. The channels' rows are
+    /// written directly, so one that such a server could not be given can be
+    /// tested too.
+    async fn store_calls_server(
+        db: &Database,
+        server_id: &str,
+        channels: &[&Channel],
+        owner: &User,
+        members: &[&User],
+    ) -> Server {
+        use crate::{Member, MemberCompositeKey};
+
+        for channel in channels {
+            match db {
+                Database::Reference(reference) => {
+                    let id = channel.id().to_string();
+                    let mut stored = reference.channels.lock().await;
+                    assert!(stored.insert(id, (*channel).clone()).is_none());
+                }
+                #[cfg(feature = "mongodb")]
+                Database::MongoDb(mongo) => {
+                    mongo
+                        .col::<Channel>("channels")
+                        .insert_one(*channel)
+                        .await
+                        .expect("the raw insert");
+                }
+            }
+        }
+        let (ordinary, _, _) = mode_server(db, &server_id[server_id.len() - 8..]).await;
+        let server = Server {
+            id: server_id.to_string(),
+            owner: owner.id.clone(),
+            owner_is_creator: Some(true),
+            channels: channels
+                .iter()
+                .map(|channel| channel.id().to_string())
+                .collect(),
+            protected_mode: true,
+            ..ordinary
+        };
+        db.insert_server(&server).await.expect("`Server`");
+        for user in std::iter::once(&owner).chain(members) {
+            db.insert_or_merge_member(&Member {
+                id: MemberCompositeKey {
+                    server: server.id.clone(),
+                    user: user.id.clone(),
+                },
+                ..Default::default()
+            })
+            .await
+            .expect("`Member`");
+        }
+        server
+    }
+
+    const MOVE_POLICIES: [MovePolicy<'static>; 3] = [
+        MovePolicy::Moderator,
+        MovePolicy::SelfMove {
+            request_session: None,
+        },
+        MovePolicy::Sweep,
+    ];
+
+    /// Who may be in the calls of a Protected server, asked at every place
+    /// that seats somebody: the gate the join and the screen share ask, a
+    /// move under each policy with its pre-flight, and the re-check of a
+    /// connection. Yes: a member, and the staff account that created and owns
+    /// the server. No: any other staff account, member or not, somebody who
+    /// never joined and somebody who left. Once the server is terminated
+    /// nobody is let in.
+    ///
+    /// Controls: the `refuse_call_outsider` call dropped from
+    /// `voice_mode_gate_with` (the staff member is seated and connected, and
+    /// all of them after the termination); the same call dropped from
+    /// `admit_voice_move`, or asked for a guest only (the staff member is
+    /// moved in).
+    #[test]
+    fn a_protected_servers_calls_take_its_members_and_no_staff() {
+        rt().block_on(async {
+            database_test!(|db| async move {
+                a_protected_servers_calls_take_its_members_and_no_staff_case(db).await
+            });
+        })
+    }
+
+    async fn a_protected_servers_calls_take_its_members_and_no_staff_case(db: Database) {
+        use crate::server_protection_tests::{protection, put_protection};
+        use crate::ServerProtectionState;
+
+        let creator = calls_user(&db, "CallsCreator", true).await;
+        let member = calls_user(&db, "CallsMember", false).await;
+        let staff = calls_user(&db, "CallsStaff", true).await;
+        let left = calls_user(&db, "CallsLeft", false).await;
+        let stranger = calls_user(&db, "CallsStranger", false).await;
+        let staff_stranger = calls_user(&db, "CallsStaffStranger", true).await;
+
+        let server_id = ulid::Ulid::new().to_string();
+        let channel = calls_channel(&server_id, Some(VoiceE2eeMode::EncryptedOnly), true);
+        let server = store_calls_server(
+            &db,
+            &server_id,
+            &[&channel],
+            &creator,
+            &[&member, &staff, &left],
+        )
+        .await;
+        db.force_delete_member(&crate::MemberCompositeKey {
+            server: server.id.clone(),
+            user: left.id.clone(),
+        })
+        .await
+        .expect("the member leaves");
+
+        for terminated in [false, true] {
+            if terminated {
+                put_protection(
+                    &db,
+                    &protection(&server.id, ServerProtectionState::Terminated),
+                )
+                .await;
+            }
+
+            for (user, is_member, may_call) in [
+                (&creator, true, true),
+                (&member, true, true),
+                (&staff, true, false),
+                (&left, false, false),
+                (&stranger, false, false),
+                (&staff_stranger, false, false),
+            ] {
+                let what = format!("{}, terminated: {terminated}", user.username);
+                let may_call = may_call && !terminated;
+
+                for seat in [
+                    VoiceSeat::Device,
+                    VoiceSeat::ScreenLeg {
+                        primary_has_device: true,
+                    },
+                ] {
+                    assert_eq!(
+                        voice_mode_gate(&db, user, &channel, seat)
+                            .await
+                            .expect("the gate reads"),
+                        if may_call {
+                            Ok(())
+                        } else {
+                            Err(VoiceModeRefusal::CallOutsider)
+                        },
+                        "{what}: the gate, {seat:?}"
+                    );
+                }
+                assert_eq!(
+                    voice_mode_gate(&db, user, &channel, VoiceSeat::Bare)
+                        .await
+                        .expect("the gate reads"),
+                    Err(VoiceModeRefusal::DeviceRequired),
+                    "{what}: the mode is still asked, and first"
+                );
+
+                for policy in MOVE_POLICIES {
+                    for answer in [
+                        admit_voice_move(&db, user, &channel, policy)
+                            .await
+                            .map(|_| ()),
+                        assert_voice_move_admissible(&db, user, &channel, policy).await,
+                    ] {
+                        let answer = answer.map_err(|error| error.error_type);
+                        assert!(
+                            match (&answer, may_call, is_member) {
+                                (Ok(()), true, _) => true,
+                                (Err(revolt_result::ErrorType::InvalidOperation), false, true) =>
+                                    true,
+                                (Err(revolt_result::ErrorType::NotFound), false, false) => true,
+                                _ => false,
+                            },
+                            "{what}: {policy:?}, got {answer:?}"
+                        );
+                    }
+                }
+
+                assert_eq!(
+                    voice_connect_still_allowed(
+                        &db,
+                        channel.id(),
+                        &user.id,
+                        &move_token_identity(&user.id, Some("D1")),
+                        Some("EncryptedOnly"),
+                    )
+                    .await
+                    .expect("the re-check reads"),
+                    may_call,
+                    "{what}: the re-check"
+                );
+            }
+        }
+    }
+
+    /// A voice channel without a text chat that is not Encrypted-only takes
+    /// nobody, whatever it stores: not at the gate, not by a move, and not at
+    /// the re-check, which is asked for such a channel even with no mode set.
+    /// The same channel with a text chat takes its member as before.
+    ///
+    /// Controls: `channel.is_no_text()` dropped from the re-check's condition
+    /// (the member is let in where no mode is set); the mode rule dropped from
+    /// `refuse_call_outsider`.
+    #[test]
+    fn a_channel_without_a_text_chat_is_always_held_to_encrypted_only() {
+        rt().block_on(async {
+            database_test!(|db| async move {
+                a_channel_without_a_text_chat_is_always_held_to_encrypted_only_case(db).await
+            });
+        })
+    }
+
+    async fn a_channel_without_a_text_chat_is_always_held_to_encrypted_only_case(db: Database) {
+        let creator = calls_user(&db, "StrictCreator", false).await;
+        let member = calls_user(&db, "StrictMember", false).await;
+        let server_id = ulid::Ulid::new().to_string();
+        let modes = [
+            (None, None),
+            (Some(VoiceE2eeMode::Automatic), None),
+            (Some(VoiceE2eeMode::Open), Some("Open")),
+        ];
+        let rows: Vec<(Channel, bool, Option<&str>)> = modes
+            .into_iter()
+            .flat_map(|(mode, minted)| {
+                [true, false]
+                    .map(|no_text| (calls_channel(&server_id, mode, no_text), no_text, minted))
+            })
+            .collect();
+        let channels: Vec<&Channel> = rows.iter().map(|(channel, _, _)| channel).collect();
+        store_calls_server(&db, &server_id, &channels, &creator, &[&member]).await;
+
+        for (channel, no_text, minted) in &rows {
+            for user in [&creator, &member] {
+                let what = format!("{}, {channel:?}", user.username);
+                for (seat, identity) in [
+                    (VoiceSeat::Bare, user.id.clone()),
+                    (VoiceSeat::Device, move_token_identity(&user.id, Some("D1"))),
+                ] {
+                    assert_eq!(
+                        voice_mode_gate(&db, user, channel, seat)
+                            .await
+                            .expect("the gate reads")
+                            .is_err(),
+                        *no_text,
+                        "{what}: the gate, {seat:?}"
+                    );
+                    assert_eq!(
+                        voice_connect_still_allowed(
+                            &db,
+                            channel.id(),
+                            &user.id,
+                            &identity,
+                            *minted
+                        )
+                        .await
+                        .expect("the re-check reads"),
+                        !*no_text,
+                        "{what}: the re-check, {seat:?}"
+                    );
+                }
+                for policy in MOVE_POLICIES {
+                    assert_eq!(
+                        admit_voice_move(&db, user, channel, policy).await.is_err(),
+                        *no_text,
+                        "{what}: {policy:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// The gate reads nothing for a member's seat in a channel that has a
+    /// text chat: with an empty database it answers from the channel alone,
+    /// for a staff account too. Control: the `no_text` test dropped from
+    /// `refuse_call_outsider` (the server that is not stored refuses).
+    #[test]
+    fn an_ordinary_join_asks_the_gate_without_a_read() {
+        rt().block_on(async {
+            database_test!(|db| async move {
+                for privileged in [false, true] {
+                    let user = User {
+                        id: ulid::Ulid::new().to_string(),
+                        privileged,
+                        ..Default::default()
+                    };
+                    for mode in [
+                        None,
+                        Some(VoiceE2eeMode::Open),
+                        Some(VoiceE2eeMode::EncryptedOnly),
+                    ] {
+                        let channel = calls_channel("01NOSUCHSERVER000000000000", mode, false);
+                        assert_eq!(
+                            voice_mode_gate(&db, &user, &channel, VoiceSeat::Device)
+                                .await
+                                .expect("nothing is read"),
+                            Ok(()),
+                            "{mode:?}, staff: {privileged}"
+                        );
+                    }
+                }
+            });
+        })
+    }
+
+    /// A moderator's move of a staff account into a call of a Protected
+    /// server is refused before it touches anything: the media server is not
+    /// asked, the account keeps its seat in the call it is in, and the
+    /// destination gets no media node. The same account without its staff
+    /// standing gets as far as the media server. Control: the
+    /// `refuse_call_outsider` call dropped from `admit_voice_move`.
+    #[test]
+    fn a_refused_move_leaves_the_target_in_its_call() {
+        rt().block_on(a_refused_move_leaves_the_target_in_its_call_case())
+    }
+
+    async fn a_refused_move_leaves_the_target_in_its_call_case() {
+        for staff in [true, false] {
+            let MoveCase {
+                db,
+                target,
+                node,
+                url,
+                ..
+            } = move_case(if staff { "Staff" } else { "Plain" }).await;
+            let target = User {
+                privileged: staff,
+                ..target
+            };
+            let owner = calls_user(&db, "RefusedMoveOwner", false).await;
+            let server_id = ulid::Ulid::new().to_string();
+            let source = calls_channel(&server_id, Some(VoiceE2eeMode::EncryptedOnly), true);
+            let destination = calls_channel(&server_id, Some(VoiceE2eeMode::EncryptedOnly), true);
+            let server = store_calls_server(
+                &db,
+                &server_id,
+                &[&source, &destination],
+                &owner,
+                &[&target],
+            )
+            .await;
+            let case = MoveCase {
+                db,
+                server,
+                source,
+                destination,
+                target,
+                node,
+                url,
+            };
+            let session = unique_session("REFUSED", &case);
+            case.connect(Some(&session), None).await;
+            let sfu = move_stub(&[(case.target.id.as_str(), "N-REFUSED")]);
+
+            let result = case
+                .move_now(
+                    &case.voice_client(&sfu),
+                    Some(&session),
+                    MovePolicy::Moderator,
+                )
+                .await;
+            let seen = sfu.finish();
+            let still_there = get_voice_state(&case.source_uvc(), &case.target.id)
+                .await
+                .expect("the voice state");
+            let destination_node = get_channel_node(case.destination.id())
+                .await
+                .expect("the node");
+            case.cleanup().await;
+
+            if staff {
+                assert!(
+                    matches!(
+                        result.as_ref().map_err(|error| &error.error_type),
+                        Err(revolt_result::ErrorType::InvalidOperation)
+                    ),
+                    "{result:?}"
+                );
+                assert!(seen.is_empty(), "the media server was asked: {seen:?}");
+                assert!(still_there.is_some(), "the target lost its seat");
+                assert_eq!(destination_node, None);
+            } else {
+                assert!(
+                    seen.iter().any(|(path, _)| path == stub::LIST),
+                    "control: a member gets past the admission: {result:?}, {seen:?}"
+                );
+            }
+        }
     }
 }

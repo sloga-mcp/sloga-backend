@@ -40,3 +40,9 @@ sha2 = { workspace = true }
 
 [dev-dependencies]
 sentry = { workspace = true, features = ["test"] }
+# Tests run on the driver TEST_DB names and drop their throwaway Mongo database
+# through `TestDatabaseGuard`. Dev-only, so no code able to drop a database
+# reaches the pushd binary.
+revolt-database = { workspace = true, features = ["test-teardown"] }
+# `#[tokio::test]` needs these
+tokio = { workspace = true, features = ["rt", "macros"] }

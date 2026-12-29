@@ -11,6 +11,8 @@
 //! - a launched tank: settlement begins (the stage write is the claim a
 //!   retry or the clock resumes from), its open goals are closed with
 //!   returns, and the balance goes back FIFO (9.2)
+//! - a server tank that is not over, or a launching server goal, stops the
+//!   delete before anything is closed: this release cannot return that Prot
 //! - Prot credited to a deleted or missing account is forfeited right after
 //!   the commit (the S5a second pass), never handed to anyone else
 //! - none of it depends on a flag: settling Prot already taken never does
@@ -20,6 +22,7 @@ use std::collections::BTreeSet;
 use revolt_models::v0;
 use revolt_result::{create_error, ErrorType, Result};
 
+use super::tank_model::{refuse_server_goal, refuse_server_tank};
 use crate::events::client::EventV1;
 use crate::{
     prot_tank_account, prot_tank_summary, prot_user_account, Database, ProtLedgerEntry,
@@ -70,7 +73,8 @@ pub async fn prot_settle_channel_on_delete(db: &Database, channel_id: &str) -> R
 /// Server::delete: every open goal of the server closed Cancelled (returns;
 /// a Launching goal with a protected channel is captured first and settled
 /// with its channel below), then prot_settle_channel_on_delete for each id
-/// in `channel_ids`
+/// in `channel_ids`. Refused before the first close when
+/// `prot_check_server_delete` is, so the caller keeps the server.
 pub async fn prot_settle_server_on_delete(
     db: &Database,
     server_id: &str,
@@ -446,6 +450,31 @@ async fn settle_channel(
     Ok(())
 }
 
+/// `InvalidOperation` for a server with a server tank that is not over, or a
+/// Launching server goal: only a release that runs server tanks can return
+/// that Prot. Reads only, so a delete can ask before its first write.
+pub async fn prot_check_server_delete(db: &Database, server_id: &str) -> Result<()> {
+    for goal in db.fetch_open_prot_goals_by_server(server_id).await? {
+        if goal.state == v0::ProtGoalState::Launching {
+            refuse_server_goal(&goal, "prot_check_server_delete")?;
+        }
+    }
+    for tank in db.fetch_prot_tanks_by_server(server_id).await? {
+        if !is_over(&tank) {
+            refuse_server_tank(&tank, "prot_check_server_delete")?;
+        }
+    }
+    Ok(())
+}
+
+/// Whether a tank has ended: nothing is left in it to return
+fn is_over(tank: &ProtTank) -> bool {
+    matches!(
+        tank.stage,
+        v0::ProtTankStage::Deleted | v0::ProtTankStage::Terminated
+    )
+}
+
 /// Close the server's open goals, then settle each channel's tank (9.4).
 /// A Launching goal is left to its channel's settlement (capture or
 /// abandon there), so its channel joins the ids; so does the channel of any
@@ -460,6 +489,7 @@ async fn settle_server(
 ) -> Result<()> {
     let mut channels = channel_ids.clone();
 
+    prot_check_server_delete(db, server_id).await?;
     for goal in db.fetch_open_prot_goals_by_server(server_id).await? {
         if goal.state == v0::ProtGoalState::Launching {
             if let Some(channel_id) = &goal.channel_id {
@@ -472,10 +502,7 @@ async fn settle_server(
 
     for tank in db.fetch_prot_tanks_by_server(server_id).await? {
         if let ProtTankTarget::Channel { channel_id } = &tank.target {
-            if !matches!(
-                tank.stage,
-                v0::ProtTankStage::Deleted | v0::ProtTankStage::Terminated
-            ) {
+            if !is_over(&tank) {
                 channels.insert(channel_id.clone());
             }
         }
@@ -500,15 +527,16 @@ mod tests {
         prot_settle_channel_on_delete, prot_settle_server_on_delete, FAIL_SETTLEMENT_FOR_TESTS,
         FAIL_WALLET_PASS_FOR_TESTS,
     };
+    use crate::models::prot::test_rows::{put_goal, put_tank};
     use crate::{
         prot_hold_account, prot_key_admin, prot_key_forfeit, prot_key_pledge_capture,
-        prot_key_pledge_return, prot_key_settle, prot_tank_account, prot_user_account, Channel,
-        Database, HistoryWipe, Member, MemberCompositeKey, Message, MessageFilter, MessageQuery,
-        MessageTimePeriod, PartialChannel, Poll, ProtAmount, ProtGoal, ProtLaunchInput,
-        ProtLedgerEntry, ProtPledgeInput, ProtPosting, ProtRef, ProtSettleCause, ProtTank,
-        ProtTankRules, ProtectedHistory, ProtectedReadView, SeatListBody, SeatListHistory,
-        SeatListPreHistory, SeatListSubmission, SeatListV2Lines, Server, SoftResSheet, User,
-        PROT_SYS_ADJUST, PROT_SYS_FORFEITED,
+        prot_key_pledge_return, prot_key_settle, prot_tank_account, prot_user_account, BoostSource,
+        Bot, Channel, Database, HistoryWipe, Member, MemberCompositeKey, Message, MessageFilter,
+        MessageQuery, MessageTimePeriod, PartialChannel, Poll, ProtAmount, ProtGoal,
+        ProtLaunchInput, ProtLedgerEntry, ProtPledgeInput, ProtPosting, ProtRef, ProtSettleCause,
+        ProtTank, ProtTankRules, ProtTankTarget, ProtectedHistory, ProtectedReadView, SeatListBody,
+        SeatListHistory, SeatListPreHistory, SeatListSubmission, SeatListV2Lines, Server,
+        ServerBoost, SoftResSheet, User, PROT_SYS_ADJUST, PROT_SYS_FORFEITED,
     };
 
     const DAY: i64 = 86_400_000;
@@ -639,6 +667,7 @@ mod tests {
                 announcement: None,
                 protected: false,
                 protected_history: None,
+                no_text: false,
             })
             .await
             .expect("`Channel`");
@@ -720,6 +749,7 @@ mod tests {
             version: 0,
             created_at: now,
             updated_at: now,
+            plan: v0::ProtPlan::Channel,
         })
         .await
         .expect("launch goal")
@@ -753,6 +783,7 @@ mod tests {
             version: 0,
             created_at: now,
             updated_at: now,
+            plan: v0::ProtPlan::Channel,
         })
         .await
         .expect("upgrade goal")
@@ -887,6 +918,7 @@ mod tests {
                         state: crate::ChannelEntitlementState::Active,
                         granted_by: "admin".to_string(),
                         created_at: timestamp(seeded_at()),
+                        server_scope: false,
                     },
                     timestamp(seeded_at()),
                 )
@@ -1452,6 +1484,162 @@ mod tests {
                 .expect("goal")
                 .expect("the goal row");
             assert_eq!(goal.state, v0::ProtGoalState::Cancelled);
+        });
+    }
+
+    /// A server tank that is not over, or a launching server goal, refuses
+    /// the delete and the settlement of the server before anything is closed:
+    /// the channel tank, the pledges, both balances and the server's boost
+    /// stay. Once neither is left the delete settles as usual. Controls: the
+    /// `prot_check_server_delete` call dropped from `settle_server` (the
+    /// upgrade pledge goes back and the channel tank is settled, and the
+    /// server's Prot is left behind), from `Server::delete` (the boost
+    /// leaves a server that stays), or from `User::delete` (the deletion of
+    /// the owner reaches the bot, which has no account here).
+    #[tokio::test]
+    async fn server_delete_with_unreturnable_server_prot_closes_nothing() {
+        database_test!(|db| async move {
+            install_prot(&db).await;
+            let now = seeded_at();
+            let (backer, upgrader) = (user(&db, false).await, user(&db, false).await);
+            let f = fixture(&db, 1, &[&backer, &upgrader]).await;
+            let active = launched(&db, &f, &f.channels[0], &[(&backer, TARGET)], now).await;
+            let upgrade = upgrade_goal(&db, &f, &active, now).await;
+            pledge(&db, &upgrader, &upgrade.id, 100, now).await;
+            let active = tank(&db, &active.id).await;
+
+            let server_tank = ProtTank {
+                id: Ulid::new().to_string(),
+                plan: v0::ProtPlan::Server,
+                target: ProtTankTarget::Server {
+                    server_id: f.server.clone(),
+                },
+                target_key: format!("server:{}", f.server),
+                ..active.clone()
+            };
+            let server_goal = ProtGoal {
+                id: Ulid::new().to_string(),
+                kind: v0::ProtGoalKind::Launch,
+                plan: v0::ProtPlan::Server,
+                state: v0::ProtGoalState::Launching,
+                tank_id: None,
+                channel_id: None,
+                open_key: None,
+                ..upgrade.clone()
+            };
+            let over = ProtTank {
+                stage: v0::ProtTankStage::Terminated,
+                ended_at: Some(now),
+                purge_passes: 2,
+                ..server_tank.clone()
+            };
+            let closed = ProtGoal {
+                state: v0::ProtGoalState::Cancelled,
+                closed_at: Some(now),
+                ..server_goal.clone()
+            };
+
+            db.insert_server_boost(&ServerBoost {
+                id: Ulid::new().to_string(),
+                user_id: backer.clone(),
+                server_id: Some(f.server.clone()),
+                source: BoostSource::AdminGrant,
+                expires_at: None,
+                allocated_at: Some(now),
+            })
+            .await
+            .expect("the boost");
+            db.insert_bot(&Bot {
+                id: Ulid::new().to_string(),
+                owner: f.owner.clone(),
+                token: Ulid::new().to_string(),
+                ..Default::default()
+            })
+            .await
+            .expect("the bot");
+            let channels: BTreeSet<String> = f.channels.iter().cloned().collect();
+
+            for (tank_row, goal_row) in [(&server_tank, &closed), (&over, &server_goal)] {
+                put_tank(&db, tank_row).await;
+                put_goal(&db, goal_row).await;
+                let error = prot_settle_server_on_delete(&db, &f.server, &channels)
+                    .await
+                    .expect_err("the settlement is refused");
+                assert!(matches!(error.error_type, ErrorType::InvalidOperation));
+                let error = db
+                    .fetch_server(&f.server)
+                    .await
+                    .expect("server")
+                    .delete(&db)
+                    .await
+                    .expect_err("the delete is refused");
+                assert!(matches!(error.error_type, ErrorType::InvalidOperation));
+
+                let mut owner = db.fetch_user(&f.owner).await.expect("the owner");
+                let error = owner
+                    .delete(&db)
+                    .await
+                    .expect_err("the account deletion is refused");
+                assert!(matches!(error.error_type, ErrorType::InvalidOperation));
+
+                db.fetch_server(&f.server).await.expect("the server stays");
+                let boosts = db
+                    .fetch_server_boosts_by_server(&f.server)
+                    .await
+                    .expect("the boosts");
+                assert_eq!(boosts.len(), 1, "the boost stays");
+                assert_eq!(tank(&db, &active.id).await, active);
+                assert_eq!(balance(&db, &prot_tank_account(&active.id)).await, TARGET);
+                assert_eq!(balance(&db, &prot_hold_account(&upgrade.id)).await, 100);
+                assert_eq!(balance(&db, &prot_user_account(&backer)).await, 0);
+            }
+
+            put_goal(&db, &closed).await;
+            db.fetch_server(&f.server)
+                .await
+                .expect("server")
+                .delete(&db)
+                .await
+                .expect("delete");
+            assert_eq!(balance(&db, &prot_user_account(&backer)).await, TARGET);
+            assert_eq!(balance(&db, &prot_user_account(&upgrader)).await, 100);
+        });
+    }
+
+    /// A server goal still collecting is closed with its server and its
+    /// pledges go back. Control: `prot_check_server_delete` refuses every
+    /// open server goal.
+    #[tokio::test]
+    async fn server_delete_returns_a_funding_server_goal() {
+        database_test!(|db| async move {
+            install_prot(&db).await;
+            let now = seeded_at();
+            let backer = user(&db, false).await;
+            let f = fixture(&db, 1, &[&backer]).await;
+            let goal = launch_goal(&db, &f, now).await;
+            pledge(&db, &backer, &goal.id, 300, now).await;
+            let stored = db
+                .fetch_prot_goal(&goal.id)
+                .await
+                .expect("goal")
+                .expect("the goal row");
+            put_goal(
+                &db,
+                &ProtGoal {
+                    plan: v0::ProtPlan::Server,
+                    ..stored
+                },
+            )
+            .await;
+
+            db.fetch_server(&f.server)
+                .await
+                .expect("server")
+                .delete(&db)
+                .await
+                .expect("delete");
+            assert_eq!(balance(&db, &prot_user_account(&backer)).await, 300);
+            assert_eq!(balance(&db, &prot_hold_account(&goal.id)).await, 0);
         });
     }
 

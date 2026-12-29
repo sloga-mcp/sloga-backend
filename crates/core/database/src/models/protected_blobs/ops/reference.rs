@@ -1,7 +1,8 @@
 //! Reference driver for protected-channel files. Every write holds
 //! `protected_channel_blobs` then `protected_channel_storage` for its whole
-//! duration (the lock order in `models/protected_blobs/mod.rs`). The
-//! egress counters take `protected_channel_egress` alone. A chunked
+//! duration (the lock order in `models/protected_blobs/mod.rs`), with
+//! `protected_server_storage` after them when a file may be a Protected
+//! server's. The egress counters take their one map alone. A chunked
 //! release also takes `protected_upload_releases`, last.
 
 use std::collections::{HashMap, HashSet};
@@ -11,27 +12,30 @@ use revolt_result::Result;
 
 use crate::{
     AbstractChannels, AbstractMessages, AbstractProtectedChannels, AbstractServerLegalHolds,
-    Channel, ChannelEntitlement, Message, ProtectedBlobDeletedReason, ProtectedBlobState,
-    ProtectedChannelBlob, ProtectedChannelEgress, ProtectedChannelStorage, ProtectedUploadRelease,
-    ReferenceDb, ServerLegalHold,
+    BlobPool, Channel, ChannelEntitlement, Message, PoolKey, ProtectedBlobDeletedReason,
+    ProtectedBlobState, ProtectedChannelBlob, ProtectedChannelEgress, ProtectedChannelStorage,
+    ProtectedServerEgress, ProtectedServerStorage, ProtectedUploadRelease, ReferenceDb,
+    ServerLegalHold,
 };
 
 use super::{
-    check_egress, check_quota, check_reservable, check_share_pct, claim_ids, egress_fits,
-    egress_fits_after, extends_past_now, is_chunked_reservation, is_claimable, is_corrupt,
-    is_extendable_at, is_idle_at, live_totals, log_recount_healed, recount_window, release_charges,
-    release_expires_at, releases, self_abort_charge, single_delete_verdict, timestamp_millis,
-    uploader_list, AbstractProtectedChannelBlobs, ProtectedRecount, Release, UploaderSum,
-    RECOUNT_ATTEMPTS,
+    check_egress, check_pool_quota, check_quota, check_reservable, check_share_pct, claim_ids,
+    egress_fits, egress_fits_after, extends_past_now, is_chunked_reservation, is_claimable,
+    is_corrupt, is_extendable_at, is_idle_at, live_totals, log_recount_healed, recount_window,
+    release_charges, release_expires_at, releases, self_abort_charge, single_delete_verdict,
+    timestamp_millis, uploader_list, AbstractProtectedChannelBlobs, ProtectedRecount, Release,
+    UploaderSum, RECOUNT_ATTEMPTS,
 };
 
 /// Release the live chunked reservations matching `select` (on top of
 /// `is_chunked_reservation`) to `Deleted { reason }`, release their bytes
 /// and charge them to each uploader's counter for `day`. Returns how many
 /// moved. The caller holds the blob, storage and release locks.
+#[allow(clippy::too_many_arguments)]
 fn release_chunked_locked(
     blobs: &mut HashMap<String, ProtectedChannelBlob>,
     storage: &mut HashMap<String, ProtectedChannelStorage>,
+    servers: &mut HashMap<String, ProtectedServerStorage>,
     counters: &mut HashMap<String, ProtectedUploadRelease>,
     select: impl Fn(&ProtectedChannelBlob) -> bool,
     reason: &ProtectedBlobDeletedReason,
@@ -51,6 +55,7 @@ fn release_chunked_locked(
     let moved = mark_deleted_locked(
         blobs,
         storage,
+        servers,
         |blob| ids.contains(blob.id.as_str()),
         &[ProtectedBlobState::Reserved],
         reason,
@@ -58,7 +63,7 @@ fn release_chunked_locked(
 
     let charges = release_charges(moving.iter().map(|row| {
         (
-            row.channel_id.as_str(),
+            PoolKey::of_blob(row),
             row.uploader_user_id.as_str(),
             row.size,
         )
@@ -95,6 +100,190 @@ fn adjust_storage(
     row.used = row.used.saturating_add(used);
     row.reserved = row.reserved.saturating_add(reserved);
     row.version += 1;
+}
+
+/// `adjust_storage` for either kind of pool. A server's missing document
+/// stays missing: a release may come after the server is gone
+fn adjust_pool(
+    storage: &mut HashMap<String, ProtectedChannelStorage>,
+    servers: &mut HashMap<String, ProtectedServerStorage>,
+    pool: &PoolKey,
+    used: i64,
+    reserved: i64,
+) {
+    match pool {
+        PoolKey::Channel(channel_id) => adjust_storage(storage, channel_id, used, reserved),
+        PoolKey::Server(server_id) => {
+            if let Some(row) = servers.get_mut(server_id) {
+                row.used = row.used.saturating_add(used);
+                row.reserved = row.reserved.saturating_add(reserved);
+                row.version += 1;
+            }
+        }
+    }
+}
+
+/// A server's counters in the shape the quota checks read
+fn server_counters(
+    servers: &HashMap<String, ProtectedServerStorage>,
+    server_id: &str,
+) -> ProtectedChannelStorage {
+    servers.get(server_id).map_or_else(
+        || ProtectedChannelStorage::empty(server_id),
+        |row| ProtectedChannelStorage {
+            id: row.id.clone(),
+            used: row.used,
+            reserved: row.reserved,
+            extra_bytes: row.extra_bytes,
+            version: row.version,
+        },
+    )
+}
+
+/// Whether `blob` is one of the rows a pool's sums are taken of. In a server
+/// every row counts, also one without a `pool`
+fn is_in_pool(blob: &ProtectedChannelBlob, pool: &PoolKey) -> bool {
+    match pool {
+        PoolKey::Channel(channel_id) => blob.channel_id == *channel_id,
+        PoolKey::Server(server_id) => blob.server_id == *server_id,
+    }
+}
+
+/// Whether a channel's own counters count `blob`: its rows without a `pool`.
+/// Any other row counts in its server's
+fn is_own_row(blob: &ProtectedChannelBlob, channel_id: &str) -> bool {
+    blob.channel_id == channel_id && blob.pool.is_none()
+}
+
+/// The bytes `user_id` holds in `pool`
+fn live_bytes_of(
+    blobs: &HashMap<String, ProtectedChannelBlob>,
+    pool: &PoolKey,
+    user_id: &str,
+) -> i64 {
+    blobs
+        .values()
+        .filter(|row| {
+            is_in_pool(row, pool) && row.uploader_user_id == user_id && row.state.is_live()
+        })
+        .fold(0_i64, |sum, row| sum.saturating_add(row.size))
+}
+
+/// Give the server's live rows without a pool their server's. How many
+fn stamp_server_rows(blobs: &mut HashMap<String, ProtectedChannelBlob>, server_id: &str) -> usize {
+    let mut stamped = 0;
+    for row in blobs
+        .values_mut()
+        .filter(|row| row.server_id == server_id && row.state.is_live() && row.pool.is_none())
+    {
+        row.pool = Some(BlobPool::Server);
+        stamped += 1;
+    }
+    stamped
+}
+
+/// Reserve `blob` in its server's pool, whose counters are taken from the
+/// rows when they are missing or negative. The caller checked the row
+fn reserve_in_server(
+    blobs: &mut HashMap<String, ProtectedChannelBlob>,
+    servers: &mut HashMap<String, ProtectedServerStorage>,
+    blob: &ProtectedChannelBlob,
+    allowance: i64,
+    max_share_pct: u8,
+) -> Result<()> {
+    let pool = PoolKey::Server(blob.server_id.clone());
+    let mut counters = server_counters(servers, pool.id());
+    if is_corrupt(&counters) {
+        log::warn!(
+            "PROTECTED_STORAGE_NEGATIVE_COUNTER channel={} used={} reserved={}",
+            pool.counter_id(),
+            counters.used,
+            counters.reserved
+        );
+    }
+    let recount = !servers.contains_key(pool.id()) || is_corrupt(&counters);
+    if recount {
+        let totals = live_totals(blobs.values().filter(|row| is_in_pool(row, &pool)));
+        counters.used = totals.used;
+        counters.reserved = totals.reserved;
+    }
+    let live = live_bytes_of(blobs, &pool, &blob.uploader_user_id);
+    check_pool_quota(&pool, &counters, live, blob.size, allowance, max_share_pct)?;
+
+    if recount {
+        stamp_server_rows(blobs, pool.id());
+    }
+    servers.insert(
+        pool.id().to_string(),
+        ProtectedServerStorage {
+            id: counters.id,
+            used: counters.used,
+            reserved: counters.reserved.saturating_add(blob.size),
+            extra_bytes: counters.extra_bytes,
+            version: counters.version + 1,
+        },
+    );
+    blobs.insert(blob.id.clone(), blob.clone());
+    Ok(())
+}
+
+/// `add_egress_locked` for a server's counters
+fn add_server_egress_locked(
+    egress: &mut HashMap<String, ProtectedServerEgress>,
+    id: String,
+    server_id: &str,
+    day: i32,
+    bytes: i64,
+    budget: i64,
+    expires_at: Timestamp,
+) -> bool {
+    let so_far = egress.get(&id).map_or(0, |row| row.bytes);
+    let total = match so_far.checked_add(bytes) {
+        Some(total) if total <= budget => total,
+        _ => return false,
+    };
+
+    egress
+        .entry(id.clone())
+        .or_insert_with(|| ProtectedServerEgress {
+            id,
+            server_id: server_id.to_string(),
+            day,
+            bytes: 0,
+            expires_at,
+        })
+        .bytes = total;
+    true
+}
+
+/// The owner's list of a pool's sent files
+fn uploader_sums(
+    blobs: &HashMap<String, ProtectedChannelBlob>,
+    pool: &PoolKey,
+    limit: i64,
+) -> (Vec<(String, i64)>, u64) {
+    let mut sums: HashMap<&str, UploaderSum> = HashMap::new();
+    for blob in blobs.values() {
+        let sent = blob.state == ProtectedBlobState::Attached;
+        if is_in_pool(blob, pool) && sent {
+            let sum = sums
+                .entry(blob.uploader_user_id.as_str())
+                .or_insert_with(|| UploaderSum {
+                    user_id: Some(blob.uploader_user_id.clone()),
+                    total: 0,
+                    counted: 0,
+                    skipped: 0,
+                });
+            let countable = blob.size >= 0;
+            if countable {
+                sum.total = sum.total.saturating_add(blob.size);
+                sum.counted += 1;
+            } else {
+                sum.skipped += 1;
+            }
+        }
+    }
+    uploader_list(sums.into_values().collect(), limit)
 }
 
 /// Add `bytes` to the locked counter `id` if it then stays `<= budget`;
@@ -159,10 +348,12 @@ pub(crate) fn claim_locked(
 /// Mark the live, unheld rows matching `select` whose state is in `from`
 /// `Deleted { reason }` and release their bytes. Returns how many moved.
 /// Crate-visible so a message delete can run it under its own hold of
-/// `protected_channel_blobs` then `protected_channel_storage`.
+/// `protected_channel_blobs`, `protected_channel_storage` and
+/// `protected_server_storage`.
 pub(crate) fn mark_deleted_locked(
     blobs: &mut HashMap<String, ProtectedChannelBlob>,
     storage: &mut HashMap<String, ProtectedChannelStorage>,
+    servers: &mut HashMap<String, ProtectedServerStorage>,
     select: impl Fn(&ProtectedChannelBlob) -> bool,
     from: &[ProtectedBlobState],
     reason: &ProtectedBlobDeletedReason,
@@ -186,12 +377,13 @@ pub(crate) fn mark_deleted_locked(
     let released = releases(
         moving
             .iter()
-            .map(|row| (row.channel_id.as_str(), &row.state, row.size)),
+            .map(|row| (PoolKey::of_blob(row), &row.state, row.size)),
     );
-    for (channel_id, release) in released {
-        adjust_storage(
+    for (pool, release) in released {
+        adjust_pool(
             storage,
-            &channel_id,
+            servers,
+            &pool,
             release.used.saturating_neg(),
             release.reserved.saturating_neg(),
         );
@@ -258,6 +450,10 @@ impl AbstractProtectedChannelBlobs for ReferenceDb {
         if blobs.contains_key(&blob.id) {
             return Err(create_error!(InvalidOperation));
         }
+        if let PoolKey::Server(_) = PoolKey::of_blob(blob) {
+            let mut servers = self.protected_server_storage.lock().await;
+            return reserve_in_server(&mut blobs, &mut servers, blob, allowance, max_share_pct);
+        }
 
         let mut counters = storage
             .get(&blob.channel_id)
@@ -272,8 +468,11 @@ impl AbstractProtectedChannelBlobs for ReferenceDb {
                 counters.used,
                 counters.reserved
             );
-            let totals =
-                live_totals(blobs.values().filter(|row| row.channel_id == blob.channel_id));
+            let totals = live_totals(
+                blobs
+                    .values()
+                    .filter(|row| is_own_row(row, &blob.channel_id)),
+            );
             counters.used = totals.used;
             counters.reserved = totals.reserved;
         }
@@ -301,6 +500,7 @@ impl AbstractProtectedChannelBlobs for ReferenceDb {
     async fn mark_protected_blob_uploaded(&self, id: &str) -> Result<()> {
         let mut blobs = self.protected_channel_blobs.lock().await;
         let mut storage = self.protected_channel_storage.lock().await;
+        let mut servers = self.protected_server_storage.lock().await;
         let blob = blobs.get_mut(id).ok_or_else(|| create_error!(NotFound))?;
         match blob.state {
             ProtectedBlobState::Uploaded => return Ok(()),
@@ -310,8 +510,14 @@ impl AbstractProtectedChannelBlobs for ReferenceDb {
 
         blob.state = ProtectedBlobState::Uploaded;
         blob.updated_at = Timestamp::now_utc();
-        let (channel_id, size) = (blob.channel_id.clone(), blob.size);
-        adjust_storage(&mut storage, &channel_id, size, size.saturating_neg());
+        let (pool, size) = (PoolKey::of_blob(blob), blob.size);
+        adjust_pool(
+            &mut storage,
+            &mut servers,
+            &pool,
+            size,
+            size.saturating_neg(),
+        );
         Ok(())
     }
 
@@ -359,9 +565,11 @@ impl AbstractProtectedChannelBlobs for ReferenceDb {
         let message_ids: HashSet<&str> = message_ids.iter().map(String::as_str).collect();
         let mut blobs = self.protected_channel_blobs.lock().await;
         let mut storage = self.protected_channel_storage.lock().await;
+        let mut servers = self.protected_server_storage.lock().await;
         let moved = mark_deleted_locked(
             &mut blobs,
             &mut storage,
+            &mut servers,
             |blob| {
                 blob.message_id
                     .as_deref()
@@ -380,9 +588,11 @@ impl AbstractProtectedChannelBlobs for ReferenceDb {
     ) -> Result<u64> {
         let mut blobs = self.protected_channel_blobs.lock().await;
         let mut storage = self.protected_channel_storage.lock().await;
+        let mut servers = self.protected_server_storage.lock().await;
         let moved = mark_deleted_locked(
             &mut blobs,
             &mut storage,
+            &mut servers,
             |blob| blob.channel_id == channel_id,
             &LIVE,
             &reason,
@@ -397,6 +607,7 @@ impl AbstractProtectedChannelBlobs for ReferenceDb {
     ) -> Result<()> {
         let mut blobs = self.protected_channel_blobs.lock().await;
         let mut storage = self.protected_channel_storage.lock().await;
+        let mut servers = self.protected_server_storage.lock().await;
         let blob = blobs.get(id).ok_or_else(|| create_error!(NotFound))?;
         if !single_delete_verdict(blob)? {
             return Ok(());
@@ -404,6 +615,7 @@ impl AbstractProtectedChannelBlobs for ReferenceDb {
         mark_deleted_locked(
             &mut blobs,
             &mut storage,
+            &mut servers,
             |blob| blob.id == id,
             &[ProtectedBlobState::Reserved, ProtectedBlobState::Uploaded],
             &reason,
@@ -489,7 +701,7 @@ impl AbstractProtectedChannelBlobs for ReferenceDb {
                 let storage = self.protected_channel_storage.lock().await;
                 (
                     storage.get(channel_id).map(|row| row.version),
-                    live_totals(blobs.values().filter(|blob| blob.channel_id == channel_id)),
+                    live_totals(blobs.values().filter(|blob| is_own_row(blob, channel_id))),
                 )
             };
 
@@ -568,29 +780,8 @@ impl AbstractProtectedChannelBlobs for ReferenceDb {
             return Ok((Vec::new(), 0));
         }
         let blobs = self.protected_channel_blobs.lock().await;
-        let mut sums: HashMap<&str, UploaderSum> = HashMap::new();
-        for blob in blobs.values() {
-            let here = blob.channel_id == channel_id;
-            let sent = blob.state == ProtectedBlobState::Attached;
-            if here && sent {
-                let sum = sums
-                    .entry(blob.uploader_user_id.as_str())
-                    .or_insert_with(|| UploaderSum {
-                        user_id: Some(blob.uploader_user_id.clone()),
-                        total: 0,
-                        counted: 0,
-                        skipped: 0,
-                    });
-                let countable = blob.size >= 0;
-                if countable {
-                    sum.total = sum.total.saturating_add(blob.size);
-                    sum.counted += 1;
-                } else {
-                    sum.skipped += 1;
-                }
-            }
-        }
-        Ok(uploader_list(sums.into_values().collect(), limit))
+        let pool = PoolKey::Channel(channel_id.to_string());
+        Ok(uploader_sums(&blobs, &pool, limit))
     }
 
     async fn add_protected_channel_egress(
@@ -742,10 +933,12 @@ impl AbstractProtectedChannelBlobs for ReferenceDb {
         let expires_at = release_expires_at(day)?;
         let mut blobs = self.protected_channel_blobs.lock().await;
         let mut storage = self.protected_channel_storage.lock().await;
+        let mut servers = self.protected_server_storage.lock().await;
         let mut counters = self.protected_upload_releases.lock().await;
         let moved = release_chunked_locked(
             &mut blobs,
             &mut storage,
+            &mut servers,
             &mut counters,
             |blob| blob.id == id && is_idle_at(blob, &now),
             &ProtectedBlobDeletedReason::Orphan,
@@ -764,10 +957,12 @@ impl AbstractProtectedChannelBlobs for ReferenceDb {
         let expires_at = release_expires_at(day)?;
         let mut blobs = self.protected_channel_blobs.lock().await;
         let mut storage = self.protected_channel_storage.lock().await;
+        let mut servers = self.protected_server_storage.lock().await;
         let mut counters = self.protected_upload_releases.lock().await;
         let moved = release_chunked_locked(
             &mut blobs,
             &mut storage,
+            &mut servers,
             &mut counters,
             |blob| blob.id == id,
             &reason,
@@ -786,6 +981,7 @@ impl AbstractProtectedChannelBlobs for ReferenceDb {
         let expires_at = release_expires_at(day)?;
         let mut blobs = self.protected_channel_blobs.lock().await;
         let mut storage = self.protected_channel_storage.lock().await;
+        let mut servers = self.protected_server_storage.lock().await;
         let mut counters = self.protected_upload_releases.lock().await;
         let row = match blobs.get(id) {
             Some(blob) if is_chunked_reservation(blob) => blob.clone(),
@@ -794,17 +990,19 @@ impl AbstractProtectedChannelBlobs for ReferenceDb {
         mark_deleted_locked(
             &mut blobs,
             &mut storage,
+            &mut servers,
             |blob| blob.id == id,
             &[ProtectedBlobState::Reserved],
             &ProtectedBlobDeletedReason::Aborted,
         );
 
-        let key = ProtectedUploadRelease::key(&row.channel_id, &row.uploader_user_id, day);
+        let counter_id = PoolKey::of_blob(&row).counter_id();
+        let key = ProtectedUploadRelease::key(&counter_id, &row.uploader_user_id, day);
         let counter = counters
             .entry(key.clone())
             .or_insert_with(|| ProtectedUploadRelease {
                 id: key,
-                channel_id: row.channel_id.clone(),
+                channel_id: counter_id,
                 user_id: row.uploader_user_id.clone(),
                 day,
                 bytes: 0,
@@ -823,19 +1021,9 @@ impl AbstractProtectedChannelBlobs for ReferenceDb {
         channel_id: &str,
         day: i32,
     ) -> Result<u64> {
-        let expires_at = release_expires_at(day)?;
-        let mut blobs = self.protected_channel_blobs.lock().await;
-        let mut storage = self.protected_channel_storage.lock().await;
-        let mut counters = self.protected_upload_releases.lock().await;
-        Ok(release_chunked_locked(
-            &mut blobs,
-            &mut storage,
-            &mut counters,
-            |blob| blob.channel_id == channel_id,
-            &ProtectedBlobDeletedReason::Aborted,
-            day,
-            expires_at,
-        ))
+        let pool = PoolKey::Channel(channel_id.to_string());
+        self.release_chunked_protected_reservations_for_pool(&pool, day)
+            .await
     }
 
     async fn fetch_idle_chunked_reservations(
@@ -904,5 +1092,251 @@ impl AbstractProtectedChannelBlobs for ReferenceDb {
         Ok(counters
             .get(&ProtectedUploadRelease::key(channel_id, user_id, day))
             .map_or(0, |counter| counter.self_aborts))
+    }
+
+    async fn fetch_protected_pool_storage(
+        &self,
+        pool: &PoolKey,
+    ) -> Result<ProtectedChannelStorage> {
+        match pool {
+            PoolKey::Channel(channel_id) => self.fetch_protected_storage(channel_id).await,
+            PoolKey::Server(server_id) => {
+                let servers = self.protected_server_storage.lock().await;
+                Ok(server_counters(&servers, server_id))
+            }
+        }
+    }
+
+    async fn fetch_protected_pool_uploader_bytes(
+        &self,
+        pool: &PoolKey,
+        user_id: &str,
+    ) -> Result<i64> {
+        let blobs = self.protected_channel_blobs.lock().await;
+        Ok(live_bytes_of(&blobs, pool, user_id))
+    }
+
+    async fn fetch_protected_pool_storage_by_uploader(
+        &self,
+        pool: &PoolKey,
+        limit: i64,
+    ) -> Result<(Vec<(String, i64)>, u64)> {
+        if limit <= 0 {
+            return Ok((Vec::new(), 0));
+        }
+        let blobs = self.protected_channel_blobs.lock().await;
+        Ok(uploader_sums(&blobs, pool, limit))
+    }
+
+    async fn recount_protected_pool(&self, pool: &PoolKey) -> Result<ProtectedRecount> {
+        let server_id = match pool {
+            PoolKey::Channel(channel_id) => {
+                return self.recount_protected_storage(channel_id).await
+            }
+            PoolKey::Server(server_id) => server_id,
+        };
+
+        let servers = self.servers.lock().await;
+        let mut blobs = self.protected_channel_blobs.lock().await;
+        let mut storage = self.protected_server_storage.lock().await;
+        let Some(server) = servers.get(server_id) else {
+            return Ok(match storage.remove(server_id) {
+                Some(_) => ProtectedRecount::Healed,
+                None => ProtectedRecount::Unchanged,
+            });
+        };
+        if !server.protected_mode {
+            return Err(create_error!(InvalidOperation));
+        }
+
+        let totals = live_totals(blobs.values().filter(|row| is_in_pool(row, pool)));
+        let stamped = stamp_server_rows(&mut blobs, server_id);
+        let before = storage.get(server_id).map(|row| (row.used, row.reserved));
+        if before.unwrap_or_default() == (totals.used, totals.reserved) {
+            return Ok(if stamped > 0 {
+                ProtectedRecount::Healed
+            } else {
+                ProtectedRecount::Unchanged
+            });
+        }
+        let counters = server_counters(&storage, server_id);
+        storage.insert(
+            server_id.clone(),
+            ProtectedServerStorage {
+                id: server_id.clone(),
+                used: totals.used,
+                reserved: totals.reserved,
+                extra_bytes: counters.extra_bytes,
+                version: counters.version + 1,
+            },
+        );
+        log_recount_healed(&pool.counter_id(), before, totals);
+        Ok(ProtectedRecount::Healed)
+    }
+
+    async fn add_protected_pool_egress(
+        &self,
+        pool: &PoolKey,
+        day: i32,
+        bytes: i64,
+        budget: i64,
+        expires_at: Timestamp,
+    ) -> Result<bool> {
+        let server_id = match pool {
+            PoolKey::Channel(channel_id) => {
+                return self
+                    .add_protected_channel_egress(channel_id, day, bytes, budget, expires_at)
+                    .await
+            }
+            PoolKey::Server(server_id) => server_id,
+        };
+        check_egress(day, bytes)?;
+        let id = ProtectedChannelEgress::key(server_id, day);
+        let mut egress = self.protected_server_egress.lock().await;
+        Ok(add_server_egress_locked(
+            &mut egress,
+            id,
+            server_id,
+            day,
+            bytes,
+            budget,
+            expires_at,
+        ))
+    }
+
+    async fn add_protected_pool_egress_for_user(
+        &self,
+        pool: &PoolKey,
+        user_id: &str,
+        day: i32,
+        bytes: i64,
+        user_budget: i64,
+        pool_budget: i64,
+        expires_at: Timestamp,
+    ) -> Result<bool> {
+        let server_id = match pool {
+            PoolKey::Channel(channel_id) => {
+                return self
+                    .add_protected_channel_egress_for_user(
+                        channel_id,
+                        user_id,
+                        day,
+                        bytes,
+                        user_budget,
+                        pool_budget,
+                        expires_at,
+                    )
+                    .await
+            }
+            PoolKey::Server(server_id) => server_id,
+        };
+        check_egress(day, bytes)?;
+        if !egress_fits(user_budget, bytes) || !egress_fits(pool_budget, bytes) {
+            return Ok(false);
+        }
+
+        // As for a channel: the user's counter first, and a refusal for the
+        // pool keeps the user's charge
+        let mut egress = self.protected_server_egress.lock().await;
+        let charged = add_server_egress_locked(
+            &mut egress,
+            ProtectedChannelEgress::user_key(server_id, user_id, day),
+            server_id,
+            day,
+            bytes,
+            user_budget,
+            expires_at,
+        );
+        if !charged {
+            return Ok(false);
+        }
+        Ok(add_server_egress_locked(
+            &mut egress,
+            ProtectedChannelEgress::key(server_id, day),
+            server_id,
+            day,
+            bytes,
+            pool_budget,
+            expires_at,
+        ))
+    }
+
+    async fn protected_pool_egress_fits_for_user(
+        &self,
+        pool: &PoolKey,
+        user_id: &str,
+        day: i32,
+        bytes: i64,
+        user_budget: i64,
+        pool_budget: i64,
+    ) -> Result<bool> {
+        let server_id = match pool {
+            PoolKey::Channel(channel_id) => {
+                return self
+                    .protected_channel_egress_fits_for_user(
+                        channel_id,
+                        user_id,
+                        day,
+                        bytes,
+                        user_budget,
+                        pool_budget,
+                    )
+                    .await
+            }
+            PoolKey::Server(server_id) => server_id,
+        };
+        check_egress(day, bytes)?;
+        if !egress_fits(user_budget, bytes) || !egress_fits(pool_budget, bytes) {
+            return Ok(false);
+        }
+
+        let egress = self.protected_server_egress.lock().await;
+        let held = |id: String| egress.get(&id).map_or(0, |row| row.bytes);
+        let user = held(ProtectedChannelEgress::user_key(server_id, user_id, day));
+        let total = held(ProtectedChannelEgress::key(server_id, day));
+        Ok(egress_fits_after(user, bytes, user_budget)
+            && egress_fits_after(total, bytes, pool_budget))
+    }
+
+    async fn release_chunked_protected_reservations_for_pool(
+        &self,
+        pool: &PoolKey,
+        day: i32,
+    ) -> Result<u64> {
+        let expires_at = release_expires_at(day)?;
+        let mut blobs = self.protected_channel_blobs.lock().await;
+        let mut storage = self.protected_channel_storage.lock().await;
+        let mut servers = self.protected_server_storage.lock().await;
+        let mut counters = self.protected_upload_releases.lock().await;
+        Ok(release_chunked_locked(
+            &mut blobs,
+            &mut storage,
+            &mut servers,
+            &mut counters,
+            |blob| is_in_pool(blob, pool),
+            &ProtectedBlobDeletedReason::Aborted,
+            day,
+            expires_at,
+        ))
+    }
+
+    async fn fetch_protected_pool_released_bytes(
+        &self,
+        pool: &PoolKey,
+        user_id: &str,
+        day: i32,
+    ) -> Result<i64> {
+        self.fetch_protected_upload_released_bytes(&pool.counter_id(), user_id, day)
+            .await
+    }
+
+    async fn fetch_protected_pool_self_aborts(
+        &self,
+        pool: &PoolKey,
+        user_id: &str,
+        day: i32,
+    ) -> Result<i64> {
+        self.fetch_protected_upload_self_aborts(&pool.counter_id(), user_id, day)
+            .await
     }
 }

@@ -7,7 +7,7 @@ use revolt_permissions::{
 
 use crate::{Channel, Database, Member, Server, User};
 
-use super::noemail_guard::is_welcome_server;
+use super::{noemail_guard::is_welcome_server, protected_access::staff_shortcut};
 
 /// Permissions calculator
 #[derive(Clone)]
@@ -36,9 +36,46 @@ pub struct DatabasePermissionQuery<'a> {
 impl PermissionQuery for DatabasePermissionQuery<'_> {
     // * For calculating user permission
 
-    /// Is our perspective user privileged?
+    /// Is our perspective user privileged here?
+    ///
+    /// A staff account is, except in a Protected server ([`staff_shortcut`]).
+    /// For a server channel that is decided on the channel's own server, which
+    /// this selects first; a server that cannot be read counts as Protected.
+    /// Without a channel it is decided on the selected server, if there is
+    /// one. A direct message, a group and saved notes have no server.
     async fn are_we_privileged(&mut self) -> bool {
-        self.perspective.privileged
+        // Nothing is read for anyone but staff
+        if !self.perspective.privileged {
+            return false;
+        }
+
+        #[allow(deprecated)]
+        let server_id = match self.channel.as_deref() {
+            Some(
+                Channel::TextChannel { server, .. }
+                | Channel::Thread { server, .. }
+                | Channel::Forum { server, .. },
+            ) => server.clone(),
+            Some(
+                Channel::DirectMessage { .. }
+                | Channel::Group { .. }
+                | Channel::SavedMessages { .. },
+            ) => return true,
+            None => {
+                return match self.server.as_deref() {
+                    Some(server) => staff_shortcut(self.perspective, server),
+                    None => true,
+                }
+            }
+        };
+
+        // A server selected before is kept when this one cannot be read, so
+        // the answer is only taken from a server with the channel's own id
+        self.set_server_from_channel().await;
+        match self.server.as_deref() {
+            Some(server) => server.id == server_id && staff_shortcut(self.perspective, server),
+            None => false,
+        }
     }
 
     /// Is our perspective user a bot?
@@ -637,7 +674,8 @@ mod tests {
     use super::{server_closed_to_guests, DatabasePermissionQuery};
     use crate::{
         util::test_fixtures::{load_fixture, FetchFixture},
-        Channel, Database, PartialServer, Relationship, RelationshipStatus, User,
+        Channel, Database, Member, MemberCompositeKey, PartialServer, Relationship,
+        RelationshipStatus, Server, User,
     };
 
     /// 0 owner, 1 member, 2 guest (stored with the guest marker), 3 a user in
@@ -1277,6 +1315,208 @@ mod tests {
             let dm = direct_message(&member, &ids.user(&db, 3).await);
             let mut query = DatabasePermissionQuery::new(&db, &member).channel(&dm);
             assert!(query.is_channel_closed_to_guests().await);
+        });
+    }
+
+    // ---- the staff shortcut and Protected servers --------------------------
+
+    fn as_staff(user: &User) -> User {
+        User {
+            privileged: true,
+            ..user.clone()
+        }
+    }
+
+    /// `channel`, a server channel of any kind, as one of `server`
+    fn in_server(mut channel: Channel, server: &Server) -> Channel {
+        match &mut channel {
+            Channel::TextChannel { server: id, .. }
+            | Channel::Thread { server: id, .. }
+            | Channel::Forum { server: id, .. } => *id = server.id.clone(),
+            _ => panic!("not a server channel"),
+        }
+        channel
+    }
+
+    /// A stored Protected server like the fixture's server A, with the same
+    /// owner, whose members are the users `members`
+    async fn new_protected_server(db: &Database, like: &Server, members: &[&User]) -> Server {
+        let server = Server {
+            id: ulid::Ulid::new().to_string(),
+            channels: vec![],
+            protected_mode: true,
+            ..like.clone()
+        };
+        db.insert_server(&server).await.expect("`Server`");
+        for user in members {
+            db.insert_or_merge_member(&Member {
+                id: MemberCompositeKey {
+                    server: server.id.clone(),
+                    user: user.id.clone(),
+                },
+                ..Default::default()
+            })
+            .await
+            .expect("`Member`");
+        }
+        server
+    }
+
+    /// Whether a staff account counts as privileged, for every kind of
+    /// channel and for none.
+    ///
+    /// A text, forum, thread or post channel is judged on its own server as
+    /// stored: on in an ordinary one, off in a Protected one, off when it
+    /// cannot be read, whatever server was selected before. With no channel
+    /// the selected server decides, and with neither it is on. Groups, direct
+    /// messages and saved notes are always on. An ordinary account is never
+    /// privileged and costs no read. Controls: the answer taken before
+    /// `set_server_from_channel` (the other server is trusted); the id
+    /// comparison dropped (the channel whose server is gone); a missing server
+    /// answered with `true`; the early return for ordinary accounts dropped
+    /// (the server gets selected).
+    #[tokio::test]
+    async fn the_staff_shortcut_follows_the_channels_own_server() {
+        database_test!(|db| async move {
+            let ids = load_fixture(&db, FIXTURE).await;
+            let member = ids.user(&db, 1).await;
+            let staff = as_staff(&member);
+            let ordinary = ids.server(&db, 10).await;
+            let protected = new_protected_server(&db, &ordinary, &[&member]).await;
+
+            for (server, other, privileged) in [
+                (&ordinary, &protected, true),
+                (&protected, &ordinary, false),
+            ] {
+                for (kind, id) in [("text", 11), ("forum", 14), ("thread", 15), ("post", 16)] {
+                    let channel = in_server(ids.channel(&db, id).await, server);
+                    let what = format!("{kind}, Protected: {}", server.protected_mode);
+
+                    let mut query = DatabasePermissionQuery::new(&db, &staff).channel(&channel);
+                    assert_eq!(query.are_we_privileged().await, privileged, "{what}");
+
+                    for selected in [server, other] {
+                        let mut query = DatabasePermissionQuery::new(&db, &staff)
+                            .server(selected)
+                            .channel(&channel);
+                        assert_eq!(
+                            query.are_we_privileged().await,
+                            privileged,
+                            "{what}, with server {} selected",
+                            selected.id
+                        );
+                    }
+
+                    let mut query = DatabasePermissionQuery::new(&db, &member).channel(&channel);
+                    assert!(!query.are_we_privileged().await, "{what}, not staff");
+                    assert!(
+                        query.server_ref().is_none(),
+                        "{what}: the answer for an ordinary account reads nothing"
+                    );
+                }
+
+                let mut query = DatabasePermissionQuery::new(&db, &staff).server(server);
+                assert_eq!(
+                    query.are_we_privileged().await,
+                    privileged,
+                    "no channel, Protected: {}",
+                    server.protected_mode
+                );
+                let mut query = DatabasePermissionQuery::new(&db, &member).server(server);
+                assert!(!query.are_we_privileged().await);
+            }
+
+            // A server that cannot be read
+            let gone = ids.channel(&db, 17).await;
+            let mut query = DatabasePermissionQuery::new(&db, &staff).channel(&gone);
+            assert!(!query.are_we_privileged().await, "no server behind it");
+            let mut query = DatabasePermissionQuery::new(&db, &staff)
+                .server(&ordinary)
+                .channel(&gone);
+            assert!(
+                !query.are_we_privileged().await,
+                "the server selected before is not the channel's"
+            );
+
+            // No server at all
+            let mut query = DatabasePermissionQuery::new(&db, &staff);
+            assert!(query.are_we_privileged().await);
+            for (kind, channel) in [
+                ("group", ids.channel(&db, 30).await),
+                ("saved notes", ids.channel(&db, 32).await),
+                (
+                    "direct message",
+                    direct_message(&member, &ids.user(&db, 3).await),
+                ),
+            ] {
+                for (user, privileged) in [(&staff, true), (&member, false)] {
+                    let mut query = DatabasePermissionQuery::new(&db, user).channel(&channel);
+                    assert_eq!(query.are_we_privileged().await, privileged, "{kind}");
+
+                    let mut query = DatabasePermissionQuery::new(&db, user)
+                        .server(&protected)
+                        .channel(&channel);
+                    assert_eq!(
+                        query.are_we_privileged().await,
+                        privileged,
+                        "{kind}, with a Protected server selected"
+                    );
+                }
+            }
+        });
+    }
+
+    /// What the whole calculation then gives a staff account. In a Protected
+    /// server: nothing without a membership, exactly a member's permissions
+    /// with one, everything as the owner. In an ordinary server everything,
+    /// member or not. Toward another user nothing changes. Control:
+    /// `are_we_privileged` answering `privileged` alone.
+    #[tokio::test]
+    async fn staff_hold_only_their_membership_in_a_protected_server() {
+        database_test!(|db| async move {
+            let ids = load_fixture(&db, FIXTURE).await;
+            let owner = ids.user(&db, 0).await;
+            let member = ids.user(&db, 1).await;
+            let stranger = ids.user(&db, 3).await;
+            let ordinary = ids.server(&db, 10).await;
+            let protected = new_protected_server(&db, &ordinary, &[&owner, &member]).await;
+            let everything = ChannelPermission::GrantAllSafe as u64;
+
+            for server in [&ordinary, &protected] {
+                let channel = in_server(ids.channel(&db, 11).await, server);
+                let members_value = channel_value(&db, &member, &channel).await;
+                assert!(can(members_value, ChannelPermission::ViewChannel));
+                assert!(!can(members_value, ChannelPermission::ManageRole));
+                assert_eq!(channel_value(&db, &stranger, &channel).await, 0);
+
+                let shortcut = !server.protected_mode;
+                for (user, value) in [
+                    (&owner, everything),
+                    (&member, if shortcut { everything } else { members_value }),
+                    (&stranger, if shortcut { everything } else { 0 }),
+                ] {
+                    let staff = as_staff(user);
+                    let what = format!("{}, Protected: {}", user.username, server.protected_mode);
+                    assert_eq!(channel_value(&db, &staff, &channel).await, value, "{what}");
+
+                    let mut query = DatabasePermissionQuery::new(&db, &staff).server(server);
+                    let server_wide = calculate_server_permissions(&mut query).await.into_raw();
+                    let expected = if value == members_value {
+                        let mut query = DatabasePermissionQuery::new(&db, &member).server(server);
+                        calculate_server_permissions(&mut query).await.into_raw()
+                    } else {
+                        value
+                    };
+                    assert_eq!(server_wide, expected, "{what}, in the server");
+                }
+            }
+
+            let staff = as_staff(&member);
+            let mut query = DatabasePermissionQuery::new(&db, &staff).user(&stranger);
+            assert_eq!(
+                calculate_user_permissions(&mut query).await.into_raw(),
+                u64::MAX
+            );
         });
     }
 }

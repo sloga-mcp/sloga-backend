@@ -39,6 +39,7 @@ mod upload_hash_blocks;
 mod server_bans;
 mod server_boosts;
 mod server_legal_holds;
+mod server_protection;
 mod history_wipe_leases;
 mod protected_channels;
 mod protected_blobs;
@@ -105,6 +106,7 @@ pub use upload_hash_blocks::*;
 pub use server_bans::*;
 pub use server_boosts::*;
 pub use server_legal_holds::*;
+pub use server_protection::*;
 pub use history_wipe_leases::*;
 pub use protected_channels::*;
 pub use protected_blobs::*;
@@ -176,6 +178,7 @@ pub trait AbstractDatabase:
     + server_bans::AbstractServerBans
     + server_boosts::AbstractServerBoosts
     + server_legal_holds::AbstractServerLegalHolds
+    + server_protection::AbstractServerProtection
     + history_wipe_leases::AbstractHistoryWipeLeases
     + protected_channels::AbstractProtectedChannels
     + protected_blobs::AbstractProtectedChannelBlobs

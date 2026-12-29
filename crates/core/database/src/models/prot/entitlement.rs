@@ -48,6 +48,7 @@ mod tests {
             state,
             granted_by: "01OWNER".to_string(),
             created_at: Timestamp::UNIX_EPOCH,
+            server_scope: false,
         }
     }
 

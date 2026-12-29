@@ -20,8 +20,8 @@ use revolt_database::{
     iso8601_timestamp::{Duration, Timestamp},
     protected_slot_allowance,
     util::{permissions::DatabasePermissionQuery, protected_access::seat_holder_lacks_access},
-    Channel, ChannelEntitlement, Database, MlsGroup, MlsGroupKind, ProtectedBlobDeletedReason,
-    ProtectedBlobState, ProtectedChannelBlob, Session, User,
+    Channel, ChannelEntitlement, Database, MlsGroup, MlsGroupKind, PoolKey,
+    ProtectedBlobDeletedReason, ProtectedBlobState, ProtectedChannelBlob, Session, User,
 };
 use revolt_files::{
     canonical_e2ee_path, delete_from_s3, fetch_range_from_s3, fetch_stream_from_s3,
@@ -228,6 +228,10 @@ pub(crate) struct LiveAccess {
     pub(crate) channel: Channel,
     /// Its server
     pub(crate) server_id: String,
+    /// Whose storage, daily downloads and daily releases count here: the
+    /// channel's, or its whole Protected server's. Worked out from the
+    /// server as read at step 3, without another read for it
+    pub(crate) pool: PoolKey,
     /// Its open Text group, with the caller's device in it
     pub(crate) group: MlsGroup,
 }
@@ -274,6 +278,7 @@ pub(crate) async fn live_access(
         .ok_or_else(not_found)?;
 
     Ok(LiveAccess {
+        pool: PoolKey::of_channel(&server, channel.id()),
         channel,
         server_id,
         group,
@@ -506,7 +511,7 @@ async fn upload(
     // 7
     let size = declared_blob_len(declared_len)?;
 
-    // 8. The allowance (the driver adds the channel's extra storage itself)
+    // 8. The allowance (the driver adds the pool's extra storage itself)
     // and the row to reserve
     let allowance =
         protected_slot_allowance(settings.storage_per_slot_bytes, entitlement.slot_cap)?;
@@ -529,6 +534,7 @@ async fn upload(
         reserved_until: None,
         created_at: now,
         updated_at: now,
+        pool: access.pool.blob_pool(),
     };
 
     // The reservation and the upload run in their own task: a client that
@@ -681,7 +687,7 @@ pub(crate) enum BlobRange {
 }
 
 /// Parse a single `bytes=` range. Stricter than the plain download route:
-/// the served bytes are charged to the channel, so a header that does not
+/// the served bytes are charged to the daily budget, so a header that does not
 /// parse is refused and never falls back to the whole blob.
 pub(crate) fn parse_blob_range(header: Option<&str>, size: u64) -> BlobRange {
     let Some(header) = header else {
@@ -792,16 +798,16 @@ pub(crate) fn egress_verdict(charged: Result<bool>, retry_after: u64) -> Result<
     }
 }
 
-/// A member's share of the channel's daily egress budget: `share_pct`
-/// percent of it, rounded down. No minimum is applied: a budget of a few
-/// bytes rounds to a share of 0, and such a channel serves no file. A
-/// budget or a percentage the config refuses at load is a server bug.
-pub(crate) fn user_egress_budget(channel_budget: i64, share_pct: u8) -> Result<i64> {
-    if channel_budget <= 0 || !(1..=100).contains(&share_pct) {
+/// A member's share of a pool's daily egress budget: `share_pct` percent of
+/// it, rounded down. No minimum is applied: a budget of a few bytes rounds
+/// to a share of 0, and such a pool serves no file. A budget or a percentage
+/// the config refuses at load is a server bug.
+pub(crate) fn user_egress_budget(pool_budget: i64, share_pct: u8) -> Result<i64> {
+    if pool_budget <= 0 || !(1..=100).contains(&share_pct) {
         return Err(create_error!(InternalError));
     }
 
-    i64::try_from(i128::from(channel_budget) * i128::from(share_pct) / 100)
+    i64::try_from(i128::from(pool_budget) * i128::from(share_pct) / 100)
         .map_err(|_| create_error!(InternalError))
 }
 
@@ -837,12 +843,13 @@ pub(crate) fn egress_terms(
 }
 
 /// Fetch step 7b, first half: whether `bytes` still fit under the caller's
-/// share and under the channel's budget. Asked before the store, so a
-/// caller over either costs no store call. It counts nothing and its answer
-/// can be old; `charge_channel_egress` decides. The refusal is the charge's.
-pub(crate) async fn check_channel_egress(
+/// share and under the budget of `pool` (`LiveAccess::pool`). Asked before
+/// the store, so a caller over either costs no store call. It counts nothing
+/// and its answer can be old; `charge_pool_egress` decides. The refusal is
+/// the charge's.
+pub(crate) async fn check_pool_egress(
     db: &Database,
-    channel_id: &str,
+    pool: &PoolKey,
     user_id: &str,
     bytes: u64,
     now_secs: i64,
@@ -852,8 +859,8 @@ pub(crate) async fn check_channel_egress(
     let terms = egress_terms(bytes, now_secs, budget, user_share_pct)?;
 
     egress_verdict(
-        db.protected_channel_egress_fits_for_user(
-            channel_id,
+        db.protected_pool_egress_fits_for_user(
+            pool,
             user_id,
             terms.window.day,
             terms.bytes,
@@ -865,12 +872,12 @@ pub(crate) async fn check_channel_egress(
     )
 }
 
-/// Fetch step 7b: count `bytes` against the caller's share of the channel's
+/// Fetch step 7b: count `bytes` against the caller's share of the pool's
 /// daily budget, then against the budget itself. Both refusals are the
-/// same 429, and a refused caller leaves the channel's counter as it was.
-pub(crate) async fn charge_channel_egress(
+/// same 429, and a refused caller leaves the pool's counter as it was.
+pub(crate) async fn charge_pool_egress(
     db: &Database,
-    channel_id: &str,
+    pool: &PoolKey,
     user_id: &str,
     bytes: u64,
     now_secs: i64,
@@ -880,8 +887,8 @@ pub(crate) async fn charge_channel_egress(
     let terms = egress_terms(bytes, now_secs, budget, user_share_pct)?;
 
     egress_verdict(
-        db.add_protected_channel_egress_for_user(
-            channel_id,
+        db.add_protected_pool_egress_for_user(
+            pool,
             user_id,
             terms.window.day,
             terms.bytes,
@@ -906,15 +913,17 @@ pub(crate) fn blob_response() -> axum::http::response::Builder {
 
 /// Fetch steps 7b and 8 up to the store's answer for the object, shared by
 /// the fetch and the download link: whether `length` bytes still fit the
-/// caller's share and the channel's budget, then (`FleetStep::Check`, a
+/// caller's share and the pool's budget, then (`FleetStep::Check`, a
 /// chunked blob only) whether the day's fleet total is under its cap, then
 /// the object's HeadObject. A row without its object is the access 404 and
 /// a store that fails is a 500. Reads only: nothing is counted, and with
 /// `FleetStep::Skip` the fleet counter is neither read nor written. A
 /// one-shot blob is never held to the fleet cap.
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn precheck_channel_range(
     db: &Database,
     blob: &ProtectedChannelBlob,
+    pool: &PoolKey,
     user_id: &str,
     length: u64,
     now_secs: i64,
@@ -923,9 +932,9 @@ pub(crate) async fn precheck_channel_range(
 ) -> Result<Prechecked> {
     // 7b. The budget is asked before the store: a caller over it is refused
     // here and costs no store call.
-    check_channel_egress(
+    check_pool_egress(
         db,
-        &blob.channel_id,
+        pool,
         user_id,
         length,
         now_secs,
@@ -934,7 +943,7 @@ pub(crate) async fn precheck_channel_range(
     )
     .await?;
 
-    // OD-R5-13, after the channel's own check: a chunked blob is refused
+    // OD-R5-13, after the pool's own check: a chunked blob is refused
     // once the day's fleet total is at its cap. Read only; a counter fault
     // serves nothing.
     let limits = limits_for("").await;
@@ -972,9 +981,11 @@ fn clock_after_head(request_now_secs: i64) -> i64 {
 /// stream them. A `HEAD` and a 416 serve nothing, are neither checked nor
 /// charged and never reach the store. The fleet total (OD-R5-13) refuses
 /// chunked blobs only and is never charged by a refused fetch.
+#[allow(clippy::too_many_arguments)]
 async fn serve_blob(
     db: &Database,
     blob: &ProtectedChannelBlob,
+    pool: &PoolKey,
     user_id: &str,
     head: bool,
     range: Option<&str>,
@@ -1014,7 +1025,7 @@ async fn serve_blob(
     // asked. Nothing is counted yet.
     let fleet = FleetStep::Check;
     let checked =
-        precheck_channel_range(db, blob, user_id, length, now_secs, settings, fleet).await?;
+        precheck_channel_range(db, blob, pool, user_id, length, now_secs, settings, fleet).await?;
     // The store's clock is noted for the link routes. A fetch is never
     // refused on it.
     let head_at = clock_after_head(now_secs);
@@ -1034,9 +1045,9 @@ async fn serve_blob(
 
     // 7b. Charged before the first byte and never refunded. The one atomic
     // add decides: a fetch that passed the check above can still lose here.
-    charge_channel_egress(
+    charge_pool_egress(
         db,
-        &blob.channel_id,
+        pool,
         user_id,
         length,
         now_secs,
@@ -1065,8 +1076,10 @@ async fn serve_blob(
 
 /// Fetch steps 1 to 7, shared by the fetch and the download link: the
 /// flags, the calling device's live access, the entitlement and the row
-/// under the path's channel. Nothing here reaches the store, a counter or
-/// the link signer.
+/// under the path's channel. With the row comes the pool its download counts
+/// against, from the server and not from the row: one stored before pools
+/// existed names none. Nothing here reaches the store, a counter or the link
+/// signer.
 pub(crate) async fn admit_channel_blob(
     db: &Database,
     user: &User,
@@ -1074,7 +1087,7 @@ pub(crate) async fn admit_channel_blob(
     channel_id: &str,
     blob_id: &str,
     settings: &Settings,
-) -> Result<ProtectedChannelBlob> {
+) -> Result<(ProtectedChannelBlob, PoolKey)> {
     // 1, 1b
     flag_gate(settings.e2ee_enabled, settings.attachments)?;
 
@@ -1086,7 +1099,8 @@ pub(crate) async fn admit_channel_blob(
     entitlement_allows_files(entitlement.as_ref())?;
 
     // 7
-    visible_blob(db, access.channel.id(), blob_id, &user.id, &device_id).await
+    let blob = visible_blob(db, access.channel.id(), blob_id, &user.id, &device_id).await?;
+    Ok((blob, access.pool))
 }
 
 /// The fetch route behind its extractors
@@ -1103,11 +1117,11 @@ async fn fetch(
     settings: &Settings,
 ) -> Result<Response> {
     // 1 to 7
-    let blob = admit_channel_blob(db, user, session, channel_id, blob_id, settings).await?;
+    let (blob, pool) = admit_channel_blob(db, user, session, channel_id, blob_id, settings).await?;
 
     // 7b, 8
     let now_secs = now.duration_since(Timestamp::UNIX_EPOCH).whole_seconds();
-    serve_blob(db, &blob, &user.id, head, range, now_secs, settings).await
+    serve_blob(db, &blob, &pool, &user.id, head, range, now_secs, settings).await
 }
 
 /// What a download link answers while links are off for the caller. The
@@ -1171,7 +1185,7 @@ async fn link(
 
     // 1 to 7, as the fetch. Only a chunked blob has links; a one-shot blob
     // is a miss like any other.
-    let blob = admit_channel_blob(db, user, session, channel_id, blob_id, settings).await?;
+    let (blob, pool) = admit_channel_blob(db, user, session, channel_id, blob_id, settings).await?;
     if !blob.chunked {
         return Err(not_found());
     }
@@ -1200,8 +1214,10 @@ async fn link(
     // 7b and the first half of 8, as the fetch, without the fleet: the
     // bytes of a link are not streamed by this process.
     let fleet = FleetStep::Skip;
-    let checked =
-        precheck_channel_range(db, &blob, &user.id, length, now_secs, settings, fleet).await?;
+    let checked = precheck_channel_range(
+        db, &blob, &pool, &user.id, length, now_secs, settings, fleet,
+    )
+    .await?;
 
     // The link is signed on the store's clock. A clock more than 30 s from
     // this one, or an answer without a `Date`, is a 500 before any charge.
@@ -1213,9 +1229,9 @@ async fn link(
 
     // 7b. Charged by the length of the signed range, before the link exists,
     // and never refunded. The one atomic add decides.
-    let charge = charge_channel_egress(
+    let charge = charge_pool_egress(
         db,
-        &blob.channel_id,
+        &pool,
         &user.id,
         length,
         now_secs,
@@ -1266,8 +1282,8 @@ fn link_response(answer: ProtectedBlobLinkResponse) -> Response {
 ///
 /// Serves the ciphertext exactly as uploaded, whole or as one byte range.
 /// The caller must hold a seat in the channel and call from a device in its
-/// text group. Served bytes count against the channel's daily budget and
-/// against the caller's share of it.
+/// text group. Served bytes count against the daily budget of the channel,
+/// or of its whole Protected server, and against the caller's share of it.
 #[utoipa::path(
     get,
     path = "/protected/{channel_id}/blobs/{blob_id}",
@@ -1316,8 +1332,9 @@ pub async fn fetch_protected_blob(
 /// fetched from the object store with `Range: bytes={start}-{end}`. The
 /// range is at most 32 MiB and at least 1 MiB, or runs to the end of the
 /// file. The caller must hold a seat in the channel and call from a device
-/// in its text group. The range counts against the channel's daily budget
-/// and against the caller's share of it when the link is made.
+/// in its text group. The range counts against the daily budget of the
+/// channel, or of its whole Protected server, and against the caller's share
+/// of it when the link is made.
 ///
 /// `FeatureDisabled` means links are off for the caller: use the fetch
 /// route. `InvalidOperation` is a range no link is signed for, or a file no
@@ -1372,7 +1389,7 @@ pub(crate) mod tests {
     use revolt_database::{release_day, DatabaseInfo, E2eeDayScope};
     use revolt_database::{
         mongodb::bson::{doc, Document},
-        BotInformation, ChannelEntitlementSource, ChannelEntitlementState, ChannelSeat,
+        BlobPool, BotInformation, ChannelEntitlementSource, ChannelEntitlementState, ChannelSeat,
         E2EEIdentity, E2EESignedKey, EncryptedPayload, Member, MemberCompositeKey, Message,
         ProtectedChannelEgress, Server,
     };
@@ -1667,6 +1684,7 @@ pub(crate) mod tests {
             announcement: None,
             protected,
             protected_history: None,
+            no_text: false,
         }
     }
 
@@ -1690,6 +1708,7 @@ pub(crate) mod tests {
             state,
             granted_by: "admin".to_string(),
             created_at: Timestamp::now_utc(),
+            server_scope: false,
         }
     }
 
@@ -1925,6 +1944,98 @@ pub(crate) mod tests {
                 mongo.insert_one("mls_groups", text_group).await.unwrap();
             }
         }
+    }
+
+    /// Make `SERVER` a Protected server whose stored channels follow its
+    /// grant, on either driver. Written over the rows of `seed`: a stored
+    /// Protected server takes no such channel through the driver.
+    pub(crate) async fn protect_seeded_server(db: &Database) {
+        match db {
+            Database::Reference(reference) => {
+                reference
+                    .servers
+                    .lock()
+                    .await
+                    .get_mut(SERVER)
+                    .unwrap()
+                    .protected_mode = true;
+                for row in reference.channel_entitlements.lock().await.values_mut() {
+                    row.server_scope = true;
+                }
+            }
+            Database::MongoDb(mongo) => {
+                let written = mongo
+                    .col::<Document>("servers")
+                    .update_one(
+                        doc! { "_id": SERVER },
+                        doc! { "$set": { "protected_mode": true } },
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(written.matched_count, 1);
+                mongo
+                    .col::<Document>("channel_entitlements")
+                    .update_many(doc! {}, doc! { "$set": { "server_scope": true } })
+                    .await
+                    .unwrap();
+            }
+        }
+        assert!(db.fetch_server(SERVER).await.unwrap().protected_mode);
+    }
+
+    pub(crate) fn server_pool() -> PoolKey {
+        PoolKey::Server(SERVER.to_string())
+    }
+
+    /// `(used, reserved)` of the pool of `SERVER`
+    pub(crate) async fn pool_storage(db: &Database) -> (i64, i64) {
+        let storage = db
+            .fetch_protected_pool_storage(&server_pool())
+            .await
+            .unwrap();
+        (storage.used, storage.reserved)
+    }
+
+    /// Bytes counted against the pool of `SERVER` over all days, on either
+    /// driver. The members' own counters are left out.
+    async fn pool_egress(db: &Database) -> i64 {
+        match db {
+            Database::Reference(reference) => {
+                let prefix = format!("{SERVER}:");
+                reference
+                    .protected_server_egress
+                    .lock()
+                    .await
+                    .iter()
+                    .filter(|(id, _)| id.starts_with(&prefix))
+                    .map(|(_, row)| row.bytes)
+                    .sum()
+            }
+            Database::MongoDb(mongo) => mongo
+                .find::<Document>(
+                    "protected_server_egress",
+                    doc! { "server_id": SERVER, "user_id": { "$exists": false } },
+                )
+                .await
+                .unwrap()
+                .iter()
+                .map(|row| row.get_i64("bytes").unwrap())
+                .sum(),
+        }
+    }
+
+    /// `charge_pool_egress` for a channel with its own limits
+    async fn charge_channel_egress(
+        db: &Database,
+        channel_id: &str,
+        user_id: &str,
+        bytes: u64,
+        now_secs: i64,
+        budget: i64,
+        user_share_pct: u8,
+    ) -> Result<()> {
+        let pool = PoolKey::Channel(channel_id.to_string());
+        charge_pool_egress(db, &pool, user_id, bytes, now_secs, budget, user_share_pct).await
     }
 
     /// Bytes counted against `CHANNEL` over all days, on either driver. The
@@ -2238,6 +2349,7 @@ pub(crate) mod tests {
             reserved_until: None,
             created_at: Timestamp::now_utc(),
             updated_at: Timestamp::now_utc(),
+            pool: None,
         }
     }
 
@@ -6568,5 +6680,395 @@ pub(crate) mod tests {
         assert_eq!(body_of(response).await, data.to_vec());
 
         let _ = delete_from_s3(&row.bucket_id, &row.path).await;
+    }
+
+    // -----------------------------------------------------------------
+    // One pool for a whole Protected server, on the driver `TEST_DB` names
+    // -----------------------------------------------------------------
+
+    /// An upload of `bytes` through the route, declared at its own length
+    async fn upload_to(
+        db: &Database,
+        user_id: &str,
+        session_id: &str,
+        channel_id: &str,
+        bytes: &[u8],
+        settings: &Settings,
+    ) -> Result<String> {
+        upload(
+            db,
+            &user(user_id),
+            &session(session_id, user_id),
+            channel_id,
+            Some(&bytes.len().to_string()),
+            multipart(BLOB_FIELD_NAME, bytes).await,
+            settings,
+        )
+        .await
+    }
+
+    /// A fetch of a whole blob, or of one range, at `NOW_SECS`
+    async fn fetch_from(
+        db: &Database,
+        user_id: &str,
+        session_id: &str,
+        channel_id: &str,
+        blob_id: &str,
+        range: Option<&str>,
+        settings: &Settings,
+    ) -> Result<Response> {
+        fetch(
+            db,
+            &user(user_id),
+            &session(session_id, user_id),
+            channel_id,
+            blob_id,
+            false,
+            range,
+            at(NOW_SECS),
+            settings,
+        )
+        .await
+    }
+
+    /// Room for 10 000 bytes, 8 000 of them one uploader's
+    fn settings_shared() -> Settings {
+        Settings {
+            storage_max_share_pct: 80,
+            ..settings()
+        }
+    }
+
+    /// One-shot uploads into two channels of a Protected server fill one
+    /// pool: neither the whole nor one uploader's share is counted anew in
+    /// the second channel, a failed upload gives its bytes back to it, and
+    /// the refusal for a full pool holds the uploader's own numbers only.
+    ///
+    /// Control: `pool: None` on the row `upload` reserves: the pool stays
+    /// empty, and the second channel has room of its own.
+    #[tokio::test]
+    async fn uploads_into_two_channels_fill_one_server_pool() {
+        with_seeded_db(|db| async move {
+            seed_other_channel(&db).await;
+            protect_seeded_server(&db).await;
+            let shared = settings_shared();
+            let mut stored = Vec::new();
+
+            let first = upload_to(&db, MEMBER, SESSION, CHANNEL, &[1; 6_000], &shared)
+                .await
+                .unwrap();
+            stored.push((CHANNEL, first));
+            assert_eq!(pool_storage(&db).await, (6_000, 0));
+
+            // The pool is full for this one. The refusal says what the
+            // uploader has here (nothing) and may have, not the 6 000 that
+            // others stored in a channel they may not see
+            let full = upload_to(
+                &db,
+                SECOND,
+                SECOND_SESSION,
+                OTHER_CHANNEL,
+                &[2; 5_000],
+                &shared,
+            )
+            .await;
+            match kind(full) {
+                ErrorType::ProtectedStorageFull { used, allowance } => {
+                    assert_eq!((used, allowance), (0, 8_000))
+                }
+                other => panic!("{other:?}"),
+            }
+
+            // It has room for these, the uploader's share has not
+            let share = upload_to(&db, MEMBER, SESSION, OTHER_CHANNEL, &[1; 3_000], &shared).await;
+            match kind(share) {
+                ErrorType::ProtectedStorageShareFull { used, max_share } => {
+                    assert_eq!((used, max_share), (6_000, 8_000))
+                }
+                other => panic!("{other:?}"),
+            }
+            assert_eq!(pool_storage(&db).await, (6_000, 0));
+
+            // A body shorter than declared
+            let short = upload(
+                &db,
+                &user(SECOND),
+                &session(SECOND_SESSION, SECOND),
+                OTHER_CHANNEL,
+                Some("4000"),
+                multipart(BLOB_FIELD_NAME, &[2; 10]).await,
+                &shared,
+            )
+            .await;
+            assert!(matches!(kind(short), ErrorType::ProtectedBlobInvalid));
+            assert_eq!(pool_storage(&db).await, (6_000, 0));
+
+            // What is left, to the byte
+            let last = upload_to(
+                &db,
+                SECOND,
+                SECOND_SESSION,
+                OTHER_CHANNEL,
+                &[2; 4_000],
+                &shared,
+            )
+            .await
+            .unwrap();
+            stored.push((OTHER_CHANNEL, last));
+            assert_eq!(pool_storage(&db).await, (10_000, 0));
+
+            for (channel_id, id) in &stored {
+                let row = db.fetch_protected_blob(channel_id, id).await.unwrap();
+                assert_eq!(row.pool, Some(BlobPool::Server), "{channel_id}");
+                assert_eq!(row.server_id, SERVER);
+                // Nothing beside it is counted for the channel alone
+                let own = db.fetch_protected_storage(channel_id).await.unwrap();
+                assert_eq!((own.used, own.reserved), (0, 0), "{channel_id}");
+                let _ = delete_from_s3(&row.bucket_id, &row.path).await;
+            }
+        })
+        .await;
+    }
+
+    /// The same uploads in an ordinary server: every protected channel keeps
+    /// its own room, and a refusal names the channel's totals as before.
+    ///
+    /// Control: `PoolKey::Server` whatever the server is: the second upload
+    /// is refused.
+    #[tokio::test]
+    async fn an_ordinary_servers_channels_keep_their_own_room() {
+        with_seeded_db(|db| async move {
+            seed_other_channel(&db).await;
+            let shared = settings_shared();
+
+            let first = upload_to(&db, MEMBER, SESSION, CHANNEL, &[1; 6_000], &shared)
+                .await
+                .unwrap();
+            let second = upload_to(
+                &db,
+                SECOND,
+                SECOND_SESSION,
+                OTHER_CHANNEL,
+                &[2; 5_000],
+                &shared,
+            )
+            .await
+            .unwrap();
+            let full = upload_to(&db, SECOND, SECOND_SESSION, CHANNEL, &[2; 5_000], &shared).await;
+            match kind(full) {
+                ErrorType::ProtectedStorageFull { used, allowance } => {
+                    assert_eq!((used, allowance), (6_000, 10_000))
+                }
+                other => panic!("{other:?}"),
+            }
+
+            for (channel_id, id, size) in [(CHANNEL, first, 6_000), (OTHER_CHANNEL, second, 5_000)]
+            {
+                let row = db.fetch_protected_blob(channel_id, &id).await.unwrap();
+                assert_eq!(row.pool, None, "{channel_id}");
+                let own = db.fetch_protected_storage(channel_id).await.unwrap();
+                assert_eq!((own.used, own.reserved), (size, 0), "{channel_id}");
+                let _ = delete_from_s3(&row.bucket_id, &row.path).await;
+            }
+            assert_eq!(pool_storage(&db).await, (0, 0));
+        })
+        .await;
+    }
+
+    /// Fetches from two channels of a Protected server share one daily
+    /// budget, and one member's share of it, also for files stored before
+    /// the server had a pool.
+    ///
+    /// Controls: the charge keyed by `blob.channel_id`: the third fetch is
+    /// served. The check keyed so: the file without an object answers its
+    /// 404, from the store, instead of the 429. Either keyed by the row's own
+    /// `pool` (`PoolKey::of_blob`): the same, since these rows name none.
+    #[tokio::test]
+    async fn fetches_from_two_channels_share_the_servers_budget() {
+        with_seeded_db(|db| async move {
+            seed_other_channel(&db).await;
+            let data = link_data();
+            let here = fleet_row(&db, true, Some(&data)).await;
+            let there = other_channel_row(&db, &data).await;
+            let missing = fleet_row(&db, true, None).await;
+            assert_eq!((&here.pool, &there.pool), (&None, &None));
+            db.claim_protected_blobs(
+                OTHER_CHANNEL,
+                MEMBER,
+                DEVICE,
+                "01MESSAGE",
+                std::slice::from_ref(&there.id),
+            )
+            .await
+            .unwrap();
+            protect_seeded_server(&db).await;
+
+            // 1 000 a day, a quarter of it for each member
+            let shared = Settings {
+                egress_bytes_per_day: 1_000,
+                egress_user_share_pct: 25,
+                ..settings()
+            };
+            let mine = |channel_id: &'static str, id: String, range: Option<&'static str>| {
+                let (db, shared) = (&db, &shared);
+                async move { fetch_from(db, MEMBER, SESSION, channel_id, &id, range, shared).await }
+            };
+
+            for (channel_id, row) in [(CHANNEL, &here), (OTHER_CHANNEL, &there)] {
+                let response = mine(channel_id, row.id.clone(), None).await.unwrap();
+                assert_eq!(body_of(response).await, data, "{channel_id}");
+            }
+            assert_eq!(pool_egress(&db).await, 200);
+
+            // 50 are left of the member's 250, whichever channel is asked,
+            // and the answer comes before the store's
+            for (channel_id, row) in [
+                (CHANNEL, &here),
+                (OTHER_CHANNEL, &there),
+                (CHANNEL, &missing),
+            ] {
+                assert_eq!(
+                    retry_after_of(mine(channel_id, row.id.clone(), None).await),
+                    TO_MIDNIGHT,
+                    "{channel_id}"
+                );
+            }
+            assert_eq!(pool_egress(&db).await, 200);
+            let response = mine(OTHER_CHANNEL, there.id.clone(), Some("bytes=50-99"))
+                .await
+                .unwrap();
+            assert_eq!(body_of(response).await, data[50..].to_vec());
+            assert_eq!(pool_egress(&db).await, 250);
+
+            // Another member has their own share, until the server's budget
+            // is used up
+            let theirs = || {
+                fetch_from(
+                    &db,
+                    SECOND,
+                    SECOND_SESSION,
+                    OTHER_CHANNEL,
+                    &there.id,
+                    None,
+                    &shared,
+                )
+            };
+            assert_eq!(body_of(theirs().await.unwrap()).await, data);
+            assert_eq!(pool_egress(&db).await, 350);
+            charge_pool_egress(&db, &server_pool(), OWNER, 600, NOW_SECS, 1_000, 100)
+                .await
+                .unwrap();
+            assert_eq!(retry_after_of(theirs().await), TO_MIDNIGHT);
+            assert_eq!(pool_egress(&db).await, 950);
+
+            // Nothing was counted for a channel alone
+            assert_eq!(channel_egress(&db).await, 0);
+
+            for row in [&here, &there] {
+                let _ = delete_from_s3(&row.bucket_id, &row.path).await;
+            }
+        })
+        .await;
+    }
+
+    /// Download links for files in two channels of a Protected server are
+    /// charged to the one budget as well, before they are signed.
+    ///
+    /// Control: the charge in `link` keyed by `blob.channel_id`: the pool
+    /// counts nothing and the third link is signed.
+    #[tokio::test]
+    async fn links_for_two_channels_share_the_servers_budget() {
+        with_seeded_db(|db| async move {
+            seed_other_channel(&db).await;
+            let _block = override_block(direct_block());
+            let _date = override_store_date(Some(NOW_SECS));
+            let data = link_data();
+            let here = fleet_row(&db, true, Some(&data)).await;
+            let there = other_channel_row(&db, &data).await;
+            protect_seeded_server(&db).await;
+            let shared = Settings {
+                egress_bytes_per_day: 1_000,
+                egress_user_share_pct: 25,
+                ..settings()
+            };
+
+            let mut charged = 0;
+            for (channel_id, row) in [(CHANNEL, &here), (OTHER_CHANNEL, &there)] {
+                let answer = link_as(&db, MEMBER, SESSION, channel_id, &row.id, 0, 99, &shared)
+                    .await
+                    .unwrap();
+                assert_eq!(answer.url, expected_url(row, 0, 99, 60, NOW_SECS).await);
+                charged += 100;
+                assert_eq!(pool_egress(&db).await, charged, "{channel_id}");
+            }
+            for (channel_id, row) in [(CHANNEL, &here), (OTHER_CHANNEL, &there)] {
+                let refused =
+                    link_as(&db, MEMBER, SESSION, channel_id, &row.id, 0, 99, &shared).await;
+                assert_eq!(retry_after_of(refused), TO_MIDNIGHT, "{channel_id}");
+            }
+            assert_eq!(pool_egress(&db).await, 200);
+            assert_eq!(direct_bytes(&db, TODAY).await, 200);
+            assert_eq!(channel_egress(&db).await, 0);
+
+            for row in [&here, &there] {
+                let _ = delete_from_s3(&row.bucket_id, &row.path).await;
+            }
+        })
+        .await;
+    }
+
+    /// A server that cannot be read is never taken for an ordinary one: an
+    /// upload and a download refuse, and nothing is reserved or counted. The
+    /// row that does not decode is Mongo's alone; there a debug build stops
+    /// in the read itself, so either way of failing is taken.
+    ///
+    /// Control: `live_access` reading the server with `.ok()` and using the
+    /// channel's own pool without one: the upload reserves.
+    #[tokio::test]
+    async fn an_unreadable_server_refuses_uploads_and_downloads() {
+        with_seeded_db(|db| async move {
+            let row = fleet_row(&db, true, None).await;
+            let held = db.fetch_protected_storage(CHANNEL).await.unwrap();
+
+            if let Database::MongoDb(mongo) = &db {
+                let servers = mongo.col::<Document>("servers");
+                servers
+                    .update_one(doc! { "_id": SERVER }, doc! { "$set": { "channels": 5 } })
+                    .await
+                    .unwrap();
+                let (up, down) = (db.clone(), db.clone());
+                let blob_id = row.id.clone();
+                let uploaded = tokio::spawn(async move {
+                    upload_to(&up, MEMBER, SESSION, CHANNEL, &[1; 100], &settings()).await
+                })
+                .await;
+                assert!(!matches!(uploaded, Ok(Ok(_))), "uploaded");
+                let fetched = tokio::spawn(async move {
+                    member_fetch(&down, &blob_id, false, None, NOW_SECS, &settings()).await
+                })
+                .await;
+                assert!(!matches!(
+                    fetched.map(|answer| answer.map(|_| ())),
+                    Ok(Ok(()))
+                ));
+                servers.delete_one(doc! { "_id": SERVER }).await.unwrap();
+            }
+            if let Database::Reference(reference) = &db {
+                reference.servers.lock().await.remove(SERVER);
+            }
+
+            // Gone altogether: the access 404
+            let plain = settings();
+            let gone = upload_to(&db, MEMBER, SESSION, CHANNEL, &[1; 100], &plain).await;
+            assert_eq!(wire(refused(gone)).await, wire(not_found()).await);
+            let gone = member_fetch(&db, &row.id, false, None, NOW_SECS, &plain).await;
+            assert_eq!(wire(refused(gone)).await, wire(not_found()).await);
+
+            let after = db.fetch_protected_storage(CHANNEL).await.unwrap();
+            assert_eq!((after.used, after.reserved), (held.used, held.reserved));
+            assert_eq!(pool_storage(&db).await, (0, 0));
+            assert_eq!(channel_egress(&db).await + pool_egress(&db).await, 0);
+        })
+        .await;
     }
 }

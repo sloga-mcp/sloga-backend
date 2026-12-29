@@ -9,9 +9,13 @@ use revolt_result::{create_error, Result};
 use rocket::{serde::json::Json, State};
 use validator::Validate;
 
+use super::message_search::no_matches;
+use crate::util::prot_gate::closed_by_staff;
+
 /// # Fetch Messages
 ///
-/// Fetch multiple messages.
+/// Fetch multiple messages. A protected channel of a server that was closed
+/// by staff has none.
 #[openapi(tag = "Messaging")]
 #[get("/<target>/messages?<options..>")]
 pub async fn query(
@@ -50,6 +54,10 @@ pub async fn query(
         nearby,
         include_users,
     } = options;
+
+    if closed_by_staff(db, &channel, &permission_channel).await? {
+        return Ok(Json(no_matches(include_users, channel.server())));
+    }
 
     // A protected channel serves its encrypted rows and, while its history
     // is kept, the plaintext rows at or below its boundary; strays and

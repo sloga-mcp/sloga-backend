@@ -36,6 +36,10 @@ const DM_PAUSED_REASON: &str =
 /// protected after it was scheduled.
 const CHANNEL_PROTECTED_REASON: &str = "the channel is now end-to-end encrypted";
 
+/// Failure reason for a row to a voice channel without a text chat. Delta
+/// refuses to schedule one.
+const NO_TEXT_REASON: &str = "the channel has no text chat";
+
 /// Failure reason for a row that carries the files of a protected channel
 /// (`blob_ids`). Delta refuses to schedule one.
 const BLOB_IDS_REASON: &str = "a scheduled message cannot carry encrypted channel files";
@@ -295,6 +299,17 @@ async fn deliver(
             row.channel
         );
         return Err(CHANNEL_PROTECTED_REASON.to_string());
+    }
+
+    // A voice channel without a text chat takes no message. Delta refuses to
+    // schedule one; placed here for the same reasons as the check above
+    if permission_channel.refuse_no_text().is_err() {
+        log::info!(
+            "Dropped scheduled message {} to {}: the channel has no text chat",
+            row.id,
+            row.channel
+        );
+        return Err(NO_TEXT_REASON.to_string());
     }
 
     // `blob_ids` (S3) belongs to a live encrypted send in a protected
@@ -839,6 +854,7 @@ mod tests {
             announcement: None,
             protected: false,
             protected_history: None,
+            no_text: false,
         };
         db.insert_channel(&parent).await.unwrap();
 
@@ -1039,6 +1055,31 @@ mod tests {
             let settled = claim_and_settle(&db, &row).await;
 
             assert_refused_as_protected(&db, &settled, &attachment).await;
+        });
+    }
+
+    /// A row to a voice channel without a text chat, or to a thread under
+    /// one, is dropped before its attachment is handed over. Control: with the
+    /// check removed the row fails on the send instead, with another reason.
+    #[test]
+    fn scheduled_row_for_a_channel_without_a_text_chat_fails_closed() {
+        rt().block_on(async {
+            for thread in [false, true] {
+                let db = Database::Reference(Default::default());
+                let (author, parent, target) = server_fixture(&db, thread).await;
+                let (row, attachment) = schedule_with_attachment(&db, &author, &target).await;
+                let Database::Reference(reference) = &db else {
+                    unreachable!("made above")
+                };
+                match reference.channels.lock().await.get_mut(parent.id()) {
+                    Some(Channel::TextChannel { no_text, .. }) => *no_text = true,
+                    other => panic!("a text channel expected: {other:?}"),
+                }
+
+                let settled = claim_and_settle(&db, &row).await;
+
+                assert_refused_early(&db, &settled, &attachment, NO_TEXT_REASON).await;
+            }
         });
     }
 

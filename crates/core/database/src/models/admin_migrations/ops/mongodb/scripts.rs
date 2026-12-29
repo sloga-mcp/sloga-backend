@@ -26,7 +26,7 @@ struct MigrationInfo {
     revision: i32,
 }
 
-pub const LATEST_REVISION: i32 = 91; // MUST BE +1 to last migration
+pub const LATEST_REVISION: i32 = 92; // MUST BE +1 to last migration
 
 pub async fn migrate_database(db: &MongoDb) {
     let migrations = db.col::<Document>("migrations");
@@ -3534,6 +3534,40 @@ pub async fn run_migrations(db: &MongoDb, revision: i32) -> i32 {
             .expect("Failed to create Sloga TV indexes.");
     }
 
+    // RENUMBER AT MERGE: 91 is the first free block on this base (Sloga TV =
+    // 90/91). The number lives in this guard, LATEST_REVISION, the
+    // latest-revision pin and the `revision_92_*` tests.
+    if revision <= 91 {
+        info!("Running migration [revision 91 / 27-12-2026]: Create the Protected server collections with their indexes");
+
+        // Collections and indexes only: no existing document changes. An
+        // earlier run may have created a collection, so only NamespaceExists
+        // is tolerated. The indexes come from the helper init.rs also calls.
+        for collection in PROTECTED_SERVER_COLLECTIONS {
+            if let Err(error) = db.db().create_collection(collection).await {
+                // 48 = NamespaceExists.
+                let exists = matches!(
+                    *error.kind,
+                    crate::mongodb::error::ErrorKind::Command(ref command) if command.code == 48
+                );
+                if !exists {
+                    panic!("Failed to create {collection} collection: {error}");
+                }
+            }
+        }
+
+        create_protected_server_indexes(&db.db())
+            .await
+            .expect("Failed to create Protected server indexes.");
+    }
+
+    // At every start, not only in the block above: rows of these collections
+    // are removed by their expiry indexes alone, so a database that ever
+    // passed that revision without them gets them here. A no-op when they
+    // exist. An index that can't be built is reported and nothing more: the
+    // server must start without it.
+    keep_protected_server_indexes(&db.db()).await;
+
     // Reminder to update LATEST_REVISION when adding new migrations.
     LATEST_REVISION.max(revision)
 }
@@ -3650,6 +3684,16 @@ pub const PROTECTED_UPLOAD_RELEASES_COLLECTION: &str = "protected_upload_release
 
 /// The daily E2EE attachment counters (revision 88)
 pub const E2EE_DAY_COUNTERS_COLLECTION: &str = "e2ee_day_counters";
+
+/// The Protected server collections (revision 91). Created by both the migration and `init.rs`.
+pub const PROTECTED_SERVER_COLLECTIONS: [&str; 6] = [
+    "server_protections",
+    "server_slots",
+    "channel_reservations",
+    "server_seat_requests",
+    "protected_server_storage",
+    "protected_server_egress",
+];
 
 /// The Sloga TV collections (revision 90). Created by both the migration and `init.rs`.
 pub const TV_COLLECTIONS: [&str; 6] = [
@@ -4307,6 +4351,209 @@ pub async fn create_guest_indexes(
     Ok(())
 }
 
+/// Revision 91: the Protected server indexes, for the migration and `init.rs`. Re-running is a
+/// no-op, and an index that is there under another name counts. Every index is tried; the first
+/// failure is returned.
+pub async fn create_protected_server_indexes(
+    db: &crate::mongodb::Database,
+) -> crate::mongodb::error::Result<()> {
+    let mut missing = missing_protected_server_indexes(db).await.into_iter();
+    missing.next().map_or(Ok(()), |(_, error)| Err(error))
+}
+
+/// `create_protected_server_indexes` at every start: each index that could not be built is
+/// logged and reported, and the start goes on.
+async fn keep_protected_server_indexes(db: &crate::mongodb::Database) {
+    for (index, error) in missing_protected_server_indexes(db).await {
+        let message = format!("PROTECTED_SERVER_INDEX_MISSING index={index}: {error}");
+        log::error!("{message}");
+        revolt_config::capture_message(&message, revolt_config::Level::Error);
+    }
+}
+
+/// Build every index of `protected_server_indexes` that is not there. Those that could not be
+/// built, as `collection.name`, and why.
+async fn missing_protected_server_indexes(
+    db: &crate::mongodb::Database,
+) -> Vec<(String, crate::mongodb::error::Error)> {
+    let mut missing = Vec::new();
+    for (collection, indexes) in protected_server_indexes() {
+        for index in indexes {
+            if let Err(error) = ensure_index(db, collection, &index).await {
+                let name = index.get_str("name").unwrap_or_default();
+                missing.push((format!("{collection}.{name}"), error));
+            }
+        }
+    }
+    missing
+}
+
+/// Build one index. MongoDB refuses a second index with the same key and options, whatever its
+/// name, and the one that is there does the same work: that is no failure. One with the same key
+/// and other options is.
+async fn ensure_index(
+    db: &crate::mongodb::Database,
+    collection: &str,
+    index: &Document,
+) -> crate::mongodb::error::Result<()> {
+    let created = db
+        .run_command(doc! { "createIndexes": collection, "indexes": [index.clone()] })
+        .await;
+    let Err(error) = created else {
+        return Ok(());
+    };
+    // 85 = IndexOptionsConflict, 86 = IndexKeySpecsConflict
+    let conflict = matches!(
+        *error.kind,
+        crate::mongodb::error::ErrorKind::Command(ref command) if [85, 86].contains(&command.code)
+    );
+    if conflict {
+        let stored = db.run_command(doc! { "listIndexes": collection }).await?;
+        let same = stored
+            .get_document("cursor")
+            .and_then(|cursor| cursor.get_array("firstBatch"))
+            .is_ok_and(|stored| {
+                stored
+                    .iter()
+                    .filter_map(Bson::as_document)
+                    .any(|stored| is_same_index(stored, index))
+            });
+        if same {
+            return Ok(());
+        }
+    }
+    Err(error)
+}
+
+/// Whether two index documents have the same key, in order, and the same options. Their names
+/// and what the server adds don't count, and neither does how wide a number is stored.
+fn is_same_index(stored: &Document, wanted: &Document) -> bool {
+    fn plain(value: &Bson) -> Bson {
+        match value {
+            Bson::Int32(number) => Bson::Double(f64::from(*number)),
+            Bson::Int64(number) => Bson::Double(*number as f64),
+            other => other.clone(),
+        }
+    }
+    let key = |index: &Document| -> Option<Vec<(String, Bson)>> {
+        Some(
+            index
+                .get_document("key")
+                .ok()?
+                .iter()
+                .map(|(field, order)| (field.clone(), plain(order)))
+                .collect(),
+        )
+    };
+    let not_options = ["v", "key", "name", "ns", "background"];
+    let options = |index: &Document| -> HashMap<String, String> {
+        index
+            .iter()
+            .filter(|(field, _)| !not_options.contains(&field.as_str()))
+            .map(|(field, value)| (field.clone(), plain(value).to_string()))
+            .collect()
+    };
+    key(stored).is_some() && key(stored) == key(wanted) && options(stored) == options(wanted)
+}
+
+/// The indexes of the Protected server collections, by collection.
+///
+/// `server_protections` and `protected_server_storage` need nothing beyond `_id`: each document is
+/// keyed by its server id. The other new collections hold a server's rows, listed and deleted by
+/// `server_id`. The TTL indexes are on BSON dates; a seat request goes once it is
+/// `SEAT_REQUEST_DAYS` old.
+///
+/// Six indexes are on collections from before: the channels of a server, a server's
+/// entitlements, one person's files in a server, the envelopes of one of a device's two
+/// mailboxes, the Protected servers in id order, and the end of the events that count seat
+/// requests. The Protected servers' one holds no other server, so listing them a page at a time
+/// reads none; the last one holds no other event.
+fn protected_server_indexes() -> [(&'static str, Vec<Document>); 10] {
+    let ttl = |field: &str, name: &str, seconds: i32| {
+        doc! {
+            "key": { field: 1_i32 },
+            "name": name,
+            "expireAfterSeconds": seconds
+        }
+    };
+    let by = |fields: &[&str], name: &str| {
+        let key: Document = fields
+            .iter()
+            .map(|field| (field.to_string(), Bson::Int32(1)))
+            .collect();
+        doc! { "key": key, "name": name }
+    };
+    let request_seconds = (crate::SEAT_REQUEST_DAYS * 24 * 60 * 60) as i32;
+
+    [
+        (
+            "server_slots",
+            vec![
+                by(&["server_id"], "server_slots_server"),
+                by(&["user_id"], "server_slots_user"),
+            ],
+        ),
+        (
+            "channel_reservations",
+            vec![
+                by(&["server_id"], "channel_reservations_server"),
+                ttl("expires_at", "channel_reservations_expires", 0),
+            ],
+        ),
+        (
+            "server_seat_requests",
+            vec![
+                by(&["server_id"], "server_seat_requests_server"),
+                by(&["user_id"], "server_seat_requests_user"),
+                ttl("at", "server_seat_requests_expires", request_seconds),
+            ],
+        ),
+        (
+            "protected_server_egress",
+            vec![
+                by(&["server_id"], "protected_server_egress_server"),
+                ttl("expires_at", "protected_server_egress_expires", 0),
+            ],
+        ),
+        (
+            "protected_channel_blobs",
+            vec![by(
+                &["server_id", "uploader_user_id", "state"],
+                "protected_channel_blobs_server_uploader_state",
+            )],
+        ),
+        ("channels", vec![by(&["server"], "channels_server")]),
+        (
+            "channel_entitlements",
+            vec![by(&["server_id"], "channel_entitlements_server")],
+        ),
+        (
+            "e2ee_queue",
+            vec![by(
+                &["recipient_user_id", "recipient_device_id", "scope"],
+                "recipient_scope",
+            )],
+        ),
+        (
+            "servers",
+            vec![doc! {
+                "key": { "protected_mode": 1_i32, "_id": 1_i32 },
+                "name": "servers_protected",
+                "partialFilterExpression": { "protected_mode": true }
+            }],
+        ),
+        (
+            "ratelimit_events",
+            vec![doc! {
+                "key": { "expires_at": 1_i32 },
+                "name": "ratelimit_events_expires",
+                "expireAfterSeconds": 0_i32,
+                "partialFilterExpression": { "expires_at": { "$exists": true } }
+            }],
+        ),
+    ]
+}
+
 /// Revision 90: the Sloga TV indexes, shared by the migration and `init.rs` (same shape as
 /// create_payment_indexes). Re-running is a no-op.
 ///
@@ -4802,6 +5049,7 @@ mod afk_backfill_tests {
             announcement: None,
             protected: false,
             protected_history: None,
+            no_text: false,
         }
     }
 
@@ -5016,8 +5264,8 @@ mod afk_backfill_tests {
     #[test]
     fn latest_revision_is_pinned() {
         assert_eq!(
-            LATEST_REVISION, 91,
-            "the AFK backfill is revision 72, the ViewAuditLog backfill 73, the payments collections 74, protected channels 75, the Prot collections 76, E2EE removal tombstones 77, protected channels S2 78, the Prot tanks (S5b) 79, protected channels S4 80, the Prot store (S6) 81, passkeys 82, protected channels S3 83, message_expiries 84, e2ee_dm_marks 85, guest accounts 86, phase 4 slice 2 chunked uploads 87, phase 4 slice 3 ack and retention 88, notification prefs 89, Sloga TV 90"
+            LATEST_REVISION, 92,
+            "the AFK backfill is revision 72, the ViewAuditLog backfill 73, the payments collections 74, protected channels 75, the Prot collections 76, E2EE removal tombstones 77, protected channels S2 78, the Prot tanks (S5b) 79, protected channels S4 80, the Prot store (S6) 81, passkeys 82, protected channels S3 83, message_expiries 84, e2ee_dm_marks 85, guest accounts 86, phase 4 slice 2 chunked uploads 87, phase 4 slice 3 ack and retention 88, notification prefs 89, Sloga TV 90, Protected servers 91"
         );
     }
 
@@ -5073,11 +5321,12 @@ mod afk_backfill_tests {
     /// protected channels S3 (83), message_expiries (84),
     /// e2ee_dm_marks (85), guest accounts (86), phase 4 slice 2 chunked
     /// uploads (87), phase 4 slice 3 ack and retention (88) and the
-    /// notification prefs (89), and Sloga TV (90) now is. The 72 to 90
+    /// notification prefs (89) and Sloga TV (90), and Protected servers
+    /// (91) now is. The 72 to 91
     /// guards are pinned to exactly one block each, and the last guard to
     /// `LATEST_REVISION - 1`.
     #[test]
-    fn backfill_is_guarded_by_revision_72_and_revision_90_is_the_last_migration() {
+    fn backfill_is_guarded_by_revision_72_and_revision_91_is_the_last_migration() {
         let guards: Vec<i32> = shipping()
             .match_indices("if revision <= ")
             .map(|(at, needle)| {
@@ -5182,6 +5431,11 @@ mod afk_backfill_tests {
             guards.iter().filter(|guard| **guard == 90).count(),
             1,
             "exactly one `if revision <= 90` block"
+        );
+        assert_eq!(
+            guards.iter().filter(|guard| **guard == 91).count(),
+            1,
+            "exactly one `if revision <= 91` block"
         );
         assert_eq!(
             guards.iter().max(),
@@ -7578,7 +7832,9 @@ mod tests {
     /// The protected-servers chain (S2 78/79, the Prot tanks 79/80, protected
     /// channels S4 80/81, the Prot store 81/82; passkeys 82/83 and protected
     /// channels S3 83/84 follow it). A database already at LATEST_REVISION
-    /// runs nothing: no collection appears. A database at exactly 79 (S2
+    /// runs no block: the only collections that appear are those of the
+    /// Protected server indexes, which every start creates (their own test
+    /// checks them). A database at exactly 79 (S2
     /// migrated, the Prot tanks not yet) runs the Prot tank block and the
     /// later ones, never the S2 block (its collections are not created), and
     /// ends at LATEST_REVISION. Back at 80 the tank block does not run: a
@@ -7627,17 +7883,28 @@ mod tests {
                 }
             };
 
-            // Already at LATEST_REVISION: nothing runs
-            let before = collections().await;
+            // Already at LATEST_REVISION: no block runs
+            let every_start = [
+                "server_slots",
+                "channel_reservations",
+                "server_seat_requests",
+                "protected_server_egress",
+                "protected_channel_blobs",
+                "channels",
+                "channel_entitlements",
+                "e2ee_queue",
+                "servers",
+                "ratelimit_events",
+            ];
+            let mut before = collections().await;
+            before.retain(|name| !every_start.contains(&name.as_str()));
             assert_eq!(
                 super::run_migrations(&mongo, super::LATEST_REVISION).await,
                 super::LATEST_REVISION
             );
-            assert_eq!(
-                collections().await,
-                before,
-                "a database at LATEST_REVISION runs nothing"
-            );
+            let mut ran = collections().await;
+            ran.retain(|name| !every_start.contains(&name.as_str()));
+            assert_eq!(ran, before, "a database at LATEST_REVISION runs no block");
 
             // At exactly 79: the Prot tank block and the later ones, never S2's
             assert_eq!(
@@ -8715,8 +8982,9 @@ mod tests {
     }
 
     /// The S3 schema: `protected_channel_blobs` carrying exactly `_id_` and
-    /// the five pinned indexes (the chunked reservation one since revision
-    /// 87, from the same helper), `protected_channel_storage` keyed by `_id`
+    /// the six pinned indexes (the chunked reservation one since revision
+    /// 87, from the same helper; the server one from revision 91's),
+    /// `protected_channel_storage` keyed by `_id`
     /// only, and `protected_channel_egress` carrying `_id_` and the TTL
     /// index. Spelled out here rather than read from
     /// `create_protected_blob_indexes()` / `create_protected_egress_indexes()`,
@@ -8768,6 +9036,11 @@ mod tests {
                     "protected_channel_blobs_message",
                     &["message_id"],
                     doc! { "sparse": true }
+                ),
+                spec(
+                    "protected_channel_blobs_server_uploader_state",
+                    &["server_id", "uploader_user_id", "state"],
+                    doc! {}
                 ),
                 spec(
                     "protected_channel_blobs_state_updated_id",
@@ -9428,6 +9701,376 @@ mod tests {
                     "{collection} keeps only _id_"
                 );
             }
+        }
+
+        db.drop_database().await;
+        guard.disarm();
+    }
+
+    /// The Protected server schema: the six new collections, each with
+    /// exactly `_id_` and its own indexes, and the five new indexes on older
+    /// collections. Spelled out here so a drift in the shared spec fails.
+    async fn assert_has_the_revision_92_schema(mongo: &crate::MongoDb) {
+        let collections = collection_names(mongo).await;
+        for name in super::PROTECTED_SERVER_COLLECTIONS {
+            assert!(
+                collections.iter().any(|collection| collection == name),
+                "{name} missing from {collections:?}"
+            );
+        }
+        assert_has_the_protected_server_indexes(mongo).await;
+        for name in ["server_protections", "protected_server_storage"] {
+            assert_eq!(index_specs(mongo, name).await.len(), 1, "{name}: only _id_");
+        }
+    }
+
+    /// Every index `create_protected_server_indexes` builds
+    async fn assert_has_the_protected_server_indexes(mongo: &crate::MongoDb) {
+        let spec = |name: &str, key: &[&str], options: Document| -> IndexSpec {
+            (
+                name.to_string(),
+                key.iter()
+                    .map(|field| (field.to_string(), Bson::Int32(1)))
+                    .collect(),
+                options,
+            )
+        };
+        let ttl = |seconds: i32| doc! { "expireAfterSeconds": seconds };
+        for (collection, indexes) in [
+            (
+                "server_slots",
+                vec![
+                    spec("_id_", &["_id"], doc! {}),
+                    spec("server_slots_server", &["server_id"], doc! {}),
+                    spec("server_slots_user", &["user_id"], doc! {}),
+                ],
+            ),
+            (
+                "channel_reservations",
+                vec![
+                    spec("_id_", &["_id"], doc! {}),
+                    spec("channel_reservations_expires", &["expires_at"], ttl(0)),
+                    spec("channel_reservations_server", &["server_id"], doc! {}),
+                ],
+            ),
+            (
+                "server_seat_requests",
+                vec![
+                    spec("_id_", &["_id"], doc! {}),
+                    // Thirty days
+                    spec("server_seat_requests_expires", &["at"], ttl(2_592_000)),
+                    spec("server_seat_requests_server", &["server_id"], doc! {}),
+                    spec("server_seat_requests_user", &["user_id"], doc! {}),
+                ],
+            ),
+            (
+                "protected_server_egress",
+                vec![
+                    spec("_id_", &["_id"], doc! {}),
+                    spec("protected_server_egress_expires", &["expires_at"], ttl(0)),
+                    spec("protected_server_egress_server", &["server_id"], doc! {}),
+                ],
+            ),
+        ] {
+            assert_eq!(
+                index_specs(mongo, collection).await,
+                indexes,
+                "{collection} indexes"
+            );
+        }
+        for (collection, index) in [
+            (
+                "protected_channel_blobs",
+                spec(
+                    "protected_channel_blobs_server_uploader_state",
+                    &["server_id", "uploader_user_id", "state"],
+                    doc! {},
+                ),
+            ),
+            ("channels", spec("channels_server", &["server"], doc! {})),
+            (
+                "channel_entitlements",
+                spec("channel_entitlements_server", &["server_id"], doc! {}),
+            ),
+            (
+                "e2ee_queue",
+                spec(
+                    "recipient_scope",
+                    &["recipient_user_id", "recipient_device_id", "scope"],
+                    doc! {},
+                ),
+            ),
+            (
+                "servers",
+                spec(
+                    "servers_protected",
+                    &["protected_mode", "_id"],
+                    doc! { "partialFilterExpression": { "protected_mode": true } },
+                ),
+            ),
+            (
+                "ratelimit_events",
+                spec(
+                    "ratelimit_events_expires",
+                    &["expires_at"],
+                    doc! {
+                        "expireAfterSeconds": 0_i32,
+                        "partialFilterExpression": { "expires_at": { "$exists": true } }
+                    },
+                ),
+            ),
+        ] {
+            let held = index_specs(mongo, collection).await;
+            assert!(held.contains(&index), "{collection}: {index:?} in {held:?}");
+        }
+    }
+
+    /// Revision 92 (the `<= 91` block) on a database stored at 91 creates the
+    /// Protected server schema and is a no-op when run again. At
+    /// LATEST_REVISION the block does not run, but a dropped index is built
+    /// again, on the new collections and on the six older ones: a database
+    /// that passed the revision without them still gets its expiry indexes.
+    /// Control: without the call at the end of `run_migrations` the last
+    /// check fails; without the block the first one does (the two
+    /// collections that have no index of their own are missing).
+    #[tokio::test]
+    async fn revision_92_creates_the_protected_server_schema_and_every_start_keeps_its_indexes() {
+        // Named by hand for the same 63-character reason as above.
+        let db = crate::DatabaseInfo::Test("migration_rev92_servers".to_string())
+            .connect()
+            .await
+            .expect("Database connection failed.");
+        db.drop_database().await;
+        let guard = crate::test_teardown::TestDatabaseGuard::arm(&db).await;
+
+        {
+            #[allow(irrefutable_let_patterns)]
+            let Database::MongoDb(mongo) = db.clone() else {
+                // The migration scripts are MongoDB-only.
+                db.drop_database().await;
+                guard.disarm();
+                return;
+            };
+
+            assert_eq!(
+                super::run_migrations(&mongo, 91).await,
+                super::LATEST_REVISION
+            );
+            assert_has_the_revision_92_schema(&mongo).await;
+
+            // Re-running over a populated collection changes nothing.
+            let slot = doc! { "_id": "S1:U1", "server_id": "S1", "user_id": "U1" };
+            mongo
+                .col::<Document>("server_slots")
+                .insert_one(&slot)
+                .await
+                .expect("a slot");
+            for stored in [91, 88] {
+                assert_eq!(
+                    super::run_migrations(&mongo, stored).await,
+                    super::LATEST_REVISION,
+                    "stored at {stored}"
+                );
+                assert_has_the_revision_92_schema(&mongo).await;
+            }
+            let kept = mongo
+                .col::<Document>("server_slots")
+                .find_one(doc! {})
+                .await
+                .expect("find");
+            assert_eq!(kept, Some(slot));
+
+            for collection in super::PROTECTED_SERVER_COLLECTIONS {
+                mongo
+                    .db()
+                    .run_command(doc! { "dropIndexes": collection, "index": "*" })
+                    .await
+                    .expect("drop the indexes");
+            }
+            // Of the older collections only the ones this helper built
+            for (collection, index) in [
+                (
+                    "protected_channel_blobs",
+                    "protected_channel_blobs_server_uploader_state",
+                ),
+                ("channels", "channels_server"),
+                ("channel_entitlements", "channel_entitlements_server"),
+                ("e2ee_queue", "recipient_scope"),
+                ("servers", "servers_protected"),
+                ("ratelimit_events", "ratelimit_events_expires"),
+            ] {
+                mongo
+                    .db()
+                    .run_command(doc! { "dropIndexes": collection, "index": index })
+                    .await
+                    .expect("drop the index");
+                let left = index_specs(&mongo, collection).await;
+                assert!(left.iter().all(|spec| spec.0 != index), "{collection}");
+            }
+            assert_eq!(
+                super::run_migrations(&mongo, super::LATEST_REVISION).await,
+                super::LATEST_REVISION
+            );
+            assert_has_the_protected_server_indexes(&mongo).await;
+        }
+
+        db.drop_database().await;
+        guard.disarm();
+    }
+
+    /// An index with the key and the options of one of ours under another
+    /// name does its work: the revision block and every start accept it and
+    /// build no second one. One with the same key and another expiry is a
+    /// failure. The start goes on after it, having built the others; the
+    /// block refuses, and its revision is run again.
+    /// Controls: without the comparison the first start panics on
+    /// `server_1`; with it ignoring the options the block accepts the wrong
+    /// expiry; with the panic at every start the third one stops.
+    #[tokio::test]
+    async fn an_index_that_is_there_under_another_name_stops_nothing() {
+        use futures::FutureExt;
+
+        // Named by hand for the same 63-character reason as above.
+        let db = crate::DatabaseInfo::Test("migration_rev92_other_names".to_string())
+            .connect()
+            .await
+            .expect("Database connection failed.");
+        db.drop_database().await;
+        let guard = crate::test_teardown::TestDatabaseGuard::arm(&db).await;
+
+        {
+            #[allow(irrefutable_let_patterns)]
+            let Database::MongoDb(mongo) = db.clone() else {
+                // The migration scripts are MongoDB-only.
+                db.drop_database().await;
+                guard.disarm();
+                return;
+            };
+            let create = |collection: &'static str, index: Document| {
+                let mongo = mongo.clone();
+                async move {
+                    mongo
+                        .db()
+                        .run_command(doc! { "createIndexes": collection, "indexes": [index] })
+                        .await
+                        .expect("create an index");
+                }
+            };
+            let names = |collection: &'static str| {
+                let mongo = mongo.clone();
+                async move {
+                    index_specs(&mongo, collection)
+                        .await
+                        .into_iter()
+                        .map(|(name, _, _)| name)
+                        .collect::<Vec<_>>()
+                }
+            };
+
+            // The name MongoDB gives by itself; also a number of another
+            // width in the key and in the expiry
+            let by_server = doc! { "key": { "server": 1_i32 }, "name": "server_1" };
+            create("channels", by_server).await;
+            create(
+                "server_seat_requests",
+                doc! {
+                    "key": { "at": 1.0_f64 },
+                    "name": "at_1",
+                    "expireAfterSeconds": 2_592_000_i64
+                },
+            )
+            .await;
+            for stored in [91, super::LATEST_REVISION] {
+                assert_eq!(
+                    super::run_migrations(&mongo, stored).await,
+                    super::LATEST_REVISION,
+                    "stored at {stored}"
+                );
+                assert_eq!(names("channels").await, ["_id_", "server_1"]);
+                assert_eq!(
+                    names("server_seat_requests").await,
+                    [
+                        "_id_",
+                        "at_1",
+                        "server_seat_requests_server",
+                        "server_seat_requests_user"
+                    ]
+                );
+            }
+
+            // Another expiry on the key of one of ours
+            mongo
+                .db()
+                .run_command(doc! { "dropIndexes": "channel_reservations", "index": "*" })
+                .await
+                .expect("drop the indexes");
+            mongo
+                .db()
+                .run_command(doc! { "dropIndexes": "server_slots", "index": "*" })
+                .await
+                .expect("drop the indexes");
+            create(
+                "channel_reservations",
+                doc! {
+                    "key": { "expires_at": 1_i32 },
+                    "name": "expires_at_1",
+                    "expireAfterSeconds": 60_i32
+                },
+            )
+            .await;
+            let refused = std::panic::AssertUnwindSafe(super::run_migrations(&mongo, 91))
+                .catch_unwind()
+                .await;
+            assert!(refused.is_err(), "the block must refuse another expiry");
+            // The block built the others before it refused; the start must too
+            mongo
+                .db()
+                .run_command(doc! { "dropIndexes": "server_slots", "index": "*" })
+                .await
+                .expect("drop the indexes");
+            assert_eq!(
+                super::run_migrations(&mongo, super::LATEST_REVISION).await,
+                super::LATEST_REVISION,
+                "a start goes on"
+            );
+            assert_eq!(
+                names("channel_reservations").await,
+                ["_id_", "channel_reservations_server", "expires_at_1"]
+            );
+            assert_eq!(
+                names("server_slots").await,
+                ["_id_", "server_slots_server", "server_slots_user"]
+            );
+        }
+
+        db.drop_database().await;
+        guard.disarm();
+    }
+
+    /// Fresh databases skip the migrations, so init.rs must build the
+    /// Protected server schema too.
+    /// Control: without either line in init.rs this fails.
+    #[tokio::test]
+    async fn init_creates_the_revision_92_schema() {
+        // Named by hand for the same 63-character reason as above.
+        let db = crate::DatabaseInfo::Test("migration_init_rev92_servers".to_string())
+            .connect()
+            .await
+            .expect("Database connection failed.");
+        db.drop_database().await;
+        let guard = crate::test_teardown::TestDatabaseGuard::arm(&db).await;
+
+        {
+            #[allow(irrefutable_let_patterns)]
+            let Database::MongoDb(mongo) = db.clone() else {
+                // Indexes exist only on MongoDB.
+                db.drop_database().await;
+                guard.disarm();
+                return;
+            };
+
+            super::super::init::create_database(&mongo).await;
+            assert_has_the_revision_92_schema(&mongo).await;
         }
 
         db.drop_database().await;

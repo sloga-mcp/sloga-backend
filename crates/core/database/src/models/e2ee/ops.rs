@@ -4,8 +4,8 @@ use iso8601_timestamp::Timestamp;
 use revolt_result::Result;
 
 use crate::{
-    E2EEBackup, E2EEBlob, E2EEEnvelope, E2EEIdentity, E2EEOneTimeKey, E2EERemovedDevice,
-    E2eeDayCounter, E2eeDayScope, E2eeServedCharge,
+    E2EEBackup, E2EEBlob, E2EEEnvelope, E2EEIdentity, E2EEMailbox, E2EEOneTimeKey,
+    E2EERemovedDevice, E2eeDayCounter, E2eeDayScope, E2eeServedCharge,
 };
 
 #[cfg(feature = "mongodb")]
@@ -86,6 +86,14 @@ pub trait AbstractE2EE: Sync + Send {
     /// Fetch all device identities for a user
     async fn fetch_e2ee_identities(&self, user_id: &str) -> Result<Vec<E2EEIdentity>>;
 
+    /// The ids of a user's devices, and the row ids
+    /// (`{user_id}:{device_id}`) of those that are stored but can't be
+    /// decoded, which `fetch_e2ee_identities` may leave out. One read.
+    async fn fetch_e2ee_devices_told_apart(
+        &self,
+        user_id: &str,
+    ) -> Result<(HashSet<String>, Vec<String>)>;
+
     /// The subset of `user_ids` that has at least one device identity.
     /// One query; an empty slice gives an empty set.
     async fn fetch_e2ee_user_ids_with_identity(
@@ -165,17 +173,37 @@ pub trait AbstractE2EE: Sync + Send {
     /// Queue envelopes for delivery
     async fn insert_e2ee_envelopes(&self, envelopes: &[E2EEEnvelope]) -> Result<()>;
 
-    /// Count queued envelopes for a device (queue-depth cap)
+    /// Count queued envelopes for a device, both mailboxes together. A limit
+    /// uses [`Self::count_e2ee_envelopes_in`]
     async fn count_e2ee_envelopes(&self, recipient_user_id: &str, recipient_device_id: &str)
         -> Result<u64>;
 
     /// Sum the ENCODED ciphertext bytes queued for a device (the per-device
     /// queue BYTE budget — media-E2EE plan §2.2.4: welcome-sized envelopes
-    /// must not multiply the abuse ceiling the depth cap was sized for)
+    /// must not multiply the abuse ceiling the depth cap was sized for), both
+    /// mailboxes together. A limit uses [`Self::sum_e2ee_envelope_bytes_in`]
     async fn sum_e2ee_envelope_bytes(
         &self,
         recipient_user_id: &str,
         recipient_device_id: &str,
+    ) -> Result<u64>;
+
+    /// Count the envelopes queued for a device in one mailbox (the depth
+    /// limit of that mailbox)
+    async fn count_e2ee_envelopes_in(
+        &self,
+        recipient_user_id: &str,
+        recipient_device_id: &str,
+        mailbox: E2EEMailbox,
+    ) -> Result<u64>;
+
+    /// Sum the encoded ciphertext bytes queued for a device in one mailbox
+    /// (the byte limit of that mailbox)
+    async fn sum_e2ee_envelope_bytes_in(
+        &self,
+        recipient_user_id: &str,
+        recipient_device_id: &str,
+        mailbox: E2EEMailbox,
     ) -> Result<u64>;
 
     /// Fetch queued envelopes for a device, ordered by id ascending

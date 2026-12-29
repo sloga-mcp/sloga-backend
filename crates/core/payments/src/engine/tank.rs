@@ -19,6 +19,8 @@
 //!   advances a deadline (N1)
 //! - nothing here unprotects a channel: a deleted or terminated tank keeps
 //!   `channel.protected` and the entitlement tombstone
+//! - only channel plans run here: a server tank is never topped up, billed,
+//!   ended or purged, and a server goal only ever gives its pledges back
 //!
 //! The routes (`routes/prot`) are thin wrappers: they refuse bots, check
 //! `[features.boosts.protection] enabled` for writes and pass
@@ -204,6 +206,26 @@ fn tank_channel(tank: &ProtTank) -> Option<&str> {
         ProtTankTarget::Channel { channel_id } => Some(channel_id.as_str()),
         ProtTankTarget::Server { .. } => None,
     }
+}
+
+/// `InvalidOperation` in a Protected server: it is granted or funded as a
+/// whole, never one channel at a time. Asked after the caller's own checks,
+/// before anything is billed or written.
+fn refuse_protected_server(server: &Server) -> Result<()> {
+    if server.protected_mode {
+        return Err(create_error!(InvalidOperation));
+    }
+    Ok(())
+}
+
+/// Whether `tank` is a server tank, which every step of the clock leaves as
+/// it is (logged)
+fn skip_server_tank(tank: &ProtTank, step: &str) -> bool {
+    let skip = tank.is_server_plan();
+    if skip {
+        log::warn!("PROT_SERVER_TANK_SKIPPED tank={} step={step}", tank.id);
+    }
+    skip
 }
 
 fn is_deleted_user(user: &User) -> bool {
@@ -853,6 +875,7 @@ pub async fn contribute_prot(
     // A replay is decided by the driver from the stored row, never re-planned
     let key = prot_key_contrib(&user.id, &tank.id, &data.nonce);
     if db.fetch_prot_entry_by_key(&key).await?.is_none() {
+        refuse_protected_server(&viewed.server)?;
         // Reactivation must not decide on stale state (audit 10). A tank
         // still waiting for its pause shift is not caught up: its missed
         // days are paused days (7.4, N4)
@@ -926,6 +949,7 @@ pub async fn change_prot_tier(
     refuse_without_self_serve(rules)?;
     require_owner(&viewed.server, user)?;
     refuse_staff_owned(db, &viewed.server).await?;
+    refuse_protected_server(&viewed.server)?;
     check_nonce(&data.nonce)?;
     if !PROT_SLOT_TIERS.contains(&data.slots) {
         return Err(invalid("slots must be 10, 25, 50 or 100"));
@@ -963,6 +987,7 @@ pub async fn create_prot_upgrade_goal(
     refuse_without_self_serve(rules)?;
     require_owner(&viewed.server, user)?;
     refuse_staff_owned(db, &viewed.server).await?;
+    refuse_protected_server(&viewed.server)?;
     check_nonce(&data.nonce)?;
     let Some(new_cost) = rules.daily_cost(data.slots) else {
         return Err(invalid("slots must be 10, 25, 50 or 100"));
@@ -1009,6 +1034,7 @@ pub async fn create_prot_upgrade_goal(
             version: 0,
             created_at: now_ms,
             updated_at: now_ms,
+            plan: v0::ProtPlan::Channel,
         })
         .await?;
     goal_view(db, &user.id, &goal, rules).await
@@ -1047,6 +1073,7 @@ pub async fn create_prot_launch_goal(
     refuse_without_self_serve(rules)?;
     require_owner(&viewed.server, user)?;
     refuse_staff_owned(db, &viewed.server).await?;
+    refuse_protected_server(&viewed.server)?;
     check_nonce(&data.nonce)?;
     let Some(daily_cost) = rules.daily_cost(data.slots) else {
         return Err(invalid("slots must be 10, 25, 50 or 100"));
@@ -1082,6 +1109,7 @@ pub async fn create_prot_launch_goal(
             version: 0,
             created_at: now_ms,
             updated_at: now_ms,
+            plan: v0::ProtPlan::Channel,
         })
         .await?;
     goal_view(db, &user.id, &goal, rules).await
@@ -1263,7 +1291,8 @@ pub async fn launch_prot_goal(
     refuse_without_self_serve(rules)?;
     require_owner(&viewed.server, user)?;
     refuse_staff_owned(db, &viewed.server).await?;
-    if goal.kind != v0::ProtGoalKind::Launch {
+    refuse_protected_server(&viewed.server)?;
+    if goal.is_server_plan() || goal.kind != v0::ProtGoalKind::Launch {
         return Err(create_error!(InvalidOperation));
     }
     if goal.state != v0::ProtGoalState::Funded
@@ -1360,6 +1389,9 @@ pub async fn terminate_prot_tank(
         .fetch_prot_tank(tank_id)
         .await?
         .ok_or_else(|| create_error!(NotFound))?;
+    if skip_server_tank(&before, "terminate") {
+        return Err(create_error!(InvalidOperation));
+    }
     let pledgers = held_pledgers_of_tank(db, tank_id).await?;
 
     let termination = match db
@@ -1781,6 +1813,9 @@ async fn finish_settlement(
     rules: &ProtTankRules,
     now_ms: i64,
 ) -> Result<()> {
+    if skip_server_tank(&tank, "settle") {
+        return Err(create_error!(InvalidOperation));
+    }
     if tank.launched_at.is_none() {
         if let Some(channel_id) = tank_channel(&tank) {
             // A Settling capture never burns (8.6): no rules can bill here
@@ -2028,6 +2063,9 @@ async fn catch_up_before_pricing(
     let Some(tank) = db.fetch_prot_tank(tank_id).await? else {
         return Ok(());
     };
+    if skip_server_tank(&tank, "burn") {
+        return Ok(());
+    }
     let today = prot_utc_day(now_ms);
     let due = matches!(
         tank.stage,
@@ -2047,9 +2085,11 @@ async fn catch_up_before_pricing(
     Ok(())
 }
 
-/// Step 1, burning on with a pause recorded: shift every live tank (7.4),
-/// then clear the pause after a COMPLETE pass finds every one shifted (a
-/// second pass verifies, so a tank captured during the first is not missed)
+/// Step 1, burning on with a pause recorded: shift every live tank (7.4; a
+/// server tank has only its dates moved, so its paused days are never
+/// billed), then clear the pause after a COMPLETE pass finds every one
+/// shifted (a second pass verifies, so a tank captured during the first is
+/// not missed)
 async fn resume_pass(db: &Database, paused_at: i64, rules: &ProtTankRules, now_ms: i64) {
     for _ in 0..2 {
         let read = match tanks_in(db, &LIVE_STAGES).await {
@@ -2138,7 +2178,7 @@ async fn frozen_pass(
         }
     };
     for tank in tanks {
-        if !shifted_for(&tank, paused) {
+        if !shifted_for(&tank, paused) || skip_server_tank(&tank, "frozen") {
             continue;
         }
         if tank.exhausted_at.is_none() {
@@ -2172,7 +2212,7 @@ async fn settling_pass(db: &Database, amqp: &dyn ProtNotifier, rules: &ProtTankR
         }
     };
     for tank in tanks {
-        if tank.updated_at > now_ms.saturating_sub(HOUR_MS) {
+        if tank.updated_at > now_ms.saturating_sub(HOUR_MS) || skip_server_tank(&tank, "settle") {
             continue;
         }
         let tank_id = tank.id.clone();
@@ -2192,6 +2232,9 @@ async fn pending_tier_pass(db: &Database, rules: &ProtTankRules, now_ms: i64) {
         }
     };
     for tank in tanks.iter().filter(|tank| tank.pending_slot_tier.is_some()) {
+        if skip_server_tank(tank, "tier") {
+            continue;
+        }
         match db.apply_pending_prot_tier(&tank.id, now_ms, rules).await {
             Ok(Some(changed)) => publish_tank_now(db, &changed, rules, now_ms).await,
             Ok(None) => {}
@@ -2207,6 +2250,9 @@ async fn notify_tank(
     rules: &ProtTankRules,
     now_ms: i64,
 ) -> Result<()> {
+    if skip_server_tank(tank, "notice") {
+        return Ok(());
+    }
     let balance = tank_balance(db, &tank.id).await?;
     let kinds = prot_notice_due(tank, balance, rules, now_ms);
     send_prot_notices(db, amqp, tank, &kinds, rules, now_ms).await
@@ -2291,6 +2337,9 @@ async fn purge_ended_tank(
     rules: &ProtTankRules,
     now_ms: i64,
 ) -> Result<()> {
+    if skip_server_tank(tank, "purge") {
+        return Ok(());
+    }
     match tank.purge_passes {
         0 => {
             for goal in db.fetch_open_prot_goals_by_tank(&tank.id).await? {
@@ -2428,6 +2477,23 @@ async fn sweep_goal(
     now_ms: i64,
 ) -> Result<()> {
     let past_launch_deadline = goal.launch_deadline_at.is_some_and(|at| at <= now_ms);
+    // A server goal past its date gives its pledges back below, like any
+    // other. Nothing else may happen to it here.
+    if goal.is_server_plan() {
+        let closes = match goal.state {
+            v0::ProtGoalState::Funding => goal.deadline_at <= now_ms,
+            v0::ProtGoalState::Funded => past_launch_deadline,
+            _ => false,
+        };
+        if !closes {
+            log::warn!(
+                "PROT_SERVER_GOAL_SKIPPED goal={} state={}",
+                goal.id,
+                goal.state.as_str()
+            );
+            return Ok(());
+        }
+    }
     match (goal.kind, goal.state) {
         (_, v0::ProtGoalState::Funding) if goal.deadline_at <= now_ms => {
             match db
@@ -2543,7 +2609,9 @@ mod tests {
     use std::sync::Mutex as StdMutex;
     use std::time::{SystemTime, UNIX_EPOCH};
 
+    use revolt_database::mongodb::bson::doc;
     use revolt_database::test_teardown::TestDatabaseGuard;
+    use revolt_database::prot_hold_account;
     use revolt_database::{
         prot_key_admin, prot_key_burn, prot_key_forfeit_tank, prot_key_purchase, prot_key_tier,
         prot_key_writeoff, BotInformation, ChannelEntitlementState, DatabaseInfo, EncryptedPayload,
@@ -2770,6 +2838,7 @@ mod tests {
             announcement: None,
             protected: false,
             protected_history: None,
+            no_text: false,
         })
         .await
         .expect("channel");
@@ -3636,6 +3705,7 @@ mod tests {
                 version: 0,
                 created_at: at(0, 2),
                 updated_at: at(0, 2),
+                plan: v0::ProtPlan::Channel,
             })
             .await
             .expect("goal");
@@ -4632,6 +4702,439 @@ mod tests {
         assert_eq!(
             balance_of(&db, &prot_user_account(&w.backer.id)).await,
             1_450
+        );
+        drop_db(&db).await;
+    }
+
+    // -----------------------------------------------------------------------
+    // Server plans: rows a later release may have left, which nothing here
+    // runs, and Protected servers, which take no channel Prot
+    // -----------------------------------------------------------------------
+
+    async fn put_tank(db: &Database, tank: &ProtTank) {
+        match db {
+            Database::Reference(reference) => {
+                reference
+                    .prot_tanks
+                    .lock()
+                    .await
+                    .insert(tank.id.clone(), tank.clone());
+            }
+            Database::MongoDb(mongo) => {
+                mongo
+                    .col::<ProtTank>("prot_tanks")
+                    .replace_one(doc! { "_id": &tank.id }, tank)
+                    .await
+                    .expect("put tank");
+            }
+        }
+    }
+
+    /// Store `goal_id` as a server goal
+    async fn make_server_goal(db: &Database, goal_id: &str) {
+        match db {
+            Database::Reference(reference) => {
+                reference
+                    .prot_goals
+                    .lock()
+                    .await
+                    .get_mut(goal_id)
+                    .expect("the goal")
+                    .plan = v0::ProtPlan::Server;
+            }
+            Database::MongoDb(mongo) => {
+                let written = mongo
+                    .col::<ProtGoal>("prot_goals")
+                    .update_one(
+                        doc! { "_id": goal_id },
+                        doc! { "$set": { "plan": "Server" } },
+                    )
+                    .await
+                    .expect("server goal");
+                assert_eq!(written.matched_count, 1);
+            }
+        }
+        assert!(goal(db, goal_id).await.is_server_plan());
+    }
+
+    async fn make_protected_server(db: &Database, server_id: &str) {
+        match db {
+            Database::Reference(reference) => {
+                reference
+                    .servers
+                    .lock()
+                    .await
+                    .get_mut(server_id)
+                    .expect("the server")
+                    .protected_mode = true;
+            }
+            Database::MongoDb(mongo) => {
+                mongo
+                    .col::<Server>("servers")
+                    .update_one(
+                        doc! { "_id": server_id },
+                        doc! { "$set": { "protected_mode": true } },
+                    )
+                    .await
+                    .expect("protected server");
+            }
+        }
+        assert!(db.fetch_server(server_id).await.unwrap().protected_mode);
+    }
+
+    async fn goal(db: &Database, goal_id: &str) -> ProtGoal {
+        db.fetch_prot_goal(goal_id)
+            .await
+            .expect("goal")
+            .expect("the goal row")
+    }
+
+    fn is_invalid_operation(error: &ErrorType) -> bool {
+        matches!(error, ErrorType::InvalidOperation)
+    }
+
+    /// A 1,200 Prot launch goal of the world, `pledged` by its backer
+    async fn launch_goal(
+        db: &Database,
+        w: &World,
+        pledged: i64,
+        rules: &ProtTankRules,
+        now: i64,
+    ) -> String {
+        let goal = create_prot_launch_goal(
+            db,
+            &w.owner,
+            &w.server,
+            v0::DataProtLaunchGoal {
+                slots: 10,
+                days: 30,
+                nonce: Ulid::new().to_string(),
+            },
+            rules,
+            now,
+        )
+        .await
+        .expect("launch goal");
+        fund(db, &w.backer.id, pledged, now).await;
+        pledge_prot(db, &w.backer, &goal.id, contribution(pledged), rules, now)
+            .await
+            .expect("pledge");
+        goal.id
+    }
+
+    /// A tick finds a server tank in every stage it acts on and changes
+    /// neither the row, its Prot nor its channel, sends nothing about it, and
+    /// goes on to the next tank. Its target is still the channel, so nothing
+    /// but the plan protects it. Control: `ProtTank::is_server_plan` answers
+    /// `false` (the tank is billed, then deleted with its messages).
+    #[tokio::test]
+    async fn the_clock_leaves_server_tanks_alone() {
+        let db = test_db().await;
+        let rules = rules();
+        let w = world(&db).await;
+        let ordinary = world(&db).await;
+        let launched = active_tank(&db, &w, &rules, at(0, 0)).await;
+        let billed = active_tank(&db, &ordinary, &rules, at(0, 0)).await;
+        let message = ciphertext_message(&db, &w.channel, &w.owner.id).await;
+        let entries = db.fetch_prot_entries_by_tank(&launched.id).await.unwrap();
+
+        let active = ProtTank {
+            plan: v0::ProtPlan::Server,
+            slot_tier: 25,
+            pending_slot_tier: Some(10),
+            ..launched.clone()
+        };
+        let frozen = ProtTank {
+            stage: v0::ProtTankStage::Frozen,
+            exhausted_at: Some(at(1, 0)),
+            final_warning_at: Some(at(2, 0)),
+            pending_slot_tier: None,
+            next_burn_day: None,
+            ..active.clone()
+        };
+        let settling = ProtTank {
+            stage: v0::ProtTankStage::Settling,
+            settle_cause: Some(ProtSettleCause::Expiry),
+            ..frozen.clone()
+        };
+        let terminated = ProtTank {
+            stage: v0::ProtTankStage::Terminated,
+            settle_cause: Some(ProtSettleCause::Termination),
+            ended_at: Some(at(1, 0)),
+            ..frozen.clone()
+        };
+
+        let rec = Recorder::default();
+        for (n, stored) in [(3, active), (40, frozen), (41, settling), (42, terminated)] {
+            put_tank(&db, &stored).await;
+            run_clock(&db, &rec, &rules, at(n, 1)).await;
+            assert_eq!(tank(&db, &launched.id).await, stored, "day {n}");
+            assert_eq!(
+                db.fetch_prot_entries_by_tank(&launched.id).await.unwrap(),
+                entries,
+                "day {n}"
+            );
+            assert_eq!(
+                balance_of(&db, &prot_tank_account(&launched.id)).await,
+                1_160
+            );
+            assert!(message_exists(&db, &message).await, "day {n}");
+        }
+        assert!(rec
+            .pushes
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|(user, ..)| *user != w.owner.id));
+        assert!(rec
+            .take_emails()
+            .iter()
+            .all(|(owner, ..)| *owner != w.owner.id));
+        // The ordinary tank was billed in the same ticks
+        assert!(row(&db, &prot_key_burn(&billed.id, &day(3)))
+            .await
+            .is_some());
+        drop_db(&db).await;
+    }
+
+    /// A resume moves a server tank's dates and still clears the pause, so
+    /// one such tank never leaves every other tank unbilled. Control:
+    /// `resume_pass` skips server tanks (the pause is never cleared).
+    #[tokio::test]
+    async fn a_resume_with_a_server_tank_clears_the_pause() {
+        let db = test_db().await;
+        let on = rules();
+        let off = ProtTankRules {
+            burning: false,
+            ..rules()
+        };
+        let w = world(&db).await;
+        let launched = active_tank(&db, &w, &on, at(0, 0)).await;
+        put_tank(
+            &db,
+            &ProtTank {
+                plan: v0::ProtPlan::Server,
+                ..launched.clone()
+            },
+        )
+        .await;
+
+        let rec = Recorder::default();
+        run_clock(&db, &rec, &off, at(1, 1)).await;
+        run_clock(&db, &rec, &on, at(9, 1)).await;
+
+        let runtime = db.fetch_prot_runtime().await.unwrap();
+        assert_eq!(runtime.and_then(|runtime| runtime.burn_paused_at), None);
+        let resumed = tank(&db, &launched.id).await;
+        assert_eq!(resumed.pause_shift_for, Some(at(1, 1)));
+        assert_eq!(resumed.next_burn_day, Some(day(10)));
+        assert_eq!(resumed.stage, v0::ProtTankStage::Active);
+        assert_eq!(
+            balance_of(&db, &prot_tank_account(&launched.id)).await,
+            1_160
+        );
+        drop_db(&db).await;
+    }
+
+    /// The sweep gives back the pledges of a server goal past its date and
+    /// leaves a launching one, pledges held, even on a protected channel.
+    /// Control: `ProtGoal::is_server_plan` answers `false` (the launching one
+    /// is captured); or the sweep skips every server goal (the other two keep
+    /// their pledges).
+    #[tokio::test]
+    async fn the_sweep_returns_server_pledges_but_never_captures_them() {
+        let db = test_db().await;
+        let rules = rules();
+        let now = at(0, 0);
+        let (collecting, funded, launching) =
+            (world(&db).await, world(&db).await, world(&db).await);
+        let collecting_goal = launch_goal(&db, &collecting, 300, &rules, now).await;
+        let funded_goal = launch_goal(&db, &funded, 1_200, &rules, now).await;
+        let launching_goal = launch_goal(&db, &launching, 1_200, &rules, now).await;
+        launch_prot_goal(
+            &db,
+            &launching.owner,
+            &launching_goal,
+            v0::DataProtGoalLaunch {
+                channel_id: launching.channel.clone(),
+            },
+            &rules,
+            now,
+        )
+        .await
+        .expect("launch");
+        db.protect_channel(
+            &launching.channel,
+            &genesis(&launching.channel, &launching.owner.id, now),
+            timestamp_of(now),
+        )
+        .await
+        .expect("protect");
+        for id in [&collecting_goal, &funded_goal, &launching_goal] {
+            make_server_goal(&db, id).await;
+        }
+
+        // Too early for any of them
+        run_goals(&db, &rules, at(1, 0)).await;
+        assert_eq!(
+            goal(&db, &collecting_goal).await.state,
+            v0::ProtGoalState::Funding
+        );
+        assert_eq!(
+            goal(&db, &funded_goal).await.state,
+            v0::ProtGoalState::Funded
+        );
+
+        for days in [100, 101] {
+            run_goals(&db, &rules, at(days, 0)).await;
+            assert_eq!(
+                goal(&db, &collecting_goal).await.state,
+                v0::ProtGoalState::Expired
+            );
+            assert_eq!(
+                goal(&db, &funded_goal).await.state,
+                v0::ProtGoalState::Cancelled
+            );
+            for (w, id, pledged) in [
+                (&collecting, &collecting_goal, 300),
+                (&funded, &funded_goal, 1_200),
+            ] {
+                assert_eq!(
+                    balance_of(&db, &prot_user_account(&w.backer.id)).await,
+                    pledged
+                );
+                assert_eq!(balance_of(&db, &prot_hold_account(id)).await, 0);
+            }
+            let held = goal(&db, &launching_goal).await;
+            assert_eq!(held.state, v0::ProtGoalState::Launching);
+            assert_eq!(
+                balance_of(&db, &prot_hold_account(&launching_goal)).await,
+                1_200
+            );
+        }
+        // The protect hook does not capture it either
+        assert!(is_invalid_operation(&error_type(
+            land_protect(&db, &launching.channel, &rules, at(101, 1)).await
+        )));
+        // Nor can its owner cancel it: only its own release returns or runs it
+        assert!(is_invalid_operation(&error_type(
+            cancel_prot_goal(&db, &launching.owner, &launching_goal, &rules, at(101, 1)).await
+        )));
+        assert_eq!(
+            balance_of(&db, &prot_hold_account(&launching_goal)).await,
+            1_200
+        );
+        drop_db(&db).await;
+    }
+
+    /// Staff cannot terminate a server tank here: nothing is forfeited and
+    /// no pledge of its goals moves. Control: `ProtTank::is_server_plan`
+    /// answers `false`.
+    #[tokio::test]
+    async fn a_server_tank_is_not_terminated() {
+        let db = test_db().await;
+        let rules = rules();
+        let w = world(&db).await;
+        let launched = active_tank(&db, &w, &rules, at(0, 0)).await;
+        let stored = ProtTank {
+            plan: v0::ProtPlan::Server,
+            ..launched
+        };
+        put_tank(&db, &stored).await;
+        assert!(is_invalid_operation(&error_type(
+            terminate_prot_tank(&db, ADMIN, &stored.id, "abuse", at(0, 1)).await
+        )));
+        assert_eq!(tank(&db, &stored.id).await, stored);
+        assert_eq!(balance_of(&db, &prot_tank_account(&stored.id)).await, 1_160);
+        assert!(row(&db, &prot_key_forfeit_tank(&stored.id)).await.is_none());
+        drop_db(&db).await;
+    }
+
+    /// In a Protected server the routes refuse a goal, a pledge, a launch, a
+    /// top-up and a tier change before a day is billed; the retry of a top-up
+    /// that landed is answered, a pledge can be withdrawn and a goal
+    /// cancelled, and someone who cannot see the channel is told nothing.
+    /// Control: drop `refuse_protected_server` from `contribute_prot` or
+    /// `change_prot_tier` (the missed days are billed before the driver
+    /// refuses).
+    #[tokio::test]
+    async fn a_protected_server_refuses_channel_prot() {
+        let db = test_db().await;
+        let rules = rules();
+        let w = world(&db).await;
+        let launched = active_tank(&db, &w, &rules, at(0, 0)).await;
+        fund(&db, &w.backer.id, 1_000, at(0, 1)).await;
+        let landed = contribution(100);
+        contribute_prot(&db, &w.backer, &w.channel, landed.clone(), &rules, at(0, 1))
+            .await
+            .expect("top-up");
+        let open = launch_goal(&db, &w, 1_100, &rules, at(0, 1)).await;
+        make_protected_server(&db, &w.server).await;
+
+        let stored = tank(&db, &launched.id).await;
+        let now = at(3, 6);
+        let wallet = balance_of(&db, &prot_user_account(&w.backer.id)).await;
+        let refused = [
+            error_type(
+                contribute_prot(&db, &w.backer, &w.channel, contribution(100), &rules, now).await,
+            ),
+            error_type(
+                change_prot_tier(
+                    &db,
+                    &w.owner,
+                    &w.channel,
+                    v0::DataProtTier {
+                        slots: 25,
+                        nonce: Ulid::new().to_string(),
+                    },
+                    &rules,
+                    now,
+                )
+                .await,
+            ),
+            error_type(
+                create_prot_launch_goal(
+                    &db,
+                    &w.owner,
+                    &w.server,
+                    v0::DataProtLaunchGoal {
+                        slots: 10,
+                        days: 30,
+                        nonce: Ulid::new().to_string(),
+                    },
+                    &rules,
+                    now,
+                )
+                .await,
+            ),
+            error_type(pledge_prot(&db, &w.backer, &open, contribution(100), &rules, now).await),
+        ];
+        assert!(refused.iter().all(is_invalid_operation), "{refused:?}");
+        assert_eq!(tank(&db, &launched.id).await, stored);
+        assert!(row(&db, &prot_key_burn(&launched.id, &day(1)))
+            .await
+            .is_none());
+
+        let replay = contribute_prot(&db, &w.backer, &w.channel, landed, &rules, now)
+            .await
+            .expect("the stored top-up");
+        assert!(replay.already_applied);
+        assert_eq!(
+            balance_of(&db, &prot_user_account(&w.backer.id)).await,
+            wallet
+        );
+
+        let stranger = live(&db).await;
+        assert!(!is_invalid_operation(&error_type(
+            contribute_prot(&db, &stranger, &w.channel, contribution(100), &rules, now).await
+        )));
+
+        cancel_prot_goal(&db, &w.owner, &open, &rules, now)
+            .await
+            .expect("cancel");
+        assert_eq!(
+            balance_of(&db, &prot_user_account(&w.backer.id)).await,
+            wallet + 1_100
         );
         drop_db(&db).await;
     }

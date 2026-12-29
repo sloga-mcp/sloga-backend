@@ -59,6 +59,14 @@ impl<'a> RatelimitResolver<Request<'a>> for DeltaRatelimits {
                     ("bots", None)
                 }
                 ("channels", Some(id), _) => {
+                    // The seat list of a protected channel, read and signed
+                    // by its owner's device: one change can take a few
+                    // requests, and must not spend the budget typing, acks
+                    // and other channel routes share
+                    if extra == Some("seats") {
+                        return ("protected_seats", Some(id));
+                    }
+
                     // Vote casts / retractions (PUT+DELETE …/polls/<id>/vote)
                     // get their own bucket to stop vote-flip spam amplifying
                     // the count-only WS fan-out.
@@ -362,6 +370,21 @@ impl<'a> RatelimitResolver<Request<'a>> for DeltaRatelimits {
                 ("servers", Some(id), Method::Get) if extra == Some("audit_log") => {
                     ("audit_log", Some(id))
                 }
+                // The routes of a Protected server, keyed per server like the
+                // rest. They must sit ABOVE the ("servers", Some(id), _) arm:
+                // its 5 guard kicks and bans, which must keep working while
+                // seats and channels change
+                ("servers", Some(id), _) if extra == Some("protected_state") => {
+                    ("protected_state", Some(id))
+                }
+                ("servers", Some(id), _)
+                    if matches!(extra, Some("protected_members" | "protected_channels")) =>
+                {
+                    ("protected_server", Some(id))
+                }
+                ("servers", Some(id), _) if extra == Some("seat_request") => {
+                    ("seat_request", Some(id))
+                }
                 ("servers", Some(id), _) => ("servers", Some(id)),
                 // Passkey ceremonies and passkey management (/auth/passkey/*)
                 // get one counter of their own, so a burst of them neither
@@ -461,6 +484,16 @@ impl<'a> RatelimitResolver<Request<'a>> for DeltaRatelimits {
                 // versa. Per-target claim budgets, the join-intent slowmode
                 // and the ctl burst cap bound abuse of the individual routes
                 // independently of this counter.
+                //
+                // The routes of one group and of one channel are keyed by
+                // that id, as /channels/<id> is, so the work of one group
+                // never spends the budget of another: a call has a group of
+                // its own. Claims name their group only in the body, so all
+                // of them share one larger bucket. What names no id (group
+                // create, KeyPackage publish) stays on "mls".
+                ("mls", Some("groups"), _) if extra.is_some() => ("mls_groups", extra),
+                ("mls", Some("channels"), _) if extra.is_some() => ("mls_channels", extra),
+                ("mls", Some("key_packages"), _) if extra == Some("claim") => ("mls_claim", None),
                 ("mls", _, _) => ("mls", None),
                 // Event creation (keyed per server) and invites (keyed per event) get
                 // tight dedicated buckets — invites fan out to notifications in slice D.
@@ -649,8 +682,14 @@ impl<'a> RatelimitResolver<Request<'a>> for DeltaRatelimits {
             // loses (<= 9) — about 30 inside one window when everyone
             // arrives at once, which the previous 30 had no headroom over.
             // 60 leaves 2x; the per-target claim budget, the join-intent
-            // slowmode and the ctl burst cap still bound each route.
+            // slowmode and the ctl burst cap still bound each route. That
+            // was one counter for everything; each part of it keeps at
+            // least the 60 the whole had, claims twice that because one
+            // counter covers the claims of every group.
             "mls" => 60,
+            "mls_groups" => 60,
+            "mls_channels" => 60,
+            "mls_claim" => 120,
             "events_create" => 10,
             "events_invite" => 5,
             "events" => 30,
@@ -703,6 +742,14 @@ impl<'a> RatelimitResolver<Request<'a>> for DeltaRatelimits {
             // Storage meter: once per opened meter or picked file, and after
             // a refusal. 10 is ample for a person.
             "protected_storage" => 10,
+            // Seat lists: the routes were part of "channels" (15) before
+            "protected_seats" => 60,
+            // A Protected server: the snapshot apps read it from, the
+            // changes its owner makes, and a person asking for a seat, which
+            // is once a day
+            "protected_state" => 30,
+            "protected_server" => 20,
+            "seat_request" => 5,
             // The owner's release of the uploads under way: one click, and
             // one retry
             "protected_storage_release" => 2,
@@ -978,8 +1025,10 @@ mod tests {
         assert_eq!(intent.status(), Status::Ok);
         assert_eq!(limit(&intent), 60);
 
+        // Nothing here names a group, so it spends no group's budget
         let packages = client.put("/mls/key_packages").dispatch();
-        assert_eq!(bucket(&packages), bucket(&intent));
+        assert_eq!(limit(&packages), 60);
+        assert_ne!(bucket(&packages), bucket(&intent));
 
         let any = client.get("/sync/settings").dispatch();
         assert_eq!(limit(&any), 20);
@@ -1041,12 +1090,151 @@ mod tests {
             Some("53"),
             "67 of 120 listings spent"
         );
+        let intent = client.post("/mls/groups/01GRP/join_intent").dispatch();
+        assert_eq!(intent.status(), Status::Ok);
+        assert_eq!(
+            intent.headers().get_one("X-RateLimit-Remaining"),
+            Some("29"),
+            "31 of the group's 60 calls spent"
+        );
         let packages = client.put("/mls/key_packages").dispatch();
         assert_eq!(packages.status(), Status::Ok);
         assert_eq!(
             packages.headers().get_one("X-RateLimit-Remaining"),
-            Some("29"),
-            "31 of 60 delivery-service calls spent"
+            Some("59"),
+            "and none of the budget of the routes that name no group"
+        );
+    }
+
+    /// Where every MLS route is counted: per group, per channel, claims on
+    /// their own, the rest together. The 0.8 prefix resolves the same.
+    ///
+    /// Controls: moving the plain `mls` arm above the others; dropping the
+    /// id from a key.
+    #[test]
+    fn mls_routes_are_counted_per_group_and_channel() {
+        use revolt_ratelimits::ratelimiter::RatelimitResolver;
+
+        let client = client();
+        for prefix in ["", "/0.8"] {
+            for route in [
+                "join_intent",
+                "commits",
+                "messages",
+                "welcome",
+                "history_links",
+            ] {
+                let path = format!("{prefix}/mls/groups/01GRP/{route}");
+                for request in [
+                    client.get(path.as_str()),
+                    client.post(path.as_str()),
+                    client.put(path.as_str()),
+                ] {
+                    assert_eq!(
+                        DeltaRatelimits.resolve_bucket(&*request),
+                        ("mls_groups", Some("01GRP")),
+                        "{path}"
+                    );
+                }
+            }
+            for route in ["open_group", "text_group"] {
+                let path = format!("{prefix}/mls/channels/01CHN/{route}");
+                assert_eq!(
+                    DeltaRatelimits.resolve_bucket(&*client.get(path.as_str())),
+                    ("mls_channels", Some("01CHN")),
+                    "{path}"
+                );
+            }
+            assert_eq!(
+                DeltaRatelimits
+                    .resolve_bucket(&*client.post(format!("{prefix}/mls/key_packages/claim"))),
+                ("mls_claim", None)
+            );
+            assert_eq!(
+                DeltaRatelimits.resolve_bucket(&*client.put(format!("{prefix}/mls/key_packages"))),
+                ("mls", None)
+            );
+            assert_eq!(
+                DeltaRatelimits.resolve_bucket(&*client.post(format!("{prefix}/mls/groups"))),
+                ("mls", None)
+            );
+        }
+
+        for (name, expected) in [
+            ("mls", 60),
+            ("mls_groups", 60),
+            ("mls_channels", 60),
+            ("mls_claim", 120),
+        ] {
+            assert_eq!(
+                DeltaRatelimits.resolve_bucket_limit(name),
+                expected,
+                "{name}"
+            );
+        }
+    }
+
+    /// One group used up leaves the group of a call, the claims and the
+    /// other MLS routes untouched.
+    ///
+    /// Control: `("mls", _, _) => ("mls", None)` for everything, as before.
+    #[test]
+    fn one_group_never_starves_another() {
+        let client = client();
+        for _ in 0..60 {
+            assert_eq!(
+                client
+                    .post("/mls/groups/01TEXT/join_intent")
+                    .dispatch()
+                    .status(),
+                Status::Ok
+            );
+        }
+        assert_eq!(
+            client
+                .post("/mls/groups/01TEXT/join_intent")
+                .dispatch()
+                .status(),
+            Status::TooManyRequests
+        );
+
+        let call = client.post("/mls/groups/01CALL/join_intent").dispatch();
+        assert_eq!(call.status(), Status::Ok);
+        assert_eq!(call.headers().get_one("X-RateLimit-Remaining"), Some("59"));
+        // Not mounted here: the fairing has counted it by the time it 404s
+        let claim = client.post("/mls/key_packages/claim").dispatch();
+        assert_ne!(claim.status(), Status::TooManyRequests);
+        assert_eq!(limit(&claim), 120);
+        assert_eq!(
+            client.put("/mls/key_packages").dispatch().status(),
+            Status::Ok
+        );
+    }
+
+    /// Seat lists are counted per channel in their own bucket, for the read
+    /// and the write; the other channel routes keep theirs.
+    ///
+    /// Control: dropping the arm answers `channels`, which has 15.
+    #[test]
+    fn seat_lists_have_their_own_bucket() {
+        use revolt_ratelimits::ratelimiter::RatelimitResolver;
+
+        let client = channels_client();
+        for prefix in ["", "/0.8"] {
+            let path = format!("{prefix}/channels/01CHN/seats");
+            for request in [client.get(path.as_str()), client.put(path.as_str())] {
+                assert_eq!(
+                    DeltaRatelimits.resolve_bucket(&*request),
+                    ("protected_seats", Some("01CHN")),
+                    "{path}"
+                );
+            }
+        }
+        assert_eq!(DeltaRatelimits.resolve_bucket_limit("protected_seats"), 60);
+        assert_eq!(DeltaRatelimits.resolve_bucket_limit("channels"), 15);
+        assert_eq!(
+            DeltaRatelimits.resolve_bucket(&*client.put("/channels/01CHN/rc_capable")),
+            ("channels", Some("01CHN"))
         );
     }
 
@@ -1129,8 +1317,8 @@ mod tests {
         }
         assert_eq!(
             DeltaRatelimits.resolve_bucket(&*client.get("/channels/01CHN/seats")),
-            ("channels", Some("01CHN")),
-            "the seats route must still land on the channels bucket"
+            ("protected_seats", Some("01CHN")),
+            "the seats route has a bucket of its own too"
         );
 
         let read = client.get("/channels/01CHN/protected_storage").dispatch();
@@ -2060,6 +2248,84 @@ mod tests {
         assert_ne!(poll.status(), Status::TooManyRequests);
         assert_eq!(limit(&poll), 30);
         assert_ne!(bucket(&poll), bucket(&first));
+    }
+
+    /// The routes of a Protected server have their own buckets, per server
+    /// and for every method; what is under `protected_channels` counts with
+    /// it. Everything else on the server stays on `servers`, so its owner can
+    /// kick while seats change.
+    ///
+    /// Controls: moving the plain `servers` arm above them; matching `extra`
+    /// by prefix (the last two cases).
+    #[test]
+    fn protected_server_routes_have_their_own_buckets() {
+        use revolt_ratelimits::ratelimiter::RatelimitResolver;
+
+        let client = servers_client();
+        for prefix in ["", "/0.8"] {
+            for (route, expected) in [
+                ("protected_state", "protected_state"),
+                ("protected_members", "protected_server"),
+                ("protected_channels", "protected_server"),
+                ("protected_channels/reserve", "protected_server"),
+                ("seat_request", "seat_request"),
+                ("bans/01USR", "servers"),
+                ("members/01USR", "servers"),
+                ("protected", "servers"),
+                ("seat_requests", "servers"),
+            ] {
+                let path = format!("{prefix}/servers/01SRV/{route}");
+                for request in [
+                    client.get(path.as_str()),
+                    client.post(path.as_str()),
+                    client.put(path.as_str()),
+                    client.delete(path.as_str()),
+                ] {
+                    assert_eq!(
+                        DeltaRatelimits.resolve_bucket(&*request),
+                        (expected, Some("01SRV")),
+                        "{path}"
+                    );
+                }
+            }
+        }
+
+        for (name, expected) in [
+            ("protected_state", 30),
+            ("protected_server", 20),
+            ("seat_request", 5),
+            ("servers", 5),
+        ] {
+            assert_eq!(
+                DeltaRatelimits.resolve_bucket_limit(name),
+                expected,
+                "{name}"
+            );
+        }
+
+        // Through the fairing: a used-up change bucket leaves the owner's
+        // other routes alone. Nothing is mounted under these paths, so each
+        // request 404s after it was counted
+        for _ in 0..20 {
+            assert_ne!(
+                client
+                    .put("/servers/01SRV/protected_members")
+                    .dispatch()
+                    .status(),
+                Status::TooManyRequests
+            );
+        }
+        assert_eq!(
+            client
+                .post("/servers/01SRV/protected_channels")
+                .dispatch()
+                .status(),
+            Status::TooManyRequests
+        );
+        assert_eq!(
+            client.get("/servers/01SRV/bans").dispatch().status(),
+            Status::Ok
+        );
     }
 
     /// GET /servers/<id>/audit_log resolves to its own per-server bucket;

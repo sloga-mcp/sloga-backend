@@ -5444,4 +5444,124 @@ mod test {
             "being turned into an account",
         );
     }
+
+    /// The calls of a Protected server take a member's device and refuse a
+    /// staff account that is a member, whose permissions would let it
+    /// connect; a staff account that is not a member lacks even those. The
+    /// staff account that created and owns the server joins. Controls: the
+    /// `refuse_call_outsider` call dropped from `voice_mode_gate_with` (the
+    /// staff member is admitted); `are_we_privileged` answering `privileged`
+    /// alone (the staff stranger is refused by the gate and not for want of a
+    /// permission).
+    #[test]
+    fn a_protected_servers_call_takes_members_and_no_staff() {
+        crate::util::test::rt().block_on(a_protected_servers_call_takes_members_and_no_staff_case())
+    }
+
+    async fn a_protected_servers_call_takes_members_and_no_staff_case() {
+        use super::protected_calls_fixture::{make_staff, new_protected_calls};
+
+        let harness = TestHarness::new().await;
+        let (_, owner_session, mut owner) = harness.new_user().await;
+        let (_, member_session, member) = harness.new_user().await;
+        let (_, staff_session, mut staff) = harness.new_user().await;
+        let (_, stranger_session, mut stranger) = harness.new_user().await;
+        for user in [&mut owner, &mut staff, &mut stranger] {
+            make_staff(&harness, user).await;
+        }
+        let (_, channel) = new_protected_calls(&harness, &owner, &[&member, &staff]).await;
+
+        for (user, session, seed, refused, what) in [
+            (&owner, &owner_session, 0x61, None, "the staff owner"),
+            (&member, &member_session, 0x62, None, "a member"),
+            (
+                &staff,
+                &staff_session,
+                0x63,
+                Some((Status::BadRequest, "InvalidOperation")),
+                "a staff member",
+            ),
+            (
+                &stranger,
+                &stranger_session,
+                0x64,
+                Some((Status::Forbidden, "MissingPermission")),
+                "a staff account that never joined",
+            ),
+        ] {
+            let device = harness.new_e2ee_device(user, &session.id, seed).await;
+            let body = join_body(Some(&device.device_id), Some(2));
+            let answer = join_with(&harness, &session.token, channel.id(), body).await;
+            match refused {
+                None => assert_admitted(&answer, what),
+                Some((status, kind)) => {
+                    assert_eq!(answer.0, status, "{what}: {}", answer.1);
+                    assert_eq!(answer.1["type"], kind, "{what}: {}", answer.1);
+                }
+            }
+        }
+    }
+}
+
+/// A Protected server with a voice channel for the tests of the routes that
+/// seat somebody in a call, stored directly: no route makes one yet
+#[cfg(test)]
+pub(super) mod protected_calls_fixture {
+    use crate::util::test::TestHarness;
+    use revolt_database::{Channel, PartialUser, Server, User};
+
+    /// Make a stored account a staff account
+    pub async fn make_staff(harness: &TestHarness, user: &mut User) {
+        user.update(
+            &harness.db,
+            PartialUser {
+                privileged: Some(true),
+                ..Default::default()
+            },
+            vec![],
+        )
+        .await
+        .expect("a staff account");
+    }
+
+    /// A Protected server that `owner` created and owns, with `owner` and
+    /// `members` as its members, and its one voice channel, Encrypted-only
+    /// and without a text chat
+    pub async fn new_protected_calls(
+        harness: &TestHarness,
+        owner: &User,
+        members: &[&User],
+    ) -> (Server, Channel) {
+        let (ordinary, _) = harness.new_server(owner).await;
+        let server_id = ulid::Ulid::new().to_string();
+        let channel: Channel = serde_json::from_value(serde_json::json!({
+            "channel_type": "TextChannel",
+            "_id": ulid::Ulid::new().to_string(),
+            "server": server_id,
+            "name": "calls",
+            "voice": { "e2ee_mode": "EncryptedOnly" },
+            "no_text": true,
+        }))
+        .expect("a voice channel");
+
+        let server = Server {
+            id: server_id,
+            channels: vec![channel.id().to_string()],
+            system_messages: None,
+            protected_mode: true,
+            ..ordinary
+        };
+        harness.db.insert_server(&server).await.expect("`Server`");
+        harness
+            .db
+            .insert_channel(&channel)
+            .await
+            .expect("`Channel`");
+        harness.join_server(&server, owner).await;
+        for member in members {
+            harness.join_server(&server, member).await;
+        }
+
+        (server, channel)
+    }
 }

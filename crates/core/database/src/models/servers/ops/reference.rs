@@ -57,6 +57,8 @@ impl AbstractServers for ReferenceDb {
         partial: &PartialServer,
         remove: Vec<FieldsServer>,
     ) -> Result<()> {
+        partial.refuse_protected_mode()?;
+
         let mut servers = self.servers.lock().await;
         if let Some(server) = servers.get_mut(id) {
             for field in remove {
@@ -69,6 +71,16 @@ impl AbstractServers for ReferenceDb {
         } else {
             Err(create_error!(NotFound))
         }
+    }
+
+    /// Add a channel to the end of a server's stored channel list
+    async fn push_server_channel(&self, server_id: &str, channel_id: &str) -> Result<()> {
+        let mut servers = self.servers.lock().await;
+        let server = servers
+            .get_mut(server_id)
+            .ok_or_else(|| create_error!(NotFound))?;
+        server.channels.push(channel_id.to_string());
+        Ok(())
     }
 
     /// Delete a server by its id

@@ -14,6 +14,8 @@ use rocket::serde::json::Json;
 use rocket::State;
 use validator::Validate;
 
+use crate::routes::channels::protected_seat_validation::require_protected_server_growth;
+
 /// # Create Channel
 ///
 /// Create a new Text or Voice channel.
@@ -42,6 +44,17 @@ pub async fn create_server_channel(
     let mut query = DatabasePermissionQuery::new(db, &user).server(&server);
     let permissions = calculate_server_permissions(&mut query).await;
     permissions.throw_if_lacking_channel_permission(ChannelPermission::ManageChannel)?;
+
+    // A Protected server takes voice channels only, and never as the AFK
+    // channel, and none while such servers can't be made. Refused before
+    // anything is written.
+    let data = if server.protected_mode {
+        let data = protected_server_request(data)?;
+        require_protected_server_growth().await?;
+        data
+    } else {
+        data
+    };
 
     // Voice settings are checked and put in their stored form before
     // anything is created, and after the permission check: the rules bind
@@ -260,6 +273,26 @@ async fn new_voice_settings(
     let config = revolt_config::config().await;
 
     new_voice_settings_with(voice, config.features.voice_e2ee_mode.enabled)
+}
+
+/// The request for a new channel in a Protected server, or the refusal
+/// (`InvalidOperation`): only a voice channel is made here. See
+/// `Channel::protected_server_voice`.
+///
+/// The mode is taken out: `Channel::create_server_channel` sets it to
+/// Encrypted only there, whatever was sent, so the switch for choosing one
+/// has no say.
+fn protected_server_request(
+    data: v0::DataCreateServerChannel,
+) -> Result<v0::DataCreateServerChannel> {
+    let voice = Channel::protected_server_voice(&data)?;
+    Ok(v0::DataCreateServerChannel {
+        voice: Some(v0::VoiceInformation {
+            e2ee_mode: None,
+            ..voice.into()
+        }),
+        ..data
+    })
 }
 
 /// The rows a `channel_create` audit entry gains for voice settings that are
@@ -1412,6 +1445,208 @@ mod tests {
             .as_str()
             .expect("a channel id")
             .to_string()
+    }
+
+    /// In a Protected server only a voice channel is asked for, with no mode
+    /// of its own.
+    /// Controls: `protected_server_voice` not asked; the mode left in the
+    /// request (the switched-off mode feature then refuses it)
+    #[test]
+    fn a_protected_server_is_asked_for_voice_channels_only() {
+        use super::protected_server_request;
+
+        let voice = |e2ee_mode| {
+            Some(v0::VoiceInformation {
+                max_users: Some(5),
+                disabled: false,
+                e2ee_mode,
+                allow_guests: None,
+            })
+        };
+        let request = |channel_type, voice| v0::DataCreateServerChannel {
+            afk: None,
+            ..data(channel_type, voice)
+        };
+        for mode in [
+            None,
+            Some(v0::VoiceE2eeMode::Automatic),
+            Some(v0::VoiceE2eeMode::EncryptedOnly),
+        ] {
+            let sent = request(v0::LegacyServerChannelType::Voice, voice(mode));
+            let asked = protected_server_request(sent).expect("a voice channel");
+            assert_eq!(asked.voice, voice(None), "{mode:?}");
+            new_voice_settings_with(asked.voice.as_ref(), false).expect("no mode to switch on");
+        }
+        for refused in [
+            request(v0::LegacyServerChannelType::Text, None),
+            request(v0::LegacyServerChannelType::Text, voice(None)),
+            request(v0::LegacyServerChannelType::Forum, None),
+            request(
+                v0::LegacyServerChannelType::Voice,
+                voice(Some(v0::VoiceE2eeMode::Open)),
+            ),
+            data(v0::LegacyServerChannelType::Voice, None),
+        ] {
+            let error = protected_server_request(refused.clone()).expect_err("refused");
+            assert!(
+                matches!(error.error_type, ErrorType::InvalidOperation),
+                "{:?}: {:?}",
+                refused,
+                error
+            );
+        }
+    }
+
+    // Compile-only without RabbitMQ: see the behavior section note above.
+    #[test]
+    fn a_protected_server_gains_voice_channels_only() {
+        crate::util::test::rt()
+            .block_on(Box::pin(a_protected_server_gains_voice_channels_only_case()))
+    }
+
+    /// Through the route, with Protected servers on and the switch for the
+    /// mode off: the owner makes a voice channel by the request of an old app
+    /// and of a new one, each stored Encrypted only and without a text chat,
+    /// audited, and closed to someone who is not a member. Everything else is
+    /// refused with nothing stored, and a member without the permission is
+    /// told only that. Every request has a server of its own, as creations
+    /// are limited per server.
+    ///
+    /// Controls: `server.protected_mode` not read in the route (the mode and
+    /// `afk` are then answered by their own rules); `no_text` not stamped
+    /// (the outsider is let in)
+    async fn a_protected_server_gains_voice_channels_only_case() {
+        use crate::routes::servers::server_create::tests::{protected_server, servers_on, staff};
+        use crate::util::test::TestHarness;
+        use rocket::http::Status;
+
+        servers_on().await;
+        let harness = TestHarness::new().await;
+        assert!(
+            !revolt_config::config()
+                .await
+                .features
+                .voice_e2ee_mode
+                .enabled,
+            "the control: the feature is off in the test config"
+        );
+        let (session, owner) = staff(&harness).await;
+        let (_, other_session, other) = harness.new_user().await;
+
+        for body in [
+            serde_json::json!({ "type": "Voice", "name": "v" }),
+            serde_json::json!({
+                "type": "Voice", "name": "v", "voice": { "e2ee_mode": "EncryptedOnly" }
+            }),
+        ] {
+            let server = protected_server(&harness, &owner).await;
+            let (status, text) =
+                post_channel(&harness, &session.token, &server.id, &body, None).await;
+            assert_eq!(status, Status::Ok, "{}: {}", body, text);
+            let id = created_id(&text);
+            let channel = harness.db.fetch_channel(&id).await.expect("the channel");
+            assert!(channel.refuse_no_text().is_err(), "{}: {:?}", body, channel);
+            let voice = channel.stored_voice().expect("a voice channel");
+            assert!(voice.encrypted_only_without_guests(), "{:?}", voice);
+            let stored = harness.db.fetch_server(&server.id).await.expect("server");
+            assert_eq!(stored.channels.len(), 2, "{:?}", stored.channels);
+            assert_eq!(stored.channels[1], id);
+            assert_eq!(audit_entries(&harness, &server.id).await.len(), 1);
+
+            let outsider = revolt_database::refuse_call_outsider(&harness.db, &other, &channel)
+                .await
+                .expect("every row can be read");
+            assert!(outsider.is_err(), "{}", body);
+            let own = revolt_database::refuse_call_outsider(&harness.db, &owner, &channel)
+                .await
+                .expect("every row can be read");
+            assert!(own.is_ok(), "{}", body);
+        }
+
+        for body in [
+            serde_json::json!({ "type": "Text", "name": "t" }),
+            serde_json::json!({ "type": "Text", "name": "t", "announcement": true }),
+            serde_json::json!({ "type": "Forum", "name": "f" }),
+            serde_json::json!({ "type": "Voice", "name": "v", "afk": true }),
+            serde_json::json!({
+                "type": "Voice", "name": "v", "afk": true, "afk_timeout_never": true
+            }),
+            serde_json::json!({ "type": "Voice", "name": "v", "voice": { "e2ee_mode": "Open" } }),
+        ] {
+            let server = protected_server(&harness, &owner).await;
+            let (status, text) =
+                post_channel(&harness, &session.token, &server.id, &body, None).await;
+            assert_eq!(status, Status::BadRequest, "{}: {}", body, text);
+            assert!(text.contains("InvalidOperation"), "{}: {}", body, text);
+            let stored = harness.db.fetch_server(&server.id).await.expect("server");
+            assert_eq!(stored, server, "{}", body);
+            let rows = harness.db.fetch_channel_ids_by_server(&server.id).await;
+            assert_eq!(rows.expect("ids"), server.channels, "{}", body);
+            assert!(audit_entries(&harness, &server.id).await.is_empty());
+        }
+
+        let server = protected_server(&harness, &owner).await;
+        let body = serde_json::json!({ "type": "Voice", "name": "v" });
+        revolt_database::Member::create(&harness.db, &server, &other, None)
+            .await
+            .expect("member");
+        let (status, text) =
+            post_channel(&harness, &other_session.token, &server.id, &body, None).await;
+        assert_eq!(status, Status::Forbidden, "{}", text);
+        assert!(text.contains("MissingPermission"), "{}", text);
+    }
+
+    // Compile-only without RabbitMQ: see the behavior section note above.
+    #[test]
+    fn a_protected_server_gains_no_channel_while_the_switches_are_off() {
+        crate::util::test::rt().block_on(Box::pin(
+            a_protected_server_gains_no_channel_while_the_switches_are_off_case(),
+        ))
+    }
+
+    /// The configuration of the tests, where Protected servers can't be made:
+    /// a voice channel for one that is there names the switch. A request that
+    /// would be refused with them on, too, gets the same answer as then.
+    /// Nothing is stored either way.
+    ///
+    /// Controls: the switch not asked in the route (the channel is made); the
+    /// switch asked before the request is looked at
+    async fn a_protected_server_gains_no_channel_while_the_switches_are_off_case() {
+        use crate::routes::servers::protected_state::fixture::store_server;
+        use crate::routes::servers::server_create::tests::staff;
+        use crate::util::test::TestHarness;
+        use rocket::http::Status;
+
+        let harness = TestHarness::new().await;
+        let (session, owner) = staff(&harness).await;
+        let (server, _) = store_server(&harness, &owner).await;
+        for (body, error) in [
+            (
+                serde_json::json!({ "type": "Voice", "name": "v" }),
+                "FeatureDisabled",
+            ),
+            (
+                serde_json::json!({ "type": "Text", "name": "t" }),
+                "InvalidOperation",
+            ),
+            (
+                serde_json::json!({ "type": "Voice", "name": "v", "afk": true }),
+                "InvalidOperation",
+            ),
+        ] {
+            let (status, text) =
+                post_channel(&harness, &session.token, &server.id, &body, None).await;
+            assert_eq!(status, Status::BadRequest, "{}: {}", body, text);
+            let answer: serde_json::Value = serde_json::from_str(&text).expect("an error");
+            assert_eq!(answer["type"], error, "{}", body);
+            if error == "FeatureDisabled" {
+                assert_eq!(answer["feature"], "protected_servers", "{}", body);
+            }
+            let stored = harness.db.fetch_server(&server.id).await.expect("server");
+            assert_eq!(stored, server, "{}", body);
+            let rows = harness.db.fetch_channel_ids_by_server(&server.id).await;
+            assert_eq!(rows.expect("ids"), server.channels, "{}", body);
+        }
     }
 
     // Compile-only without RabbitMQ: see the behavior section note above.

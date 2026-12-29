@@ -405,6 +405,22 @@ pub struct ProtectedChannelsFeature {
     /// Whether clients may offer the owner recovery flow. As configured;
     /// a client reads an absent value (an older server) as false
     pub owner_recovery: bool,
+    /// Whether Protected servers can be created and grow. The effective
+    /// value: false while anything they need is off
+    pub servers: bool,
+    /// Most protected text channels in one Protected server
+    pub server_max_text_channels: u32,
+    /// Sizes a Protected server can be given
+    pub server_sizes: Vec<ProtectedServerSizeFeature>,
+}
+
+/// # Protected Server Size
+#[derive(Serialize, JsonSchema, Debug)]
+pub struct ProtectedServerSizeFeature {
+    /// Most people seated at once across the whole server
+    pub seats: u32,
+    /// Devices each of them may use
+    pub devices: u32,
 }
 
 /// # E2EE Capabilities
@@ -746,6 +762,19 @@ pub fn root_config(config: Settings, passkeys_usable: bool) -> RevoltConfig {
     let protected_attachments =
         config.features.e2ee_enabled && config.features.protected_channels.attachments;
 
+    // The one gate the routes ask
+    let protected_servers = config.features.can_create_protected_servers();
+    let protected_server_sizes = config
+        .features
+        .protected_channels
+        .server_sizes
+        .iter()
+        .map(|size| ProtectedServerSizeFeature {
+            seats: size.seats,
+            devices: size.devices,
+        })
+        .collect();
+
     RevoltConfig {
         revolt: env!("CARGO_PKG_VERSION").to_string(),
         features: RevoltFeatures {
@@ -863,6 +892,12 @@ pub fn root_config(config: Settings, passkeys_usable: bool) -> RevoltConfig {
                 // As configured: the remote off switch of the client's
                 // recovery flow; no route reads it
                 owner_recovery: config.features.protected_channels.owner_recovery,
+                servers: protected_servers,
+                server_max_text_channels: config
+                    .features
+                    .protected_channels
+                    .server_max_text_channels,
+                server_sizes: protected_server_sizes,
             },
             e2ee: E2EEFeature {
                 // A capability of this build, not a setting
@@ -1208,7 +1243,7 @@ mod test {
         let advert = fetch_protected_channels_advert().await;
 
         // `attachments` is always sent; its two limits only while it is true
-        assert_eq!(advert.len(), 7, "advert fields: {advert:?}");
+        assert_eq!(advert.len(), 10, "advert fields: {advert:?}");
         assert_eq!(
             advert["attachments"].as_bool(),
             Some(false),
@@ -1252,13 +1287,81 @@ mod test {
         })
     }
 
+    /// Protected servers are advertised only while every switch they need is
+    /// on; the limit and the sizes are always sent, as configured.
+    ///
+    /// Control: `servers` read from its own key alone.
+    #[test]
+    fn root_advertises_protected_servers_only_with_every_switch_on() {
+        crate::util::test::rt().block_on(async {
+            let mut on = revolt_config::config().await;
+            on.features.e2ee_enabled = true;
+            on.features.media_e2ee_enabled = true;
+            let protected = &mut on.features.protected_channels;
+            protected.enabled = true;
+            protected.formats_v2 = true;
+            protected.history_setting = true;
+            protected.servers = true;
+            protected.server_max_text_channels = 7;
+            protected.server_sizes = vec![
+                revolt_config::ProtectedServerSize {
+                    seats: 10,
+                    devices: 3,
+                },
+                revolt_config::ProtectedServerSize {
+                    seats: 25,
+                    devices: 4,
+                },
+            ];
+
+            let advert = |config: revolt_config::Settings| {
+                let body = serde_json::to_value(super::root_config(config, false)).unwrap();
+                body["features"]["protected_channels"].clone()
+            };
+            let answer = advert(on.clone());
+            assert_eq!(answer["servers"], serde_json::json!(true));
+
+            type Darken = fn(&mut revolt_config::Settings);
+            let cases: [(&str, Darken); 6] = [
+                ("servers", |c| c.features.protected_channels.servers = false),
+                ("enabled", |c| c.features.protected_channels.enabled = false),
+                ("formats_v2", |c| {
+                    c.features.protected_channels.formats_v2 = false
+                }),
+                ("history_setting", |c| {
+                    c.features.protected_channels.history_setting = false
+                }),
+                ("e2ee_enabled", |c| c.features.e2ee_enabled = false),
+                ("media_e2ee_enabled", |c| {
+                    c.features.media_e2ee_enabled = false
+                }),
+            ];
+            for (name, darken) in cases {
+                let mut config = on.clone();
+                darken(&mut config);
+                let answer = advert(config);
+                assert_eq!(answer["servers"], serde_json::json!(false), "{}", name);
+                assert_eq!(answer["server_max_text_channels"], 7, "{}", name);
+                assert_eq!(
+                    answer["server_sizes"],
+                    serde_json::json!([
+                        { "seats": 10, "devices": 3 },
+                        { "seats": 25, "devices": 4 },
+                    ]),
+                    "{}",
+                    name
+                );
+            }
+        })
+    }
+
     /// The test config sets neither S4 key on (and names no `ios` at all),
     /// so both advertise false: the advert defaults to off
     #[test]
     fn protected_channels_advert_defaults_history_setting_and_ios_off() {
         crate::util::test::rt().block_on(async {
             let advert = fetch_protected_channels_advert().await;
-            assert_eq!(advert.len(), 7, "advert fields: {advert:?}");
+            assert_eq!(advert.len(), 10, "advert fields: {advert:?}");
             assert_eq!(
                 advert["history_setting"].as_bool(),
                 Some(false),
@@ -1293,7 +1396,7 @@ mod test {
             .await;
 
             let advert = fetch_protected_channels_advert().await;
-            assert_eq!(advert.len(), 7, "advert fields: {advert:?}");
+            assert_eq!(advert.len(), 10, "advert fields: {advert:?}");
             assert_eq!(
                 advert["owner_recovery"].as_bool(),
                 Some(false),
@@ -1429,7 +1532,7 @@ mod test {
             !advert.contains_key("attachments_per_message"),
             "advert: {advert:?}"
         );
-        assert_eq!(advert.len(), 7, "advert fields: {advert:?}");
+        assert_eq!(advert.len(), 10, "advert fields: {advert:?}");
     }
 
     /// `attachments` true, and both limits on the wire
@@ -1449,7 +1552,7 @@ mod test {
             Some(5),
             "advert: {advert:?}"
         );
-        assert_eq!(advert.len(), 9, "advert fields: {advert:?}");
+        assert_eq!(advert.len(), 12, "advert fields: {advert:?}");
     }
 
     /// S3-B0: with the flag off the advert says so and names no limits

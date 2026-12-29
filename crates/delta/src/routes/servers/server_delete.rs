@@ -1,4 +1,5 @@
 use revolt_database::{
+    prot_check_server_delete,
     util::{
         guest_teardown::{finish_guest_removal, GuestRemovalCause, GuestScope},
         reference::Reference,
@@ -28,29 +29,41 @@ pub async fn delete(
 ) -> Result<EmptyResponse> {
     let GuestOrUser(user) = user;
     let server = target.as_server(db).await?;
-    let member = db.fetch_member(target.id, &user.id).await?;
 
     if server.owner == user.id {
+        // No membership is asked of the owner: a create or a delete that
+        // stopped half way leaves them the server, but maybe not that row.
+        //
         // A guest never owns a server. Should a row ever say so, a guest
         // still deletes nothing.
         if user.is_guest() {
             return Err(create_error!(GuestNotAllowed));
         }
 
-        for channel_id in &server.channels {
-            delete_voice_channel(
-                db,
-                voice_client,
-                &UserVoiceChannel {
-                    id: channel_id.clone(),
-                    server_id: Some(server.id.clone()),
-                },
-            )
-            .await?;
+        // Asked before any call is ended: a server whose delete is refused
+        // keeps its calls
+        prot_check_server_delete(db, &server.id).await?;
+
+        // `Server::delete` ends a Protected server's calls itself, once
+        // nobody can add a channel any more
+        if !server.protected_mode {
+            for channel_id in &server.channels {
+                delete_voice_channel(
+                    db,
+                    voice_client,
+                    &UserVoiceChannel {
+                        id: channel_id.clone(),
+                        server_id: Some(server.id.clone()),
+                    },
+                )
+                .await?;
+            }
         }
 
         server.delete(db).await
     } else {
+        let member = db.fetch_member(target.id, &user.id).await?;
+
         // The membership is removed FIRST (AFK S-3 S6A-1), as a kick and a
         // ban do, so a rejoin racing the eviction below is refused by the
         // join-time Connect re-check (S-3 D-3), which also closes the
@@ -122,6 +135,7 @@ mod test {
     use crate::util::test::TestHarness;
     use iso8601_timestamp::Timestamp;
     use revolt_database::{
+        events::client::EventV1,
         voice::{
             create_voice_state, delete_channel_node, delete_channel_voice_state,
             get_user_voice_channel_in_server, get_voice_channel_members, is_in_voice_channel,
@@ -132,6 +146,23 @@ mod test {
     };
     use revolt_models::v0;
     use rocket::http::{Header, Status};
+
+    /// A delete that will be refused ends no call: the route asks before its
+    /// first `delete_voice_channel`. Control: the question moved below the
+    /// loop, or dropped.
+    #[test]
+    fn a_refused_delete_is_known_before_any_call_ends() {
+        const SOURCE: &str = include_str!("server_delete.rs");
+
+        let body = &SOURCE[..SOURCE.find("#[cfg(test)]").expect("the tests")];
+        let position = |needle: &str| {
+            assert_eq!(body.matches(needle).count(), 1, "`{needle}`");
+            body.find(needle).expect("counted above")
+        };
+        let question = position("prot_check_server_delete(db, &server.id).await?;");
+        assert!(position("if server.owner == user.id {") < question);
+        assert!(question < position("            delete_voice_channel("));
+    }
 
     // ---- behavior (needs RabbitMQ and Redis) ------------------------------
     //
@@ -463,6 +494,156 @@ mod test {
             (0, false, false, false),
             "the user is evicted before the error is answered"
         );
+    }
+
+    // Compile-only without RabbitMQ and Redis: see the section note above.
+    #[test]
+    fn a_protected_server_is_deleted_once_its_calls_can_be_ended() {
+        crate::util::test::rt().block_on(Box::pin(
+            a_protected_server_is_deleted_once_its_calls_can_be_ended_case(),
+        ))
+    }
+
+    /// Someone is in a call on a node that can't be reached: the owner's
+    /// delete fails, and the server is as it was, with no protection row
+    /// left from the attempt. Once the call can be ended, deleting again
+    /// finishes, also without the owner's membership. The channel with the
+    /// call is not in the server's list, so the calls are found from the
+    /// stored channels.
+    ///
+    /// Controls: the calls not ended by `Server::delete` (the first delete
+    /// succeeds); the state not put back; the calls taken from the list; the
+    /// owner's membership asked for
+    async fn a_protected_server_is_deleted_once_its_calls_can_be_ended_case() {
+        use crate::routes::servers::server_create::tests::{protected_server, servers_on, staff};
+        use revolt_database::PartialServer;
+
+        servers_on().await;
+        let harness = TestHarness::new().await;
+        let (session, owner) = staff(&harness).await;
+        let server = protected_server(&harness, &owner).await;
+        let channel = harness
+            .db
+            .fetch_channel(&server.channels[0])
+            .await
+            .expect("the voice channel");
+        harness
+            .db
+            .update_server(
+                &server.id,
+                &PartialServer {
+                    channels: Some(vec![]),
+                    ..Default::default()
+                },
+                vec![],
+            )
+            .await
+            .expect("an incomplete list");
+
+        let uvc = UserVoiceChannel::from_channel(&channel);
+        join_recorded(&uvc, &owner.id, "PA_protected", &owner.id).await;
+        set_channel_node(channel.id(), ABSENT_NODE)
+            .await
+            .expect("node");
+        let response = leave(&harness, &session.token, &server.id).await;
+        let status = response.status();
+        let body = response.into_string().await.unwrap_or_default();
+        let kept = harness.db.fetch_server(&server.id).await;
+        let row = harness.db.fetch_server_protection(&server.id).await;
+        delete_channel_node(channel.id()).await.expect("cleanup");
+        delete_channel_voice_state(&uvc, &[owner.id.clone()])
+            .await
+            .expect("cleanup");
+        assert_ne!(status, Status::NoContent, "{}", body);
+        assert!(body.contains("UnknownNode"), "{}", body);
+        kept.expect("the server stays");
+        assert_eq!(row.expect("the row can be read"), None);
+
+        harness
+            .db
+            .force_delete_member(&revolt_database::MemberCompositeKey {
+                server: server.id.clone(),
+                user: owner.id.clone(),
+            })
+            .await
+            .expect("no membership");
+        let response = leave(&harness, &session.token, &server.id).await;
+        assert_eq!(response.status(), Status::NoContent);
+        assert!(harness.db.fetch_server(&server.id).await.is_err());
+        assert!(harness.db.fetch_channel(channel.id()).await.is_err());
+        assert_eq!(
+            harness
+                .db
+                .fetch_server_protection(&server.id)
+                .await
+                .expect("the row can be read"),
+            None
+        );
+    }
+
+    // Compile-only without RabbitMQ and Redis: see the section note above.
+    #[test]
+    fn a_stranger_is_told_the_same_of_either_kind_of_server() {
+        crate::util::test::rt().block_on(Box::pin(
+            a_stranger_is_told_the_same_of_either_kind_of_server_case(),
+        ))
+    }
+
+    /// Someone who is not a member gets the 404 of a missing server, from a
+    /// Protected server as from an ordinary one, and nothing is deleted. The
+    /// owner of either deletes it without a membership, as a delete that
+    /// stopped half way may have left them, and the server's own people are
+    /// told.
+    /// Controls: the membership not asked for in the branch of whoever is not
+    /// the owner; asked for in the owner's, for either kind
+    async fn a_stranger_is_told_the_same_of_either_kind_of_server_case() {
+        use crate::routes::servers::server_create::tests::{protected_server, servers_on, staff};
+
+        servers_on().await;
+        let mut harness = TestHarness::new().await;
+        let (owner_session, owner) = staff(&harness).await;
+        let (stranger, _) = staff(&harness).await;
+        let (_, ordinary_session, ordinary_owner) = harness.new_user().await;
+        let protected = protected_server(&harness, &owner).await;
+        let (ordinary, _) = harness.new_server(&ordinary_owner).await;
+
+        for (token, id, stored) in [
+            (&stranger.token, "01MISSINGSERVER00000000000", false),
+            (&stranger.token, protected.id.as_str(), true),
+            (&stranger.token, ordinary.id.as_str(), true),
+        ] {
+            let response = leave(&harness, token, id).await;
+            assert_eq!(response.status(), Status::NotFound, "{}", id);
+            let body = response.into_string().await.unwrap_or_default();
+            assert!(body.contains("NotFound"), "{}: {}", id, body);
+            assert_eq!(harness.db.fetch_server(id).await.is_ok(), stored, "{}", id);
+        }
+
+        // `new_server` made the ordinary one without a membership
+        harness
+            .db
+            .force_delete_member(&revolt_database::MemberCompositeKey {
+                server: protected.id.clone(),
+                user: owner.id.clone(),
+            })
+            .await
+            .expect("no membership");
+        for (token, id, owner) in [
+            (&owner_session.token, &protected.id, &owner),
+            (&ordinary_session.token, &ordinary.id, &ordinary_owner),
+        ] {
+            assert!(harness.db.fetch_member(id, &owner.id).await.is_err());
+            let response = leave(&harness, token, id).await;
+            assert_eq!(response.status(), Status::NoContent, "{}", id);
+            drop(response);
+            assert!(harness.db.fetch_server(id).await.is_err(), "{}", id);
+            harness
+                .wait_for_event(
+                    id,
+                    |event| matches!(event, EventV1::ServerDelete { id: gone } if gone == id),
+                )
+                .await;
+        }
     }
 
     // ---- the leave's order, pinned on its text (AFK S-3 D-2, S6A-1) --------

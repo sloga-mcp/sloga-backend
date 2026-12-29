@@ -1272,6 +1272,7 @@ mod tests {
             afk_timeout: None,
             guest_voice_channel: None,
             owner_is_creator: None,
+            protected_mode: false,
         };
 
         // Hidden: channel override denies ViewChannel for everyone.
@@ -1294,6 +1295,7 @@ mod tests {
             announcement: None,
             protected: false,
             protected_history: None,
+            no_text: false,
         };
         db.insert_channel(&hidden).await.expect("insert hidden");
 
@@ -1313,6 +1315,7 @@ mod tests {
             announcement: None,
             protected: false,
             protected_history: None,
+            no_text: false,
         };
         db.insert_channel(&visible).await.expect("insert visible");
 
@@ -1399,6 +1402,7 @@ mod tests {
             afk_timeout: None,
             guest_voice_channel: None,
             owner_is_creator: None,
+            protected_mode: false,
         }
     }
 
@@ -1419,6 +1423,7 @@ mod tests {
             announcement: None,
             protected: false,
             protected_history: None,
+            no_text: false,
         }
     }
 
@@ -1589,6 +1594,43 @@ mod tests {
         assert_server_s_dropped(&state, "ServerDelete").await;
     }
 
+    /// `ServerProtectionChanged` goes to the client as it came and changes
+    /// neither the subscriptions nor the cache, also for a server that is
+    /// not cached.
+    #[tokio::test]
+    async fn server_protection_changed_is_forwarded_and_changes_nothing() {
+        let db = DatabaseInfo::Reference.connect().await.expect("database");
+        for cache_server_s in [true, false] {
+            let mut state = seeded_state(cache_server_s).await;
+            let subscribed = state.subscribed.read().await.clone();
+            let channels = state.cache.channels.clone();
+            let servers = state.cache.servers.clone();
+
+            // As it is read from the topic
+            let mut event: EventV1 = serde_json::from_value(serde_json::json!({
+                "type": "ServerProtectionChanged",
+                "server_id": SERVER_S
+            }))
+            .expect("the event");
+            assert!(
+                state.handle_incoming_event_v1(&db, &mut event).await,
+                "the event must be forwarded to the client"
+            );
+            assert!(matches!(
+                &event,
+                EventV1::ServerProtectionChanged { server_id } if server_id == SERVER_S
+            ));
+
+            assert!(matches!(
+                state.state,
+                super::super::state::SubscriptionStateChange::None
+            ));
+            assert_eq!(*state.subscribed.read().await, subscribed);
+            assert_eq!(state.cache.channels, channels);
+            assert_eq!(state.cache.servers, servers);
+        }
+    }
+
     /// A thread can be cached for a server that is not (`ChannelCreate`
     /// caches threads unconditionally), so the drop must not depend on S
     /// being in `cache.servers`.
@@ -1664,6 +1706,7 @@ mod tests {
             announcement: None,
             protected: false,
             protected_history: None,
+            no_text: false,
         }
     }
 

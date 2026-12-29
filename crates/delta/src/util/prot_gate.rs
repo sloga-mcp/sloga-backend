@@ -6,8 +6,12 @@
 //! channel: send, react and pin. Unpins, deletes, bulk deletes, reaction
 //! removal, acks and typing never call it (BR6, owner answer 6): removal
 //! must always be possible, and typing writes nothing.
+//!
+//! The routes that hand out what a protected channel holds (messages, one
+//! message, pinned messages, history links) ask `closed_by_staff`.
 
 use revolt_database::{Channel, Database};
+use revolt_models::v0;
 use revolt_result::{create_error, Result};
 
 /// ProtTankFrozen when `channel` (or a thread's parent) is protected and its entitlement no longer allows text
@@ -22,11 +26,7 @@ pub async fn refuse_if_tank_frozen(
     channel: &Channel,
     permission_channel: &Channel,
 ) -> Result<()> {
-    let protected = if channel.is_protected() {
-        channel
-    } else if permission_channel.is_protected() {
-        permission_channel
-    } else {
+    let Some(protected) = protected_one(channel, permission_channel) else {
         return Ok(());
     };
 
@@ -38,36 +38,79 @@ pub async fn refuse_if_tank_frozen(
     }
 }
 
-/// ChannelProtected while the server has an open goal (6.9)
+/// The protected one of `channel` and its permission target, if there is one
+fn protected_one<'a>(channel: &'a Channel, permission_channel: &'a Channel) -> Option<&'a Channel> {
+    [channel, permission_channel]
+        .into_iter()
+        .find(|channel| channel.is_protected())
+}
+
+/// Whether `channel` (or a thread's parent) is a protected channel of a
+/// server that staff ended. Nobody can read there from that moment on,
+/// whether or not its messages are deleted yet.
 ///
-/// Reads only the open goals (Funding, Funded, Launching), not the tanks: a
-/// launched tank implies a protected channel, which the caller's S1 refusal
-/// already answers. Any owner-initiated transfer calls this after its owner check;
-/// S2's succession transfer is exempt by S2's rule (O-19).
+/// An unprotected channel is answered without a read, and a failed read is
+/// returned: it never counts as a server that is open.
+pub async fn closed_by_staff(
+    db: &Database,
+    channel: &Channel,
+    permission_channel: &Channel,
+) -> Result<bool> {
+    let Some(server_id) = protected_one(channel, permission_channel).and_then(Channel::server)
+    else {
+        return Ok(false);
+    };
+    Ok(db
+        .fetch_server_protection(server_id)
+        .await?
+        .is_some_and(|row| row.closed_by_staff()))
+}
+
+/// ChannelProtected while the server has an open goal (6.9) or a server tank
+/// that is not over
+///
+/// A channel tank is not asked about: a launched one implies a protected
+/// channel, which the caller's S1 refusal already answers. A server tank says
+/// nothing about any one channel, so it is. Any owner-initiated transfer calls
+/// this after its owner check; S2's succession transfer is exempt by S2's rule
+/// (O-19).
 pub async fn refuse_owner_change_with_prot(db: &Database, server_id: &str) -> Result<()> {
-    if db
+    if !db
         .fetch_open_prot_goals_by_server(server_id)
         .await?
         .is_empty()
     {
-        Ok(())
-    } else {
-        Err(create_error!(ChannelProtected))
+        return Err(create_error!(ChannelProtected));
     }
+    let server_tank = db
+        .fetch_prot_tanks_by_server(server_id)
+        .await?
+        .into_iter()
+        .any(|tank| {
+            tank.is_server_plan()
+                && !matches!(
+                    tank.stage,
+                    v0::ProtTankStage::Deleted | v0::ProtTankStage::Terminated
+                )
+        });
+    if server_tank {
+        return Err(create_error!(ChannelProtected));
+    }
+    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use revolt_database::{
         Channel, ChannelEntitlementState, Database, MessageFilter, MessageQuery, MessageTimePeriod,
-        MlsGroup, Session,
+        MlsGroup, ProtTank, ProtTankTarget, Session,
     };
     use revolt_result::ErrorType;
     use rocket::http::{ContentType, Header, Method, Status};
     use serde_json::{json, Value};
     use ulid::Ulid;
 
-    use super::refuse_if_tank_frozen;
+    use super::{refuse_if_tank_frozen, refuse_owner_change_with_prot};
     use crate::util::test::{ProtectedChannel, TestHarness};
 
     /// U+1F44D, as stored, and percent-encoded for the path
@@ -491,5 +534,84 @@ mod tests {
         refuse_if_tank_frozen(db, parent, parent)
             .await
             .expect("no entitlement");
+    }
+
+    /// A server tank keeps its server with its owner until it is over; a
+    /// channel tank is not asked about here. Control: read only the open
+    /// goals.
+    #[test]
+    fn a_server_tank_refuses_an_owner_change() {
+        crate::util::test::rt().block_on(Box::pin(a_server_tank_refuses_an_owner_change_case()))
+    }
+
+    async fn a_server_tank_refuses_an_owner_change_case() {
+        let harness = TestHarness::new().await;
+        let db = &harness.db;
+        let server_id = Ulid::new().to_string();
+        refuse_owner_change_with_prot(db, &server_id)
+            .await
+            .expect("no goal and no tank");
+
+        for (plan, stage, refused) in [
+            ("Channel", "Active", false),
+            ("Server", "Active", true),
+            ("Server", "Frozen", true),
+            ("Server", "Settling", true),
+            ("Server", "Terminated", false),
+            ("Server", "Deleted", false),
+        ] {
+            let tank: ProtTank = serde_json::from_value(json!({
+                "_id": &server_id,
+                "target": { "type": "Server", "server_id": &server_id },
+                "target_key": format!("server:{server_id}"),
+                "server_id": &server_id,
+                "created_by": "owner",
+                "plan": plan,
+                "slot_tier": 10,
+                "daily_cost": 40,
+                "rate_card": "40/90/160/280",
+                "stage": stage,
+                "created_at": 1,
+                "updated_at": 1,
+            }))
+            .expect("a tank");
+            let tank = ProtTank {
+                target: if plan == "Channel" {
+                    ProtTankTarget::Channel {
+                        channel_id: server_id.clone(),
+                    }
+                } else {
+                    tank.target.clone()
+                },
+                ..tank
+            };
+            match db {
+                Database::Reference(reference) => {
+                    reference
+                        .prot_tanks
+                        .lock()
+                        .await
+                        .insert(tank.id.clone(), tank);
+                }
+                Database::MongoDb(mongo) => {
+                    use revolt_database::mongodb::bson::doc;
+
+                    mongo
+                        .col::<ProtTank>("prot_tanks")
+                        .replace_one(doc! { "_id": &tank.id }, &tank)
+                        .upsert(true)
+                        .await
+                        .expect("raw tank");
+                }
+            }
+            let answer = refuse_owner_change_with_prot(db, &server_id).await;
+            match answer {
+                Ok(()) => assert!(!refused, "{plan} {stage}"),
+                Err(error) => {
+                    assert!(refused, "{plan} {stage}: {error:?}");
+                    assert!(matches!(error.error_type, ErrorType::ChannelProtected));
+                }
+            }
+        }
     }
 }

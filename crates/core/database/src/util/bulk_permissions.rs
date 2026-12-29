@@ -7,6 +7,8 @@ use revolt_permissions::{
 
 use crate::{Channel, Database, Member, Server, User};
 
+use super::protected_access::staff_shortcut;
+
 #[derive(Clone)]
 pub struct BulkDatabasePermissionQuery<'a> {
     #[allow(dead_code)]
@@ -400,9 +402,10 @@ async fn calculate_members_permissions<'a>(
 
         let member = *member.unwrap();
 
-        // Staff and the server owner hold everything. This is a value, not
-        // an early exit: the guest rules below still apply to it.
-        let mut permission = if user.privileged || user.id == server.owner {
+        // Staff (not in a Protected server) and the server owner hold
+        // everything. This is a value, not an early exit: the guest rules
+        // below still apply to it.
+        let mut permission = if staff_shortcut(user, &server) || user.id == server.owner {
             PermissionValue::from(ChannelPermission::GrantAllSafe)
         } else {
             // Get the user's server permissions
@@ -489,9 +492,11 @@ fn is_channel_closed_to_guests(server: &Server, channel: &Channel) -> bool {
 /// the owner and staff grant, the roles and the timeout, and holds nothing
 /// at all in a server that does not take guests (`allow_guests` off).
 fn calculate_server_permissions(server: &Server, user: &User, member: &Member) -> PermissionValue {
-    // Staff and the server owner hold everything. This is a value, not an
-    // early exit: the guest mask below still applies to it.
-    let mut permissions: PermissionValue = if user.privileged || server.owner == user.id {
+    // Staff (not in a Protected server) and the server owner hold everything.
+    // This is a value, not an early exit: the guest mask below still applies
+    // to it.
+    let holds_everything = staff_shortcut(user, server) || server.owner == user.id;
+    let mut permissions: PermissionValue = if holds_everything {
         ChannelPermission::GrantAllSafe.into()
     } else {
         let mut permissions: PermissionValue = server.default_permissions.into();
@@ -544,7 +549,9 @@ mod tests {
     };
     use ulid::Ulid;
 
-    use super::{calculate_members_permissions, BulkDatabasePermissionQuery};
+    use super::{
+        calculate_members_permissions, calculate_server_permissions, BulkDatabasePermissionQuery,
+    };
     use crate::{
         util::permissions::DatabasePermissionQuery, Channel, Database, GuestInfo, Member,
         MemberCompositeKey, PartialServer, Role, Server, User,
@@ -631,6 +638,7 @@ mod tests {
                 name: name.to_string(),
                 description: None,
                 nsfw: Some(mature),
+                protected_mode: None,
             },
             &owner,
             false,
@@ -690,6 +698,7 @@ mod tests {
             announcement: None,
             protected,
             protected_history: None,
+            no_text: false,
         }
     }
 
@@ -1412,6 +1421,89 @@ mod tests {
                     Some(sees),
                     "hidden / {}",
                     user.username
+                );
+            }
+        });
+    }
+
+    /// Staff in a Protected server: the bulk calculation gives a staff member
+    /// what its roles give, the same as an ordinary member with those roles,
+    /// everything to a staff account that owns the server, and agrees with the
+    /// single-user calculation. In an ordinary server a staff member holds
+    /// everything. Controls: `user.privileged` in place of `staff_shortcut` in
+    /// either of the two calculations of this file.
+    #[tokio::test]
+    async fn staff_have_no_shortcut_in_a_protected_server() {
+        database_test!(|db| async move {
+            let (_, ordinary, role) = new_server(&db, "Staff", false).await;
+            let owner = new_user(&db, "StaffOwner2", None, true).await;
+            let protected = Server {
+                id: Ulid::new().to_string(),
+                owner: owner.id.clone(),
+                protected_mode: true,
+                ..ordinary.clone()
+            };
+
+            let member = new_user(&db, "StaffPlain", None, false).await;
+            let moderator = new_user(&db, "StaffMod", None, false).await;
+            let staff = new_user(&db, "StaffStaff", None, true).await;
+            let staff_moderator = new_user(&db, "StaffStaffMod", None, true).await;
+            let users = [
+                owner.clone(),
+                member.clone(),
+                moderator.clone(),
+                staff.clone(),
+                staff_moderator.clone(),
+            ];
+
+            for server in [&ordinary, &protected] {
+                // Stored ahead of the Protected server's row: a stored
+                // Protected server takes no text channel through this insert
+                let channel = text_channel(server, "text", false, false, None, HashMap::new());
+                db.insert_channel(&channel).await.expect("`Channel`");
+                if server.protected_mode {
+                    db.insert_server(server).await.expect("`Server`");
+                }
+                for user in &users {
+                    let roles = if [&moderator.id, &staff_moderator.id].contains(&&user.id) {
+                        vec![role.id.clone()]
+                    } else {
+                        vec![]
+                    };
+                    new_member(&db, server, user, roles, false).await;
+                }
+
+                let values = bulk_values(&db, server, &channel, &users).await;
+                let everything = PermissionValue::from(ChannelPermission::GrantAllSafe);
+                let of = |user: &User| value_of(&values, user, "staff");
+                for user in &users {
+                    assert_eq!(
+                        of(user),
+                        single_value(&db, user, &channel).await,
+                        "{}: the two calculations disagree",
+                        user.username
+                    );
+                }
+
+                let shortcut = !server.protected_mode;
+                assert_ne!(of(&member), everything);
+                assert_ne!(of(&member), of(&moderator));
+                assert_eq!(of(&owner), everything);
+                assert_eq!(of(&staff), if shortcut { everything } else { of(&member) });
+                assert_eq!(
+                    of(&staff_moderator),
+                    if shortcut { everything } else { of(&moderator) }
+                );
+
+                // The server-wide half by itself, which the channel
+                // calculation only reaches for an ordinary account
+                let row = db
+                    .fetch_member(&server.id, &staff.id)
+                    .await
+                    .expect("`Member`");
+                assert_eq!(
+                    calculate_server_permissions(server, &staff, &row) == everything,
+                    shortcut
                 );
             }
         });

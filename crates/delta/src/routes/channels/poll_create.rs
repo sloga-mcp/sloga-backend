@@ -66,6 +66,10 @@ pub async fn poll_create(
     let permissions = calculate_channel_permissions(&mut query).await;
     permissions.throw_if_lacking_channel_permission(ChannelPermission::SendMessage)?;
 
+    // A voice channel without a text chat takes no poll. Before slowmode, the
+    // nonce and the poll row.
+    permission_channel.refuse_no_text()?;
+
     // Polls are server-counted plaintext, so a protected channel (or a thread
     // under one) refuses them here. This runs after the SendMessage check, so
     // a caller who cannot view the channel gets the same answer for a

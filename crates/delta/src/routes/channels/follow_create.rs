@@ -112,6 +112,15 @@ pub async fn follow_channel(
         return Err(create_error!(ChannelProtected));
     }
 
+    // The same for a voice channel without a text chat on either side. A
+    // follow makes a webhook in the target server, and a Protected server
+    // takes none. A failed read of that server refuses.
+    source_channel.refuse_no_text()?;
+    target_channel.refuse_no_text()?;
+    if db.fetch_server(&target_server_id).await?.protected_mode {
+        return Err(create_error!(InvalidOperation));
+    }
+
     // Idempotent: an existing (source, target) follow is returned as-is.
     if let Some(existing) = db
         .fetch_follow_by_source_and_target(&source_channel_id, &target_channel_id)

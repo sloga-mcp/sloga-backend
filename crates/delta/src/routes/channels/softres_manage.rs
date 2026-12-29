@@ -30,6 +30,9 @@ async fn resolve_managed_sheet(
     let permissions = calculate_channel_permissions(&mut query).await;
     permissions.throw_if_lacking_channel_permission(ChannelPermission::ViewChannel)?;
 
+    // A voice channel without a text chat holds no sheet.
+    permission_channel.refuse_no_text()?;
+
     // A protected channel (or a thread under one) takes no sheet edit, lock
     // or unlock (design 7.4 "S4"): protect locks the open sheets itself, and
     // an unlock would reopen one. After the ViewChannel check, so a

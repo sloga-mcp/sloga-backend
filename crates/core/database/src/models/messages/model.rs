@@ -3862,6 +3862,7 @@ mod encrypted_payload_tests {
                 state: ChannelEntitlementState::Active,
                 granted_by: "admin".to_string(),
                 created_at: now,
+                server_scope: false,
             },
             now,
         )
@@ -5090,6 +5091,7 @@ mod encrypted_payload_tests {
             reserved_until: None,
             created_at: now,
             updated_at: now,
+            pool: None,
         }
     }
 
@@ -5825,6 +5827,7 @@ mod protected_read_view_tests {
             announcement: None,
             protected,
             protected_history: protected_history.map(Box::new),
+            no_text: false,
         }
     }
 

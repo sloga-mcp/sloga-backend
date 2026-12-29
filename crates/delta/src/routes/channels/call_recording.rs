@@ -126,6 +126,12 @@ async fn announce(
     .p(channel.id().to_string())
     .await;
 
+    // A voice channel without a text chat takes no message, this one
+    // included: there the roster above is the whole notice.
+    if channel.refuse_no_text().is_err() {
+        return Ok(());
+    }
+
     // The system message is what survives the call. Send failures must NOT
     // roll back the flag: a live indicator with no channel message is a far
     // better outcome than a recording that proceeds with neither.

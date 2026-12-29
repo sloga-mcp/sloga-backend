@@ -31,14 +31,18 @@ use crate::{
     ProtLaunchInput, ProtLedgerEntry, ProtLot, ProtNotice, ProtNoticeKind, ProtPledge,
     ProtPledgeInput, ProtPledgeOutcome, ProtPosting, ProtPurgeCounts, ProtRef, ProtRuntime,
     ProtSettleCause, ProtSettlement, ProtTank, ProtTankRules, ProtTankTarget, ProtTermination,
-    ProtTierChangeInput, ReferenceDb, PROT_ACTOR_CLOCK, PROT_ACTOR_GOALS, PROT_ACTOR_SETTLEMENT,
-    PROT_OPEN_GOAL_STATES, PROT_RUNTIME_ID, PROT_SYS_BURNED, PROT_SYS_FORFEITED, PROT_SYS_WRITEOFF,
+    ProtTierChangeInput, ReferenceDb, Server, PROT_ACTOR_CLOCK, PROT_ACTOR_GOALS,
+    PROT_ACTOR_SETTLEMENT, PROT_OPEN_GOAL_STATES, PROT_RUNTIME_ID, PROT_SYS_BURNED,
+    PROT_SYS_FORFEITED, PROT_SYS_WRITEOFF,
 };
 
 use super::super::ops::reference::{
     commit_locked, held_purchase_prot_locked, prepare_locked, Prepared,
 };
 use super::super::ops::{duplicate_outcome, state_retries_exhausted, validate_prot_posting};
+use super::super::tank_model::{
+    protected_server_refusal, refuse_server_goal, refuse_server_tank, server_tank_after_pause,
+};
 use super::AbstractProtTanks;
 use crate::models::prot_store::held_store_unconsumed_locked;
 
@@ -203,6 +207,28 @@ fn tank_channel(tank: &ProtTank) -> Option<&str> {
     }
 }
 
+/// The channel of a tank `operation` works on; a server tank is refused
+fn channel_of<'a>(tank: &'a ProtTank, operation: &str) -> Result<&'a str> {
+    refuse_server_tank(tank, operation)?;
+    tank_channel(tank).ok_or_else(|| create_error!(InvalidOperation))
+}
+
+/// Channel goals and tanks are refused in a Protected server. The routes
+/// refuse a server that is missing; here there is only its row to read.
+fn refuse_protected_server(
+    servers: &HashMap<String, Server>,
+    server_id: &str,
+    operation: &str,
+) -> Result<()> {
+    if servers
+        .get(server_id)
+        .is_some_and(|server| server.protected_mode)
+    {
+        return Err(protected_server_refusal(server_id, operation));
+    }
+    Ok(())
+}
+
 fn is_protected(channels: &HashMap<String, Channel>, channel_id: Option<&str>) -> bool {
     channel_id
         .and_then(|channel_id| channels.get(channel_id))
@@ -235,13 +261,14 @@ fn tank_balance(accounts: &HashMap<String, ProtAccount>, tank_id: &str) -> Resul
 }
 
 /// The tank-backed entitlement of a channel (source Prot or Crowdfund; an
-/// AdminGrant row is never an S5 row)
+/// AdminGrant row is never an S5 row, nor is one that follows its server)
 fn tank_entitlement<'a>(
     entitlements: &'a HashMap<String, ChannelEntitlement>,
     channel_id: &str,
 ) -> Option<&'a ChannelEntitlement> {
     entitlements.values().find(|entitlement| {
         entitlement.channel_id == channel_id
+            && !entitlement.server_scope
             && matches!(
                 entitlement.source,
                 ChannelEntitlementSource::Prot | ChannelEntitlementSource::Crowdfund
@@ -592,6 +619,9 @@ impl ReferenceDb {
         else {
             return Ok(None);
         };
+        // Only a channel goal is ever captured, into a channel tank
+        refuse_server_goal(&goal, "capture_launch_pledges")?;
+        refuse_server_tank(&tank, "capture_launch_pledges")?;
         // Capture only once protect has landed (BR2)
         if !is_protected(&channels, Some(channel_id)) {
             return Ok(None);
@@ -676,6 +706,7 @@ impl ReferenceDb {
             .get(tank_id)
             .cloned()
             .ok_or_else(|| create_error!(NotFound))?;
+        refuse_server_tank(&tank, "terminate_prot_tank")?;
         match tank.stage {
             v0::ProtTankStage::Active | v0::ProtTankStage::Grace | v0::ProtTankStage::Frozen => {}
             v0::ProtTankStage::Terminated => {
@@ -922,6 +953,8 @@ impl AbstractProtTanks for ReferenceDb {
         let tanks = self.prot_tanks.lock().await;
         let mut rows: Vec<ProtTank> = tanks
             .values()
+            // Server tanks are not billed here, and would fill the page
+            .filter(|tank| !tank.is_server_plan())
             .filter(|tank| {
                 matches!(
                     tank.stage,
@@ -972,6 +1005,7 @@ impl AbstractProtTanks for ReferenceDb {
                     v0::ProtTankStage::Deleted | v0::ProtTankStage::Terminated
                 ) && tank.purge_passes < 2
             })
+            .filter(|tank| !tank.is_server_plan())
             .filter(|tank| after_id.is_none_or(|after| tank.id.as_str() > after))
             .cloned()
             .collect();
@@ -991,8 +1025,14 @@ impl AbstractProtTanks for ReferenceDb {
             .filter(|goal| match goal.state {
                 v0::ProtGoalState::Funding => goal.deadline_at <= now,
                 v0::ProtGoalState::Funded => {
-                    goal.kind == v0::ProtGoalKind::Upgrade
+                    (goal.kind == v0::ProtGoalKind::Upgrade && !goal.is_server_plan())
                         || goal.launch_deadline_at.is_some_and(|at| at <= now)
+                }
+                // Nothing here moves a launching or launched server goal on
+                v0::ProtGoalState::Launching | v0::ProtGoalState::Launched
+                    if goal.is_server_plan() =>
+                {
+                    false
                 }
                 v0::ProtGoalState::Launching => true,
                 v0::ProtGoalState::Launched => {
@@ -1035,6 +1075,7 @@ impl AbstractProtTanks for ReferenceDb {
         let now = input.now;
 
         let mut entitlements = self.channel_entitlements.lock().await;
+        let servers = self.servers.lock().await;
         let mut ledger = self.prot_ledger.lock().await;
         let mut accounts = self.prot_accounts.lock().await;
         let mut tanks = self.prot_tanks.lock().await;
@@ -1074,6 +1115,9 @@ impl AbstractProtTanks for ReferenceDb {
                 tank,
             });
         }
+
+        refuse_server_tank(&tank, "contribute_prot")?;
+        refuse_protected_server(&servers, &tank.server_id, "contribute_prot")?;
 
         let burnable = match tank.stage {
             v0::ProtTankStage::Active | v0::ProtTankStage::Grace => true,
@@ -1159,8 +1203,16 @@ impl AbstractProtTanks for ReferenceDb {
     }
 
     async fn create_prot_goal(&self, goal: &ProtGoal) -> Result<ProtGoal> {
+        let servers = self.servers.lock().await;
         let mut accounts = self.prot_accounts.lock().await;
         let mut goals = self.prot_goals.lock().await;
+        let tanks = self.prot_tanks.lock().await;
+
+        refuse_server_goal(goal, "create_prot_goal")?;
+        refuse_protected_server(&servers, &goal.server_id, "create_prot_goal")?;
+        if let Some(tank) = goal.tank_id.as_deref().and_then(|id| tanks.get(id)) {
+            refuse_server_tank(tank, "create_prot_goal")?;
+        }
 
         if goal.state != v0::ProtGoalState::Funding
             || goal.pledged_total != 0
@@ -1177,6 +1229,7 @@ impl AbstractProtTanks for ReferenceDb {
             .values()
             .find(|existing| existing.open_key.is_some() && existing.open_key == goal.open_key)
         {
+            refuse_server_goal(open, "create_prot_goal")?;
             return if open.created_by == goal.created_by && open.create_nonce == goal.create_nonce {
                 Ok(open.clone())
             } else {
@@ -1209,10 +1262,12 @@ impl AbstractProtTanks for ReferenceDb {
             }));
         }
 
+        let servers = self.servers.lock().await;
         let mut ledger = self.prot_ledger.lock().await;
         let mut accounts = self.prot_accounts.lock().await;
         let mut pledges = self.prot_pledges.lock().await;
         let mut goals = self.prot_goals.lock().await;
+        let tanks = self.prot_tanks.lock().await;
         let store = self.prot_store_purchases.lock().await;
 
         let key = prot_key_pledge(&input.user_id, &input.goal_id, &input.nonce);
@@ -1257,6 +1312,11 @@ impl AbstractProtTanks for ReferenceDb {
             .get(&input.goal_id)
             .cloned()
             .ok_or_else(|| create_error!(NotFound))?;
+        refuse_server_goal(&goal, "pledge_prot")?;
+        refuse_protected_server(&servers, &goal.server_id, "pledge_prot")?;
+        if let Some(tank) = goal.tank_id.as_deref().and_then(|id| tanks.get(id)) {
+            refuse_server_tank(tank, "pledge_prot")?;
+        }
         if goal.state != v0::ProtGoalState::Funding || now >= goal.deadline_at {
             return Err(create_error!(ProtGoalClosed));
         }
@@ -1454,6 +1514,9 @@ impl AbstractProtTanks for ReferenceDb {
         let mut removed_tank = None;
         let mut removed_entitlements = Vec::new();
         if goal.state == v0::ProtGoalState::Launching {
+            // A launching server goal keeps its pledges in the hold for the
+            // release that runs server tanks
+            refuse_server_goal(&goal, "close_prot_goal")?;
             if is_protected(&channels, goal.channel_id.as_deref()) {
                 return Err(create_error!(InvalidOperation));
             }
@@ -1462,6 +1525,7 @@ impl AbstractProtTanks for ReferenceDb {
                 .as_deref()
                 .and_then(|tank_id| tanks.get(tank_id))
             {
+                refuse_server_tank(tank, "close_prot_goal")?;
                 let never_launched = tank.launched_at.is_none()
                     && matches!(
                         tank.stage,
@@ -1485,6 +1549,7 @@ impl AbstractProtTanks for ReferenceDb {
                     .values()
                     .filter(|entitlement| {
                         entitlement.channel_id == channel_id
+                            && !entitlement.server_scope
                             && entitlement.source == ChannelEntitlementSource::Crowdfund
                     })
                     .map(|entitlement| entitlement.id.clone())
@@ -1532,6 +1597,7 @@ impl AbstractProtTanks for ReferenceDb {
             .get(&input.goal_id)
             .cloned()
             .ok_or_else(|| create_error!(NotFound))?;
+        refuse_server_goal(&goal, "launch_prot_goal")?;
         if goal.kind != v0::ProtGoalKind::Launch {
             return Err(create_error!(InvalidOperation));
         }
@@ -1547,6 +1613,7 @@ impl AbstractProtTanks for ReferenceDb {
         if server.owner != input.owner_id {
             return Err(create_error!(NotOwner));
         }
+        refuse_protected_server(&servers, &goal.server_id, "launch_prot_goal")?;
         // Another server's channel looks absent (IDOR)
         let channel = channels
             .get(&input.channel_id)
@@ -1596,6 +1663,7 @@ impl AbstractProtTanks for ReferenceDb {
             state: ChannelEntitlementState::Active,
             granted_by: input.owner_id.clone(),
             created_at: timestamp_of(now)?,
+            server_scope: false,
         };
         let tank = ProtTank {
             id: ulid::Ulid::new().to_string(),
@@ -1686,6 +1754,12 @@ impl AbstractProtTanks for ReferenceDb {
             || goal.refund7_done
         {
             return Ok(Vec::new());
+        }
+        // Refused before `refund7_done` is written: marking it without paying
+        // would lose the pledgers' returns
+        refuse_server_goal(&goal, "return_unseated_launch_pledges")?;
+        if let Some(tank) = goal.tank_id.as_deref().and_then(|id| tanks.get(id)) {
+            refuse_server_tank(tank, "return_unseated_launch_pledges")?;
         }
         let done = ProtGoal {
             refund7_done: true,
@@ -1811,6 +1885,10 @@ impl AbstractProtTanks for ReferenceDb {
             .as_deref()
             .and_then(|tank_id| tanks.get(tank_id))
             .cloned();
+        refuse_server_goal(&goal, "apply_prot_upgrade_goal")?;
+        if let Some(tank) = &tank {
+            refuse_server_tank(tank, "apply_prot_upgrade_goal")?;
+        }
 
         let apply = match &tank {
             // Still launching: the capture comes first
@@ -1934,6 +2012,8 @@ impl AbstractProtTanks for ReferenceDb {
             .get(&input.tank_id)
             .cloned()
             .ok_or_else(|| create_error!(NotFound))?;
+        refuse_server_tank(&tank, "change_prot_tier")?;
+        refuse_protected_server(&servers, &tank.server_id, "change_prot_tier")?;
         let Some(cost) = rules.daily_cost(input.slots) else {
             return Err(create_error!(FailedValidation {
                 error: "slots must be 10, 25, 50 or 100".to_string()
@@ -2012,7 +2092,7 @@ impl AbstractProtTanks for ReferenceDb {
             next.pending_slot_tier = None;
             slot_cap = Some(input.slots);
         } else {
-            let channel_id = tank_channel(&tank).unwrap_or_default();
+            let channel_id = channel_of(&tank, "change_prot_tier")?;
             let channel_seats: Vec<ChannelSeat> = seats
                 .values()
                 .filter(|seat| seat.channel_id == channel_id)
@@ -2057,6 +2137,7 @@ impl AbstractProtTanks for ReferenceDb {
             .get(tank_id)
             .cloned()
             .ok_or_else(|| create_error!(NotFound))?;
+        refuse_server_tank(&tank, "apply_pending_prot_tier")?;
         let Some(pending) = tank.pending_slot_tier else {
             return Ok(None);
         };
@@ -2074,7 +2155,7 @@ impl AbstractProtTanks for ReferenceDb {
         let mut slot_cap = None;
         match rules.daily_cost(pending) {
             Some(cost) if pending < tank.slot_tier => {
-                let channel_id = tank_channel(&tank).unwrap_or_default();
+                let channel_id = channel_of(&tank, "apply_pending_prot_tier")?;
                 let channel_seats: Vec<ChannelSeat> = seats
                     .values()
                     .filter(|seat| seat.channel_id == channel_id)
@@ -2120,6 +2201,7 @@ impl AbstractProtTanks for ReferenceDb {
             .get(tank_id)
             .cloned()
             .ok_or_else(|| create_error!(NotFound))?;
+        refuse_server_tank(&tank, "burn_prot_tank_day")?;
         // 7.0: nothing is billed while burning is off, and while a pause is
         // recorded only a tank already shifted for it is billed
         if !rules.burning
@@ -2202,6 +2284,9 @@ impl AbstractProtTanks for ReferenceDb {
         let mut tanks = self.prot_tanks.lock().await;
         let mut notices = self.prot_notices.lock().await;
 
+        if let Some(tank) = tanks.get(tank_id) {
+            refuse_server_tank(tank, "record_prot_notice")?;
+        }
         let key = prot_notice_key(tank_id, epoch, kind);
         if notices.contains_key(&key) {
             return Ok(false);
@@ -2297,6 +2382,17 @@ impl AbstractProtTanks for ReferenceDb {
             return Ok(false);
         }
 
+        // A server tank only has its dates moved
+        if tank.is_server_plan() {
+            let next = ProtTank {
+                version: tank.version + 1,
+                updated_at: now,
+                ..server_tank_after_pause(&tank, paused_at, now)?
+            };
+            tanks.insert(next.id.clone(), next);
+            return Ok(true);
+        }
+
         // Grace and Frozen deadlines move with the pause
         let shift = now.saturating_sub(paused_at).max(0);
         let mut next = ProtTank {
@@ -2368,6 +2464,7 @@ impl AbstractProtTanks for ReferenceDb {
         let Some(tank) = tanks.get(tank_id).cloned() else {
             return Ok(None);
         };
+        refuse_server_tank(&tank, "begin_prot_settlement")?;
         let traffic_stops = match tank.stage {
             // Resume, whatever the cause
             v0::ProtTankStage::Settling => return Ok(Some(tank)),
@@ -2420,6 +2517,7 @@ impl AbstractProtTanks for ReferenceDb {
             .get(tank_id)
             .cloned()
             .ok_or_else(|| create_error!(NotFound))?;
+        refuse_server_tank(&tank, "settle_prot_tank")?;
         let account = prot_tank_account(tank_id);
         match tank.stage {
             v0::ProtTankStage::Settling => {}
@@ -2600,6 +2698,7 @@ impl AbstractProtTanks for ReferenceDb {
             .fetch_prot_tank(tank_id)
             .await?
             .ok_or_else(|| create_error!(NotFound))?;
+        refuse_server_tank(&tank, "terminate_prot_tank")?;
         if tank.launched_at.is_none()
             && matches!(
                 tank.stage,
@@ -2672,6 +2771,11 @@ impl AbstractProtTanks for ReferenceDb {
             log::error!("PROT_PURGE_REFUSED channel={channel_id} (no Deleted entitlement)");
             return Err(create_error!(InvalidOperation));
         };
+        // This row follows its server, not a channel tank that ended
+        if tombstone.server_scope {
+            log::error!("PROT_PURGE_REFUSED channel={channel_id} (server entitlement)");
+            return Err(create_error!(InvalidOperation));
+        }
 
         // A legal hold on the server stops the whole purge
         if self
@@ -2780,6 +2884,7 @@ impl AbstractProtTanks for ReferenceDb {
         let tank = tanks
             .get_mut(tank_id)
             .ok_or_else(|| create_error!(NotFound))?;
+        refuse_server_tank(tank, "mark_prot_tank_purged")?;
         if !matches!(
             tank.stage,
             v0::ProtTankStage::Deleted | v0::ProtTankStage::Terminated

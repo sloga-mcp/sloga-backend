@@ -20,12 +20,20 @@ pub trait AbstractServers: Sync + Send {
     async fn fetch_owned_servers(&self, user_id: &str) -> Result<Vec<Server>>;
 
     /// Update a server with new information
+    ///
+    /// `InvalidOperation` when the partial carries `protected_mode`: it is
+    /// set when the server is created and never changes.
     async fn update_server(
         &self,
         id: &str,
         partial: &PartialServer,
         remove: Vec<FieldsServer>,
     ) -> Result<()>;
+
+    /// Add a channel to the end of a server's stored channel list, leaving
+    /// the rest of the list as it is stored. `NotFound` when the server is
+    /// gone.
+    async fn push_server_channel(&self, server_id: &str, channel_id: &str) -> Result<()>;
 
     /// Delete a server by its id
     async fn delete_server(&self, id: &str) -> Result<()>;

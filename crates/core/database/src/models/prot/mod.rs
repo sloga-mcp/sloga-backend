@@ -31,6 +31,8 @@ mod model;
 mod ops;
 mod tank_model;
 mod tanks;
+#[cfg(test)]
+pub(crate) mod test_rows;
 
 pub use lifecycle::*;
 pub use model::*;
@@ -229,6 +231,7 @@ mod tests {
             version: 0,
             created_at: NOW - 5_000,
             updated_at: NOW - 5_000,
+            plan: v0::ProtPlan::Channel,
         }
     }
 
@@ -259,6 +262,7 @@ mod tests {
             version: 0,
             created_at: NOW - 1_000,
             updated_at: NOW - 1_000,
+            plan: v0::ProtPlan::Channel,
         }
     }
 
@@ -323,6 +327,7 @@ mod tests {
             announcement: None,
             protected: false,
             protected_history: None,
+            no_text: false,
         })
         .await
         .unwrap();

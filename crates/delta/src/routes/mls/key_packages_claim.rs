@@ -64,7 +64,8 @@ pub async fn claim_key_packages(
 }
 
 /// A Call group: the route as it was before Text groups existed, unchanged
-/// (decision 1 (W2)). It reads the group again itself.
+/// (decision 1 (W2)), but for [`super::call_insider`] on the claimer and on
+/// every target. It reads the group again itself.
 async fn claim_for_call_group(
     db: &State<Database>,
     user: User,
@@ -123,32 +124,22 @@ async fn claim_for_call_group(
         .as_channel(db)
         .await?;
     super::require_channel_access(db, &user, &channel).await?;
+    super::require_call_insider(db, &user, &channel).await?;
 
     let mut results = Vec::with_capacity(data.targets.len());
+    let person_limit = claims_per_person().await;
 
     for target in data.targets {
-        // Per-pair rate limit (plan §1.4 racing-admitter accounting): a
-        // contested join costs one claim per RACING admitter, so the budget
-        // is small but non-unit
-        let pair = format!("{}:{}:{}", user.id, target.user_id, target.device_id);
-        if db
-            .has_ratelimited(
-                &pair,
-                RatelimitEventType::MlsKeyPackageClaim,
-                Duration::from_secs(60),
-                MAX_CLAIMS_PER_TARGET_PER_MINUTE,
-            )
-            .await?
-        {
-            return Err(create_error!(InSlowmode { retry_after: 60 }));
-        }
-        RatelimitEvent::create(db, pair, RatelimitEventType::MlsKeyPackageClaim).await?;
+        // Rate limits (plan §1.4 racing-admitter accounting): a contested
+        // join costs one claim per RACING admitter, so the budget is small
+        // but non-unit
+        count_claim(db, &user.id, &group.id, &target, person_limit).await?;
 
         // Eligibility. NotFound deliberately covers unknown device AND
         // ineligible pair — a claim must not become a probe for device
         // inventories the caller couldn't otherwise see.
         let eligible = if target.user_id == user.id {
-            true
+            super::call_insider(db, &user, &channel).await?
         } else {
             match db.fetch_user(&target.user_id).await {
                 Ok(target_user) => {
@@ -163,16 +154,15 @@ async fn claim_for_call_group(
                             | revolt_database::RelationshipStatus::BlockedOther
                     );
 
-                    if blocked {
-                        false
-                    } else {
-                        super::require_channel_access(db, &target_user, &channel)
+                    let reachable = !blocked
+                        && (super::require_channel_access(db, &target_user, &channel)
                             .await
                             .is_ok()
                             || require_e2ee_fetch_eligible(db, &user, &target_user)
                                 .await
-                                .is_ok()
-                    }
+                                .is_ok());
+
+                    reachable && super::call_insider(db, &target_user, &channel).await?
                 }
                 Err(_) => false,
             }
@@ -328,22 +318,11 @@ async fn claim_for_text_group(
         None => None,
     };
 
+    let person_limit = claims_per_person().await;
+
     for target in data.targets {
-        // The Call route's per-pair rate limit, counted before eligibility
-        // as there
-        let pair = format!("{}:{}:{}", user.id, target.user_id, target.device_id);
-        if db
-            .has_ratelimited(
-                &pair,
-                RatelimitEventType::MlsKeyPackageClaim,
-                Duration::from_secs(60),
-                MAX_CLAIMS_PER_TARGET_PER_MINUTE,
-            )
-            .await?
-        {
-            return Err(create_error!(InSlowmode { retry_after: 60 }));
-        }
-        RatelimitEvent::create(db, pair, RatelimitEventType::MlsKeyPackageClaim).await?;
+        // The Call route's rate limits, counted before eligibility as there
+        count_claim(db, &user.id, &group.id, &target, person_limit).await?;
 
         // NotFound covers an ineligible target AND an unknown device, so a
         // claim is no probe for who is seated or which devices exist
@@ -362,6 +341,57 @@ async fn claim_for_text_group(
     }
 
     Ok(Json(v0::ResponseClaimMlsKeyPackages { results }))
+}
+
+/// Most claims one person may make against one other person a minute, over
+/// all groups
+async fn claims_per_person() -> usize {
+    revolt_config::config()
+        .await
+        .features
+        .protected_channels
+        .key_package_claims_per_minute() as usize
+}
+
+/// Count one claim of `target` by `claimer_id` against both limits: per
+/// group and target device, and per person over all groups. Neither is
+/// counted when either is used up
+async fn count_claim(
+    db: &Database,
+    claimer_id: &str,
+    group_id: &str,
+    target: &v0::MlsMemberDevice,
+    person_limit: usize,
+) -> Result<()> {
+    let limits = [
+        (
+            format!(
+                "{claimer_id}:{group_id}:{}:{}",
+                target.user_id, target.device_id
+            ),
+            MAX_CLAIMS_PER_TARGET_PER_MINUTE,
+        ),
+        (format!("{claimer_id}:{}", target.user_id), person_limit),
+    ];
+
+    for (key, limit) in &limits {
+        if db
+            .has_ratelimited(
+                key,
+                RatelimitEventType::MlsKeyPackageClaim,
+                Duration::from_secs(60),
+                *limit,
+            )
+            .await?
+        {
+            return Err(create_error!(InSlowmode { retry_after: 60 }));
+        }
+    }
+    for (key, _) in limits {
+        RatelimitEvent::create(db, key, RatelimitEventType::MlsKeyPackageClaim).await?;
+    }
+
+    Ok(())
 }
 
 /// The claim request's own shape: the Call route's checks, for the Text
@@ -2238,5 +2268,96 @@ mod tests {
             .await;
         assert_eq!(tags(&served(status, &body, "active")), ["Claimed"]);
         assert_eq!(packages_left(db, &fixture.other_device).await, 0);
+    }
+
+    /// A claim answered with `InSlowmode`
+    #[track_caller]
+    fn slowed(answer: &(Status, String), case: &str) {
+        let body: serde_json::Value = serde_json::from_str(&answer.1).expect("an error body");
+        assert_eq!(body["type"], "InSlowmode", "{}: {}", case, answer.1);
+    }
+
+    /// One claimer may ask for one device five times a minute per group: a
+    /// used-up text group leaves a call with the same person served. Over
+    /// all groups together the claimer has a total for the person, and that
+    /// one stops the call too, while other people stay claimable.
+    ///
+    /// Controls: the group left out of the first key (the call's first claim
+    /// is refused); the total dropped (the last claim is served); a refused
+    /// claim counted toward the total (it runs out one claim early).
+    #[test]
+    fn claims_are_limited_per_group_and_per_person() {
+        crate::util::test::rt()
+            .block_on(Box::pin(claims_are_limited_per_group_and_per_person_case()))
+    }
+
+    async fn claims_are_limited_per_group_and_per_person_case() {
+        let fixture = recovery_fixture().await;
+        let db = &fixture.harness.db;
+        let claimer = &fixture.protected.owner_device;
+        let target = RecoveryFixture::target(&fixture.other_device);
+
+        // An open call group of the owner in another channel of the server
+        let call_channel = fixture.harness.new_channel(&fixture.protected.server).await;
+        let mut call = db
+            .fetch_mls_group(&fixture.group_id)
+            .await
+            .expect("the text group");
+        call.id = format!("{:032x}{:032x}", Ulid::new().0, Ulid::new().0);
+        call.channel_id = call_channel.id().to_string();
+        call.kind = revolt_database::MlsGroupKind::Call;
+        call.generation = None;
+        call.seat_list_ad_sha256 = None;
+        call.member_added.clear();
+        call.history_visible_at_create = None;
+        call.members.truncate(1);
+        assert!(matches!(
+            db.create_mls_group(&call, None).await.expect("the call"),
+            revolt_database::MlsGroupCreateOutcome::Created
+        ));
+        let in_call = claim_body(&claimer.device_id, &call.id, &[target]);
+
+        for attempt in 1..=5 {
+            let answer = fixture
+                .claim_as(&fixture.owner_session, claimer, &[target])
+                .await;
+            served(answer.0, &answer.1, &format!("text claim {attempt}"));
+        }
+        let answer = fixture
+            .claim_as(&fixture.owner_session, claimer, &[target])
+            .await;
+        slowed(&answer, "the sixth text claim");
+        let answer = claim_http(&fixture.harness, &fixture.owner_session, &in_call).await;
+        served(answer.0, &answer.1, "the first claim for the call");
+
+        // Six of the total are spent. The rest goes on other groups
+        let limit = super::claims_per_person().await;
+        assert_eq!(limit, 60);
+        let other = v0::MlsMemberDevice {
+            user_id: target.0.to_string(),
+            device_id: target.1.to_string(),
+        };
+        for _ in 6..limit {
+            super::count_claim(
+                db,
+                &claimer.user_id,
+                &Ulid::new().to_string(),
+                &other,
+                limit,
+            )
+            .await
+            .expect("below the total");
+        }
+        let answer = claim_http(&fixture.harness, &fixture.owner_session, &in_call).await;
+        slowed(&answer, "the total is spent");
+
+        let answer = fixture
+            .claim_as(
+                &fixture.owner_session,
+                claimer,
+                &[RecoveryFixture::target(&fixture.member_device)],
+            )
+            .await;
+        served(answer.0, &answer.1, "another person");
     }
 }

@@ -6,8 +6,9 @@ use iso8601_timestamp::{Duration, Timestamp};
 use revolt_result::ErrorType;
 
 use crate::{
-    Channel, Database, EncryptedPayload, Message, ProtectedBlobDeletedReason, ProtectedBlobState,
-    ProtectedChannelBlob, ProtectedChannelStorage, ProtectedRecount, ServerLegalHold,
+    BlobPool, Channel, Database, EncryptedPayload, Message, ProtectedBlobDeletedReason,
+    ProtectedBlobState, ProtectedChannelBlob, ProtectedChannelStorage, ProtectedRecount,
+    ServerLegalHold,
 };
 
 const CHANNEL: &str = "01PROTCHANNEL000000000000A";
@@ -23,7 +24,7 @@ const NEXT_DAY: i32 = 2026_11_29;
 /// Plenty, where a test is not about the allowance or the share
 const LOTS: i64 = 1_000_000;
 
-type Hook = Arc<dyn Fn() -> Pin<Box<dyn Future<Output = ()> + Send>> + Send + Sync>;
+pub(super) type Hook = Arc<dyn Fn() -> Pin<Box<dyn Future<Output = ()> + Send>> + Send + Sync>;
 
 tokio::task_local! {
     /// What `recount_window` runs inside `with_recount_hook`
@@ -41,7 +42,7 @@ pub(super) fn recount_hook() -> Option<Hook> {
 
 /// Run `test` with `hook` called between every recount read and its
 /// compare-and-set (task-local, so other tests are unaffected)
-async fn with_recount_hook<F: Future>(hook: Hook, test: F) -> F::Output {
+pub(super) async fn with_recount_hook<F: Future>(hook: Hook, test: F) -> F::Output {
     RECOUNT_HOOK.scope(hook, test).await
 }
 
@@ -54,7 +55,7 @@ pub(super) fn mark_page_override() -> Option<u32> {
 /// Run `test` with `page` rows per transaction in the Mongo bulk marks
 /// (task-local, so other tests are unaffected)
 #[cfg(feature = "mongodb")]
-async fn with_mark_page<F: Future>(page: u32, test: F) -> F::Output {
+pub(super) async fn with_mark_page<F: Future>(page: u32, test: F) -> F::Output {
     MARK_PAGE_OVERRIDE.scope(page, test).await
 }
 
@@ -89,11 +90,46 @@ fn blob_at(
         reserved_until: None,
         created_at: at,
         updated_at: at,
+        pool: None,
     }
 }
 
 fn blob(channel_id: &str, user_id: &str, device_id: &str, size: i64) -> ProtectedChannelBlob {
     blob_at(channel_id, user_id, device_id, size, Timestamp::now_utc())
+}
+
+/// `pool` is left out when unset, and a row stored without it, or with a
+/// pool this build does not know, still reads
+#[test]
+fn the_pool_is_additive_and_an_unknown_one_reads() {
+    let row = blob_at(CHANNEL, USER_A, DEVICE_1, 1, Timestamp::UNIX_EPOCH);
+    let mut value = serde_json::to_value(&row).unwrap();
+    assert!(value.get("pool").is_none());
+    assert_eq!(
+        serde_json::from_value::<ProtectedChannelBlob>(value.clone())
+            .unwrap()
+            .pool,
+        None
+    );
+
+    let pooled = ProtectedChannelBlob {
+        pool: Some(BlobPool::Server),
+        ..row
+    };
+    assert_eq!(serde_json::to_value(&pooled).unwrap()["pool"], "server");
+    value["pool"] = serde_json::json!("server");
+    assert_eq!(
+        serde_json::from_value::<ProtectedChannelBlob>(value.clone()).unwrap(),
+        pooled
+    );
+
+    value["pool"] = serde_json::json!("region");
+    assert_eq!(
+        serde_json::from_value::<ProtectedChannelBlob>(value)
+            .unwrap()
+            .pool,
+        Some(BlobPool::Unknown)
+    );
 }
 
 fn ago(seconds: i64) -> Timestamp {
@@ -2365,7 +2401,7 @@ fn uploader_list_leaves_out_and_counts() {
 /// Every scan of an explained `winningPlan`: `COLLSCAN`, or
 /// `<stage>:<index name>` for an index scan
 #[cfg(feature = "mongodb")]
-fn winning_scans(value: &bson::Bson, winning: bool, out: &mut Vec<String>) {
+pub(super) fn winning_scans(value: &bson::Bson, winning: bool, out: &mut Vec<String>) {
     match value {
         bson::Bson::Document(document) => {
             if let (true, Ok(stage)) = (winning, document.get_str("stage")) {

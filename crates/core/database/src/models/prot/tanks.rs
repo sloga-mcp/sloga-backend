@@ -16,6 +16,16 @@
 //! - `withdraw_prot_pledge`, `close_prot_goal`, `capture_launch_pledges`,
 //!   the upgrade apply and settlement: a pledge leaving its hold ends with
 //!   `remaining = 0`.
+//!
+//! Server plans: every write below that would create, fund, launch, capture,
+//! bill, change, settle, end or purge a server goal or server tank is
+//! `InvalidOperation` and writes nothing, and so are channel goals and tanks
+//! in a Protected server. A retry of a payment that already landed is still
+//! answered; a retried tier change is refused. What stays open: withdrawing
+//! from or closing a server goal whose pledges are in its hold (not while it
+//! is Launching), the purchase clawback and the forfeit of a deleted account,
+//! which take pledges out of any hold, and the pause shift, which only moves
+//! a server tank's dates.
 
 pub mod mongodb;
 pub mod reference;
@@ -62,7 +72,8 @@ pub trait AbstractProtTanks: Sync + Send {
     /// The user with the largest such net total since since_ms, skipping hidden contributors (prefs of the tank's
     /// server) and deleted users; ties -> the user whose first counted row is oldest; None if nobody qualifies.
     async fn top_contributor(&self, tank_id: &str, since_ms: i64) -> Result<Option<String>>;
-    /// stage in {Active, Grace} and next_burn_day <= today, by (next_burn_day, _id), at most `limit`
+    /// stage in {Active, Grace} and next_burn_day <= today, by (next_burn_day, _id), at most `limit`. Channel
+    /// tanks only: a server tank is not billed here.
     async fn fetch_prot_tanks_due_burn(&self, today: &str, limit: i64) -> Result<Vec<ProtTank>>;
     /// stage in `stages`, `_id > after_id`, by _id, at most `limit` (paging for the clock's stage pass)
     async fn fetch_prot_tanks_by_stage(
@@ -80,7 +91,7 @@ pub trait AbstractProtTanks: Sync + Send {
     /// Funding with deadline_at <= now; Funded/Launching with launch_deadline_at <= now; Launching (any
     /// time, for the capture backstop); Launched Launch goals with !refund7_done and launched_at +
     /// launch_seat_window_days <= now; Funded Upgrade goals (apply, or cancel past launch_deadline_at, 8.7). By _id,
-    /// at most `limit`.
+    /// at most `limit`. Of the server goals only those whose pledges go back: Funding or Funded past their date.
     async fn fetch_prot_goals_due(
         &self,
         now: i64,
@@ -384,6 +395,7 @@ mod tests {
             announcement: None,
             protected: false,
             protected_history: None,
+            no_text: false,
         }
     }
 
@@ -625,6 +637,7 @@ mod tests {
             version: 0,
             created_at,
             updated_at: created_at,
+            plan: v0::ProtPlan::Channel,
         }
     }
 
@@ -2156,6 +2169,7 @@ mod tests {
                 state: crate::ChannelEntitlementState::Active,
                 granted_by: ADMIN.to_string(),
                 created_at: timestamp(now),
+                server_scope: false,
             },
             timestamp(now),
         )
@@ -3677,6 +3691,7 @@ mod tests {
             reserved_until: None,
             created_at: now,
             updated_at: now,
+            pool: None,
         }
     }
 
@@ -3866,6 +3881,7 @@ mod tests {
                 rejoin_intents: vec![],
                 removed_reasons: vec![],
                 control: false,
+                scope: None,
             }])
             .await
             .unwrap();
@@ -5325,5 +5341,724 @@ mod tests {
             }
             assert!(ended > 0, "no tank was ever settled or terminated");
         });
+    }
+
+    /// A release that runs server tanks may leave server goals, server tanks
+    /// and `server_scope` entitlements behind. Here each is refused where it
+    /// would be written and left out where it would be swept.
+    mod server_plans {
+        use super::*;
+        use crate::models::prot::test_rows::{
+            protect_server, put_goal, put_tank, scope_entitlement,
+        };
+
+        /// `tank` as a server tank in the three ways a row can say it
+        fn server_tanks(tank: &ProtTank) -> [ProtTank; 3] {
+            let target = ProtTankTarget::Server {
+                server_id: tank.server_id.clone(),
+            };
+            [
+                ProtTank {
+                    plan: v0::ProtPlan::Server,
+                    target: target.clone(),
+                    target_key: format!("server:{}", tank.server_id),
+                    ..tank.clone()
+                },
+                ProtTank {
+                    plan: v0::ProtPlan::Server,
+                    ..tank.clone()
+                },
+                ProtTank {
+                    target,
+                    ..tank.clone()
+                },
+            ]
+        }
+
+        fn server_goal(goal: &ProtGoal) -> ProtGoal {
+            ProtGoal {
+                plan: v0::ProtPlan::Server,
+                ..goal.clone()
+            }
+        }
+
+        /// Everything a refused write must leave as it was: the tank, its
+        /// ledger rows and balance, the goal, its pledges and hold, the
+        /// wallets and the entitlement of CHANNEL
+        async fn books(db: &Database, tank_id: &str, goal_id: &str) -> Vec<String> {
+            let mut books = vec![
+                format!("{:?}", db.fetch_prot_tank(tank_id).await.unwrap()),
+                format!(
+                    "{:?}",
+                    db.fetch_prot_entries_by_tank(tank_id).await.unwrap()
+                ),
+                format!("{:?}", db.fetch_prot_goal(goal_id).await.unwrap()),
+                format!(
+                    "{:?}",
+                    db.fetch_prot_pledges_by_goal(goal_id).await.unwrap()
+                ),
+                format!("{:?}", db.fetch_channel_entitlement(CHANNEL).await.unwrap()),
+                balance(db, &prot_tank_account(tank_id)).await.to_string(),
+                balance(db, &prot_hold_account(goal_id)).await.to_string(),
+            ];
+            for user in USERS {
+                books.push(balance(db, &prot_user_account(user)).await.to_string());
+            }
+            books
+        }
+
+        fn assert_refused<T: std::fmt::Debug>(result: Result<T>, what: &str) {
+            assert!(is_error(&result, "InvalidOperation"), "{what}: {result:?}");
+        }
+
+        /// Every write on a server tank is `InvalidOperation` and changes
+        /// nothing, however the row says it is one. Control:
+        /// `ProtTank::is_server_plan` answers `false`, or drop the
+        /// `refuse_server_tank` of any one write (the termination and the
+        /// pending tier ask twice, so both go); the tank whose target is
+        /// still its channel is then written like a channel tank.
+        #[tokio::test]
+        async fn every_write_on_a_server_tank_is_refused() {
+            database_test!(|db| async move {
+                setup(&db).await;
+                let rules = rules();
+                insert_server(&db, SERVER).await;
+                let (goal, launched) =
+                    launched(&db, SERVER, CHANNEL, 25, &[(A, 2_700)], at(0, 13), &rules).await;
+                fund(&db, A, 1_000).await;
+
+                for tank in server_tanks(&launched) {
+                    let id = tank.id.as_str();
+                    let settling = ProtTank {
+                        stage: v0::ProtTankStage::Settling,
+                        settle_cause: Some(ProtSettleCause::OwnerDelete),
+                        ..tank.clone()
+                    };
+                    let ended = ProtTank {
+                        stage: v0::ProtTankStage::Deleted,
+                        ended_at: Some(at(0, 14)),
+                        ..settling.clone()
+                    };
+                    let shrinking = ProtTank {
+                        pending_slot_tier: Some(10),
+                        ..tank.clone()
+                    };
+
+                    put_tank(&db, &tank).await;
+                    let before = books(&db, id, &goal.id).await;
+                    let now = at(0, 15);
+                    assert_refused(contribute(&db, A, id, 100, now, &rules).await, "contribute");
+                    assert_refused(change_tier(&db, id, 50, "up", now).await, "tier up");
+                    assert_refused(change_tier(&db, id, 10, "down", now).await, "tier down");
+                    assert_refused(
+                        db.burn_prot_tank_day(id, &day(1), None, at(1, 1), &rules)
+                            .await,
+                        "burn",
+                    );
+                    assert_refused(
+                        db.record_prot_notice(
+                            id,
+                            tank.warnings_epoch,
+                            ProtNoticeKind::Final,
+                            true,
+                            now,
+                        )
+                        .await,
+                        "notice",
+                    );
+                    for cause in [ProtSettleCause::OwnerDelete, ProtSettleCause::Expiry] {
+                        assert_refused(
+                            db.begin_prot_settlement(id, cause, now).await,
+                            "begin settlement",
+                        );
+                    }
+                    assert_refused(
+                        db.terminate_prot_tank(id, ADMIN, "abuse", now).await,
+                        "terminate",
+                    );
+                    assert_eq!(books(&db, id, &goal.id).await, before);
+
+                    put_tank(&db, &shrinking).await;
+                    let before = books(&db, id, &goal.id).await;
+                    assert_refused(
+                        db.apply_pending_prot_tier(id, now, &rules).await,
+                        "pending tier",
+                    );
+                    assert_eq!(books(&db, id, &goal.id).await, before);
+
+                    put_tank(&db, &settling).await;
+                    let before = books(&db, id, &goal.id).await;
+                    assert_refused(db.settle_prot_tank(id, now).await, "settle");
+                    assert_eq!(books(&db, id, &goal.id).await, before);
+
+                    put_tank(&db, &ended).await;
+                    let before = books(&db, id, &goal.id).await;
+                    assert_refused(db.mark_prot_tank_purged(id, now).await, "purge mark");
+                    assert_eq!(books(&db, id, &goal.id).await, before);
+                }
+            });
+        }
+
+        /// The retry of a top-up or pledge that landed is answered from its
+        /// stored row and moves nothing. Control: the refusals moved above
+        /// the replay lookup.
+        #[tokio::test]
+        async fn a_replay_on_a_server_row_is_still_answered() {
+            database_test!(|db| async move {
+                setup(&db).await;
+                let rules = rules();
+                insert_server(&db, SERVER).await;
+                let (launch, tank) =
+                    launched(&db, SERVER, CHANNEL, 10, &[(A, 1_200)], at(0, 13), &rules).await;
+                let goal = db
+                    .create_prot_goal(&launch_goal(SERVER, 10, 1_200, at(0, 14)))
+                    .await
+                    .unwrap();
+                fund(&db, A, 1_000).await;
+                let top_up = ProtContributeInput {
+                    user_id: A.to_string(),
+                    tank_id: tank.id.clone(),
+                    amount: 100,
+                    nonce: nonce(),
+                    rules: rules.clone(),
+                    now: at(0, 15),
+                };
+                let pledged = ProtPledgeInput {
+                    user_id: A.to_string(),
+                    goal_id: goal.id.clone(),
+                    amount: 100,
+                    nonce: nonce(),
+                    rules: rules.clone(),
+                    now: at(0, 15),
+                };
+                db.contribute_prot(&top_up).await.unwrap();
+                db.pledge_prot(&pledged).await.unwrap();
+
+                put_tank(&db, &server_tanks(&self::tank(&db, &tank.id).await)[0]).await;
+                put_goal(&db, &server_goal(&self::goal(&db, &goal.id).await)).await;
+                protect_server(&db, SERVER).await;
+                let before = (
+                    books(&db, &tank.id, &launch.id).await,
+                    books(&db, &tank.id, &goal.id).await,
+                );
+                assert!(matches!(
+                    db.contribute_prot(&top_up).await.unwrap(),
+                    ProtContributeOutcome::AlreadyApplied { .. }
+                ));
+                assert!(db.pledge_prot(&pledged).await.unwrap().already_applied);
+                assert_eq!(
+                    (
+                        books(&db, &tank.id, &launch.id).await,
+                        books(&db, &tank.id, &goal.id).await,
+                    ),
+                    before
+                );
+            });
+        }
+
+        /// A server goal is not created, takes no pledge and is not
+        /// launched. Control: drop the `refuse_server_goal` of the create,
+        /// the pledge or the launch.
+        #[tokio::test]
+        async fn a_server_goal_is_not_created_pledged_to_or_launched() {
+            database_test!(|db| async move {
+                setup(&db).await;
+                let rules = rules();
+                insert_server(&db, SERVER).await;
+                insert_channel(&db, CHANNEL, SERVER).await;
+                fund(&db, A, 2_000).await;
+                let new = launch_goal(SERVER, 10, 1_200, at(0, 1));
+
+                assert_refused(db.create_prot_goal(&server_goal(&new)).await, "create");
+                assert!(db.fetch_prot_goal(&new.id).await.unwrap().is_none());
+
+                let goal = db.create_prot_goal(&new).await.unwrap();
+                pledge(&db, A, &goal.id, 600, at(0, 2)).await.unwrap();
+                let funding = self::goal(&db, &goal.id).await;
+                put_goal(&db, &server_goal(&funding)).await;
+                let before = books(&db, "none", &goal.id).await;
+                assert_refused(pledge(&db, A, &goal.id, 100, at(0, 3)).await, "pledge");
+                // An open server goal is not handed back as the caller's own
+                assert_refused(db.create_prot_goal(&new).await, "create again");
+                assert_eq!(books(&db, "none", &goal.id).await, before);
+
+                put_goal(&db, &funding).await;
+                pledge(&db, A, &goal.id, 600, at(0, 3)).await.unwrap();
+                put_goal(&db, &server_goal(&self::goal(&db, &goal.id).await)).await;
+                let before = books(&db, "none", &goal.id).await;
+                let launch = ProtLaunchInput {
+                    goal_id: goal.id.clone(),
+                    channel_id: CHANNEL.to_string(),
+                    owner_id: OWNER.to_string(),
+                    rules: rules.clone(),
+                    now: at(0, 4),
+                };
+                assert_refused(db.launch_prot_goal(&launch).await, "launch");
+                assert_eq!(books(&db, "none", &goal.id).await, before);
+                assert!(db
+                    .fetch_prot_tanks_by_server(SERVER)
+                    .await
+                    .unwrap()
+                    .is_empty());
+            });
+        }
+
+        /// The pledges of a launching server goal, or of a goal whose tank
+        /// is a server tank, are neither captured nor returned: they stay in
+        /// the hold. Control: drop the refusals of the capture (the protected
+        /// channel's tank gets the Prot) or of the close (the tank and the
+        /// entitlement go).
+        #[tokio::test]
+        async fn a_launching_server_goal_keeps_its_pledges_held() {
+            database_test!(|db| async move {
+                setup(&db).await;
+                let rules = rules();
+                insert_server(&db, SERVER).await;
+                let (goal, tank) =
+                    launching(&db, SERVER, CHANNEL, 10, &[(A, 1_200)], at(0, 13), &rules).await;
+                let [server_tank, ..] = server_tanks(&tank);
+
+                for protected in [false, true] {
+                    if protected {
+                        db.protect_channel(
+                            CHANNEL,
+                            &seat_list(CHANNEL, 1, &[OWNER], at(0, 13)),
+                            timestamp(at(0, 13)),
+                        )
+                        .await
+                        .unwrap();
+                    }
+                    for (goal, tank) in [
+                        (server_goal(&goal), tank.clone()),
+                        (goal.clone(), server_tanks(&tank)[1].clone()),
+                        (server_goal(&goal), server_tank.clone()),
+                    ] {
+                        put_goal(&db, &goal).await;
+                        put_tank(&db, &tank).await;
+                        let before = books(&db, &tank.id, &goal.id).await;
+                        assert_refused(
+                            db.close_prot_goal(&goal.id, v0::ProtGoalState::Cancelled, at(9, 0))
+                                .await,
+                            "close",
+                        );
+                        // With no tank keyed to the channel there is nothing
+                        // to capture into
+                        match db.capture_launch_pledges(CHANNEL, at(9, 0), &rules).await {
+                            Ok(captured) => {
+                                assert!(captured.is_none(), "{captured:?}");
+                                assert_eq!(tank.target_key, server_tank.target_key);
+                            }
+                            refused => assert_refused(refused, "capture"),
+                        }
+                        assert_eq!(books(&db, &tank.id, &goal.id).await, before);
+                        assert_eq!(balance(&db, &prot_hold_account(&goal.id)).await, 1_200);
+                    }
+                }
+            });
+        }
+
+        /// While its pledges are in the hold a server goal can be withdrawn
+        /// from and closed, and each pledge comes back once. Control: refuse
+        /// the close of every server goal (the pledges stay held).
+        #[tokio::test]
+        async fn closing_a_server_goal_returns_each_pledge_once() {
+            database_test!(|db| async move {
+                setup(&db).await;
+                insert_server(&db, SERVER).await;
+                fund(&db, A, 2_000).await;
+                fund(&db, B, 2_000).await;
+
+                // B's pledge, whether it funds the goal, and how it ends
+                for (second, funds, to) in [
+                    (300, false, v0::ProtGoalState::Expired),
+                    (300, false, v0::ProtGoalState::Cancelled),
+                    (700, true, v0::ProtGoalState::Cancelled),
+                ] {
+                    let goal = db
+                        .create_prot_goal(&launch_goal(SERVER, 10, 1_200, at(0, 1)))
+                        .await
+                        .unwrap();
+                    let taken_back = pledge(&db, A, &goal.id, 100, at(0, 2)).await.unwrap();
+                    pledge(&db, A, &goal.id, 500, at(0, 2)).await.unwrap();
+                    put_goal(&db, &server_goal(&self::goal(&db, &goal.id).await)).await;
+                    db.withdraw_prot_pledge(&taken_back.pledge.id, A, at(0, 3), HOUR)
+                        .await
+                        .unwrap();
+                    assert_eq!(balance(&db, &prot_user_account(A)).await, 1_500);
+
+                    let funding = ProtGoal {
+                        plan: v0::ProtPlan::Channel,
+                        ..self::goal(&db, &goal.id).await
+                    };
+                    put_goal(&db, &funding).await;
+                    pledge(&db, B, &goal.id, second, at(0, 4)).await.unwrap();
+                    let stored = self::goal(&db, &goal.id).await;
+                    assert_eq!(
+                        stored.state,
+                        if funds {
+                            v0::ProtGoalState::Funded
+                        } else {
+                            v0::ProtGoalState::Funding
+                        }
+                    );
+                    put_goal(&db, &server_goal(&stored)).await;
+
+                    let closed = db.close_prot_goal(&goal.id, to, at(0, 5)).await.unwrap();
+                    assert_eq!(closed.returned.len(), 2);
+                    for at_hour in [6, 7] {
+                        let again = db
+                            .close_prot_goal(&goal.id, v0::ProtGoalState::Cancelled, at(0, at_hour))
+                            .await;
+                        assert!(is_error(&again, "ProtGoalClosed"), "{again:?}");
+                    }
+                    assert_eq!(balance(&db, &prot_hold_account(&goal.id)).await, 0);
+                    assert_eq!(balance(&db, &prot_user_account(A)).await, 2_000);
+                    assert_eq!(balance(&db, &prot_user_account(B)).await, 2_000);
+                }
+            });
+        }
+
+        /// The 7-day check and the upgrade apply refuse a server goal and a
+        /// goal of a server tank, before `refund7_done` is written. Control:
+        /// drop either refusal (B is paid out of the tank; the tier moves).
+        #[tokio::test]
+        async fn a_server_goal_is_neither_checked_nor_applied() {
+            database_test!(|db| async move {
+                setup(&db).await;
+                let rules = rules();
+                insert_server(&db, SERVER).await;
+                let (launch, tank) = launched(
+                    &db,
+                    SERVER,
+                    CHANNEL,
+                    10,
+                    &[(OWNER, 600), (B, 600)],
+                    at(0, 0),
+                    &rules,
+                )
+                .await;
+                let upgrade = db
+                    .create_prot_goal(&upgrade_goal(&tank, 25, 600, at(0, 1)))
+                    .await
+                    .unwrap();
+                fund(&db, C, 600).await;
+                pledge(&db, C, &upgrade.id, 600, at(0, 2)).await.unwrap();
+                let upgrade = self::goal(&db, &upgrade.id).await;
+                assert_eq!(upgrade.state, v0::ProtGoalState::Funded);
+
+                for (as_server, tank) in [
+                    (true, tank.clone()),
+                    (false, server_tanks(&tank)[1].clone()),
+                    (true, server_tanks(&tank)[0].clone()),
+                ] {
+                    put_tank(&db, &tank).await;
+                    for goal in [&launch, &upgrade] {
+                        let goal = if as_server {
+                            server_goal(goal)
+                        } else {
+                            goal.clone()
+                        };
+                        put_goal(&db, &goal).await;
+                    }
+                    let before = (
+                        books(&db, &tank.id, &launch.id).await,
+                        books(&db, &tank.id, &upgrade.id).await,
+                    );
+                    assert_refused(
+                        db.return_unseated_launch_pledges(&launch.id, at(7, 1))
+                            .await,
+                        "7-day check",
+                    );
+                    assert_refused(
+                        db.apply_prot_upgrade_goal(&upgrade.id, at(0, 3), &rules)
+                            .await,
+                        "upgrade",
+                    );
+                    assert!(!self::goal(&db, &launch.id).await.refund7_done);
+                    assert_eq!(
+                        (
+                            books(&db, &tank.id, &launch.id).await,
+                            books(&db, &tank.id, &upgrade.id).await,
+                        ),
+                        before
+                    );
+                }
+            });
+        }
+
+        /// What the clock and the sweep are handed: no server tank to bill or
+        /// to purge, and of the server goals only those whose pledges go back.
+        /// Control: drop the plan from any of the three reads.
+        #[tokio::test]
+        async fn due_reads_leave_server_rows_out() {
+            database_test!(|db| async move {
+                setup(&db).await;
+                let rules = rules();
+                insert_server(&db, SERVER).await;
+                let (_, tank) =
+                    launched(&db, SERVER, CHANNEL, 10, &[(A, 1_200)], at(0, 0), &rules).await;
+                let due = db.fetch_prot_tanks_due_burn(&day(1), 10).await.unwrap();
+                assert_eq!(due.len(), 1);
+                for tank in server_tanks(&tank) {
+                    put_tank(&db, &tank).await;
+                    let due = db.fetch_prot_tanks_due_burn(&day(1), 10).await.unwrap();
+                    assert!(due.is_empty(), "{due:?}");
+                }
+                let ended = ProtTank {
+                    stage: v0::ProtTankStage::Terminated,
+                    ended_at: Some(at(1, 0)),
+                    purge_passes: 0,
+                    ..tank.clone()
+                };
+                put_tank(&db, &ended).await;
+                let purge = db.fetch_prot_tanks_to_purge(None, 10).await.unwrap();
+                assert_eq!(purge.len(), 1);
+                for tank in server_tanks(&ended) {
+                    put_tank(&db, &tank).await;
+                    let purge = db.fetch_prot_tanks_to_purge(None, 10).await.unwrap();
+                    assert!(purge.is_empty(), "{purge:?}");
+                }
+
+                let now = at(40, 0);
+                let window = 7 * DAY;
+                // (state, kind, its date is past, returned for a server goal)
+                let cases = [
+                    (
+                        v0::ProtGoalState::Funding,
+                        v0::ProtGoalKind::Launch,
+                        true,
+                        true,
+                    ),
+                    (
+                        v0::ProtGoalState::Funded,
+                        v0::ProtGoalKind::Launch,
+                        true,
+                        true,
+                    ),
+                    (
+                        v0::ProtGoalState::Funded,
+                        v0::ProtGoalKind::Upgrade,
+                        true,
+                        true,
+                    ),
+                    (
+                        v0::ProtGoalState::Funded,
+                        v0::ProtGoalKind::Upgrade,
+                        false,
+                        false,
+                    ),
+                    (
+                        v0::ProtGoalState::Launching,
+                        v0::ProtGoalKind::Launch,
+                        true,
+                        false,
+                    ),
+                    (
+                        v0::ProtGoalState::Launched,
+                        v0::ProtGoalKind::Launch,
+                        true,
+                        false,
+                    ),
+                ];
+                for (state, kind, past, server_due) in cases {
+                    let date = if past { now - 1 } else { now + DAY };
+                    let goal = ProtGoal {
+                        kind,
+                        state,
+                        deadline_at: date,
+                        launch_deadline_at: Some(date),
+                        launched_at: (state == v0::ProtGoalState::Launched)
+                            .then_some(now - 8 * DAY),
+                        open_key: None,
+                        ..launch_goal(OTHER_SERVER, 10, 1_200, at(0, 1))
+                    };
+                    for (goal, expected) in [(goal.clone(), true), (server_goal(&goal), server_due)]
+                    {
+                        put_goal(&db, &goal).await;
+                        let due = db.fetch_prot_goals_due(now, window, 100).await.unwrap();
+                        assert_eq!(
+                            due.iter().any(|row| row.id == goal.id),
+                            expected,
+                            "{:?} {:?} past={past} {:?}",
+                            goal.state,
+                            goal.kind,
+                            goal.plan
+                        );
+                    }
+                }
+            });
+        }
+
+        /// A resume moves the dates of a server tank by the pause and bills
+        /// nothing. Control: drop the branch (the tank is billed for the
+        /// rest of today).
+        #[tokio::test]
+        async fn a_resume_only_moves_the_dates_of_a_server_tank() {
+            database_test!(|db| async move {
+                setup(&db).await;
+                let rules = rules();
+                let grace = grace_tank(&db, &rules).await;
+                let goal_id = "none";
+                let paused_at = at(2, 6);
+                let resumed = at(12, 6);
+                for tank in server_tanks(&grace) {
+                    put_tank(&db, &tank).await;
+                    let mut before = books(&db, &tank.id, goal_id).await;
+                    assert!(db
+                        .shift_prot_tank_for_pause(&tank.id, paused_at, resumed, &rules)
+                        .await
+                        .unwrap());
+                    let after = self::tank(&db, &tank.id).await;
+                    assert_eq!(after.stage, v0::ProtTankStage::Grace);
+                    assert_eq!(after.daily_cost, tank.daily_cost);
+                    assert_eq!(
+                        after.exhausted_at,
+                        tank.exhausted_at.map(|at| at + 10 * DAY)
+                    );
+                    assert_eq!(after.next_burn_day, Some(day(13)));
+                    assert_eq!(after.pause_shift_for, Some(paused_at));
+                    assert!(!db
+                        .shift_prot_tank_for_pause(&tank.id, paused_at, resumed + HOUR, &rules)
+                        .await
+                        .unwrap());
+                    let mut now = books(&db, &tank.id, goal_id).await;
+                    // Only the tank row moved
+                    assert_ne!(now.remove(0), before.remove(0));
+                    assert_eq!(now, before);
+                }
+            });
+        }
+
+        /// In a Protected server a channel gets no goal, pledge, launch,
+        /// top-up or tier change, decided on the server row (a voice channel
+        /// has no entitlement to say so). Control: drop the server check of
+        /// any one of them.
+        #[tokio::test]
+        async fn a_protected_server_takes_no_channel_prot() {
+            database_test!(|db| async move {
+                setup(&db).await;
+                let rules = rules();
+                insert_server(&db, SERVER).await;
+                insert_channel(&db, CHANNEL_2, SERVER).await;
+                let (_, tank) =
+                    launched(&db, SERVER, CHANNEL, 25, &[(A, 2_700)], at(0, 13), &rules).await;
+                fund(&db, B, 5_000).await;
+                let funding = db
+                    .create_prot_goal(&launch_goal(SERVER, 10, 1_200, at(0, 14)))
+                    .await
+                    .unwrap();
+                pledge(&db, B, &funding.id, 600, at(0, 14)).await.unwrap();
+                protect_server(&db, SERVER).await;
+
+                let now = at(0, 15);
+                let before = books(&db, &tank.id, &funding.id).await;
+                let second = ProtGoal {
+                    open_key: Some("launch:another".to_string()),
+                    ..launch_goal(SERVER, 10, 1_200, now)
+                };
+                assert_refused(db.create_prot_goal(&second).await, "launch goal");
+                assert!(db.fetch_prot_goal(&second.id).await.unwrap().is_none());
+                let upgrade = upgrade_goal(&tank, 50, 600, now);
+                assert_refused(db.create_prot_goal(&upgrade).await, "upgrade goal");
+                assert!(db.fetch_prot_goal(&upgrade.id).await.unwrap().is_none());
+                assert_refused(pledge(&db, B, &funding.id, 100, now).await, "pledge");
+                assert_refused(
+                    contribute(&db, B, &tank.id, 100, now, &rules).await,
+                    "contribute",
+                );
+                assert_refused(change_tier(&db, &tank.id, 50, "up", now).await, "tier");
+                assert_eq!(books(&db, &tank.id, &funding.id).await, before);
+
+                let funded = ProtGoal {
+                    state: v0::ProtGoalState::Funded,
+                    funded_at: Some(now),
+                    launch_deadline_at: Some(now + DAY),
+                    ..self::goal(&db, &funding.id).await
+                };
+                put_goal(&db, &funded).await;
+                let launch = ProtLaunchInput {
+                    goal_id: funded.id.clone(),
+                    channel_id: CHANNEL_2.to_string(),
+                    owner_id: OWNER.to_string(),
+                    rules: rules.clone(),
+                    now,
+                };
+                assert_refused(db.launch_prot_goal(&launch).await, "launch");
+                assert!(db
+                    .fetch_channel_entitlement(CHANNEL_2)
+                    .await
+                    .unwrap()
+                    .is_none());
+
+                // Its pledges still go back
+                db.close_prot_goal(&funded.id, v0::ProtGoalState::Cancelled, now)
+                    .await
+                    .unwrap();
+                assert_eq!(balance(&db, &prot_user_account(B)).await, 5_000);
+            });
+        }
+
+        /// A stored `protected_mode` that is not a boolean counts as a
+        /// Protected server. Mongo only: the Reference row is typed.
+        /// Control: `in_protected_mode` compares with `true`.
+        #[cfg(feature = "mongodb")]
+        #[tokio::test]
+        async fn a_malformed_protected_mode_refuses_a_goal() {
+            database_test!(|db| async move {
+                setup(&db).await;
+                insert_server(&db, SERVER).await;
+                if let Database::MongoDb(mongo) = &db {
+                    mongo
+                        .col::<bson::Document>("servers")
+                        .update_one(
+                            bson::doc! { "_id": SERVER },
+                            bson::doc! { "$set": { "protected_mode": "yes" } },
+                        )
+                        .await
+                        .unwrap();
+                    assert_refused(
+                        db.create_prot_goal(&launch_goal(SERVER, 10, 1_200, at(0, 1)))
+                            .await,
+                        "create",
+                    );
+                }
+            });
+        }
+
+        /// An entitlement that follows its server is not a channel tank's
+        /// row: the purge refuses its tombstone and an abandoned launch
+        /// leaves it. Control: drop either `server_scope` test.
+        #[tokio::test]
+        async fn a_server_entitlement_is_neither_purged_nor_abandoned() {
+            database_test!(|db| async move {
+                setup(&db).await;
+                let rules = rules();
+                insert_server(&db, SERVER).await;
+                let (_, tank) =
+                    launched(&db, SERVER, CHANNEL, 10, &[(A, 1_200)], at(0, 13), &rules).await;
+                store_row(&db, &ciphertext_message(CHANNEL, OWNER, 1)).await;
+                db.terminate_prot_tank(&tank.id, ADMIN, "abuse", at(0, 14))
+                    .await
+                    .unwrap();
+                scope_entitlement(&db, CHANNEL).await;
+                let messages = channel_message_ids(&db, CHANNEL).await;
+                assert!(!messages.is_empty());
+                assert_refused(db.purge_protected_channel_content(CHANNEL).await, "purge");
+                assert_eq!(channel_message_ids(&db, CHANNEL).await, messages);
+
+                let (goal, _) =
+                    launching(&db, SERVER, CHANNEL_2, 10, &[(B, 1_200)], at(1, 13), &rules).await;
+                scope_entitlement(&db, CHANNEL_2).await;
+                db.close_prot_goal(&goal.id, v0::ProtGoalState::Cancelled, at(1, 14))
+                    .await
+                    .unwrap();
+                assert!(db
+                    .fetch_channel_entitlement(CHANNEL_2)
+                    .await
+                    .unwrap()
+                    .is_some());
+                assert_eq!(balance(&db, &prot_user_account(B)).await, 1_200);
+            });
+        }
     }
 }

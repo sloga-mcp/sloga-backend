@@ -55,6 +55,9 @@ pub async fn webhook_edit_message(
         return Err(create_error!(ChannelProtected));
     }
 
+    // Nor does a voice channel without a text chat, refused at the same point
+    channel.refuse_no_text()?;
+
     // Likewise a group marked encrypted-only takes no plain edit, refused at
     // the same point. Embed media the request named will never be claimed,
     // so it is released at once (a webhook's uploads carry its id).

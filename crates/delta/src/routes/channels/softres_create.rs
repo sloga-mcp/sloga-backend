@@ -71,6 +71,10 @@ pub async fn softres_create(
     let permissions = calculate_channel_permissions(&mut query).await;
     permissions.throw_if_lacking_channel_permission(ChannelPermission::SendMessage)?;
 
+    // A voice channel without a text chat takes no sheet. Before slowmode, the
+    // nonce and the sheet row.
+    permission_channel.refuse_no_text()?;
+
     // A sheet is server-validated plaintext, which a protected channel never
     // carries (design 7.3). Refused here, after the SendMessage check, so a
     // caller who cannot view the channel gets the same answer for a

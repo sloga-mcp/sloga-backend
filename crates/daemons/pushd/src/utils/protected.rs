@@ -3,7 +3,12 @@ use revolt_models::v0::{Channel, Message, PushNotification, PROTECTED_PUSH_BODY}
 /// Title of every content-free push: a protected-channel message (S8-O4) or
 /// a timed one. The body is `PROTECTED_PUSH_BODY`; neither names the author
 /// or the channel
-pub const PROTECTED_PUSH_TITLE: &str = "New message";
+pub const PROTECTED_PUSH_TITLE: &str = "Sloga";
+
+/// Title and body of the push for a seat request in a Protected server. They
+/// name neither the server nor who asked
+pub const SEAT_REQUEST_PUSH_TITLE: &str = "Seat request";
+pub const SEAT_REQUEST_PUSH_BODY: &str = "Someone asked for a seat in your Protected server.";
 
 /// An encrypted message, or any message in a protected channel, even if the
 /// channel copy is stale and lacks the flag

@@ -785,6 +785,9 @@ pub async fn webhook_execute_github(
         return Err(create_error!(ChannelProtected));
     }
 
+    // Nor does a voice channel without a text chat, refused at the same point
+    channel.refuse_no_text()?;
+
     // Nor does a group marked encrypted-only, refused at the same point
     e2ee_only::plain_write_allowed_unauthored(&config().await.features.e2ee, &channel)?;
 

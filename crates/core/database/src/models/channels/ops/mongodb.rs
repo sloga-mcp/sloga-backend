@@ -5,14 +5,27 @@ use futures::{StreamExt, TryStreamExt};
 use iso8601_timestamp::Timestamp;
 use mongodb::options::{ReadConcern, ReturnDocument};
 use revolt_permissions::OverrideField;
-use revolt_result::Result;
+use revolt_result::{ErrorType, Result};
 
 static COL: &str = "channels";
+static COL_SERVERS: &str = "servers";
 
 #[async_trait]
 impl AbstractChannels for MongoDb {
     /// Insert a new channel in the database
     async fn insert_channel(&self, channel: &Channel) -> Result<()> {
+        // A server's kind never changes, so nothing can come between this
+        // read and the insert.
+        if let Some(server_id) = channel.server() {
+            if self.server_is_protected(server_id).await? && !channel.fits_protected_server() {
+                return Err(create_error!(InvalidOperation));
+            }
+            // Only a Protected server has these, and its row comes first
+            if channel.refuse_no_text().is_err() && !self.server_is_stored(server_id).await? {
+                return Err(create_error!(NotFound));
+            }
+        }
+
         query!(self, insert_one, COL, &channel).map(|_| ())
     }
 
@@ -253,16 +266,24 @@ impl AbstractChannels for MongoDb {
         // A partial adding voice or the announcement flag is refused on a
         // protected channel. `Channel::update` checked the caller's copy,
         // which can be stale across a concurrent protect, so the write itself
-        // is conditional on the STORED flag (design 7.4).
-        if channel.sets_field_refused_on_protected() {
+        // is conditional on the STORED flag (design 7.4). The same goes for
+        // what a voice channel without a text chat never takes.
+        let refused_on_protected = channel.sets_field_refused_on_protected();
+        let refused_on_no_text = channel.refused_on_no_text(&remove);
+        if refused_on_protected || refused_on_no_text {
+            let mut filter = doc! { "_id": id };
+            if refused_on_protected {
+                filter.insert("protected", doc! { "$ne": true });
+            }
+            if refused_on_no_text {
+                filter.insert("no_text", doc! { "$ne": true });
+            }
+
             let matched: Result<u64> = query!(
                 self,
                 update_one,
                 COL,
-                doc! {
-                    "_id": id,
-                    "protected": { "$ne": true }
-                },
+                filter,
                 channel,
                 remove.iter().map(|x| x as &dyn IntoDocumentPath).collect(),
                 None
@@ -273,14 +294,19 @@ impl AbstractChannels for MongoDb {
                 return Ok(());
             }
 
-            // Nothing matched: the channel is protected, or it does not
-            // exist. Read it back to tell the two apart, as the Reference
-            // driver does under its lock.
+            // Nothing matched: the channel is protected, has no text chat,
+            // or does not exist. Read it back to tell them apart, as the
+            // Reference driver does under its lock.
             return match self.fetch_channel(id).await {
-                Ok(stored) if stored.is_protected() => Err(create_error!(ChannelProtected)),
-                // Present and unprotected cannot happen while protect is
-                // one-way and ids are never reused. Nothing was written, so
-                // fail closed.
+                Ok(stored) if refused_on_protected && stored.is_protected() => {
+                    Err(create_error!(ChannelProtected))
+                }
+                Ok(stored) if refused_on_no_text && stored.is_no_text() => {
+                    Err(create_error!(InvalidOperation))
+                }
+                // Present and neither cannot happen: protect is one-way,
+                // `no_text` never changes and ids are never reused. Nothing
+                // was written, so fail closed.
                 Ok(_) => Err(create_database_error!("update_one", "channel")),
                 // NotFound for a missing channel; any other error as is.
                 Err(error) => Err(error),
@@ -304,7 +330,7 @@ impl AbstractChannels for MongoDb {
     /// check and the write are one atomic step; the document it returns is
     /// the one stored before the write. The update is the one
     /// `update_channel` builds (`$set` the partial, `$unset` the removed
-    /// paths), and the protected condition is kept.
+    /// paths), and its protected and `no_text` conditions are kept.
     ///
     /// Only an empty answer means nothing was written. A failed call may
     /// have been applied before it failed, so it is a database error (500),
@@ -317,6 +343,7 @@ impl AbstractChannels for MongoDb {
         expected: VoiceExpectation<'_>,
     ) -> Result<Channel> {
         let refused_on_protected = channel.sets_field_refused_on_protected();
+        let refused_on_no_text = channel.refused_on_no_text(&remove);
 
         let mut filter = doc! { "_id": id };
         if let VoiceExpectation::Stored(expected) = expected {
@@ -326,6 +353,9 @@ impl AbstractChannels for MongoDb {
         }
         if refused_on_protected {
             filter.insert("protected", doc! { "$ne": true });
+        }
+        if refused_on_no_text {
+            filter.insert("no_text", doc! { "$ne": true });
         }
 
         let mut unset = Document::new();
@@ -352,11 +382,15 @@ impl AbstractChannels for MongoDb {
         }
 
         // Nothing matched and nothing was written. Read the channel back to
-        // tell a missing (NotFound) or protected channel from voice settings
-        // that changed since the caller read them.
+        // tell a missing (NotFound) or protected channel, or one without a
+        // text chat, from voice settings that changed since the caller read
+        // them.
         let stored = self.fetch_channel(id).await?;
         if refused_on_protected && stored.is_protected() {
             return Err(create_error!(ChannelProtected));
+        }
+        if refused_on_no_text && stored.is_no_text() {
+            return Err(create_error!(InvalidOperation));
         }
 
         Err(create_error!(FailedValidation {
@@ -446,9 +480,16 @@ impl AbstractChannels for MongoDb {
         })
         .await?;
 
-        // Remove from server object.
-        if let Some(server) = server_id {
-            let server = self.fetch_server(server).await?;
+        // Remove from server object. A server that is gone has no list.
+        let server = match server_id {
+            Some(server) => match self.fetch_server(server).await {
+                Ok(server) => Some(server),
+                Err(error) if matches!(error.error_type, ErrorType::NotFound) => None,
+                Err(error) => return Err(error),
+            },
+            None => None,
+        };
+        if let Some(server) = server {
             let mut update = doc! {
                 "$pull": {
                     "channels": &id
@@ -667,6 +708,47 @@ impl AbstractChannels for MongoDb {
 }
 
 impl MongoDb {
+    /// Whether the stored server is a Protected one.
+    ///
+    /// A server that is not stored is not: an ordinary server's first channel
+    /// is inserted before its row. Any other failed read is an error, and so
+    /// is a stored value that is not a boolean. Only the one field is read,
+    /// so nothing else in the row can stop a channel from being created.
+    async fn server_is_protected(&self, server_id: &str) -> Result<bool> {
+        let server = self
+            .col::<Document>(COL_SERVERS)
+            .find_one(doc! { "_id": server_id })
+            .projection(doc! { "protected_mode": 1_i32 })
+            .await
+            .map_err(|error| {
+                revolt_config::capture_internal_error!(error);
+                create_database_error!("find_one", COL_SERVERS)
+            })?;
+
+        match server
+            .as_ref()
+            .and_then(|server| server.get("protected_mode"))
+        {
+            None => Ok(false),
+            Some(Bson::Boolean(protected)) => Ok(*protected),
+            Some(_) => Err(create_database_error!("find_one", COL_SERVERS)),
+        }
+    }
+
+    /// Whether the server has a row, whatever is in it
+    async fn server_is_stored(&self, server_id: &str) -> Result<bool> {
+        let server = self
+            .col::<Document>(COL_SERVERS)
+            .find_one(doc! { "_id": server_id })
+            .projection(doc! { "_id": 1_i32 })
+            .await
+            .map_err(|error| {
+                revolt_config::capture_internal_error!(error);
+                create_database_error!("find_one", COL_SERVERS)
+            })?;
+        Ok(server.is_some())
+    }
+
     pub async fn delete_associated_channel_objects(&self, id: Bson) -> Result<()> {
         // Delete all invites to these channels.
         self.col::<Document>("channel_invites")
@@ -877,6 +959,7 @@ mod tests {
             announcement: None,
             protected,
             protected_history: None,
+            no_text: false,
         }
     }
 

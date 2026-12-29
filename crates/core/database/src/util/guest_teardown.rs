@@ -952,6 +952,7 @@ mod tests {
                 name: format!("{tag} Server"),
                 description: None,
                 nsfw: None,
+                protected_mode: None,
             },
             &owner,
             true,

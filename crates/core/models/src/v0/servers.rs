@@ -1,5 +1,9 @@
-use super::{Channel, File, RE_COLOUR};
+use super::{
+    Channel, File, MlsJoinRequestInfo, MlsPendingDeviceRemovalInfo, MlsPendingRemovalInfo,
+    MlsSignerLostInfo, RE_COLOUR,
+};
 
+use iso8601_timestamp::Timestamp;
 use revolt_permissions::{Override, OverrideField};
 use std::collections::HashMap;
 
@@ -125,6 +129,16 @@ auto_derived_partial!(
         /// none chosen
         #[cfg_attr(feature = "serde", serde(skip_serializing_if = "Option::is_none"))]
         pub guest_voice_channel: Option<String>,
+
+        /// Whether this is a Protected server: every text channel is
+        /// end-to-end encrypted, and every voice channel takes encrypted
+        /// calls only and has no text chat. Set when the server is created
+        /// and never changed afterwards
+        #[cfg_attr(
+            feature = "serde",
+            serde(skip_serializing_if = "crate::if_false", default)
+        )]
+        pub protected_mode: bool,
     },
     "PartialServer"
 );
@@ -222,6 +236,225 @@ auto_derived!(
         /// Whether this server is age-restricted
         #[cfg_attr(feature = "serde", serde(skip_serializing_if = "Option::is_none"))]
         pub nsfw: Option<bool>,
+        /// Whether to create a Protected server
+        #[cfg_attr(
+            feature = "serde",
+            serde(default, skip_serializing_if = "Option::is_none")
+        )]
+        pub protected_mode: Option<bool>,
+    }
+
+    /// A channel id reserved for a protected channel in a Protected server
+    pub struct ResponseChannelReservation {
+        /// The id the channel must be created with
+        pub channel_id: String,
+        /// When the reservation lapses
+        pub expires_at: Timestamp,
+    }
+
+    /// Privileged: grant (or resize) a Protected server
+    pub struct DataGrantServerEntitlement {
+        /// Most people seated at once across the whole server
+        pub seats: u32,
+    }
+
+    /// One person's place in a Protected server, as its owner sees it
+    pub struct ProtectedServerSlot {
+        /// User id
+        pub user_id: String,
+        /// Ids of the channels the user is seated in
+        pub channels: Vec<String>,
+        /// Until when the slot stays taken after the last seat was released
+        #[cfg_attr(
+            feature = "serde",
+            serde(default, skip_serializing_if = "Option::is_none")
+        )]
+        pub cooldown_until: Option<Timestamp>,
+    }
+
+    /// Someone asking for a seat in a Protected server
+    pub struct ProtectedServerSeatRequest {
+        /// User id
+        pub user_id: String,
+        /// When they asked
+        pub at: Timestamp,
+    }
+
+    /// Slots and seat requests of a Protected server, for its owner only
+    pub struct ResponseProtectedServerMembers {
+        /// Slots in use, cooling ones included
+        pub slots: Vec<ProtectedServerSlot>,
+        /// Open seat requests, the oldest first and at most 100 of them
+        pub requests: Vec<ProtectedServerSeatRequest>,
+        /// There are more requests: send this as `after` to get the next
+        /// ones. Absent after the last
+        #[cfg_attr(
+            feature = "serde",
+            serde(default, skip_serializing_if = "Option::is_none")
+        )]
+        pub next_requests: Option<String>,
+    }
+
+    /// Kind of a server
+    #[derive(Copy)]
+    #[cfg_attr(feature = "serde", serde(rename_all = "snake_case"))]
+    pub enum ProtectedServerMode {
+        /// Protection is up to each channel
+        Ordinary,
+        /// A Protected server
+        Protected,
+    }
+
+    /// State of a Protected server's grant
+    #[derive(Copy)]
+    #[cfg_attr(feature = "serde", serde(rename_all = "snake_case"))]
+    pub enum ProtectedServerGrantState {
+        /// Everything works
+        Active,
+        /// No new people and no new channels
+        Grace,
+        /// Messages can be read, nothing can be sent or downloaded
+        Frozen,
+        /// Over: messages are being deleted or are gone
+        Expired,
+        /// Ended for good by staff: no text, no files and no calls
+        Terminated,
+        /// The server is being deleted
+        Ending,
+    }
+
+    /// What becomes of the messages of a Protected server that is over
+    #[derive(Copy)]
+    #[cfg_attr(feature = "serde", serde(rename_all = "snake_case"))]
+    pub enum ProtectedServerMessages {
+        /// It is decided that they are deleted
+        Deleting,
+        /// They are deleted
+        Deleted,
+    }
+
+    /// One protected text channel, as one member sees it
+    pub struct ProtectedChannelState {
+        /// Channel id
+        pub channel_id: String,
+        /// Id of the open Text group; absent without one
+        #[cfg_attr(
+            feature = "serde",
+            serde(default, skip_serializing_if = "Option::is_none")
+        )]
+        pub group_id: Option<String>,
+        /// Generation of that group
+        #[cfg_attr(
+            feature = "serde",
+            serde(default, skip_serializing_if = "Option::is_none")
+        )]
+        pub generation: Option<u32>,
+        /// Newest epoch of that group
+        #[cfg_attr(
+            feature = "serde",
+            serde(default, skip_serializing_if = "Option::is_none")
+        )]
+        pub epoch: Option<i64>,
+        /// Version of the newest seat list; absent if none is stored
+        #[cfg_attr(
+            feature = "serde",
+            serde(default, skip_serializing_if = "Option::is_none")
+        )]
+        pub list_version: Option<i64>,
+        /// Whether the caller is seated in this channel. Only then are the
+        /// fields below present
+        pub self_seated: bool,
+        /// Users whose devices must be removed before any Add
+        #[cfg_attr(
+            feature = "serde",
+            serde(default, skip_serializing_if = "Option::is_none")
+        )]
+        pub pending_removals: Option<Vec<MlsPendingRemovalInfo>>,
+        /// Single devices that must be removed
+        #[cfg_attr(
+            feature = "serde",
+            serde(default, skip_serializing_if = "Option::is_none")
+        )]
+        pub pending_device_removals: Option<Vec<MlsPendingDeviceRemovalInfo>>,
+        /// The newest list's signer device is lost; absent when it is not
+        #[cfg_attr(
+            feature = "serde",
+            serde(default, skip_serializing_if = "Option::is_none")
+        )]
+        pub signer_lost: Option<MlsSignerLostInfo>,
+        /// Devices of seated users asking to be let in
+        #[cfg_attr(
+            feature = "serde",
+            serde(default, skip_serializing_if = "Option::is_none")
+        )]
+        pub join_requests: Option<Vec<MlsJoinRequestInfo>>,
+    }
+
+    /// Protection of a server, as one of its members sees it. An ordinary
+    /// server has only `server_id`, `mode`, `self_seated` and `channels`
+    pub struct ResponseProtectedServerState {
+        /// Server id
+        pub server_id: String,
+        /// Kind of server
+        pub mode: ProtectedServerMode,
+        /// State of the grant; absent while nothing was ever granted
+        #[cfg_attr(
+            feature = "serde",
+            serde(default, skip_serializing_if = "Option::is_none")
+        )]
+        pub state: Option<ProtectedServerGrantState>,
+        /// Whether the messages are deleted, only while `state` is `expired`
+        /// or `terminated`. Absent = nothing is known about that, not that
+        /// they are kept
+        #[cfg_attr(
+            feature = "serde",
+            serde(default, skip_serializing_if = "Option::is_none")
+        )]
+        pub messages: Option<ProtectedServerMessages>,
+        /// Most people seated at once, `0` while nothing was ever granted
+        #[cfg_attr(
+            feature = "serde",
+            serde(default, skip_serializing_if = "Option::is_none")
+        )]
+        pub slot_cap: Option<u32>,
+        /// Seats in use, cooling ones included
+        #[cfg_attr(
+            feature = "serde",
+            serde(default, skip_serializing_if = "Option::is_none")
+        )]
+        pub slots_used: Option<u32>,
+        /// Most devices per person; absent while nothing was ever granted
+        #[cfg_attr(
+            feature = "serde",
+            serde(default, skip_serializing_if = "Option::is_none")
+        )]
+        pub device_cap: Option<u32>,
+        /// Whether the caller is seated in at least one of the channels
+        pub self_seated: bool,
+        /// Whether the owner has a Sloga staff account. Absent for an
+        /// ordinary server, and for a Protected one whose owner's account is
+        /// gone: an app then says that it can't tell
+        #[cfg_attr(
+            feature = "serde",
+            serde(default, skip_serializing_if = "Option::is_none")
+        )]
+        pub owner_staff: Option<bool>,
+        /// The protected channels the caller can view. In a Protected server
+        /// for a seated caller only. A channel that is not here is not one
+        /// without a seat or without open work: see `unreadable_channels`
+        #[cfg_attr(
+            feature = "serde",
+            serde(default, skip_serializing_if = "Option::is_none")
+        )]
+        pub channels: Option<Vec<ProtectedChannelState>>,
+        /// Ids of channels whose stored data can't be read; absent when there
+        /// are none. Nothing is known about them, not even whether the caller
+        /// is seated there: an app keeps what it knew and asks again
+        #[cfg_attr(
+            feature = "serde",
+            serde(default, skip_serializing_if = "Vec::is_empty")
+        )]
+        pub unreadable_channels: Vec<String>,
     }
 
     /// Information about new role to create
@@ -448,5 +681,133 @@ mod tests {
             serde_json::to_value(FieldsServer::GuestVoiceChannel).expect("`Value`"),
             json!("GuestVoiceChannel")
         );
+    }
+
+    /// Absent on an ordinary server, in the object and in the partial
+    #[test]
+    fn protected_mode_is_absent_unless_set() {
+        let server: Server = serde_json::from_value(server_json()).expect("`Server`");
+        assert!(!server.protected_mode);
+        assert_eq!(
+            serde_json::to_value(&server).expect("`Value`"),
+            server_json()
+        );
+        assert_eq!(
+            serde_json::to_value(PartialServer::default()).expect("`Value`"),
+            json!({})
+        );
+
+        let mut input = server_json();
+        input["protected_mode"] = json!(true);
+        let server: Server = serde_json::from_value(input.clone()).expect("`Server`");
+        assert!(server.protected_mode);
+        assert_eq!(serde_json::to_value(&server).expect("`Value`"), input);
+    }
+
+    #[test]
+    fn create_payload_takes_protected_mode_and_does_without() {
+        let old: DataCreateServer =
+            serde_json::from_value(json!({ "name": "Server" })).expect("`DataCreateServer`");
+        assert_eq!(old.protected_mode, None);
+        assert!(serde_json::to_value(&old)
+            .expect("`Value`")
+            .get("protected_mode")
+            .is_none());
+
+        let new: DataCreateServer =
+            serde_json::from_value(json!({ "name": "Server", "protected_mode": true }))
+                .expect("`DataCreateServer`");
+        assert_eq!(new.protected_mode, Some(true));
+    }
+
+    #[test]
+    fn protected_server_shapes() {
+        const AT: &str = "2026-10-01T00:00:00.000Z";
+
+        let wire = json!({ "channel_id": "01CHANNEL", "expires_at": AT });
+        let reservation: ResponseChannelReservation =
+            serde_json::from_value(wire.clone()).expect("`ResponseChannelReservation`");
+        assert_eq!(serde_json::to_value(&reservation).expect("`Value`"), wire);
+
+        let grant: DataGrantServerEntitlement =
+            serde_json::from_value(json!({ "seats": 10 })).expect("`DataGrantServerEntitlement`");
+        assert_eq!(grant.seats, 10);
+
+        let wire = json!({
+            "slots": [
+                { "user_id": "01A", "channels": ["01CHANNEL"] },
+                { "user_id": "01B", "channels": [], "cooldown_until": AT }
+            ],
+            "requests": [{ "user_id": "01C", "at": AT }]
+        });
+        let members: ResponseProtectedServerMembers =
+            serde_json::from_value(wire.clone()).expect("`ResponseProtectedServerMembers`");
+        assert_eq!(members.next_requests, None);
+        assert_eq!(serde_json::to_value(&members).expect("`Value`"), wire);
+
+        let wire = json!({ "slots": [], "requests": [], "next_requests": "1-01C" });
+        let members: ResponseProtectedServerMembers =
+            serde_json::from_value(wire.clone()).expect("`ResponseProtectedServerMembers`");
+        assert_eq!(members.next_requests.as_deref(), Some("1-01C"));
+        assert_eq!(serde_json::to_value(&members).expect("`Value`"), wire);
+    }
+
+    /// The keys an app reads, and which of them may be missing
+    #[test]
+    fn protected_state_shapes() {
+        const AT: &str = "2026-10-01T00:00:00.000Z";
+
+        for wire in [
+            json!({ "server_id": "01S", "mode": "ordinary", "self_seated": false, "channels": [] }),
+            json!({
+                "server_id": "01S", "mode": "protected", "slot_cap": 0, "slots_used": 0,
+                "self_seated": false, "owner_staff": false
+            }),
+            json!({
+                "server_id": "01S", "mode": "protected", "state": "active", "slot_cap": 10,
+                "slots_used": 2, "device_cap": 4, "self_seated": true, "owner_staff": true,
+                "channels": [
+                    { "channel_id": "01A", "group_id": "aa", "generation": 0, "epoch": 3,
+                      "list_version": 2, "self_seated": false },
+                    { "channel_id": "01B", "list_version": 1, "self_seated": true,
+                      "pending_removals": [{ "user_id": "01U", "created_at": AT }],
+                      "pending_device_removals": [], "join_requests": [] }
+                ]
+            }),
+            json!({
+                "server_id": "01S", "mode": "ordinary", "self_seated": true, "channels": [],
+                "unreadable_channels": ["01C"]
+            }),
+            json!({
+                "server_id": "01S", "mode": "protected", "state": "terminated",
+                "messages": "deleting", "slot_cap": 10, "slots_used": 0, "device_cap": 4,
+                "self_seated": false, "owner_staff": true
+            }),
+        ] {
+            let state: ResponseProtectedServerState =
+                serde_json::from_value(wire.clone()).expect("`ResponseProtectedServerState`");
+            assert_eq!(serde_json::to_value(&state).expect("`Value`"), wire);
+        }
+
+        for (state, wire) in [
+            (ProtectedServerGrantState::Active, "active"),
+            (ProtectedServerGrantState::Grace, "grace"),
+            (ProtectedServerGrantState::Frozen, "frozen"),
+            (ProtectedServerGrantState::Expired, "expired"),
+            (ProtectedServerGrantState::Terminated, "terminated"),
+            (ProtectedServerGrantState::Ending, "ending"),
+        ] {
+            assert_eq!(serde_json::to_value(state).expect("`Value`"), json!(wire));
+        }
+
+        for (messages, wire) in [
+            (ProtectedServerMessages::Deleting, "deleting"),
+            (ProtectedServerMessages::Deleted, "deleted"),
+        ] {
+            assert_eq!(
+                serde_json::to_value(messages).expect("`Value`"),
+                json!(wire)
+            );
+        }
     }
 }

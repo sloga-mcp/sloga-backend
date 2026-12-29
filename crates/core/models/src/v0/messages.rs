@@ -1124,7 +1124,7 @@ impl PushNotification {
         // id stays in the message: pushd's mass-mention fan-out skips the
         // author by it
         let author = if protected {
-            "New message".to_string()
+            "Sloga".to_string()
         } else {
             author
                 .map(|x| x.username().to_string())
@@ -1438,7 +1438,7 @@ mod push_redaction_tests {
     }
 
     /// pushd's `PROTECTED_PUSH_TITLE`
-    const GENERIC_TITLE: &str = "New message";
+    const GENERIC_TITLE: &str = "Sloga";
     const CHANNEL_NAME: &str = "LEAK_CHANNEL_NAME";
     const CHANNEL_DESCRIPTION: &str = "LEAK_CHANNEL_DESCRIPTION";
     const CHANNEL_ICON: &str = "LEAKCHANNELICON";

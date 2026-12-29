@@ -5,10 +5,11 @@ use revolt_database::{
     events::client::EventV1, is_valid_device_id, mls_text_enforced_device_cap,
     mls_text_rejoin_window_seconds, retain_member_pending_device_removals,
     seat_list_history_visible, util::protected_access::barred_privileged, Channel,
-    ChannelEntitlement, Database, E2EEContentType, E2EEEnvelope, MlsAddedProtocol, MlsCommit,
-    MlsCommitOutcome, MlsEnvelopeRejoinIntent, MlsGroup, MlsJoinIntent, MlsMemberDevice, SeatList,
-    SeatListBody, Server, Session, User, E2EE_PROTOCOL_VERSION, MAX_MLS_GROUP_MEMBERS,
-    MAX_MLS_TEXT_GROUP_MEMBERS, MIN_TEXT_PROTOCOL_V2, PROTECTED_SCOPE_TEXT_GROUP,
+    ChannelEntitlement, Database, E2EEContentType, E2EEEnvelope, E2EEMailbox, EnvelopeScope,
+    MlsAddedProtocol, MlsCommit, MlsCommitOutcome, MlsEnvelopeRejoinIntent, MlsGroup,
+    MlsJoinIntent, MlsMemberDevice, SeatList, SeatListBody, Server, Session, User,
+    E2EE_PROTOCOL_VERSION, MAX_MLS_GROUP_MEMBERS, MAX_MLS_TEXT_GROUP_MEMBERS, MIN_TEXT_PROTOCOL_V2,
+    PROTECTED_SCOPE_TEXT_GROUP,
 };
 use revolt_models::v0;
 use revolt_result::{create_error, ErrorType, Result};
@@ -19,7 +20,7 @@ use crate::routes::e2ee::{require_e2ee_deliver_eligible, MAX_QUEUE_BYTES, MAX_QU
 
 use super::{
     encoded_len, text, Arbitrated, GroupDispatch, TextGate, MAX_MLS_COMMIT_RAW_SIZE,
-    MAX_MLS_WELCOME_RAW_SIZE,
+    MAX_MLS_WELCOME_RAW_SIZE, MAX_TEXT_QUEUE_BYTES, MAX_TEXT_QUEUE_DEPTH,
 };
 
 /// # Submit MLS Commit
@@ -140,7 +141,8 @@ fn validate_submission(data: &v0::DataSubmitMlsCommit) -> Result<()> {
     Ok(())
 }
 
-/// A Call group's commit: the pre-W2 route, unchanged
+/// A Call group's commit: the pre-W2 route, with [`super::call_insider`] on
+/// the committer and on every added device
 async fn submit_call_commit(
     db: &Database,
     user: User,
@@ -200,7 +202,9 @@ async fn submit_call_commit(
             }));
         }
 
-        if added.user_id != user.id {
+        let insider = if added.user_id == user.id {
+            super::call_insider(db, &user, &channel).await?
+        } else {
             let target_user = db.fetch_user(&added.user_id).await.map_err(|_| {
                 create_error!(FailedValidation {
                     error: "added device is not registered".to_string()
@@ -217,11 +221,13 @@ async fn submit_call_commit(
                     .await
                     .is_ok();
 
-            if !eligible {
-                return Err(create_error!(FailedValidation {
-                    error: "added device is not eligible for this call".to_string()
-                }));
-            }
+            eligible && super::call_insider(db, &target_user, &channel).await?
+        };
+
+        if !insider {
+            return Err(create_error!(FailedValidation {
+                error: "added device is not eligible for this call".to_string()
+            }));
         }
     }
 
@@ -658,17 +664,21 @@ async fn submit_text_commit(
                 .map(|intent| MlsEnvelopeRejoinIntent::from_join_intent(intent, &group.channel_id))
                 .collect();
 
+            // Everything queued here waits in the text mailbox
             let build =
                 |recipient: &MlsMemberDevice, content_type: E2EEContentType, ciphertext: String| {
-                    envelope(
-                        &user,
-                        &device_id,
-                        &group.id,
-                        epoch,
-                        recipient,
-                        content_type,
-                        ciphertext,
-                    )
+                    E2EEEnvelope {
+                        scope: Some(EnvelopeScope::Text),
+                        ..envelope(
+                            &user,
+                            &device_id,
+                            &group.id,
+                            epoch,
+                            recipient,
+                            content_type,
+                            ciphertext,
+                        )
+                    }
                 };
 
             let mut envelopes = Vec::new();
@@ -1066,8 +1076,8 @@ async fn protocols_of_added(
         .collect())
 }
 
-/// An MLS envelope from the committing device, with no declarations (the
-/// Text path sets them on its commit envelopes)
+/// An MLS envelope from the committing device, with no declarations and no
+/// scope (the Text path sets both)
 fn envelope(
     user: &User,
     device_id: &str,
@@ -1099,26 +1109,46 @@ fn envelope(
         rejoin_intents: vec![],
         removed_reasons: vec![],
         control: false,
+        scope: None,
+    }
+}
+
+/// The depth and byte limit of one mailbox of a device
+fn mailbox_limits(mailbox: E2EEMailbox) -> (u64, u64) {
+    match mailbox {
+        E2EEMailbox::Ordinary => (MAX_QUEUE_DEPTH, MAX_QUEUE_BYTES),
+        E2EEMailbox::Text => (MAX_TEXT_QUEUE_DEPTH, MAX_TEXT_QUEUE_BYTES),
     }
 }
 
 /// Queue the envelopes, then push them live
 async fn deliver(db: &Database, envelopes: Vec<E2EEEnvelope>) -> Result<()> {
-    // Per-device queue depth + BYTE budget (plan §2.2.4). A recipient over
-    // budget is skipped, not failed: under-delivery is availability-only
-    // and the gap-refetch path recovers it.
+    // Per-device queue depth + BYTE budget (plan §2.2.4), each mailbox
+    // against its own rows. A recipient over budget is skipped, not failed:
+    // under-delivery is availability-only and the gap-refetch path recovers
+    // it, a skipped Welcome from its own route.
     let mut accepted = Vec::with_capacity(envelopes.len());
     for envelope in envelopes {
+        let mailbox = envelope.mailbox();
+        let (max_depth, max_bytes) = mailbox_limits(mailbox);
         let depth = db
-            .count_e2ee_envelopes(&envelope.recipient_user_id, &envelope.recipient_device_id)
+            .count_e2ee_envelopes_in(
+                &envelope.recipient_user_id,
+                &envelope.recipient_device_id,
+                mailbox,
+            )
             .await?;
         let bytes = db
-            .sum_e2ee_envelope_bytes(&envelope.recipient_user_id, &envelope.recipient_device_id)
+            .sum_e2ee_envelope_bytes_in(
+                &envelope.recipient_user_id,
+                &envelope.recipient_device_id,
+                mailbox,
+            )
             .await?;
 
-        if depth >= MAX_QUEUE_DEPTH || bytes + envelope.ciphertext.len() as u64 > MAX_QUEUE_BYTES {
+        if depth >= max_depth || bytes + envelope.ciphertext.len() as u64 > max_bytes {
             log::debug!(
-                "mls fan-out skipped for {}:{} (queue depth {depth}, bytes {bytes})",
+                "mls fan-out skipped for {}:{} ({mailbox:?} depth {depth}, bytes {bytes})",
                 envelope.recipient_user_id,
                 envelope.recipient_device_id
             );
@@ -1170,12 +1200,12 @@ mod tests {
     use iso8601_timestamp::{Duration, Timestamp};
     use revolt_database::{
         events::client::EventV1, Account, BotInformation, ChannelEntitlementState, Database,
-        E2EEContentType, E2EEEnvelope, MemberCompositeKey, MlsAddedProtocol, MlsCommit,
-        MlsCommitOutcome, MlsEnvelopeRejoinIntent, MlsGroup, MlsGroupCreateOutcome, MlsGroupKind,
-        MlsJoinIntent, MlsMemberDevice, MlsRemovalReason, MlsRemovedReason, PartialChannel,
-        PartialMember, PartialUser, RelationshipStatus, SeatList, SeatListBody, SeatListHistory,
-        SeatListPreHistory, SeatListV2Lines, Session, TextJoinPayload, User, MIN_TEXT_PROTOCOL_V2,
-        PROTECTED_SCOPE_TEXT_GROUP,
+        E2EEContentType, E2EEEnvelope, EnvelopeScope, MemberCompositeKey, MlsAddedProtocol,
+        MlsCommit, MlsCommitOutcome, MlsEnvelopeRejoinIntent, MlsGroup, MlsGroupCreateOutcome,
+        MlsGroupKind, MlsJoinIntent, MlsMemberDevice, MlsRemovalReason, MlsRemovedReason,
+        PartialChannel, PartialMember, PartialUser, RelationshipStatus, SeatList, SeatListBody,
+        SeatListHistory, SeatListPreHistory, SeatListV2Lines, Session, TextJoinPayload, User,
+        E2EE_PROTOCOL_VERSION, MIN_TEXT_PROTOCOL_V2, PROTECTED_SCOPE_TEXT_GROUP,
     };
     use revolt_models::v0;
     use revolt_permissions::{ChannelPermission, OverrideField};
@@ -5883,5 +5913,273 @@ mod tests {
             "the Add after the refused intent",
         );
         assert_outdated(&error, "the Add after the refused intent");
+    }
+
+    /// Store `lengths.len()` envelopes for `party`'s device, each with a
+    /// ciphertext of that many characters, past every limit
+    async fn fill_mailbox(
+        db: &Database,
+        party: &Party,
+        scope: Option<EnvelopeScope>,
+        lengths: &[usize],
+    ) {
+        let rows: Vec<E2EEEnvelope> = lengths
+            .iter()
+            .map(|length| E2EEEnvelope {
+                id: Ulid::new().to_string(),
+                recipient_user_id: party.user.id.clone(),
+                recipient_device_id: party.device_id.clone(),
+                sender_user_id: "sender".to_string(),
+                sender_device_id: "ab".repeat(16),
+                protocol_version: E2EE_PROTOCOL_VERSION,
+                sequence: 0,
+                ciphertext: "A".repeat(*length),
+                timestamp: Timestamp::now_utc(),
+                content_type: E2EEContentType::Olm,
+                group_id: None,
+                epoch: None,
+                committer: None,
+                added: vec![],
+                removed: vec![],
+                rejoin_intents: vec![],
+                removed_reasons: vec![],
+                control: false,
+                scope,
+            })
+            .collect();
+        db.insert_e2ee_envelopes(&rows).await.expect("the rows");
+    }
+
+    /// The MLS envelopes waiting for `party`'s device: content type and
+    /// scope, oldest first
+    async fn waiting_mls(
+        db: &Database,
+        party: &Party,
+    ) -> Vec<(E2EEContentType, Option<EnvelopeScope>)> {
+        db.fetch_e2ee_envelopes(&party.user.id, &party.device_id, 4096)
+            .await
+            .expect("the mailbox")
+            .into_iter()
+            .filter(|envelope| envelope.content_type != E2EEContentType::Olm)
+            .map(|envelope| (envelope.content_type, envelope.scope))
+            .collect()
+    }
+
+    /// A call in another channel of the server, started by the owner's
+    /// device: it adds `added`, and then commits once more, so that `added`
+    /// is sent a Welcome and a commit
+    async fn call_with(setup: &Setup, added: &Party) {
+        let db = setup.db();
+        let channel = setup.harness.new_channel(&setup.protected.server).await;
+        let creator = member_device(&setup.owner.user.id, &setup.owner.device_id);
+        let group = MlsGroup {
+            id: format!("{:032x}{:032x}", Ulid::new().0, Ulid::new().0),
+            channel_id: channel.id().to_string(),
+            open: true,
+            created_by: creator.clone(),
+            created_at: Timestamp::now_utc(),
+            current_epoch: 0,
+            members: vec![creator],
+            closed_at: None,
+            superseded_by: None,
+            kind: MlsGroupKind::Call,
+            generation: None,
+            seat_list_ad_sha256: None,
+            pending_removals: vec![],
+            member_added: vec![],
+            pending_device_removals: vec![],
+            signer_lost: None,
+            rejoin_readd: vec![],
+            history_visible_at_create: None,
+        };
+        assert!(matches!(
+            db.create_mls_group(&group, None).await.expect("call group"),
+            MlsGroupCreateOutcome::Created
+        ));
+        for (epoch, added) in [(1, vec![added.device()]), (2, vec![])] {
+            assert_won(
+                submit(
+                    &setup.harness,
+                    &setup.owner.user,
+                    &setup.owner.session,
+                    &group.id,
+                    v0::DataSubmitMlsCommit {
+                        device_id: setup.owner.device_id.clone(),
+                        epoch,
+                        commit: STANDARD_NO_PAD.encode(b"opaque call commit"),
+                        welcome: (!added.is_empty())
+                            .then(|| STANDARD_NO_PAD.encode(b"opaque welcome")),
+                        added,
+                        removed: vec![],
+                    },
+                )
+                .await,
+                "a call commit",
+            );
+        }
+    }
+
+    const TEXT_WELCOME: (E2EEContentType, Option<EnvelopeScope>) =
+        (E2EEContentType::MlsWelcome, Some(EnvelopeScope::Text));
+    const CALL_WELCOME: (E2EEContentType, Option<EnvelopeScope>) =
+        (E2EEContentType::MlsWelcome, None);
+    const CALL_COMMIT: (E2EEContentType, Option<EnvelopeScope>) =
+        (E2EEContentType::MlsCommit, None);
+
+    /// Both kinds of envelope a text commit queues are marked as text; those
+    /// of a call are not marked at all.
+    ///
+    /// Control: dropping `scope` from the text path's `build`.
+    #[test]
+    fn text_envelopes_are_marked_and_call_envelopes_are_not() {
+        crate::util::test::rt().block_on(async {
+            let setup = Box::pin(setup(2)).await;
+            let (first, second) = (&setup.members[0], &setup.members[1]);
+            for added in [first, second] {
+                assert_won(
+                    commit_next(&setup, &setup.owner, vec![added.device()], vec![]).await,
+                    "a text Add",
+                );
+            }
+            assert_eq!(
+                waiting_mls(setup.db(), first).await,
+                [
+                    TEXT_WELCOME,
+                    (E2EEContentType::MlsCommit, Some(EnvelopeScope::Text))
+                ]
+            );
+            assert_eq!(waiting_mls(setup.db(), second).await, [TEXT_WELCOME]);
+
+            Box::pin(call_with(&setup, second)).await;
+            assert_eq!(
+                waiting_mls(setup.db(), second).await,
+                [TEXT_WELCOME, CALL_WELCOME, CALL_COMMIT]
+            );
+        })
+    }
+
+    /// The text mailbox takes 448 envelopes: the last one that fits is
+    /// queued, the next is skipped and the commit still wins. Rows of the
+    /// ordinary mailbox, a full one of 512, take no room in it.
+    ///
+    /// Controls: the ordinary limit used for text (the skipped commit is
+    /// queued); the count over both mailboxes (nothing is queued).
+    #[test]
+    fn the_text_mailbox_is_limited_by_count() {
+        crate::util::test::rt().block_on(async {
+            let setup = Box::pin(setup(2)).await;
+            let (first, second) = (&setup.members[0], &setup.members[1]);
+            fill_mailbox(setup.db(), first, None, &[4; 512]).await;
+            fill_mailbox(setup.db(), first, Some(EnvelopeScope::Text), &[4; 447]).await;
+
+            for added in [first, second] {
+                assert_won(
+                    commit_next(&setup, &setup.owner, vec![added.device()], vec![]).await,
+                    "a text Add",
+                );
+            }
+            assert_eq!(waiting_mls(setup.db(), first).await, [TEXT_WELCOME]);
+            assert_eq!(waiting_mls(setup.db(), second).await, [TEXT_WELCOME]);
+        })
+    }
+
+    /// The text mailbox takes 8 MiB: a Welcome that fits exactly is queued,
+    /// the next envelope is skipped.
+    ///
+    /// Controls: the ordinary byte limit used for text; no byte check.
+    #[test]
+    fn the_text_mailbox_is_limited_by_bytes() {
+        crate::util::test::rt().block_on(async {
+            let setup = Box::pin(setup(2)).await;
+            let (first, second) = (&setup.members[0], &setup.members[1]);
+            let welcome = STANDARD_NO_PAD.encode(b"opaque welcome").len();
+            let part = 2 * 1024 * 1024;
+            fill_mailbox(
+                setup.db(),
+                first,
+                Some(EnvelopeScope::Text),
+                &[part, part, part, part - welcome],
+            )
+            .await;
+
+            for added in [first, second] {
+                assert_won(
+                    commit_next(&setup, &setup.owner, vec![added.device()], vec![]).await,
+                    "a text Add",
+                );
+            }
+            assert_eq!(waiting_mls(setup.db(), first).await, [TEXT_WELCOME]);
+        })
+    }
+
+    /// A text backlog above every limit, by count and by bytes, never makes
+    /// a call's Welcome or commit skipped.
+    ///
+    /// Controls: `count_e2ee_envelopes` back in `deliver` fails the first
+    /// case, `sum_e2ee_envelope_bytes` the second.
+    #[test]
+    fn a_text_backlog_never_skips_call_envelopes() {
+        crate::util::test::rt().block_on(async {
+            let setup = Box::pin(setup(2)).await;
+            let by_count = &setup.members[0];
+            let by_bytes = &setup.members[1];
+            fill_mailbox(setup.db(), by_count, Some(EnvelopeScope::Text), &[4; 600]).await;
+            // 34 MiB, in batches a single write can carry
+            for _ in 0..17 {
+                fill_mailbox(
+                    setup.db(),
+                    by_bytes,
+                    Some(EnvelopeScope::Text),
+                    &[2 * 1024 * 1024],
+                )
+                .await;
+            }
+
+            for party in [by_count, by_bytes] {
+                Box::pin(call_with(&setup, party)).await;
+                assert_eq!(
+                    waiting_mls(setup.db(), party).await,
+                    [CALL_WELCOME, CALL_COMMIT]
+                );
+            }
+        })
+    }
+
+    /// The ordinary mailbox keeps its own limit: a full one still skips a
+    /// call's envelopes, rows stored without a scope counted.
+    ///
+    /// Control: counting only rows whose scope is "ordinary", or no count.
+    #[test]
+    fn a_full_ordinary_mailbox_still_skips() {
+        crate::util::test::rt().block_on(async {
+            let setup = Box::pin(setup(1)).await;
+            let member = &setup.members[0];
+            fill_mailbox(setup.db(), member, None, &[4; 512]).await;
+            Box::pin(call_with(&setup, member)).await;
+            assert!(waiting_mls(setup.db(), member).await.is_empty());
+        })
+    }
+
+    /// Two full mailboxes come out in one read of the size a connection
+    /// takes, each row once.
+    ///
+    /// Control: a read limit below 960.
+    #[test]
+    fn two_full_mailboxes_drain_together() {
+        crate::util::test::rt().block_on(async {
+            let setup = Box::pin(setup(1)).await;
+            let member = &setup.members[0];
+            fill_mailbox(setup.db(), member, None, &[4; 512]).await;
+            fill_mailbox(setup.db(), member, Some(EnvelopeScope::Text), &[4; 448]).await;
+
+            let rows = setup
+                .db()
+                .fetch_e2ee_envelopes(&member.user.id, &member.device_id, 1024)
+                .await
+                .expect("the mailbox");
+            let ids: std::collections::HashSet<&str> =
+                rows.iter().map(|row| row.id.as_str()).collect();
+            assert_eq!((rows.len(), ids.len()), (960, 960));
+        })
     }
 }

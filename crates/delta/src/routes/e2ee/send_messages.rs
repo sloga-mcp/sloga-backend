@@ -7,8 +7,8 @@ use revolt_database::{
     e2ee_claim_lock::{self, LockError},
     events::client::EventV1,
     util::antispam,
-    Channel, Database, E2EEDmMark, E2EEEnvelope, Referral, ReferralActivity, RelationshipStatus,
-    Session, User, AMQP, E2EE_PROTOCOL_VERSION,
+    Channel, Database, E2EEDmMark, E2EEEnvelope, E2EEMailbox, Referral, ReferralActivity,
+    RelationshipStatus, Session, User, AMQP, E2EE_PROTOCOL_VERSION,
 };
 use revolt_models::v0;
 use revolt_result::{create_error, ErrorType, Result};
@@ -256,7 +256,9 @@ async fn relay(
         }
 
         // Per-device queue-depth cap: a dead device fills its own queue
-        // without affecting the user's live devices
+        // without affecting the user's live devices. What waits for the
+        // text side of protected channels has its own limit and never
+        // counts here
         let depth_key = (
             envelope.recipient_user_id.clone(),
             envelope.recipient_device_id.clone(),
@@ -264,7 +266,11 @@ async fn relay(
 
         if !queue_depths.contains_key(&depth_key) {
             let stored = db
-                .count_e2ee_envelopes(&envelope.recipient_user_id, &envelope.recipient_device_id)
+                .count_e2ee_envelopes_in(
+                    &envelope.recipient_user_id,
+                    &envelope.recipient_device_id,
+                    E2EEMailbox::Ordinary,
+                )
                 .await?;
             queue_depths.insert(depth_key.clone(), stored);
         }
@@ -307,6 +313,7 @@ async fn relay(
             removed_reasons: vec![],
             // From the route, never from the payload
             control,
+            scope: None,
         };
 
         receipts.push(v0::E2EEDeliveryReceipt {
@@ -579,7 +586,7 @@ mod mark_dm_tests {
     use revolt_config::E2EEFeatures;
     use revolt_database::{
         e2ee_claim_lock::LockError, Channel, E2EEContentType, E2EEDmMark, E2EEEnvelope,
-        RelationshipStatus, User, E2EE_PROTOCOL_VERSION,
+        EnvelopeScope, RelationshipStatus, User, E2EE_PROTOCOL_VERSION,
     };
     use revolt_models::v0;
     use rocket::http::{ContentType, Status};
@@ -779,6 +786,7 @@ mod mark_dm_tests {
                 rejoin_intents: vec![],
                 removed_reasons: vec![],
                 control: false,
+                scope: None,
             })
             .collect();
         harness
@@ -786,6 +794,56 @@ mod mark_dm_tests {
             .insert_e2ee_envelopes(&full)
             .await
             .expect("the full queue");
+    }
+
+    /// A private message is queued for a device whose text mailbox holds as
+    /// many rows as an ordinary one may; the ordinary mailbox keeps its own
+    /// limit. Rows with no scope count toward it.
+    ///
+    /// Control: `count_e2ee_envelopes` back in the route answers
+    /// `QueueFull` to the first send.
+    #[test]
+    fn a_text_backlog_never_refuses_a_message() {
+        with_dm_mark(false, a_text_backlog_never_refuses_a_message_case())
+    }
+
+    async fn a_text_backlog_never_refuses_a_message_case() {
+        let harness = TestHarness::new().await;
+        let alice = harness.new_encrypted_user(false).await;
+        let bob = harness.new_encrypted_user(false).await;
+        befriend(&harness, &alice.user, &bob.user).await;
+        fill_queue(&harness, &alice, &bob.user.id, &bob.device.device_id).await;
+
+        // Turn the backlog into text rows: 512 of them, above the 448 the
+        // text mailbox takes
+        let mut rows = harness
+            .db
+            .fetch_e2ee_envelopes(&bob.user.id, &bob.device.device_id, 1024)
+            .await
+            .expect("the queue");
+        for row in &mut rows {
+            assert!(harness
+                .db
+                .delete_e2ee_envelope(&row.id, &bob.user.id, &bob.device.device_id)
+                .await
+                .expect("the delete"));
+            row.scope = Some(EnvelopeScope::Text);
+        }
+        harness
+            .db
+            .insert_e2ee_envelopes(&rows)
+            .await
+            .expect("the text rows");
+
+        let message = || vec![envelope(&bob.user.id, &bob.device.device_id)];
+        let answer = send(&harness, &alice, None, message()).await;
+        assert_eq!(answer.0, Status::Ok, "{}", answer.1);
+        assert_eq!(statuses(&answer.1), ["Queued"]);
+
+        fill_queue(&harness, &alice, &bob.user.id, &bob.device.device_id).await;
+        let answer = send(&harness, &alice, None, message()).await;
+        assert_eq!(answer.0, Status::Ok, "{}", answer.1);
+        assert_eq!(statuses(&answer.1), ["QueueFull"]);
     }
 
     #[test]

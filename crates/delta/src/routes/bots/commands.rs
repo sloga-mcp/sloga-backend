@@ -61,7 +61,10 @@ pub async fn create_command(
     // and non-membership rows are inert (the picker filters by membership
     // and the invoke route re-checks it).
     if let Some(server) = &data.server {
-        db.fetch_server(server).await?;
+        // No bot is ever a member of a Protected server
+        if db.fetch_server(server).await?.protected_mode {
+            return Err(create_error!(InvalidOperation));
+        }
     }
 
     // Per-scope cap

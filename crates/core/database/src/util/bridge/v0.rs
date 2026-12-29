@@ -207,6 +207,7 @@ impl From<crate::Channel> for Channel {
                 announcement,
                 protected,
                 protected_history,
+                no_text,
             } => Channel::TextChannel {
                 id,
                 server,
@@ -223,6 +224,7 @@ impl From<crate::Channel> for Channel {
                 announcement,
                 protected,
                 protected_history: protected_history.map(|history| Box::new((*history).into())),
+                no_text,
             },
             crate::Channel::Thread {
                 id,
@@ -349,6 +351,7 @@ impl From<Channel> for crate::Channel {
                 announcement,
                 protected,
                 protected_history,
+                no_text,
             } => crate::Channel::TextChannel {
                 id,
                 server,
@@ -365,6 +368,7 @@ impl From<Channel> for crate::Channel {
                 announcement,
                 protected,
                 protected_history: protected_history.map(|history| Box::new((*history).into())),
+                no_text,
             },
             Channel::Thread {
                 id,
@@ -1440,6 +1444,7 @@ impl From<crate::Server> for Server {
             afk_channel_id: value.afk_channel_id,
             afk_timeout: value.afk_timeout,
             guest_voice_channel: value.guest_voice_channel,
+            protected_mode: value.protected_mode,
         }
     }
 }
@@ -1479,6 +1484,7 @@ impl From<Server> for crate::Server {
             // Never taken from a v0 object: a client can't claim to be a
             // server's creator (absent = not the creator)
             owner_is_creator: None,
+            protected_mode: value.protected_mode,
         }
     }
 }
@@ -1513,6 +1519,8 @@ impl From<crate::PartialServer> for PartialServer {
             afk_channel_id: value.afk_channel_id,
             afk_timeout: value.afk_timeout,
             guest_voice_channel: value.guest_voice_channel,
+            // Never changes, so no update carries it
+            protected_mode: None,
         }
     }
 }
@@ -1549,6 +1557,8 @@ impl From<PartialServer> for crate::PartialServer {
             guest_voice_channel: value.guest_voice_channel,
             // Not in the v0 partial: no client edit ever writes it
             owner_is_creator: None,
+            // Never changes, so no update carries it
+            protected_mode: None,
         }
     }
 }
@@ -3438,6 +3448,7 @@ mod protected_channel_bridge_tests {
                 announcement: None,
                 protected: true,
                 protected_history: Some(Box::new(history.clone())),
+                no_text: false,
             };
             let wire = v0::Channel::from(channel.clone());
             assert_eq!(
@@ -3604,6 +3615,7 @@ mod protected_channel_bridge_tests {
             state: crate::ChannelEntitlementState::Active,
             granted_by: "01JA00000000000000000ADMIN0".to_string(),
             created_at: Timestamp::UNIX_EPOCH,
+            server_scope: false,
         }
         .into();
         assert_eq!(entitlement.id, "01JA00000000000000000000ENT");
@@ -4315,6 +4327,7 @@ mod seat_list_authority_driver_tests {
             announcement: None,
             protected: false,
             protected_history: None,
+            no_text: false,
         })
         .await
         .unwrap();
@@ -4329,6 +4342,7 @@ mod seat_list_authority_driver_tests {
                 state: crate::ChannelEntitlementState::Active,
                 granted_by: "admin".to_string(),
                 created_at: Timestamp::now_utc(),
+                server_scope: false,
             },
             Timestamp::now_utc(),
         )
@@ -4823,6 +4837,61 @@ mod guest_bridge_tests {
 
             let back: crate::PartialServer = partial.into();
             assert_eq!(back.allow_guests, setting);
+        }
+    }
+
+    /// The mode crosses on the server object both ways, and no partial
+    /// carries it either way
+    #[test]
+    fn protected_mode_is_on_the_server_and_never_in_a_partial() {
+        let ordinary: v0::Server = server(false).into();
+        assert_eq!(
+            serde_json::to_value(&ordinary)
+                .unwrap()
+                .get("protected_mode"),
+            None
+        );
+
+        let mut protected = server(false);
+        protected.protected_mode = true;
+        let wire: v0::Server = protected.into();
+        assert!(wire.protected_mode);
+        assert!(crate::Server::from(wire).protected_mode);
+
+        for mode in [Some(true), Some(false)] {
+            let partial: v0::PartialServer = crate::PartialServer {
+                protected_mode: mode,
+                ..Default::default()
+            }
+            .into();
+            assert_eq!(partial, v0::PartialServer::default());
+
+            let back: crate::PartialServer = v0::PartialServer {
+                protected_mode: mode,
+                ..Default::default()
+            }
+            .into();
+            assert_eq!(back, crate::PartialServer::default());
+        }
+    }
+
+    #[test]
+    fn no_text_crosses_both_ways() {
+        for no_text in [false, true] {
+            let channel: crate::Channel = serde_json::from_value(serde_json::json!({
+                "channel_type": "TextChannel",
+                "_id": "C",
+                "server": "S",
+                "name": "calls",
+                "no_text": no_text,
+            }))
+            .unwrap();
+            let wire = v0::Channel::from(channel.clone());
+            assert_eq!(
+                serde_json::to_value(&wire).unwrap().get("no_text"),
+                no_text.then_some(&serde_json::Value::Bool(true))
+            );
+            assert_eq!(crate::Channel::from(wire), channel);
         }
     }
 

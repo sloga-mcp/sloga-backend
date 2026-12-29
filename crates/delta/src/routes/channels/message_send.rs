@@ -112,6 +112,11 @@ pub async fn message_send(
     let permissions = calculate_channel_permissions(&mut query).await;
     permissions.throw_if_lacking_channel_permission(ChannelPermission::SendMessage)?;
 
+    // A voice channel without a text chat takes no message of any kind, and
+    // neither does a thread under one. Before the slowmode slot, the nonce and
+    // every file are claimed.
+    permission_channel.refuse_no_text()?;
+
     // Protected channels (design 7.3). Both refusals run after the
     // SendMessage check, so a caller who cannot view the channel gets the
     // same answer for a protected channel as for any other (decision 18
@@ -3857,6 +3862,7 @@ mod protected_tests {
             reserved_until: None,
             created_at: now,
             updated_at: now,
+            pool: None,
         };
         harness
             .db

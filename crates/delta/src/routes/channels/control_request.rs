@@ -70,6 +70,9 @@ pub async fn control_request(
     let permissions = calculate_channel_permissions(&mut query).await;
     permissions.throw_if_lacking_channel_permission(ChannelPermission::Connect)?;
 
+    // No remote control in a voice channel without a text chat
+    channel.refuse_no_text()?;
+
     // Deliberately NOT checked here: the sharer's `UseRemoteControl` bit.
     // That bit gates the OFFER (checked on the sharer, at offer time, where
     // it belongs); computing another user's permission set inside the

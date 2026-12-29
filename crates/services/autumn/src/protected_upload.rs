@@ -227,7 +227,7 @@ fn over_tier(total_size: i64, tier: &E2eeAttachmentTier) -> bool {
 }
 
 /// OD-R5-12: the bytes an uploader's released chunked reservations may add
-/// up to in one channel on one UTC day before the next create is refused
+/// up to in one pool on one UTC day before the next create is refused
 fn daily_release_cap(tier: &E2eeAttachmentTier) -> i64 {
     i64::try_from(tier.max_ciphertext).unwrap_or(i64::MAX)
 }
@@ -428,7 +428,7 @@ async fn release_reserved_row(db: &Database, channel_id: &str, blob_id: &str) ->
 }
 
 /// HOLD-LOOP: the uploader's own abort of a session's reserved row, counted
-/// against the uploader's UTC day `day` in the row's channel. One driver
+/// against the uploader's UTC day `day` in the row's pool. One driver
 /// call, one transaction: the row goes `Deleted { Aborted }`, its bytes
 /// leave `reserved` and the abort is counted together, so a reservation is
 /// never given back uncounted. Past the day's free aborts the row's size
@@ -656,10 +656,10 @@ async fn create(
     let size = declared_size(total_size, settings.floor, &tier)?;
 
     // 7a. A tier's worth of this uploader's reservations released in this
-    // channel today (OD-R5-12, OQ-5)
+    // channel, or in its whole Protected server, today (OD-R5-12, OQ-5)
     let cap = daily_release_cap(&tier);
     let released = db
-        .fetch_protected_upload_released_bytes(access.channel.id(), &user.id, release_day(&now))
+        .fetch_protected_pool_released_bytes(&access.pool, &user.id, release_day(&now))
         .await?;
     if released >= cap {
         return Err(create_error!(ProtectedStorageShareFull {
@@ -711,6 +711,7 @@ async fn create(
         reserved_until: Some(reservation_deadline(now, &upload, &settings.block)?),
         created_at: now,
         updated_at: now,
+        pool: access.pool.blob_pool(),
     };
     if upload.path != blob.path {
         return Err(create_error!(InternalError));
@@ -1762,7 +1763,7 @@ pub async fn complete_protected_upload(
 /// The first cancel of a UTC day in a channel is free. Each later one
 /// counts the upload's declared size against the caller's daily release
 /// allowance in that channel, which can refuse their next upload there
-/// until the next UTC day.
+/// until the next UTC day. The channels of a Protected server count as one.
 #[utoipa::path(
     delete,
     path = "/protected/{channel_id}/uploads/{session_id}",
@@ -1797,10 +1798,11 @@ pub async fn abort_protected_upload(
 pub(crate) mod tests {
     use super::*;
     use crate::protected_blobs::tests::{
-        channel, ensure_bucket, entitlement, group, pending_removal, seed, seed_other_channel,
-        session, signer_lost, user, wire, CHANNEL, DEVICE, MEMBER, OTHER_CHANNEL, OTHER_DEVICE,
-        OUTSIDER, OUTSIDER_SESSION, OWNER, SECOND, SECOND_DEVICE, SECOND_SESSION, SERVER, SESSION,
-        TEST_BUCKET, UNKNOWN_CHANNEL, WEB_SESSION,
+        channel, ensure_bucket, entitlement, group, pending_removal, pool_storage,
+        protect_seeded_server, seed, seed_other_channel, server_pool, session, signer_lost, user,
+        wire, CHANNEL, DEVICE, MEMBER, OTHER_CHANNEL, OTHER_DEVICE, OUTSIDER, OUTSIDER_SESSION,
+        OWNER, SECOND, SECOND_DEVICE, SECOND_SESSION, SERVER, SESSION, TEST_BUCKET,
+        UNKNOWN_CHANNEL, WEB_SESSION,
     };
     use crate::{
         e2ee_egress::{note_store_clock, tests::{override_store_date, StoreDateOverride}},
@@ -1810,8 +1812,8 @@ pub(crate) mod tests {
     use revolt_config::DirectAudience;
     use revolt_database::{
         mongodb::bson::{doc, Document},
-        BotInformation, Channel, ChannelEntitlementState, ChannelSeat, DatabaseInfo, MlsGroup,
-        MlsGroupKind, ProtectedUploadRelease,
+        BlobPool, BotInformation, Channel, ChannelEntitlementState, ChannelSeat, DatabaseInfo,
+        MlsGroup, MlsGroupKind, ProtectedUploadRelease,
     };
     use revolt_permissions::{ChannelPermission, OverrideField};
     use sha2::Digest;
@@ -2695,6 +2697,7 @@ pub(crate) mod tests {
             reserved_until: Some(later(now, IDLE_SECS)),
             created_at: now,
             updated_at: now,
+            pool: None,
         };
         db.insert_protected_blob_reserved(&row, 1_000_000_000, 100)
             .await
@@ -7660,6 +7663,133 @@ pub(crate) mod tests {
                 assert!(!multipart_open(upload).await);
             }
             assert_eq!(case.storage(CHANNEL).await, (2 * SMALL, 0));
+        })
+        .await;
+    }
+
+    // -----------------------------------------------------------------
+    // One pool for a whole Protected server
+    // -----------------------------------------------------------------
+
+    /// Chunked uploads into two channels of a Protected server, from create
+    /// to complete, fill one pool of storage and count against one share,
+    /// and an abort gives its bytes back to it. The refusal for a full pool
+    /// holds the uploader's own numbers only.
+    ///
+    /// Control: `pool: None` on the row `create` reserves: the pool stays
+    /// empty, and each channel has room of its own.
+    #[tokio::test]
+    async fn chunked_uploads_into_two_channels_fill_one_server_pool() {
+        with_db(|db| async move {
+            protect_seeded_server(&db).await;
+            let mut case = Case::new(db);
+            // 300 bytes over 10 slots, 240 of them one uploader's
+            case.settings.files.storage_per_slot_bytes = 30;
+            case.settings.files.storage_max_share_pct = 80;
+            let now = now_ms();
+            let me = member();
+
+            let first = case.open(CHANNEL, SMALL, now).await;
+            assert_eq!(pool_storage(&case.db).await, (0, SMALL));
+            case.part(&me, CHANNEL, &first.id, 1, &bytes(SMALL, 1), now)
+                .await
+                .unwrap();
+            case.complete(&me, CHANNEL, &first.id, now).await.unwrap();
+            assert_eq!(pool_storage(&case.db).await, (SMALL, 0));
+
+            let second_upload = case.open(OTHER_CHANNEL, SMALL, now).await;
+            assert_eq!(pool_storage(&case.db).await, (SMALL, SMALL));
+
+            // The member's share counts both channels
+            for channel_id in [CHANNEL, OTHER_CHANNEL] {
+                let refused = case.create(&me, channel_id, SMALL, now).await;
+                match error_of(refused, channel_id) {
+                    ErrorType::ProtectedStorageShareFull { used, max_share } => {
+                        assert_eq!((used, max_share), (2 * SMALL, 240))
+                    }
+                    other => panic!("{channel_id}: {other:?}"),
+                }
+            }
+
+            // Another uploader takes the rest, and is told of their own
+            // bytes once it is full
+            let theirs = case.create(&second(), CHANNEL, SMALL, now).await.unwrap();
+            assert_eq!(pool_storage(&case.db).await, (SMALL, 2 * SMALL));
+            let refused = case.create(&second(), OTHER_CHANNEL, SMALL, now).await;
+            match error_of(refused, "full") {
+                ErrorType::ProtectedStorageFull { used, allowance } => {
+                    assert_eq!((used, allowance), (SMALL, 240))
+                }
+                other => panic!("{other:?}"),
+            }
+
+            for upload in [&first, &second_upload] {
+                let row = case.row(upload).await;
+                assert_eq!(row.pool, Some(BlobPool::Server));
+                assert_eq!(case.storage(&row.channel_id).await, (0, 0));
+            }
+            case.abort(&second(), CHANNEL, &theirs.session_id)
+                .await
+                .unwrap();
+            case.abort(&me, OTHER_CHANNEL, &second_upload.id)
+                .await
+                .unwrap();
+            assert_eq!(pool_storage(&case.db).await, (SMALL, 0));
+        })
+        .await;
+    }
+
+    /// The daily release cap of a Protected server counts an uploader's
+    /// releases in all its channels together, and refuses in every one of
+    /// them; other uploaders are not affected.
+    ///
+    /// Control: step 7a reading `PoolKey::Channel`: the counter of either
+    /// channel alone is empty and both creates open.
+    #[tokio::test]
+    async fn releases_in_two_channels_count_together() {
+        with_db(|db| async move {
+            protect_seeded_server(&db).await;
+            let case = Case::new(db);
+            let now = now_ms();
+            let day = release_day(&now);
+            let idle = later(now, IDLE_SECS + 1);
+            let me = member();
+
+            // Each under the cap, together over it
+            for (channel_id, size) in [(CHANNEL, DEFAULT_CAP - 1), (OTHER_CHANNEL, SMALL)] {
+                let upload = case.open(channel_id, size, now).await;
+                assert!(case
+                    .db
+                    .mark_idle_protected_reservation(&blob_of(&upload), idle, day)
+                    .await
+                    .unwrap());
+                case.abort(&me, channel_id, &upload.id).await.unwrap();
+            }
+            let released = DEFAULT_CAP - 1 + SMALL;
+            assert_eq!(
+                case.db
+                    .fetch_protected_pool_released_bytes(&server_pool(), MEMBER, day)
+                    .await
+                    .unwrap(),
+                released
+            );
+
+            for channel_id in [CHANNEL, OTHER_CHANNEL] {
+                assert_eq!(case.released(channel_id, MEMBER, day).await, 0);
+                let refused = case.create(&me, channel_id, SMALL, now).await;
+                match error_of(refused, channel_id) {
+                    ErrorType::ProtectedStorageShareFull { used, max_share } => {
+                        assert_eq!((used, max_share), (released, DEFAULT_CAP))
+                    }
+                    other => panic!("{channel_id}: {other:?}"),
+                }
+            }
+            assert_eq!(pool_storage(&case.db).await, (0, 0));
+
+            let theirs = case.create(&second(), CHANNEL, SMALL, now).await.unwrap();
+            case.abort(&second(), CHANNEL, &theirs.session_id)
+                .await
+                .unwrap();
         })
         .await;
     }

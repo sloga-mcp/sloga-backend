@@ -191,6 +191,18 @@ auto_derived!(
 );
 
 auto_derived!(
+    /// What an envelope was accepted for
+    #[derive(Copy)]
+    #[serde(rename_all = "snake_case")]
+    pub enum EnvelopeScope {
+        /// The text side of protected channels
+        Text,
+        /// A scope this build does not know. The row still reads, and counts
+        /// as an ordinary envelope
+        #[serde(other)]
+        Unknown,
+    }
+
     /// An encrypted envelope awaiting delivery
     ///
     /// Deleted on acknowledged delivery; swept by TTL for dead devices. The
@@ -267,6 +279,10 @@ auto_derived!(
         /// existed read as false
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         pub control: bool,
+        /// What the envelope was accepted for. Kept on the server: it is not
+        /// part of what a recipient is sent
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub scope: Option<EnvelopeScope>,
     }
 );
 
@@ -297,6 +313,28 @@ auto_derived!(
         pub issued_at: Option<i64>,
     }
 );
+
+/// The two mailboxes of a device. Each has its own limits, so a full one
+/// never keeps anything out of the other
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum E2EEMailbox {
+    /// Private messages and calls: every envelope but the text ones, rows
+    /// stored before `scope` existed and scopes this build does not know
+    /// included
+    Ordinary,
+    /// The text side of protected channels
+    Text,
+}
+
+impl E2EEEnvelope {
+    /// The mailbox the envelope counts toward
+    pub fn mailbox(&self) -> E2EEMailbox {
+        match self.scope {
+            Some(EnvelopeScope::Text) => E2EEMailbox::Text,
+            Some(EnvelopeScope::Unknown) | None => E2EEMailbox::Ordinary,
+        }
+    }
+}
 
 impl MlsEnvelopeRejoinIntent {
     /// Wire form of a stored join intent; `channel_id` is the channel of the
@@ -1246,7 +1284,7 @@ mod envelope_shape_tests {
 
     use revolt_models::v0;
 
-    use super::{E2EEContentType, E2EEEnvelope, MlsEnvelopeRejoinIntent};
+    use super::{E2EEContentType, E2EEEnvelope, EnvelopeScope, MlsEnvelopeRejoinIntent};
     use crate::{MlsJoinIntent, MlsMemberDevice, MlsRemovalReason, MlsRemovedReason};
 
     /// A queued Call `mls_commit` row exactly as `996641f1` serialized it
@@ -1288,6 +1326,7 @@ mod envelope_shape_tests {
             rejoin_intents: vec![],
             removed_reasons: vec![],
             control: false,
+            scope: None,
         }
     }
 
@@ -1489,6 +1528,38 @@ mod envelope_shape_tests {
         assert!(delivered.control);
         let delivered: v0::E2EEMessage = olm_row().into();
         assert!(!delivered.control);
+    }
+
+    /// `scope` is additive on the stored row, and what a recipient is sent
+    /// is the same with and without it
+    #[test]
+    fn scope_is_stored_when_set_and_never_delivered() {
+        let old: E2EEEnvelope =
+            serde_json::from_str(OLM_ROW_BEFORE_CONTROL).expect("an old row must deserialize");
+        assert_eq!(old.scope, None);
+        assert_eq!(serde_json::to_string(&old).unwrap(), OLM_ROW_BEFORE_CONTROL);
+
+        let text = E2EEEnvelope {
+            scope: Some(EnvelopeScope::Text),
+            ..olm_row()
+        };
+        let document = bson::to_document(&text).unwrap();
+        assert_eq!(document.get_str("scope").unwrap(), "text");
+        assert_eq!(
+            bson::from_document::<E2EEEnvelope>(document).unwrap(),
+            text
+        );
+
+        // Control: the `serde(other)` removed, and the row stops decoding
+        let mut later = bson::to_document(&text).unwrap();
+        later.insert("scope", "a_later_one");
+        let later: E2EEEnvelope = bson::from_document(later).expect("still reads");
+        assert_eq!(later.scope, Some(EnvelopeScope::Unknown));
+
+        let delivered = |row: E2EEEnvelope| {
+            serde_json::to_string(&v0::E2EEMessage::from(row)).expect("serializes")
+        };
+        assert_eq!(delivered(text), delivered(olm_row()));
     }
 }
 

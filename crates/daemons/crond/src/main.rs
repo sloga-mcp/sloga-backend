@@ -148,6 +148,8 @@ async fn main() {
         cron_task_wrapper(prot_goals::task, db.clone(), amqp.clone()),
         cron_task_wrapper(prot_store_reconcile::task, db.clone(), amqp.clone()),
         cron_task_wrapper(protected_access_sweep::task, db.clone(), amqp.clone()),
+        cron_task_wrapper(protected_server_repair::task, db.clone(), amqp.clone()),
+        cron_task_wrapper(closed_server_messages::task, db.clone(), amqp.clone()),
         cron_task_wrapper(history_wipes::task, db.clone(), amqp.clone()),
         cron_task_wrapper(prune_protected_blobs::task, db.clone(), amqp.clone()),
         cron_task_wrapper(takedown::task, db.clone(), amqp.clone()),
@@ -273,6 +275,21 @@ mod tests {
     #[test]
     fn prune_protected_blobs_is_registered_once() {
         assert_registered_once("prune_protected_blobs");
+    }
+
+    /// Seats and storage of Protected servers are kept in line with their
+    /// rows, and their channels are looked over once a day
+    #[test]
+    fn protected_server_repair_is_registered_once() {
+        assert_registered_once("protected_server_repair");
+    }
+
+    /// The messages of closed Protected servers are deleted, if that is
+    /// switched on.
+    /// Control: the line in `join!` left out
+    #[test]
+    fn closed_server_messages_is_registered_once() {
+        assert_registered_once("closed_server_messages");
     }
 
     /// Guests are removed when their time is up, and the guest upgrade

@@ -1158,4 +1158,60 @@ mod test {
             "the reply is built after the mint, with the channel's mode"
         );
     }
+
+    /// In a call of a Protected server a member's device gets its leg, and a
+    /// staff account that is a member gets none, even while its seat is
+    /// recorded in the call. Control: the `refuse_call_outsider` call dropped
+    /// from `voice_mode_gate_with`.
+    #[test]
+    fn screen_leg_refused_for_staff_in_a_protected_server() {
+        crate::util::test::rt().block_on(screen_leg_refused_for_staff_in_a_protected_server_case())
+    }
+
+    async fn screen_leg_refused_for_staff_in_a_protected_server_case() {
+        use crate::routes::channels::voice_join::protected_calls_fixture::{
+            make_staff, new_protected_calls,
+        };
+
+        let harness = TestHarness::new().await;
+        let (_, _, owner) = harness.new_user().await;
+        let (member_account, member_session, member) = harness.new_user().await;
+        let (staff_account, staff_session, mut staff) = harness.new_user().await;
+        make_staff(&harness, &mut staff).await;
+        let (_, channel) = new_protected_calls(&harness, &owner, &[&member, &staff]).await;
+        set_channel_node(channel.id(), NODE).await.expect("node");
+
+        for (account, session, user, refused) in [
+            (&staff_account, &staff_session, &staff, true),
+            (&member_account, &member_session, &member, false),
+        ] {
+            let device = publish_device(&harness, &account.id, &session.token, 1).await;
+            let primary = format!("{}:{}", user.id, device.device_id);
+            join_as(&channel, user, Some(&primary)).await;
+
+            let response = screen_leg(
+                &harness,
+                &session.token,
+                channel.id(),
+                Some(&device.device_id),
+            )
+            .await;
+            if refused {
+                assert_refused(response, Status::BadRequest, "InvalidOperation").await;
+            } else {
+                let (_, body) = minted(response).await;
+                assert_eq!(
+                    leg_identity_of(&body.token).await,
+                    format!("{primary}:screen")
+                );
+            }
+        }
+
+        delete_channel_voice_state(
+            &UserVoiceChannel::from_channel(&channel),
+            &[staff.id.clone(), member.id.clone()],
+        )
+        .await
+        .expect("cleanup");
+    }
 }

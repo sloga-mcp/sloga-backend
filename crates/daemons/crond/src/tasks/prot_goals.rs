@@ -295,6 +295,7 @@ mod tests {
             announcement: None,
             protected: false,
             protected_history: None,
+            no_text: false,
         })
         .await
         .unwrap();
@@ -328,6 +329,7 @@ mod tests {
                 version: 0,
                 created_at: start,
                 updated_at: start,
+                plan: v0::ProtPlan::Channel,
             })
             .await
             .unwrap();

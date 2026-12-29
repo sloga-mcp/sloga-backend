@@ -33,7 +33,9 @@ impl AbstractMessages for ReferenceDb {
     /// checked first and stays a `DatabaseError`.
     ///
     /// The same channel read refuses a row that is not a system message in a
-    /// group marked encrypted-only (`Message::validate_e2ee_only_insert`).
+    /// group marked encrypted-only (`Message::validate_e2ee_only_insert`), and
+    /// before that every row in a voice channel without a text chat
+    /// (`Channel::refuse_no_text`) and in a thread under one.
     ///
     /// A message with `blob_ids` (S3) claims its blobs under
     /// `protected_channel_blobs`, taken after `messages` (the lock order in
@@ -51,6 +53,9 @@ impl AbstractMessages for ReferenceDb {
                 .ok_or_else(|| create_error!(NotFound))
         };
         let channel = read(&message.channel);
+        if let Ok(channel) = &channel {
+            channel.refuse_no_text()?;
+        }
         message.validate_e2ee_only_insert(&channel).await?;
         // A thread is judged by its parent (W2 audit B1), read under the
         // same `channels` lock
@@ -58,6 +63,9 @@ impl AbstractMessages for ReferenceDb {
             Ok(Channel::Thread { parent_channel, .. }) => Some(read(parent_channel)),
             _ => None,
         };
+        if let Some(Ok(parent)) = &parent {
+            parent.refuse_no_text()?;
+        }
         message.validate_protected_insert(channel, parent)?;
 
         let mut messages = self.messages.lock().await;

@@ -1,5 +1,5 @@
 mod model;
-mod ops;
+pub(in crate::models) mod ops;
 #[cfg(test)]
 mod tests;
 

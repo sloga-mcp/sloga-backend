@@ -55,6 +55,9 @@ use super::super::ops::mongodb::{
     ProtTxnBody, TxnAbort, TxnEnd, ACCOUNTS, LEDGER,
 };
 use super::super::ops::{duplicate_outcome, validate_prot_posting, PROT_STATE_RETRIES};
+use super::super::tank_model::{
+    protected_server_refusal, refuse_server_goal, refuse_server_tank, server_tank_after_pause,
+};
 use super::AbstractProtTanks;
 
 static TANKS: &str = "prot_tanks";
@@ -168,6 +171,21 @@ fn tank_channel(tank: &ProtTank) -> Option<&str> {
     }
 }
 
+/// The channel of a tank `operation` works on; a server tank is refused
+fn channel_of<'a>(tank: &'a ProtTank, operation: &str) -> Step<&'a str> {
+    refuse_server_tank(tank, operation).map_err(refuse)?;
+    tank_channel(tank).ok_or_else(|| refuse(create_error!(InvalidOperation)))
+}
+
+/// Anything but an absent, null or false `protected_mode` on a server
+/// document: a malformed one counts as a Protected server
+fn in_protected_mode(server: &Document) -> bool {
+    !matches!(
+        server.get("protected_mode"),
+        None | Some(Bson::Null) | Some(Bson::Boolean(false))
+    )
+}
+
 /// `protected: true` on a channel document (a capture needs exactly that)
 fn is_protected(channel: &Document) -> bool {
     matches!(channel.get("protected"), Some(Bson::Boolean(true)))
@@ -200,10 +218,12 @@ fn wallet_user(account_id: &str) -> Option<&str> {
 }
 
 /// The tank-backed entitlement of a channel in a live state: an AdminGrant
-/// row never matches, and the Deleted tombstone never moves (6.1)
+/// row never matches, nor does one that follows its server, and the Deleted
+/// tombstone never moves (6.1)
 fn tank_entitlement_filter(channel_id: &str) -> Document {
     doc! {
         "channel_id": channel_id,
+        "server_scope": { "$ne": true },
         "source": {
             "$in": [
                 entitlement_source_name(&ChannelEntitlementSource::Prot),
@@ -589,6 +609,37 @@ async fn server_owner_in(
     Ok(server.and_then(|server| server.get_str("owner").ok().map(str::to_string)))
 }
 
+/// Channel goals and tanks are refused in a Protected server. The routes
+/// refuse a server that is missing; here there is only its row to read.
+async fn refuse_protected_server_in(
+    db: &MongoDb,
+    session: &mut ClientSession,
+    server_id: &str,
+    operation: &str,
+) -> Step<()> {
+    let server: Option<Document> =
+        find_one_in(db, session, SERVERS, doc! { "_id": server_id }).await?;
+    if server.as_ref().is_some_and(in_protected_mode) {
+        return Err(refuse(protected_server_refusal(server_id, operation)));
+    }
+    Ok(())
+}
+
+/// Refuse a goal whose tank is a server tank
+async fn refuse_goal_of_server_tank_in(
+    db: &MongoDb,
+    session: &mut ClientSession,
+    goal: &ProtGoal,
+    operation: &str,
+) -> Step<()> {
+    if let Some(tank_id) = goal.tank_id.as_deref() {
+        if let Some(tank) = find_tank_in(db, session, tank_id).await? {
+            refuse_server_tank(&tank, operation).map_err(refuse)?;
+        }
+    }
+    Ok(())
+}
+
 /// Seats in use (active + cooling) of the tank's channel at `now`. The read
 /// is in the transaction, and a racing S1 claim writes the entitlement this
 /// transaction writes too, so the count cannot go stale before the commit.
@@ -598,9 +649,7 @@ async fn seats_used_in(
     tank: &ProtTank,
     now: i64,
 ) -> Step<usize> {
-    let Some(channel_id) = tank_channel(tank) else {
-        return Ok(0);
-    };
+    let channel_id = channel_of(tank, "seats_used")?;
     let seats: Vec<ChannelSeat> = find_all_in(
         db,
         session,
@@ -621,9 +670,7 @@ async fn write_entitlement_in(
     state: Option<ChannelEntitlementState>,
     slot_cap: Option<u32>,
 ) -> Step<()> {
-    let Some(channel_id) = tank_channel(tank) else {
-        return Ok(());
-    };
+    let channel_id = channel_of(tank, "write_entitlement")?;
     let mut set = Document::new();
     if let Some(state) = &state {
         set.insert("state", entitlement_state_name(state));
@@ -822,6 +869,7 @@ async fn remove_unlaunched_tank_in(
     let mut removed = None;
     if let Some(tank_id) = goal.tank_id.as_deref() {
         if let Some(tank) = find_tank_in(db, session, tank_id).await? {
+            refuse_server_tank(&tank, "close_prot_goal").map_err(refuse)?;
             let never_launched = tank.launched_at.is_none()
                 && matches!(
                     tank.stage,
@@ -863,6 +911,7 @@ async fn remove_unlaunched_tank_in(
         db.col::<Document>(ENTITLEMENTS)
             .delete_many(doc! {
                 "channel_id": channel_id,
+                "server_scope": { "$ne": true },
                 "source": entitlement_source_name(&ChannelEntitlementSource::Crowdfund)
             })
             .session(&mut *session)
@@ -902,6 +951,9 @@ async fn close_goal_in(
 
     let mut removed_tank = None;
     if goal.state == v0::ProtGoalState::Launching {
+        // A launching server goal keeps its pledges in the hold for the
+        // release that runs server tanks
+        refuse_server_goal(goal, "close_prot_goal").map_err(refuse)?;
         if let Some(channel_id) = goal.channel_id.as_deref() {
             let channel: Option<Document> =
                 find_one_in(db, session, CHANNELS, doc! { "_id": channel_id }).await?;
@@ -982,6 +1034,9 @@ impl ProtTxnBody for CreateGoalBody {
 
     async fn run(&self, db: &MongoDb, session: &mut ClientSession) -> Step<ProtGoal> {
         let goal = &self.goal;
+        refuse_protected_server_in(db, session, &goal.server_id, "create_prot_goal").await?;
+        refuse_goal_of_server_tank_in(db, session, goal, "create_prot_goal").await?;
+
         // An upgrade goal locks the tier (8.9 reads the tank's open goals):
         // write the tank, so a racing tier change write-conflicts with it.
         // `txn_serial` only, so the tank's version is unchanged.
@@ -1030,6 +1085,9 @@ impl ProtTxnBody for PledgeBody {
         let goal = find_goal_in(db, session, &input.goal_id)
             .await?
             .ok_or_else(|| refuse(create_error!(NotFound)))?;
+        refuse_server_goal(&goal, "pledge_prot").map_err(refuse)?;
+        refuse_protected_server_in(db, session, &goal.server_id, "pledge_prot").await?;
+        refuse_goal_of_server_tank_in(db, session, &goal, "pledge_prot").await?;
         if goal.state != v0::ProtGoalState::Funding || now >= goal.deadline_at {
             return Err(refuse(create_error!(ProtGoalClosed)));
         }
@@ -1217,6 +1275,7 @@ impl ProtTxnBody for LaunchBody {
         let goal = find_goal_in(db, session, &input.goal_id)
             .await?
             .ok_or_else(|| refuse(create_error!(NotFound)))?;
+        refuse_server_goal(&goal, "launch_prot_goal").map_err(refuse)?;
         if goal.kind != v0::ProtGoalKind::Launch {
             return Err(refuse(create_error!(InvalidOperation)));
         }
@@ -1240,6 +1299,7 @@ impl ProtTxnBody for LaunchBody {
         if owner != input.owner_id {
             return Err(refuse(create_error!(NotOwner)));
         }
+        refuse_protected_server_in(db, session, &goal.server_id, "launch_prot_goal").await?;
 
         // Another server's channel looks absent (IDOR)
         let channel: Channel =
@@ -1312,6 +1372,7 @@ impl ProtTxnBody for LaunchBody {
             state: ChannelEntitlementState::Active,
             granted_by: input.owner_id.clone(),
             created_at: timestamp_at(now)?,
+            server_scope: false,
         };
         insert_in(
             db,
@@ -1413,6 +1474,9 @@ impl ProtTxnBody for CaptureBody {
         else {
             return Ok(None);
         };
+        // Only a channel goal is ever captured, into a channel tank
+        refuse_server_goal(&goal, "capture_launch_pledges").map_err(refuse)?;
+        refuse_server_tank(&tank, "capture_launch_pledges").map_err(refuse)?;
         // Capture only once protect has landed (BR2). An abandon racing this
         // capture deletes this tank (a write), so the two serialize.
         let channel: Option<Document> =
@@ -1481,6 +1545,11 @@ impl ProtTxnBody for UnseatedBody {
         {
             return Ok(Vec::new());
         }
+        // Refused before `refund7_done` is written: marking it without paying
+        // would lose the pledgers' returns
+        let operation = "return_unseated_launch_pledges";
+        refuse_server_goal(&goal, operation).map_err(refuse)?;
+        refuse_goal_of_server_tank_in(db, session, &goal, operation).await?;
         let mut done = goal.clone();
         done.refund7_done = true;
 
@@ -1597,6 +1666,10 @@ impl ProtTxnBody for ApplyBody {
             Some(tank_id) => find_tank_in(db, session, tank_id).await?,
             None => None,
         };
+        refuse_server_goal(&goal, "apply_prot_upgrade_goal").map_err(refuse)?;
+        if let Some(tank) = &tank {
+            refuse_server_tank(tank, "apply_prot_upgrade_goal").map_err(refuse)?;
+        }
 
         let apply = match &tank {
             // Still launching: the capture comes first
@@ -1689,6 +1762,8 @@ impl ProtTxnBody for ContributeBody {
         let tank = find_tank_in(db, session, &input.tank_id)
             .await?
             .ok_or_else(|| refuse(create_error!(NotFound)))?;
+        refuse_server_tank(&tank, "contribute_prot").map_err(refuse)?;
+        refuse_protected_server_in(db, session, &tank.server_id, "contribute_prot").await?;
         let burnable = match tank.stage {
             v0::ProtTankStage::Active | v0::ProtTankStage::Grace => true,
             v0::ProtTankStage::Frozen => false,
@@ -1780,6 +1855,8 @@ impl ProtTxnBody for TierBody {
         let tank = find_tank_in(db, session, &input.tank_id)
             .await?
             .ok_or_else(|| refuse(create_error!(NotFound)))?;
+        refuse_server_tank(&tank, "change_prot_tier").map_err(refuse)?;
+        refuse_protected_server_in(db, session, &tank.server_id, "change_prot_tier").await?;
         let Some(cost) = rules.daily_cost(input.slots) else {
             return Err(refuse(create_error!(FailedValidation {
                 error: "slots must be 10, 25, 50 or 100".to_string()
@@ -1896,6 +1973,7 @@ impl ProtTxnBody for PendingTierBody {
         let tank = find_tank_in(db, session, &self.tank_id)
             .await?
             .ok_or_else(|| refuse(create_error!(NotFound)))?;
+        refuse_server_tank(&tank, "apply_pending_prot_tier").map_err(refuse)?;
         let Some(pending) = tank.pending_slot_tier else {
             return Ok(None);
         };
@@ -1955,6 +2033,7 @@ impl ProtTxnBody for BurnBody {
         let tank = find_tank_in(db, session, &self.tank_id)
             .await?
             .ok_or_else(|| refuse(create_error!(NotFound)))?;
+        refuse_server_tank(&tank, "burn_prot_tank_day").map_err(refuse)?;
         // 7.0: nothing is billed while burning is off, and while a pause is
         // recorded only a tank already shifted for it is billed
         if !rules.burning
@@ -2040,6 +2119,10 @@ impl ProtTxnBody for NoticeBody {
     type Output = bool;
 
     async fn run(&self, db: &MongoDb, session: &mut ClientSession) -> Step<bool> {
+        let tank = find_tank_in(db, session, &self.tank_id).await?;
+        if let Some(tank) = &tank {
+            refuse_server_tank(tank, "record_prot_notice").map_err(refuse)?;
+        }
         let key = prot_notice_key(&self.tank_id, self.epoch, self.kind);
         let stored: Option<Document> =
             find_one_in(db, session, NOTICES, doc! { "_id": &key }).await?;
@@ -2050,9 +2133,7 @@ impl ProtTxnBody for NoticeBody {
         // The Final notice dates the deletion guard (7.5): only for the
         // epoch it was computed from (the CAS on warnings_epoch)
         let final_warning = if self.kind == ProtNoticeKind::Final {
-            let tank = find_tank_in(db, session, &self.tank_id)
-                .await?
-                .ok_or_else(|| refuse(create_error!(NotFound)))?;
+            let tank = tank.ok_or_else(|| refuse(create_error!(NotFound)))?;
             if tank.warnings_epoch != self.epoch {
                 return Ok(false);
             }
@@ -2185,6 +2266,13 @@ impl ProtTxnBody for ShiftBody {
             return Ok(false);
         }
 
+        // A server tank only has its dates moved
+        if tank.is_server_plan() {
+            let mut after = server_tank_after_pause(&tank, self.paused_at, now).map_err(refuse)?;
+            write_tank(db, session, &tank, &mut after, now).await?;
+            return Ok(true);
+        }
+
         // Grace and Frozen deadlines move with the pause
         let shift = now.saturating_sub(self.paused_at).max(0);
         let mut after = tank.clone();
@@ -2246,6 +2334,7 @@ impl ProtTxnBody for BeginSettlementBody {
         let Some(tank) = find_tank_in(db, session, &self.tank_id).await? else {
             return Ok(None);
         };
+        refuse_server_tank(&tank, "begin_prot_settlement").map_err(refuse)?;
         let traffic_stops = match tank.stage {
             v0::ProtTankStage::Active | v0::ProtTankStage::Grace | v0::ProtTankStage::Frozen => {
                 true
@@ -2298,6 +2387,7 @@ impl ProtTxnBody for SettleBody {
         let tank = find_tank_in(db, session, tank_id)
             .await?
             .ok_or_else(|| refuse(create_error!(NotFound)))?;
+        refuse_server_tank(&tank, "settle_prot_tank").map_err(refuse)?;
         let account = prot_tank_account(tank_id);
         match tank.stage {
             v0::ProtTankStage::Settling => {}
@@ -2515,6 +2605,7 @@ impl ProtTxnBody for TerminateBody {
         let tank = find_tank_in(db, session, tank_id)
             .await?
             .ok_or_else(|| refuse(create_error!(NotFound)))?;
+        refuse_server_tank(&tank, "terminate_prot_tank").map_err(refuse)?;
         match tank.stage {
             v0::ProtTankStage::Active | v0::ProtTankStage::Grace | v0::ProtTankStage::Frozen => {}
             v0::ProtTankStage::Terminated => {
@@ -2606,6 +2697,7 @@ impl ProtTxnBody for MarkPurgedBody {
         let tank = find_tank_in(db, session, &self.tank_id)
             .await?
             .ok_or_else(|| refuse(create_error!(NotFound)))?;
+        refuse_server_tank(&tank, "mark_prot_tank_purged").map_err(refuse)?;
         if !matches!(
             tank.stage,
             v0::ProtTankStage::Deleted | v0::ProtTankStage::Terminated
@@ -2979,7 +3071,10 @@ impl AbstractProtTanks for MongoDb {
                         v0::ProtTankStage::Grace.as_str(),
                     ]
                 },
-                "next_burn_day": { "$lte": today }
+                "next_burn_day": { "$lte": today },
+                // Server tanks are not billed here, and would fill the page
+                "target.type": "Channel",
+                "plan": "Channel"
             },
             doc! { "next_burn_day": 1_i32, "_id": 1_i32 },
             Some(page_size(limit)),
@@ -3024,7 +3119,10 @@ impl AbstractProtTanks for MongoDb {
                 ]
             },
             // An absent counter is 0 (`#[serde(default)]`)
-            "purge_passes": { "$not": { "$gte": 2_i64 } }
+            "purge_passes": { "$not": { "$gte": 2_i64 } },
+            // Server tanks are not purged here
+            "target.type": "Channel",
+            "plan": "Channel"
         };
         if let Some(after_id) = after_id {
             filter.insert("_id", doc! { "$gt": after_id });
@@ -3056,16 +3154,22 @@ impl AbstractProtTanks for MongoDb {
                 "$or": [
                     { "state": funding, "deadline_at": { "$lte": now } },
                     { "state": funded, "launch_deadline_at": { "$lte": now } },
-                    // The capture backstop: any time
-                    { "state": launching },
+                    // The capture backstop: any time. Nothing here moves a
+                    // launching or launched server goal on
+                    { "state": launching, "plan": { "$in": [Bson::Null, "Channel"] } },
                     {
                         "state": launched,
+                        "plan": { "$in": [Bson::Null, "Channel"] },
                         "kind": goal_kind_name(v0::ProtGoalKind::Launch),
                         "refund7_done": { "$ne": true },
                         "launched_at": { "$lte": now.saturating_sub(launch_seat_window_ms) }
                     },
                     // Apply, or the 8.7 exit past launch_deadline_at
-                    { "state": funded, "kind": goal_kind_name(v0::ProtGoalKind::Upgrade) },
+                    {
+                        "state": funded,
+                        "plan": { "$in": [Bson::Null, "Channel"] },
+                        "kind": goal_kind_name(v0::ProtGoalKind::Upgrade)
+                    },
                 ]
             },
             doc! { "_id": 1_i32 },
@@ -3143,6 +3247,7 @@ impl AbstractProtTanks for MongoDb {
     }
 
     async fn create_prot_goal(&self, goal: &ProtGoal) -> Result<ProtGoal> {
+        refuse_server_goal(goal, "create_prot_goal")?;
         if goal.state != v0::ProtGoalState::Funding
             || goal.pledged_total != 0
             || goal.open_key.is_none()
@@ -3164,6 +3269,7 @@ impl AbstractProtTanks for MongoDb {
                     let open: Option<ProtGoal> =
                         read_one(self, GOALS, doc! { "open_key": &goal.open_key }).await?;
                     if let Some(open) = open {
+                        refuse_server_goal(&open, "create_prot_goal")?;
                         return if open.created_by == goal.created_by
                             && open.create_nonce == goal.create_nonce
                         {
@@ -3523,6 +3629,7 @@ impl AbstractProtTanks for MongoDb {
             .fetch_prot_tank(tank_id)
             .await?
             .ok_or_else(|| create_error!(NotFound))?;
+        refuse_server_tank(&tank, "terminate_prot_tank")?;
         if tank.launched_at.is_none()
             && matches!(
                 tank.stage,
@@ -3608,6 +3715,11 @@ impl AbstractProtTanks for MongoDb {
             log::error!("PROT_PURGE_REFUSED channel={channel_id} (no Deleted entitlement)");
             return Err(create_error!(InvalidOperation));
         };
+        // This row follows its server, not a channel tank that ended
+        if tombstone.server_scope {
+            log::error!("PROT_PURGE_REFUSED channel={channel_id} (server entitlement)");
+            return Err(create_error!(InvalidOperation));
+        }
 
         // A legal hold on the server stops the whole purge; a hold that cannot
         // be read stops it too
@@ -3915,6 +4027,7 @@ mod tests {
             version: 0,
             created_at: NOW,
             updated_at: NOW,
+            plan: v0::ProtPlan::Channel,
         }
     }
 
@@ -4178,6 +4291,7 @@ mod tests {
             announcement: None,
             protected: false,
             protected_history: None,
+            no_text: false,
         })
         .await
         .unwrap();
@@ -4209,6 +4323,7 @@ mod tests {
                 version: 0,
                 created_at: NOW - 5_000,
                 updated_at: NOW - 5_000,
+                plan: v0::ProtPlan::Channel,
             })
             .await
             .unwrap();
@@ -4460,6 +4575,7 @@ mod tests {
                     state: ChannelEntitlementState::Frozen,
                     granted_by: ulid(),
                     created_at: timestamp(NOW),
+                    server_scope: false,
                 })
                 .await
                 .unwrap();

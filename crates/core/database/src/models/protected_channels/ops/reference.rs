@@ -5,11 +5,18 @@
 //! holds them for the whole operation:
 //!
 //! `channels -> messages -> channel_entitlements -> servers ->
-//!  server_members -> channel_seat_lists -> channel_seats -> mls_groups
-//!  -> mls_commits -> mls_history_links -> mls_join_intents ->
-//!  e2ee_identities -> e2ee_queue -> protected_channel_blobs ->
-//!  protected_channel_storage -> protected_channel_egress ->
-//!  protected_upload_releases`
+//!  server_protections -> server_members -> channel_seat_lists ->
+//!  channel_seats -> server_slots -> mls_groups -> mls_commits ->
+//!  mls_history_links -> mls_join_intents -> e2ee_identities ->
+//!  e2ee_queue -> protected_channel_blobs -> protected_channel_storage ->
+//!  protected_server_storage -> protected_channel_egress ->
+//!  protected_server_egress -> protected_upload_releases ->
+//!  channel_reservations -> server_seat_requests`
+//!
+//! The rows of a Protected server stand where the Mongo claim order puts
+//! them: its grant after the server, its slots after the seats they count.
+//! `protected_server_storage` and `protected_server_egress` stand beside
+//! the channel counters they replace for its files.
 //!
 //! `protected_upload_releases` (Phase 4 slice 2, the daily release
 //! counter) is APPENDED: only the chunked-reservation releases take it,
@@ -28,8 +35,9 @@
 //! (protect's owner check, decision 13 (W2)) and `server_members` (the
 //! membership of every newly seated user, decision 13 (W2)) are PREFIXED,
 //! so the doc's order is a suffix of this one and every path it pins stays
-//! valid. No other Reference path holds `servers` or `server_members`
-//! together with another lock (`delete_role` takes them one at a time).
+//! valid. Apart from the server rows (`server_protection`, same order), no
+//! other Reference path holds `servers` or `server_members` together with
+//! another lock (`delete_role` takes them one at a time).
 //!
 //! Decision 13's claim order `groups -> servers -> server_members -> seats`
 //! is the Mongo write order (a liveness rule: the first write fixes the
@@ -38,28 +46,40 @@
 //! `channel_seats`, is kept; the release and Text commit paths rely on it.
 
 use std::collections::{BTreeSet, HashMap};
+use std::time::{Duration, SystemTime};
 
 use iso8601_timestamp::Timestamp;
 use revolt_result::Result;
 use sha2::{Digest, Sha256};
+use ulid::Ulid;
 
 use crate::{
     channel_seats_used, check_channel_protectable, check_channel_wipeable,
-    check_protect_genesis_history, check_text_first_generation, check_text_successor,
-    is_genesis_reprotect, plan_device_removal_effect, plan_release_group_effect,
-    plan_seat_list_write, prepare_text_group, report_signer_lost, seat_list_channel_server,
-    seat_list_signed_by_key, submitted_history_boundary, text_group_user_ids, Channel,
-    ChannelEntitlement, ChannelSeat, DeviceRemovalEffect, E2EEIdentity, Member, MemberCompositeKey,
-    MlsGroup, MlsGroupCreateOutcome, MlsGroupKind, ReferenceDb, ReleaseGroupEffect, SeatList,
-    SeatListBody, SeatListCaller, SeatListSnapshot, SeatListSubmission, SeatListWriteDecision,
-    SeatListWriteInput, SeatListWriteKind, SeatListWriteOutcome, SeatReleaseCause,
-    TextGroupCreator, MAX_CHANNEL_SLOT_CAP,
+    check_protect_genesis_history, check_slot_claims, check_text_first_generation,
+    check_text_successor, is_genesis_reprotect, mirrored_entitlement, plan_device_removal_effect,
+    plan_new_protected_channel, plan_release_group_effect, plan_seat_list_write,
+    prepare_text_group, report_signer_lost, seat_list_channel_server, seat_list_signed_by_key,
+    slot_releases, submitted_history_boundary, text_group_user_ids, Channel, ChannelEntitlement,
+    ChannelSeat, DeviceRemovalEffect, E2EEIdentity, Member, MemberCompositeKey, MlsGroup,
+    MlsGroupCreateOutcome, MlsGroupKind, ProtServerLaunch, ProtectedChannelRows,
+    RatelimitEventType, ReferenceDb, ReleaseGroupEffect, SeatList, SeatListBody, SeatListCaller,
+    SeatListSnapshot, SeatListSubmission, SeatListWriteDecision, SeatListWriteInput,
+    SeatListWriteKind, SeatListWriteOutcome, SeatReleaseCause, ServerChannelLimits,
+    ServerProtectionState, ServerSeatRequest, ServerSlot, SlotRelease, TextGroupCreator,
+    MAX_CHANNEL_SLOT_CAP,
 };
 
 use super::{AbstractProtectedChannels, SeatListFlags};
 
 fn is_open_text_group_of(group: &MlsGroup, channel_id: &str) -> bool {
     group.channel_id == channel_id && group.open && group.kind == MlsGroupKind::Text
+}
+
+/// The time in the id of a stored limit
+pub(super) fn limited_at(id: &str) -> Result<SystemTime> {
+    Ulid::from_string(id)
+        .map(|id| id.datetime())
+        .map_err(|_| create_error!(InternalError))
 }
 
 /// Text group id derivation context (design 0.4, WIRE FORMAT, never rename)
@@ -158,6 +178,89 @@ fn apply_decision(
     }
 }
 
+/// The slots of one server
+pub(in crate::models) fn slots_of(
+    slots: &HashMap<String, ServerSlot>,
+    server_id: &str,
+) -> Vec<ServerSlot> {
+    slots
+        .values()
+        .filter(|slot| slot.server_id == server_id)
+        .cloned()
+        .collect()
+}
+
+/// Everyone a list claims a seat for has a slot in the server or can take
+/// one. A list that adds no one is not counted
+fn check_slots(
+    slots: &HashMap<String, ServerSlot>,
+    server_id: &str,
+    slot_cap: u32,
+    decision: &SeatListWriteDecision,
+    now: Timestamp,
+) -> Result<()> {
+    match decision {
+        SeatListWriteDecision::Apply(plan) if !plan.signer_returns => {
+            check_slot_claims(&slots_of(slots, server_id), slot_cap, &plan.claimed, now)
+        }
+        _ => Ok(()),
+    }
+}
+
+/// Take released seats out of their server's slots. A slot that is not there
+/// is made only to hold a cooldown
+fn release_slots(
+    slots: &mut HashMap<String, ServerSlot>,
+    server_id: &str,
+    releases: &[SlotRelease],
+) {
+    for release in releases {
+        let id = ServerSlot::composite_id(server_id, &release.user_id);
+        if let Some(slot) = slots.get_mut(&id) {
+            slot.release(release);
+        } else if release.cooldown_until.is_some() {
+            let mut slot = ServerSlot::new(server_id, &release.user_id);
+            slot.release(release);
+            slots.insert(id, slot);
+        }
+    }
+}
+
+/// What a list write does to its server's slots: the seats it claims (which
+/// also settles those people's requests), then the ones it releases.
+/// Infallible, as `apply_decision`
+fn apply_slots(
+    decision: &SeatListWriteDecision,
+    server_id: &str,
+    slots: &mut HashMap<String, ServerSlot>,
+    requests: &mut HashMap<String, ServerSeatRequest>,
+) {
+    let SeatListWriteDecision::Apply(plan) = decision else {
+        return;
+    };
+    for user_id in &plan.claimed {
+        let id = ServerSlot::composite_id(server_id, user_id);
+        requests.remove(&id);
+        slots
+            .entry(id)
+            .or_insert_with(|| ServerSlot::new(server_id, user_id))
+            .claim(&plan.row.id);
+    }
+    let releases = slot_releases(plan.seat_rows.iter().filter(|seat| !seat.is_active()));
+    release_slots(slots, server_id, &releases);
+}
+
+/// The server whose slots the seats of `channel_id` count in, if any
+fn slot_server(
+    entitlements: &HashMap<String, ChannelEntitlement>,
+    channel_id: &str,
+) -> Option<String> {
+    entitlements
+        .values()
+        .find(|row| row.channel_id == channel_id && row.server_scope)
+        .map(|row| row.server_id.clone())
+}
+
 /// Apply a release primitive's effect on one open Text group (S2-D15);
 /// `true` when the group was written
 fn apply_release_effect(group: &mut MlsGroup, effect: ReleaseGroupEffect, path: &str) -> bool {
@@ -223,7 +326,23 @@ impl AbstractProtectedChannels for ReferenceDb {
         }
 
         let mut entitlements = self.channel_entitlements.lock().await;
+        let servers = self.servers.lock().await;
         let seats = self.channel_seats.lock().await;
+
+        // Nothing is granted to, or changed in, one channel of a Protected
+        // server
+        let existing = entitlements
+            .values()
+            .find(|existing| existing.channel_id == entitlement.channel_id);
+        if entitlement.server_scope
+            || existing.is_some_and(|existing| existing.server_scope)
+            || std::iter::once(entitlement)
+                .chain(existing)
+                .filter_map(|row| servers.get(&row.server_id))
+                .any(|server| server.protected_mode)
+        {
+            return Err(create_error!(InvalidOperation));
+        }
 
         let channel_seats: Vec<ChannelSeat> = seats
             .values()
@@ -291,6 +410,7 @@ impl AbstractProtectedChannels for ReferenceDb {
                 row.server_id == server_id
                     && row.granted_by == granted_by
                     && row.source == crate::ChannelEntitlementSource::AdminGrant
+                    && !row.server_scope
                     && !channels
                         .get(&row.channel_id)
                         .is_some_and(Channel::is_protected)
@@ -344,6 +464,66 @@ impl AbstractProtectedChannels for ReferenceDb {
                 .find(|group| is_open_text_group_of(group, channel_id))
                 .cloned(),
         })
+    }
+
+    async fn fetch_readable_channels(&self, ids: &[String]) -> Result<(Vec<Channel>, Vec<String>)> {
+        let channels = self.channels.lock().await;
+        let stored = ids.iter().filter_map(|id| channels.get(id).cloned());
+        // Nothing is encoded here, so there is nothing that can't be decoded
+        Ok((stored.collect(), Vec::new()))
+    }
+
+    async fn fetch_protected_channel_rows(
+        &self,
+        channel_ids: &[String],
+    ) -> Result<HashMap<String, ProtectedChannelRows>> {
+        let seat_lists = self.channel_seat_lists.lock().await;
+        let seats = self.channel_seats.lock().await;
+        let groups = self.mls_groups.lock().await;
+        let intents = self.mls_join_intents.lock().await;
+
+        let rows_of = |channel_id: &String| {
+            let group = groups
+                .values()
+                .find(|group| is_open_text_group_of(group, channel_id));
+            ProtectedChannelRows {
+                list: Ok(seat_lists.get(channel_id).cloned()),
+                text_group: Ok(group.cloned()),
+                join_intents: Ok(intents
+                    .values()
+                    .filter(|intent| group.is_some_and(|group| group.id == intent.group_id))
+                    .cloned()
+                    .collect()),
+                seats: seats
+                    .values()
+                    .filter(|seat| seat.channel_id == *channel_id)
+                    .cloned()
+                    .collect(),
+                unreadable_seats: Vec::new(),
+            }
+        };
+        Ok(channel_ids
+            .iter()
+            .map(|id| (id.clone(), rows_of(id)))
+            .collect())
+    }
+
+    async fn fetch_last_limited_at(
+        &self,
+        target_id: &str,
+        kind: RatelimitEventType,
+        within: Duration,
+    ) -> Result<Option<SystemTime>> {
+        let events = self.ratelimit_events.lock().await;
+        let since = Ulid::from_datetime(SystemTime::now() - within).to_string();
+        events
+            .values()
+            .filter(|event| event.target_id == target_id && event.event_type == kind)
+            .filter(|event| event.id >= since)
+            .map(|event| event.id.as_str())
+            .max()
+            .map(limited_at)
+            .transpose()
     }
 
     async fn protect_channel_with_wipe(
@@ -456,6 +636,9 @@ impl AbstractProtectedChannels for ReferenceDb {
             seats: &channel_seats,
             text_group: text_group.as_ref(),
             allow_claims: true,
+            // A channel of a Protected server is born protected
+            // (`create_protected_channel`)
+            server_slots: false,
             formats_v2: flags.formats_v2,
             history_setting: flags.history_setting,
             wipe_history,
@@ -505,10 +688,13 @@ impl AbstractProtectedChannels for ReferenceDb {
         let flags = SeatListFlags::read().await;
 
         let entitlements = self.channel_entitlements.lock().await;
+        let protections = self.server_protections.lock().await;
         let members = self.server_members.lock().await;
         let mut seat_lists = self.channel_seat_lists.lock().await;
         let mut seats = self.channel_seats.lock().await;
+        let mut slots = self.server_slots.lock().await;
         let mut groups = self.mls_groups.lock().await;
+        let mut requests = self.server_seat_requests.lock().await;
 
         let entitlement = entitlements
             .values()
@@ -525,6 +711,17 @@ impl AbstractProtectedChannels for ReferenceDb {
             .cloned();
         let text_group_users = text_group_user_ids(groups.values(), channel_id);
 
+        // The slots of the channel's server, while it takes new people
+        let slot_server = entitlement
+            .as_ref()
+            .filter(|entitlement| entitlement.server_scope)
+            .map(|entitlement| entitlement.server_id.clone());
+        let slot_cap = slot_server
+            .as_ref()
+            .and_then(|server_id| protections.get(server_id))
+            .filter(|protection| protection.state == ServerProtectionState::Active)
+            .map(|protection| protection.slot_cap);
+
         let decision = plan_seat_list_write(&SeatListWriteInput {
             kind: SeatListWriteKind::Put,
             channel_id,
@@ -534,6 +731,7 @@ impl AbstractProtectedChannels for ReferenceDb {
             seats: &channel_seats,
             text_group: text_group.as_ref(),
             allow_claims,
+            server_slots: slot_cap.is_some(),
             formats_v2: flags.formats_v2,
             history_setting: flags.history_setting,
             wipe_history: None,
@@ -550,6 +748,9 @@ impl AbstractProtectedChannels for ReferenceDb {
             .map(|entitlement| entitlement.server_id.as_str())
             .unwrap_or_default();
         check_members(&members, server_id, &decision)?;
+        if let Some(slot_cap) = slot_cap {
+            check_slots(&slots, server_id, slot_cap, &decision, now)?;
+        }
 
         apply_decision(
             &decision,
@@ -558,6 +759,115 @@ impl AbstractProtectedChannels for ReferenceDb {
             &mut groups,
             text_group.as_ref().map(|group| group.id.as_str()),
         );
+        if let Some(server_id) = &slot_server {
+            apply_slots(&decision, server_id, &mut slots, &mut requests);
+        }
+
+        Ok(decision.outcome())
+    }
+
+    async fn create_protected_channel(
+        &self,
+        channel: &Channel,
+        submission: &SeatListSubmission,
+        launch: Option<&ProtServerLaunch>,
+        now: Timestamp,
+    ) -> Result<SeatListWriteOutcome> {
+        let new = plan_new_protected_channel(channel, submission, launch)?;
+        let flags = SeatListFlags::read().await;
+        let limits = ServerChannelLimits::read().await;
+        let channel_id = new.channel.id();
+
+        let mut channels = self.channels.lock().await;
+        let mut entitlements = self.channel_entitlements.lock().await;
+        let mut servers = self.servers.lock().await;
+        let protections = self.server_protections.lock().await;
+        let members = self.server_members.lock().await;
+        let mut seat_lists = self.channel_seat_lists.lock().await;
+        let mut seats = self.channel_seats.lock().await;
+        let mut slots = self.server_slots.lock().await;
+        let mut groups = self.mls_groups.lock().await;
+        let mut reservations = self.channel_reservations.lock().await;
+        let mut requests = self.server_seat_requests.lock().await;
+
+        // The byte-identical retry of a create that landed, before anything
+        // that create made false (the reservation, the channel limit)
+        if let Some(stored) = channels.get(channel_id) {
+            if seat_list_channel_server(stored) == Some(new.server_id.as_str()) {
+                if let Some(list) = seat_lists.get(channel_id) {
+                    let owned = servers
+                        .get(&new.server_id)
+                        .is_some_and(|server| server.owner == list.signer_user_id);
+                    if owned && is_genesis_reprotect(submission, list) {
+                        return Ok(SeatListWriteDecision::Unchanged(list.clone()).outcome());
+                    }
+                }
+            }
+            return Err(create_error!(InvalidOperation));
+        }
+
+        let server = servers
+            .get_mut(&new.server_id)
+            .filter(|server| server.owner == new.owner_id)
+            .ok_or_else(|| create_error!(NotOwner))?;
+        if !server.protected_mode {
+            return Err(create_error!(InvalidOperation));
+        }
+        let text = channels
+            .values()
+            .filter(|channel| {
+                matches!(
+                    channel,
+                    Channel::TextChannel { server, no_text: false, .. }
+                        if *server == new.server_id
+                )
+            })
+            .count();
+        limits.check(text, server.channels.len())?;
+
+        let protection = protections
+            .get(&new.server_id)
+            .ok_or_else(|| create_error!(InvalidOperation))?;
+        let entitlement = mirrored_entitlement(protection, channel_id, now)?;
+
+        if !reservations.get(channel_id).is_some_and(|held| {
+            held.server_id == new.server_id
+                && held.owner_id == new.owner_id
+                && held.expires_at > now
+        }) {
+            return Err(create_error!(InvalidOperation));
+        }
+
+        let decision = plan_seat_list_write(&SeatListWriteInput {
+            kind: SeatListWriteKind::Protect,
+            channel_id,
+            submission,
+            stored: None,
+            entitlement: Some(&entitlement),
+            seats: &[],
+            text_group: None,
+            allow_claims: true,
+            server_slots: true,
+            formats_v2: flags.formats_v2,
+            history_setting: flags.history_setting,
+            wipe_history: None,
+            text_group_users: &BTreeSet::new(),
+            removal_reason: None,
+            recovery_signer_rule: flags.recovery_signer_rule,
+            // A genesis has no stored list to follow from
+            caller: None,
+            now,
+        })?;
+        check_members(&members, &new.server_id, &decision)?;
+        check_slots(&slots, &new.server_id, entitlement.slot_cap, &decision, now)?;
+
+        // Every check is done: nothing below can fail half-way
+        server.channels.push(channel_id.to_string());
+        reservations.remove(channel_id);
+        entitlements.insert(entitlement.id.clone(), entitlement);
+        channels.insert(channel_id.to_string(), new.channel.clone());
+        apply_decision(&decision, &mut seat_lists, &mut seats, &mut groups, None);
+        apply_slots(&decision, &new.server_id, &mut slots, &mut requests);
 
         Ok(decision.outcome())
     }
@@ -571,9 +881,11 @@ impl AbstractProtectedChannels for ReferenceDb {
     ) -> Result<SeatListWriteOutcome> {
         let flags = SeatListFlags::read().await;
 
-        // A subsequence of the module's order. No entitlement and no
-        // memberships: the wipe claims no seat (4.3 "S4").
+        // A subsequence of the module's order. No memberships: the wipe
+        // claims no seat (4.3 "S4"). The entitlement says whether the
+        // channel is one of a Protected server.
         let mut channels = self.channels.lock().await;
+        let entitlements = self.channel_entitlements.lock().await;
         let mut seat_lists = self.channel_seat_lists.lock().await;
         let mut seats = self.channel_seats.lock().await;
         let mut groups = self.mls_groups.lock().await;
@@ -594,10 +906,13 @@ impl AbstractProtectedChannels for ReferenceDb {
             channel_id,
             submission,
             stored: seat_lists.get(channel_id),
-            entitlement: None,
+            entitlement: entitlements
+                .values()
+                .find(|entitlement| entitlement.channel_id == channel_id),
             seats: &channel_seats,
             text_group: text_group.as_ref(),
             allow_claims: false,
+            server_slots: false,
             formats_v2: flags.formats_v2,
             history_setting: flags.history_setting,
             wipe_history: None,
@@ -758,6 +1073,7 @@ impl AbstractProtectedChannels for ReferenceDb {
         let entitlements = self.channel_entitlements.lock().await;
         let seat_lists = self.channel_seat_lists.lock().await;
         let mut seats = self.channel_seats.lock().await;
+        let mut slots = self.server_slots.lock().await;
         let mut groups = self.mls_groups.lock().await;
 
         let scope: Option<BTreeSet<String>> = server_id.map(|server_id| {
@@ -787,6 +1103,9 @@ impl AbstractProtectedChannels for ReferenceDb {
             }
         }
         for seat in released {
+            if let Some(server_id) = slot_server(&entitlements, &seat.channel_id) {
+                release_slots(&mut slots, &server_id, &slot_releases([&seat]));
+            }
             affected.insert(seat.channel_id.clone());
             seats.insert(seat.id.clone(), seat);
         }
@@ -812,8 +1131,10 @@ impl AbstractProtectedChannels for ReferenceDb {
         cause: SeatReleaseCause,
         now: Timestamp,
     ) -> Result<bool> {
+        let entitlements = self.channel_entitlements.lock().await;
         let seat_lists = self.channel_seat_lists.lock().await;
         let mut seats = self.channel_seats.lock().await;
+        let mut slots = self.server_slots.lock().await;
         let mut groups = self.mls_groups.lock().await;
 
         let id = ChannelSeat::composite_id(channel_id, user_id);
@@ -827,6 +1148,9 @@ impl AbstractProtectedChannels for ReferenceDb {
         let in_text_group = text_group_user_ids(groups.values(), channel_id).contains(user_id);
         let mut seat = seat.clone();
         seat.release(now, cause, in_text_group)?;
+        if let Some(server_id) = slot_server(&entitlements, channel_id) {
+            release_slots(&mut slots, &server_id, &slot_releases([&seat]));
+        }
         seats.insert(id, seat);
 
         if let Some(group) = groups
@@ -949,12 +1273,39 @@ impl AbstractProtectedChannels for ReferenceDb {
         use crate::{AbstractProtectedChannelBlobs, ProtectedBlobDeletedReason};
 
         let mut entitlements = self.channel_entitlements.lock().await;
+        let mut protections = self.server_protections.lock().await;
         let mut seat_lists = self.channel_seat_lists.lock().await;
         let mut seats = self.channel_seats.lock().await;
+        let mut slots = self.server_slots.lock().await;
         let mut groups = self.mls_groups.lock().await;
         let mut commits = self.mls_commits.lock().await;
         let mut links = self.mls_history_links.lock().await;
         let mut intents = self.mls_join_intents.lock().await;
+
+        // The seats go, but not the cooldowns they would have left on their
+        // server's slots: an active one is released on the normal terms
+        if let Some(server_id) = slot_server(&entitlements, channel_id) {
+            let now = Timestamp::now_utc();
+            let in_group = text_group_user_ids(groups.values(), channel_id);
+            let mut released = Vec::new();
+            for seat in seats.values().filter(|seat| seat.channel_id == channel_id) {
+                let mut seat = seat.clone();
+                if seat.is_active() {
+                    let in_group = in_group.contains(&seat.user_id);
+                    seat.release(now, SeatReleaseCause::ServerRemoval, in_group)?;
+                }
+                released.push(seat);
+            }
+            release_slots(&mut slots, &server_id, &slot_releases(&released));
+            // If the server is ending, this can't be undone any more
+            if let Some(row) = protections
+                .get_mut(&server_id)
+                .filter(|row| row.state == ServerProtectionState::Ending)
+            {
+                row.ending_is_final = true;
+                row.txn_serial += 1;
+            }
+        }
 
         entitlements.retain(|_, entitlement| entitlement.channel_id != channel_id);
         seat_lists.remove(channel_id);
@@ -977,8 +1328,10 @@ impl AbstractProtectedChannels for ReferenceDb {
         // alone (it is never held with another)
         drop((
             entitlements,
+            protections,
             seat_lists,
             seats,
+            slots,
             groups,
             commits,
             links,

@@ -2,7 +2,7 @@ use std::{collections::HashMap, sync::Arc, time::Duration};
 
 use crate::utils::{
     call_push_ttl, is_content_hidden, push_still_wanted, CallPushTtl, Consumer,
-    PROTECTED_PUSH_TITLE,
+    PROTECTED_PUSH_TITLE, SEAT_REQUEST_PUSH_BODY, SEAT_REQUEST_PUSH_TITLE,
 };
 use anyhow::{bail, Result};
 use async_trait::async_trait;
@@ -104,6 +104,14 @@ pub enum NotificationData {
         channel_id: Option<String>,
         offset_ms: Option<i64>,
     },
+    /// Somebody asked for a seat in a Protected server. Same type as
+    /// `Generic`, which every installed app shows with the title and body
+    /// it carries; `server_id` is for apps that open the right page
+    SeatRequest {
+        server_id: String,
+        title: String,
+        body: String,
+    },
 }
 
 impl NotificationData {
@@ -116,6 +124,7 @@ impl NotificationData {
             NotificationData::ProtectedMessage { .. } => "push.message",
             NotificationData::DmCallStartEnd { .. } => "push.dm.call",
             NotificationData::CalendarEvent { .. } => "push.calendar",
+            NotificationData::SeatRequest { .. } => "push.generic",
         }
     }
 
@@ -232,6 +241,15 @@ impl NotificationData {
                     );
                 }
             }
+            NotificationData::SeatRequest {
+                server_id,
+                title,
+                body,
+            } => {
+                data.insert("server_id".to_string(), Value::String(server_id));
+                data.insert("title".to_string(), Value::String(title));
+                data.insert("body".to_string(), Value::String(body));
+            }
         }
 
         data
@@ -314,6 +332,12 @@ pub(crate) async fn notification_data(kind: PayloadKind) -> Result<Option<Notifi
             occurrence_start: alert.occurrence_start,
             channel_id: alert.channel_id,
             offset_ms: alert.offset_ms,
+        },
+
+        PayloadKind::ProtectedSeatRequest(alert) => NotificationData::SeatRequest {
+            server_id: alert.server_id,
+            title: SEAT_REQUEST_PUSH_TITLE.to_string(),
+            body: SEAT_REQUEST_PUSH_BODY.to_string(),
         },
 
         PayloadKind::BadgeUpdate(_) => return Ok(None),
@@ -617,6 +641,9 @@ mod tests {
                 offset_ms: None,
             }),
             PayloadKind::BadgeUpdate(3),
+            PayloadKind::ProtectedSeatRequest(ProtectedSeatRequestPayload {
+                server_id: "01SERVER".to_string(),
+            }),
         ]
     }
 
@@ -631,6 +658,7 @@ mod tests {
             PayloadKind::Generic(_) => "Generic",
             PayloadKind::DmCallStartEnd(_) => "DmCallStartEnd",
             PayloadKind::CalendarEvent(_) => "CalendarEvent",
+            PayloadKind::ProtectedSeatRequest(_) => "ProtectedSeatRequest",
         }
     }
 
@@ -744,6 +772,23 @@ mod tests {
             }
 
             PayloadKind::BadgeUpdate(_) => None,
+
+            // Newer than the extraction. Written out by hand: fixed words, the
+            // server id, and the type every installed app knows
+            PayloadKind::ProtectedSeatRequest(alert) => Some(
+                [
+                    ("type", "push.generic".to_string()),
+                    ("title", "Seat request".to_string()),
+                    (
+                        "body",
+                        "Someone asked for a seat in your Protected server.".to_string(),
+                    ),
+                    ("server_id", alert.server_id),
+                ]
+                .into_iter()
+                .map(|(key, value)| (key.to_string(), Value::String(value)))
+                .collect(),
+            ),
         }
     }
 
@@ -759,7 +804,7 @@ mod tests {
             assert_eq!(actual, legacy_expected(legacy).await, "{name}");
         }
 
-        assert_eq!(seen.len(), 7, "every PayloadKind variant has a sample");
+        assert_eq!(seen.len(), 8, "every PayloadKind variant has a sample");
         Ok(())
     }
 
@@ -1016,7 +1061,7 @@ mod tests {
             }
         }
 
-        assert_eq!(others, 11, "every sample that is not a call was checked");
+        assert_eq!(others, 12, "every sample that is not a call was checked");
     }
 
     /// A ring may wait for a phone only as long as the call is still ringing.

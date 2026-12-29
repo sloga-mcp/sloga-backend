@@ -1,14 +1,20 @@
+use std::collections::HashMap;
+use std::time::{Duration, SystemTime};
+
 use iso8601_timestamp::Timestamp;
 use revolt_result::Result;
 
 use crate::{
-    ChannelEntitlement, ChannelSeat, MlsGroup, MlsGroupCreateOutcome, SeatList, SeatListCaller,
-    SeatListSnapshot, SeatListSubmission, SeatListWriteOutcome, SeatReleaseCause, TextGroupCreator,
+    Channel, ChannelEntitlement, ChannelSeat, MlsGroup, MlsGroupCreateOutcome, ProtServerLaunch,
+    ProtectedChannelRows, RatelimitEventType, SeatList, SeatListCaller, SeatListSnapshot,
+    SeatListSubmission, SeatListWriteOutcome, SeatReleaseCause, TextGroupCreator,
 };
 
+/// Its transaction helpers also serve the server rows
+/// (`server_protection`), which change together with the rows here
 #[cfg(feature = "mongodb")]
-mod mongodb;
-mod reference;
+pub(in crate::models) mod mongodb;
+pub(in crate::models) mod reference;
 
 /// The configuration flags a seat-list write reads (7.1): S2's `formats_v2`,
 /// S4's `history_setting` and `recovery_signer_rule` (the signer continuity
@@ -50,10 +56,12 @@ impl SeatListFlags {
 /// `UnknownTransactionCommitResult` at most 5 times; see `ops/mongodb.rs`),
 /// or, in the Reference driver, while holding its collection locks in the
 /// order `channels -> messages -> channel_entitlements -> servers ->
-/// server_members -> channel_seat_lists -> channel_seats -> mls_groups ->
-/// mls_commits -> mls_history_links -> mls_join_intents -> e2ee_identities
-/// -> e2ee_queue` (the 2.5 (d) order with five collections prefixed and one
-/// appended, and S4's `mls_history_links` where 2.8 puts it; see
+/// server_protections -> server_members -> channel_seat_lists ->
+/// channel_seats -> server_slots -> mls_groups -> mls_commits ->
+/// mls_history_links -> mls_join_intents -> e2ee_identities -> e2ee_queue`,
+/// with `channel_reservations` and `server_seat_requests` last (the 2.5 (d)
+/// order with collections prefixed and appended, and S4's
+/// `mls_history_links` where 2.8 puts it; see
 /// `ops/reference.rs`). On Mongo, a
 /// transaction that only READS a document it depends on also writes it
 /// (`txn_serial`), so the dependency cannot write-skew: Text create writes
@@ -71,6 +79,12 @@ impl SeatListFlags {
 /// lands after is the accepted R16 order. The Text commit transaction takes
 /// no member claim: its conditional seat-row write already refuses an Add
 /// once a kick's release lands.
+///
+/// A channel whose entitlement follows its server (`server_scope`) also
+/// writes the server's rows: a claim writes `server_protections` (only while
+/// it is active) before the entitlement, and `server_slots` after the seats.
+/// Every release writes `server_slots` in the same transaction and reads no
+/// `server_protections` row, so removing people never waits for a grant.
 #[async_trait]
 pub trait AbstractProtectedChannels: Sync + Send {
     /// Grant or update a channel's entitlement (7.2 admin grant). Upsert by
@@ -115,8 +129,8 @@ pub trait AbstractProtectedChannels: Sync + Send {
     /// `channel_entitlements`) or in the same transaction, which writes each
     /// unprotected channel whose row it deletes (Mongo, `touch`): a protect
     /// that commits first keeps its row, and one that commits after finds
-    /// none. `Prot` and `Crowdfund` rows and other accounts' grants are never
-    /// touched.
+    /// none. `Prot` and `Crowdfund` rows, `server_scope` rows and other
+    /// accounts' grants are never touched.
     async fn delete_unused_admin_grants(
         &self,
         server_id: &str,
@@ -137,6 +151,30 @@ pub trait AbstractProtectedChannels: Sync + Send {
     /// snapshot (7.2, W0-fix4), so `(list.version, as_of_epoch,
     /// as_of_group_id)` is always a consistent triple under a racing PUT
     async fn fetch_seat_list_snapshot(&self, channel_id: &str) -> Result<SeatListSnapshot>;
+
+    /// The stored channels among `ids`, and the ids of those that are stored
+    /// but can't be decoded. An id in neither is no channel (any more). One
+    /// read.
+    async fn fetch_readable_channels(&self, ids: &[String]) -> Result<(Vec<Channel>, Vec<String>)>;
+
+    /// The list, the open Text group, its join intents and the seats of each
+    /// of `channel_ids`, by channel id; an entry for every id, also when
+    /// nothing is stored. At most four reads, however many channels, in that
+    /// order and not of one moment (Mongo): use `fetch_seat_list_snapshot`
+    /// where the list and the group must fit together.
+    async fn fetch_protected_channel_rows(
+        &self,
+        channel_ids: &[String],
+    ) -> Result<HashMap<String, ProtectedChannelRows>>;
+
+    /// When a stored limit (`RatelimitEvent`) of `kind` was last used up for
+    /// `target_id`; `None` when that was longer than `within` ago, or never
+    async fn fetch_last_limited_at(
+        &self,
+        target_id: &str,
+        kind: RatelimitEventType,
+        within: Duration,
+    ) -> Result<Option<SystemTime>>;
 
     /// [`Self::protect_channel_with_wipe`] without a `wipe_history` flag:
     /// the wipe state comes from the signed genesis alone (7.2 "S4": an
@@ -189,6 +227,34 @@ pub trait AbstractProtectedChannels: Sync + Send {
         channel_id: &str,
         submission: &SeatListSubmission,
         wipe_history: Option<bool>,
+        now: Timestamp,
+    ) -> Result<SeatListWriteOutcome>;
+
+    /// Create a text channel of a Protected server with its first seat list,
+    /// in one transaction: there is no moment at which the channel exists
+    /// and is not protected.
+    ///
+    /// `channel` is a `TextChannel` as it will be stored, under a reserved
+    /// id; it is stored `protected` whatever it says. The list brings no
+    /// history boundary and no wipe, and `launch` must be `None`
+    /// (`InvalidOperation` each).
+    ///
+    /// FIRST: the byte-identical retry of a create that landed answers the
+    /// stored list (`unchanged: true`) and writes nothing; anything else
+    /// under an id that is taken is `InvalidOperation`. Then, in this order:
+    /// the list's signer owns the server, which must be a Protected one
+    /// (`NotOwner`, `InvalidOperation`); the text channel limit and the
+    /// channel limit of any server (`TooManyChannels`); the server's grant
+    /// is active (`InvalidOperation` at once); the reservation is the
+    /// signer's, for this id and server, and has not lapsed
+    /// (`InvalidOperation`), and is used up; the list is planned as a
+    /// genesis; every seated user is a member and has a slot or takes one
+    /// (`FailedValidation`, `SeatCapReached`).
+    async fn create_protected_channel(
+        &self,
+        channel: &Channel,
+        submission: &SeatListSubmission,
+        launch: Option<&ProtServerLaunch>,
         now: Timestamp,
     ) -> Result<SeatListWriteOutcome>;
 
@@ -301,6 +367,13 @@ pub trait AbstractProtectedChannels: Sync + Send {
     /// and is `NotOwner` otherwise. A list signed by another user than the
     /// stored one (a new owner) is not bound by it. With the flag off, or
     /// `caller: None`, nothing is refused by it.
+    ///
+    /// On a `server_scope` entitlement (a channel of a Protected server) the
+    /// rule applies with the flag off too, and everyone a list seats needs a
+    /// slot of the server or a free one (`SeatCapReached`). Without an active
+    /// grant a list that seats anyone is `InvalidOperation`, except the
+    /// signer's own seat while the stored list names them. Lists that only
+    /// remove people land as anywhere.
     ///
     /// The handover floor (`SeatList::handover_floor`) is written either
     /// way: a list that is neither (a) nor (c) sets it to the length of the

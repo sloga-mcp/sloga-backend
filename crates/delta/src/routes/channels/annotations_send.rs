@@ -106,6 +106,10 @@ pub async fn send_annotation(
     // button is exactly the use case.
     permissions.throw_if_lacking_channel_permission(ChannelPermission::Connect)?;
 
+    // Drawings are relayed in the clear, so a voice channel without a text
+    // chat takes none.
+    channel.refuse_no_text()?;
+
     let voice_channel = UserVoiceChannel::from_channel(&channel);
     if !is_in_voice_channel(&user.id, &voice_channel).await? {
         return Err(create_error!(NotInVoiceChannel));

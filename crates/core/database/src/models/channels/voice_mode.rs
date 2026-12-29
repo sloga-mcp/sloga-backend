@@ -1,15 +1,17 @@
 //! Rules for the call encryption mode of a server voice channel and for
 //! guests in calls.
 //!
-//! Everything here is a plain function of its arguments: nothing is read
-//! from the database, Redis or the config, so the same rule can be asked by
-//! the join route, a move, the voice webhook and the channel edit, and
-//! tested by table.
+//! Everything here except [`refuse_call_outsider`] is a plain function of its
+//! arguments: nothing is read from the database, Redis or the config, so the
+//! same rule can be asked by the join route, a move, the voice webhook and
+//! the channel edit, and tested by table.
 
 use revolt_models::v0;
+use revolt_result::{ErrorType, Result};
 
 use crate::{
-    util::noemail_guard::is_welcome_server, Channel, Server, VoiceE2eeMode, VoiceInformation,
+    util::{noemail_guard::is_welcome_server, protected_access::barred_privileged},
+    Channel, Database, Server, User, VoiceE2eeMode, VoiceInformation,
 };
 
 /// Error text of a join refused because the channel needs an encryption
@@ -177,6 +179,63 @@ pub enum VoiceModeRefusal {
     GuestChannelNotOpen,
     /// A guest in an Open channel that does not take guests right now
     GuestsOffHere,
+    /// The channel takes calls from its server's members only, and this
+    /// person is not let in, or calls are over in the server, or the channel
+    /// is not Encrypted-only as such a channel has to be
+    CallOutsider,
+}
+
+/// Whether `user` is kept out of the calls of `channel`.
+///
+/// Only a voice channel without a text chat (`no_text`) has this rule; for
+/// any other channel nothing is read and nothing is refused. There, the
+/// stored mode must be Encrypted-only (with any other mode nobody is let
+/// in), the person must be a member of the server and not a staff account
+/// that [`barred_privileged`] bars, and the server must not be terminated or
+/// past the point where its deletion can be undone
+/// (`ServerProtection::calls_stopped`).
+///
+/// As in `voice_mode_gate`: `Ok(Err(refusal))` is a refusal, `Err` a failed
+/// read, which a caller must not take for a yes.
+pub async fn refuse_call_outsider(
+    db: &Database,
+    user: &User,
+    channel: &Channel,
+) -> Result<Result<(), VoiceModeRefusal>> {
+    let Channel::TextChannel {
+        server: server_id,
+        no_text: true,
+        ..
+    } = channel
+    else {
+        return Ok(Ok(()));
+    };
+    let refused = Ok(Err(VoiceModeRefusal::CallOutsider));
+
+    if channel.voice_mode() != VoiceE2eeMode::EncryptedOnly {
+        return refused;
+    }
+
+    let server = match db.fetch_server(server_id).await {
+        Ok(server) => server,
+        Err(error) if matches!(error.error_type, ErrorType::NotFound) => return refused,
+        Err(error) => return Err(error),
+    };
+    if barred_privileged(user, &server) {
+        return refused;
+    }
+    match db.fetch_member(server_id, &user.id).await {
+        Ok(_) => {}
+        Err(error) if matches!(error.error_type, ErrorType::NotFound) => return refused,
+        Err(error) => return Err(error),
+    }
+
+    let protection = db.fetch_server_protection(server_id).await?;
+    if protection.is_some_and(|protection| protection.calls_stopped()) {
+        return refused;
+    }
+
+    Ok(Ok(()))
 }
 
 /// Whether this seat may be taken. Binds everyone, the server owner
@@ -470,7 +529,11 @@ mod tests {
     use revolt_models::v0;
 
     use super::*;
-    use crate::{Channel, Server, VoiceE2eeMode, VoiceInformation};
+    use crate::{
+        server_protection_tests::{protection, put_protection},
+        Channel, Member, MemberCompositeKey, Server, ServerProtection, ServerProtectionState,
+        VoiceE2eeMode, VoiceInformation,
+    };
 
     const MODES: [VoiceE2eeMode; 4] = [
         VoiceE2eeMode::Automatic,
@@ -2365,5 +2428,239 @@ mod tests {
             Some(&open),
             Some(&open_stray_false)
         ));
+    }
+
+    // ---- who may be in a call of a channel without a text chat ----
+
+    const OWNER: &str = "01OWNER000000000000000000A";
+    const MEMBER: &str = "01MEMBER00000000000000000B";
+    const STRANGER: &str = "01STRANGER000000000000000C";
+
+    /// The rule's answer, with every row readable
+    async fn asked(
+        db: &Database,
+        user: &User,
+        channel: &Channel,
+    ) -> std::result::Result<(), VoiceModeRefusal> {
+        refuse_call_outsider(db, user, channel)
+            .await
+            .expect("every row can be read")
+    }
+
+    fn person(id: &str, privileged: bool) -> User {
+        User {
+            id: id.to_string(),
+            privileged,
+            ..Default::default()
+        }
+    }
+
+    /// The fixture channel "C" of server "S", with or without a text chat
+    fn calls_channel(without_text: bool) -> Channel {
+        calls_channel_in(without_text, Some(VoiceE2eeMode::EncryptedOnly))
+    }
+
+    /// The same channel with this stored mode, without guests
+    fn calls_channel_in(without_text: bool, mode: Option<VoiceE2eeMode>) -> Channel {
+        let mut channel = text_channel(Knobs {
+            voice: Some(stored(None, false, mode, None)),
+            ..Knobs::joinable()
+        });
+        match &mut channel {
+            Channel::TextChannel { no_text, .. } => *no_text = without_text,
+            _ => panic!("not a text channel"),
+        }
+        channel
+    }
+
+    /// Server "S", created and owned by `OWNER`, with `OWNER` and `MEMBER`
+    /// as its members
+    async fn insert_calls_server(db: &Database) {
+        let mut server = guest_server(false, false);
+        server.owner = OWNER.to_string();
+        server.owner_is_creator = Some(true);
+        db.insert_server(&server).await.expect("`Server`");
+        for user in [OWNER, MEMBER] {
+            db.insert_or_merge_member(&Member {
+                id: MemberCompositeKey {
+                    server: "S".to_string(),
+                    user: user.to_string(),
+                },
+                ..Default::default()
+            })
+            .await
+            .expect("`Member`");
+        }
+    }
+
+    /// A channel that has a text chat, and a group, are left alone even for
+    /// a staff stranger in a terminated server and with no server stored.
+    /// Control: the `no_text: true` pattern widened to `no_text: _`
+    #[tokio::test]
+    async fn the_outsider_rule_does_nothing_elsewhere() {
+        database_test!(|db| async move {
+            let staff = person(STRANGER, true);
+            for channel in [calls_channel(false), group_channel(None)] {
+                assert_eq!(asked(&db, &staff, &channel).await, Ok(()));
+            }
+
+            insert_calls_server(&db).await;
+            put_protection(&db, &protection("S", ServerProtectionState::Terminated)).await;
+            for channel in [calls_channel(false), group_channel(None)] {
+                assert_eq!(asked(&db, &staff, &channel).await, Ok(()));
+            }
+        });
+    }
+
+    /// Members are let in, strangers and staff are not; a staff account is
+    /// let in only where it created and owns the server. Controls: the
+    /// member read dropped; the staff check dropped
+    #[tokio::test]
+    async fn only_members_are_let_in_and_staff_are_not() {
+        database_test!(|db| async move {
+            let channel = calls_channel(true);
+            assert_eq!(
+                asked(&db, &person(MEMBER, false), &channel).await,
+                Err(VoiceModeRefusal::CallOutsider),
+                "the server is not stored"
+            );
+
+            insert_calls_server(&db).await;
+            for (id, privileged, expected) in [
+                (OWNER, false, Ok(())),
+                (OWNER, true, Ok(())),
+                (MEMBER, false, Ok(())),
+                (MEMBER, true, Err(VoiceModeRefusal::CallOutsider)),
+                (STRANGER, false, Err(VoiceModeRefusal::CallOutsider)),
+                (STRANGER, true, Err(VoiceModeRefusal::CallOutsider)),
+            ] {
+                assert_eq!(
+                    asked(&db, &person(id, privileged), &channel).await,
+                    expected,
+                    "{id}, staff: {privileged}"
+                );
+            }
+        });
+    }
+
+    /// A channel without a text chat lets nobody in unless its stored mode is
+    /// Encrypted-only, the server's creator and members included, and with no
+    /// voice settings at all; the same modes do not matter where there is a
+    /// text chat. Control: the mode rule dropped
+    #[tokio::test]
+    async fn a_channel_without_a_text_chat_must_be_encrypted_only() {
+        database_test!(|db| async move {
+            insert_calls_server(&db).await;
+            let mut unset = calls_channel(true);
+            match &mut unset {
+                Channel::TextChannel { voice, .. } => *voice = None,
+                _ => panic!("not a text channel"),
+            }
+
+            for (channel, expected) in [
+                (
+                    calls_channel_in(true, Some(VoiceE2eeMode::EncryptedOnly)),
+                    Ok(()),
+                ),
+                (
+                    calls_channel_in(true, None),
+                    Err(VoiceModeRefusal::CallOutsider),
+                ),
+                (
+                    calls_channel_in(true, Some(VoiceE2eeMode::Automatic)),
+                    Err(VoiceModeRefusal::CallOutsider),
+                ),
+                (
+                    calls_channel_in(true, Some(VoiceE2eeMode::Open)),
+                    Err(VoiceModeRefusal::CallOutsider),
+                ),
+                (
+                    calls_channel_in(true, Some(VoiceE2eeMode::Unknown)),
+                    Err(VoiceModeRefusal::CallOutsider),
+                ),
+                (unset, Err(VoiceModeRefusal::CallOutsider)),
+                (calls_channel_in(false, None), Ok(())),
+                (
+                    calls_channel_in(false, Some(VoiceE2eeMode::Automatic)),
+                    Ok(()),
+                ),
+                (calls_channel_in(false, Some(VoiceE2eeMode::Open)), Ok(())),
+                (
+                    calls_channel_in(false, Some(VoiceE2eeMode::Unknown)),
+                    Ok(()),
+                ),
+            ] {
+                for user in [person(OWNER, false), person(MEMBER, false)] {
+                    assert_eq!(
+                        asked(&db, &user, &channel).await,
+                        expected,
+                        "{}: {channel:?}",
+                        user.id
+                    );
+                }
+            }
+        });
+    }
+
+    /// Of the server's states only `Terminated` stops calls, also while the
+    /// server is being deleted afterwards, and so does a deletion that is
+    /// final; no row at all does not. Controls: the protection read dropped;
+    /// `ending_is_final` not asked
+    #[tokio::test]
+    async fn calls_are_over_in_a_terminated_server() {
+        use ServerProtectionState::*;
+
+        database_test!(|db| async move {
+            insert_calls_server(&db).await;
+            let channel = calls_channel(true);
+            let member = person(MEMBER, false);
+            assert_eq!(asked(&db, &member, &channel).await, Ok(()));
+
+            let over = || Err(VoiceModeRefusal::CallOutsider);
+            for (state, ending_from, ending_is_final, expected) in [
+                (Active, None, false, Ok(())),
+                (Grace, None, false, Ok(())),
+                (Frozen, None, false, Ok(())),
+                (Expired, None, false, Ok(())),
+                (Ending, None, false, Ok(())),
+                (Ending, Some(Active), false, Ok(())),
+                (Ending, Some(Active), true, over()),
+                (Terminated, None, false, over()),
+                (Ending, Some(Terminated), false, over()),
+            ] {
+                let row = ServerProtection {
+                    ending_from,
+                    ending_is_final,
+                    ..protection("S", state)
+                };
+                put_protection(&db, &row).await;
+                assert_eq!(
+                    asked(&db, &member, &channel).await,
+                    expected,
+                    "{state:?} from {ending_from:?}, final: {ending_is_final}"
+                );
+            }
+        });
+    }
+
+    /// A protection row that cannot be read is an error, not a yes, for a
+    /// member who would be let in without one. It needs a broken stored document, which the
+    /// Reference driver cannot hold. Control: the read's error ignored
+    #[cfg(feature = "mongodb")]
+    #[tokio::test]
+    async fn an_unread_protection_row_is_an_error() {
+        database_test!(|db| async move {
+            insert_calls_server(&db).await;
+            if let Database::MongoDb(mongo) = &db {
+                mongo
+                    .col::<bson::Document>("server_protections")
+                    .insert_one(bson::doc! { "_id": "S", "state": "active" })
+                    .await
+                    .expect("a broken row");
+                refuse_call_outsider(&db, &person(MEMBER, false), &calls_channel(true))
+                    .await
+                    .expect_err("the row does not decode");
+            }
+        });
     }
 }

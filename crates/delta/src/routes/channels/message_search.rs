@@ -8,9 +8,12 @@ use revolt_result::{create_error, Result};
 use rocket::{serde::json::Json, State};
 use validator::Validate;
 
+use crate::util::prot_gate::closed_by_staff;
+
 /// # Search for Messages
 ///
-/// This route searches for messages within the given parameters.
+/// This route searches for messages within the given parameters. A protected
+/// channel of a server that was closed by staff has none.
 #[openapi(tag = "Messaging")]
 #[post("/<target>/search", data = "<options>")]
 pub async fn search(
@@ -63,6 +66,9 @@ pub async fn search(
     if query.is_some() && view.protected {
         return Ok(Json(no_matches(include_users, channel.server())));
     }
+    if closed_by_staff(db, &channel, &permission_channel).await? {
+        return Ok(Json(no_matches(include_users, channel.server())));
+    }
 
     Message::fetch_with_users(
         db,
@@ -90,7 +96,10 @@ pub async fn search(
 }
 
 /// What `Message::fetch_with_users` answers when no message matched
-fn no_matches(include_users: Option<bool>, server_id: Option<&str>) -> v0::BulkMessageResponse {
+pub(super) fn no_matches(
+    include_users: Option<bool>,
+    server_id: Option<&str>,
+) -> v0::BulkMessageResponse {
     if let Some(true) = include_users {
         v0::BulkMessageResponse::MessagesAndUsers {
             messages: vec![],

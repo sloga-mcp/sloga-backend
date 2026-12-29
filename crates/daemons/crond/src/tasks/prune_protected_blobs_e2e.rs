@@ -242,6 +242,7 @@ impl World {
             state: ChannelEntitlementState::Active,
             granted_by: ADMIN.to_string(),
             created_at: minutes_before(&Timestamp::now_utc(), A_DAY),
+            server_scope: false,
         };
         match &self.db {
             Database::Reference(reference) => {
@@ -325,6 +326,7 @@ impl World {
             created_at: now,
             updated_at: now,
             id,
+            pool: None,
         };
         // No two files share their bytes
         let data: Vec<u8> = row.id.bytes().cycle().take(size).collect();

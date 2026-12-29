@@ -57,6 +57,10 @@ pub async fn message_roll(
     let permissions = calculate_channel_permissions(&mut query).await;
     permissions.throw_if_lacking_channel_permission(ChannelPermission::SendMessage)?;
 
+    // A voice channel without a text chat takes no roll. Before slowmode and
+    // the nonce.
+    permission_channel.refuse_no_text()?;
+
     // A roll is a plaintext message, which a protected channel never takes
     // (nor a thread under one, defense in depth like message_send). Refused
     // after the SendMessage check, so a caller who cannot send gets the same

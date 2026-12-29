@@ -15,6 +15,25 @@ use revolt_result::Result;
 impl AbstractChannels for ReferenceDb {
     /// Insert a new channel in the database
     async fn insert_channel(&self, channel: &Channel) -> Result<()> {
+        // A server that is not stored is an ordinary one: its first channel
+        // is inserted before its row. A server's kind never changes, so
+        // `servers` is released before `channels` is taken.
+        if let Some(server_id) = channel.server() {
+            let protected_server = self
+                .servers
+                .lock()
+                .await
+                .get(server_id)
+                .map(|server| server.protected_mode);
+            if protected_server == Some(true) && !channel.fits_protected_server() {
+                return Err(create_error!(InvalidOperation));
+            }
+            // Only a Protected server has these, and its row comes first
+            if protected_server.is_none() && channel.refuse_no_text().is_err() {
+                return Err(create_error!(NotFound));
+            }
+        }
+
         let mut channels = self.channels.lock().await;
         if let Entry::Vacant(entry) = channels.entry(channel.id().to_string()) {
             entry.insert(channel.clone());
@@ -216,6 +235,9 @@ impl AbstractChannels for ReferenceDb {
             if channel.sets_field_refused_on_protected() && channel_data.is_protected() {
                 return Err(create_error!(ChannelProtected));
             }
+            if channel_data.is_no_text() && channel.refused_on_no_text(&remove) {
+                return Err(create_error!(InvalidOperation));
+            }
 
             channel_data.apply_options(channel.to_owned());
             channel_data.remove_fields(remove);
@@ -241,6 +263,9 @@ impl AbstractChannels for ReferenceDb {
 
         if channel.sets_field_refused_on_protected() && channel_data.is_protected() {
             return Err(create_error!(ChannelProtected));
+        }
+        if channel_data.is_no_text() && channel.refused_on_no_text(&remove) {
+            return Err(create_error!(InvalidOperation));
         }
 
         if let VoiceExpectation::Stored(expected) = expected {
@@ -344,6 +369,13 @@ impl AbstractChannels for ReferenceDb {
             // Mirrors Mongo's unread purge; lock order is channels, then channel_unreads.
             let mut unreads = self.channel_unreads.lock().await;
             unreads.retain(|key, _| key.channel != channel.id());
+            // Mirrors Mongo's removal from the server's channel list; a
+            // server that is gone has none
+            if let Channel::TextChannel { server, .. } | Channel::Forum { server, .. } = channel {
+                if let Some(server) = self.servers.lock().await.get_mut(server) {
+                    server.channels.retain(|id| id != channel.id());
+                }
+            }
             Ok(())
         } else {
             Err(create_error!(NotFound))

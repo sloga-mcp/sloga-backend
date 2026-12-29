@@ -1,9 +1,9 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 use iso8601_timestamp::Timestamp;
 use revolt_config::config;
 use revolt_models::v0::{self, DataCreateServerChannel};
-use revolt_permissions::{OverrideField, DEFAULT_PERMISSION_SERVER};
+use revolt_permissions::{ChannelPermission, OverrideField, DEFAULT_PERMISSION_SERVER};
 use revolt_result::{ErrorType, Result};
 use ulid::Ulid;
 
@@ -122,6 +122,13 @@ auto_derived_partial!(
         /// Internal: never part of the v0 server object.
         #[serde(skip_serializing_if = "Option::is_none", default)]
         pub owner_is_creator: Option<bool>,
+
+        /// Whether this is a Protected server: every text channel is
+        /// end-to-end encrypted, and every voice channel takes encrypted
+        /// calls only and has no text chat. Set when the server is created
+        /// and never changed afterwards
+        #[serde(skip_serializing_if = "crate::if_false", default)]
+        pub protected_mode: bool,
     },
     "PartialServer"
 );
@@ -201,18 +208,78 @@ auto_derived!(
     }
 );
 
+impl PartialServer {
+    /// Refuse an update that carries `protected_mode`, true or false: a
+    /// server is Protected or not from its creation on, and no update can
+    /// change it. Asked by `Server::update` before anything is changed, and
+    /// again by both drivers' `update_server`.
+    pub(crate) fn refuse_protected_mode(&self) -> Result<()> {
+        if self.protected_mode.is_some() {
+            return Err(create_error!(InvalidOperation));
+        }
+
+        Ok(())
+    }
+}
+
 #[allow(clippy::disallowed_methods)]
 impl Server {
+    /// Refuse creating a Protected server: `FeatureDisabled` unless they may
+    /// be created (`growth`, `Features::can_create_protected_servers`),
+    /// `NotPrivileged` for an account that is not staff.
+    pub fn refuse_protected_create(owner: &User, growth: bool) -> Result<()> {
+        if !growth {
+            return Err(create_error!(FeatureDisabled {
+                feature: "protected_servers".to_string()
+            }));
+        }
+
+        if !owner.privileged {
+            return Err(create_error!(NotPrivileged));
+        }
+
+        Ok(())
+    }
+
     /// Create a server
+    ///
+    /// A Protected server (`data.protected_mode`) is refused where it can't
+    /// be made, never answered with an ordinary one. It is born with the
+    /// voice channel "Lounge" and nothing else, whatever
+    /// `create_default_channels` says.
     pub async fn create(
         db: &Database,
         data: v0::DataCreateServer,
         owner: &User,
         create_default_channels: bool,
     ) -> Result<(Server, Vec<Channel>)> {
+        let growth = config().await.features.can_create_protected_servers();
+        Self::create_with_growth(db, data, owner, create_default_channels, growth).await
+    }
+
+    /// [`Server::create`], with `growth` as the config has it
+    pub(crate) async fn create_with_growth(
+        db: &Database,
+        data: v0::DataCreateServer,
+        owner: &User,
+        create_default_channels: bool,
+        growth: bool,
+    ) -> Result<(Server, Vec<Channel>)> {
         // A guest account never owns a server
         if owner.is_guest() {
             return Err(create_error!(GuestNotAllowed));
+        }
+
+        let protected_mode = data.protected_mode == Some(true);
+        if protected_mode {
+            Self::refuse_protected_create(owner, growth)?;
+        }
+
+        // Inviting is off for everyone in a Protected server, until the
+        // owner turns it on
+        let mut default_permissions = *DEFAULT_PERMISSION_SERVER as i64;
+        if protected_mode {
+            default_permissions &= !(ChannelPermission::InviteOthers as i64);
         }
 
         let mut server = Server {
@@ -222,7 +289,7 @@ impl Server {
             description: data.description,
             channels: vec![],
             nsfw: data.nsfw.unwrap_or(false),
-            default_permissions: *DEFAULT_PERMISSION_SERVER as i64,
+            default_permissions,
 
             analytics: false,
             banner: None,
@@ -243,7 +310,36 @@ impl Server {
             // Every server is born here (imports included), so the account
             // that creates it is its creator owner
             owner_is_creator: Some(true),
+            protected_mode,
         };
+
+        // The row first: a channel is held to its server's kind, and that is
+        // read from the stored row. Stopped between the two, a server
+        // without a channel stays, which its owner can delete.
+        if protected_mode {
+            db.insert_server(&server).await?;
+            let lounge = Channel::create_server_channel(
+                db,
+                &mut server,
+                DataCreateServerChannel {
+                    channel_type: v0::LegacyServerChannelType::Voice,
+                    name: "Lounge".to_string(),
+                    ..Default::default()
+                },
+                true,
+            )
+            .await;
+            return match lounge {
+                Ok(lounge) => Ok((server, vec![lounge])),
+                Err(error) => {
+                    let id = server.id.clone();
+                    if let Err(cleanup) = Box::pin(server.delete(db)).await {
+                        error!("server {id} was made without a channel and stays: {cleanup}");
+                    }
+                    Err(error)
+                }
+            };
+        }
 
         let channels: Vec<Channel> = if create_default_channels {
             vec![
@@ -275,6 +371,8 @@ impl Server {
         partial: PartialServer,
         remove: Vec<FieldsServer>,
     ) -> Result<()> {
+        partial.refuse_protected_mode()?;
+
         for field in &remove {
             self.remove_field(field);
         }
@@ -294,8 +392,234 @@ impl Server {
         Ok(())
     }
 
+    /// Add a new channel to the stored channel list of its server
+    pub(crate) async fn push_channel(
+        db: &Database,
+        server_id: &str,
+        channel_id: &str,
+    ) -> Result<()> {
+        #[cfg(test)]
+        server_steps::before(ServerStep::AddChannel).await?;
+        db.push_server_channel(server_id, channel_id).await
+    }
+
+    /// Announce a server's channel list as it is stored. Apps replace their
+    /// whole list with it, so it is never taken from a copy in hand.
+    ///
+    /// Read again after it is sent, and sent again if it changed meanwhile:
+    /// of two channels created at the same moment, the last list announced
+    /// has both.
+    pub async fn publish_stored_channels(db: &Database, server_id: &str) -> Result<()> {
+        /// More changes than this in a row are announced by those who make
+        /// them
+        const MAX_ROUNDS: usize = 8;
+
+        let mut channels = db.fetch_server(server_id).await?.channels;
+        for _ in 0..MAX_ROUNDS {
+            let event = EventV1::ServerUpdate {
+                id: server_id.to_string(),
+                data: PartialServer {
+                    channels: Some(channels.clone()),
+                    ..Default::default()
+                }
+                .into(),
+                clear: vec![],
+            };
+            #[cfg(test)]
+            {
+                server_steps::before(ServerStep::Announce).await?;
+                server_steps::record(server_id, &event);
+            }
+            event.p(server_id.to_string()).await;
+
+            let stored = db.fetch_server(server_id).await?.channels;
+            if stored == channels {
+                break;
+            }
+            channels = stored;
+        }
+
+        Ok(())
+    }
+
+    /// The first half of deleting a Protected server: everything that can
+    /// still be taken back. From here on nothing new is made in it, and its
+    /// calls are over. A failure puts its state back as it was; the call can
+    /// be repeated. The answer is the channels whose calls were ended.
+    async fn begin_protected_delete(&self, db: &Database) -> Result<BTreeSet<String>> {
+        let ready = self.ready_protected_delete(db).await;
+        if ready.is_err() {
+            // `false` (nothing to put back) when an earlier attempt already
+            // got past this half, or the server was ended for good
+            match db.cancel_server_ending(&self.id).await {
+                Ok(true) => self.announce_protection_change().await,
+                Ok(false) => {}
+                Err(error) => {
+                    error!("server {} still counts as being deleted: {error}", self.id);
+                }
+            }
+        }
+        ready
+    }
+
+    /// Tell the server's members that its state changed, once that is stored.
+    /// An event that can't be sent is lost and fails nothing.
+    async fn announce_protection_change(&self) {
+        let event = EventV1::ServerProtectionChanged {
+            server_id: self.id.clone(),
+        };
+        #[cfg(test)]
+        server_steps::record(&self.id, &event);
+        event.p(self.id.clone()).await;
+    }
+
+    async fn ready_protected_delete(&self, db: &Database) -> Result<BTreeSet<String>> {
+        #[cfg(test)]
+        server_steps::before(ServerStep::Begin).await?;
+        db.begin_server_ending(&self.id, Timestamp::now_utc())
+            .await?;
+        // Also when it was marked already: the attempt that did may have
+        // stopped before it could say so
+        self.announce_protection_change().await;
+
+        #[cfg(test)]
+        server_steps::before(ServerStep::EndCalls).await?;
+        // The stored rows, and the list: an earlier attempt may have deleted
+        // the rows already
+        let mut channels: BTreeSet<String> = db
+            .fetch_channel_ids_by_server(&self.id)
+            .await?
+            .into_iter()
+            .collect();
+        channels.extend(self.channels.iter().cloned());
+        Box::pin(self.end_calls(db, &channels)).await?;
+
+        #[cfg(test)]
+        server_steps::before(ServerStep::Settle).await?;
+        self.settle_ending_server(db).await?;
+
+        #[cfg(test)]
+        server_steps::before(ServerStep::MarkFinal).await?;
+        // Not ending any more: ended for good by staff, or put back by
+        // another delete that failed or by the repair of old endings.
+        // Nothing is gone yet; deleting again starts over.
+        if !db.mark_server_ending_final(&self.id).await? {
+            return Err(create_error!(InvalidOperation));
+        }
+
+        Ok(channels)
+    }
+
+    /// End the running calls of a server that is being deleted, also one that
+    /// nobody is recorded in. Each that can't be ended is reported, the
+    /// others are ended all the same, and it can be repeated.
+    ///
+    /// Without the `voice` feature the binary has no voice client and no
+    /// call is ended. In this crate's own tests one is only ended for a test
+    /// that brings a client (`server_steps::with_voice_client`): call state
+    /// is in Redis.
+    #[cfg_attr(not(feature = "voice"), allow(unused_variables))]
+    async fn end_calls(&self, db: &Database, channels: &BTreeSet<String>) -> Result<()> {
+        #[cfg(feature = "voice")]
+        {
+            #[cfg(not(test))]
+            let voice_client = Some(crate::voice::VoiceClient::from_revolt_config().await);
+            #[cfg(test)]
+            let voice_client = server_steps::voice_client();
+
+            if let Some(voice_client) = voice_client {
+                let channels: Vec<String> = channels.iter().cloned().collect();
+                crate::voice::end_server_calls(db, &voice_client, &self.id, &channels).await?;
+            }
+        }
+
+        Ok(())
+    }
+
+    /// What deleting the server's row came to: an error may arrive although
+    /// the row went, and then the rest has to be finished
+    async fn confirm_row_gone(&self, db: &Database, deleted: Result<()>) -> Result<()> {
+        let Err(error) = deleted else {
+            return Ok(());
+        };
+        match db.fetch_server(&self.id).await {
+            Err(read) if matches!(read.error_type, ErrorType::NotFound) => {
+                warn!("server {} is gone in spite of: {error}", self.id);
+                Ok(())
+            }
+            _ => Err(error),
+        }
+    }
+
+    /// The place where a Protected server that is paid for gives back what
+    /// is left. None is paid for yet, so there is nothing to do. An error
+    /// here stops the delete with the server's state put back.
+    async fn settle_ending_server(&self, _db: &Database) -> Result<()> {
+        Ok(())
+    }
+
+    /// The last half of deleting a Protected server, once its row is gone and
+    /// that was announced. A failure is logged and not handed back: the
+    /// server is gone, and the repair of servers without a row finishes it.
+    /// That finds the server by its protection rows, so they go last and stay
+    /// while a channel may be left.
+    ///
+    /// The calls in `channels` are ended once more: someone may have joined
+    /// between the first time and the moment the deletion became final, from
+    /// when on nobody is let in.
+    async fn finish_protected_delete(&self, db: &Database, channels: BTreeSet<String>) {
+        #[cfg(test)]
+        let _ = server_steps::before(ServerStep::CallsAgain).await;
+        if Box::pin(self.end_calls(db, &channels)).await.is_err() {
+            error!("server {} is gone and may still have a call", self.id);
+        }
+
+        if let Err(error) = self.delete_leftover_channels(db).await {
+            error!("server {} may have left a channel behind: {error}", self.id);
+            return;
+        }
+        if let Err(error) = db.delete_server_protection_data(&self.id).await {
+            error!("server {} left protection rows behind: {error}", self.id);
+        }
+    }
+
+    /// Delete the channels that name a server that is gone: one that was
+    /// being created while its server was deleted
+    async fn delete_leftover_channels(&self, db: &Database) -> Result<()> {
+        #[cfg(test)]
+        server_steps::before(ServerStep::Leftovers).await?;
+        for channel_id in db.fetch_channel_ids_by_server(&self.id).await? {
+            match db.fetch_channel(&channel_id).await {
+                Ok(channel) => db.delete_channel(&channel).await?,
+                // Deleted by whoever was creating it
+                Err(error) if matches!(error.error_type, ErrorType::NotFound) => {}
+                Err(error) => return Err(error),
+            }
+        }
+
+        Ok(())
+    }
+
     /// Delete a server
+    ///
+    /// A Protected server is first marked as being deleted, so that no
+    /// channel, seat or grant slips in, and its calls are ended here. A
+    /// failure before the first thing is gone puts its state back; after
+    /// that it stays marked, and deleting it again finishes.
     pub async fn delete(self, db: &Database) -> Result<()> {
+        // Prot that this version cannot return keeps the server. Asked before
+        // the first cascade, so a refused delete leaves the server whole.
+        crate::prot_check_server_delete(db, &self.id).await?;
+
+        let mut channels_with_calls = if self.protected_mode {
+            Box::pin(self.begin_protected_delete(db)).await?
+        } else {
+            BTreeSet::new()
+        };
+
+        #[cfg(test)]
+        server_steps::before(ServerStep::Cascades).await?;
+
         // Calendar cascade (slice F): without this, a deleted server's events keep
         // matching crond's cross-server reminder scan until their `series_end`.
         // Runs BEFORE the ServerDelete broadcast so a cascade failure aborts the
@@ -338,21 +662,52 @@ impl Server {
         // of the cascades, so an earlier failure cannot strip a server that
         // survives, and before the broadcast and the row delete, so a failure
         // here aborts the deletion without announcing it.
-        let mut protected_ids: std::collections::BTreeSet<String> =
-            self.channels.iter().cloned().collect();
+        //
+        // A Protected server's channels are read from the stored rows: the
+        // copy in hand may be older than its last channel.
+        #[cfg(test)]
+        server_steps::before(ServerStep::ChannelData).await?;
+        let listed = if self.protected_mode {
+            db.fetch_channel_ids_by_server(&self.id).await?
+        } else {
+            self.channels.clone()
+        };
+        let mut protected_ids: BTreeSet<String> = listed.into_iter().collect();
         protected_ids.extend(db.fetch_entitled_channel_ids(&self.id).await?);
         crate::prot_settle_server_on_delete(db, &self.id, &protected_ids).await?;
         for channel_id in &protected_ids {
             db.delete_protected_channel_data(channel_id).await?;
         }
 
-        EventV1::ServerDelete {
-            id: self.id.clone(),
+        // Its seats, reservations, requests and counters. The protection row
+        // stays while the server's own does, and keeps refusing what is new.
+        if self.protected_mode {
+            #[cfg(test)]
+            server_steps::before(ServerStep::ProtectionData).await?;
+            db.delete_server_protection_data(&self.id).await?;
+            channels_with_calls.extend(protected_ids);
         }
-        .p(self.id.clone())
-        .await;
 
-        db.delete_server(&self.id).await?;
+        #[cfg(test)]
+        server_steps::before(ServerStep::ServerRow).await?;
+        let deleted = db.delete_server(&self.id).await;
+        #[cfg(test)]
+        let deleted = deleted.and(server_steps::before(ServerStep::RowAnswer).await);
+        self.confirm_row_gone(db, deleted).await?;
+
+        // Right after the row: announced before, a failed delete would take
+        // a server away from its members that still exists; announced after
+        // the rest, a late failure would leave them one that does not.
+        let event = EventV1::ServerDelete {
+            id: self.id.clone(),
+        };
+        #[cfg(test)]
+        server_steps::record(&self.id, &event);
+        event.p(self.id.clone()).await;
+
+        if self.protected_mode {
+            Box::pin(self.finish_protected_delete(db, channels_with_calls)).await;
+        }
 
         // Legal hold (design 2.9): cleared only after the server row is gone,
         // so no failure above can leave a surviving server without its hold.
@@ -873,6 +1228,119 @@ impl SystemMessageChannels {
     }
 }
 
+/// Where a test can act or fail a call while a server is created, gains a
+/// channel or is deleted. Each is named for what comes right after it
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ServerStep {
+    /// The stored channel list gains a channel
+    AddChannel,
+    /// A channel list that was read is sent
+    Announce,
+
+    // Deleting a server, in this order. The first four, `ProtectionData`
+    // and the last two are a Protected server's only
+    Begin,
+    EndCalls,
+    Settle,
+    MarkFinal,
+    Cascades,
+    ChannelData,
+    ProtectionData,
+    ServerRow,
+    /// The answer to deleting the row is looked at; an error here takes its
+    /// place
+    RowAnswer,
+    CallsAgain,
+    Leftovers,
+}
+
+/// What a test runs between the steps above, and what those calls did, in
+/// order. Task-local, so other tests are unaffected
+#[cfg(test)]
+pub(crate) mod server_steps {
+    use std::cell::RefCell;
+    use std::future::Future;
+    use std::sync::Arc;
+
+    use futures::future::BoxFuture;
+    use revolt_result::Result;
+
+    use super::ServerStep;
+    use crate::events::client::EventV1;
+
+    /// Run before each step; an error fails the call there
+    pub(crate) type Hook = Arc<dyn Fn(ServerStep) -> BoxFuture<'static, Result<()>> + Send + Sync>;
+
+    #[derive(Clone, Debug, PartialEq)]
+    pub(crate) enum Seen {
+        Step(ServerStep),
+        /// The topic of an event, and the event
+        Event(String, serde_json::Value),
+    }
+
+    tokio::task_local! {
+        static WATCHED: (Hook, RefCell<Vec<Seen>>);
+    }
+
+    pub(crate) async fn before(step: ServerStep) -> Result<()> {
+        let hook = WATCHED
+            .try_with(|(hook, seen)| {
+                seen.borrow_mut().push(Seen::Step(step));
+                hook.clone()
+            })
+            .ok();
+        match hook {
+            Some(hook) => hook(step).await,
+            None => Ok(()),
+        }
+    }
+
+    pub(crate) fn record(topic: &str, event: &EventV1) {
+        let _ = WATCHED.try_with(|(_, seen)| {
+            let event = serde_json::to_value(event).expect("an event");
+            seen.borrow_mut()
+                .push(Seen::Event(topic.to_string(), event));
+        });
+    }
+
+    /// Run `test` with `hook` before every step
+    pub(crate) async fn watch<F: Future>(hook: Hook, test: F) -> (F::Output, Vec<Seen>) {
+        WATCHED
+            .scope((hook, RefCell::new(Vec::new())), async move {
+                let output = Box::pin(test).await;
+                (output, WATCHED.with(|(_, seen)| seen.take()))
+            })
+            .await
+    }
+
+    #[cfg(feature = "voice")]
+    tokio::task_local! {
+        static VOICE_CLIENT: Arc<crate::voice::VoiceClient>;
+    }
+
+    /// The client the calls of a deleted server are ended with, if the test
+    /// brought one
+    #[cfg(feature = "voice")]
+    pub(super) fn voice_client() -> Option<Arc<crate::voice::VoiceClient>> {
+        VOICE_CLIENT.try_with(Arc::clone).ok()
+    }
+
+    /// Run `test` with the calls of a deleted server ended through `client`
+    #[cfg(feature = "voice")]
+    pub(crate) async fn with_voice_client<F: Future>(
+        client: Arc<crate::voice::VoiceClient>,
+        test: F,
+    ) -> F::Output {
+        VOICE_CLIENT.scope(client, Box::pin(test)).await
+    }
+
+    /// Nothing between the steps
+    pub(crate) fn idle() -> Hook {
+        Arc::new(|_: ServerStep| -> BoxFuture<'static, Result<()>> { Box::pin(async { Ok(()) }) })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::collections::HashSet;
@@ -939,6 +1407,7 @@ mod tests {
                 name: "Server".to_string(),
                 description: None,
                 nsfw: None,
+                protected_mode: None,
             },
             &owner,
             false,
@@ -1473,6 +1942,7 @@ mod tests {
             announcement: None,
             protected: false,
             protected_history: None,
+            no_text: false,
         }
     }
 
@@ -2259,8 +2729,8 @@ mod tests {
     }
 
     /// The guest write in `Server::delete` is there once, returns its error,
-    /// and runs before the broadcast and the row delete (what a database
-    /// test cannot observe: the event). Control: the statement removed.
+    /// and runs before the row delete and the broadcast that follows it.
+    /// Control: the statement removed.
     #[test]
     fn delete_expires_the_guests_before_the_broadcast() {
         const SOURCE: &str = include_str!("model.rs");
@@ -2283,8 +2753,8 @@ mod tests {
         let row = position("db.delete_server(&self.id).await");
 
         assert_eq!(body.matches("expire_guests_of_server(").count(), 1, "{body}");
-        assert!(guests < event, "{body}");
-        assert!(event < row, "{body}");
+        assert!(guests < row, "{body}");
+        assert!(row < event, "{body}");
     }
 
     /// A guest account never owns a server: `Server::create` refuses it with
@@ -2312,6 +2782,7 @@ mod tests {
                         name: "Server".to_string(),
                         description: None,
                         nsfw: None,
+                        protected_mode: None,
                     },
                     &guest,
                     create_default_channels,
@@ -2331,6 +2802,190 @@ mod tests {
                     .is_empty(),
                 "a refused create stores no server"
             );
+        });
+    }
+}
+
+#[cfg(test)]
+mod protected_mode_tests {
+    use revolt_models::v0::DataCreateServer;
+    use revolt_result::ErrorType;
+
+    use crate::{FieldsServer, PartialServer, Server, User};
+
+    /// A Protected server that can't be made is refused with nothing stored,
+    /// never answered with an ordinary one: while the switches are off, as
+    /// they are in this configuration, and for an account that is not staff.
+    ///
+    /// Controls: the refusal dropped from `create_with_growth`; the switches
+    /// not read by `create`; `privileged` not read
+    #[tokio::test]
+    async fn a_protected_server_that_cannot_be_made_is_refused() {
+        database_test!(|db| async move {
+            let request = || DataCreateServer {
+                name: "Server".to_string(),
+                description: None,
+                nsfw: None,
+                protected_mode: Some(true),
+            };
+            for privileged in [false, true] {
+                let mut asker = User::create(&db, format!("Asker{privileged}"), None, None)
+                    .await
+                    .expect("`User`");
+                asker.privileged = privileged;
+
+                for defaults in [false, true] {
+                    let error = Server::create(&db, request(), &asker, defaults)
+                        .await
+                        .expect_err("the switches are off");
+                    assert!(
+                        matches!(
+                            &error.error_type,
+                            ErrorType::FeatureDisabled { feature } if feature == "protected_servers"
+                        ),
+                        "{error:?}"
+                    );
+                    let error = Server::create_with_growth(&db, request(), &asker, defaults, false)
+                        .await
+                        .expect_err("no growth");
+                    assert!(
+                        matches!(
+                            &error.error_type,
+                            ErrorType::FeatureDisabled { feature } if feature == "protected_servers"
+                        ),
+                        "{error:?}"
+                    );
+                }
+                if !privileged {
+                    let error = Server::create_with_growth(&db, request(), &asker, true, true)
+                        .await
+                        .expect_err("not staff");
+                    assert!(
+                        matches!(error.error_type, ErrorType::NotPrivileged),
+                        "{error:?}"
+                    );
+                }
+                assert_eq!(
+                    db.fetch_owned_servers(&asker.id).await.expect("servers"),
+                    vec![]
+                );
+
+                // The switches are not asked for an ordinary server
+                for protected_mode in [None, Some(false)] {
+                    let data = DataCreateServer {
+                        protected_mode,
+                        ..request()
+                    };
+                    let (server, _) = Server::create(&db, data, &asker, true)
+                        .await
+                        .expect("an ordinary server");
+                    assert!(!server.protected_mode);
+                }
+            }
+        });
+    }
+
+    /// A server stored before the field reads `false` and is written back
+    /// without it
+    #[test]
+    fn protected_mode_serde_is_additive() {
+        let mut server: Server = serde_json::from_value(serde_json::json!({
+            "_id": "S",
+            "owner": "U",
+            "name": "server",
+            "channels": [],
+            "default_permissions": 0,
+        }))
+        .expect("an old row");
+        assert!(!server.protected_mode);
+        let value = serde_json::to_value(&server).expect("encode");
+        assert!(value.get("protected_mode").is_none());
+
+        server.protected_mode = true;
+        let value = serde_json::to_value(&server).expect("encode");
+        assert_eq!(value["protected_mode"], true);
+        assert_eq!(
+            serde_json::from_value::<Server>(value).expect("decode"),
+            server
+        );
+    }
+
+    /// No update carries `protected_mode`, true or false, on a server of
+    /// either kind: `Server::update` refuses before its copy changes, the
+    /// driver's `update_server` refuses by itself, and nothing in the same
+    /// update is stored.
+    ///
+    /// Controls: the check dropped from `Server::update` (the driver still
+    /// refuses, but the copy has changed); dropped from the driver's
+    /// `update_server` (each driver)
+    #[tokio::test]
+    async fn no_update_carries_the_protected_mode() {
+        database_test!(|db| async move {
+            for (id, stored_mode) in [("PROTECTED", true), ("ORDINARY", false)] {
+                let server: Server = serde_json::from_value(serde_json::json!({
+                    "_id": id,
+                    "owner": "U",
+                    "name": "server",
+                    "description": "kept",
+                    "channels": [],
+                    "default_permissions": 0,
+                    "protected_mode": stored_mode,
+                }))
+                .expect("server");
+                db.insert_server(&server).await.expect("`Server`");
+
+                for mode in [true, false] {
+                    let row = format!("{id}, protected_mode: {mode}");
+                    let partial = PartialServer {
+                        name: Some("renamed".to_string()),
+                        protected_mode: Some(mode),
+                        ..Default::default()
+                    };
+                    let remove = vec![FieldsServer::Description];
+
+                    let mut copy = server.clone();
+                    let error = copy
+                        .update(&db, partial.clone(), remove.clone())
+                        .await
+                        .expect_err(&row);
+                    assert!(
+                        matches!(error.error_type, ErrorType::InvalidOperation),
+                        "{row}: {error:?}"
+                    );
+                    assert_eq!(copy, server, "{row} changed the copy");
+
+                    let error = db
+                        .update_server(id, &partial, remove)
+                        .await
+                        .expect_err(&row);
+                    assert!(
+                        matches!(error.error_type, ErrorType::InvalidOperation),
+                        "{row}: {error:?}"
+                    );
+                    assert_eq!(
+                        db.fetch_server(id).await.expect("fetch"),
+                        server,
+                        "{row} was stored"
+                    );
+                }
+
+                // Any other update goes through and leaves the kind alone
+                let mut copy = server.clone();
+                copy.update(
+                    &db,
+                    PartialServer {
+                        name: Some("renamed".to_string()),
+                        ..Default::default()
+                    },
+                    vec![FieldsServer::Description],
+                )
+                .await
+                .expect("an ordinary update");
+                let stored = db.fetch_server(id).await.expect("fetch");
+                assert_eq!(stored.name, "renamed");
+                assert_eq!(stored.description, None);
+                assert_eq!(stored.protected_mode, stored_mode);
+            }
         });
     }
 }
@@ -2371,6 +3026,7 @@ mod protected_delete_tests {
             state: ChannelEntitlementState::Active,
             granted_by: "admin".to_string(),
             created_at: now(),
+            server_scope: false,
         }
     }
 
@@ -2388,6 +3044,7 @@ mod protected_delete_tests {
                 name: "Server".to_string(),
                 description: None,
                 nsfw: None,
+                protected_mode: None,
             },
             &owner,
             false,
@@ -2692,9 +3349,9 @@ mod protected_delete_tests {
         });
     }
 
-    /// The cascade runs after the other cascades and before the broadcast
-    /// and the row delete (what a database test cannot observe: the event).
-    /// Control: the loop moved below `EventV1::ServerDelete`.
+    /// The cascade runs after the other cascades and before the row delete
+    /// and the broadcast that follows it. Control: the loop moved below
+    /// `EventV1::ServerDelete`.
     #[test]
     fn delete_runs_the_protected_cascade_before_the_broadcast() {
         const SOURCE: &str = include_str!("model.rs");
@@ -2718,8 +3375,8 @@ mod protected_delete_tests {
         let row = position("db.delete_server(&self.id).await");
 
         assert!(boosts < cascade, "{body}");
-        assert!(cascade < event, "{body}");
-        assert!(event < row, "{body}");
+        assert!(cascade < row, "{body}");
+        assert!(row < event, "{body}");
     }
 
     /// Prot settlement (S5b 6.8) runs once the ids are collected and before

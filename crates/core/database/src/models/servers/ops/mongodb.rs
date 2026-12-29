@@ -62,6 +62,8 @@ impl AbstractServers for MongoDb {
         partial: &PartialServer,
         remove: Vec<FieldsServer>,
     ) -> Result<()> {
+        partial.refuse_protected_mode()?;
+
         query!(
             self,
             update_one_by_id,
@@ -72,6 +74,24 @@ impl AbstractServers for MongoDb {
             None
         )
         .map(|_| ())
+    }
+
+    /// Add a channel to the end of a server's stored channel list
+    async fn push_server_channel(&self, server_id: &str, channel_id: &str) -> Result<()> {
+        let result = self
+            .col::<Document>(COL)
+            .update_one(
+                doc! { "_id": server_id },
+                doc! { "$push": { "channels": channel_id } },
+            )
+            .await
+            .map_err(|_| create_database_error!("update_one", COL))?;
+
+        if result.matched_count == 0 {
+            return Err(create_error!(NotFound));
+        }
+
+        Ok(())
     }
 
     /// Delete a server by its id

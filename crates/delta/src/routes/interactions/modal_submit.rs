@@ -88,6 +88,10 @@ pub async fn interaction_modal_submit(
     let permissions = calculate_channel_permissions(&mut query).await;
     permissions.throw_if_lacking_channel_permission(ChannelPermission::SendMessage)?;
 
+    // No form is taken in a voice channel without a text chat: the typed
+    // values go nowhere and the submit slot stays unclaimed.
+    permission_channel.refuse_no_text()?;
+
     // A thread is judged by its parent: a thread under a protected channel
     // takes no bot traffic either. The typed values are plain text, so an
     // encrypted-only group, or an encrypted-only submitter in a group, is

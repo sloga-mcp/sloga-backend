@@ -6,7 +6,7 @@ use revolt_database::{
     events::client::EventV1, is_valid_device_id, is_valid_key_package_ref, mls_join_intent_payload,
     mls_text_enforced_device_cap, ChannelEntitlement, Database, E2EEIdentity, MlsGroup,
     MlsJoinIntent, MlsMemberDevice, SeatList, SeatListBody, Session, TextJoinPayload, User,
-    MAX_MLS_GROUP_MEMBERS, MIN_TEXT_PROTOCOL_V2,
+    MAX_MLS_GROUP_MEMBERS, MAX_MLS_TEXT_GROUP_MEMBERS, MIN_TEXT_PROTOCOL_V2,
 };
 use revolt_models::v0;
 use revolt_result::{create_error, ErrorType, Result};
@@ -395,6 +395,15 @@ async fn text_join_intent(
         }
     }
 
+    // A full group has no room for one more device: say so, instead of
+    // storing an intent nobody can serve. Recovery is exempt, as it is from
+    // the growth gate: the commit that serves it may make its own room
+    if !recovery && text_group_full(&group) {
+        return Err(create_error!(MlsCallFull {
+            max: MAX_MLS_TEXT_GROUP_MEMBERS
+        }));
+    }
+
     let intent = join_intent_row(
         &group,
         &user.id,
@@ -496,6 +505,23 @@ fn capped_device_count(group: &MlsGroup, user_id: &str) -> usize {
             })
         })
         .count()
+}
+
+/// Whether a new device has no room in the Text group. Devices waiting for
+/// removal do not count: they leave before the Add lands, or with it. The
+/// count in the commit transaction remains the hard limit.
+fn text_group_full(group: &MlsGroup) -> bool {
+    let staying = group
+        .members
+        .iter()
+        .filter(|member| {
+            !group.has_pending_removal(&member.user_id)
+                && !group.pending_device_removals.iter().any(|pending| {
+                    pending.user_id == member.user_id && pending.device_id == member.device_id
+                })
+        })
+        .count();
+    staying >= MAX_MLS_TEXT_GROUP_MEMBERS
 }
 
 /// The enforced per-user device cap of a channel's Text group (§2.5,
@@ -739,6 +765,7 @@ mod tests {
     use revolt_database::{
         events::client::EventV1, mls_join_intent_payload, Account, BotInformation,
         ChannelEntitlementState, Database, MlsCommit, MlsCommitOutcome, MlsGroup, MlsMemberDevice,
+        MlsPendingDeviceRemoval, MlsPendingRemoval, MlsSignerLost, MlsSignerLostCause,
         PartialChannel, SeatListBody, SeatListHistory, SeatListPreHistory, SeatListV2Lines,
         Session, TextJoinPayload, User, MIN_TEXT_PROTOCOL_V2,
     };
@@ -3840,5 +3867,168 @@ mod tests {
                 assert!(stored_intents(db, &group.id).await.is_empty());
             })
         }
+    }
+
+    /// Edit a stored group in place, both drivers: no route fills a group
+    /// this quickly
+    async fn edit_group(db: &Database, group_id: &str, edit: impl FnOnce(&mut MlsGroup)) {
+        match db {
+            Database::Reference(reference) => edit(
+                reference
+                    .mls_groups
+                    .lock()
+                    .await
+                    .get_mut(group_id)
+                    .expect("the group"),
+            ),
+            Database::MongoDb(mongo) => {
+                use revolt_database::mongodb::bson::doc;
+
+                let groups = mongo.col::<MlsGroup>("mls_groups");
+                let mut group = groups
+                    .find_one(doc! { "_id": group_id })
+                    .await
+                    .expect("the group read")
+                    .expect("the group");
+                edit(&mut group);
+                let result = groups
+                    .replace_one(doc! { "_id": group_id }, &group)
+                    .await
+                    .expect("the group write");
+                assert_eq!(result.matched_count, 1, "the group");
+            }
+        }
+    }
+
+    /// A member device of somebody else
+    fn filler(index: usize) -> MlsMemberDevice {
+        MlsMemberDevice {
+            user_id: format!("filler-{index}"),
+            device_id: format!("{index:032x}"),
+        }
+    }
+
+    /// A new device of a seated member gets `MlsCallFull` once the group
+    /// holds as many devices as it can, after every other check, and no
+    /// intent is stored. One device below that it is served, and a device
+    /// or a person waiting for removal makes room. A device already in the
+    /// group, and the replacement of a lost signer, are never told so.
+    ///
+    /// Controls: dropping the check; `>` for `>=`; counting pending
+    /// removals; dropping `!recovery`; asking before the seat check (the
+    /// unseated viewer learns the group is full).
+    #[test]
+    fn a_full_text_group_says_so() {
+        crate::util::test::rt().block_on(Box::pin(a_full_text_group_says_so_case()))
+    }
+
+    async fn a_full_text_group_says_so_case() {
+        let text = text_fixture().await;
+        let harness = &text.harness;
+        let db = &harness.db;
+        let group_id = text.group.id.as_str();
+        let owner_device = &text.protected.owner_device;
+        let (_, viewer_session, viewer) = harness.new_user().await;
+        harness.join_server(&text.protected.server, &viewer).await;
+        let viewer_device = harness
+            .new_e2ee_device(&viewer, &viewer_session.id, 0x31)
+            .await;
+
+        // 100 devices: the owner's and 99 others
+        edit_group(db, group_id, |group| {
+            group.members.extend((1..=99).map(filler));
+            assert_eq!(group.members.len(), 100);
+        })
+        .await;
+        let intent = || signed_intent(&text.member_device, group_id, "m1");
+        let body = refused(
+            post(db, &text.member, &text.member_session, group_id, intent()).await,
+            "MlsCallFull",
+            "a new device",
+        );
+        assert_eq!(body["max"], 100, "{}", body);
+
+        // Every other refusal comes first
+        let unseated = signed_intent(&viewer_device, group_id, "v1");
+        refused(
+            post(db, &viewer, &viewer_session, group_id, unseated).await,
+            "NotSeated",
+            "an unseated viewer",
+        );
+        let mut forged = intent();
+        forged.signature = STANDARD_NO_PAD.encode([0u8; 64]);
+        refused(
+            post(db, &text.member, &text.member_session, group_id, forged).await,
+            "FailedValidation",
+            "a forged signature",
+        );
+        assert!(stored_intents(db, group_id).await.is_empty());
+
+        // A member device rejoins
+        let rejoin = signed_intent(owner_device, group_id, "o1");
+        post(db, &text.owner, &text.owner_session, group_id, rejoin)
+            .await
+            .expect("a rejoin into a full group");
+
+        // Room as soon as a device, or a person, waits for removal. Each
+        // case takes a device of its own: an intent may not repeat at once
+        edit_group(db, group_id, |group| {
+            let leaving = filler(7);
+            group.pending_device_removals.push(MlsPendingDeviceRemoval {
+                user_id: leaving.user_id,
+                device_id: leaving.device_id,
+                created_at: Timestamp::now_utc(),
+            });
+        })
+        .await;
+        post(db, &text.member, &text.member_session, group_id, intent())
+            .await
+            .expect("a device is waiting for removal");
+        edit_group(db, group_id, |group| {
+            group.pending_device_removals.clear();
+            group.pending_removals.push(MlsPendingRemoval {
+                user_id: filler(8).user_id,
+                created_at: Timestamp::now_utc(),
+            });
+        })
+        .await;
+        let (session, device) =
+            new_bound_device(harness, &text.member_account, &text.member, 0x22).await;
+        let second = signed_intent(&device, group_id, "m2");
+        post(db, &text.member, &session, group_id, second)
+            .await
+            .expect("a person is waiting for removal");
+
+        // One below the limit
+        edit_group(db, group_id, |group| {
+            group.pending_removals.clear();
+            group.members.pop();
+            assert_eq!(group.members.len(), 99);
+        })
+        .await;
+        let (session, device) =
+            new_bound_device(harness, &text.member_account, &text.member, 0x23).await;
+        let third = signed_intent(&device, group_id, "m3");
+        post(db, &text.member, &session, group_id, third)
+            .await
+            .expect("the hundredth device");
+
+        // Full again, with the signer lost: its owner's new device asks
+        edit_group(db, group_id, |group| {
+            group.members.push(filler(99));
+            group.signer_lost = Some(MlsSignerLost {
+                user_id: text.owner.id.clone(),
+                device_id: owner_device.device_id.clone(),
+                cause: MlsSignerLostCause::DeviceRevoked,
+                at: Timestamp::now_utc(),
+            });
+        })
+        .await;
+        let (session, device) =
+            new_bound_device(harness, &text.owner_account, &text.owner, 0x24).await;
+        let replacement = signed_intent(&device, group_id, "o2");
+        post(db, &text.owner, &session, group_id, replacement)
+            .await
+            .expect("the replacement of a lost signer");
     }
 }

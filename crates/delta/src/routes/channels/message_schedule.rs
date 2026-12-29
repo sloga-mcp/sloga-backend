@@ -171,6 +171,10 @@ pub async fn message_schedule(
     let permissions = calculate_channel_permissions(&mut query).await;
     permissions.throw_if_lacking_channel_permission(ChannelPermission::SendMessage)?;
 
+    // A voice channel without a text chat takes no message, now or later.
+    // Nothing is stored and no file is claimed.
+    permission_channel.refuse_no_text()?;
+
     crate::util::threads::ensure_thread_writable(&channel, &permissions)?;
 
     if let Some(masq) = &payload.masquerade {
