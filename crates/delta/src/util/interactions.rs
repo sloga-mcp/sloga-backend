@@ -199,6 +199,7 @@ mod tests {
             announcement: None,
             protected,
             protected_history: None,
+            no_text: false,
         }
     }
 

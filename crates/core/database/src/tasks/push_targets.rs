@@ -441,6 +441,7 @@ mod tests {
             announcement: None,
             protected: false,
             protected_history: None,
+            no_text: false,
         }
     }
 
@@ -471,6 +472,7 @@ mod tests {
                 name: "push".to_string(),
                 description: None,
                 nsfw: None,
+                protected_mode: None,
             },
             &owner,
             false,

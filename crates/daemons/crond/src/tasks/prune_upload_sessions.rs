@@ -822,6 +822,7 @@ mod tests {
             reserved_until: Some(ahead(Duration::hours(2))),
             created_at: now,
             updated_at: now,
+            pool: None,
         }
     }
 

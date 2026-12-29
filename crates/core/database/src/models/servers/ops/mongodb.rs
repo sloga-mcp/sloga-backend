@@ -62,6 +62,8 @@ impl AbstractServers for MongoDb {
         partial: &PartialServer,
         remove: Vec<FieldsServer>,
     ) -> Result<()> {
+        partial.refuse_protected_mode()?;
+
         query!(
             self,
             update_one_by_id,

@@ -3,8 +3,10 @@ use std::collections::HashSet;
 use iso8601_timestamp::{Duration, Timestamp};
 use revolt_database::{
     util::{
-        audit_reason::AuditLogReason, name_filter::contains_blocked_slur,
-        permissions::DatabasePermissionQuery, protected_access::reconcile_member_in_server,
+        audit_reason::AuditLogReason,
+        name_filter::contains_blocked_slur,
+        permissions::DatabasePermissionQuery,
+        protected_access::{reconcile_member_in_server, staff_shortcut},
         reference::Reference,
     },
     voice::{
@@ -606,8 +608,9 @@ pub async fn edit(
     //
     // The owner and platform staff get GrantAllSafe before membership is read,
     // so they hold no member rank here; they rank above everyone. Anyone else
-    // without a membership (an outsider) ranks below everyone.
-    let our_ranking = if user.privileged || server.owner == user.id {
+    // without a membership (an outsider) ranks below everyone. In a Protected
+    // server staff have no such grant (`staff_shortcut`) and rank as anyone.
+    let our_ranking = if staff_shortcut(&user, &server) || server.owner == user.id {
         i64::MIN
     } else {
         query.get_member_rank().unwrap_or(i64::MAX)
@@ -627,7 +630,7 @@ pub async fn edit(
     // Platform staff rank `i64::MIN` (see `our_ranking` above), which ties with
     // the owner's, so they are exempt here to keep the reach they already had.
     if member.id.user != user.id
-        && !user.privileged
+        && !staff_shortcut(&user, &server)
         && member.get_ranking(query.server_ref().as_ref().unwrap()) <= our_ranking
     {
         return Err(create_error!(NotElevated));
@@ -4389,7 +4392,7 @@ mod test {
     }
 
     /// The owner now ranks `i64::MIN`, and platform staff resolve no member
-    /// rank (also `i64::MIN`), so without the `!user.privileged` exemption on
+    /// rank (also `i64::MIN`), so without the `staff_shortcut` exemption on
     /// the rank check staff would be refused `NotElevated` against every
     /// server owner. The exemption keeps the reach staff already had.
     async fn platform_staff_can_act_on_an_owner_with_no_roles_case() {
@@ -4817,12 +4820,14 @@ mod test {
     /// The acting user's rank fails closed: the owner and platform staff (who
     /// get `GrantAllSafe` before membership is read, so hold no member rank in
     /// the query) rank above everyone, and anyone else without a membership
-    /// ranks below everyone. Mutation: the old `unwrap_or(i64::MIN)` fallback
-    /// restored, which gave an outsider the owner's rank.
+    /// ranks below everyone. Staff rank that way only where they have the
+    /// staff shortcut, so not in a Protected server. Mutation: the old
+    /// `unwrap_or(i64::MIN)` fallback restored, which gave an outsider the
+    /// owner's rank.
     #[test]
     fn the_rank_fallback_fails_closed() {
         const RANK: &str = "let our_ranking = \
-             if user.privileged || server.owner == user.id \u{7b} \
+             if staff_shortcut(&user, &server) || server.owner == user.id \u{7b} \
              i64::MIN \
              \u{7d} else \u{7b} \
              query.get_member_rank().unwrap_or(i64::MAX) \
@@ -4839,6 +4844,185 @@ mod test {
             "no member-rank fallback may grant the owner's rank: {}",
             body
         );
+    }
+
+    /// In a Protected server a staff account has the rank and the
+    /// permissions its roles give it: it cannot act on a member above it, nor
+    /// on the owner, and with no membership it can do nothing at all. In an
+    /// ordinary server the same account is above everyone. Controls:
+    /// `user.privileged` in place of `staff_shortcut` where the rank is
+    /// resolved, and in the rank check.
+    #[test]
+    fn staff_rank_by_their_roles_in_a_protected_server() {
+        crate::util::test::rt().block_on(staff_rank_by_their_roles_in_a_protected_server_case())
+    }
+
+    async fn staff_rank_by_their_roles_in_a_protected_server_case() {
+        use crate::routes::servers::server_edit::protected_server_fixture::new_protected_server;
+
+        let harness = TestHarness::new().await;
+        let (_o, _session_o, owner) = harness.new_user().await;
+        let (_s, session_s, mut staff) = harness.new_user().await;
+        let (_a, _session_a, above) = harness.new_user().await;
+        let (_b, _session_b, below) = harness.new_user().await;
+        staff
+            .update(
+                &harness.db,
+                revolt_database::PartialUser {
+                    privileged: Some(true),
+                    ..Default::default()
+                },
+                vec![],
+            )
+            .await
+            .expect("privileged staff");
+
+        let (protected, _) = new_protected_server(&harness, &owner).await;
+        let (ordinary, _) = harness.new_server(&owner).await;
+        if harness
+            .db
+            .fetch_member(&ordinary.id, &owner.id)
+            .await
+            .is_err()
+        {
+            harness.join_server(&ordinary, &owner).await;
+        }
+
+        for server in [&protected, &ordinary] {
+            let shortcut = !server.protected_mode;
+            for user in [&above, &below] {
+                harness.join_server(server, user).await;
+            }
+            let rename = |target: &User| {
+                let target = target.id.clone();
+                let (harness, token, server_id) = (&harness, &session_s.token, &server.id);
+                async move {
+                    let response = edit_member(
+                        harness,
+                        token,
+                        server_id,
+                        &target,
+                        serde_json::json!({ "nickname": "renamed" }),
+                    )
+                    .await;
+                    let status = response.status();
+                    (status, response.into_string().await.unwrap_or_default())
+                }
+            };
+
+            // Not a member
+            let (status, body) = rename(&below).await;
+            if shortcut {
+                assert_eq!(status, Status::Ok, "{body}");
+            } else {
+                assert_eq!(status, Status::Forbidden, "{body}");
+                assert!(body.contains("MissingPermission"), "{body}");
+            }
+
+            // A member with a role that may rename, under `above`'s role
+            harness.join_server(server, &staff).await;
+            let top = ranked_role(&harness, server, 1, 0).await;
+            let middle = ranked_role(
+                &harness,
+                server,
+                2,
+                ChannelPermission::ManageNicknames as u64,
+            )
+            .await;
+            give_role(&harness, server, &above, &top).await;
+            give_role(&harness, server, &staff, &middle).await;
+
+            let (status, body) = rename(&below).await;
+            assert_eq!(status, Status::Ok, "{body}");
+            for target in [&above, &owner] {
+                let (status, body) = rename(target).await;
+                if shortcut {
+                    assert_eq!(status, Status::Ok, "{body}");
+                } else {
+                    assert_eq!(status, Status::Forbidden, "{body}");
+                    assert!(body.contains("NotElevated"), "{body}");
+                }
+            }
+        }
+    }
+
+    /// Nobody who may not be in the calls of a Protected server can be moved
+    /// into one, whoever moves them: a staff account that is a member is
+    /// refused before anything is written and stays in the call it is in,
+    /// while an ordinary member gets as far as the media server. Control: the
+    /// `refuse_call_outsider` question dropped from `admit_voice_move`.
+    #[test]
+    fn staff_are_not_moved_into_a_protected_servers_call() {
+        crate::util::test::rt().block_on(staff_are_not_moved_into_a_protected_servers_call_case())
+    }
+
+    async fn staff_are_not_moved_into_a_protected_servers_call_case() {
+        use crate::routes::servers::server_edit::protected_server_fixture::{
+            new_calls_channel, new_protected_server,
+        };
+
+        let harness = TestHarness::new().await;
+        let (_o, session_o, owner) = harness.new_user().await;
+        let (_s, _session_s, mut staff) = harness.new_user().await;
+        let (_m, _session_m, member) = harness.new_user().await;
+        staff
+            .update(
+                &harness.db,
+                revolt_database::PartialUser {
+                    privileged: Some(true),
+                    ..Default::default()
+                },
+                vec![],
+            )
+            .await
+            .expect("privileged staff");
+
+        let (server, source) = new_protected_server(&harness, &owner).await;
+        let dest = new_calls_channel(&harness, &server).await;
+        let source_uvc = UserVoiceChannel::from_channel(&source);
+        set_channel_node(source.id(), ABSENT_NODE)
+            .await
+            .expect("node");
+
+        for (target, refused) in [(&staff, true), (&member, false)] {
+            harness.join_server(&server, target).await;
+            create_voice_state(&source_uvc, &target.id, Timestamp::now_utc())
+                .await
+                .expect("voice state");
+
+            let response = move_member(
+                &harness,
+                &session_o.token,
+                &server.id,
+                &target.id,
+                dest.id(),
+            )
+            .await;
+            if refused {
+                let (status, error) = error_of(response).await;
+                assert_eq!(status, Status::BadRequest, "{error:?}");
+                assert!(
+                    matches!(error, revolt_result::ErrorType::InvalidOperation),
+                    "{error:?}"
+                );
+            } else {
+                assert_reached_livekit(response).await;
+            }
+            assert!(
+                get_voice_state(&source_uvc, &target.id)
+                    .await
+                    .expect("voice state read")
+                    .is_some(),
+                "the target stays in the call they were in"
+            );
+        }
+
+        delete_channel_voice_state(&source_uvc, &[staff.id.clone(), member.id.clone()])
+            .await
+            .expect("cleanup source");
+        delete_channel_voice_state(&UserVoiceChannel::from_channel(&dest), &[])
+            .await
+            .expect("cleanup dest");
     }
 
     #[test]

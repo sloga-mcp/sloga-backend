@@ -5,7 +5,7 @@ use revolt_result::Result;
 
 use super::{day_alert_counter_id, day_counter_expires_at, day_counter_id, malformed_day_counter};
 use crate::{
-    AbstractE2EE, E2EEBackup, E2EEBlob, E2EEEnvelope, E2EEIdentity, E2EEOneTimeKey,
+    AbstractE2EE, E2EEBackup, E2EEBlob, E2EEEnvelope, E2EEIdentity, E2EEMailbox, E2EEOneTimeKey,
     E2EERemovedDevice, E2eeDayCounter, E2eeDayScope, E2eeServedCharge, ReferenceDb,
 };
 
@@ -226,6 +226,41 @@ impl AbstractE2EE for ReferenceDb {
             .filter(|envelope| {
                 envelope.recipient_user_id == recipient_user_id
                     && envelope.recipient_device_id == recipient_device_id
+            })
+            .map(|envelope| envelope.ciphertext.len() as u64)
+            .sum())
+    }
+
+    async fn count_e2ee_envelopes_in(
+        &self,
+        recipient_user_id: &str,
+        recipient_device_id: &str,
+        mailbox: E2EEMailbox,
+    ) -> Result<u64> {
+        let queue = self.e2ee_queue.lock().await;
+        Ok(queue
+            .values()
+            .filter(|envelope| {
+                envelope.recipient_user_id == recipient_user_id
+                    && envelope.recipient_device_id == recipient_device_id
+                    && envelope.mailbox() == mailbox
+            })
+            .count() as u64)
+    }
+
+    async fn sum_e2ee_envelope_bytes_in(
+        &self,
+        recipient_user_id: &str,
+        recipient_device_id: &str,
+        mailbox: E2EEMailbox,
+    ) -> Result<u64> {
+        let queue = self.e2ee_queue.lock().await;
+        Ok(queue
+            .values()
+            .filter(|envelope| {
+                envelope.recipient_user_id == recipient_user_id
+                    && envelope.recipient_device_id == recipient_device_id
+                    && envelope.mailbox() == mailbox
             })
             .map(|envelope| envelope.ciphertext.len() as u64)
             .sum())

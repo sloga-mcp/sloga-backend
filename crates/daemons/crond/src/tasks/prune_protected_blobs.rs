@@ -1726,6 +1726,7 @@ mod tests {
             reserved_until: None,
             created_at: minutes_ago(age),
             updated_at: minutes_ago(age),
+            pool: None,
         }
     }
 
@@ -1880,6 +1881,7 @@ mod tests {
             state,
             granted_by: USER.to_string(),
             created_at: minutes_ago(OLD),
+            server_scope: false,
         };
         match db {
             Database::Reference(reference) => {

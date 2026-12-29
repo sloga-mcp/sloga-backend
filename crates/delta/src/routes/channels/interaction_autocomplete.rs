@@ -53,6 +53,10 @@ pub async fn interaction_autocomplete(
     let permissions = calculate_channel_permissions(&mut query).await;
     permissions.throw_if_lacking_channel_permission(ChannelPermission::SendMessage)?;
 
+    // Nor is a bot asked for suggestions in a voice channel without a text
+    // chat.
+    permission_channel.refuse_no_text()?;
+
     // A protected channel never wakes a bot: refused before the interaction
     // row and the event below. Not before the permission check, so a caller
     // who cannot send here learns nothing about the channel's protection.

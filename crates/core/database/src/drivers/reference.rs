@@ -29,6 +29,10 @@ use crate::{
 };
 use crate::{StaffAuditEntry, TakedownRequest, UploadHashBlock};
 use crate::E2EEDmMark;
+use crate::{
+    ChannelReservation, ProtectedServerEgress, ProtectedServerStorage, ServerProtection,
+    ServerSeatRequest, ServerSlot,
+};
 use crate::{TvCertificate, TvDevice, TvPairing, TvRequest, TvServer, TvShare, TvShareKey};
 
 database_derived!(
@@ -81,6 +85,12 @@ database_derived!(
         /// Keyed by server id; its own lock, never held with another
         /// (design 2.9)
         pub server_legal_holds: Arc<Mutex<HashMap<String, ServerLegalHold>>>,
+        pub server_protections: Arc<Mutex<HashMap<String, ServerProtection>>>,
+        pub server_slots: Arc<Mutex<HashMap<String, ServerSlot>>>,
+        pub channel_reservations: Arc<Mutex<HashMap<String, ChannelReservation>>>,
+        pub server_seat_requests: Arc<Mutex<HashMap<String, ServerSeatRequest>>>,
+        pub protected_server_storage: Arc<Mutex<HashMap<String, ProtectedServerStorage>>>,
+        pub protected_server_egress: Arc<Mutex<HashMap<String, ProtectedServerEgress>>>,
         /// Keyed by channel id; its own lock, never held with another (the
         /// `history_wipes` job's lease, design 7.5 "S4")
         pub history_wipe_leases: Arc<Mutex<HashMap<String, HistoryWipeLease>>>,

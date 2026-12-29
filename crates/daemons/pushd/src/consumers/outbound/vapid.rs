@@ -525,6 +525,8 @@ impl Consumer for VapidOutboundConsumer {
             PayloadKind::BadgeUpdate(_) => {
                 bail!("Vapid cannot handle badge updates and they should not be sent here.");
             }
+            // Not sent on any transport
+            PayloadKind::ProtectedSeatRequest(_) => return Ok(()),
         };
 
         let this = self;

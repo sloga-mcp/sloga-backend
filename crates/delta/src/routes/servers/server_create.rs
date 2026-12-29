@@ -46,6 +46,12 @@ pub async fn create_server(
         })
     })?;
 
+    // A Protected server cannot be created yet. Refused before anything is
+    // written, never answered with an ordinary server instead.
+    if data.protected_mode == Some(true) {
+        return Err(create_error!(InvalidOperation));
+    }
+
     user.can_acquire_server(db).await?;
 
     let (server, channels) = Server::create(db, data, &user, true).await?;

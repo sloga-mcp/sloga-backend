@@ -1124,6 +1124,11 @@ pub enum EventV1 {
         #[serde(skip_serializing_if = "Option::is_none", default)]
         server_id: Option<String>,
     },
+
+    /// Something about a Protected server changed: fetch its state again.
+    /// Published ONLY on the server's own topic, never on `global`, and it
+    /// never says what changed. Nothing sends it yet.
+    ServerProtectionChanged { server_id: String },
 }
 
 /// Redis topic that reaches exactly one session's bonfire connection
@@ -1688,11 +1693,11 @@ mod call_tests {
     /// where it was added.
     ///
     /// Appending a newer event after this one is fine: move this pin to it.
-    /// (Moved from ChannelStatus to TvUpdate when that was appended;
-    /// VoiceCallDeclined and ChannelStatus must stay directly before it, in
-    /// that order.)
+    /// (Moved from TvUpdate to ServerProtectionChanged when that was appended;
+    /// VoiceCallDeclined, ChannelStatus and TvUpdate must stay directly
+    /// before it, in that order.)
     #[test]
-    fn tv_update_is_the_last_event_variant() {
+    fn server_protection_changed_is_the_last_event_variant() {
         let variants = event_variants_in_source_order();
 
         // The scan has to be reading the real enum, or "last" proves nothing.
@@ -1725,18 +1730,26 @@ mod call_tests {
             1,
             "{variants:?}"
         );
+        assert_eq!(
+            variants
+                .iter()
+                .filter(|name| **name == "ServerProtectionChanged")
+                .count(),
+            1,
+            "{variants:?}"
+        );
 
         assert_eq!(
             variants.last(),
-            Some(&"TvUpdate"),
-            "an EventV1 variant is declared after TvUpdate, or it was moved up: \
-             {variants:?}"
+            Some(&"ServerProtectionChanged"),
+            "an EventV1 variant is declared after ServerProtectionChanged, or it was \
+             moved up: {variants:?}"
         );
         assert_eq!(
-            &variants[variants.len() - 3..variants.len() - 1],
-            ["VoiceCallDeclined", "ChannelStatus"],
-            "VoiceCallDeclined and ChannelStatus moved from their place before TvUpdate: \
-             {variants:?}"
+            &variants[variants.len() - 4..variants.len() - 1],
+            ["VoiceCallDeclined", "ChannelStatus", "TvUpdate"],
+            "VoiceCallDeclined, ChannelStatus and TvUpdate moved from their place before \
+             ServerProtectionChanged: {variants:?}"
         );
     }
 
@@ -1827,6 +1840,24 @@ mod call_tests {
             EventV1::TvUpdate { kind, server_id } => {
                 assert_eq!((kind, server_id), (TvUpdateKind::Devices, None))
             }
+            other => panic!("deserialized to another event: {other:?}"),
+        }
+    }
+
+    /// The `ServerProtectionChanged` wire shape: the server and nothing else
+    #[test]
+    fn server_protection_changed_wire_shape() {
+        let wire = serde_json::json!({ "type": "ServerProtectionChanged", "server_id": "s" });
+        assert_eq!(
+            serde_json::to_value(EventV1::ServerProtectionChanged {
+                server_id: "s".to_string(),
+            })
+            .expect("serializes"),
+            wire
+        );
+
+        match serde_json::from_value::<EventV1>(wire).expect("deserializes") {
+            EventV1::ServerProtectionChanged { server_id } => assert_eq!(server_id, "s"),
             other => panic!("deserialized to another event: {other:?}"),
         }
     }

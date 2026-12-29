@@ -1489,6 +1489,7 @@ impl TestHarness {
                     state: ChannelEntitlementState::Active,
                     granted_by: Ulid::new().to_string(),
                     created_at: now,
+                    server_scope: false,
                 },
                 now,
             )

@@ -171,6 +171,7 @@ mod tests {
             announcement: None,
             protected,
             protected_history: history.map(Box::new),
+            no_text: false,
         }
     }
 

@@ -11,7 +11,7 @@ use rocket::{serde::json::Json, State};
 ///
 /// Read-only; reveals only metadata the server already holds and §5.6
 /// already concedes (group existence + roster size), and only to users who
-/// pass the channel-access check. 404 when no open group exists (a
+/// pass the channel-access check and may be in its calls. 404 when no open group exists (a
 /// `room_finished` webhook closes groups, so absence is live truth).
 #[openapi(tag = "MLS")]
 #[get("/channels/<channel_id>/open_group")]
@@ -24,6 +24,7 @@ pub async fn open_group(
 
     let channel = Reference::from_unchecked(&channel_id).as_channel(db).await?;
     super::require_channel_access(db, &user, &channel).await?;
+    super::require_call_insider(db, &user, &channel).await?;
 
     let group = db
         .fetch_open_mls_group_for_channel(&channel.id(), MlsGroupKind::Call)

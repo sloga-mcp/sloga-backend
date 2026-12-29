@@ -140,6 +140,10 @@ pub async fn interaction_respond(
     let permissions = calculate_channel_permissions(&mut query).await;
     permissions.throw_if_lacking_channel_permission(ChannelPermission::SendMessage)?;
 
+    // A voice channel without a text chat takes no reply. The ephemeral reply
+    // below never reaches `insert_message`, so it is refused here only.
+    permission_channel.refuse_no_text()?;
+
     // A thread archived/locked since invocation rejects the response too.
     crate::util::threads::ensure_thread_writable(&channel, &permissions)?;
 

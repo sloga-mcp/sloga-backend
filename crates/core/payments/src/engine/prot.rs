@@ -2951,6 +2951,7 @@ mod tests {
             version: 1,
             created_at: NOW,
             updated_at: NOW,
+            plan: v0::ProtPlan::Channel,
         }
     }
 

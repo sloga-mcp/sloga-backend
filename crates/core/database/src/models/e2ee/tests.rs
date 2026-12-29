@@ -11,10 +11,10 @@ use ulid::Ulid;
 use crate::{
     events::client::EventV1, Channel, ChannelEntitlement, ChannelEntitlementSource,
     ChannelEntitlementState, Database, E2EEBlob, E2EEBlobRecipient, E2EEEnvelope, E2EEIdentity,
-    E2EEOneTimeKey, E2EESignedKey, Member, MemberCompositeKey, MlsGroup, MlsGroupKind,
-    MlsKeyPackage, MlsMemberDevice, MlsSignerLostCause, SeatListBody, SeatListHistory,
-    SeatListPreHistory, SeatListSubmission, SeatListV2Lines, Server, E2EE_LARGE_BLOB_SIZE,
-    E2EE_PROTOCOL_VERSION,
+    E2EEMailbox, E2EEOneTimeKey, E2EESignedKey, EnvelopeScope, Member, MemberCompositeKey,
+    MlsGroup, MlsGroupKind, MlsKeyPackage, MlsMemberDevice, MlsSignerLostCause, SeatListBody,
+    SeatListHistory, SeatListPreHistory, SeatListSubmission, SeatListV2Lines, Server,
+    E2EE_LARGE_BLOB_SIZE, E2EE_PROTOCOL_VERSION,
 };
 use crate::{
     E2eeDayCounter, E2eeDayScope, E2eeServedCharge, E2EE_ONE_SHOT_SWEEP_MAX, E2EE_SERVED_FACTOR,
@@ -142,6 +142,7 @@ fn make_envelope(recipient_user: &str, recipient_device: &str) -> E2EEEnvelope {
         rejoin_intents: vec![],
         removed_reasons: vec![],
         control: false,
+        scope: None,
     }
 }
 
@@ -683,6 +684,122 @@ async fn control_flag_is_stored_and_drained() {
                 .await
                 .unwrap() as usize,
             drained.len() - 1
+        );
+    });
+}
+
+/// Each mailbox counts its own rows, in envelopes and in bytes: a text row
+/// never counts as ordinary, and a row stored before `scope` existed or with
+/// a scope this build does not know never counts as text.
+///
+/// Controls: a filter that ignores `scope`; `scope` absent instead of "not
+/// text" for the ordinary mailbox (the unknown scope drops out of it).
+#[tokio::test]
+async fn each_mailbox_counts_its_own_rows() {
+    database_test!(|db| async move {
+        let recipient = ("user_m", "devicemmmmmmmmmmmmmmmmmmmmmmmmmm");
+        let with = |scope: Option<EnvelopeScope>, ciphertext: &str| E2EEEnvelope {
+            scope,
+            ciphertext: ciphertext.to_string(),
+            ..make_envelope(recipient.0, recipient.1)
+        };
+        db.insert_e2ee_envelopes(&[
+            with(None, "a"),
+            with(None, "aa"),
+            with(Some(EnvelopeScope::Text), "aaaa"),
+            with(Some(EnvelopeScope::Text), "aaaaaaaa"),
+            // Another device's text row counts for neither
+            E2EEEnvelope {
+                scope: Some(EnvelopeScope::Text),
+                ..make_envelope(recipient.0, "devicennnnnnnnnnnnnnnnnnnnnnnnnn")
+            },
+        ])
+        .await
+        .unwrap();
+
+        let unknown = with(Some(EnvelopeScope::Unknown), "aaaaaaaaaaaaaaaa");
+        match &db {
+            Database::Reference(_) => db
+                .insert_e2ee_envelopes(std::slice::from_ref(&unknown))
+                .await
+                .unwrap(),
+            #[cfg(feature = "mongodb")]
+            Database::MongoDb(mongo) => {
+                // A scope a later build wrote
+                let mut document = bson::to_document(&unknown).unwrap();
+                document.insert("scope", "later");
+                mongo
+                    .col::<bson::Document>("e2ee_queue")
+                    .insert_one(document)
+                    .await
+                    .unwrap();
+
+                // The two rows without a scope hold no such field
+                let bare = mongo
+                    .col::<bson::Document>("e2ee_queue")
+                    .count_documents(bson::doc! {
+                        "recipient_device_id": recipient.1,
+                        "scope": { "$exists": false }
+                    })
+                    .await
+                    .unwrap();
+                assert_eq!(bare, 2);
+            }
+        }
+
+        for (mailbox, count, bytes) in [
+            (E2EEMailbox::Ordinary, 3, 1 + 2 + 16),
+            (E2EEMailbox::Text, 2, 4 + 8),
+        ] {
+            assert_eq!(
+                db.count_e2ee_envelopes_in(recipient.0, recipient.1, mailbox)
+                    .await
+                    .unwrap(),
+                count,
+                "{mailbox:?}"
+            );
+            assert_eq!(
+                db.sum_e2ee_envelope_bytes_in(recipient.0, recipient.1, mailbox)
+                    .await
+                    .unwrap(),
+                bytes,
+                "{mailbox:?}"
+            );
+            // An empty queue
+            assert_eq!(
+                db.sum_e2ee_envelope_bytes_in("user_nobody", recipient.1, mailbox)
+                    .await
+                    .unwrap(),
+                0
+            );
+        }
+
+        // The totals still cover both
+        assert_eq!(
+            db.count_e2ee_envelopes(recipient.0, recipient.1)
+                .await
+                .unwrap(),
+            5
+        );
+        assert_eq!(
+            db.sum_e2ee_envelope_bytes(recipient.0, recipient.1)
+                .await
+                .unwrap(),
+            31
+        );
+
+        // The rows read back into the mailbox they were counted in
+        let drained = db
+            .fetch_e2ee_envelopes(recipient.0, recipient.1, 100)
+            .await
+            .unwrap();
+        assert_eq!(drained.len(), 5);
+        assert_eq!(
+            drained
+                .iter()
+                .filter(|envelope| envelope.mailbox() == E2EEMailbox::Text)
+                .count(),
+            2
         );
     });
 }
@@ -2842,6 +2959,7 @@ async fn protected_channel_with_group(db: &Database, members: Vec<MlsMemberDevic
         announcement: None,
         protected: false,
         protected_history: None,
+        no_text: false,
     })
     .await
     .unwrap();
@@ -2856,6 +2974,7 @@ async fn protected_channel_with_group(db: &Database, members: Vec<MlsMemberDevic
             state: ChannelEntitlementState::Active,
             granted_by: "admin".to_string(),
             created_at: Timestamp::now_utc(),
+            server_scope: false,
         },
         Timestamp::now_utc(),
     )

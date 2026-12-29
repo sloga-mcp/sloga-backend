@@ -286,6 +286,7 @@ mod tests {
                 name: "Purge Server".to_string(),
                 description: None,
                 nsfw: None,
+                protected_mode: None,
             },
             &owner,
             true,

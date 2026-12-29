@@ -171,6 +171,14 @@ auto_derived!(
                 serde(default, skip_serializing_if = "Option::is_none")
             )]
             protected_history: Option<Box<ProtectedHistory>>,
+
+            /// Whether this is a voice channel without a text chat. Set when
+            /// the channel is created; no edit route can change it.
+            #[cfg_attr(
+                feature = "serde",
+                serde(skip_serializing_if = "crate::if_false", default)
+            )]
+            no_text: bool,
         },
         /// Thread belonging to a server text channel
         Thread {
@@ -1626,6 +1634,7 @@ mod protected_history_dto_tests {
                 announcement,
                 protected,
                 protected_history: _,
+                no_text,
             } => Channel::TextChannel {
                 id,
                 server,
@@ -1642,6 +1651,7 @@ mod protected_history_dto_tests {
                 announcement,
                 protected,
                 protected_history: Some(Box::new(history.clone())),
+                no_text,
             },
             _ => unreachable!(),
         };
@@ -1675,6 +1685,27 @@ mod protected_history_dto_tests {
                 .protected_history,
             None
         );
+    }
+
+    /// `no_text` is additive: a channel stored before it decodes with
+    /// `false` and re-encodes byte-identical; set, it is the last key
+    #[test]
+    fn no_text_is_absent_unless_set() {
+        let mut channel: Channel = serde_json::from_str(TEXT_CHANNEL_S2).unwrap();
+        assert_eq!(serde_json::to_string(&channel).unwrap(), TEXT_CHANNEL_S2);
+
+        let Channel::TextChannel { no_text, .. } = &mut channel else {
+            panic!("a text channel");
+        };
+        assert!(!*no_text);
+        *no_text = true;
+
+        let wire = format!(
+            r#"{},"no_text":true}}"#,
+            TEXT_CHANNEL_S2.strip_suffix('}').unwrap()
+        );
+        assert_eq!(serde_json::to_string(&channel).unwrap(), wire);
+        assert_eq!(serde_json::from_str::<Channel>(&wire).unwrap(), channel);
     }
 
     /// Design §7.2 "S4": `wipe_history` is optional and omitted when absent,

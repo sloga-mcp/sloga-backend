@@ -627,6 +627,7 @@ mod tests {
                 name: name.to_string(),
                 description: None,
                 nsfw: None,
+                protected_mode: None,
             },
             &owner,
             true,
@@ -1609,6 +1610,7 @@ mod tests {
                 announcement: None,
                 protected: false,
                 protected_history: None,
+                no_text: false,
             })
             .await
             .expect("channel row");

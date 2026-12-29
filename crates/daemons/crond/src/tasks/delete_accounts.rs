@@ -415,7 +415,7 @@ mod tests {
         prot_hold_account, prot_key_forfeit_hold, prot_key_pledge_return, ProtGoal, ProtPledge,
         ProtPledgeInput, ProtTankRules,
     };
-    use revolt_models::v0::{ProtGoalKind, ProtGoalState, ProtPledgeState};
+    use revolt_models::v0::{ProtGoalKind, ProtGoalState, ProtPlan, ProtPledgeState};
 
     use super::*;
 
@@ -1151,6 +1151,7 @@ mod tests {
                 name: "Owned".to_string(),
                 description: None,
                 nsfw: None,
+                protected_mode: None,
             },
             &owner,
             true,
@@ -1338,6 +1339,7 @@ mod tests {
                 name: format!("{owner}'s"),
                 description: None,
                 nsfw: None,
+                protected_mode: None,
             },
             &user,
             true,
@@ -1372,6 +1374,7 @@ mod tests {
                 version: 0,
                 created_at: now,
                 updated_at: now,
+                plan: ProtPlan::Channel,
             })
             .await
             .unwrap();

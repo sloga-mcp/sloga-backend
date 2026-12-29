@@ -45,6 +45,10 @@ mod e2ee_only_scan_tests;
 mod guest_scan_tests;
 #[cfg(test)]
 mod guest_walk_tests;
+#[cfg(test)]
+mod protected_server_scan_tests;
+#[cfg(test)]
+mod protected_server_tests;
 
 pub fn mount(config: Settings, mut rocket: Rocket<Build>) -> Rocket<Build> {
     let settings = OpenApiSettings::default();

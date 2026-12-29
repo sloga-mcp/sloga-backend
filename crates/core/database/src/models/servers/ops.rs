@@ -20,6 +20,9 @@ pub trait AbstractServers: Sync + Send {
     async fn fetch_owned_servers(&self, user_id: &str) -> Result<Vec<Server>>;
 
     /// Update a server with new information
+    ///
+    /// `InvalidOperation` when the partial carries `protected_mode`: it is
+    /// set when the server is created and never changes.
     async fn update_server(
         &self,
         id: &str,

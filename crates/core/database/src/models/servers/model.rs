@@ -122,6 +122,13 @@ auto_derived_partial!(
         /// Internal: never part of the v0 server object.
         #[serde(skip_serializing_if = "Option::is_none", default)]
         pub owner_is_creator: Option<bool>,
+
+        /// Whether this is a Protected server: every text channel is
+        /// end-to-end encrypted, and every voice channel takes encrypted
+        /// calls only and has no text chat. Set when the server is created
+        /// and never changed afterwards
+        #[serde(skip_serializing_if = "crate::if_false", default)]
+        pub protected_mode: bool,
     },
     "PartialServer"
 );
@@ -201,6 +208,20 @@ auto_derived!(
     }
 );
 
+impl PartialServer {
+    /// Refuse an update that carries `protected_mode`, true or false: a
+    /// server is Protected or not from its creation on, and no update can
+    /// change it. Asked by `Server::update` before anything is changed, and
+    /// again by both drivers' `update_server`.
+    pub(crate) fn refuse_protected_mode(&self) -> Result<()> {
+        if self.protected_mode.is_some() {
+            return Err(create_error!(InvalidOperation));
+        }
+
+        Ok(())
+    }
+}
+
 #[allow(clippy::disallowed_methods)]
 impl Server {
     /// Create a server
@@ -243,6 +264,9 @@ impl Server {
             // Every server is born here (imports included), so the account
             // that creates it is its creator owner
             owner_is_creator: Some(true),
+            // Asking for a Protected server (`data.protected_mode`) has no
+            // effect yet
+            protected_mode: false,
         };
 
         let channels: Vec<Channel> = if create_default_channels {
@@ -275,6 +299,8 @@ impl Server {
         partial: PartialServer,
         remove: Vec<FieldsServer>,
     ) -> Result<()> {
+        partial.refuse_protected_mode()?;
+
         for field in &remove {
             self.remove_field(field);
         }
@@ -296,6 +322,10 @@ impl Server {
 
     /// Delete a server
     pub async fn delete(self, db: &Database) -> Result<()> {
+        // Prot that this version cannot return keeps the server. Asked before
+        // the first cascade, so a refused delete leaves the server whole.
+        crate::prot_check_server_delete(db, &self.id).await?;
+
         // Calendar cascade (slice F): without this, a deleted server's events keep
         // matching crond's cross-server reminder scan until their `series_end`.
         // Runs BEFORE the ServerDelete broadcast so a cascade failure aborts the
@@ -939,6 +969,7 @@ mod tests {
                 name: "Server".to_string(),
                 description: None,
                 nsfw: None,
+                protected_mode: None,
             },
             &owner,
             false,
@@ -1473,6 +1504,7 @@ mod tests {
             announcement: None,
             protected: false,
             protected_history: None,
+            no_text: false,
         }
     }
 
@@ -2312,6 +2344,7 @@ mod tests {
                         name: "Server".to_string(),
                         description: None,
                         nsfw: None,
+                        protected_mode: None,
                     },
                     &guest,
                     create_default_channels,
@@ -2331,6 +2364,146 @@ mod tests {
                     .is_empty(),
                 "a refused create stores no server"
             );
+        });
+    }
+}
+
+#[cfg(test)]
+mod protected_mode_tests {
+    use revolt_models::v0::DataCreateServer;
+    use revolt_result::ErrorType;
+
+    use crate::{FieldsServer, PartialServer, Server, User};
+
+    /// Asking for a Protected server makes an ordinary one, and the answer
+    /// and the stored row both say so. Control: `data.protected_mode` passed
+    /// through
+    #[tokio::test]
+    async fn asking_for_a_protected_server_is_not_honoured_yet() {
+        database_test!(|db| async move {
+            let owner = User::create(&db, "ProtectedAsker".to_string(), None, None)
+                .await
+                .expect("`User`");
+            let (server, _) = Server::create(
+                &db,
+                DataCreateServer {
+                    name: "Server".to_string(),
+                    description: None,
+                    nsfw: None,
+                    protected_mode: Some(true),
+                },
+                &owner,
+                true,
+            )
+            .await
+            .expect("`Server`");
+            assert!(!server.protected_mode);
+            let stored = db.fetch_server(&server.id).await.expect("`Server`");
+            assert!(!stored.protected_mode);
+        });
+    }
+
+    /// A server stored before the field reads `false` and is written back
+    /// without it
+    #[test]
+    fn protected_mode_serde_is_additive() {
+        let mut server: Server = serde_json::from_value(serde_json::json!({
+            "_id": "S",
+            "owner": "U",
+            "name": "server",
+            "channels": [],
+            "default_permissions": 0,
+        }))
+        .expect("an old row");
+        assert!(!server.protected_mode);
+        let value = serde_json::to_value(&server).expect("encode");
+        assert!(value.get("protected_mode").is_none());
+
+        server.protected_mode = true;
+        let value = serde_json::to_value(&server).expect("encode");
+        assert_eq!(value["protected_mode"], true);
+        assert_eq!(
+            serde_json::from_value::<Server>(value).expect("decode"),
+            server
+        );
+    }
+
+    /// No update carries `protected_mode`, true or false, on a server of
+    /// either kind: `Server::update` refuses before its copy changes, the
+    /// driver's `update_server` refuses by itself, and nothing in the same
+    /// update is stored.
+    ///
+    /// Controls: the check dropped from `Server::update` (the driver still
+    /// refuses, but the copy has changed); dropped from the driver's
+    /// `update_server` (each driver)
+    #[tokio::test]
+    async fn no_update_carries_the_protected_mode() {
+        database_test!(|db| async move {
+            for (id, stored_mode) in [("PROTECTED", true), ("ORDINARY", false)] {
+                let server: Server = serde_json::from_value(serde_json::json!({
+                    "_id": id,
+                    "owner": "U",
+                    "name": "server",
+                    "description": "kept",
+                    "channels": [],
+                    "default_permissions": 0,
+                    "protected_mode": stored_mode,
+                }))
+                .expect("server");
+                db.insert_server(&server).await.expect("`Server`");
+
+                for mode in [true, false] {
+                    let row = format!("{id}, protected_mode: {mode}");
+                    let partial = PartialServer {
+                        name: Some("renamed".to_string()),
+                        protected_mode: Some(mode),
+                        ..Default::default()
+                    };
+                    let remove = vec![FieldsServer::Description];
+
+                    let mut copy = server.clone();
+                    let error = copy
+                        .update(&db, partial.clone(), remove.clone())
+                        .await
+                        .expect_err(&row);
+                    assert!(
+                        matches!(error.error_type, ErrorType::InvalidOperation),
+                        "{row}: {error:?}"
+                    );
+                    assert_eq!(copy, server, "{row} changed the copy");
+
+                    let error = db
+                        .update_server(id, &partial, remove)
+                        .await
+                        .expect_err(&row);
+                    assert!(
+                        matches!(error.error_type, ErrorType::InvalidOperation),
+                        "{row}: {error:?}"
+                    );
+                    assert_eq!(
+                        db.fetch_server(id).await.expect("fetch"),
+                        server,
+                        "{row} was stored"
+                    );
+                }
+
+                // Any other update goes through and leaves the kind alone
+                let mut copy = server.clone();
+                copy.update(
+                    &db,
+                    PartialServer {
+                        name: Some("renamed".to_string()),
+                        ..Default::default()
+                    },
+                    vec![FieldsServer::Description],
+                )
+                .await
+                .expect("an ordinary update");
+                let stored = db.fetch_server(id).await.expect("fetch");
+                assert_eq!(stored.name, "renamed");
+                assert_eq!(stored.description, None);
+                assert_eq!(stored.protected_mode, stored_mode);
+            }
         });
     }
 }
@@ -2371,6 +2544,7 @@ mod protected_delete_tests {
             state: ChannelEntitlementState::Active,
             granted_by: "admin".to_string(),
             created_at: now(),
+            server_scope: false,
         }
     }
 
@@ -2388,6 +2562,7 @@ mod protected_delete_tests {
                 name: "Server".to_string(),
                 description: None,
                 nsfw: None,
+                protected_mode: None,
             },
             &owner,
             false,

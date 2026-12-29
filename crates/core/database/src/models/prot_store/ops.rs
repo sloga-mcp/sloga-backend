@@ -371,6 +371,7 @@ mod tests {
             version: 3,
             created_at: NOW - 2 * DAY,
             updated_at: NOW - DAY,
+            plan: v0::ProtPlan::Channel,
         }
     }
 

@@ -1,13 +1,23 @@
+use std::convert::Infallible;
+
 use iso8601_timestamp::Timestamp;
 use revolt_database::{
     seat_list_channel_server,
     util::{audit_reason::AuditLogReason, reference::Reference},
-    Database, Session, User,
+    Database, SeatList, SeatListSubmission, Session, User,
 };
 use revolt_models::v0;
 use revolt_result::{create_error, Error, ErrorType, Result};
 
-use rocket::{serde::json::Json, State};
+use revolt_rocket_okapi::{
+    r#gen::OpenApiGenerator,
+    request::{OpenApiFromRequest, RequestHeaderInput},
+};
+use rocket::{
+    request::{FromRequest, Outcome},
+    serde::json::Json,
+    Request, State,
+};
 
 use super::{
     protected_seat_validation::{after_seat_list_write, validate_seat_list_put},
@@ -16,6 +26,35 @@ use super::{
 use crate::routes::mls::{
     require_channel_access, require_protected_available, require_protected_growth,
 };
+
+/// Header an app that knows Protected servers sends with a seat list
+pub const PROTECTED_SERVER_HEADER: &str = "X-Protected-Server";
+
+/// Whether the request says its app knows Protected servers
+/// (`X-Protected-Server: 1`). Never fails: any other value counts as absent.
+pub struct ProtectedServerAware(bool);
+
+#[rocket::async_trait]
+impl<'r> FromRequest<'r> for ProtectedServerAware {
+    type Error = Infallible;
+
+    async fn from_request(request: &'r Request<'_>) -> Outcome<Self, Self::Error> {
+        Outcome::Success(ProtectedServerAware(
+            request.headers().get_one(PROTECTED_SERVER_HEADER) == Some("1"),
+        ))
+    }
+}
+
+impl OpenApiFromRequest<'_> for ProtectedServerAware {
+    /// Documents nothing: the route's own text names the header
+    fn from_request_input(
+        _gen: &mut OpenApiGenerator,
+        _name: String,
+        _required: bool,
+    ) -> revolt_rocket_okapi::Result<RequestHeaderInput> {
+        Ok(RequestHeaderInput::None)
+    }
+}
 
 /// # Publish Seat List
 ///
@@ -27,6 +66,9 @@ use crate::routes::mls::{
 /// stored one, a device its authority lists, or the device its last owner
 /// handover names; another device of the owner may publish only while the
 /// signing device is gone. Anything else is `NotOwner`.
+///
+/// In a Protected server a list adds nobody, and one that changes the owner's
+/// devices needs the header `X-Protected-Server: 1`.
 #[openapi(tag = "E2EE")]
 #[put("/<target>/seats", data = "<data>")]
 pub async fn put_seats(
@@ -34,6 +76,7 @@ pub async fn put_seats(
     user: User,
     session: Session,
     reason: AuditLogReason,
+    aware: ProtectedServerAware,
     target: Reference<'_>,
     data: Json<v0::DataSeatList>,
 ) -> Result<Json<v0::ResponseChannelSeats>> {
@@ -70,6 +113,9 @@ pub async fn put_seats(
     // refused at step 5 with `InvalidOperation` (`barred_privileged`, S1
     // amendment 2026-11 "staff owner")
     let validated = validate_seat_list_put(db, &channel, &server, &user, &session, &data).await?;
+    if !aware.0 {
+        refuse_unaware_device_change(db, channel.id(), &validated.submission).await?;
+    }
 
     // Decisions 4 and 5 (W2): with the growth flag off the driver still
     // answers a byte-identical re-PUT and applies a list that claims nobody
@@ -99,6 +145,46 @@ pub async fn put_seats(
     channel_seats_response(db, &channel, &user).await.map(Json)
 }
 
+/// `InvalidOperation` for a list without `X-Protected-Server: 1` that changes
+/// the owner's devices in a channel of a Protected server, or hands its
+/// signing over to another device: an app that does not know such servers
+/// would do it in this channel alone. A list that carries what is stored as
+/// it is, a retry of the stored list included, always passes. Both reads can only be overtaken by a newer list,
+/// over which the driver refuses this one as stale.
+async fn refuse_unaware_device_change(
+    db: &Database,
+    channel_id: &str,
+    submission: &SeatListSubmission,
+) -> Result<()> {
+    if submission.authority.is_none() && submission.handover.is_none() {
+        return Ok(());
+    }
+    let server_scope = db
+        .fetch_channel_entitlement(channel_id)
+        .await?
+        .is_some_and(|entitlement| entitlement.server_scope);
+    if !server_scope {
+        return Ok(());
+    }
+    if changes_owner_devices(submission, db.fetch_seat_list(channel_id).await?.as_ref()) {
+        return Err(create_error!(InvalidOperation));
+    }
+    Ok(())
+}
+
+/// Whether `submission` names owner devices, or carries a handover, that the
+/// stored list does not have
+fn changes_owner_devices(submission: &SeatListSubmission, stored: Option<&SeatList>) -> bool {
+    let devices = submission.authority.as_ref().is_some_and(|submitted| {
+        stored.and_then(|list| list.authority.as_ref()) != Some(submitted)
+    });
+    let handover = submission
+        .handover
+        .as_ref()
+        .is_some_and(|submitted| !stored.is_some_and(|list| list.handovers.contains(submitted)));
+    devices || handover
+}
+
 /// The one answer for a missing channel and a channel the caller cannot
 /// view: one source site, so the body's `location` never tells them apart
 fn missing_channel() -> Error {
@@ -110,11 +196,13 @@ mod test {
     //! Run under nextest (one process per test): the flag cases overwrite
     //! the config, which panics on a second call in one process.
 
+    use iso8601_timestamp::Timestamp;
     use revolt_database::{
         events::client::EventV1, AuditLogAction, AuditLogEntry, AuditValue, BotInformation,
-        Channel, HistoryWipe, MemberCompositeKey, PartialChannel, PartialMember, PartialUser,
-        ProtectedHistory, RemovalIntention, SeatList, SeatListPreHistory, SeatReleaseCause, Server,
-        Session, User, PROTECTED_SCOPE_SEATS,
+        Channel, Database, HistoryWipe, MemberCompositeKey, PartialChannel, PartialMember,
+        PartialUser, ProtectedHistory, RemovalIntention, SeatList, SeatListPreHistory,
+        SeatListSubmission, SeatReleaseCause, Server, Session, SignedHandover, User,
+        PROTECTED_SCOPE_SEATS,
     };
     use revolt_models::v0;
     use revolt_permissions::{ChannelPermission, OverrideField};
@@ -122,6 +210,7 @@ mod test {
     use serde_json::Value;
     use ulid::Ulid;
 
+    use super::changes_owner_devices;
     use crate::routes::channels::protected_seat_validation::v2_fixtures::{
         authority, boundary_before_issue, store_history_genesis_raw, V2List, SALT,
     };
@@ -2584,5 +2673,232 @@ mod test {
         assert_eq!(stored.version, 2);
         assert_eq!(stored.signer_device_id, unlisted.device_id);
         assert_eq!(stored.handover_floor, 0, "the stored chain is empty");
+    }
+
+    // -----------------------------------------------------------------------
+    // Channels of a Protected server
+    // -----------------------------------------------------------------------
+
+    /// Make the channel's entitlement follow its server; no driver method
+    /// of this release writes such a row
+    async fn follow_server(world: &V2World) {
+        let channel_id = world.channel.id();
+        match &world.harness.db {
+            Database::Reference(reference) => {
+                reference
+                    .channel_entitlements
+                    .lock()
+                    .await
+                    .values_mut()
+                    .find(|entitlement| entitlement.channel_id == channel_id)
+                    .expect("the entitlement")
+                    .server_scope = true;
+            }
+            Database::MongoDb(mongo) => {
+                use revolt_database::mongodb::bson::{doc, Document};
+
+                let written = mongo
+                    .col::<Document>("channel_entitlements")
+                    .update_one(
+                        doc! { "channel_id": channel_id },
+                        doc! { "$set": { "server_scope": true } },
+                    )
+                    .await
+                    .expect("raw write");
+                assert_eq!(written.matched_count, 1);
+            }
+        }
+    }
+
+    /// The owner device's list of `seats` at `version`, carrying `authority`
+    fn owner_list(
+        world: &V2World,
+        version: i64,
+        seats: &[&str],
+        authority: &v0::SignedAuthority,
+    ) -> v0::DataSeatList {
+        V2List {
+            channel_id: world.channel.id(),
+            version,
+            signer_user_id: &world.owner.id,
+            signer_device_id: &world.owner_device.device_id,
+            key: &world.owner_device.signing_key,
+            seats,
+            salt: SALT,
+            authority,
+        }
+        .signed()
+    }
+
+    /// The next authority of the channel: only the owner device is left
+    fn one_device(world: &V2World) -> v0::SignedAuthority {
+        authority(
+            world.channel.id(),
+            &world.owner.id,
+            &world.owner_device.device_id,
+            &[(
+                world.owner_device.device_id.as_str(),
+                &world.owner_device.signing_key,
+            )],
+            Some(&world.first),
+            &world.owner_device.signing_key,
+        )
+    }
+
+    /// [`put`] with a removal reason and `X-Protected-Server` as given
+    async fn put_aware(
+        world: &V2World,
+        data: &v0::DataSeatList,
+        header: Option<&str>,
+    ) -> (Status, String) {
+        let mut request = world
+            .harness
+            .client
+            .put(format!("/channels/{}/seats", world.channel.id()))
+            .header(ContentType::JSON)
+            .header(Header::new(
+                "x-session-token",
+                world.owner_session.token.clone(),
+            ))
+            .header(Header::new("X-Audit-Log-Reason", "left the team"))
+            .body(serde_json::to_string(data).expect("JSON"));
+        if let Some(header) = header {
+            request = request.header(Header::new("X-Protected-Server", header.to_string()));
+        }
+        let response = request.dispatch().await;
+        let status = response.status();
+        (status, response.into_string().await.unwrap_or_default())
+    }
+
+    #[track_caller]
+    fn assert_put_invalid_operation(answer: &(Status, String), case: &str) {
+        assert_eq!(answer.0, Status::BadRequest, "{}: {}", case, answer.1);
+        let body: Value = serde_json::from_str(&answer.1).expect("a JSON error");
+        assert_eq!(body["type"], "InvalidOperation", "{}: {}", case, answer.1);
+    }
+
+    /// In a Protected server a list that changes the owner's devices needs
+    /// `X-Protected-Server: 1`, and no other value does. Without it a list
+    /// with the stored devices, the retry of a list that landed and a
+    /// removal still land; with it a list still seats nobody. Control: drop
+    /// `refuse_unaware_device_change` from the route.
+    #[test]
+    fn a_protected_server_device_change_needs_the_header() {
+        crate::util::test::rt().block_on(Box::pin(async {
+            formats_v2_on().await;
+            a_protected_server_device_change_needs_the_header_case().await
+        }))
+    }
+
+    async fn a_protected_server_device_change_needs_the_header_case() {
+        let world = Box::pin(v2_world()).await;
+        follow_server(&world).await;
+        let both = [world.owner.id.as_str(), world.member.id.as_str()];
+        let changed = one_device(&world);
+        let before = world.stored().await;
+
+        for header in [None, Some("0"), Some("true"), Some("")] {
+            assert_put_invalid_operation(
+                &put_aware(&world, &owner_list(&world, 2, &both, &changed), header).await,
+                "changed devices",
+            );
+        }
+        assert_put_invalid_operation(
+            &put_aware(
+                &world,
+                &world.growth(&world.owner_device, &world.first),
+                Some("1"),
+            )
+            .await,
+            "a list that adds the newcomer",
+        );
+        assert_eq!(world.stored().await, before);
+
+        assert_put_ok(
+            &put_aware(&world, &owner_list(&world, 2, &both, &world.first), None).await,
+            "the stored devices",
+        );
+        let landed = owner_list(&world, 3, &both, &changed);
+        assert_put_ok(
+            &put_aware(&world, &landed, Some("1")).await,
+            "changed devices with the header",
+        );
+        assert_put_ok(
+            &put_aware(&world, &landed, None).await,
+            "the retry of the list that landed",
+        );
+        assert_eq!(world.stored().await.version, 3);
+        assert_put_ok(
+            &put_aware(
+                &world,
+                &owner_list(&world, 4, &[world.owner.id.as_str()], &changed),
+                None,
+            )
+            .await,
+            "a list that only removes the member",
+        );
+        assert_eq!(world.stored().await.version, 4);
+    }
+
+    /// A handover counts as a change of the owner's devices until it is in
+    /// the stored chain. Control: only the authority compared.
+    #[test]
+    fn a_handover_is_a_change_of_the_owners_devices() {
+        let handover = |body: &str| SignedHandover {
+            body: body.to_string(),
+            signature: "signature".to_string(),
+        };
+        let list = |handover: Option<SignedHandover>| SeatListSubmission {
+            body: String::new(),
+            signature: String::new(),
+            signer_device_id: String::new(),
+            handover,
+            authority: None,
+        };
+        let stored = SeatList {
+            id: "channel".to_string(),
+            version: 1,
+            body: String::new(),
+            signer_user_id: String::new(),
+            signer_device_id: String::new(),
+            signature: String::new(),
+            handovers: vec![handover("one")],
+            updated_at: Timestamp::now_utc(),
+            authority: None,
+            handover_floor: 0,
+        };
+
+        assert!(!changes_owner_devices(&list(None), None));
+        assert!(!changes_owner_devices(&list(None), Some(&stored)));
+        assert!(changes_owner_devices(&list(Some(handover("one"))), None));
+        assert!(changes_owner_devices(
+            &list(Some(handover("two"))),
+            Some(&stored)
+        ));
+        assert!(!changes_owner_devices(
+            &list(Some(handover("one"))),
+            Some(&stored)
+        ));
+    }
+
+    /// An ordinary channel takes changed owner devices without the header,
+    /// as before. Control: refuse the change in every channel.
+    #[test]
+    fn an_ordinary_device_change_needs_no_header() {
+        crate::util::test::rt().block_on(Box::pin(async {
+            formats_v2_on().await;
+            let world = Box::pin(v2_world()).await;
+            let both = [world.owner.id.as_str(), world.member.id.as_str()];
+            assert_put_ok(
+                &put_aware(
+                    &world,
+                    &owner_list(&world, 2, &both, &one_device(&world)),
+                    None,
+                )
+                .await,
+                "changed devices in an ordinary channel",
+            );
+            assert_eq!(world.stored().await.version, 2);
+        }))
     }
 }

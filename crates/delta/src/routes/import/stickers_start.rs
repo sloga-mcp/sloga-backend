@@ -70,6 +70,11 @@ pub async fn import_discord_stickers(
         .await
         .throw_if_lacking_channel_permission(ChannelPermission::ManageCustomisation)?;
 
+    // No import job runs into a Protected server
+    if server.protected_mode {
+        return Err(create_error!(InvalidOperation));
+    }
+
     // Friendly early exit; the storage-layer partial unique index is the
     // real guard (two concurrent posts → the second insert 409s).
     if db

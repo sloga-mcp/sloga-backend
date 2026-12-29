@@ -4,7 +4,7 @@ use revolt_database::{
     util::{
         audit_reason::AuditLogReason, guest_teardown::remove_server_guests,
         noemail_guard::is_welcome_server, permissions::DatabasePermissionQuery,
-        reference::Reference,
+        protected_access::staff_shortcut, reference::Reference,
     },
     voice::{sync_afk_designation_change, VoiceClient},
     AuditLogAction, AuditLogChange, AuditLogDraft, AuditLogEntry, AuditValue, Database, File,
@@ -62,6 +62,11 @@ pub async fn edit(
         EditAuthorization::FieldGatesOnly => {}
     }
 
+    // What a Protected server does not have, for the settings `ManageServer`
+    // covers: refused right after the permission check, before anything about
+    // the request is looked up
+    refuse_manager_settings_if_protected(&server, &data)?;
+
     // A voice region must name a configured LiveKit node; "Auto" is expressed
     // by removing the field, never by a sentinel value.
     if let Some(voice_region) = &data.voice_region {
@@ -109,7 +114,7 @@ pub async fn edit(
 
     // Check we are the server owner or privileged if changing sensitive fields
     if data.owner.is_some() {
-        if user.id != server.owner && !user.privileged {
+        if user.id != server.owner && !staff_shortcut(&user, &server) {
             return Err(create_error!(NotOwner));
         }
 
@@ -118,7 +123,8 @@ pub async fn edit(
         }
     }
 
-    // Check we are privileged if changing sensitive fields
+    // Check we are privileged if changing sensitive fields. Staff's own
+    // switch, so it is not limited to servers where staff have the shortcut
     if data.flags.is_some() /*|| data.nsfw.is_some()*/ && !user.privileged {
         return Err(create_error!(NotPrivileged));
     }
@@ -126,12 +132,16 @@ pub async fn edit(
     // Discovery gating, fail closed. server_edit has NO membership
     // precondition, so every arm must reject explicitly:
     // - listing (`discoverable: true`) is admin approval — privileged only
+    //   (staff's own switch, like `flags`; a Protected server refuses it below)
     // - delisting (`discoverable: false`) — owner or privileged, so an owner
     //   can withdraw public exposure without an admin round-trip
     // - `discovery_requested` (any value) — owner or privileged (privileged
     //   path is admin rejection); NOT ManageServer: publicly listing a
     //   community is an owner-level decision
-    let is_owner_or_privileged = user.id == server.owner || user.privileged;
+    //
+    // "Privileged" here is `staff_shortcut`: in a Protected server it is off,
+    // and only the owner is left
+    let is_owner_or_privileged = user.id == server.owner || staff_shortcut(&user, &server);
     match data.discoverable {
         Some(true) if !user.privileged => return Err(create_error!(NotPrivileged)),
         Some(false) if !is_owner_or_privileged => return Err(create_error!(NotPrivileged)),
@@ -147,6 +157,10 @@ pub async fn edit(
     if data.allow_guests.is_some() && !is_owner_or_privileged {
         return Err(create_error!(NotPrivileged));
     }
+
+    // What a Protected server does not have, for the settings the gates above
+    // decide on: refused once those have passed
+    refuse_owner_settings_if_protected(&server, &data)?;
 
     // Turning it ON is refused for everyone, the owner and staff included, in
     // two cases: while guest access is switched off for the whole deployment
@@ -853,6 +867,69 @@ fn validate_afk_edit(
 fn validate_guest_voice_edit(data: &v0::DataEditServer) -> Result<()> {
     if data.guest_voice_channel.is_some()
         && data.remove.contains(&v0::FieldsServer::GuestVoiceChannel)
+    {
+        return Err(create_error!(InvalidOperation));
+    }
+
+    Ok(())
+}
+
+/// Refuse the settings a Protected server does not have, of those
+/// `ManageServer` covers (`InvalidOperation`): an AFK channel or timeout, a
+/// guest voice channel, and join, leave, kick and ban notices, which are plain
+/// text messages. Taking any of them away stays allowed, by `remove` or by
+/// sending notices with no channel in them.
+fn refuse_manager_settings_if_protected(server: &Server, data: &v0::DataEditServer) -> Result<()> {
+    if !server.protected_mode {
+        return Ok(());
+    }
+
+    let sets_notices = data.system_messages.as_ref().is_some_and(|notices| {
+        let v0::SystemMessageChannels {
+            user_joined,
+            user_left,
+            user_kicked,
+            user_banned,
+        } = notices;
+        user_joined.is_some()
+            || user_left.is_some()
+            || user_kicked.is_some()
+            || user_banned.is_some()
+    });
+
+    if data.afk_channel_id.is_some()
+        || data.afk_timeout.is_some()
+        || data.guest_voice_channel.is_some()
+        || sets_notices
+    {
+        return Err(create_error!(InvalidOperation));
+    }
+
+    Ok(())
+}
+
+/// Refuse the settings a Protected server does not have, of those that are
+/// the owner's or staff's to change: a new owner (`ChannelProtected`, as the
+/// transfer already answers while a channel is protected), guests, and a
+/// public listing or the request for one (`InvalidOperation`). Turning one of
+/// the last three off stays allowed, and so does naming the current owner,
+/// which changes nothing.
+fn refuse_owner_settings_if_protected(server: &Server, data: &v0::DataEditServer) -> Result<()> {
+    if !server.protected_mode {
+        return Ok(());
+    }
+
+    if data
+        .owner
+        .as_ref()
+        .is_some_and(|owner| owner != &server.owner)
+    {
+        return Err(create_error!(ChannelProtected));
+    }
+
+    if data.allow_guests == Some(true)
+        || data.discoverable == Some(true)
+        || data.discovery_requested == Some(true)
     {
         return Err(create_error!(InvalidOperation));
     }
@@ -1817,6 +1894,7 @@ mod test {
                     state: revolt_database::ChannelEntitlementState::Active,
                     granted_by: granted_by.to_string(),
                     created_at: now,
+                    server_scope: false,
                 },
                 now,
             )
@@ -2447,6 +2525,7 @@ mod test {
                 version: 0,
                 created_at: now,
                 updated_at: now,
+                plan: v0::ProtPlan::Channel,
             })
             .await
             .expect("an open launch goal");
@@ -2509,7 +2588,8 @@ mod test {
     /// the field is an edit that skips `ManageServer`; this pins what it gets
     /// instead:
     /// - the owner-or-privileged refusal, word for word the one
-    ///   `discovery_requested` gets, off the same `is_owner_or_privileged`;
+    ///   `discovery_requested` gets, off the same `is_owner_or_privileged`,
+    ///   in which staff count only where they have the staff shortcut;
     /// - then the two refusals that bind the owner and staff too (the
     ///   deployment switch, then the Welcome server), for `Some(true)` only;
     /// - all of it before anything is deleted, claimed or written;
@@ -2520,7 +2600,8 @@ mod test {
 
         assert_eq!(
             body.matches(
-                "let is_owner_or_privileged = user.id == server.owner || user.privileged;"
+                "let is_owner_or_privileged = \
+                 user.id == server.owner || staff_shortcut(&user, &server);"
             )
             .count(),
             1,
@@ -3946,5 +4027,554 @@ mod test {
                 .as_deref(),
             Some(other_voice.id())
         );
+    }
+
+    // ---- a Protected server ------------------------------------------------
+
+    use super::protected_server_fixture::new_protected_server;
+
+    /// Every setting a Protected server does not have, one at a time and
+    /// beside an allowed one, by which of the two questions refuses it. The
+    /// same request is not refused by either for an ordinary server, and
+    /// taking the setting away is not refused for a Protected one. Control:
+    /// any one of the terms dropped, or either `protected_mode` test.
+    #[test]
+    fn a_protected_server_refuses_the_settings_it_does_not_have() {
+        const ID: &str = "01ARZ3NDEKTSV4RRFFQ69G5FAV";
+
+        let ordinary: Server = serde_json::from_value(json!({
+            "_id": "01ARZ3NDEKTSV4RRFFQ69G5FAS",
+            "owner": "01ARZ3NDEKTSV4RRFFQ69G5FAO",
+            "name": "S",
+            "channels": [],
+            "default_permissions": 0,
+        }))
+        .expect("`Server`");
+        let protected = Server {
+            protected_mode: true,
+            ..ordinary.clone()
+        };
+        let answers = |server: &Server, body: &serde_json::Value| {
+            let data: v0::DataEditServer =
+                serde_json::from_value(body.clone()).expect("`DataEditServer`");
+            (
+                super::refuse_manager_settings_if_protected(server, &data)
+                    .err()
+                    .map(|error| error.error_type),
+                super::refuse_owner_settings_if_protected(server, &data)
+                    .err()
+                    .map(|error| error.error_type),
+            )
+        };
+
+        for body in [
+            json!({ "afk_channel_id": ID }),
+            json!({ "afk_timeout": 300 }),
+            json!({ "afk_channel_id": ID, "afk_timeout": 300, "name": "Renamed" }),
+            json!({ "guest_voice_channel": ID }),
+            json!({ "system_messages": { "user_joined": ID } }),
+            json!({ "system_messages": { "user_left": ID } }),
+            json!({ "system_messages": { "user_kicked": ID } }),
+            json!({ "system_messages": { "user_banned": ID } }),
+        ] {
+            assert!(
+                matches!(
+                    answers(&protected, &body),
+                    (Some(ErrorType::InvalidOperation), None)
+                ),
+                "{body}"
+            );
+            assert!(matches!(answers(&ordinary, &body), (None, None)), "{body}");
+        }
+
+        for body in [
+            json!({ "allow_guests": true }),
+            json!({ "discoverable": true }),
+            json!({ "discovery_requested": true }),
+            json!({ "discovery_requested": true, "name": "Renamed" }),
+        ] {
+            assert!(
+                matches!(
+                    answers(&protected, &body),
+                    (None, Some(ErrorType::InvalidOperation))
+                ),
+                "{body}"
+            );
+            assert!(matches!(answers(&ordinary, &body), (None, None)), "{body}");
+        }
+
+        let transfer = json!({ "owner": ID });
+        assert!(matches!(
+            answers(&protected, &transfer),
+            (None, Some(ErrorType::ChannelProtected))
+        ));
+        assert!(matches!(answers(&ordinary, &transfer), (None, None)));
+
+        for body in [
+            json!({ "owner": protected.owner }),
+            json!({ "allow_guests": false }),
+            json!({ "discoverable": false }),
+            json!({ "discovery_requested": false }),
+            json!({ "system_messages": {} }),
+            json!({
+                "remove": ["AfkChannel", "AfkTimeout", "GuestVoiceChannel", "SystemMessages"]
+            }),
+            json!({ "name": "Renamed", "description": "About", "flags": 1, "analytics": true }),
+        ] {
+            for server in [&protected, &ordinary] {
+                assert!(matches!(answers(server, &body), (None, None)), "{body}");
+            }
+        }
+    }
+
+    /// Where the route asks: the `ManageServer` settings right after the
+    /// permission check, the owner's right after the last of their gates, each
+    /// once and before anything is written. Control: either call dropped, or
+    /// moved ahead of its gate.
+    #[test]
+    fn the_route_refuses_protected_server_settings_after_the_gates() {
+        let body = route_body();
+        const MANAGER: &str = "EditAuthorization::FieldGatesOnly => \u{7b}\u{7d} \u{7d} \
+             refuse_manager_settings_if_protected(&server, &data)?;";
+        const OWNER: &str = "if data.allow_guests.is_some() && !is_owner_or_privileged \u{7b} \
+             return Err(create_error!(NotPrivileged)); \u{7d} \
+             refuse_owner_settings_if_protected(&server, &data)?;";
+
+        for (asked, name) in [
+            (MANAGER, "refuse_manager_settings_if_protected("),
+            (OWNER, "refuse_owner_settings_if_protected("),
+        ] {
+            assert_eq!(body.matches(asked).count(), 1, "{asked}: {body}");
+            assert_eq!(body.matches(name).count(), 1, "{name}: {body}");
+        }
+        let owner = body.find(OWNER).expect("counted above");
+        for gate in [
+            "return Err(create_error!(NotOwner));",
+            "match data.discoverable",
+            "if data.discovery_requested.is_some()",
+        ] {
+            let at = body
+                .find(gate)
+                .unwrap_or_else(|| panic!("the route lost `{}`: {}", gate, body));
+            assert!(at < owner, "`{}` must come first: {}", gate, body);
+        }
+        for later in [
+            "end_unused_grants(",
+            "db.mark_attachment_as_deleted(",
+            "File::use_server_icon(",
+            "File::use_server_banner(",
+            ".update(db, partial,",
+        ] {
+            let write = body
+                .find(later)
+                .unwrap_or_else(|| panic!("the route lost `{}`: {}", later, body));
+            assert!(
+                owner < write,
+                "the refusals must precede `{}`: {}",
+                later,
+                body
+            );
+        }
+    }
+
+    /// The owner of a Protected server, over HTTP: each setting is refused
+    /// with the server unchanged, whatever else the request carries.
+    /// Control: `refuse_manager_settings_if_protected` or
+    /// `refuse_owner_settings_if_protected` answering `Ok` always.
+    #[test]
+    fn the_owner_of_a_protected_server_cannot_turn_them_on() {
+        crate::util::test::rt().block_on(the_owner_of_a_protected_server_cannot_turn_them_on_case())
+    }
+
+    async fn the_owner_of_a_protected_server_cannot_turn_them_on_case() {
+        let harness = TestHarness::new().await;
+        let (_, session, owner) = harness.new_user().await;
+
+        // Two servers, for the limit on edits of one server
+        let (server, voice) = new_protected_server(&harness, &owner).await;
+        let (other, other_voice) = new_protected_server(&harness, &owner).await;
+        for (server, body) in [
+            (
+                &server,
+                json!({ "afk_channel_id": voice.id(), "name": "Renamed" }),
+            ),
+            (&server, json!({ "guest_voice_channel": voice.id() })),
+            (
+                &server,
+                json!({ "system_messages": { "user_joined": voice.id() } }),
+            ),
+            (
+                &other,
+                json!({ "afk_channel_id": other_voice.id(), "afk_timeout": 300 }),
+            ),
+            (&other, json!({ "allow_guests": true, "name": "Renamed" })),
+            (&other, json!({ "discovery_requested": true })),
+        ] {
+            let (status, answer) = edit_answer(&harness, &server.id, &session, body.clone()).await;
+            assert_eq!(status, Status::BadRequest, "{body}: {answer}");
+            assert_eq!(answer["type"], "InvalidOperation", "{body}: {answer}");
+            assert_eq!(
+                &harness.db.fetch_server(&server.id).await.expect("`Server`"),
+                server,
+                "{body} must change nothing"
+            );
+        }
+    }
+
+    /// What the owner of a Protected server still can do: take each of the
+    /// settings away and edit the ordinary ones. Control: the refusals made to
+    /// look at whether the field is sent and not at what it asks for.
+    #[test]
+    fn the_owner_of_a_protected_server_can_turn_them_off() {
+        crate::util::test::rt().block_on(the_owner_of_a_protected_server_can_turn_them_off_case())
+    }
+
+    async fn the_owner_of_a_protected_server_can_turn_them_off_case() {
+        let harness = TestHarness::new().await;
+        let (_, session, owner) = harness.new_user().await;
+        let (server, _) = new_protected_server(&harness, &owner).await;
+
+        for body in [
+            json!({ "allow_guests": false, "system_messages": {} }),
+            json!({ "discoverable": false, "discovery_requested": false }),
+            json!({
+                "remove": ["AfkChannel", "AfkTimeout", "GuestVoiceChannel", "SystemMessages"]
+            }),
+            json!({ "name": "Renamed" }),
+        ] {
+            let (status, answer) = edit_answer(&harness, &server.id, &session, body.clone()).await;
+            assert_eq!(status, Status::Ok, "{body}: {answer}");
+        }
+        let stored = harness.db.fetch_server(&server.id).await.expect("`Server`");
+        assert_eq!(stored.name, "Renamed");
+        assert!(stored.protected_mode);
+    }
+
+    /// Ownership of a Protected server does not move, whether or not it has
+    /// a protected channel; naming the current owner changes nothing and is
+    /// allowed, and a caller who may not transfer is told only that. Control:
+    /// the owner term of `refuse_owner_settings_if_protected` dropped.
+    #[test]
+    fn a_protected_server_keeps_its_owner() {
+        crate::util::test::rt().block_on(a_protected_server_keeps_its_owner_case())
+    }
+
+    async fn a_protected_server_keeps_its_owner_case() {
+        let harness = TestHarness::new().await;
+        let (account, session, owner) = harness.new_user().await;
+        let (member_account, member_session, member) = harness.new_user().await;
+        let (server, _) = new_protected_server(&harness, &owner).await;
+        harness.join_server(&server, &member).await;
+
+        for (account, session, new_owner, status, error) in [
+            (
+                &account,
+                &session,
+                &member.id,
+                Status::BadRequest,
+                "ChannelProtected",
+            ),
+            (
+                &member_account,
+                &member_session,
+                &member.id,
+                Status::Forbidden,
+                "NotOwner",
+            ),
+        ] {
+            let (answered, body) = edit_with_ticket(
+                &harness,
+                &server.id,
+                session,
+                &account.id,
+                json!({ "owner": new_owner }),
+            )
+            .await;
+            assert_eq!(answered, status, "{body}");
+            let answer: serde_json::Value = serde_json::from_str(&body).expect("an error body");
+            assert_eq!(answer["type"], error, "{body}");
+            assert_eq!(
+                harness.db.fetch_server(&server.id).await.expect("`Server`"),
+                server,
+                "nothing may change"
+            );
+        }
+
+        let (status, body) = edit_with_ticket(
+            &harness,
+            &server.id,
+            &session,
+            &account.id,
+            json!({ "owner": owner.id }),
+        )
+        .await;
+        assert_eq!(status, Status::Ok, "{body}");
+    }
+
+    /// In a Protected server a staff account that does not own it is refused
+    /// the owner's settings and the ownership like anyone else, member or
+    /// not; staff's own two switches still pass their gate, and listing is
+    /// then refused for the kind of server. In an ordinary server the same
+    /// account keeps the owner's settings. Controls: `user.privileged` in
+    /// place of `staff_shortcut` in the owner gate or in
+    /// `is_owner_or_privileged`.
+    #[test]
+    fn staff_edit_a_protected_server_as_anyone_else() {
+        crate::util::test::rt().block_on(staff_edit_a_protected_server_as_anyone_else_case())
+    }
+
+    async fn staff_edit_a_protected_server_as_anyone_else_case() {
+        let harness = TestHarness::new().await;
+        let (_, _, owner) = harness.new_user().await;
+        let staff_session = new_privileged_session(&harness).await;
+        let staff = harness
+            .db
+            .fetch_user(&staff_session.user_id)
+            .await
+            .expect("`User`");
+        assert!(staff.privileged);
+
+        let (server, _) = new_protected_server(&harness, &owner).await;
+        let (joined, _) = new_protected_server(&harness, &owner).await;
+        harness.join_server(&joined, &staff).await;
+        for server in [&server, &joined] {
+            for (body, status, error) in [
+                (
+                    json!({ "allow_guests": false }),
+                    Status::Forbidden,
+                    "NotPrivileged",
+                ),
+                (
+                    json!({ "discovery_requested": false }),
+                    Status::Forbidden,
+                    "NotPrivileged",
+                ),
+                (
+                    json!({ "name": "Renamed" }),
+                    Status::Forbidden,
+                    "MissingPermission",
+                ),
+                (
+                    json!({ "discoverable": true }),
+                    Status::BadRequest,
+                    "InvalidOperation",
+                ),
+            ] {
+                let (answered, answer) =
+                    edit_answer(&harness, &server.id, &staff_session, body.clone()).await;
+                assert_eq!(answered, status, "{body}: {answer}");
+                assert_eq!(answer["type"], error, "{body}: {answer}");
+            }
+            let (answered, body) = edit_with_ticket(
+                &harness,
+                &server.id,
+                &staff_session,
+                &staff.id,
+                json!({ "owner": staff.id }),
+            )
+            .await;
+            assert_eq!(answered, Status::Forbidden, "{body}");
+            assert!(body.contains("NotOwner"), "{body}");
+            assert_eq!(
+                &harness.db.fetch_server(&server.id).await.expect("`Server`"),
+                server,
+                "nothing may change"
+            );
+        }
+
+        let (status, answer) =
+            edit_answer(&harness, &server.id, &staff_session, json!({ "flags": 1 })).await;
+        assert_eq!(status, Status::Ok, "{answer}");
+
+        // Control: an ordinary server of the same owner
+        let (ordinary, _) = harness.new_server(&owner).await;
+        for body in [
+            json!({ "allow_guests": false }),
+            json!({ "discovery_requested": false }),
+            json!({ "name": "Renamed" }),
+        ] {
+            let (status, answer) =
+                edit_answer(&harness, &ordinary.id, &staff_session, body.clone()).await;
+            assert_eq!(status, Status::Ok, "{body}: {answer}");
+        }
+    }
+
+    /// Send `body` (when there is one) as `session` and return the status
+    /// and the parsed answer
+    async fn ask(
+        harness: &TestHarness,
+        session: &Session,
+        method: rocket::http::Method,
+        path: &str,
+        body: Option<serde_json::Value>,
+    ) -> (Status, serde_json::Value) {
+        let mut request = harness
+            .client
+            .req(method, path.to_string())
+            .header(Header::new("x-session-token", session.token.to_string()));
+        if let Some(body) = body {
+            request = request.header(ContentType::JSON).body(body.to_string());
+        }
+        let response = request.dispatch().await;
+        let status = response.status();
+        let text = response.into_string().await.unwrap_or_default();
+        (status, serde_json::from_str(&text).unwrap_or_default())
+    }
+
+    /// In a Protected server a staff account can do through the permission
+    /// checks only what anyone in its place can: it cannot make or list
+    /// invites, edit a role or a channel's permissions, or fetch a channel,
+    /// whether it is a member there without those permissions or no member at
+    /// all, and as no member it cannot list the members. In an ordinary
+    /// server none of the first five is forbidden to it without a membership,
+    /// as before. Control: `are_we_privileged` answering `privileged` alone.
+    #[test]
+    fn staff_have_no_special_powers_in_a_protected_server() {
+        crate::util::test::rt().block_on(staff_have_no_special_powers_in_a_protected_server_case())
+    }
+
+    async fn staff_have_no_special_powers_in_a_protected_server_case() {
+        use rocket::http::Method;
+
+        let harness = TestHarness::new().await;
+        let (_, _, owner) = harness.new_user().await;
+        let joined_session = new_privileged_session(&harness).await;
+        let stranger_session = new_privileged_session(&harness).await;
+        let joined = harness
+            .db
+            .fetch_user(&joined_session.user_id)
+            .await
+            .expect("`User`");
+
+        // A member holds nothing here that a role does not give
+        let (protected, voice) = new_protected_server(&harness, &owner).await;
+        harness
+            .db
+            .update_server(
+                &protected.id,
+                &PartialServer {
+                    default_permissions: Some(0),
+                    ..Default::default()
+                },
+                vec![],
+            )
+            .await
+            .expect("the default permissions");
+        harness.join_server(&protected, &joined).await;
+        let protected_role = harness.new_role(&protected, 1, None).await;
+
+        let (ordinary, channels) = harness.new_server(&owner).await;
+        let ordinary_role = harness.new_role(&ordinary, 1, None).await;
+
+        let requests = |server: &str, channel: &str, role: &str| {
+            let overwrite = json!({ "permissions": { "allow": 0, "deny": 0 } });
+            [
+                (Method::Get, format!("/channels/{channel}"), None),
+                (Method::Post, format!("/channels/{channel}/invites"), None),
+                (Method::Get, format!("/servers/{server}/invites"), None),
+                (
+                    Method::Patch,
+                    format!("/servers/{server}/roles/{role}"),
+                    Some(json!({ "name": "Renamed" })),
+                ),
+                (
+                    Method::Put,
+                    format!("/channels/{channel}/permissions/{role}"),
+                    Some(overwrite),
+                ),
+            ]
+        };
+
+        for (session, who) in [
+            (&stranger_session, "not a member"),
+            (&joined_session, "a member"),
+        ] {
+            for (method, path, body) in requests(&protected.id, voice.id(), &protected_role.id) {
+                let (status, answer) = ask(&harness, session, method, &path, body).await;
+                assert_eq!(
+                    status,
+                    Status::Forbidden,
+                    "{who}, {method} {path}: {answer}"
+                );
+                assert_eq!(
+                    answer["type"], "MissingPermission",
+                    "{who}, {method} {path}: {answer}"
+                );
+            }
+        }
+        let (status, answer) = ask(
+            &harness,
+            &stranger_session,
+            Method::Get,
+            &format!("/servers/{}/members", protected.id),
+            None,
+        )
+        .await;
+        assert_eq!(status, Status::NotFound, "{answer}");
+        assert!(harness
+            .db
+            .fetch_invites_for_server(&protected.id)
+            .await
+            .expect("the invites")
+            .is_empty());
+
+        // Control: an ordinary server, with no membership
+        for (method, path, body) in requests(&ordinary.id, channels[0].id(), &ordinary_role.id) {
+            let (status, answer) = ask(&harness, &stranger_session, method, &path, body).await;
+            assert_ne!(status, Status::Forbidden, "{method} {path}: {answer}");
+        }
+    }
+}
+
+/// A Protected server for tests, stored directly: no route makes one yet
+#[cfg(test)]
+pub(super) mod protected_server_fixture {
+    use crate::util::test::TestHarness;
+    use revolt_database::{Channel, Server, User};
+    use serde_json::json;
+
+    /// A voice channel of `server_id`, Encrypted-only and without a text chat
+    fn calls_channel(server_id: &str) -> Channel {
+        serde_json::from_value(json!({
+            "channel_type": "TextChannel",
+            "_id": ulid::Ulid::new().to_string(),
+            "server": server_id,
+            "name": "calls",
+            "voice": { "e2ee_mode": "EncryptedOnly" },
+            "no_text": true,
+        }))
+        .expect("a voice channel")
+    }
+
+    /// Another such channel of a stored Protected server
+    pub async fn new_calls_channel(harness: &TestHarness, server: &Server) -> Channel {
+        let channel = calls_channel(&server.id);
+        harness
+            .db
+            .insert_channel(&channel)
+            .await
+            .expect("`Channel`");
+        channel
+    }
+
+    /// A Protected server that `owner` created, owns and is a member of, and
+    /// its one voice channel, Encrypted-only and without a text chat
+    pub async fn new_protected_server(harness: &TestHarness, owner: &User) -> (Server, Channel) {
+        let (ordinary, _) = harness.new_server(owner).await;
+        let server_id = ulid::Ulid::new().to_string();
+        let voice = calls_channel(&server_id);
+
+        let server = Server {
+            id: server_id,
+            channels: vec![voice.id().to_string()],
+            system_messages: None,
+            protected_mode: true,
+            ..ordinary
+        };
+        harness.db.insert_server(&server).await.expect("`Server`");
+        harness.db.insert_channel(&voice).await.expect("`Channel`");
+        harness.join_server(&server, owner).await;
+
+        (server, voice)
     }
 }

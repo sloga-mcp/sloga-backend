@@ -99,6 +99,7 @@ pub async fn create_group(
         .as_channel(db)
         .await?;
     super::require_channel_access(db, &user, &channel).await?;
+    super::require_call_insider(db, &user, &channel).await?;
 
     if channel.voice().is_none() {
         return Err(create_error!(NotAVoiceChannel));
@@ -232,10 +233,10 @@ async fn create_text_group(
         return Err(create_error!(InvalidOperation));
     }
     // Both tiers need `allows_text_traffic()` (#220)
-    match db.fetch_channel_entitlement(channel.id()).await? {
-        Some(entitlement) if allows_text_traffic(&entitlement) => {}
+    let server_scope = match db.fetch_channel_entitlement(channel.id()).await? {
+        Some(entitlement) if allows_text_traffic(&entitlement) => entitlement.server_scope,
         _ => return Err(create_error!(InvalidOperation)),
-    }
+    };
     super::require_seated(db, channel.id(), &user.id).await?;
 
     let list = db
@@ -266,6 +267,7 @@ async fn create_text_group(
         &data.device_id,
         &list,
         superseded.as_ref(),
+        server_scope,
     )
     .await?;
     if let Some(superseded) = &superseded {
@@ -457,7 +459,8 @@ fn check_group_id(
 /// Anything else is `NotOwner`. Both conditions are this route's reads; the
 /// driver re-checks that the list it binds still names the lost device.
 ///
-/// While `recovery_signer_rule` is on, the signer continuity rule
+/// While `recovery_signer_rule` is on, and always for a channel that belongs
+/// to a Protected server (`server_scope`), the signer continuity rule
 /// (`signer_continuity`, the test the seat-list write applies) narrows
 /// both arms, matching every device by id AND registered key:
 ///
@@ -475,7 +478,8 @@ fn check_group_id(
 ///   went away after these reads (the signer registered again, or cleared
 ///   its mark) writes nothing.
 ///
-/// With the flag off this is the rule above, unchanged.
+/// With the flag off this is the rule above, unchanged, for every other
+/// channel.
 async fn text_group_creator(
     db: &Database,
     user: &User,
@@ -483,12 +487,14 @@ async fn text_group_creator(
     device_id: &str,
     list: &SeatList,
     superseded: Option<&MlsGroup>,
+    server_scope: bool,
 ) -> Result<TextGroupCreator> {
-    let rule = revolt_config::config()
-        .await
-        .features
-        .protected_channels
-        .recovery_signer_rule;
+    let rule = server_scope
+        || revolt_config::config()
+            .await
+            .features
+            .protected_channels
+            .recovery_signer_rule;
 
     let signer = match db
         .fetch_e2ee_identity(&user.id, &list.signer_device_id)
@@ -3564,6 +3570,92 @@ mod tests {
             assert_created(
                 world.recover_as(&world.unlisted).await,
                 "an unlisted device, rule off",
+            );
+        })
+    }
+
+    /// Make the channel's stored entitlement one that mirrors its server's
+    /// grant, straight in the store: no route writes such a row yet
+    async fn mark_server_scope(db: &Database, channel_id: &str) {
+        match db {
+            Database::Reference(reference) => {
+                for entitlement in reference.channel_entitlements.lock().await.values_mut() {
+                    if entitlement.channel_id == channel_id {
+                        entitlement.server_scope = true;
+                    }
+                }
+            }
+            Database::MongoDb(mongo) => {
+                use revolt_database::mongodb::bson::{doc, Document};
+
+                mongo
+                    .col::<Document>("channel_entitlements")
+                    .update_one(
+                        doc! { "channel_id": channel_id },
+                        doc! { "$set": { "server_scope": true } },
+                    )
+                    .await
+                    .expect("the raw write");
+            }
+        }
+
+        assert!(
+            db.fetch_channel_entitlement(channel_id)
+                .await
+                .expect("entitlement read")
+                .expect("an entitlement")
+                .server_scope
+        );
+    }
+
+    /// A channel of a Protected server keeps the signer rule with
+    /// `recovery_signer_rule` off: an unlisted device creates no successor
+    /// while a listed one is registered, and the listed one does.
+    ///
+    /// Control: dropping `server_scope` from the rule in
+    /// `text_group_creator` creates the refused successor, as
+    /// `with_the_signer_rule_off_an_unlisted_device_recovers_as_before`
+    /// shows for an ordinary channel.
+    #[test]
+    fn a_server_scope_channel_keeps_the_signer_rule_with_the_flag_off() {
+        crate::util::test::rt().block_on(async {
+            listed_world_flags(false).await;
+            let world = listed_world().await;
+            let db = &world.harness.db;
+            mark_server_scope(db, &world.channel_id).await;
+
+            world.lose(&world.signer).await;
+            assert_refused(
+                world.recover_as(&world.unlisted).await,
+                "NotOwner",
+                "an unlisted device, a listed one registered",
+            );
+            assert_no_group(db, &world.successor_id(), "refused").await;
+
+            assert_created(world.recover_as(&world.listed).await, "the listed device");
+        })
+    }
+
+    /// The same for the signer device itself: under another key it creates
+    /// nothing in a channel of a Protected server, flag off or not.
+    ///
+    /// Control: as above.
+    #[test]
+    fn a_server_scope_channel_matches_the_signer_by_key_with_the_flag_off() {
+        crate::util::test::rt().block_on(async {
+            revolt_config::overwrite_config(|settings| {
+                settings.features.protected_channels.recovery_signer_rule = false;
+            })
+            .await;
+            let fixture = fixture().await;
+            mark_server_scope(fixture.db(), fixture.channel_id()).await;
+            rekey_signer(&fixture).await;
+            assert_refused(
+                fixture
+                    .create_as_owner(fixture.owner_request(Some(0), None))
+                    .await,
+                "NotOwner",
+                "the signer's device id under another key",
             );
         })
     }

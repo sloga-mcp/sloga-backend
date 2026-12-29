@@ -499,7 +499,8 @@ pub async fn server_refusal(db: &Database, server: &Server) -> Result<Option<Gue
         &server.id,
         config.features.welcome_server.as_deref(),
         server.nsfw,
-        server.allow_guests,
+        // A Protected server has no guests, whatever its row says
+        server.allow_guests && !server.protected_mode,
     ) {
         return Ok(Some(refusal));
     }
@@ -512,10 +513,10 @@ pub async fn server_refusal(db: &Database, server: &Server) -> Result<Option<Gue
 }
 
 /// Whether the row of a server still lets a guest of it stay: guests turned
-/// on, and not mature. What creation asks of the stored row once its writes
+/// on, not mature and not a Protected server. What creation asks of the stored row once its writes
 /// are done, when the copy it started from may be out of date.
 pub fn row_takes_guests(server: &Server) -> bool {
-    server.allow_guests && !server.nsfw
+    server.allow_guests && !server.nsfw && !server.protected_mode
 }
 
 /// Whether a guest could come in through invite `code` to `server` right

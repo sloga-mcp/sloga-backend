@@ -546,6 +546,7 @@ mod tests {
             announcement: None,
             protected: true,
             protected_history: history.map(Box::new),
+            no_text: false,
         }
     }
 

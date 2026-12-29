@@ -571,6 +571,9 @@ impl Consumer for ApnsOutboundConsumer {
                 self.client.send(apn_payload).await
             }
 
+            // Not sent on any transport
+            PayloadKind::ProtectedSeatRequest(_) => return Ok(()),
+
             PayloadKind::DmCallStartEnd(alert) => {
                 let ring_secs = revolt_config::effective_call_ring_secs(
                     revolt_config::config().await.api.livekit.call_ring_duration,

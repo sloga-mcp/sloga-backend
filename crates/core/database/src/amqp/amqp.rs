@@ -25,6 +25,7 @@ pub struct AMQP {
     ack_notification_message: Arc<Channel>,
     dm_call_updated: Arc<Channel>,
     calendar_event: Arc<Channel>,
+    protected_seat_request: Arc<Channel>,
     process_ack: Arc<Channel>,
     #[allow(unused)]
     connection: Arc<Connection>,
@@ -81,6 +82,7 @@ impl AMQP {
             ack_notification_message: Self::create_channel(&connection).await,
             dm_call_updated: Self::create_channel(&connection).await,
             calendar_event: Self::create_channel(&connection).await,
+            protected_seat_request: Self::create_channel(&connection).await,
             process_ack: Self::create_channel(&connection).await,
             connection,
         }
@@ -445,6 +447,37 @@ impl AMQP {
             .basic_publish(
                 config.pushd.exchange.clone().into(),
                 config.pushd.get_calendar_event_routing_key().into(),
+                BasicPublishOptions::default(),
+                body.as_bytes(),
+                AMQPProperties::default()
+                    .with_content_type("application/json".into())
+                    .with_delivery_mode(2),
+            )
+            .await?;
+
+        Ok(())
+    }
+
+    /// # Protected server seat request notification
+    /// Enqueue a push telling `payload.user` that someone asked for a seat.
+    /// Nothing calls this yet, and the push daemon sends nothing for it.
+    pub async fn protected_seat_request_notify(
+        &self,
+        payload: &InternalProtectedSeatRequestPayload,
+    ) -> Result<(), AMQPError> {
+        let config = revolt_config::config().await;
+        let body = to_string(payload).unwrap();
+
+        debug!(
+            "Sending protected seat request payload on channel {}: {}",
+            config.pushd.get_protected_seat_request_routing_key(),
+            body
+        );
+
+        self.protected_seat_request
+            .basic_publish(
+                config.pushd.exchange.clone().into(),
+                config.pushd.get_protected_seat_request_routing_key().into(),
                 BasicPublishOptions::default(),
                 body.as_bytes(),
                 AMQPProperties::default()

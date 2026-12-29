@@ -34,6 +34,17 @@ auto_derived!(
         Reconciled,
     }
 
+    /// The shared allowance a blob's bytes count against
+    #[derive(Copy)]
+    #[serde(rename_all = "snake_case")]
+    pub enum BlobPool {
+        /// The one pool of the blob's server
+        Server,
+        /// A pool this build does not know. The row still reads
+        #[serde(other)]
+        Unknown,
+    }
+
     /// One encrypted file stored for a protected channel
     /// (`protected_channel_blobs`). The server only ever sees ciphertext;
     /// name, type and key ride inside the message envelope.
@@ -82,6 +93,12 @@ auto_derived!(
         pub created_at: Timestamp,
         /// Last state change
         pub updated_at: Timestamp,
+        /// Set at reservation and never changed: the pool the bytes count
+        /// against, so a release credits the right counter even when the
+        /// channel's other rows are gone. Absent = the channel's own
+        /// allowance
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub pool: Option<BlobPool>,
     }
 
     /// Cached storage counters of one protected channel

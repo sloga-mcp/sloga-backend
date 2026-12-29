@@ -1083,6 +1083,7 @@ pub struct Pushd {
     pub fr_received_queue: String,
     pub generic_queue: String,
     pub calendar_event_queue: String,
+    pub protected_seat_request_queue: String,
     pub ack_queue: String,
 
     pub vapid: PushVapid,
@@ -1129,6 +1130,10 @@ impl Pushd {
 
     pub fn get_calendar_event_routing_key(&self) -> String {
         self.get_routing_key(self.calendar_event_queue.clone())
+    }
+
+    pub fn get_protected_seat_request_routing_key(&self) -> String {
+        self.get_routing_key(self.protected_seat_request_queue.clone())
     }
 }
 
@@ -2113,6 +2118,7 @@ impl Default for FeaturePayments {
 /// no migration). Do not stage the edit ahead of time: it will silently
 /// activate on the next incidental restart.
 #[derive(Deserialize, Debug, Clone)]
+#[serde(remote = "Self")]
 pub struct ProtectedChannelFeatures {
     /// Master switch for growth: admin grants, protect, seating, adds
     #[serde(default)]
@@ -2253,6 +2259,155 @@ pub struct ProtectedChannelFeatures {
         deserialize_with = "protected_channel_egress_user_share_pct"
     )]
     pub channel_egress_user_share_pct: u8,
+    /// Whether Protected servers may be created. Needs a restart of delta
+    /// and crond, like `enabled`. Read it through
+    /// `Features::can_create_protected_servers`, which also checks the
+    /// other switches it depends on. Off never stops a server that exists
+    #[serde(skip)]
+    pub servers: bool,
+    /// Text channels one Protected server may have, 1 to
+    /// `PROTECTED_SERVER_MAX_TEXT_CHANNELS`
+    #[serde(
+        skip,
+        default = "ProtectedChannelFeatures::default_server_max_text_channels"
+    )]
+    pub server_max_text_channels: u32,
+    /// The sizes a new Protected server can be created with
+    #[serde(skip, default = "ProtectedChannelFeatures::default_server_sizes")]
+    pub server_sizes: Vec<ProtectedServerSize>,
+    /// What was wrong with the three keys above at load. Not a setting: one
+    /// written in a config file is ignored
+    #[serde(skip)]
+    pub server_faults: Vec<String>,
+}
+
+/// One size a Protected server can have
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ProtectedServerSize {
+    /// Seats of the server
+    pub seats: u32,
+    /// Devices each seated person may use
+    pub devices: u32,
+}
+
+/// Most seats a Protected server can be offered with
+pub const PROTECTED_SERVER_MAX_SEATS: u32 = 25;
+
+/// Most devices per person a Protected server can be offered with
+pub const PROTECTED_SERVER_MAX_DEVICES: u32 = 4;
+
+/// Fewest devices per person: with one, the owner could never add a second
+const PROTECTED_SERVER_MIN_DEVICES: u32 = 2;
+
+/// Most text channels one Protected server may have
+pub const PROTECTED_SERVER_MAX_TEXT_CHANNELS: u32 = 10;
+
+/// The seat counts that have a price (`PROT_SLOT_TIERS`)
+pub const PROTECTED_SERVER_SEAT_TIERS: [u32; 4] = [10, 25, 50, 100];
+
+/// Most devices one channel's encryption group holds
+/// (`MAX_MLS_TEXT_GROUP_MEMBERS`)
+pub const PROTECTED_SERVER_GROUP_DEVICES: u32 = 100;
+
+/// The table that holds the Protected server keys
+const PROTECTED_CHANNELS_BLOCK: &str = "features.protected_channels";
+
+/// Reads every key but the Protected server ones as derived: a bad value
+/// there still fails the load. A bad Protected server key never does: it
+/// keeps its default, is recorded in `server_faults` and turns `servers` off
+impl<'de> Deserialize<'de> for ProtectedChannelFeatures {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let mut raw = config::Value::deserialize(deserializer)?;
+        let (mut servers, mut channels, mut sizes) = (None, None, None);
+        if let config::ValueKind::Table(table) = &mut raw.kind {
+            servers = table.remove("servers");
+            channels = table.remove("server_max_text_channels");
+            sizes = table.remove("server_sizes");
+        }
+
+        // The derived reader (`remote = "Self"`), not this one
+        let mut block = Self::deserialize(raw).map_err(serde::de::Error::custom)?;
+        block.read_server_settings(servers, channels, sizes);
+        Ok(block)
+    }
+}
+
+/// A whole number, or a string of digits (the environment form)
+fn protected_server_number(value: config::Value) -> Option<u32> {
+    match value.kind {
+        config::ValueKind::I64(read) => u32::try_from(read).ok(),
+        config::ValueKind::I128(read) => u32::try_from(read).ok(),
+        config::ValueKind::U64(read) => u32::try_from(read).ok(),
+        config::ValueKind::U128(read) => u32::try_from(read).ok(),
+        config::ValueKind::String(read) => read.trim().parse().ok(),
+        _ => None,
+    }
+}
+
+/// A list of `{ seats, devices }` tables with exactly those two keys
+fn protected_server_sizes(value: config::Value) -> Option<Vec<ProtectedServerSize>> {
+    let config::ValueKind::Array(items) = value.kind else {
+        return None;
+    };
+    items
+        .into_iter()
+        .map(|item| {
+            let config::ValueKind::Table(mut size) = item.kind else {
+                return None;
+            };
+            let seats = protected_server_number(size.remove("seats")?)?;
+            let devices = protected_server_number(size.remove("devices")?)?;
+            size.is_empty()
+                .then_some(ProtectedServerSize { seats, devices })
+        })
+        .collect()
+}
+
+/// Why `count` can't be the text channel limit, if it can't
+fn protected_server_channel_fault(count: u32) -> Option<String> {
+    (!(1..=PROTECTED_SERVER_MAX_TEXT_CHANNELS).contains(&count)).then(|| {
+        format!(
+            "{PROTECTED_CHANNELS_BLOCK}.server_max_text_channels must be 1 to \
+             {PROTECTED_SERVER_MAX_TEXT_CHANNELS}, not {count}"
+        )
+    })
+}
+
+/// Everything wrong with `sizes` as the sizes on offer
+fn protected_server_size_faults(sizes: &[ProtectedServerSize]) -> Vec<String> {
+    let key = format!("{PROTECTED_CHANNELS_BLOCK}.server_sizes");
+    if sizes.is_empty() {
+        return vec![format!("{key} must name at least one size")];
+    }
+
+    let mut faults = Vec::new();
+    for (at, size) in sizes.iter().enumerate() {
+        let ProtectedServerSize { seats, devices } = *size;
+        if !PROTECTED_SERVER_SEAT_TIERS.contains(&seats) {
+            faults.push(format!(
+                "{key}[{at}].seats must be one of {PROTECTED_SERVER_SEAT_TIERS:?}, not {seats}"
+            ));
+        } else if seats > PROTECTED_SERVER_MAX_SEATS {
+            faults.push(format!(
+                "{key}[{at}].seats must be at most {PROTECTED_SERVER_MAX_SEATS}, not {seats}"
+            ));
+        }
+        if !(PROTECTED_SERVER_MIN_DEVICES..=PROTECTED_SERVER_MAX_DEVICES).contains(&devices) {
+            faults.push(format!(
+                "{key}[{at}].devices must be {PROTECTED_SERVER_MIN_DEVICES} to \
+                 {PROTECTED_SERVER_MAX_DEVICES}, not {devices}"
+            ));
+        }
+        if seats.saturating_mul(devices) > PROTECTED_SERVER_GROUP_DEVICES {
+            faults.push(format!(
+                "{key}[{at}] allows more than {PROTECTED_SERVER_GROUP_DEVICES} devices"
+            ));
+        }
+        if sizes[..at].iter().any(|earlier| earlier.seats == seats) {
+            faults.push(format!("{key}[{at}] repeats {seats} seats"));
+        }
+    }
+    faults
 }
 
 /// `blob_reconcile_grace_minutes` at least 1: 0 would leave a freshly
@@ -2364,6 +2519,10 @@ impl Default for ProtectedChannelFeatures {
             blob_reconcile_grace_minutes: Self::default_blob_reconcile_grace_minutes(),
             channel_egress_bytes_per_day: Self::default_channel_egress_bytes_per_day(),
             channel_egress_user_share_pct: Self::default_channel_egress_user_share_pct(),
+            servers: false,
+            server_max_text_channels: Self::default_server_max_text_channels(),
+            server_sizes: Self::default_server_sizes(),
+            server_faults: Vec::new(),
         }
     }
 }
@@ -2437,6 +2596,101 @@ impl ProtectedChannelFeatures {
 
     fn default_channel_egress_user_share_pct() -> u8 {
         25
+    }
+
+    fn default_server_max_text_channels() -> u32 {
+        10
+    }
+
+    fn default_server_sizes() -> Vec<ProtectedServerSize> {
+        vec![
+            ProtectedServerSize {
+                seats: 10,
+                devices: 4,
+            },
+            ProtectedServerSize {
+                seats: 25,
+                devices: 4,
+            },
+        ]
+    }
+
+    /// Reads the Protected server keys into the block. A key that is wrong
+    /// keeps its default and is recorded; one fault turns `servers` off
+    fn read_server_settings(
+        &mut self,
+        servers: Option<config::Value>,
+        channels: Option<config::Value>,
+        sizes: Option<config::Value>,
+    ) {
+        if let Some(value) = servers {
+            match value.into_bool() {
+                Ok(read) => self.servers = read,
+                Err(_) => self.server_faults.push(format!(
+                    "{PROTECTED_CHANNELS_BLOCK}.servers must be true or false"
+                )),
+            }
+        }
+
+        if let Some(value) = channels {
+            match protected_server_number(value) {
+                Some(read) => match protected_server_channel_fault(read) {
+                    None => self.server_max_text_channels = read,
+                    Some(fault) => self.server_faults.push(fault),
+                },
+                None => self.server_faults.push(format!(
+                    "{PROTECTED_CHANNELS_BLOCK}.server_max_text_channels must be a whole number"
+                )),
+            }
+        }
+
+        if let Some(value) = sizes {
+            match protected_server_sizes(value) {
+                Some(read) => {
+                    let faults = protected_server_size_faults(&read);
+                    if faults.is_empty() {
+                        self.server_sizes = read;
+                    }
+                    self.server_faults.extend(faults);
+                }
+                None => self.server_faults.push(format!(
+                    "{PROTECTED_CHANNELS_BLOCK}.server_sizes must be a list of \
+                     {{ seats = <number>, devices = <number> }}"
+                )),
+            }
+        }
+
+        if !self.server_faults.is_empty() {
+            self.servers = false;
+        }
+    }
+
+    /// Everything wrong with the Protected server settings: what the load
+    /// recorded, and the values as they are now
+    pub fn server_setting_faults(&self) -> Vec<String> {
+        let mut faults = self.server_faults.clone();
+        faults.extend(protected_server_channel_fault(
+            self.server_max_text_channels,
+        ));
+        faults.extend(protected_server_size_faults(&self.server_sizes));
+        faults
+    }
+
+    /// Most KeyPackages one person may claim from one other person a minute,
+    /// over all groups: each of their devices once in every text channel of
+    /// the largest server on offer, and 20 to spare. Never below 60
+    pub fn key_package_claims_per_minute(&self) -> u32 {
+        let devices = self
+            .server_sizes
+            .iter()
+            .map(|size| size.devices)
+            .max()
+            .unwrap_or_default()
+            .min(PROTECTED_SERVER_MAX_DEVICES);
+        let channels = self
+            .server_max_text_channels
+            .min(PROTECTED_SERVER_MAX_TEXT_CHANNELS);
+        (devices * channels + 20).max(60)
     }
 }
 
@@ -4570,6 +4824,21 @@ pub struct Features {
     pub advanced: FeaturesAdvanced,
 }
 
+impl Features {
+    /// Whether Protected servers may be created: `servers` is on, its
+    /// settings are good, and so is every switch such a server depends on
+    pub fn can_create_protected_servers(&self) -> bool {
+        let protected = &self.protected_channels;
+        protected.servers
+            && protected.server_setting_faults().is_empty()
+            && protected.enabled
+            && protected.formats_v2
+            && protected.history_setting
+            && self.e2ee_enabled
+            && self.media_e2ee_enabled
+    }
+}
+
 #[derive(Deserialize, Debug, Clone)]
 pub struct Sentry {
     pub api: String,
@@ -4599,6 +4868,12 @@ pub struct Settings {
 }
 
 impl Settings {
+    /// Settings that were wrong at load and turned their feature off instead
+    /// of stopping the program
+    pub fn startup_faults(&self) -> Vec<String> {
+        self.features.protected_channels.server_setting_faults()
+    }
+
     pub fn preflight_checks(&self) {
         if self.api.smtp.host.is_empty() {
             log::warn!("No SMTP settings specified! Remember to configure email.");
@@ -4694,16 +4969,29 @@ pub async fn setup_logging(release: &'static str, dsn: String) -> Option<sentry:
     }
 }
 
+/// Reports each fault of `Settings::startup_faults` as an error. Call it
+/// once logging is set up
+#[cfg(feature = "sentry")]
+pub fn log_startup_faults(faults: &[String]) {
+    for fault in faults {
+        let message = format!("Startup fault, the feature stays off: {fault}");
+        log::error!("{message}");
+        capture_message(&message, Level::Error);
+    }
+}
+
 #[cfg(feature = "sentry")]
 #[macro_export]
 macro_rules! configure {
     ($application: ident) => {
         let config = $crate::config().await;
+        let startup_faults = config.startup_faults();
         let _sentry = $crate::setup_logging(
             concat!(env!("CARGO_PKG_NAME"), "@", env!("CARGO_PKG_VERSION")),
             config.sentry.$application,
         )
         .await;
+        $crate::log_startup_faults(&startup_faults);
     };
 }
 
@@ -6457,7 +6745,7 @@ mod protected_channels_config_tests {
 
     use config::{Config, ConfigError, Environment, File, FileFormat};
 
-    use super::{ProtectedChannelFeatures, Settings};
+    use super::{Features, ProtectedChannelFeatures, ProtectedServerSize, Settings};
 
     fn embedded() -> File<config::FileSourceString, FileFormat> {
         File::from_str(include_str!("../Revolt.toml"), FileFormat::Toml)
@@ -7153,6 +7441,274 @@ mod protected_channels_config_tests {
         assert!(!protected.recovery_signer_rule);
         assert!(!protected.owner_recovery);
         assert!(!protected.enabled);
+    }
+
+    /// The switches a Protected server needs, all on
+    const SERVERS_ON: &str = "[features]\ne2ee_enabled = true\nmedia_e2ee_enabled = true\n\
+         [features.protected_channels]\nenabled = true\nformats_v2 = true\n\
+         history_setting = true\nservers = true\n";
+
+    fn sizes(pairs: &[(u32, u32)]) -> Vec<ProtectedServerSize> {
+        pairs
+            .iter()
+            .map(|(seats, devices)| ProtectedServerSize {
+                seats: *seats,
+                devices: *devices,
+            })
+            .collect()
+    }
+
+    /// The Protected server keys at their defaults, `servers` off and
+    /// nothing recorded as wrong
+    fn assert_server_defaults(protected: &ProtectedChannelFeatures) {
+        assert!(!protected.servers);
+        assert_eq!(protected.server_max_text_channels, 10);
+        assert_eq!(protected.server_sizes, sizes(&[(10, 4), (25, 4)]));
+        assert_eq!(protected.server_setting_faults(), Vec::<String>::new());
+    }
+
+    /// Protected servers are off unless a config says otherwise, whether the
+    /// block is absent, present without the keys, or the test one.
+    ///
+    /// Control: `servers` defaulting to `true` in `Default` or in the
+    /// reader; a default size list of one entry.
+    #[test]
+    fn protected_servers_are_off_by_default() {
+        assert_server_defaults(&ProtectedChannelFeatures::default());
+        assert_server_defaults(&layered(""));
+        assert_server_defaults(&layered(
+            "[features.protected_channels]\nenabled = true\nformats_v2 = true\n",
+        ));
+        assert_server_defaults(&layered(include_str!("../Revolt.test.toml")));
+
+        let settings = try_layered("").expect("the embedded config");
+        assert!(!settings.features.can_create_protected_servers());
+        assert_eq!(settings.startup_faults(), Vec::<String>::new());
+    }
+
+    /// Each key is read, and moves nothing else in the block.
+    ///
+    /// Control: dropping the `read_server_settings` call leaves every
+    /// default.
+    #[test]
+    fn a_toml_override_sets_each_server_key() {
+        let protected = layered(
+            "[features.protected_channels]\nservers = true\nserver_max_text_channels = 3\n\
+             server_sizes = [{ seats = 25, devices = 2 }]\n",
+        );
+        assert!(protected.servers);
+        assert_eq!(protected.server_max_text_channels, 3);
+        assert_eq!(protected.server_sizes, sizes(&[(25, 2)]));
+        assert_eq!(protected.server_setting_faults(), Vec::<String>::new());
+        assert!(!protected.enabled);
+        assert_s2_defaults(&protected);
+        assert_s4_defaults(&protected);
+        assert_s3_defaults(&protected);
+    }
+
+    /// The environment form reaches the two keys it can express, and a size
+    /// list written there is a fault, not a stop.
+    ///
+    /// Control: taking only `ValueKind::I64` for a number refuses the
+    /// string the environment carries.
+    #[test]
+    fn environment_override_reaches_the_server_keys() {
+        let build = |vars: &[(&str, &str)]| -> Settings {
+            let vars: HashMap<String, String> = vars
+                .iter()
+                .map(|(key, value)| {
+                    (
+                        format!("REVOLT__FEATURES__PROTECTED_CHANNELS__{key}"),
+                        value.to_string(),
+                    )
+                })
+                .collect();
+            Config::builder()
+                .add_source(embedded())
+                .add_source(
+                    Environment::with_prefix("REVOLT")
+                        .separator("__")
+                        .source(Some(vars)),
+                )
+                .build()
+                .expect("the config builds")
+                .try_deserialize()
+                .expect("the config deserializes")
+        };
+
+        let settings = build(&[("SERVERS", "true"), ("SERVER_MAX_TEXT_CHANNELS", "7")]);
+        let protected = &settings.features.protected_channels;
+        assert!(protected.servers);
+        assert_eq!(protected.server_max_text_channels, 7);
+        assert_eq!(settings.startup_faults(), Vec::<String>::new());
+
+        let settings = build(&[("SERVERS", "true"), ("SERVER_SIZES", "10x4")]);
+        assert!(!settings.features.protected_channels.servers);
+        assert_eq!(settings.startup_faults().len(), 1);
+    }
+
+    /// A wrong value never fails the load: the key keeps its default,
+    /// `servers` reads false although the file turns it on, and the fault
+    /// names the key.
+    ///
+    /// Controls: returning an error for a fault fails the load; not turning
+    /// `servers` off, or dropping one check of
+    /// `protected_server_size_faults`, fails its own case.
+    #[test]
+    fn a_bad_server_value_turns_servers_off_and_loads() {
+        let cases: &[(&str, &str)] = &[
+            ("servers", "servers = \"perhaps\""),
+            ("server_max_text_channels", "server_max_text_channels = 0"),
+            ("server_max_text_channels", "server_max_text_channels = 11"),
+            ("server_max_text_channels", "server_max_text_channels = -1"),
+            (
+                "server_max_text_channels",
+                "server_max_text_channels = \"many\"",
+            ),
+            ("server_max_text_channels", "server_max_text_channels = 2.5"),
+            ("server_sizes", "server_sizes = []"),
+            ("server_sizes", "server_sizes = 10"),
+            ("server_sizes", "server_sizes = [10, 25]"),
+            ("server_sizes", "server_sizes = [{ seats = 10 }]"),
+            (
+                "server_sizes",
+                "server_sizes = [{ seats = 10, devises = 4 }]",
+            ),
+            (
+                "server_sizes",
+                "server_sizes = [{ seats = 10, devices = 4, price = 1 }]",
+            ),
+            // Not a size with a price
+            (
+                "server_sizes",
+                "server_sizes = [{ seats = 12, devices = 4 }]",
+            ),
+            // Above the seats and the devices the code allows
+            (
+                "server_sizes",
+                "server_sizes = [{ seats = 50, devices = 2 }]",
+            ),
+            (
+                "server_sizes",
+                "server_sizes = [{ seats = 10, devices = 5 }]",
+            ),
+            // One device leaves no room for a second owner device
+            (
+                "server_sizes",
+                "server_sizes = [{ seats = 10, devices = 1 }]",
+            ),
+            (
+                "server_sizes",
+                "server_sizes = [{ seats = 10, devices = 4 }, { seats = 10, devices = 2 }]",
+            ),
+        ];
+
+        for (key, line) in cases {
+            // `servers` is in `SERVERS_ON`, and TOML takes a key once
+            let base = if *key == "servers" {
+                SERVERS_ON.replace("servers = true\n", "")
+            } else {
+                SERVERS_ON.to_string()
+            };
+            let settings = try_layered(&format!("{base}{line}\n"))
+                .unwrap_or_else(|error| panic!("{line}: stopped the load: {error}"));
+            let protected = &settings.features.protected_channels;
+
+            assert!(!protected.servers, "{line}: servers");
+            assert!(!settings.features.can_create_protected_servers(), "{line}");
+            assert_eq!(protected.server_max_text_channels, 10, "{line}");
+            assert_eq!(protected.server_sizes, sizes(&[(10, 4), (25, 4)]), "{line}");
+            // The rest of the block is read as written
+            assert!(protected.enabled, "{line}");
+            assert!(protected.formats_v2, "{line}");
+
+            let faults = settings.startup_faults();
+            assert_eq!(faults.len(), 1, "{line}: {faults:?}");
+            assert!(
+                faults[0].starts_with(&format!("features.protected_channels.{key}")),
+                "{line}: {faults:?}"
+            );
+        }
+    }
+
+    /// A wrong Protected server key doesn't soften the checks of the others:
+    /// a value that failed the load before still does.
+    ///
+    /// Control: answering the default block when the derived reader fails.
+    #[test]
+    fn the_other_keys_still_fail_the_load() {
+        assert_refused(
+            "[features.protected_channels]\nserver_sizes = []\nstorage_max_share_pct = 0\n",
+            "storage_max_share_pct",
+        );
+    }
+
+    /// Protected servers can be created only with every switch they need on
+    /// and good settings.
+    ///
+    /// Control: dropping any one condition of `can_create_protected_servers`
+    /// fails that switch's case; dropping the settings check fails the last
+    /// three.
+    #[test]
+    fn protected_servers_need_every_switch() {
+        let on = try_layered(SERVERS_ON).expect("the config").features;
+        assert!(on.can_create_protected_servers());
+
+        let switches: &[(&str, fn(&mut Features))] = &[
+            ("servers", |features| {
+                features.protected_channels.servers = false
+            }),
+            ("enabled", |features| {
+                features.protected_channels.enabled = false
+            }),
+            ("formats_v2", |features| {
+                features.protected_channels.formats_v2 = false
+            }),
+            ("history_setting", |features| {
+                features.protected_channels.history_setting = false
+            }),
+            ("e2ee_enabled", |features| features.e2ee_enabled = false),
+            ("media_e2ee_enabled", |features| {
+                features.media_e2ee_enabled = false
+            }),
+            // Values set in code, past the reader
+            ("server_sizes", |features| {
+                features.protected_channels.server_sizes.clear()
+            }),
+            ("server_max_text_channels", |features| {
+                features.protected_channels.server_max_text_channels = 11
+            }),
+            ("server_faults", |features| {
+                features
+                    .protected_channels
+                    .server_faults
+                    .push("a fault".to_string())
+            }),
+        ];
+        for (name, turn_off) in switches {
+            let mut features = on.clone();
+            turn_off(&mut features);
+            assert!(!features.can_create_protected_servers(), "{name}");
+        }
+    }
+
+    /// The claim total follows the largest devices-per-person on offer and
+    /// the channel limit, never above the code limits and never below 60.
+    ///
+    /// Control: without the floor the small offer reads 24; without the caps
+    /// the last case reads 520.
+    #[test]
+    fn the_claim_total_follows_the_offer() {
+        let mut protected = ProtectedChannelFeatures::default();
+        assert_eq!(protected.key_package_claims_per_minute(), 60);
+
+        protected.server_sizes = sizes(&[(10, 2)]);
+        protected.server_max_text_channels = 2;
+        assert_eq!(protected.key_package_claims_per_minute(), 60);
+
+        protected.server_sizes = sizes(&[(25, 20)]);
+        protected.server_max_text_channels = 25;
+        assert_eq!(protected.key_package_claims_per_minute(), 60);
     }
 }
 

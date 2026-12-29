@@ -48,6 +48,15 @@ pub async fn create_webhook(
         return Err(create_error!(ChannelProtected));
     }
 
+    // Nor does a voice channel without a text chat, nor any channel of a
+    // Protected server. A failed read of the server refuses.
+    channel.refuse_no_text()?;
+    if let Some(server) = channel.server() {
+        if db.fetch_server(server).await?.protected_mode {
+            return Err(create_error!(InvalidOperation));
+        }
+    }
+
     // For the same reason a group marked encrypted-only gets none, refused
     // at the same point.
     e2ee_only::plain_write_allowed_unauthored(&config().await.features.e2ee, &channel)?;

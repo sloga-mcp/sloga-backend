@@ -15,6 +15,21 @@ use revolt_result::Result;
 impl AbstractChannels for ReferenceDb {
     /// Insert a new channel in the database
     async fn insert_channel(&self, channel: &Channel) -> Result<()> {
+        // A server that is not stored is an ordinary one: its first channel
+        // is inserted before its row. A server's kind never changes, so
+        // `servers` is released before `channels` is taken.
+        if let Some(server_id) = channel.server() {
+            let protected_server = self
+                .servers
+                .lock()
+                .await
+                .get(server_id)
+                .is_some_and(|server| server.protected_mode);
+            if protected_server && !channel.fits_protected_server() {
+                return Err(create_error!(InvalidOperation));
+            }
+        }
+
         let mut channels = self.channels.lock().await;
         if let Entry::Vacant(entry) = channels.entry(channel.id().to_string()) {
             entry.insert(channel.clone());
@@ -216,6 +231,9 @@ impl AbstractChannels for ReferenceDb {
             if channel.sets_field_refused_on_protected() && channel_data.is_protected() {
                 return Err(create_error!(ChannelProtected));
             }
+            if channel_data.is_no_text() && channel.refused_on_no_text(&remove) {
+                return Err(create_error!(InvalidOperation));
+            }
 
             channel_data.apply_options(channel.to_owned());
             channel_data.remove_fields(remove);
@@ -241,6 +259,9 @@ impl AbstractChannels for ReferenceDb {
 
         if channel.sets_field_refused_on_protected() && channel_data.is_protected() {
             return Err(create_error!(ChannelProtected));
+        }
+        if channel_data.is_no_text() && channel.refused_on_no_text(&remove) {
+            return Err(create_error!(InvalidOperation));
         }
 
         if let VoiceExpectation::Stored(expected) = expected {

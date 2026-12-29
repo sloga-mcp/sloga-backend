@@ -33,6 +33,9 @@ async fn resolve_open_sheet(
     let permissions = calculate_channel_permissions(&mut query).await;
     permissions.throw_if_lacking_channel_permission(ChannelPermission::ViewChannel)?;
 
+    // A voice channel without a text chat holds no sheet to reserve on.
+    permission_channel.refuse_no_text()?;
+
     // A reserve row is server-validated plaintext, so a protected channel
     // (or a thread under one) takes no row and no retraction (design 7.4
     // "S4"); protect locks the open sheets itself. After the ViewChannel

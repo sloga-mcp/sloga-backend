@@ -100,6 +100,9 @@ pub async fn interaction_modal(
     let permissions = calculate_channel_permissions(&mut query).await;
     permissions.throw_if_lacking_channel_permission(ChannelPermission::SendMessage)?;
 
+    // No form is opened in a voice channel without a text chat.
+    permission_channel.refuse_no_text()?;
+
     // A thread is judged by its parent: a thread under a protected channel
     // takes no bot traffic either. An encrypted-only group takes no form.
     crate::util::interactions::ensure_interactions_allowed_in(

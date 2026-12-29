@@ -4802,6 +4802,7 @@ mod afk_backfill_tests {
             announcement: None,
             protected: false,
             protected_history: None,
+            no_text: false,
         }
     }
 

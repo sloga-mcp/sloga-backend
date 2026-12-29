@@ -1265,6 +1265,7 @@ mod tests {
                 name: "RcReleaseServer".to_string(),
                 description: None,
                 nsfw: None,
+                protected_mode: None,
             },
             &owner,
             false,

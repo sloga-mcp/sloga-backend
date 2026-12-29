@@ -2173,6 +2173,7 @@ mod tests {
                 announcement: None,
                 protected: false,
                 protected_history: None,
+                no_text: false,
             },
         );
         state.cache.channels.insert(
@@ -2382,6 +2383,7 @@ mod tests {
                 afk_timeout: None,
                 guest_voice_channel: None,
                 owner_is_creator: None,
+                protected_mode: false,
             },
         );
         state.cache.members.insert(

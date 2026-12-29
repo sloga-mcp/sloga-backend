@@ -90,7 +90,8 @@ pub async fn message_push_still_wanted(db: &Database, notification: &PushNotific
     )
 }
 
-/// Whether a queued push may still go out. Only a timed message's push can
+/// Whether a queued push may still go out. A seat request never does: no
+/// transport has a push for it. Of the rest only a timed message's push can
 /// be refused, and only it costs a lookup
 pub async fn push_still_wanted(db: &Database, kind: &PayloadKind) -> bool {
     match kind {
@@ -103,6 +104,7 @@ pub async fn push_still_wanted(db: &Database, kind: &PayloadKind) -> bool {
         | PayloadKind::BadgeUpdate(_)
         | PayloadKind::DmCallStartEnd(_)
         | PayloadKind::CalendarEvent(_) => true,
+        PayloadKind::ProtectedSeatRequest(_) => false,
     }
 }
 
@@ -111,7 +113,7 @@ mod tests {
     use std::time::{SystemTime, UNIX_EPOCH};
 
     use revolt_database::{
-        events::rabbit::PayloadKind,
+        events::rabbit::{PayloadKind, ProtectedSeatRequestPayload},
         iso8601_timestamp::{Duration, Timestamp},
         Database, DatabaseInfo, Message, MessageEphemeral,
     };
@@ -319,6 +321,12 @@ mod tests {
         assert!(message_push_still_wanted(&db, &untimed).await);
         assert!(push_still_wanted(&db, &PayloadKind::MessageNotification(untimed)).await);
         assert!(push_still_wanted(&db, &PayloadKind::BadgeUpdate(1)).await);
+
+        // Every transport asks this before it sends, so none sends a seat request
+        let seat_request = PayloadKind::ProtectedSeatRequest(ProtectedSeatRequestPayload {
+            server_id: "01SERVER".to_string(),
+        });
+        assert!(!push_still_wanted(&db, &seat_request).await);
 
         drop_test_db(&db).await;
     }

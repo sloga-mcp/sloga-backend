@@ -169,6 +169,10 @@ auto_derived!(
         pub granted_by: String,
         /// When it was first granted
         pub created_at: Timestamp,
+        /// Whether this row mirrors its Protected server's grant
+        /// (`server_protections`) instead of being a grant of its own
+        #[serde(default, skip_serializing_if = "crate::if_false")]
+        pub server_scope: bool,
     }
 
     /// One user's seat in one protected channel (2.3, `channel_seats`)
@@ -1777,7 +1781,8 @@ pub struct SeatListWriteInput<'a> {
     pub removal_reason: Option<&'a str>,
     /// `recovery_signer_rule` (7.1), read from the configuration by the
     /// driver: whether the signer continuity rule ([`signer_continuity`])
-    /// refuses a list. The handover floor is worked out either way.
+    /// refuses a list. A `server_scope` entitlement applies the rule
+    /// whatever this says. The handover floor is worked out either way.
     pub recovery_signer_rule: bool,
     /// What the route read from the identity directory about the submitting
     /// device and the caller's other devices. `None` is a caller that read
@@ -2086,6 +2091,11 @@ impl SeatListWriteDecision {
 pub fn plan_seat_list_write(input: &SeatListWriteInput<'_>) -> Result<SeatListWriteDecision> {
     let submission = input.submission;
     let now = input.now;
+    // The channel is one of a Protected server, whose seats are given for
+    // the whole server
+    let server_scope = input
+        .entitlement
+        .is_some_and(|entitlement| entitlement.server_scope);
 
     // Step 1: strict parse; the route channel and the declared signer
     // device must match the signed body
@@ -2186,7 +2196,8 @@ pub fn plan_seat_list_write(input: &SeatListWriteInput<'_>) -> Result<SeatListWr
     // The signer continuity rule and the handover floor, against the stored
     // row this transaction read (a genesis has none and is exempt). The
     // rule binds only the stored list's signer user and only while
-    // `recovery_signer_rule` is on; a list it does not admit is `NotOwner`.
+    // `recovery_signer_rule` is on, or always in a Protected server; a list
+    // it does not admit is `NotOwner`.
     // The floor is worked out on every write, whatever the flag says: a
     // list from a device that is neither the stored signer nor the target
     // of the last handover sets it to the length of the stored chain,
@@ -2206,7 +2217,7 @@ pub fn plan_seat_list_write(input: &SeatListWriteInput<'_>) -> Result<SeatListWr
                     &body.signer_device_id,
                     caller,
                 );
-                if input.recovery_signer_rule
+                if (input.recovery_signer_rule || server_scope)
                     && stored.signer_user_id == body.signer_user_id
                     && !continuity.admits_write(input.kind)
                 {
@@ -2298,6 +2309,21 @@ pub fn plan_seat_list_write(input: &SeatListWriteInput<'_>) -> Result<SeatListWr
     // released seat, say, which only the step-7 recovery list reactivates).
     if input.kind == SeatListWriteKind::Wipe && (!claimed.is_empty() || !released.is_empty()) {
         return Err(invalid("the history wipe changes no seat"));
+    }
+
+    // One channel's list adds nobody in a Protected server. The signer's own
+    // seat may come back while the stored list still names them: that adds
+    // no one, and without it the owner could publish nothing at all.
+    if server_scope && !claimed.is_empty() {
+        let signer_listed = match input.stored {
+            Some(stored) => SeatListBody::parse(&stored.body)?
+                .seats
+                .contains(&body.signer_user_id),
+            None => false,
+        };
+        if !signer_listed || claimed.iter().any(|user| *user != body.signer_user_id) {
+            return Err(create_error!(InvalidOperation));
+        }
     }
 
     // Step 4d (S2-D20): a list that releases anyone carries a reason. Here,

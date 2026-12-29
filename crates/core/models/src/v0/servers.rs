@@ -1,5 +1,6 @@
 use super::{Channel, File, RE_COLOUR};
 
+use iso8601_timestamp::Timestamp;
 use revolt_permissions::{Override, OverrideField};
 use std::collections::HashMap;
 
@@ -125,6 +126,16 @@ auto_derived_partial!(
         /// none chosen
         #[cfg_attr(feature = "serde", serde(skip_serializing_if = "Option::is_none"))]
         pub guest_voice_channel: Option<String>,
+
+        /// Whether this is a Protected server: every text channel is
+        /// end-to-end encrypted, and every voice channel takes encrypted
+        /// calls only and has no text chat. Set when the server is created
+        /// and never changed afterwards
+        #[cfg_attr(
+            feature = "serde",
+            serde(skip_serializing_if = "crate::if_false", default)
+        )]
+        pub protected_mode: bool,
     },
     "PartialServer"
 );
@@ -222,6 +233,56 @@ auto_derived!(
         /// Whether this server is age-restricted
         #[cfg_attr(feature = "serde", serde(skip_serializing_if = "Option::is_none"))]
         pub nsfw: Option<bool>,
+        /// Whether to create a Protected server
+        #[cfg_attr(
+            feature = "serde",
+            serde(default, skip_serializing_if = "Option::is_none")
+        )]
+        pub protected_mode: Option<bool>,
+    }
+
+    /// A channel id reserved for a protected channel in a Protected server
+    pub struct ResponseChannelReservation {
+        /// The id the channel must be created with
+        pub channel_id: String,
+        /// When the reservation lapses
+        pub expires_at: Timestamp,
+    }
+
+    /// Privileged: grant (or resize) a Protected server
+    pub struct DataGrantServerEntitlement {
+        /// Most people seated at once across the whole server
+        pub seats: u32,
+    }
+
+    /// One person's place in a Protected server, as its owner sees it
+    pub struct ProtectedServerSlot {
+        /// User id
+        pub user_id: String,
+        /// Ids of the channels the user is seated in
+        pub channels: Vec<String>,
+        /// Until when the slot stays taken after the last seat was released
+        #[cfg_attr(
+            feature = "serde",
+            serde(default, skip_serializing_if = "Option::is_none")
+        )]
+        pub cooldown_until: Option<Timestamp>,
+    }
+
+    /// Someone asking for a seat in a Protected server
+    pub struct ProtectedServerSeatRequest {
+        /// User id
+        pub user_id: String,
+        /// When they asked
+        pub at: Timestamp,
+    }
+
+    /// Slots and seat requests of a Protected server, for its owner only
+    pub struct ResponseProtectedServerMembers {
+        /// Slots in use, cooling ones included
+        pub slots: Vec<ProtectedServerSlot>,
+        /// Open seat requests
+        pub requests: Vec<ProtectedServerSeatRequest>,
     }
 
     /// Information about new role to create
@@ -448,5 +509,67 @@ mod tests {
             serde_json::to_value(FieldsServer::GuestVoiceChannel).expect("`Value`"),
             json!("GuestVoiceChannel")
         );
+    }
+
+    /// Absent on an ordinary server, in the object and in the partial
+    #[test]
+    fn protected_mode_is_absent_unless_set() {
+        let server: Server = serde_json::from_value(server_json()).expect("`Server`");
+        assert!(!server.protected_mode);
+        assert_eq!(
+            serde_json::to_value(&server).expect("`Value`"),
+            server_json()
+        );
+        assert_eq!(
+            serde_json::to_value(PartialServer::default()).expect("`Value`"),
+            json!({})
+        );
+
+        let mut input = server_json();
+        input["protected_mode"] = json!(true);
+        let server: Server = serde_json::from_value(input.clone()).expect("`Server`");
+        assert!(server.protected_mode);
+        assert_eq!(serde_json::to_value(&server).expect("`Value`"), input);
+    }
+
+    #[test]
+    fn create_payload_takes_protected_mode_and_does_without() {
+        let old: DataCreateServer =
+            serde_json::from_value(json!({ "name": "Server" })).expect("`DataCreateServer`");
+        assert_eq!(old.protected_mode, None);
+        assert!(serde_json::to_value(&old)
+            .expect("`Value`")
+            .get("protected_mode")
+            .is_none());
+
+        let new: DataCreateServer =
+            serde_json::from_value(json!({ "name": "Server", "protected_mode": true }))
+                .expect("`DataCreateServer`");
+        assert_eq!(new.protected_mode, Some(true));
+    }
+
+    #[test]
+    fn protected_server_shapes() {
+        const AT: &str = "2026-10-01T00:00:00.000Z";
+
+        let wire = json!({ "channel_id": "01CHANNEL", "expires_at": AT });
+        let reservation: ResponseChannelReservation =
+            serde_json::from_value(wire.clone()).expect("`ResponseChannelReservation`");
+        assert_eq!(serde_json::to_value(&reservation).expect("`Value`"), wire);
+
+        let grant: DataGrantServerEntitlement =
+            serde_json::from_value(json!({ "seats": 10 })).expect("`DataGrantServerEntitlement`");
+        assert_eq!(grant.seats, 10);
+
+        let wire = json!({
+            "slots": [
+                { "user_id": "01A", "channels": ["01CHANNEL"] },
+                { "user_id": "01B", "channels": [], "cooldown_until": AT }
+            ],
+            "requests": [{ "user_id": "01C", "at": AT }]
+        });
+        let members: ResponseProtectedServerMembers =
+            serde_json::from_value(wire.clone()).expect("`ResponseProtectedServerMembers`");
+        assert_eq!(serde_json::to_value(&members).expect("`Value`"), wire);
     }
 }

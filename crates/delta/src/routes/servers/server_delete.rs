@@ -1,4 +1,5 @@
 use revolt_database::{
+    prot_check_server_delete,
     util::{
         guest_teardown::{finish_guest_removal, GuestRemovalCause, GuestScope},
         reference::Reference,
@@ -36,6 +37,10 @@ pub async fn delete(
         if user.is_guest() {
             return Err(create_error!(GuestNotAllowed));
         }
+
+        // Asked before any call is ended: a server whose delete is refused
+        // keeps its calls
+        prot_check_server_delete(db, &server.id).await?;
 
         for channel_id in &server.channels {
             delete_voice_channel(
@@ -132,6 +137,23 @@ mod test {
     };
     use revolt_models::v0;
     use rocket::http::{Header, Status};
+
+    /// A delete that will be refused ends no call: the route asks before its
+    /// first `delete_voice_channel`. Control: the question moved below the
+    /// loop, or dropped.
+    #[test]
+    fn a_refused_delete_is_known_before_any_call_ends() {
+        const SOURCE: &str = include_str!("server_delete.rs");
+
+        let body = &SOURCE[..SOURCE.find("#[cfg(test)]").expect("the tests")];
+        let position = |needle: &str| {
+            assert_eq!(body.matches(needle).count(), 1, "`{needle}`");
+            body.find(needle).expect("counted above")
+        };
+        let question = position("prot_check_server_delete(db, &server.id).await?;");
+        assert!(position("if server.owner == user.id {") < question);
+        assert!(question < position("            delete_voice_channel("));
+    }
 
     // ---- behavior (needs RabbitMQ and Redis) ------------------------------
     //

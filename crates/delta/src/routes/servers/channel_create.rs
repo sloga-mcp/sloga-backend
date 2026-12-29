@@ -43,6 +43,12 @@ pub async fn create_server_channel(
     let permissions = calculate_server_permissions(&mut query).await;
     permissions.throw_if_lacking_channel_permission(ChannelPermission::ManageChannel)?;
 
+    // No channel can be added to a Protected server yet, whatever its kind
+    // and whether or not it is meant as the AFK channel.
+    if server.protected_mode {
+        return Err(create_error!(InvalidOperation));
+    }
+
     // Voice settings are checked and put in their stored form before
     // anything is created, and after the permission check: the rules bind
     // the server owner too. A body with no `voice` is not touched.

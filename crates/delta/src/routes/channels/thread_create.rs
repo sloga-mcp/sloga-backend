@@ -37,6 +37,9 @@ pub async fn create_thread(
     permissions.throw_if_lacking_channel_permission(ChannelPermission::ViewChannel)?;
     permissions.throw_if_lacking_channel_permission(ChannelPermission::SendMessage)?;
 
+    // A voice channel without a text chat takes no thread.
+    permission_channel.refuse_no_text()?;
+
     // A protected channel takes no plaintext-named thread (decision 18 (W2)):
     // refused after the permission checks, so a non-viewer gets the same
     // answer as for any channel, and before the thread row, the auto-join
@@ -76,6 +79,9 @@ pub async fn create_thread_from_message(
     let permissions = calculate_channel_permissions(&mut query).await;
     permissions.throw_if_lacking_channel_permission(ChannelPermission::ViewChannel)?;
     permissions.throw_if_lacking_channel_permission(ChannelPermission::SendMessage)?;
+
+    // A voice channel without a text chat takes no thread.
+    permission_channel.refuse_no_text()?;
 
     // As in `create_thread`, and before the message lookup: a protected
     // channel's messages never anchor a thread.

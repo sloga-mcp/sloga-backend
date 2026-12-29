@@ -162,6 +162,12 @@ auto_derived!(
             /// overflowed the stack of debug-build route futures.
             #[serde(default, skip_serializing_if = "Option::is_none")]
             protected_history: Option<Box<ProtectedHistory>>,
+
+            /// Whether this is a voice channel without a text chat. Set when
+            /// the channel is created in a Protected server and never
+            /// changed: it is not in `PartialChannel` or `FieldsChannel`.
+            #[serde(skip_serializing_if = "crate::if_false", default)]
+            no_text: bool,
         },
         /// Thread belonging to a server text channel
         Thread {
@@ -469,6 +475,13 @@ impl VoiceInformation {
     pub fn guests_allowed(&self) -> bool {
         self.mode() == VoiceE2eeMode::Open && self.allow_guests == Some(true)
     }
+
+    /// Whether these are the settings a voice channel without a text chat
+    /// has to keep: mode Encrypted only, spelled out, and no guests. No mode
+    /// means Automatic, so it does not count
+    pub fn encrypted_only_without_guests(&self) -> bool {
+        self.mode() == VoiceE2eeMode::EncryptedOnly && self.allow_guests != Some(true)
+    }
 }
 
 impl PartialChannel {
@@ -481,6 +494,25 @@ impl PartialChannel {
     /// be stale across a concurrent protect.
     pub fn sets_field_refused_on_protected(&self) -> bool {
         self.voice.is_some() || self.announcement == Some(true)
+    }
+
+    /// Whether this update, with the fields in `remove`, does something a
+    /// voice channel without a text chat (`no_text`) never takes: removing
+    /// `voice`, storing `voice` with a mode other than Encrypted only (no
+    /// mode included, which is Automatic) or with guests let in, or
+    /// `announcement: Some(true)`.
+    ///
+    /// Judges the settings about to be stored, so a caller merges a partial
+    /// edit into the stored settings first. `Channel::update` and
+    /// `Channel::update_if_voice` refuse it before anything is changed, and
+    /// both drivers refuse it in the write itself (`InvalidOperation`).
+    pub fn refused_on_no_text(&self, remove: &[FieldsChannel]) -> bool {
+        remove.contains(&FieldsChannel::Voice)
+            || self.announcement == Some(true)
+            || self
+                .voice
+                .as_ref()
+                .is_some_and(|voice| !voice.encrypted_only_without_guests())
     }
 }
 
@@ -632,6 +664,7 @@ impl Channel {
                 announcement: data.announcement.filter(|v| *v),
                 protected: false,
                 protected_history: None,
+                no_text: false,
             },
             v0::LegacyServerChannelType::Voice => Channel::TextChannel {
                 id: id.clone(),
@@ -649,6 +682,7 @@ impl Channel {
                 announcement: None,
                 protected: false,
                 protected_history: None,
+                no_text: false,
             },
             v0::LegacyServerChannelType::Forum => Channel::Forum {
                 id: id.clone(),
@@ -1368,6 +1402,44 @@ impl Channel {
         )
     }
 
+    /// Whether this is a voice channel without a text chat
+    pub(crate) fn is_no_text(&self) -> bool {
+        matches!(self, Channel::TextChannel { no_text: true, .. })
+    }
+
+    /// Refuse any message in a voice channel without a text chat, plain or
+    /// encrypted (`ChannelProtected`). Every other channel passes.
+    ///
+    /// A route that writes content asks this right after its permission
+    /// check; both drivers' `insert_message` ask it again.
+    pub fn refuse_no_text(&self) -> Result<()> {
+        if self.is_no_text() {
+            return Err(create_error!(ChannelProtected));
+        }
+
+        Ok(())
+    }
+
+    /// Whether both drivers' `insert_channel` store this channel in a
+    /// Protected server: only a voice channel without a text chat, with mode
+    /// Encrypted only and no guests, that is not an announcement channel.
+    ///
+    /// A channel marked `protected` is not taken either: its first seat list
+    /// has to be stored with it, which this insert does not do.
+    pub(crate) fn fits_protected_server(&self) -> bool {
+        match self {
+            Channel::TextChannel {
+                voice: Some(voice),
+                announcement,
+                protected: false,
+                protected_history: None,
+                no_text: true,
+                ..
+            } => voice.encrypted_only_without_guests() && *announcement != Some(true),
+            _ => false,
+        }
+    }
+
     /// Hold the protected-channel invariants (design 2.1, 7.4) over a
     /// partial before `update` applies or writes any of it, and return the
     /// partial to write.
@@ -1545,6 +1617,9 @@ impl Channel {
 
         // Before anything is mutated, written or broadcast.
         let partial = self.guard_protected_partial(partial)?;
+        if self.is_no_text() && partial.refused_on_no_text(&remove) {
+            return Err(create_error!(InvalidOperation));
+        }
 
         for field in &remove {
             self.remove_field(field);
@@ -1602,6 +1677,10 @@ impl Channel {
         let partial = self.guard_protected_partial(partial)?;
         if partial.voice.is_some() {
             remove.retain(|field| !matches!(field, FieldsChannel::Voice));
+        }
+        // On what is about to be stored, so after the line above.
+        if self.is_no_text() && partial.refused_on_no_text(&remove) {
+            return Err(create_error!(InvalidOperation));
         }
 
         let id = self.id().to_string();
@@ -2303,6 +2382,7 @@ mod tests {
             announcement: None,
             protected,
             protected_history: None,
+            no_text: false,
         }
     }
 
@@ -2546,6 +2626,26 @@ mod tests {
             );
             assert_eq!(bson::from_document::<Channel>(document).unwrap(), with);
         }
+    }
+
+    /// `no_text` is additive: a channel stored before it reads `false` and
+    /// is written back as it was; set, it is stored under its own key
+    #[test]
+    fn no_text_serde_is_additive() {
+        use crate::Channel;
+
+        let mut channel: Channel = serde_json::from_str(TEXT_CHANNEL_S2).unwrap();
+        assert_eq!(channel, text_channel(true));
+        assert_eq!(serde_json::to_string(&channel).unwrap(), TEXT_CHANNEL_S2);
+        assert!(!bson::to_document(&channel).unwrap().contains_key("no_text"));
+
+        let Channel::TextChannel { no_text, .. } = &mut channel else {
+            panic!("a text channel");
+        };
+        *no_text = true;
+        let document = bson::to_document(&channel).unwrap();
+        assert!(matches!(document.get_bool("no_text"), Ok(true)));
+        assert_eq!(bson::from_document::<Channel>(document).unwrap(), channel);
     }
 
     /// `Channel::update` refuses a partial carrying `protected_history` before
@@ -2862,6 +2962,7 @@ mod tests {
                 state: ChannelEntitlementState::Active,
                 granted_by: "admin".to_string(),
                 created_at: pc_now(),
+                server_scope: false,
             },
             pc_now(),
         )
@@ -3353,6 +3454,7 @@ mod tests {
                 announcement: None,
                 protected: false,
                 protected_history: None,
+                no_text: false,
             };
             let forum = Channel::Forum {
                 id: "F".to_string(),
@@ -4211,6 +4313,7 @@ mod guest_thread_tests {
             announcement: None,
             protected: false,
             protected_history: None,
+            no_text: false,
         }
     }
 
@@ -4402,6 +4505,7 @@ mod guest_second_layer_tests {
                 name: "Server".to_string(),
                 description: None,
                 nsfw: None,
+                protected_mode: None,
             },
             &owner,
             false,
@@ -4741,6 +4845,7 @@ mod voice_mode_tests {
             announcement: None,
             protected: false,
             protected_history: None,
+            no_text: false,
         }
     }
 

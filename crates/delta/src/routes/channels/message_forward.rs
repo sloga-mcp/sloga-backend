@@ -107,6 +107,10 @@ pub async fn message_forward(
     permissions.throw_if_lacking_channel_permission(ChannelPermission::ViewChannel)?;
     permissions.throw_if_lacking_channel_permission(ChannelPermission::SendMessage)?;
 
+    // A voice channel without a text chat takes no forward. Before slowmode,
+    // the nonce and the attachment copies.
+    permission_channel.refuse_no_text()?;
+
     // A protected channel only takes encrypted messages, and a forward is a
     // plaintext snapshot. Refused after the send check (same reasoning as
     // the source) and before the slowmode claim, the nonce and the

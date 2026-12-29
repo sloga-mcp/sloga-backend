@@ -590,6 +590,7 @@ mod tests {
                 reserved_until: None,
                 created_at: now,
                 updated_at: now,
+                pool: None,
             }
         }
 

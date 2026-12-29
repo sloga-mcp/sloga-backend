@@ -316,7 +316,8 @@ pub(crate) async fn notification_data(kind: PayloadKind) -> Result<Option<Notifi
             offset_ms: alert.offset_ms,
         },
 
-        PayloadKind::BadgeUpdate(_) => return Ok(None),
+        // Neither has an FCM message
+        PayloadKind::BadgeUpdate(_) | PayloadKind::ProtectedSeatRequest(_) => return Ok(None),
     }))
 }
 
@@ -617,6 +618,9 @@ mod tests {
                 offset_ms: None,
             }),
             PayloadKind::BadgeUpdate(3),
+            PayloadKind::ProtectedSeatRequest(ProtectedSeatRequestPayload {
+                server_id: "01SERVER".to_string(),
+            }),
         ]
     }
 
@@ -631,6 +635,7 @@ mod tests {
             PayloadKind::Generic(_) => "Generic",
             PayloadKind::DmCallStartEnd(_) => "DmCallStartEnd",
             PayloadKind::CalendarEvent(_) => "CalendarEvent",
+            PayloadKind::ProtectedSeatRequest(_) => "ProtectedSeatRequest",
         }
     }
 
@@ -744,6 +749,9 @@ mod tests {
             }
 
             PayloadKind::BadgeUpdate(_) => None,
+
+            // Newer than the extraction, and never sent
+            PayloadKind::ProtectedSeatRequest(_) => None,
         }
     }
 
@@ -759,7 +767,7 @@ mod tests {
             assert_eq!(actual, legacy_expected(legacy).await, "{name}");
         }
 
-        assert_eq!(seen.len(), 7, "every PayloadKind variant has a sample");
+        assert_eq!(seen.len(), 8, "every PayloadKind variant has a sample");
         Ok(())
     }
 
@@ -1016,7 +1024,7 @@ mod tests {
             }
         }
 
-        assert_eq!(others, 11, "every sample that is not a call was checked");
+        assert_eq!(others, 12, "every sample that is not a call was checked");
     }
 
     /// A ring may wait for a phone only as long as the call is still ringing.

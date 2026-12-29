@@ -54,6 +54,10 @@ pub async fn interaction_create(
     let permissions = calculate_channel_permissions(&mut query).await;
     permissions.throw_if_lacking_channel_permission(ChannelPermission::SendMessage)?;
 
+    // A voice channel without a text chat takes no command: nothing is stored
+    // and no bot is told.
+    permission_channel.refuse_no_text()?;
+
     // A protected channel carries only ciphertext: no bot may be addressed
     // there. Refused after the permission check (a caller who cannot send
     // here learns nothing about the flag) and before slowmode, the

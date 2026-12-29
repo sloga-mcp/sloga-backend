@@ -43,6 +43,9 @@ pub async fn webhook_execute(
         return Err(create_error!(ChannelProtected));
     }
 
+    // Nor does a voice channel without a text chat, refused at the same point
+    channel.refuse_no_text()?;
+
     // Nor does a group marked encrypted-only, refused at the same point. The
     // files the request named will never be claimed, so they are released
     // at once (a webhook's uploads carry the webhook's id as uploader).

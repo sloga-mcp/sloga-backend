@@ -933,6 +933,7 @@ mod tests {
             announcement: None,
             protected: false,
             protected_history: None,
+            no_text: false,
         };
         harness.db.insert_channel(&channel).await.expect("channel");
 
@@ -953,6 +954,7 @@ mod tests {
                     state: ChannelEntitlementState::Active,
                     granted_by: "admin".to_string(),
                     created_at: Timestamp::now_utc(),
+                    server_scope: false,
                 },
                 Timestamp::now_utc(),
             )

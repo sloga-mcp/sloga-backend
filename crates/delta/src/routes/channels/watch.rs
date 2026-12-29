@@ -255,6 +255,10 @@ pub async fn watch_create(
     let channel = target.as_channel(db).await?;
     let (voice_channel, permissions) = require_call_participant(db, &user, &channel).await?;
     require_start_permission(&channel, &permissions)?;
+
+    // What is being watched is relayed in the clear, so there is no party in
+    // a voice channel without a text chat
+    channel.refuse_no_text()?;
     require_plain_media_allowed(db, &user, &channel, auth_session.as_ref()).await?;
     validate_media(&data.media)?;
     require_tv_access(db, &user, &user.id, &data.media).await?;
@@ -299,6 +303,7 @@ pub async fn watch_update(
 
     let channel = target.as_channel(db).await?;
     let (voice_channel, permissions) = require_call_participant(db, &user, &channel).await?;
+    channel.refuse_no_text()?;
 
     let existing = fetch_watch_session(channel.id())
         .await?
@@ -355,6 +360,7 @@ pub async fn watch_host(
     let data = data.into_inner();
     let channel = target.as_channel(db).await?;
     let (voice_channel, permissions) = require_call_participant(db, &user, &channel).await?;
+    channel.refuse_no_text()?;
 
     let mut existing = fetch_watch_session(channel.id())
         .await?

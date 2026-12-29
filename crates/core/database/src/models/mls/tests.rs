@@ -760,6 +760,7 @@ async fn envelope_byte_budget_is_summed_per_device() {
             rejoin_intents: vec![],
             removed_reasons: vec![],
             control: false,
+            scope: None,
         };
 
         db.insert_e2ee_envelopes(&[make_envelope(1000), make_envelope(500)])
@@ -1088,6 +1089,7 @@ async fn grant_entitlement(db: &Database, channel_id: &str) {
             state: ChannelEntitlementState::Active,
             granted_by: "admin".to_string(),
             created_at: Timestamp::now_utc(),
+            server_scope: false,
         },
         Timestamp::now_utc(),
     )

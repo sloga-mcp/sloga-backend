@@ -693,6 +693,28 @@ impl MongoDb {
         Ok(())
     }
 
+    /// Whether the server exists and is a Protected server. A stored
+    /// `protected_mode` that is not a boolean counts as one.
+    async fn is_protected_server(
+        &self,
+        session: &mut ClientSession,
+        server_id: &str,
+    ) -> Attempt<bool> {
+        let server: Option<Document> = self
+            .col::<Document>(COL_SERVERS)
+            .find_one(doc! { "_id": server_id })
+            .projection(doc! { "protected_mode": 1 })
+            .session(&mut *session)
+            .await
+            .map_err(db_err("find_one", COL_SERVERS))?;
+        Ok(server.is_some_and(|server| {
+            !matches!(
+                server.get("protected_mode"),
+                None | Some(Bson::Null) | Some(Bson::Boolean(false))
+            )
+        }))
+    }
+
     async fn upsert_entitlement_attempt(
         &self,
         session: &mut ClientSession,
@@ -702,6 +724,22 @@ impl MongoDb {
         let existing = self
             .find_entitlement(session, &entitlement.channel_id)
             .await?;
+
+        // Nothing is granted to, or changed in, one channel of a Protected
+        // server
+        let mut server_ids = BTreeSet::from([entitlement.server_id.as_str()]);
+        let mut refused = entitlement.server_scope;
+        if let Some(existing) = &existing {
+            server_ids.insert(existing.server_id.as_str());
+            refused |= existing.server_scope;
+        }
+        for server_id in server_ids {
+            refused |= self.is_protected_server(session, server_id).await?;
+        }
+        if refused {
+            return Err(TxnFail::Refuse(create_error!(InvalidOperation)));
+        }
+
         let seats: Vec<ChannelSeat> = find_all(
             &self.col(COL_SEATS),
             doc! { "channel_id": &entitlement.channel_id },
@@ -763,7 +801,8 @@ impl MongoDb {
             doc! {
                 "server_id": server_id,
                 "granted_by": granted_by,
-                "source": "AdminGrant"
+                "source": "AdminGrant",
+                "server_scope": { "$ne": true }
             },
             session,
             COL_ENTITLEMENTS,
@@ -785,7 +824,8 @@ impl MongoDb {
                 .delete_one(doc! {
                     "_id": &row.id,
                     "granted_by": granted_by,
-                    "source": "AdminGrant"
+                    "source": "AdminGrant",
+                    "server_scope": { "$ne": true }
                 })
                 .session(&mut *session)
                 .await

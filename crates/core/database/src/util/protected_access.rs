@@ -60,6 +60,16 @@ pub fn barred_privileged(user: &User, server: &Server) -> bool {
     user.privileged && !(user.id == server.owner && server.owner_is_creator == Some(true))
 }
 
+/// Whether `user` has the staff shortcut in `server`: a privileged account
+/// passes the permission checks of an ordinary server, but in a Protected
+/// server it has only what its membership or ownership gives it.
+///
+/// Both permission calculators and the server and member edits ask this; code
+/// that acts on a server must not read `privileged` by itself.
+pub fn staff_shortcut(user: &User, server: &Server) -> bool {
+    user.privileged && !server.protected_mode
+}
+
 /// Whether the holder of an active seat in `channel` lacks access to it
 /// (6.3 "Reconciler"): true for a missing user (`user` is `None`), a
 /// non-member (`member` is `None`), a bot, a privileged (staff) account
@@ -497,7 +507,7 @@ mod tests {
     use super::{
         apply_release_plan, barred_privileged, chunked_uploader_keeps_access, plan_channel,
         reconcile_channel_at, reconcile_member_in_server_at, reconcile_server_at,
-        seat_holder_lacks_access, seat_release_cause_name, Changed,
+        seat_holder_lacks_access, seat_release_cause_name, staff_shortcut, Changed,
     };
     use crate::{
         AuditLogAction, AuditLogChange, AuditValue, BotInformation, Channel, ChannelEntitlement,
@@ -611,6 +621,7 @@ mod tests {
             announcement: None,
             protected: false,
             protected_history: None,
+            no_text: false,
         }
     }
 
@@ -671,6 +682,7 @@ mod tests {
                     state: ChannelEntitlementState::Active,
                     granted_by: "admin".to_string(),
                     created_at: at(0),
+                    server_scope: false,
                 },
                 at(0),
             )
@@ -1091,6 +1103,33 @@ mod tests {
         }
     }
 
+    /// Staff have their shortcut in an ordinary server and in no Protected
+    /// one, the server they created and own included. Control: the
+    /// `protected_mode` half dropped.
+    #[test]
+    fn staff_shortcut_is_off_in_a_protected_server() {
+        for (privileged, id, protected_mode, shortcut) in [
+            (false, USER_C, false, false),
+            (false, USER_C, true, false),
+            (false, USER_A, true, false),
+            (true, USER_C, false, true),
+            (true, USER_A, false, true),
+            (true, USER_C, true, false),
+            (true, USER_A, true, false),
+        ] {
+            let mut who = user(id);
+            who.privileged = privileged;
+            let mut of = server();
+            of.owner_is_creator = Some(true);
+            of.protected_mode = protected_mode;
+            assert_eq!(
+                staff_shortcut(&who, &of),
+                shortcut,
+                "{id}, staff: {privileged}, protected: {protected_mode}"
+            );
+        }
+    }
+
     /// #222: the list signer is never released, even when they match the
     /// predicate (a staff flag set on the owner after protect); the others
     /// still are. Control: no signer skip.
@@ -1504,6 +1543,7 @@ mod tests {
             reserved_until: Some(at(1)),
             created_at: at(0),
             updated_at: at(0),
+            pool: None,
         }
     }
 

@@ -693,13 +693,15 @@ mod tests {
     /// subscription leaves guest sessions out by itself. The plain lookup returns them,
     /// so a consumer using it has to skip them before it reads a subscription. The
     /// consumers cannot run here, so this is pinned on the source of every file in the
-    /// directory, a new one included.
+    /// directory, a new one included. The seat request consumer is the exception: it reads
+    /// no session and publishes nothing, which is what is pinned for it.
     #[test]
     fn every_inbound_consumer_skips_guest_sessions_before_reading_a_subscription() {
         let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/src/consumers/inbound");
 
         let mut filtered_lookup = 0;
         let mut skipping = 0;
+        let mut silent = 0;
 
         for entry in std::fs::read_dir(dir).expect("the inbound consumers") {
             let path = entry.expect("a directory entry").path();
@@ -709,6 +711,14 @@ mod tests {
             }
 
             let source = shipping(&std::fs::read_to_string(&path).expect("a consumer"));
+
+            if name.ends_with("protected_seat_request.rs") {
+                for absent in ["session", "self.db", "publish", "PayloadToService"] {
+                    assert!(!source.contains(absent), "{name}: `{absent}`");
+                }
+                silent += 1;
+                continue;
+            }
 
             let plain = source.matches(".fetch_sessions(").count();
             let reads = source.matches("session.subscription").count();
@@ -739,6 +749,6 @@ mod tests {
             skipping += 1;
         }
 
-        assert_eq!((filtered_lookup, skipping), (4, 4));
+        assert_eq!((filtered_lookup, skipping, silent), (4, 4, 1));
     }
 }

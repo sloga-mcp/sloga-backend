@@ -220,6 +220,10 @@ impl AbstractMessages for MongoDb {
     ///
     /// The same channel read refuses a row that is not a system message in a
     /// group marked encrypted-only (`Message::validate_e2ee_only_insert`).
+    /// Before that, it refuses every row, system messages and ciphertext
+    /// included, in a voice channel without a text chat
+    /// (`Channel::refuse_no_text`) and in a thread under one. That setting
+    /// never changes, so it needs no check after the insert.
     ///
     /// A message with `blob_ids` (S3) is the one case that IS a transaction:
     /// the insert and the claim of its blobs commit together or not at all
@@ -230,6 +234,9 @@ impl AbstractMessages for MongoDb {
     /// `DuplicateNonce` as below and claims nothing.
     async fn insert_message(&self, message: &Message) -> Result<()> {
         let channel = self.fetch_channel(&message.channel).await;
+        if let Ok(channel) = &channel {
+            channel.refuse_no_text()?;
+        }
         message.validate_e2ee_only_insert(&channel).await?;
         // Only an unprotected server text channel can become protected (2.1)
         let guard = matches!(
@@ -246,6 +253,9 @@ impl AbstractMessages for MongoDb {
             }
             _ => None,
         };
+        if let Some(Ok(parent)) = &parent {
+            parent.refuse_no_text()?;
+        }
         message.validate_protected_insert(channel, parent)?;
 
         // With files: insert and claim in one transaction. The shape check

@@ -711,6 +711,7 @@ async fn create(
         reserved_until: Some(reservation_deadline(now, &upload, &settings.block)?),
         created_at: now,
         updated_at: now,
+        pool: None,
     };
     if upload.path != blob.path {
         return Err(create_error!(InternalError));
@@ -2695,6 +2696,7 @@ pub(crate) mod tests {
             reserved_until: Some(later(now, IDLE_SECS)),
             created_at: now,
             updated_at: now,
+            pool: None,
         };
         db.insert_protected_blob_reserved(&row, 1_000_000_000, 100)
             .await

@@ -2223,6 +2223,7 @@ mod test {
                 version: 0,
                 created_at: now,
                 updated_at: now,
+                plan: v0::ProtPlan::Channel,
             })
             .await
             .expect("a launch goal");

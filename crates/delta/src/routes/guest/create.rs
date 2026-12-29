@@ -77,6 +77,11 @@ pub async fn create(
 
     let (server, invite_channel) = resolve_invite(db, &data.invite).await?;
 
+    // A guest has no encryption device, so a Protected server takes none
+    if server.protected_mode {
+        return Err(create_error!(GuestNotAllowed));
+    }
+
     // The Welcome server, a mature server, a server that has not turned
     // guests on and a full server are refused before anything is written
     if let Some(refusal) = guest::server_refusal(db, &server).await? {
@@ -1632,9 +1637,11 @@ mod tests {
         rt().block_on(a_mature_server_never_takes_a_guest_case())
     }
 
-    /// A mature server with guests turned on in its row.
+    /// A mature server with guests turned on in its row, and a Protected one
+    /// with the same.
     ///
-    /// Fails if: its invite advertises guests; an invite to it makes a
+    /// Fails if: `protected_mode` is not read by `server_refusal` or by
+    /// `row_takes_guests`; its invite advertises guests; an invite to it makes a
     /// guest; the refusal differs from the one a server that has not turned
     /// guests on gets, or leaves a row; or a server marked mature while a
     /// creation runs keeps the guest.
@@ -1646,6 +1653,21 @@ mod tests {
         // The control: not mature, it advertises guests
         assert_eq!(advert(&harness, &code).await, Some(true));
         assert!(guest::guests_allowed(&harness.db, &code, &server).await);
+        assert!(guest::row_takes_guests(&server));
+
+        // The same server as a Protected one
+        let protected = Server {
+            protected_mode: true,
+            ..server.clone()
+        };
+        assert!(!guest::guests_allowed(&harness.db, &code, &protected).await);
+        assert_eq!(
+            guest::server_refusal(&harness.db, &protected)
+                .await
+                .expect("an answer"),
+            Some(guest::GuestRefusal::NotOptedIn)
+        );
+        assert!(!guest::row_takes_guests(&protected));
 
         set_mature(&harness, &server.id, true).await;
         let mature = harness.db.fetch_server(&server.id).await.expect("`Server`");

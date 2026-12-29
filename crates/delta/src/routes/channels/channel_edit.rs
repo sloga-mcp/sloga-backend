@@ -140,6 +140,8 @@ pub async fn edit(
         return Err(create_error!(ChannelProtected));
     }
 
+    refuse_edit_on_no_text(&channel, &data)?;
+
     // The announcement flag only ever applies to plain server text channels
     // (never voice-flavoured text channels).
     if data.announcement.is_some()
@@ -834,6 +836,45 @@ fn voice_edit_refusal_error(refusal: VoiceEditRefusal) -> revolt_result::Error {
         | VoiceEditRefusal::GuestsNeedOpen
         | VoiceEditRefusal::MaxUsersConflict => create_error!(InvalidOperation),
     }
+}
+
+/// Refuse an edit that a voice channel without a text chat never takes:
+/// removing `voice`, a mode other than Encrypted only, letting guests in, or
+/// becoming an announcement channel (`PartialChannel::refused_on_no_text`,
+/// `InvalidOperation`). Every other channel passes.
+///
+/// The request is judged by the settings it would store, as
+/// `plan_voice_edit` merges them, so an edit of the user limit alone goes
+/// through and keeps the mode. `Channel::update_if_voice` and both drivers
+/// refuse the same edits; the route asks first, before it claims or deletes
+/// an icon.
+fn refuse_edit_on_no_text(channel: &Channel, data: &v0::DataEditChannel) -> Result<()> {
+    if channel.refuse_no_text().is_ok() {
+        return Ok(());
+    }
+
+    let clears_limit = data.remove.contains(&v0::FieldsChannel::VoiceMaxUsers);
+    let removes_voice = data.remove.contains(&v0::FieldsChannel::Voice);
+
+    let voice = if !removes_voice && (data.voice.is_some() || clears_limit) {
+        Some(
+            merge_voice_edit(channel.stored_voice(), data.voice.as_ref(), clears_limit)
+                .map_err(voice_edit_refusal_error)?,
+        )
+    } else {
+        None
+    };
+    let edit = PartialChannel {
+        voice,
+        announcement: data.announcement,
+        ..Default::default()
+    };
+
+    if removes_voice || edit.refused_on_no_text(&[]) {
+        return Err(create_error!(InvalidOperation));
+    }
+
+    Ok(())
 }
 
 /// What this edit stores in `voice`, or its refusal. No reads: the channel
@@ -2939,6 +2980,7 @@ mod tests {
             announcement: None,
             protected: false,
             protected_history: None,
+            no_text: false,
         }
     }
 

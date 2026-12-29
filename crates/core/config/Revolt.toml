@@ -285,6 +285,7 @@ fr_received_queue = "notifications.ingest.fr_received"   # friend request receiv
 dm_call_queue = "notifications.ingest.dm_call"   # direct message voice call
 generic_queue = "notifications.ingest.generic"           # generic messages (title + body)
 calendar_event_queue = "notifications.ingest.calendar_event" # calendar event invite/cancel/reminder
+protected_seat_request_queue = "notifications.ingest.protected_seat_request" # seat request in a Protected server
 ack_queue = "notifications.process.ack"                  # updates badges for apple devices
 
 
@@ -933,6 +934,10 @@ certs_per_week = 45                 # most first certificates requested in seven
 # other value fails the config at load, so every service refuses to start. The env
 # form needs the double underscore, e.g.
 # REVOLT__FEATURES__PROTECTED_CHANNELS__STORAGE_PER_SLOT_BYTES=2000000000.
+# The three server keys are the exception: a bad value there never stops a
+# service. The key keeps its default, servers reads false, and every service
+# logs an error naming the key when it starts. server_sizes is a list, so it
+# can only be set in a file, not in the environment.
 #
 # [features.protected_channels]
 # enabled = false              # master switch for growth (grants, protect, seating, adds)
@@ -956,6 +961,9 @@ certs_per_week = 45                 # most first certificates requested in seven
 # blob_reconcile_grace_minutes = 10        # S3: crond reaps an Attached blob whose message is gone only after this; >= 1
 # channel_egress_bytes_per_day = 50000000000  # S3: served bytes per channel per UTC day (50 GB); over it = 429, never a delete; > 0
 # channel_egress_user_share_pct = 25          # S3: share of that daily budget one member may use per UTC day; 1 to 100
+# servers = false                          # whether Protected servers may be created; also needs enabled, formats_v2, history_setting, e2ee_enabled, media_e2ee_enabled
+# server_max_text_channels = 10            # text channels per Protected server; 1 to 10
+# server_sizes = [{ seats = 10, devices = 4 }, { seats = 25, devices = 4 }]  # sizes on offer: seats 10 or 25, each once, devices per person 2 to 4
 
 [features.limits]
 

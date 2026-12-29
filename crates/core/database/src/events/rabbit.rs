@@ -147,6 +147,21 @@ impl CalendarEventPayload {
     }
 }
 
+/// Someone asked for a seat in a Protected server. Says which server and
+/// nothing else: not who asked
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct ProtectedSeatRequestPayload {
+    pub server_id: String,
+}
+
+/// The same as it is queued for the push daemon, with the person to tell
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct InternalProtectedSeatRequestPayload {
+    pub payload: ProtectedSeatRequestPayload,
+    /// Recipient user id
+    pub user: String,
+}
+
 #[derive(Serialize, Deserialize)]
 #[serde(tag = "type", content = "data")]
 #[allow(clippy::large_enum_variant)]
@@ -158,6 +173,7 @@ pub enum PayloadKind {
     Generic(GenericPayload),
     DmCallStartEnd(DmCallPayload),
     CalendarEvent(CalendarEventPayload),
+    ProtectedSeatRequest(ProtectedSeatRequestPayload),
 }
 
 #[derive(Serialize, Deserialize)]
@@ -186,7 +202,48 @@ pub struct AckEventPayload {
 
 #[cfg(test)]
 mod tests {
-    use super::{DmCallPayload, CALL_REASON_DECLINED};
+    use super::{
+        DmCallPayload, InternalProtectedSeatRequestPayload, PayloadKind,
+        ProtectedSeatRequestPayload, CALL_REASON_DECLINED,
+    };
+
+    /// The seat request kind names the server and nothing else, both as it is
+    /// queued for the push daemon and as it is handed to a transport
+    #[test]
+    fn a_seat_request_round_trips_with_the_server_only() {
+        let payload = ProtectedSeatRequestPayload {
+            server_id: "01SERVER".to_string(),
+        };
+
+        let queued = InternalProtectedSeatRequestPayload {
+            payload: payload.clone(),
+            user: "01OWNER".to_string(),
+        };
+        let wire = serde_json::to_value(&queued).expect("serializes");
+        assert_eq!(
+            wire,
+            serde_json::json!({ "payload": { "server_id": "01SERVER" }, "user": "01OWNER" })
+        );
+        assert_eq!(
+            serde_json::from_value::<InternalProtectedSeatRequestPayload>(wire)
+                .expect("deserializes"),
+            queued
+        );
+
+        let wire = serde_json::to_value(PayloadKind::ProtectedSeatRequest(payload.clone()))
+            .expect("serializes");
+        assert_eq!(
+            wire,
+            serde_json::json!({
+                "type": "ProtectedSeatRequest",
+                "data": { "server_id": "01SERVER" }
+            })
+        );
+        match serde_json::from_value::<PayloadKind>(wire).expect("deserializes") {
+            PayloadKind::ProtectedSeatRequest(decoded) => assert_eq!(decoded, payload),
+            _ => panic!("deserialized to another kind"),
+        }
+    }
 
     /// A push daemon or an app that predates the ring fields must see the payload it has
     /// always seen. An unset new field has to be left out, not sent as `null`: an extra

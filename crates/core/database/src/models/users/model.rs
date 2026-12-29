@@ -1791,7 +1791,8 @@ impl User {
         Ok(())
     }
 
-    /// Deletes the user along with:
+    /// Refused, with nothing deleted, while an owned server cannot be deleted
+    /// (`prot_check_server_delete`). Deletes the user along with:
     /// - deletes owned bots, servers and messages
     /// - removes user from all groups
     /// - releases the user's seat in every protected channel (and queues
@@ -1803,6 +1804,12 @@ impl User {
     ///   (`ProtectedChannelChanged`, 7.5)
     /// - clears relationships
     pub async fn delete(&mut self, db: &Database) -> Result<()> {
+        // Asked for every server first: one that cannot be deleted yet stops
+        // the deletion before anything is gone
+        for server in db.fetch_owned_servers(&self.id).await? {
+            crate::prot_check_server_delete(db, &server.id).await?;
+        }
+
         for bot in db.fetch_bots_by_user(&self.id).await? {
             bot.delete(db).await?;
         }
@@ -3875,6 +3882,7 @@ mod tests {
                 announcement: None,
                 protected: false,
                 protected_history: None,
+                no_text: false,
             })
             .await
             .unwrap();
@@ -3890,6 +3898,7 @@ mod tests {
                     state: ChannelEntitlementState::Active,
                     granted_by: "admin".to_string(),
                     created_at: at_base(),
+                    server_scope: false,
                 },
                 at_base(),
             )

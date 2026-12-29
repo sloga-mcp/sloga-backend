@@ -57,6 +57,10 @@ pub async fn message_interact(
     permissions.throw_if_lacking_channel_permission(ChannelPermission::ViewChannel)?;
     permissions.throw_if_lacking_channel_permission(ChannelPermission::ReadMessageHistory)?;
 
+    // A voice channel without a text chat holds no message to click on: nothing
+    // is stored and no bot is told.
+    permission_channel.refuse_no_text()?;
+
     // A protected channel carries only ciphertext: no bot may be addressed
     // there. Refused after the permission checks (a caller who cannot view
     // the channel learns nothing about the flag) and before the interaction

@@ -67,6 +67,12 @@ pub async fn grant_entitlement(
         return Err(create_error!(InvalidCredentials));
     }
 
+    // A Protected server is granted as a whole, never one channel at a time.
+    // The driver asks again inside the write.
+    if server.protected_mode {
+        return Err(create_error!(InvalidOperation));
+    }
+
     // An existing row keeps its id, server, source, state and `created_at`
     // and takes the new caps and `granted_by`: a Grace, Frozen or Deleted
     // row is not revived, so a client reads `state` from this answer
@@ -90,6 +96,7 @@ pub async fn grant_entitlement(
                 state: ChannelEntitlementState::Active,
                 granted_by: user.id.clone(),
                 created_at: now,
+                server_scope: false,
             },
             now,
         )
@@ -413,6 +420,7 @@ mod test {
                         state: revolt_database::ChannelEntitlementState::Active,
                         granted_by: "sys:tank".to_string(),
                         created_at: now,
+                        server_scope: false,
                     },
                     now,
                 )
@@ -430,6 +438,64 @@ mod test {
             assert_refused(&answer, Status::BadRequest, "InvalidOperation", "paid row");
             assert_eq!(stored_json(harness, channel.id()).await, before);
         }
+    }
+
+    /// A Protected server is granted as a whole: staff with a ticket get
+    /// `InvalidOperation` for one of its channels and nothing is written,
+    /// though the channel itself says nothing about its server. Everyone
+    /// else is told only what any other channel tells them. Control: drop
+    /// the `protected_mode` check here and the driver's read of the server
+    /// row (either one alone still refuses).
+    #[test]
+    fn a_channel_of_a_protected_server_gets_no_grant() {
+        crate::util::test::rt().block_on(Box::pin(
+            a_channel_of_a_protected_server_gets_no_grant_case(),
+        ))
+    }
+
+    async fn a_channel_of_a_protected_server_gets_no_grant_case() {
+        let world = Box::pin(world()).await;
+        let harness = &world.harness;
+        match &harness.db {
+            revolt_database::Database::Reference(reference) => {
+                reference
+                    .servers
+                    .lock()
+                    .await
+                    .get_mut(&world.server.id)
+                    .expect("the server")
+                    .protected_mode = true;
+            }
+            revolt_database::Database::MongoDb(mongo) => {
+                use revolt_database::mongodb::bson::{doc, Document};
+
+                let written = mongo
+                    .col::<Document>("servers")
+                    .update_one(
+                        doc! { "_id": &world.server.id },
+                        doc! { "$set": { "protected_mode": true } },
+                    )
+                    .await
+                    .expect("raw write");
+                assert_eq!(written.matched_count, 1);
+            }
+        }
+
+        let grant_body = || json!({ "slot_cap": 100 });
+        let staff = &world.staff.session;
+        let answer = grant(harness, staff, world.channel.id(), grant_body()).await;
+        assert_refused(&answer, Status::BadRequest, "InvalidOperation", "staff");
+        let answer = grant_with(harness, staff, world.channel.id(), grant_body(), None).await;
+        assert_refused(
+            &answer,
+            Status::Unauthorized,
+            "InvalidCredentials",
+            "staff without a ticket",
+        );
+        let owner = &world.owner.session;
+        let answer = grant(harness, owner, world.channel.id(), grant_body()).await;
+        assert_refused(&answer, Status::Forbidden, "NotPrivileged", "the owner");
+        assert!(stored(harness, world.channel.id()).await.is_none());
     }
 
     /// Audit M2: a re-grant keeps an existing row's state, so a Frozen row
@@ -458,6 +524,7 @@ mod test {
                     state: revolt_database::ChannelEntitlementState::Frozen,
                     granted_by: "admin".to_string(),
                     created_at: now,
+                    server_scope: false,
                 },
                 now,
             )
@@ -900,6 +967,7 @@ mod test {
                     state: revolt_database::ChannelEntitlementState::Active,
                     granted_by: staff.id.clone(),
                     created_at: now,
+                    server_scope: false,
                 },
                 now,
             )

@@ -529,6 +529,7 @@ async fn upload(
         reserved_until: None,
         created_at: now,
         updated_at: now,
+        pool: None,
     };
 
     // The reservation and the upload run in their own task: a client that
@@ -1667,6 +1668,7 @@ pub(crate) mod tests {
             announcement: None,
             protected,
             protected_history: None,
+            no_text: false,
         }
     }
 
@@ -1690,6 +1692,7 @@ pub(crate) mod tests {
             state,
             granted_by: "admin".to_string(),
             created_at: Timestamp::now_utc(),
+            server_scope: false,
         }
     }
 
@@ -2237,6 +2240,7 @@ pub(crate) mod tests {
             reserved_until: None,
             created_at: Timestamp::now_utc(),
             updated_at: Timestamp::now_utc(),
+            pool: None,
         }
     }
 

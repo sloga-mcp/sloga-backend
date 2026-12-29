@@ -115,8 +115,8 @@ pub trait AbstractProtectedChannels: Sync + Send {
     /// `channel_entitlements`) or in the same transaction, which writes each
     /// unprotected channel whose row it deletes (Mongo, `touch`): a protect
     /// that commits first keeps its row, and one that commits after finds
-    /// none. `Prot` and `Crowdfund` rows and other accounts' grants are never
-    /// touched.
+    /// none. `Prot` and `Crowdfund` rows, `server_scope` rows and other
+    /// accounts' grants are never touched.
     async fn delete_unused_admin_grants(
         &self,
         server_id: &str,
@@ -301,6 +301,11 @@ pub trait AbstractProtectedChannels: Sync + Send {
     /// and is `NotOwner` otherwise. A list signed by another user than the
     /// stored one (a new owner) is not bound by it. With the flag off, or
     /// `caller: None`, nothing is refused by it.
+    ///
+    /// On a `server_scope` entitlement (a channel of a Protected server) the
+    /// rule applies with the flag off too, and a list that seats anyone is
+    /// `InvalidOperation`, except the signer's own seat while the stored
+    /// list names them. Lists that only remove people land as anywhere.
     ///
     /// The handover floor (`SeatList::handover_floor`) is written either
     /// way: a list that is neither (a) nor (c) sets it to the length of the

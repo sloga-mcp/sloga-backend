@@ -81,6 +81,10 @@ pub async fn send_caption(
     // a listen-only participant putting words on a tile.
     permissions.throw_if_lacking_channel_permission(ChannelPermission::Speak)?;
 
+    // A caption is a readable transcript, so a voice channel without a text
+    // chat takes none. Nothing is stored, so this is the only refusal.
+    channel.refuse_no_text()?;
+
     // A caption is readable text relayed through the server, so a direct
     // message or group that takes encrypted messages only takes none.
     // Refused after the permission checks, before any fan-out. A direct

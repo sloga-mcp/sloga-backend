@@ -223,7 +223,23 @@ impl AbstractProtectedChannels for ReferenceDb {
         }
 
         let mut entitlements = self.channel_entitlements.lock().await;
+        let servers = self.servers.lock().await;
         let seats = self.channel_seats.lock().await;
+
+        // Nothing is granted to, or changed in, one channel of a Protected
+        // server
+        let existing = entitlements
+            .values()
+            .find(|existing| existing.channel_id == entitlement.channel_id);
+        if entitlement.server_scope
+            || existing.is_some_and(|existing| existing.server_scope)
+            || std::iter::once(entitlement)
+                .chain(existing)
+                .filter_map(|row| servers.get(&row.server_id))
+                .any(|server| server.protected_mode)
+        {
+            return Err(create_error!(InvalidOperation));
+        }
 
         let channel_seats: Vec<ChannelSeat> = seats
             .values()
@@ -291,6 +307,7 @@ impl AbstractProtectedChannels for ReferenceDb {
                 row.server_id == server_id
                     && row.granted_by == granted_by
                     && row.source == crate::ChannelEntitlementSource::AdminGrant
+                    && !row.server_scope
                     && !channels
                         .get(&row.channel_id)
                         .is_some_and(Channel::is_protected)
@@ -571,9 +588,11 @@ impl AbstractProtectedChannels for ReferenceDb {
     ) -> Result<SeatListWriteOutcome> {
         let flags = SeatListFlags::read().await;
 
-        // A subsequence of the module's order. No entitlement and no
-        // memberships: the wipe claims no seat (4.3 "S4").
+        // A subsequence of the module's order. No memberships: the wipe
+        // claims no seat (4.3 "S4"). The entitlement says whether the
+        // channel is one of a Protected server.
         let mut channels = self.channels.lock().await;
+        let entitlements = self.channel_entitlements.lock().await;
         let mut seat_lists = self.channel_seat_lists.lock().await;
         let mut seats = self.channel_seats.lock().await;
         let mut groups = self.mls_groups.lock().await;
@@ -594,7 +613,9 @@ impl AbstractProtectedChannels for ReferenceDb {
             channel_id,
             submission,
             stored: seat_lists.get(channel_id),
-            entitlement: None,
+            entitlement: entitlements
+                .values()
+                .find(|entitlement| entitlement.channel_id == channel_id),
             seats: &channel_seats,
             text_group: text_group.as_ref(),
             allow_claims: false,

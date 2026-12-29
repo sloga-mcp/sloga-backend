@@ -57,6 +57,8 @@ impl AbstractServers for ReferenceDb {
         partial: &PartialServer,
         remove: Vec<FieldsServer>,
     ) -> Result<()> {
+        partial.refuse_protected_mode()?;
+
         let mut servers = self.servers.lock().await;
         if let Some(server) = servers.get_mut(id) {
             for field in remove {

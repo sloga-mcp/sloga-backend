@@ -58,6 +58,9 @@ pub async fn edit(
 
     permissions.throw_if_lacking_channel_permission(ChannelPermission::SendMessage)?;
 
+    // A voice channel without a text chat holds no message to edit.
+    permission_channel.refuse_no_text()?;
+
     // Archived/locked threads reject participation.
     crate::util::threads::ensure_thread_writable(&channel, &permissions)?;
 

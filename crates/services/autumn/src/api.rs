@@ -2853,6 +2853,7 @@ mod router_tests {
             reserved_until: now.checked_add(revolt_database::iso8601_timestamp::Duration::hours(2)),
             created_at: now,
             updated_at: now,
+            pool: None,
         }
     }
 

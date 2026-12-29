@@ -1857,3 +1857,184 @@ mod forwarded_attachment_tests {
         });
     }
 }
+
+/// `insert_message` in a voice channel without a text chat. Runs on whichever
+/// driver `TEST_DB` names.
+#[cfg(test)]
+mod no_text_tests {
+    use base64::{engine::general_purpose::STANDARD_NO_PAD, Engine as _};
+    use revolt_result::ErrorType;
+    use serde_json::{json, Value};
+
+    use crate::{Channel, EncryptedPayload, Message, SystemMessage};
+
+    const NO_TEXT: &str = "01NTXTVOICE000000000000000";
+    const ORDINARY: &str = "01NTXTORDINARY000000000000";
+    const UNDER_NO_TEXT: &str = "01NTXTTHREAD00000000000001";
+    const UNDER_ORDINARY: &str = "01NTXTTHREAD00000000000002";
+    const USER: &str = "01NTXTUSER0000000000000000";
+
+    /// The server is not stored, so the insert takes every kind of channel
+    fn channel(id: &str, more: Value) -> Channel {
+        let mut row = json!({
+            "_id": id,
+            "server": "01NTXTSERVER00000000000000",
+            "name": "channel",
+        });
+        for (key, value) in more.as_object().expect("an object") {
+            row[key] = value.clone();
+        }
+        serde_json::from_value(row).expect("channel fixture")
+    }
+
+    fn voice(id: &str, no_text: bool) -> Channel {
+        channel(
+            id,
+            json!({
+                "channel_type": "TextChannel",
+                "voice": { "e2ee_mode": "EncryptedOnly" },
+                "no_text": no_text,
+            }),
+        )
+    }
+
+    fn thread(id: &str, parent: &str) -> Channel {
+        channel(
+            id,
+            json!({
+                "channel_type": "Thread",
+                "parent_channel": parent,
+                "creator": USER,
+            }),
+        )
+    }
+
+    /// A plain message, an encrypted one and a system one for `channel_id`
+    fn messages(n: u32, channel_id: &str) -> Vec<(&'static str, Message)> {
+        let row = |kind: u32| Message {
+            id: format!("01NTXTMESSAGE{n:06}{kind:07}"),
+            channel: channel_id.to_string(),
+            author: USER.to_string(),
+            ..Default::default()
+        };
+        let encoded = |len: usize| STANDARD_NO_PAD.encode(vec![7_u8; len]);
+
+        vec![
+            (
+                "plain",
+                Message {
+                    content: Some("hi".to_string()),
+                    ..row(1)
+                },
+            ),
+            (
+                "encrypted",
+                Message {
+                    nonce: Some("01JA0000000000000000000N01".to_string()),
+                    encrypted: Some(EncryptedPayload {
+                        v: EncryptedPayload::VERSION,
+                        group_id: "ab".repeat(32),
+                        epoch: 0,
+                        sender_device_id: "cd".repeat(16),
+                        nonce: encoded(EncryptedPayload::NONCE_BYTES),
+                        ciphertext: encoded(EncryptedPayload::CIPHERTEXT_MIN_BYTES),
+                        sig: encoded(EncryptedPayload::SIG_BYTES),
+                        franking: None,
+                    }),
+                    ..row(2)
+                },
+            ),
+            (
+                "system",
+                Message {
+                    system: Some(SystemMessage::UserJoined {
+                        id: USER.to_string(),
+                    }),
+                    ..row(3)
+                },
+            ),
+        ]
+    }
+
+    /// Plain, encrypted and system messages are all refused with
+    /// `ChannelProtected`, in the channel and in a thread under it, and none
+    /// is stored. An ordinary voice channel, and a thread under it, still
+    /// take plain and system messages.
+    ///
+    /// Controls (each driver): `refuse_no_text` dropped on the channel; the
+    /// same dropped on the thread's parent. Without them the plain and the
+    /// system message are stored, and the encrypted one is refused with
+    /// another error.
+    #[tokio::test]
+    async fn a_channel_without_a_text_chat_takes_no_message() {
+        database_test!(|db| async move {
+            for row in [
+                voice(NO_TEXT, true),
+                voice(ORDINARY, false),
+                thread(UNDER_NO_TEXT, NO_TEXT),
+                thread(UNDER_ORDINARY, ORDINARY),
+            ] {
+                db.insert_channel(&row).await.expect("insert");
+            }
+
+            for (n, channel_id) in [(1, NO_TEXT), (2, UNDER_NO_TEXT)] {
+                for (kind, message) in messages(n, channel_id) {
+                    let result = db.insert_message(&message).await;
+                    assert!(
+                        matches!(
+                            &result,
+                            Err(error) if matches!(error.error_type, ErrorType::ChannelProtected)
+                        ),
+                        "{kind} in {channel_id}: {result:?}"
+                    );
+                    assert!(
+                        db.fetch_message(&message.id).await.is_err(),
+                        "{kind} in {channel_id} was stored"
+                    );
+                }
+            }
+
+            for (n, channel_id) in [(3, ORDINARY), (4, UNDER_ORDINARY)] {
+                for (kind, message) in messages(n, channel_id) {
+                    let result = db.insert_message(&message).await;
+                    if kind == "encrypted" {
+                        assert!(result.is_err(), "ciphertext in {channel_id}");
+                        continue;
+                    }
+                    result.unwrap_or_else(|error| panic!("{kind} in {channel_id}: {error:?}"));
+                    assert!(
+                        db.fetch_message(&message.id).await.is_ok(),
+                        "{kind} in {channel_id} was not stored"
+                    );
+                }
+            }
+        });
+    }
+
+    /// `Channel::refuse_no_text` refuses exactly the voice channel without a
+    /// text chat. A protected channel passes: what it takes is decided
+    /// elsewhere. Control: `no_text: true` widened to any `TextChannel`
+    #[test]
+    fn only_a_channel_without_a_text_chat_is_refused() {
+        let error = voice(NO_TEXT, true)
+            .refuse_no_text()
+            .expect_err("no text chat");
+        assert!(
+            matches!(error.error_type, ErrorType::ChannelProtected),
+            "{error:?}"
+        );
+
+        for other in [
+            voice(ORDINARY, false),
+            channel(ORDINARY, json!({ "channel_type": "TextChannel" })),
+            channel(
+                ORDINARY,
+                json!({ "channel_type": "TextChannel", "protected": true }),
+            ),
+            channel(ORDINARY, json!({ "channel_type": "Forum" })),
+            thread(UNDER_ORDINARY, ORDINARY),
+        ] {
+            assert!(other.refuse_no_text().is_ok(), "{other:?}");
+        }
+    }
+}

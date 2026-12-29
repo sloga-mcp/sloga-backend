@@ -508,6 +508,7 @@ mod tests {
                 announcement: None,
                 protected: false,
                 protected_history: None,
+                no_text: false,
             },
             Kind::Thread => Channel::Thread {
                 id,
