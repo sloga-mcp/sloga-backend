@@ -237,7 +237,7 @@ mod tests {
     use serde_json::Value;
     use ulid::Ulid;
 
-    use super::{ask_owner, lock_of, notify_owner, seconds_left, ASK_EVERY};
+    use super::{ask_owner, lock_of, notify_owner, seconds_left, ASK_EVERY, NOTIFY_EVERY};
     use crate::routes::servers::protected_state::fixture::{
         assert_refused, store_server, world, Lists, Person, World,
     };
@@ -393,6 +393,21 @@ mod tests {
         let answer = ask(&world, &world.member, &second.id).await;
         assert_eq!(answer.0, Status::NoContent, "{:?}", answer);
         assert_eq!(notices(&world, &second.id).await, 1);
+    }
+
+    /// What the two limits read is still stored for as long as they look
+    /// back.
+    ///
+    /// Control: an hour as the time `keep_for` keeps a request
+    #[test]
+    fn a_request_is_kept_for_longer_than_its_limit() {
+        for (kind, looks_back) in [
+            (RatelimitEventType::ServerSeatRequest, ASK_EVERY),
+            (RatelimitEventType::ServerSeatRequestNotice, NOTIFY_EVERY),
+        ] {
+            let kept = kind.keep_for().expect("it goes one day");
+            assert!(kept > looks_back, "{}", kind);
+        }
     }
 
     /// Whoever asks too early is told how long to wait: what is left of the

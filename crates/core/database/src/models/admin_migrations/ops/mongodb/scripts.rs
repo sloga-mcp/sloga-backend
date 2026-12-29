@@ -4463,11 +4463,12 @@ fn is_same_index(stored: &Document, wanted: &Document) -> bool {
 /// `server_id`. The TTL indexes are on BSON dates; a seat request goes once it is
 /// `SEAT_REQUEST_DAYS` old.
 ///
-/// Five indexes are on collections from before: the channels of a server, a server's
+/// Six indexes are on collections from before: the channels of a server, a server's
 /// entitlements, one person's files in a server, the envelopes of one of a device's two
-/// mailboxes, and the Protected servers in id order. The last one holds no other server, so
-/// listing them a page at a time reads none.
-fn protected_server_indexes() -> [(&'static str, Vec<Document>); 9] {
+/// mailboxes, the Protected servers in id order, and the end of the events that count seat
+/// requests. The Protected servers' one holds no other server, so listing them a page at a time
+/// reads none; the last one holds no other event.
+fn protected_server_indexes() -> [(&'static str, Vec<Document>); 10] {
     let ttl = |field: &str, name: &str, seconds: i32| {
         doc! {
             "key": { field: 1_i32 },
@@ -4539,6 +4540,15 @@ fn protected_server_indexes() -> [(&'static str, Vec<Document>); 9] {
                 "key": { "protected_mode": 1_i32, "_id": 1_i32 },
                 "name": "servers_protected",
                 "partialFilterExpression": { "protected_mode": true }
+            }],
+        ),
+        (
+            "ratelimit_events",
+            vec![doc! {
+                "key": { "expires_at": 1_i32 },
+                "name": "ratelimit_events_expires",
+                "expireAfterSeconds": 0_i32,
+                "partialFilterExpression": { "expires_at": { "$exists": true } }
             }],
         ),
     ]
@@ -7884,6 +7894,7 @@ mod tests {
                 "channel_entitlements",
                 "e2ee_queue",
                 "servers",
+                "ratelimit_events",
             ];
             let mut before = collections().await;
             before.retain(|name| !every_start.contains(&name.as_str()));
@@ -9797,6 +9808,17 @@ mod tests {
                     doc! { "partialFilterExpression": { "protected_mode": true } },
                 ),
             ),
+            (
+                "ratelimit_events",
+                spec(
+                    "ratelimit_events_expires",
+                    &["expires_at"],
+                    doc! {
+                        "expireAfterSeconds": 0_i32,
+                        "partialFilterExpression": { "expires_at": { "$exists": true } }
+                    },
+                ),
+            ),
         ] {
             let held = index_specs(mongo, collection).await;
             assert!(held.contains(&index), "{collection}: {index:?} in {held:?}");
@@ -9806,7 +9828,7 @@ mod tests {
     /// Revision 92 (the `<= 91` block) on a database stored at 91 creates the
     /// Protected server schema and is a no-op when run again. At
     /// LATEST_REVISION the block does not run, but a dropped index is built
-    /// again, on the new collections and on the five older ones: a database
+    /// again, on the new collections and on the six older ones: a database
     /// that passed the revision without them still gets its expiry indexes.
     /// Control: without the call at the end of `run_migrations` the last
     /// check fails; without the block the first one does (the two
@@ -9875,6 +9897,7 @@ mod tests {
                 ("channel_entitlements", "channel_entitlements_server"),
                 ("e2ee_queue", "recipient_scope"),
                 ("servers", "servers_protected"),
+                ("ratelimit_events", "ratelimit_events_expires"),
             ] {
                 mongo
                     .db()

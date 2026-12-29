@@ -1,9 +1,10 @@
 use std::fmt;
+use std::time::{Duration, SystemTime};
 
 use revolt_result::Result;
 use ulid::Ulid;
 
-use crate::Database;
+use crate::{Database, SEAT_REQUEST_DAYS};
 
 auto_derived!(
     /// Ratelimit Event
@@ -37,8 +38,35 @@ impl fmt::Display for RatelimitEventType {
     }
 }
 
+impl RatelimitEventType {
+    /// How long an event of this kind is stored; `None` = it stays.
+    ///
+    /// Those of a seat request say who asked in which server, so they go
+    /// when the request itself does. The limits they are read for are a day
+    /// and an hour
+    pub fn keep_for(&self) -> Option<Duration> {
+        match self {
+            RatelimitEventType::ServerSeatRequest | RatelimitEventType::ServerSeatRequestNotice => {
+                Some(Duration::from_secs(SEAT_REQUEST_DAYS as u64 * 24 * 60 * 60))
+            }
+            RatelimitEventType::DiscriminatorChange | RatelimitEventType::MlsKeyPackageClaim => {
+                None
+            }
+        }
+    }
+}
+
 #[allow(clippy::disallowed_methods)]
 impl RatelimitEvent {
+    /// When the event is deleted: `keep_for` after the time in its id, or
+    /// after now for an id that has none. `None` = it stays
+    pub fn expires_at(&self) -> Option<SystemTime> {
+        let created = Ulid::from_string(&self.id)
+            .map(|id| id.datetime())
+            .unwrap_or_else(|_| SystemTime::now());
+        self.event_type.keep_for().map(|keep| created + keep)
+    }
+
     /// Create ratelimit event
     pub async fn create(
         db: &Database,

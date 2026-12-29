@@ -2207,6 +2207,13 @@ pub struct ProtectedChannelFeatures {
     /// channels HOLD
     #[serde(default)]
     pub attachments: bool,
+    /// Whether crond deletes the messages of Protected servers that are over
+    /// (closed by staff, or expired), one day after it first sees one. It
+    /// can't be undone, and it is one switch for all of them. While this is
+    /// off nothing is deleted: crond only logs how many there are. Needs a
+    /// restart of crond. A legal hold on a server stops it there
+    #[serde(default)]
+    pub delete_closed_server_messages: bool,
     /// Channel file allowance per paid slot, in ciphertext bytes (S3 2.5,
     /// D-3): the pool is this times the paid slot cap, plus extra storage.
     /// Must be above 0; anything else fails the config at load
@@ -2513,6 +2520,7 @@ impl Default for ProtectedChannelFeatures {
             history_wipe_batch: Self::default_history_wipe_batch(),
             ios: false,
             attachments: false,
+            delete_closed_server_messages: false,
             storage_per_slot_bytes: Self::default_storage_per_slot_bytes(),
             storage_max_share_pct: Self::default_storage_max_share_pct(),
             blob_orphan_hours: Self::default_blob_orphan_hours(),
@@ -7462,6 +7470,7 @@ mod protected_channels_config_tests {
     /// nothing recorded as wrong
     fn assert_server_defaults(protected: &ProtectedChannelFeatures) {
         assert!(!protected.servers);
+        assert!(!protected.delete_closed_server_messages);
         assert_eq!(protected.server_max_text_channels, 10);
         assert_eq!(protected.server_sizes, sizes(&[(10, 4), (25, 4)]));
         assert_eq!(protected.server_setting_faults(), Vec::<String>::new());
@@ -7484,6 +7493,25 @@ mod protected_channels_config_tests {
         let settings = try_layered("").expect("the embedded config");
         assert!(!settings.features.can_create_protected_servers());
         assert_eq!(settings.startup_faults(), Vec::<String>::new());
+    }
+
+    /// The deletion for closed servers is on only when a config says so, and
+    /// turns nothing else on.
+    ///
+    /// Control: `delete_closed_server_messages` defaulting to `true`, or
+    /// `serde(skip)` on it.
+    #[test]
+    fn closed_server_messages_are_deleted_only_when_told_to() {
+        assert!(!ProtectedChannelFeatures::default().delete_closed_server_messages);
+        assert!(!layered("").delete_closed_server_messages);
+        assert!(!layered(SERVERS_ON).delete_closed_server_messages);
+
+        let protected =
+            layered("[features.protected_channels]\ndelete_closed_server_messages = true\n");
+        assert!(protected.delete_closed_server_messages);
+        assert!(!protected.enabled);
+        assert!(!protected.servers);
+        assert!(!protected.attachments);
     }
 
     /// Each key is read, and moves nothing else in the block.

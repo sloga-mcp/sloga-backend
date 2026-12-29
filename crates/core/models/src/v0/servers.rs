@@ -323,6 +323,16 @@ auto_derived!(
         Ending,
     }
 
+    /// What becomes of the messages of a Protected server that is over
+    #[derive(Copy)]
+    #[cfg_attr(feature = "serde", serde(rename_all = "snake_case"))]
+    pub enum ProtectedServerMessages {
+        /// It is decided that they are deleted
+        Deleting,
+        /// They are deleted
+        Deleted,
+    }
+
     /// One protected text channel, as one member sees it
     pub struct ProtectedChannelState {
         /// Channel id
@@ -393,6 +403,14 @@ auto_derived!(
             serde(default, skip_serializing_if = "Option::is_none")
         )]
         pub state: Option<ProtectedServerGrantState>,
+        /// Whether the messages are deleted, only while `state` is `expired`
+        /// or `terminated`. Absent = nothing is known about that, not that
+        /// they are kept
+        #[cfg_attr(
+            feature = "serde",
+            serde(default, skip_serializing_if = "Option::is_none")
+        )]
+        pub messages: Option<ProtectedServerMessages>,
         /// Most people seated at once, `0` while nothing was ever granted
         #[cfg_attr(
             feature = "serde",
@@ -760,6 +778,11 @@ mod tests {
                 "server_id": "01S", "mode": "ordinary", "self_seated": true, "channels": [],
                 "unreadable_channels": ["01C"]
             }),
+            json!({
+                "server_id": "01S", "mode": "protected", "state": "terminated",
+                "messages": "deleting", "slot_cap": 10, "slots_used": 0, "device_cap": 4,
+                "self_seated": false, "owner_staff": true
+            }),
         ] {
             let state: ResponseProtectedServerState =
                 serde_json::from_value(wire.clone()).expect("`ResponseProtectedServerState`");
@@ -775,6 +798,16 @@ mod tests {
             (ProtectedServerGrantState::Ending, "ending"),
         ] {
             assert_eq!(serde_json::to_value(state).expect("`Value`"), json!(wire));
+        }
+
+        for (messages, wire) in [
+            (ProtectedServerMessages::Deleting, "deleting"),
+            (ProtectedServerMessages::Deleted, "deleted"),
+        ] {
+            assert_eq!(
+                serde_json::to_value(messages).expect("`Value`"),
+                json!(wire)
+            );
         }
     }
 }

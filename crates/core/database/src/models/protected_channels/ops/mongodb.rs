@@ -65,12 +65,12 @@ pub(in crate::models) const COL_SERVER_MEMBERS: &str = "server_members";
 pub(in crate::models) const COL_ENTITLEMENTS: &str = "channel_entitlements";
 pub(in crate::models) const COL_SEATS: &str = "channel_seats";
 pub(in crate::models) const COL_SEAT_LISTS: &str = "channel_seat_lists";
-const COL_GROUPS: &str = "mls_groups";
-const COL_COMMITS: &str = "mls_commits";
-const COL_HISTORY_LINKS: &str = "mls_history_links";
-const COL_JOIN_INTENTS: &str = "mls_join_intents";
+pub(in crate::models) const COL_GROUPS: &str = "mls_groups";
+pub(in crate::models) const COL_COMMITS: &str = "mls_commits";
+pub(in crate::models) const COL_HISTORY_LINKS: &str = "mls_history_links";
+pub(in crate::models) const COL_JOIN_INTENTS: &str = "mls_join_intents";
 const COL_HISTORY_WIPE_LEASES: &str = "history_wipe_leases";
-const COL_MESSAGES: &str = "messages";
+pub(in crate::models) const COL_MESSAGES: &str = "messages";
 const COL_E2EE_QUEUE: &str = "e2ee_queue";
 /// Owned by the E2EE models (`e2ee/ops/mongodb.rs`); the collection name is
 /// SINGULAR. Read here (a recovery create's registered devices); the
@@ -88,7 +88,7 @@ const COL_RATELIMIT_EVENTS: &str = "ratelimit_events";
 // replacements of the row drop it, which is harmless.
 
 /// Serialized `MlsGroupKind::Text` (design 2.5)
-const KIND_TEXT: &str = "Text";
+pub(in crate::models) const KIND_TEXT: &str = "Text";
 
 /// Serialized `MlsGroupKind::Call` (design 2.5)
 const KIND_CALL: &str = "Call";

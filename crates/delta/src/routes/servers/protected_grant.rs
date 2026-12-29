@@ -148,6 +148,8 @@ mod tests {
             ending_is_final: false,
             ending_since: None,
             termination: None,
+            messages_delete_after: None,
+            messages_deleted_at: None,
         }
     }
 

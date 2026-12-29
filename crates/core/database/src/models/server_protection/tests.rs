@@ -17,16 +17,20 @@ use revolt_result::{ErrorType, Result};
 use super::ops::server_protection_tests::{protection, put_protection};
 use crate::models::prot::test_rows::protect_server;
 use crate::server_steps::{self, Hook, Seen};
-#[cfg(feature = "mongodb")]
-use crate::ServerSlotRepair;
 use crate::{
     check_slot_claims, plan_new_protected_channel, plan_server_grant, plan_slot_repair,
-    refuse_call_outsider, Channel, ChannelEntitlementSource, ChannelEntitlementState, ChannelSeat,
-    Database, Member, MemberCompositeKey, ProtServerLaunch, RemovalIntention, SeatListBody,
-    SeatListSubmission, SeatListWriteOutcome, SeatReleaseCause, Server, ServerChannelLimits,
+    refuse_call_outsider, Channel, ChannelEntitlement, ChannelEntitlementSource,
+    ChannelEntitlementState, ChannelSeat, Database, EncryptedPayload, EndedServerPiece, File,
+    FileUsedFor, FileUsedForType, ForwardedSnapshot, Member, MemberCompositeKey, Message, Metadata,
+    MlsCommit, MlsGroup, MlsGroupKind, MlsHistoryLink, MlsJoinIntent, MlsMemberDevice, Poll,
+    PollVote, ProtServerLaunch, RemovalIntention, SeatListBody, SeatListSubmission,
+    SeatListWriteOutcome, SeatReleaseCause, Server, ServerChannelLimits, ServerLegalHold,
     ServerProtection, ServerProtectionState, ServerSlot, ServerStep, ServerTermination,
-    SlotRelease, User, VoiceE2eeMode, MAX_CHANNEL_RESERVATIONS, SEAT_COOLDOWN_DAYS,
+    SlotRelease, SoftResReserveRow, SoftResSheet, User, VoiceE2eeMode, MAX_CHANNEL_RESERVATIONS,
+    SEAT_COOLDOWN_DAYS,
 };
+#[cfg(feature = "mongodb")]
+use crate::{EndedServer, MlsCommitOutcome, ServerSlotRepair};
 
 const SERVER: &str = "01HZXSERVERSERVERSERVERSER";
 const DEVICE: &str = "00112233445566778899aabbccddeeff";
@@ -3929,6 +3933,1382 @@ async fn whoever_goes_no_longer_asks_for_a_seat() {
                 }
             }
             assert_eq!(asking(db.clone()).await, vec![user(7)]);
+        }
+    });
+}
+
+// ---------------------------------------------------------------------------
+// The messages of a server that is over
+// ---------------------------------------------------------------------------
+
+/// Another server than `SERVER`
+const ELSEWHERE: &str = "01HZXELSEWHEREELSEWHEREELS";
+
+fn b64(bytes: usize) -> String {
+    use base64::{engine::general_purpose::STANDARD_NO_PAD, Engine as _};
+
+    STANDARD_NO_PAD.encode(vec![7_u8; bytes])
+}
+
+/// An encrypted message, or a stray one that is not
+fn message_in(channel_id: &str, encrypted: bool) -> Message {
+    Message {
+        id: ulid::Ulid::new().to_string(),
+        channel: channel_id.to_string(),
+        author: user(0),
+        content: (!encrypted).then(|| "plain".to_string()),
+        encrypted: encrypted.then(|| EncryptedPayload {
+            v: EncryptedPayload::VERSION,
+            group_id: "ab".repeat(32),
+            epoch: 0,
+            sender_device_id: DEVICE.to_string(),
+            nonce: b64(EncryptedPayload::NONCE_BYTES),
+            ciphertext: b64(EncryptedPayload::CIPHERTEXT_MIN_BYTES),
+            sig: b64(EncryptedPayload::SIG_BYTES),
+            franking: None,
+        }),
+        ..Default::default()
+    }
+}
+
+/// Store a message as it is, past the checks of `insert_message`
+async fn store_message(db: &Database, message: &Message) {
+    match db {
+        Database::Reference(reference) => {
+            reference
+                .messages
+                .lock()
+                .await
+                .insert(message.id.clone(), message.clone());
+        }
+        #[cfg(feature = "mongodb")]
+        Database::MongoDb(mongo) => {
+            mongo
+                .col::<Message>("messages")
+                .insert_one(message)
+                .await
+                .expect("store the message");
+        }
+    }
+}
+
+/// A history link of `epoch` that `user(n)` wrote
+fn link_in(group_id: &str, epoch: i64, n: u32) -> MlsHistoryLink {
+    MlsHistoryLink {
+        id: MlsHistoryLink::composite_id(group_id, epoch, &user(n)),
+        group_id: group_id.to_string(),
+        epoch,
+        prev_group_id: group_id.to_string(),
+        prev_epoch: epoch - 1,
+        nonce: b64(24),
+        ciphertext: b64(17),
+        writer_user_id: user(n),
+        writer_device_id: DEVICE.to_string(),
+        signature: b64(64),
+        size: 17,
+        created_at: at(0),
+    }
+}
+
+/// A commit of `user(0)` that changes no member
+fn commit_in(group_id: &str, epoch: i64) -> MlsCommit {
+    MlsCommit {
+        id: MlsCommit::composite_id(group_id, epoch),
+        group_id: group_id.to_string(),
+        epoch,
+        committer: MlsMemberDevice {
+            user_id: user(0),
+            device_id: DEVICE.to_string(),
+        },
+        commit: b64(6),
+        size: 6,
+        added: vec![],
+        removed: vec![],
+        created_at: at(0),
+        rejoin_intents: vec![],
+        removed_reasons: vec![],
+        welcome: None,
+        history_visible: None,
+        added_protocols: vec![],
+    }
+}
+
+/// Store a group of `channel_id` with one commit, one history link and one
+/// join intent; its id
+async fn store_group(db: &Database, byte: u8, channel_id: &str, kind: MlsGroupKind) -> String {
+    let id = format!("{byte:02x}").repeat(32);
+    let device = MlsMemberDevice {
+        user_id: user(0),
+        device_id: DEVICE.to_string(),
+    };
+    let group = MlsGroup {
+        id: id.clone(),
+        channel_id: channel_id.to_string(),
+        open: false,
+        created_by: device.clone(),
+        created_at: at(0),
+        current_epoch: 1,
+        members: vec![device],
+        closed_at: Some(at(0)),
+        superseded_by: None,
+        kind,
+        generation: None,
+        seat_list_ad_sha256: None,
+        pending_removals: vec![],
+        member_added: vec![],
+        pending_device_removals: vec![],
+        signer_lost: None,
+        rejoin_readd: vec![],
+        history_visible_at_create: None,
+    };
+    let commit = commit_in(&id, 1);
+    let link = link_in(&id, 1, 0);
+    let intent = MlsJoinIntent {
+        id: MlsJoinIntent::composite_id(&id, &user(1), DEVICE),
+        group_id: id.clone(),
+        user_id: user(1),
+        device_id: DEVICE.to_string(),
+        key_package_ref: "ref".to_string(),
+        signature: b64(64),
+        created_at: at(0),
+        generation: None,
+        issued_at: None,
+        protocol: None,
+    };
+    match db {
+        Database::Reference(reference) => {
+            reference.mls_groups.lock().await.insert(id.clone(), group);
+            reference
+                .mls_commits
+                .lock()
+                .await
+                .insert(commit.id.clone(), commit);
+            reference
+                .mls_history_links
+                .lock()
+                .await
+                .insert(link.id.clone(), link);
+            reference
+                .mls_join_intents
+                .lock()
+                .await
+                .insert(intent.id.clone(), intent);
+        }
+        #[cfg(feature = "mongodb")]
+        Database::MongoDb(mongo) => {
+            mongo
+                .col::<MlsGroup>("mls_groups")
+                .insert_one(&group)
+                .await
+                .expect("store the group");
+            mongo
+                .col::<MlsCommit>("mls_commits")
+                .insert_one(&commit)
+                .await
+                .expect("store the commit");
+            mongo
+                .col::<MlsHistoryLink>("mls_history_links")
+                .insert_one(&link)
+                .await
+                .expect("store the link");
+            mongo
+                .col::<MlsJoinIntent>("mls_join_intents")
+                .insert_one(&intent)
+                .await
+                .expect("store the intent");
+        }
+    }
+    id
+}
+
+/// `store_group` with a Text group that still takes commits made for the
+/// seat list with this hash
+#[cfg(feature = "mongodb")]
+async fn store_open_group(
+    db: &Database,
+    mongo: &crate::MongoDb,
+    byte: u8,
+    channel_id: &str,
+    hash: &str,
+) -> String {
+    let id = store_group(db, byte, channel_id, MlsGroupKind::Text).await;
+    let result = mongo
+        .col::<bson::Document>("mls_groups")
+        .update_one(
+            doc! { "_id": &id },
+            doc! {
+                "$set": { "open": true, "seat_list_ad_sha256": hash },
+                "$unset": { "closed_at": "" }
+            },
+        )
+        .await
+        .expect("open the group");
+    assert_eq!(result.matched_count, 1);
+    id
+}
+
+/// How many rows of each kind are stored, of every server
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct Stored {
+    messages: usize,
+    groups: usize,
+    commits: usize,
+    links: usize,
+    intents: usize,
+}
+
+async fn stored(db: &Database) -> Stored {
+    match db {
+        Database::Reference(reference) => Stored {
+            messages: reference.messages.lock().await.len(),
+            groups: reference.mls_groups.lock().await.len(),
+            commits: reference.mls_commits.lock().await.len(),
+            links: reference.mls_history_links.lock().await.len(),
+            intents: reference.mls_join_intents.lock().await.len(),
+        },
+        #[cfg(feature = "mongodb")]
+        Database::MongoDb(mongo) => {
+            let count = |collection: &'static str| async move {
+                mongo
+                    .col::<bson::Document>(collection)
+                    .count_documents(doc! {})
+                    .await
+                    .expect("count") as usize
+            };
+            Stored {
+                messages: count("messages").await,
+                groups: count("mls_groups").await,
+                commits: count("mls_commits").await,
+                links: count("mls_history_links").await,
+                intents: count("mls_join_intents").await,
+            }
+        }
+    }
+}
+
+/// Make `row` the only entitlement of `channel_id`, or leave it none
+async fn set_entitlement(db: &Database, channel_id: &str, row: Option<ChannelEntitlement>) {
+    match db {
+        Database::Reference(reference) => {
+            let mut rows = reference.channel_entitlements.lock().await;
+            rows.retain(|_, row| row.channel_id != channel_id);
+            if let Some(row) = row {
+                rows.insert(row.id.clone(), row);
+            }
+        }
+        #[cfg(feature = "mongodb")]
+        Database::MongoDb(mongo) => {
+            let rows = mongo.col::<ChannelEntitlement>("channel_entitlements");
+            rows.delete_many(doc! { "channel_id": channel_id })
+                .await
+                .expect("delete");
+            if let Some(row) = row {
+                rows.insert_one(&row).await.expect("insert");
+            }
+        }
+    }
+}
+
+/// The entitlement a channel of `server_id` has once that server is over
+fn ended_entitlement(channel_id: &str, server_id: &str) -> ChannelEntitlement {
+    ChannelEntitlement {
+        id: ulid::Ulid::new().to_string(),
+        channel_id: channel_id.to_string(),
+        server_id: server_id.to_string(),
+        source: ChannelEntitlementSource::AdminGrant,
+        slot_cap: 10,
+        device_cap: Some(4),
+        state: ChannelEntitlementState::Deleted,
+        granted_by: ADMIN.to_string(),
+        created_at: at(0),
+        server_scope: true,
+    }
+}
+
+/// `ELSEWHERE`, an ordinary server, with one text channel; its id
+async fn ordinary_server(db: &Database) -> String {
+    let channel_id = "01HZXTEXTELSEWHERETEXTELSE".to_string();
+    let server: Server = serde_json::from_value(serde_json::json!({
+        "_id": ELSEWHERE,
+        "owner": user(0),
+        "name": "ordinary",
+        "channels": [&channel_id],
+        "default_permissions": 0,
+    }))
+    .expect("a server");
+    db.insert_server(&server).await.expect("the server");
+    let channel: Channel = serde_json::from_value(serde_json::json!({
+        "channel_type": "TextChannel",
+        "_id": &channel_id,
+        "server": ELSEWHERE,
+        "name": "general",
+    }))
+    .expect("a channel");
+    store_channel(db, &channel).await;
+    channel_id
+}
+
+/// `SERVER` closed by staff on day 1, its messages due from day 2. The ids
+/// of its voice channel and its text channel
+async fn closed(db: &Database) -> (String, String) {
+    let (lounge, text) = lively(db, Some(ServerProtectionState::Active)).await;
+    db.terminate_server_protection(SERVER, ADMIN, "abuse", at(1))
+        .await
+        .expect("ended");
+    assert!(db
+        .schedule_ended_server(SERVER, at(2))
+        .await
+        .expect("a date"));
+    (lounge, text.expect("a text channel"))
+}
+
+/// One piece of `channel_id`'s messages, on day 3
+async fn piece(db: &Database, channel_id: &str, limit: u32) -> EndedServerPiece {
+    db.delete_ended_server_messages(SERVER, channel_id, limit, at(3))
+        .await
+        .expect("a piece")
+}
+
+/// One piece of a group, on day 3
+async fn group_piece(db: &Database, group_id: &str, limit: u32) -> EndedServerPiece {
+    db.delete_ended_server_group(SERVER, group_id, limit, at(3))
+        .await
+        .expect("a piece")
+}
+
+async fn finish(db: &Database) -> bool {
+    db.finish_ended_server(SERVER, at(3)).await.expect("finish")
+}
+
+/// Delete all there is of `SERVER`, two rows at a time, until nothing is
+/// left or it is refused
+async fn drain(db: &Database) -> Result<()> {
+    for channel_id in db.fetch_channel_ids_by_server(SERVER).await? {
+        while let EndedServerPiece::Deleted(1..) = db
+            .delete_ended_server_messages(SERVER, &channel_id, 2, at(3))
+            .await?
+        {}
+    }
+    for group_id in db.fetch_server_text_group_ids(SERVER).await? {
+        while let EndedServerPiece::Deleted(1..) = db
+            .delete_ended_server_group(SERVER, &group_id, 2, at(3))
+            .await?
+        {}
+    }
+    Ok(())
+}
+
+fn held(server_id: &str) -> ServerLegalHold {
+    ServerLegalHold {
+        id: server_id.to_string(),
+        set_at: at(1),
+        set_by: ADMIN.to_string(),
+        note: None,
+    }
+}
+
+/// Change `SERVER`'s protection row past every check
+#[cfg(feature = "mongodb")]
+async fn spoil(mongo: &crate::MongoDb, update: bson::Document) {
+    let result = mongo
+        .col::<bson::Document>("server_protections")
+        .update_one(doc! { "_id": SERVER }, update)
+        .await
+        .expect("the raw write");
+    assert_eq!(result.matched_count, 1);
+}
+
+/// Only a server that is over loses anything, whatever dates its row has:
+/// terminated, expired, or being deleted for good after it was one of them.
+/// The channel's entitlement always says `Deleted` here, so the server's
+/// state alone decides.
+///
+/// Control, one each: the states left out of `over_filter` (Mongo) and of
+/// the condition in `ended_server_stop` (Reference); `ending_is_final` not
+/// asked; `ending_from` not asked
+#[tokio::test]
+async fn only_a_server_that_is_over_loses_messages() {
+    use ServerProtectionState::{Active, Ending, Expired, Frozen, Grace, Terminated};
+
+    database_test!(|db| async move {
+        let (_, text) = lively(&db, Some(Terminated)).await;
+        let text = text.expect("a text channel");
+        let group = store_group(&db, 1, &text, MlsGroupKind::Text).await;
+        store_message(&db, &message_in(&text, true)).await;
+        let before = stored(&db).await;
+
+        for (state, ending_from, ending_is_final, over) in [
+            (Active, None, false, false),
+            (Grace, None, false, false),
+            (Frozen, None, false, false),
+            (Ending, None, true, false),
+            (Ending, Some(Active), true, false),
+            (Ending, Some(Expired), false, false),
+            (Ending, Some(Terminated), false, false),
+            (Expired, None, false, true),
+            (Terminated, None, false, true),
+            (Ending, Some(Expired), true, true),
+            (Ending, Some(Terminated), true, true),
+        ] {
+            let case = format!("{state:?} from {ending_from:?}, final: {ending_is_final}");
+            let mut row = ServerProtection {
+                ending_from,
+                ending_is_final,
+                ..protection(SERVER, state)
+            };
+            assert_eq!(row.is_over(), over, "{case}");
+            put_protection(&db, &row).await;
+            let listed = db.fetch_ended_servers().await.expect("the list");
+            assert_eq!(listed.len(), usize::from(over), "{case}");
+            assert_eq!(
+                db.schedule_ended_server(SERVER, at(2)).await.expect("date"),
+                over,
+                "{case}"
+            );
+
+            // The date is there, however it came to be
+            row.messages_delete_after = Some(at(2));
+            put_protection(&db, &row).await;
+            if over {
+                assert_eq!(
+                    piece(&db, &text, 10).await,
+                    EndedServerPiece::Deleted(1),
+                    "{case}"
+                );
+                store_message(&db, &message_in(&text, true)).await;
+            } else {
+                assert_eq!(
+                    piece(&db, &text, 10).await,
+                    EndedServerPiece::Refused,
+                    "{case}"
+                );
+                assert_eq!(
+                    group_piece(&db, &group, 10).await,
+                    EndedServerPiece::Refused,
+                    "{case}"
+                );
+                assert!(!finish(&db).await, "{case}");
+            }
+            assert_eq!(stored(&db).await, before, "{case}");
+        }
+
+        // A state this build does not know
+        #[cfg(feature = "mongodb")]
+        if let Database::MongoDb(mongo) = &db {
+            spoil(mongo, doc! { "$set": { "state": "paused" } }).await;
+            assert_eq!(piece(&db, &text, 10).await, EndedServerPiece::Refused);
+            assert_eq!(db.fetch_ended_servers().await.expect("the list"), vec![]);
+        }
+
+        // No row at all
+        match &db {
+            Database::Reference(reference) => reference.server_protections.lock().await.clear(),
+            #[cfg(feature = "mongodb")]
+            Database::MongoDb(mongo) => {
+                mongo
+                    .col::<bson::Document>("server_protections")
+                    .delete_many(doc! {})
+                    .await
+                    .expect("no row");
+            }
+        }
+        assert_eq!(piece(&db, &text, 10).await, EndedServerPiece::Refused);
+        assert_eq!(
+            group_piece(&db, &group, 10).await,
+            EndedServerPiece::Refused
+        );
+        assert!(!finish(&db).await);
+        assert_eq!(stored(&db).await, before);
+    });
+}
+
+/// An ordinary server keeps every message, also with a row beside it that
+/// says it is over and an entitlement that says the same.
+///
+/// Control: the server claimed without asking for `protected_mode`
+#[tokio::test]
+async fn an_ordinary_server_keeps_every_message() {
+    database_test!(|db| async move {
+        let channel_id = ordinary_server(&db).await;
+        store_message(&db, &message_in(&channel_id, false)).await;
+        let group = store_group(&db, 1, &channel_id, MlsGroupKind::Text).await;
+        let entitlement = ended_entitlement(&channel_id, ELSEWHERE);
+        set_entitlement(&db, &channel_id, Some(entitlement)).await;
+        let mut row = protection(ELSEWHERE, ServerProtectionState::Terminated);
+        put_protection(&db, &row).await;
+        let before = stored(&db).await;
+
+        assert_eq!(db.fetch_ended_servers().await.expect("the list"), vec![]);
+        assert!(!db
+            .schedule_ended_server(ELSEWHERE, at(2))
+            .await
+            .expect("no date"));
+        row.messages_delete_after = Some(at(2));
+        put_protection(&db, &row).await;
+        assert_eq!(
+            db.delete_ended_server_messages(ELSEWHERE, &channel_id, 10, at(3))
+                .await
+                .expect("an answer"),
+            EndedServerPiece::Refused
+        );
+        assert_eq!(
+            db.delete_ended_server_group(ELSEWHERE, &group, 10, at(3))
+                .await
+                .expect("an answer"),
+            EndedServerPiece::Refused
+        );
+        assert!(!db
+            .finish_ended_server(ELSEWHERE, at(3))
+            .await
+            .expect("an answer"));
+        assert_eq!(stored(&db).await, before);
+    });
+}
+
+/// A server that is over takes nothing of another server with it, whether
+/// or not an entitlement claims that the channel is its own.
+///
+/// Control: the channel's `server` not compared
+#[tokio::test]
+async fn a_channel_of_another_server_is_refused() {
+    database_test!(|db| async move {
+        closed(&db).await;
+        let foreign = ordinary_server(&db).await;
+        store_message(&db, &message_in(&foreign, false)).await;
+        let group = store_group(&db, 1, &foreign, MlsGroupKind::Text).await;
+        let before = stored(&db).await;
+
+        for entitlement in [None, Some(ended_entitlement(&foreign, SERVER))] {
+            let case = format!("{entitlement:?}");
+            set_entitlement(&db, &foreign, entitlement).await;
+            assert_eq!(
+                piece(&db, &foreign, 10).await,
+                EndedServerPiece::Refused,
+                "{case}"
+            );
+            assert_eq!(
+                group_piece(&db, &group, 10).await,
+                EndedServerPiece::Refused,
+                "{case}"
+            );
+            assert_eq!(stored(&db).await, before, "{case}");
+        }
+        assert_eq!(
+            db.fetch_server_text_group_ids(SERVER).await.expect("ids"),
+            Vec::<String>::new()
+        );
+    });
+}
+
+/// An entitlement that lives, that is the channel's own or that is another
+/// server's stops the deletion. One that is missing does not: a channel
+/// delete that stopped half way leaves the channel without one.
+///
+/// Control, one each: the entitlement not read; a missing one refused
+#[tokio::test]
+async fn an_entitlement_that_says_otherwise_refuses() {
+    database_test!(|db| async move {
+        let (_, text) = closed(&db).await;
+        store_message(&db, &message_in(&text, true)).await;
+        let group = store_group(&db, 1, &text, MlsGroupKind::Text).await;
+        let before = stored(&db).await;
+        let ended = ended_entitlement(&text, SERVER);
+
+        for other in [
+            ChannelEntitlement {
+                state: ChannelEntitlementState::Active,
+                ..ended.clone()
+            },
+            ChannelEntitlement {
+                state: ChannelEntitlementState::Frozen,
+                ..ended.clone()
+            },
+            ChannelEntitlement {
+                server_scope: false,
+                ..ended.clone()
+            },
+            ChannelEntitlement {
+                server_id: ELSEWHERE.to_string(),
+                ..ended.clone()
+            },
+        ] {
+            let case = format!("{other:?}");
+            set_entitlement(&db, &text, Some(other)).await;
+            assert_eq!(
+                piece(&db, &text, 10).await,
+                EndedServerPiece::Refused,
+                "{case}"
+            );
+            assert_eq!(
+                group_piece(&db, &group, 10).await,
+                EndedServerPiece::Refused,
+                "{case}"
+            );
+            assert!(!finish(&db).await, "{case}");
+            assert_eq!(stored(&db).await, before, "{case}");
+        }
+
+        set_entitlement(&db, &text, None).await;
+        drain(&db).await.expect("all of it");
+        assert_eq!(stored(&db).await, Stored::default());
+        assert!(finish(&db).await);
+    });
+}
+
+/// Nothing goes before its time, asked of each method that deletes.
+///
+/// Control: the date left out of the claim (Mongo) or of
+/// `ended_server_stop` (Reference)
+#[tokio::test]
+async fn nothing_goes_before_its_time() {
+    database_test!(|db| async move {
+        let (_, text) = closed(&db).await;
+        store_message(&db, &message_in(&text, true)).await;
+        let group = store_group(&db, 1, &text, MlsGroupKind::Text).await;
+        let before = stored(&db).await;
+
+        let early = at(2)
+            .checked_sub(Duration::milliseconds(1))
+            .expect("timestamp");
+        assert_eq!(
+            db.delete_ended_server_messages(SERVER, &text, 10, early)
+                .await
+                .expect("an answer"),
+            EndedServerPiece::Refused
+        );
+        assert_eq!(
+            db.delete_ended_server_group(SERVER, &group, 10, early)
+                .await
+                .expect("an answer"),
+            EndedServerPiece::Refused
+        );
+        assert!(!db
+            .finish_ended_server(SERVER, early)
+            .await
+            .expect("an answer"));
+        assert_eq!(stored(&db).await, before);
+
+        // A second decision does not move it
+        assert!(!db
+            .schedule_ended_server(SERVER, at(0))
+            .await
+            .expect("an answer"));
+        assert_eq!(
+            db.delete_ended_server_messages(SERVER, &text, 10, at(2))
+                .await
+                .expect("an answer"),
+            EndedServerPiece::Deleted(1)
+        );
+    });
+}
+
+/// A date that is null or not a date at all is no date: nothing is deleted,
+/// and one can still be set.
+///
+/// Control: `$lte` on the date replaced by "is there"
+#[cfg(feature = "mongodb")]
+#[tokio::test]
+async fn a_date_that_is_no_date_decides_nothing() {
+    use bson::Bson;
+
+    database_test!(|db| async move {
+        let Database::MongoDb(mongo) = &db else {
+            // Only a stored document can hold one
+            return;
+        };
+        let (_, text) = closed(&db).await;
+        for value in [
+            Bson::Null,
+            Bson::Int64(1),
+            Bson::String("2020-01-01".to_string()),
+        ] {
+            let case = format!("{value:?}");
+            store_message(&db, &message_in(&text, true)).await;
+            spoil(mongo, doc! { "$set": { "messages_delete_after": value } }).await;
+            assert_eq!(
+                piece(&db, &text, 10).await,
+                EndedServerPiece::Refused,
+                "{case}"
+            );
+            assert_eq!(
+                db.fetch_ended_servers().await.expect("the list"),
+                [EndedServer {
+                    id: SERVER.to_string(),
+                    delete_after: None
+                }],
+                "{case}"
+            );
+            assert!(
+                db.schedule_ended_server(SERVER, at(2)).await.expect("date"),
+                "{case}"
+            );
+            assert_eq!(
+                piece(&db, &text, 10).await,
+                EndedServerPiece::Deleted(1),
+                "{case}"
+            );
+        }
+    });
+}
+
+/// A legal hold stops everything from the next piece on, and what is left
+/// goes once it is lifted.
+///
+/// Control: the hold read only by the method that deletes messages
+#[tokio::test]
+async fn a_hold_stops_the_next_piece() {
+    database_test!(|db| async move {
+        let (_, text) = closed(&db).await;
+        for _ in 0..3 {
+            store_message(&db, &message_in(&text, true)).await;
+        }
+        let group = store_group(&db, 1, &text, MlsGroupKind::Text).await;
+        assert_eq!(piece(&db, &text, 1).await, EndedServerPiece::Deleted(1));
+        let before = stored(&db).await;
+        assert_eq!(before.messages, 2);
+
+        db.set_server_legal_hold(&held(SERVER)).await.expect("hold");
+        assert_eq!(piece(&db, &text, 10).await, EndedServerPiece::Held);
+        assert_eq!(group_piece(&db, &group, 10).await, EndedServerPiece::Held);
+        assert!(!finish(&db).await);
+        assert_eq!(stored(&db).await, before);
+
+        db.clear_server_legal_hold(SERVER).await.expect("lifted");
+        // Another server's hold holds nothing here
+        db.set_server_legal_hold(&held(ELSEWHERE))
+            .await
+            .expect("hold");
+        drain(&db).await.expect("the rest");
+        assert_eq!(stored(&db).await, Stored::default());
+        assert!(finish(&db).await);
+    });
+}
+
+/// While a hold can't be read nothing is deleted: a failed read is not "no
+/// hold".
+///
+/// Control: the error of the read passed over
+#[tokio::test]
+async fn an_unread_hold_deletes_nothing() {
+    use super::ops::server_protection_tests::without_reading_holds;
+
+    database_test!(|db| async move {
+        let (_, text) = closed(&db).await;
+        store_message(&db, &message_in(&text, true)).await;
+        let group = store_group(&db, 1, &text, MlsGroupKind::Text).await;
+        let before = stored(&db).await;
+
+        without_reading_holds(async {
+            db.delete_ended_server_messages(SERVER, &text, 10, at(3))
+                .await
+                .expect_err("messages");
+            db.delete_ended_server_group(SERVER, &group, 10, at(3))
+                .await
+                .expect_err("a group");
+            db.finish_ended_server(SERVER, at(3))
+                .await
+                .expect_err("the end");
+        })
+        .await;
+        assert_eq!(stored(&db).await, before);
+        assert_eq!(piece(&db, &text, 10).await, EndedServerPiece::Deleted(1));
+    });
+}
+
+/// A hold row holds whatever is in it.
+///
+/// Control: the hold read as a `ServerLegalHold`
+#[cfg(feature = "mongodb")]
+#[tokio::test]
+async fn a_hold_row_of_any_shape_holds() {
+    database_test!(|db| async move {
+        let Database::MongoDb(mongo) = &db else {
+            // Only a stored document can be of another shape
+            return;
+        };
+        let (_, text) = closed(&db).await;
+        store_message(&db, &message_in(&text, true)).await;
+        let holds = mongo.col::<bson::Document>("server_legal_holds");
+        for row in [
+            doc! { "_id": SERVER },
+            doc! { "_id": SERVER, "set_at": "today", "set_by": 7 },
+        ] {
+            holds.insert_one(&row).await.expect("a hold");
+            assert_eq!(
+                piece(&db, &text, 10).await,
+                EndedServerPiece::Held,
+                "{row:?}"
+            );
+            holds
+                .delete_one(doc! { "_id": SERVER })
+                .await
+                .expect("lifted");
+        }
+        assert_eq!(stored(&db).await.messages, 1);
+    });
+}
+
+/// Setting a hold while a piece is open, after it found none, waits for that
+/// piece. Once it is set, nothing more goes.
+///
+/// Control: `set_server_legal_hold` without its write to the protection row
+#[cfg(feature = "mongodb")]
+#[tokio::test]
+#[allow(clippy::disallowed_methods)]
+async fn a_hold_waits_for_the_piece_that_did_not_see_it() {
+    use super::ops::server_protection_tests::with_ended_piece_hook;
+
+    database_test!(|db| async move {
+        if !matches!(db, Database::MongoDb(_)) {
+            // Under one lock there is no such moment
+            return;
+        }
+        let (_, text) = closed(&db).await;
+        for _ in 0..2 {
+            store_message(&db, &message_in(&text, true)).await;
+        }
+
+        type Setting = tokio::task::JoinHandle<Result<()>>;
+        let setting: Arc<Mutex<Option<Setting>>> = Default::default();
+        let (inside, started) = (db.clone(), setting.clone());
+        let deleted = with_ended_piece_hook(
+            SERVER,
+            Arc::new(move || {
+                let (db, started) = (inside.clone(), started.clone());
+                Box::pin(async move {
+                    if started.lock().expect("lock").is_some() {
+                        return;
+                    }
+                    let task =
+                        tokio::spawn(async move { db.set_server_legal_hold(&held(SERVER)).await });
+                    *started.lock().expect("lock") = Some(task);
+                    tokio::time::sleep(Wait::from_millis(500)).await;
+                    let done = started
+                        .lock()
+                        .expect("lock")
+                        .as_ref()
+                        .is_some_and(|task| task.is_finished());
+                    assert!(!done, "the hold was set beside an open piece");
+                })
+            }),
+            db.delete_ended_server_messages(SERVER, &text, 1, at(3)),
+        )
+        .await
+        .expect("a piece");
+        assert_eq!(deleted, EndedServerPiece::Deleted(1));
+
+        let task = setting.lock().expect("lock").take();
+        task.expect("the piece never got there")
+            .await
+            .expect("the task")
+            .expect("the hold");
+        assert_eq!(piece(&db, &text, 1).await, EndedServerPiece::Held);
+        assert_eq!(stored(&db).await.messages, 1);
+    });
+}
+
+/// Piece by piece until nothing is left, and only then is it noted, once. A
+/// group goes last, with what came to it in the meantime, and nothing can
+/// come to it afterwards.
+///
+/// Control, one each: the group deleted before its rows; the group deleted
+/// although a piece was full; the end noted without looking for messages,
+/// or without looking for groups
+#[tokio::test]
+async fn pieces_end_with_nothing_left() {
+    database_test!(|db| async move {
+        let (lounge, text) = closed(&db).await;
+        for _ in 0..3 {
+            store_message(&db, &message_in(&text, true)).await;
+        }
+        store_message(&db, &message_in(&lounge, false)).await;
+        let first = store_group(&db, 1, &text, MlsGroupKind::Text).await;
+        let second = store_group(&db, 2, &text, MlsGroupKind::Text).await;
+        assert_eq!(db.count_server_messages(SERVER).await.expect("count"), 4);
+        assert!(!finish(&db).await);
+
+        for deleted in [2, 1, 0, 0] {
+            assert_eq!(
+                piece(&db, &text, 2).await,
+                EndedServerPiece::Deleted(deleted)
+            );
+        }
+        assert!(!finish(&db).await, "a message is left in the other channel");
+        assert_eq!(piece(&db, &lounge, 2).await, EndedServerPiece::Deleted(1));
+        assert_eq!(db.count_server_messages(SERVER).await.expect("count"), 0);
+        assert!(!finish(&db).await, "the groups are left");
+
+        let groups = db.fetch_server_text_group_ids(SERVER).await.expect("ids");
+        assert_eq!(groups, [first.clone(), second.clone()]);
+        // The commit and the link; then the link that came late and the
+        // intent; then the group
+        assert_eq!(
+            group_piece(&db, &first, 2).await,
+            EndedServerPiece::Deleted(2)
+        );
+        db.insert_mls_history_link(&link_in(&first, 1, 1))
+            .await
+            .expect("a late link");
+        assert_eq!(
+            group_piece(&db, &first, 2).await,
+            EndedServerPiece::Deleted(2)
+        );
+        assert_eq!(
+            db.fetch_server_text_group_ids(SERVER).await.expect("ids"),
+            groups
+        );
+        assert_eq!(
+            group_piece(&db, &first, 2).await,
+            EndedServerPiece::Deleted(1)
+        );
+        assert_eq!(
+            group_piece(&db, &first, 2).await,
+            EndedServerPiece::Deleted(0)
+        );
+        assert!(matches!(
+            error_of(db.insert_mls_history_link(&link_in(&first, 1, 2)).await),
+            ErrorType::NotFound
+        ));
+        assert!(!finish(&db).await, "a group is left");
+        assert_eq!(
+            group_piece(&db, &second, 10).await,
+            EndedServerPiece::Deleted(4)
+        );
+        assert_eq!(stored(&db).await, Stored::default());
+
+        assert!(finish(&db).await);
+        assert!(!finish(&db).await, "noted twice");
+        let row = db
+            .fetch_server_protection(SERVER)
+            .await
+            .expect("fetch")
+            .expect("a row");
+        assert_eq!(row.messages_deleted_at, Some(at(3)));
+        assert_eq!(db.fetch_ended_servers().await.expect("the list"), vec![]);
+        // Noted: whatever comes now is not this job's
+        store_message(&db, &message_in(&text, true)).await;
+        assert_eq!(piece(&db, &text, 2).await, EndedServerPiece::Refused);
+    });
+}
+
+/// A history link that is stored while its group goes is deleted with it or
+/// refused, never left behind. That it can't slip in between is shown by the
+/// next test: here it may just never happen to.
+///
+/// Control: the links left out of what a piece of a group deletes
+#[tokio::test]
+async fn a_late_history_link_is_never_left_behind() {
+    database_test!(|db| async move {
+        let (_, text) = closed(&db).await;
+        for round in 0..9_usize {
+            let group = store_group(&db, round as u8 + 1, &text, MlsGroupKind::Text).await;
+            let (deleting, writing) = (db.clone(), db.clone());
+            let link = link_in(&group, 1, 1);
+            let (drained, written) =
+                race_in_turn(round, async move { drain(&deleting).await }, async move {
+                    writing.insert_mls_history_link(&link).await
+                })
+                .await;
+            drained.expect("the pieces");
+            if let Err(error) = written {
+                assert!(
+                    matches!(error.error_type, ErrorType::NotFound),
+                    "round {round}: {error:?}"
+                );
+            }
+            assert_eq!(stored(&db).await, Stored::default(), "round {round}");
+        }
+    });
+}
+
+/// A commit and a history link that come while the last piece of their group
+/// is open wait for it, and then find the group gone. Before that piece both
+/// would have been stored, which is tried first.
+///
+/// Control: the claim of the group's row at the start of
+/// `delete_ended_group_attempt` left out
+#[cfg(feature = "mongodb")]
+#[tokio::test]
+#[allow(clippy::disallowed_methods)]
+async fn a_late_commit_and_a_late_link_wait_for_the_last_piece() {
+    use super::ops::server_protection_tests::with_ended_piece_hook;
+
+    database_test!(|db| async move {
+        let Database::MongoDb(mongo) = &db else {
+            // Under one lock there is no such moment
+            return;
+        };
+        let (_, text) = closed(&db).await;
+        let list = db.fetch_seat_list(&text).await.expect("fetch");
+        let hash = list.expect("a list").commit_ad_sha256().expect("its hash");
+
+        let first = store_open_group(&db, mongo, 1, &text, &hash).await;
+        let outcome = db
+            .insert_mls_text_commit(&commit_in(&first, 2), &hash, 0)
+            .await
+            .expect("the commit");
+        assert!(matches!(outcome, MlsCommitOutcome::Won), "{outcome:?}");
+        db.insert_mls_history_link(&link_in(&first, 1, 1))
+            .await
+            .expect("the link");
+        assert_eq!(
+            stored(&db).await,
+            Stored {
+                messages: 0,
+                groups: 1,
+                commits: 2,
+                links: 2,
+                intents: 1
+            }
+        );
+        assert_eq!(
+            group_piece(&db, &first, 10).await,
+            EndedServerPiece::Deleted(6)
+        );
+        assert_eq!(stored(&db).await, Stored::default());
+
+        let second = store_open_group(&db, mongo, 2, &text, &hash).await;
+        let commit = commit_in(&second, 2);
+        let link = link_in(&second, 1, 1);
+
+        type Late = (
+            tokio::task::JoinHandle<Result<MlsCommitOutcome>>,
+            tokio::task::JoinHandle<Result<()>>,
+        );
+        let late: Arc<Mutex<Option<Late>>> = Default::default();
+        let (inside, started) = (db.clone(), late.clone());
+        let deleted = with_ended_piece_hook(
+            SERVER,
+            Arc::new(move || {
+                let (committing, linking) = (inside.clone(), inside.clone());
+                let (commit, link, hash) = (commit.clone(), link.clone(), hash.clone());
+                let started = started.clone();
+                Box::pin(async move {
+                    if started.lock().expect("lock").is_some() {
+                        return;
+                    }
+                    let tasks = (
+                        tokio::spawn(async move {
+                            committing.insert_mls_text_commit(&commit, &hash, 0).await
+                        }),
+                        tokio::spawn(async move {
+                            linking.insert_mls_history_link(&link).await.map(|_| ())
+                        }),
+                    );
+                    *started.lock().expect("lock") = Some(tasks);
+                    // Long enough for either to be stored if it could be, and
+                    // well within the attempts a commit has
+                    tokio::time::sleep(Wait::from_millis(150)).await;
+                    let done = started
+                        .lock()
+                        .expect("lock")
+                        .as_ref()
+                        .map(|(commit, link)| (commit.is_finished(), link.is_finished()));
+                    assert_eq!(
+                        done,
+                        Some((false, false)),
+                        "the commit or the link did not wait for the open piece"
+                    );
+                })
+            }),
+            db.delete_ended_server_group(SERVER, &second, 10, at(3)),
+        )
+        .await
+        .expect("a piece");
+        assert_eq!(deleted, EndedServerPiece::Deleted(4));
+
+        let tasks = late.lock().expect("lock").take();
+        let (commit, link) = tasks.expect("the piece never got there");
+        let error = error_of(commit.await.expect("the task"));
+        assert!(
+            matches!(error, ErrorType::NotFound),
+            "the commit: {error:?}"
+        );
+        let error = error_of(link.await.expect("the task"));
+        assert!(matches!(error, ErrorType::NotFound), "the link: {error:?}");
+        assert_eq!(stored(&db).await, Stored::default());
+    });
+}
+
+/// Of two that finish at once one does.
+///
+/// Control: `messages_deleted_at` left out of `over_filter` (Mongo) or of
+/// `ended_server_stop` (Reference)
+#[tokio::test]
+async fn an_end_is_noted_once() {
+    database_test!(|db| async move {
+        closed(&db).await;
+        for round in 0..3 {
+            let (one, two) = (db.clone(), db.clone());
+            let (one, two) = race(async move { finish(&one).await }, async move {
+                finish(&two).await
+            })
+            .await;
+            assert_eq!(one != two, round == 0, "round {round}: {one} {two}");
+        }
+    });
+}
+
+/// Only what holds content goes. Calls, seats, the list, slots, requests,
+/// members, channels and who ended the server stay, and people can still
+/// leave or be kicked and the owner can still delete the server.
+///
+/// Control, one each: the kind of a group not asked; the channel's seats
+/// deleted as well
+#[tokio::test]
+async fn everything_but_the_content_stays() {
+    database_test!(|db| async move {
+        let (lounge, text) = closed(&db).await;
+        store_message(&db, &message_in(&text, true)).await;
+        store_group(&db, 1, &text, MlsGroupKind::Text).await;
+        let call = store_group(&db, 2, &lounge, MlsGroupKind::Call).await;
+
+        let kept = |db: Database, ids: [String; 2]| async move {
+            let [lounge, text] = ids;
+            let row = db.fetch_server_protection(SERVER).await.expect("fetch");
+            (
+                db.fetch_channel(&lounge).await.expect("the voice channel"),
+                db.fetch_channel(&text).await.expect("the text channel"),
+                db.fetch_channel_seats(&text).await.expect("seats"),
+                db.fetch_seat_list(&text).await.expect("the list"),
+                db.fetch_channel_entitlement(&text).await.expect("the row"),
+                db.fetch_server_slots(SERVER).await.expect("slots"),
+                db.fetch_server_seat_requests(SERVER).await.expect("asking"),
+                row.expect("a row").termination,
+            )
+        };
+        let ids = [lounge.clone(), text.clone()];
+        let before = kept(db.clone(), ids.clone()).await;
+        assert!(!before.2.is_empty() && before.3.is_some() && before.7.is_some());
+
+        // Asked of the call by name too
+        assert_eq!(
+            group_piece(&db, &call, 10).await,
+            EndedServerPiece::Deleted(0)
+        );
+        drain(&db).await.expect("all of it");
+        assert!(finish(&db).await);
+        assert_eq!(
+            stored(&db).await,
+            Stored {
+                messages: 0,
+                groups: 1,
+                commits: 1,
+                links: 1,
+                intents: 1
+            },
+            "the call's"
+        );
+        assert!(db.fetch_mls_group(&call).await.is_ok());
+        assert_eq!(kept(db.clone(), ids).await, before);
+
+        let server = server_now(&db).await;
+        for (n, intention) in [(1, RemovalIntention::Leave), (2, RemovalIntention::Kick)] {
+            let member = db.fetch_member(SERVER, &user(n)).await.expect("a member");
+            member
+                .remove(&db, &server, intention, true)
+                .await
+                .expect("they go");
+        }
+        assert_eq!(seat_of(&db, &text, 1).await.filter(|s| s.is_active()), None);
+        server.delete(&db).await.expect("the owner deletes it");
+        assert_gone(&db, "after its messages were deleted").await;
+    });
+}
+
+/// The files, polls and sheets of a stray plain message go with it: files it
+/// holds itself and files of a message it forwards. A file that says it is
+/// another message's stays, and so does another message's poll.
+///
+/// Control, one each: the files looked for by `message_id`; the forwarded
+/// ones left out; `used_for` not compared; the polls and sheets left out
+#[tokio::test]
+async fn what_a_stray_message_carries_goes_with_it() {
+    database_test!(|db| async move {
+        let (lounge, _) = closed(&db).await;
+        let mut stray = message_in(&lounge, false);
+        let other = message_in(&lounge, false);
+
+        let mut files = Vec::new();
+        for (id, parent) in [
+            ("01OWN", &stray.id),
+            ("01FORWARDED", &stray.id),
+            ("01OTHERS", &other.id),
+        ] {
+            let file = File {
+                id: id.to_string(),
+                tag: "attachments".to_string(),
+                filename: "file.txt".to_string(),
+                hash: None,
+                uploaded_at: Some(at(0)),
+                uploader_id: Some(user(0)),
+                used_for: None,
+                deleted: None,
+                reported: None,
+                metadata: Metadata::File,
+                content_type: "text/plain".to_string(),
+                size: 1,
+                message_id: None,
+                user_id: None,
+                server_id: None,
+                object_id: None,
+            };
+            db.insert_attachment(&file).await.expect("a file");
+            let used_for = FileUsedFor {
+                object_type: FileUsedForType::Message,
+                id: parent.clone(),
+            };
+            files.push(
+                db.find_and_use_attachment(id, "attachments", used_for, user(0))
+                    .await
+                    .expect("claimed"),
+            );
+        }
+        let forwarded = files.remove(1);
+        stray.attachments = Some(files);
+        stray.forwarded = Some(ForwardedSnapshot {
+            message_id: "01ORIGIN".to_string(),
+            channel_id: "01ORIGIN".to_string(),
+            server_id: None,
+            author_id: None,
+            content: None,
+            attachments: vec![forwarded],
+            original_sent_at: 0,
+        });
+        store_message(&db, &stray).await;
+
+        for (poll_id, message_id) in [("01POLL", &stray.id), ("01OTHERPOLL", &other.id)] {
+            db.insert_poll(&Poll {
+                id: poll_id.to_string(),
+                message: message_id.clone(),
+                channel: lounge.clone(),
+                server: Some(SERVER.to_string()),
+                author: user(0),
+                question: "When?".to_string(),
+                answers: vec![],
+                allow_multiselect: false,
+                expires_at: 2_000_000,
+                closed: false,
+                counts: Default::default(),
+                total_votes: 0,
+            })
+            .await
+            .expect("a poll");
+            db.upsert_poll_vote(&PollVote {
+                id: Poll::vote_key(poll_id, &user(1)),
+                poll: poll_id.to_string(),
+                user: user(1),
+                channel: lounge.clone(),
+                answer_ids: vec![0],
+            })
+            .await
+            .expect("a vote");
+        }
+        db.insert_sheet(&SoftResSheet {
+            id: "01SHEET".to_string(),
+            message: stray.id.clone(),
+            channel: lounge.clone(),
+            server: Some(SERVER.to_string()),
+            event: None,
+            creator: user(0),
+            title: "Sunday".to_string(),
+            edition: "classic".to_string(),
+            raids: vec!["mc".to_string()],
+            reserves_per_user: 2,
+            per_item_cap: None,
+            allow_duplicates: false,
+            class_restriction: false,
+            hidden: false,
+            lock_at_event_start: false,
+            locks_at: None,
+            note: None,
+            hard_reserves: vec![],
+            locked: false,
+            created_at: 0,
+            edited_at: None,
+        })
+        .await
+        .expect("a sheet");
+        db.upsert_reserve(&SoftResReserveRow {
+            id: SoftResSheet::reserve_key("01SHEET", &user(1)),
+            sheet: "01SHEET".to_string(),
+            user: user(1),
+            channel: lounge.clone(),
+            character_name: "Crab".to_string(),
+            class: v0::WowClass::Rogue,
+            items: vec![1],
+            note: None,
+            plus_ones: 0,
+            edited_at: 0,
+        })
+        .await
+        .expect("a reserve");
+
+        assert_eq!(piece(&db, &lounge, 10).await, EndedServerPiece::Deleted(1));
+
+        let mut deleted: Vec<String> = db
+            .fetch_deleted_attachments()
+            .await
+            .expect("the files")
+            .into_iter()
+            .map(|file| file.id)
+            .collect();
+        deleted.sort();
+        assert_eq!(deleted, ["01FORWARDED", "01OWN"]);
+        assert!(db.fetch_poll("01POLL").await.is_err());
+        assert_eq!(
+            db.remove_poll_vote("01POLL", &user(1)).await.expect("vote"),
+            None
+        );
+        db.fetch_poll("01OTHERPOLL").await.expect("the other poll");
+        assert_eq!(
+            db.remove_poll_vote("01OTHERPOLL", &user(1))
+                .await
+                .expect("vote"),
+            Some(vec![0])
+        );
+        assert!(db.fetch_sheet("01SHEET").await.is_err());
+        assert_eq!(
+            db.fetch_reserves_for_sheet("01SHEET")
+                .await
+                .expect("reserves"),
+            vec![]
+        );
+    });
+}
+
+/// The owner deletes the server while its messages are being deleted: both
+/// get through, and nothing is left.
+///
+/// Control: `ProtectionData` skipped in `Server::delete` when its rows are
+/// being written
+#[tokio::test]
+async fn a_deletion_of_the_server_races_the_pieces() {
+    database_test!(|db| async move {
+        for round in 0..6_usize {
+            let (_, text) = closed(&db).await;
+            for _ in 0..5 {
+                store_message(&db, &message_in(&text, true)).await;
+            }
+            store_group(&db, 1, &text, MlsGroupKind::Text).await;
+            let server = server_now(&db).await;
+            let (draining, deleting) = (db.clone(), db.clone());
+            let (drained, deleted) =
+                race_in_turn(round, async move { drain(&draining).await }, async move {
+                    server.delete(&deleting).await
+                })
+                .await;
+            drained.expect("the pieces");
+            deleted.expect("the delete");
+            let case = format!("round {round}");
+            assert_gone(&db, &case).await;
+            let mut left = stored(&db).await;
+            if let Database::Reference(reference) = &db {
+                // A channel's delete leaves its messages on this driver
+                reference.messages.lock().await.clear();
+                left.messages = 0;
+            }
+            assert_eq!(left, Stored::default(), "{case}");
         }
     });
 }

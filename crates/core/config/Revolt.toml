@@ -962,6 +962,7 @@ certs_per_week = 45                 # most first certificates requested in seven
 # channel_egress_bytes_per_day = 50000000000  # S3: served bytes per channel per UTC day (50 GB); over it = 429, never a delete; > 0
 # channel_egress_user_share_pct = 25          # S3: share of that daily budget one member may use per UTC day; 1 to 100
 # servers = false                          # whether Protected servers may be created; also needs enabled, formats_v2, history_setting, e2ee_enabled, media_e2ee_enabled
+# delete_closed_server_messages = false    # crond deletes the messages of every closed or expired Protected server, a day after it first sees one; can't be undone; off = it only logs their number
 # server_max_text_channels = 10            # text channels per Protected server; 1 to 10
 # server_sizes = [{ seats = 10, devices = 4 }, { seats = 25, devices = 4 }]  # sizes on offer: seats 10 or 25, each once, devices per person 2 to 4
 

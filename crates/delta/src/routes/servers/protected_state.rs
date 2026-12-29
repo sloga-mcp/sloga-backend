@@ -4,7 +4,8 @@ use iso8601_timestamp::{Duration, Timestamp};
 use revolt_database::{
     composite_id_may_name, mls_text_rejoin_window_seconds, server_slots_used,
     util::permissions::perms, ChannelSeat, Database, Member, MlsGroup, MlsJoinIntent,
-    ProtectedChannelRows, SeatList, Server, ServerProtectionState, UnreadableRow, User,
+    ProtectedChannelRows, SeatList, Server, ServerProtection, ServerProtectionState, UnreadableRow,
+    User,
 };
 use revolt_models::v0::{self, UserFlags};
 use revolt_permissions::{calculate_channel_permissions, ChannelPermission};
@@ -177,6 +178,7 @@ pub(super) async fn top_level(
             server_id: server.id.clone(),
             mode: v0::ProtectedServerMode::Ordinary,
             state: None,
+            messages: None,
             slot_cap: None,
             slots_used: None,
             device_cap: None,
@@ -195,6 +197,7 @@ pub(super) async fn top_level(
         server_id: server.id.clone(),
         mode: v0::ProtectedServerMode::Protected,
         state: row.as_ref().map(|row| grant_state(row.state)),
+        messages: row.as_ref().and_then(messages_state),
         slot_cap: Some(granted.map_or(0, |row| row.slot_cap)),
         slots_used: Some(server_slots_used(&slots, Timestamp::now_utc()) as u32),
         device_cap: granted.map(|row| row.device_cap),
@@ -203,6 +206,19 @@ pub(super) async fn top_level(
         channels: None,
         unreadable_channels: Vec::new(),
     })
+}
+
+/// Whether the messages of a server that is over are deleted, from its row
+/// alone: the answer says nothing about what holds the deletion up
+fn messages_state(row: &ServerProtection) -> Option<v0::ProtectedServerMessages> {
+    if !row.state.is_over() {
+        None
+    } else if row.messages_deleted_at.is_some() {
+        Some(v0::ProtectedServerMessages::Deleted)
+    } else {
+        row.messages_delete_after
+            .map(|_| v0::ProtectedServerMessages::Deleting)
+    }
 }
 
 fn grant_state(state: ServerProtectionState) -> v0::ProtectedServerGrantState {
@@ -914,9 +930,11 @@ mod tests {
 
     use iso8601_timestamp::{Duration, Timestamp};
     use revolt_database::{
-        Channel, ChannelSeat, Database, MlsGroup, MlsJoinIntent, MlsPendingDeviceRemoval,
-        MlsPendingRemoval, ProtectedChannelRows, UnreadableRow, User,
+        ungranted_protection, Channel, ChannelSeat, Database, EndedServerPiece, MlsGroup,
+        MlsJoinIntent, MlsPendingDeviceRemoval, MlsPendingRemoval, ProtectedChannelRows,
+        ServerLegalHold, ServerProtection, ServerProtectionState, UnreadableRow, User,
     };
+    use revolt_models::v0::ProtectedServerMessages;
     use rocket::http::{Method, Status};
     use serde_json::{json, Value};
     use ulid::Ulid;
@@ -924,7 +942,7 @@ mod tests {
     use super::fixture::{
         assert_refused, forget_user, store_server, world, Lists, Person, World, DEVICES, SEATS,
     };
-    use super::{channel_state, is_seated_somewhere, Signers};
+    use super::{channel_state, is_seated_somewhere, messages_state, Signers};
     use crate::util::test::{rt, TestHarness};
 
     /// What only someone seated in the channel is told
@@ -995,6 +1013,114 @@ mod tests {
             })
             .await
             .expect("the join intent");
+    }
+
+    /// Something is said about the messages only while the server is over,
+    /// and only once it is decided: without a date they are not said to be
+    /// kept either, nothing is said.
+    ///
+    /// Controls: the state not asked; `Deleting` without a date
+    #[test]
+    fn the_messages_are_mentioned_only_once_the_server_is_over() {
+        use ProtectedServerMessages::{Deleted, Deleting};
+        use ServerProtectionState::{Active, Ending, Expired, Frozen, Grace, Terminated};
+
+        let now = Timestamp::now_utc();
+        for state in [Active, Grace, Frozen, Ending, Expired, Terminated] {
+            let over = matches!(state, Expired | Terminated);
+            for (after, done, said) in [
+                (None, None, None),
+                (Some(now), None, Some(Deleting)),
+                (Some(now), Some(now), Some(Deleted)),
+            ] {
+                let row = ServerProtection {
+                    messages_delete_after: after,
+                    messages_deleted_at: done,
+                    ..ungranted_protection("01S", state, "01U", now)
+                };
+                assert_eq!(messages_state(&row), said.filter(|_| over), "{row:?}");
+            }
+        }
+    }
+
+    /// Members of a closed server are told what becomes of its messages. A
+    /// legal hold does not show there: the answer stays what it was. Once
+    /// they are gone the state still answers, members can leave and the
+    /// owner can delete the server.
+    ///
+    /// Control, one each: `messages` left out of the answer; the hold asked
+    /// by `messages_state`
+    #[test]
+    fn a_closed_server_says_what_becomes_of_its_messages() {
+        rt().block_on(Box::pin(
+            a_closed_server_says_what_becomes_of_its_messages_case(),
+        ))
+    }
+
+    async fn a_closed_server_says_what_becomes_of_its_messages_case() {
+        let world = world(Lists::First).await;
+        let (db, id) = (world.db(), &world.server.id);
+        let device = &world.owner_device;
+        let group = world
+            .harness
+            .new_text_group(&world.shown, device, 0, None)
+            .await;
+        world
+            .harness
+            .new_encrypted_message(&world.shown, device, &group)
+            .await;
+        // `Null` = the field is not there
+        let said = || async {
+            let (_, state) = world.get(&world.member, "protected_state").await;
+            assert_eq!(state["state"], "terminated", "{state:?}");
+            state["messages"].clone()
+        };
+
+        let now = Timestamp::now_utc();
+        db.terminate_server_protection(id, &world.staff.user.id, "abuse", now)
+            .await
+            .expect("ended");
+        assert_eq!(said().await, Value::Null);
+        assert!(db.schedule_ended_server(id, now).await.expect("a date"));
+        assert_eq!(said().await, "deleting");
+
+        db.set_server_legal_hold(&ServerLegalHold {
+            id: id.clone(),
+            set_at: now,
+            set_by: world.staff.user.id.clone(),
+            note: None,
+        })
+        .await
+        .expect("a hold");
+        let later = now.checked_add(Duration::hours(1)).expect("a time");
+        let piece = db
+            .delete_ended_server_messages(id, world.shown.id(), 10, later)
+            .await
+            .expect("an answer");
+        assert_eq!(piece, EndedServerPiece::Held);
+        assert_eq!(said().await, "deleting");
+        db.clear_server_legal_hold(id).await.expect("lifted");
+
+        let piece = db
+            .delete_ended_server_messages(id, world.shown.id(), 10, later)
+            .await
+            .expect("an answer");
+        assert_eq!(piece, EndedServerPiece::Deleted(1));
+        let piece = db
+            .delete_ended_server_group(id, &group.id, 10, later)
+            .await
+            .expect("an answer");
+        assert_eq!(piece, EndedServerPiece::Deleted(1));
+        assert_eq!(said().await, "deleting");
+        assert!(db.finish_ended_server(id, later).await.expect("the end"));
+        assert_eq!(said().await, "deleted");
+
+        let path = format!("/servers/{id}");
+        for person in [&world.seated, &world.owner] {
+            let answer = world.ask(person, Method::Delete, &path, &Value::Null).await;
+            assert_eq!(answer.0, Status::NoContent, "{answer:?}");
+        }
+        assert!(db.fetch_server(id).await.is_err());
     }
 
     fn channel_ids(answer: &Value) -> Vec<&str> {

@@ -1,5 +1,7 @@
+use bson::Document;
 use revolt_result::Result;
 
+use crate::models::protected_channels::ops::mongodb::COL_PROTECTIONS;
 use crate::{MongoDb, ServerLegalHold};
 
 use super::AbstractServerLegalHolds;
@@ -20,8 +22,18 @@ impl AbstractServerLegalHolds for MongoDb {
             .replace_one(doc! { "_id": &hold.id }, hold)
             .upsert(true)
             .await
+            .map_err(|_| create_database_error!("replace_one", COL))?;
+        // After the hold: a deletion that did not see it writes this row
+        // too, so this waits until it is through, or makes it look again. An
+        // ordinary server has no such row
+        self.col::<Document>(COL_PROTECTIONS)
+            .update_one(
+                doc! { "_id": &hold.id },
+                doc! { "$inc": { "txn_serial": 1_i64 } },
+            )
+            .await
             .map(|_| ())
-            .map_err(|_| create_database_error!("replace_one", COL))
+            .map_err(|_| create_database_error!("update_one", COL_PROTECTIONS))
     }
 
     /// Clear the hold; no row is not an error

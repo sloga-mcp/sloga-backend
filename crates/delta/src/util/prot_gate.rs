@@ -6,6 +6,9 @@
 //! channel: send, react and pin. Unpins, deletes, bulk deletes, reaction
 //! removal, acks and typing never call it (BR6, owner answer 6): removal
 //! must always be possible, and typing writes nothing.
+//!
+//! The routes that hand out what a protected channel holds (messages, one
+//! message, pinned messages, history links) ask `closed_by_staff`.
 
 use revolt_database::{Channel, Database};
 use revolt_models::v0;
@@ -23,11 +26,7 @@ pub async fn refuse_if_tank_frozen(
     channel: &Channel,
     permission_channel: &Channel,
 ) -> Result<()> {
-    let protected = if channel.is_protected() {
-        channel
-    } else if permission_channel.is_protected() {
-        permission_channel
-    } else {
+    let Some(protected) = protected_one(channel, permission_channel) else {
         return Ok(());
     };
 
@@ -37,6 +36,34 @@ pub async fn refuse_if_tank_frozen(
         }
         _ => Ok(()),
     }
+}
+
+/// The protected one of `channel` and its permission target, if there is one
+fn protected_one<'a>(channel: &'a Channel, permission_channel: &'a Channel) -> Option<&'a Channel> {
+    [channel, permission_channel]
+        .into_iter()
+        .find(|channel| channel.is_protected())
+}
+
+/// Whether `channel` (or a thread's parent) is a protected channel of a
+/// server that staff ended. Nobody can read there from that moment on,
+/// whether or not its messages are deleted yet.
+///
+/// An unprotected channel is answered without a read, and a failed read is
+/// returned: it never counts as a server that is open.
+pub async fn closed_by_staff(
+    db: &Database,
+    channel: &Channel,
+    permission_channel: &Channel,
+) -> Result<bool> {
+    let Some(server_id) = protected_one(channel, permission_channel).and_then(Channel::server)
+    else {
+        return Ok(false);
+    };
+    Ok(db
+        .fetch_server_protection(server_id)
+        .await?
+        .is_some_and(|row| row.closed_by_staff()))
 }
 
 /// ChannelProtected while the server has an open goal (6.9) or a server tank

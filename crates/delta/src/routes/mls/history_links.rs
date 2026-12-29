@@ -14,6 +14,7 @@ use rocket::{serde::json::Json, State};
 use rocket_empty::EmptyResponse;
 
 use super::{GroupDispatch, TextGate};
+use crate::util::prot_gate::closed_by_staff;
 
 /// How often one holder group may emit the contest event (design 3.14.6,
 /// 7.5 "S4"): at most once per this interval
@@ -95,7 +96,7 @@ pub async fn put_history_link(
 /// channel and a channel the caller cannot view answer like a group id the
 /// server does not know; then the caller checks, the available gate only (a
 /// read never needs `history_setting`), the seat. A closed group answers
-/// too.
+/// too. In a server that was closed by staff there are none.
 #[openapi(tag = "MLS")]
 #[get("/groups/<group_id>/history_links?<options..>")]
 pub async fn fetch_history_links(
@@ -214,6 +215,10 @@ async fn fetch_text_history_links(
     super::require_mls_caller(db, user, Some(session)).await?;
     super::require_text_gate(TextGate::Available).await?;
     super::require_seated(db, &group.channel_id, &user.id).await?;
+    // These open older messages, which nobody can read there any more
+    if closed_by_staff(db, &channel, &channel).await? {
+        return Ok(Json(history_links_page(vec![])));
+    }
 
     let limit = options
         .limit

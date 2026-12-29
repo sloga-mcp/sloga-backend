@@ -1,5 +1,7 @@
 use std::time::{Duration, SystemTime};
 
+use bson::{to_document, DateTime};
+
 use super::AbstractRatelimitEvents;
 use crate::{MongoDb, RatelimitEvent, RatelimitEventType};
 use revolt_result::Result;
@@ -11,7 +13,12 @@ static COL: &str = "ratelimit_events";
 impl AbstractRatelimitEvents for MongoDb {
     /// Insert a new ratelimit event
     async fn insert_ratelimit_event(&self, event: &RatelimitEvent) -> Result<()> {
-        query!(self, insert_one, COL, &event).map(|_| ())
+        let mut row = to_document(event).map_err(|_| create_database_error!("to_document", COL))?;
+        if let Some(at) = event.expires_at() {
+            // A BSON date: the index that deletes these rows reads no other
+            row.insert("expires_at", DateTime::from_system_time(at));
+        }
+        query!(self, insert_one, COL, row).map(|_| ())
     }
 
     /// Count number of events in given duration and check if we've hit the limit
