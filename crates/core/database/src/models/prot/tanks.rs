@@ -2644,7 +2644,7 @@ mod tests {
             )
             .await;
             // Seated late, but before the check
-            db.put_seat_list(
+            db.put_seat_list_unchecked(
                 CHANNEL,
                 &seat_list(CHANNEL, 2, &[OWNER, A, C], at(6, 23)),
                 true,
@@ -2663,7 +2663,7 @@ mod tests {
             assert!(self::goal(&db, &goal.id).await.refund7_done);
             assert_eq!(balance(&db, &prot_tank_account(&tank.id)).await, before);
 
-            db.put_seat_list(
+            db.put_seat_list_unchecked(
                 CHANNEL,
                 &seat_list(CHANNEL, 3, &[OWNER, A], at(7, 2)),
                 true,
@@ -2701,7 +2701,7 @@ mod tests {
                 &rules,
             )
             .await;
-            db.put_seat_list(
+            db.put_seat_list_unchecked(
                 CHANNEL,
                 &seat_list(CHANNEL, 2, &[OWNER, B, C], at(0, 1)),
                 true,
@@ -2711,7 +2711,7 @@ mod tests {
             .await
             .unwrap();
             stamp_keys_received(&db, CHANNEL, C, at(0, 2)).await;
-            db.put_seat_list(
+            db.put_seat_list_unchecked(
                 CHANNEL,
                 &seat_list(CHANNEL, 3, &[OWNER], at(6, 0)),
                 true,
@@ -2827,7 +2827,7 @@ mod tests {
             .await;
             assert_eq!(goal.state, v0::ProtGoalState::Launched);
             assert_eq!(balance(&db, &prot_tank_account(&tank.id)).await, 1_160);
-            db.put_seat_list(
+            db.put_seat_list_unchecked(
                 CHANNEL,
                 &seat_list(CHANNEL, 2, &[OWNER, A], at(0, 1)),
                 true,
@@ -3276,7 +3276,7 @@ mod tests {
             }
             let mut seated: Vec<&str> = members.iter().map(String::as_str).collect();
             seated.push(OWNER);
-            db.put_seat_list(
+            db.put_seat_list_unchecked(
                 CHANNEL,
                 &seat_list(CHANNEL, 2, &seated, at(0, 14)),
                 true,
@@ -3299,7 +3299,7 @@ mod tests {
                 })
                 .collect();
             assert_eq!(kept.len(), 5);
-            db.put_seat_list(
+            db.put_seat_list_unchecked(
                 CHANNEL,
                 &seat_list(CHANNEL, 3, &kept, at(0, 15)),
                 true,
@@ -3386,7 +3386,7 @@ mod tests {
                 &rules,
             )
             .await;
-            db.put_seat_list(
+            db.put_seat_list_unchecked(
                 CHANNEL,
                 &seat_list(CHANNEL, 2, &[OWNER, A], at(0, 1)),
                 true,

@@ -39,14 +39,14 @@ use crate::{
     check_protect_genesis_history, check_text_first_generation, check_text_successor,
     is_genesis_reprotect, plan_seat_list_write, prepare_text_group, report_signer_lost,
     seat_list_channel_server, seat_release_terms, submitted_history_boundary, Channel,
-    ChannelEntitlement, ChannelSeat, HistoryWipe, MlsGroup, MlsGroupCreateOutcome,
+    ChannelEntitlement, ChannelSeat, E2EEIdentity, HistoryWipe, MlsGroup, MlsGroupCreateOutcome,
     MlsPendingDeviceRemoval, MlsSignerLost, MlsSignerLostCause, MongoDb, ProtectedHistory,
-    SeatList, SeatListBody, SeatListSnapshot, SeatListSubmission, SeatListWriteDecision,
-    SeatListWriteInput, SeatListWriteKind, SeatListWriteOutcome, SeatReleaseCause,
-    TextGroupCreator, MAX_CHANNEL_SLOT_CAP,
+    SeatList, SeatListBody, SeatListCaller, SeatListSnapshot, SeatListSubmission,
+    SeatListWriteDecision, SeatListWriteInput, SeatListWriteKind, SeatListWriteOutcome,
+    SeatReleaseCause, TextGroupCreator, MAX_CHANNEL_SLOT_CAP,
 };
 
-use super::reference::{is_derived_text_group_id, log_call_squat_evicted};
+use super::reference::{is_derived_text_group_id, log_call_squat_evicted, returned_signer_clears};
 use super::{AbstractProtectedChannels, SeatListFlags};
 
 const COL_CHANNELS: &str = "channels";
@@ -62,6 +62,11 @@ const COL_JOIN_INTENTS: &str = "mls_join_intents";
 const COL_HISTORY_WIPE_LEASES: &str = "history_wipe_leases";
 const COL_MESSAGES: &str = "messages";
 const COL_E2EE_QUEUE: &str = "e2ee_queue";
+/// Owned by the E2EE models (`e2ee/ops/mongodb.rs`); the collection name is
+/// SINGULAR. Read here (a recovery create's registered devices); the
+/// sign-in clear also bumps `txn_serial` on the returning device's row, and
+/// changes no identity field.
+const COL_E2EE_IDENTITY: &str = "e2ee_identity";
 
 // `txn_serial` is a serialization counter written by `MongoDb::touch`. It
 // exists only so a transaction that merely READS a document can still write
@@ -813,6 +818,7 @@ impl MongoDb {
         wipe_history: Option<bool>,
         now: Timestamp,
         removal_reason: Option<&str>,
+        caller: Option<&SeatListCaller>,
     ) -> Attempt<SeatListWriteOutcome> {
         // N3 is decided before anything is written (claim order below)
         if kind == SeatListWriteKind::Protect {
@@ -932,6 +938,12 @@ impl MongoDb {
         let text_group = self.find_open_text_group(session, channel_id).await?;
         let text_group_users = self.text_group_user_ids(session, channel_id).await?;
 
+        // Test-only (compiled out of every build but `cargo test`): the
+        // stored-row race test changes the list row here, once this attempt
+        // has read it and before the attempt decides and writes
+        #[cfg(test)]
+        super::super::tests::run_seat_list_read_hook(channel_id).await;
+
         let decision = plan_seat_list_write(&SeatListWriteInput {
             kind,
             channel_id,
@@ -946,6 +958,10 @@ impl MongoDb {
             wipe_history,
             text_group_users: &text_group_users,
             removal_reason,
+            recovery_signer_rule: flags.recovery_signer_rule,
+            // Decided on `stored` and `text_group`, both read inside this
+            // transaction; the directory facts are the route's
+            caller,
             now,
         })?;
 
@@ -1141,8 +1157,10 @@ impl MongoDb {
             .find_open_text_group(session, &group.channel_id)
             .await?;
 
-        // #213: a successor carries the superseded group's `signer_lost`
-        let mut carried_signer_lost = None;
+        // The superseded group as this transaction reads it: a recovery
+        // create is decided on its mark, and a successor carries that mark
+        // over (#213)
+        let mut superseded_group = None;
         match supersedes {
             Some(superseded_id) => {
                 let superseded: MlsGroup = self
@@ -1153,7 +1171,7 @@ impl MongoDb {
                     .map_err(db_err("find_one", COL_GROUPS))?
                     .ok_or_else(|| TxnFail::Refuse(create_error!(NotFound)))?;
                 check_text_successor(&superseded, group)?;
-                carried_signer_lost = superseded.signer_lost;
+                superseded_group = Some(superseded);
                 if let Some(open) = open.filter(|open| open.id != superseded_id) {
                     return Ok((
                         MlsGroupCreateOutcome::Conflict {
@@ -1178,8 +1196,29 @@ impl MongoDb {
             }
         }
 
-        let mut prepared = prepare_text_group(group, &list, creator)?;
-        prepared.signer_lost = carried_signer_lost;
+        // The route's device list is older than this transaction: a signer
+        // that registered again since is no longer lost. A plain read is
+        // enough here: a device that registers after this snapshot is
+        // treated as one that registers right after the create.
+        let creator = if creator.reads_registered_devices() {
+            let identities: Vec<E2EEIdentity> = find_all(
+                &self.col(COL_E2EE_IDENTITY),
+                doc! { "user_id": &group.created_by.user_id },
+                session,
+                COL_E2EE_IDENTITY,
+            )
+            .await?;
+            creator.with_registered_devices(
+                identities
+                    .into_iter()
+                    .map(|identity| (identity.device_id, identity.ed25519_key))
+                    .collect(),
+            )
+        } else {
+            creator.clone()
+        };
+        let mut prepared = prepare_text_group(group, &list, &creator, superseded_group.as_ref())?;
+        prepared.signer_lost = superseded_group.and_then(|superseded| superseded.signer_lost);
 
         // The group binds this list's AD hash, so the create must serialize
         // with every seat-list write (2.5 (c)): write the list row, filtered
@@ -1784,6 +1823,127 @@ impl MongoDb {
         Ok((touched.into_iter().collect(), lost_signers))
     }
 
+    /// `clear_returned_signer_lost`, decided again in full on rows read in
+    /// this transaction: of `channel_ids` (the caller's unclaimed reads),
+    /// the channels whose open Text group lost its mark
+    async fn returned_signer_attempt(
+        &self,
+        session: &mut ClientSession,
+        channel_ids: &[String],
+        user_id: &str,
+        device_id: &str,
+        identity_key: &str,
+    ) -> Attempt<Vec<String>> {
+        // FIRST write: the marked groups, as the revocation step claims the
+        // groups it writes. Every write that could change what is decided
+        // below writes the channel's open Text group too (the seat-list
+        // write and the Text create claim it, a release marks it), so it
+        // conflicts with this transaction and one side retries against the
+        // other's result.
+        let marked = doc! {
+            "channel_id": { "$in": channel_ids },
+            "open": true,
+            "kind": KIND_TEXT,
+            "signer_lost.user_id": user_id,
+            "signer_lost.device_id": device_id
+        };
+        self.claim_groups_first(session, marked.clone()).await?;
+
+        #[cfg(test)]
+        super::super::tests::run_returned_signer_hook(channel_ids).await;
+
+        // The device is still registered under the published key, and this
+        // transaction WRITES its identity row to say so (a `txn_serial`
+        // bump; no identity field changes). Removing a device deletes that
+        // row and marks the signer lost again only in a step that starts
+        // after the delete. A read alone would not hold: an attempt whose
+        // snapshot is older than the delete still sees the row, while the
+        // removal's marking step sees the old mark still in place and
+        // writes nothing, and this clear would then take that mark away.
+        // With the write, the delete and this transaction are ordered on
+        // the row:
+        //  - the delete landed first: the row is gone and nothing is
+        //    cleared (an attempt that started before the delete cannot
+        //    write the row it saw, is retried and then finds it gone);
+        //  - this write came first: the delete waits until this
+        //    transaction has ended, so the removal's marking step starts
+        //    after the clear is committed, finds no mark and sets one.
+        // Either way a removed device never ends with its mark cleared.
+        // (That marking step runs while `formats_v2` is on. With it off a
+        // removal marks nothing, whether or not a clear ran.)
+        let registered = self
+            .col::<Document>(COL_E2EE_IDENTITY)
+            .update_one(
+                doc! {
+                    "_id": E2EEIdentity::composite_id(user_id, device_id),
+                    "ed25519_key": identity_key
+                },
+                doc! { "$inc": { "txn_serial": 1_i64 } },
+            )
+            .session(&mut *session)
+            .await
+            .map_err(db_err("update_one", COL_E2EE_IDENTITY))?
+            .matched_count;
+        if registered == 0 {
+            return Ok(vec![]);
+        }
+
+        let groups: Vec<MlsGroup> =
+            find_all(&self.col(COL_GROUPS), marked, session, COL_GROUPS).await?;
+
+        let mut cleared = BTreeSet::new();
+        for group in groups {
+            // The signer user still holds an active seat: a mark set by
+            // releasing the signer's own seat is not undone here
+            let seat: Option<Document> = self
+                .col::<Document>(COL_SEATS)
+                .find_one(doc! {
+                    "_id": ChannelSeat::composite_id(&group.channel_id, user_id),
+                    "released_at": null
+                })
+                .projection(doc! { "_id": 1 })
+                .session(&mut *session)
+                .await
+                .map_err(db_err("find_one", COL_SEATS))?;
+            if seat.is_none() {
+                continue;
+            }
+            let Some(list) = self
+                .find_stored_seat_list(session, &group.channel_id)
+                .await?
+            else {
+                continue;
+            };
+            if !returned_signer_clears(&group, &list, user_id, device_id, identity_key) {
+                continue;
+            }
+
+            let result = self
+                .col::<Document>(COL_GROUPS)
+                .update_one(
+                    doc! {
+                        "_id": &group.id,
+                        "open": true,
+                        "kind": KIND_TEXT,
+                        "signer_lost.user_id": user_id,
+                        "signer_lost.device_id": device_id
+                    },
+                    doc! { "$unset": { "signer_lost": "" } },
+                )
+                .session(&mut *session)
+                .await
+                .map_err(db_err("update_one", COL_GROUPS))?;
+            if result.matched_count == 0 {
+                return Err(TxnFail::Retry {
+                    operation: "update_one",
+                    collection: COL_GROUPS,
+                });
+            }
+            cleared.insert(group.channel_id);
+        }
+        Ok(cleared.into_iter().collect())
+    }
+
     async fn delete_attempt(&self, session: &mut ClientSession, channel_id: &str) -> Attempt<()> {
         // FIRST operation: the Text groups this cascade deletes
         self.claim_groups_first(
@@ -1960,15 +2120,18 @@ impl AbstractProtectedChannels for MongoDb {
             flags,
             wipe_history,
             now,
+            None,
+            // A genesis has no stored list to follow from
             None
         ))
     }
 
-    async fn request_history_wipe(
+    async fn request_history_wipe_as(
         &self,
         channel_id: &str,
         submission: &SeatListSubmission,
         now: Timestamp,
+        caller: Option<&SeatListCaller>,
     ) -> Result<SeatListWriteOutcome> {
         let flags = SeatListFlags::read().await;
         run_transaction!(self, |session| self.seat_list_write_attempt(
@@ -1980,17 +2143,19 @@ impl AbstractProtectedChannels for MongoDb {
             flags,
             None,
             now,
-            None
+            None,
+            caller
         ))
     }
 
-    async fn put_seat_list(
+    async fn put_seat_list_as(
         &self,
         channel_id: &str,
         submission: &SeatListSubmission,
         allow_claims: bool,
         now: Timestamp,
         removal_reason: Option<&str>,
+        caller: Option<&SeatListCaller>,
     ) -> Result<SeatListWriteOutcome> {
         let flags = SeatListFlags::read().await;
         run_transaction!(self, |session| self.seat_list_write_attempt(
@@ -2002,7 +2167,79 @@ impl AbstractProtectedChannels for MongoDb {
             flags,
             None,
             now,
-            removal_reason
+            removal_reason,
+            caller
+        ))
+    }
+
+    async fn clear_returned_signer_lost(
+        &self,
+        user_id: &str,
+        device_id: &str,
+        identity_key: &str,
+    ) -> Result<Vec<String>> {
+        use futures::StreamExt;
+
+        // Key publication is a hot path and `mls_groups` has no index on
+        // the mark, so both reads below start from the user's seats
+        // (indexed by user) and run outside any transaction: nothing is
+        // decided on them, they only find the groups worth claiming.
+        //
+        // Read 1: the channels the user holds an ACTIVE seat in. A user with
+        // none stops here.
+        let mut cursor = self
+            .col::<Document>(COL_SEATS)
+            .find(doc! { "user_id": user_id, "released_at": null })
+            .projection(doc! { "channel_id": 1 })
+            .await
+            .map_err(|_| create_database_error!("find", COL_SEATS))?;
+        let mut seated = BTreeSet::new();
+        while let Some(row) = cursor.next().await {
+            let row = row.map_err(|_| create_database_error!("find", COL_SEATS))?;
+            let channel_id = row
+                .get_str("channel_id")
+                .map_err(|_| create_database_error!("find", COL_SEATS))?;
+            seated.insert(channel_id.to_string());
+        }
+        if seated.is_empty() {
+            return Ok(vec![]);
+        }
+        let seated: Vec<String> = seated.into_iter().collect();
+
+        // Read 2: of those channels, the ones whose open Text group carries
+        // a mark naming this device. With none, nothing is written.
+        let marked = doc! {
+            "channel_id": { "$in": &seated },
+            "open": true,
+            "kind": KIND_TEXT,
+            "signer_lost.user_id": user_id,
+            "signer_lost.device_id": device_id
+        };
+        let mut cursor = self
+            .col::<Document>(COL_GROUPS)
+            .find(marked)
+            .projection(doc! { "channel_id": 1 })
+            .await
+            .map_err(|_| create_database_error!("find", COL_GROUPS))?;
+        let mut candidates = BTreeSet::new();
+        while let Some(row) = cursor.next().await {
+            let row = row.map_err(|_| create_database_error!("find", COL_GROUPS))?;
+            let channel_id = row
+                .get_str("channel_id")
+                .map_err(|_| create_database_error!("find", COL_GROUPS))?;
+            candidates.insert(channel_id.to_string());
+        }
+        if candidates.is_empty() {
+            return Ok(vec![]);
+        }
+        let candidates: Vec<String> = candidates.into_iter().collect();
+
+        run_transaction!(self, |session| self.returned_signer_attempt(
+            &mut session,
+            &candidates,
+            user_id,
+            device_id,
+            identity_key
         ))
     }
 

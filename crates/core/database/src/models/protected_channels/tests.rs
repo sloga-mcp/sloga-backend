@@ -523,6 +523,7 @@ fn commit_ad_matches_the_5_7_vector() {
         }],
         updated_at: at(0),
         authority: None,
+        handover_floor: 0,
     };
 
     let ad = row.commit_ad().unwrap();
@@ -694,7 +695,7 @@ async fn protect_and_put_follow_the_version_rule() {
         // Strictly stored + 1
         for version in [3, 4, 1_000] {
             let error = db
-                .put_seat_list(
+                .put_seat_list_unchecked(
                     CHANNEL,
                     &submit(version, &[USER_A, USER_B]),
                     true,
@@ -710,7 +711,7 @@ async fn protect_and_put_follow_the_version_rule() {
         let mut other_v1 = submit(1, &[USER_A]);
         other_v1.body = body_with(1, 1_790_812_800_001, &[USER_A]);
         let error = db
-            .put_seat_list(CHANNEL, &other_v1, true, at(0), Some(SEAT_PUT_REASON))
+            .put_seat_list_unchecked(CHANNEL, &other_v1, true, at(0), Some(SEAT_PUT_REASON))
             .await
             .unwrap_err();
         assert!(is_failed_validation(&error));
@@ -719,13 +720,13 @@ async fn protect_and_put_follow_the_version_rule() {
         let mut resigned_v1 = submit(1, &[USER_A]);
         resigned_v1.signature = signature(40);
         let error = db
-            .put_seat_list(CHANNEL, &resigned_v1, true, at(0), Some(SEAT_PUT_REASON))
+            .put_seat_list_unchecked(CHANNEL, &resigned_v1, true, at(0), Some(SEAT_PUT_REASON))
             .await
             .unwrap_err();
         assert!(is_failed_validation(&error));
 
         let outcome = db
-            .put_seat_list(
+            .put_seat_list_unchecked(
                 CHANNEL,
                 &submit(2, &[USER_A, USER_B]),
                 true,
@@ -741,7 +742,7 @@ async fn protect_and_put_follow_the_version_rule() {
         // Byte-identical re-PUT: stored success, no side effects
         let seats_before = db.fetch_channel_seats(CHANNEL).await.unwrap();
         let again = db
-            .put_seat_list(
+            .put_seat_list_unchecked(
                 CHANNEL,
                 &submit(2, &[USER_A, USER_B]),
                 true,
@@ -757,7 +758,7 @@ async fn protect_and_put_follow_the_version_rule() {
 
         // A different list at version 2 is refused
         let error = db
-            .put_seat_list(
+            .put_seat_list_unchecked(
                 CHANNEL,
                 &submit(2, &[USER_A, USER_C]),
                 true,
@@ -772,12 +773,12 @@ async fn protect_and_put_follow_the_version_rule() {
         let mut wrong_device = submit(3, &[USER_A]);
         wrong_device.signer_device_id = DEVICE_A2.to_string();
         let error = db
-            .put_seat_list(CHANNEL, &wrong_device, true, at(0), Some(SEAT_PUT_REASON))
+            .put_seat_list_unchecked(CHANNEL, &wrong_device, true, at(0), Some(SEAT_PUT_REASON))
             .await
             .unwrap_err();
         assert!(is_failed_validation(&error));
         let error = db
-            .put_seat_list(
+            .put_seat_list_unchecked(
                 "01J9Z3K4M5N6P7Q8R9S0T1V2W4",
                 &submit(3, &[USER_A]),
                 true,
@@ -837,7 +838,7 @@ async fn released_seats_count_against_the_cap_until_the_cooldown_ends() {
         db.protect_channel(CHANNEL, &submit(1, &[USER_A]), at(0))
             .await
             .unwrap();
-        db.put_seat_list(
+        db.put_seat_list_unchecked(
             CHANNEL,
             &submit(2, &[USER_A, USER_B]),
             true,
@@ -859,7 +860,7 @@ async fn released_seats_count_against_the_cap_until_the_cooldown_ends() {
         .await;
 
         let outcome = db
-            .put_seat_list(
+            .put_seat_list_unchecked(
                 CHANNEL,
                 &submit(3, &[USER_A]),
                 true,
@@ -878,7 +879,7 @@ async fn released_seats_count_against_the_cap_until_the_cooldown_ends() {
 
         // A new user does not fit while B cools
         let error = db
-            .put_seat_list(
+            .put_seat_list_unchecked(
                 CHANNEL,
                 &submit(4, &[USER_A, USER_C]),
                 true,
@@ -891,7 +892,7 @@ async fn released_seats_count_against_the_cap_until_the_cooldown_ends() {
 
         // Re-seating the cooling user reactivates the row, no new slot
         let outcome = db
-            .put_seat_list(
+            .put_seat_list_unchecked(
                 CHANNEL,
                 &submit(4, &[USER_A, USER_B]),
                 true,
@@ -908,7 +909,7 @@ async fn released_seats_count_against_the_cap_until_the_cooldown_ends() {
         assert_eq!(seats.len(), 2);
 
         // Release again at day 1: cooling until day 15
-        db.put_seat_list(
+        db.put_seat_list_unchecked(
             CHANNEL,
             &submit(5, &[USER_A]),
             true,
@@ -920,7 +921,7 @@ async fn released_seats_count_against_the_cap_until_the_cooldown_ends() {
 
         // Day 14 is still inside the cooldown
         let error = db
-            .put_seat_list(
+            .put_seat_list_unchecked(
                 CHANNEL,
                 &submit(6, &[USER_A, USER_C]),
                 true,
@@ -933,7 +934,7 @@ async fn released_seats_count_against_the_cap_until_the_cooldown_ends() {
 
         // A removal-only list is never refused by the cap (7.1)
         // (here: the same seats, so nothing is claimed)
-        db.put_seat_list(
+        db.put_seat_list_unchecked(
             CHANNEL,
             &submit(6, &[USER_A]),
             true,
@@ -945,7 +946,7 @@ async fn released_seats_count_against_the_cap_until_the_cooldown_ends() {
 
         // Day 16: B's cooldown is over and its slot is free
         let outcome = db
-            .put_seat_list(
+            .put_seat_list_unchecked(
                 CHANNEL,
                 &submit(7, &[USER_A, USER_C]),
                 true,
@@ -1012,7 +1013,7 @@ async fn racing_seat_claims_never_exceed_the_cap() {
             let winner = winner.clone();
             let new = numbered_user(200 + task);
             handles.push(tokio::spawn(async move {
-                db.put_seat_list(
+                db.put_seat_list_unchecked(
                     CHANNEL,
                     &submit(2, &[USER_A, winner.as_str(), new.as_str()]),
                     true,
@@ -1075,7 +1076,7 @@ async fn racing_seat_claims_never_exceed_the_cap() {
                     handover: None,
                     authority: None,
                 };
-                db.put_seat_list(CHANNEL, &submission, true, at(0), Some(SEAT_PUT_REASON))
+                db.put_seat_list_unchecked(CHANNEL, &submission, true, at(0), Some(SEAT_PUT_REASON))
                     .await
             }));
         }
@@ -1135,7 +1136,7 @@ async fn seat_put_writes_the_group_hash_and_pending_removals_with_the_list() {
 
         // Unseat B: released, pending removal, and the new hash, together
         let outcome = db
-            .put_seat_list(
+            .put_seat_list_unchecked(
                 CHANNEL,
                 &submit(2, &[USER_A]),
                 true,
@@ -1166,7 +1167,7 @@ async fn seat_put_writes_the_group_hash_and_pending_removals_with_the_list() {
 
         // An identical re-PUT adds nothing
         let again = db
-            .put_seat_list(
+            .put_seat_list_unchecked(
                 CHANNEL,
                 &submit(2, &[USER_A]),
                 true,
@@ -1186,7 +1187,7 @@ async fn seat_put_writes_the_group_hash_and_pending_removals_with_the_list() {
 
         // A later list never duplicates the pending entry, but moves the hash
         let outcome = db
-            .put_seat_list(
+            .put_seat_list_unchecked(
                 CHANNEL,
                 &submit(3, &[USER_A]),
                 true,
@@ -1217,7 +1218,7 @@ async fn byte_identical_reput_succeeds_after_the_signer_lost_its_leaf() {
             .unwrap();
         let group = text_group(0xbb, &owner, 0);
         db.create_text_mls_group(&group, None).await.unwrap();
-        db.put_seat_list(
+        db.put_seat_list_unchecked(
             CHANNEL,
             &submit(2, &[USER_A, USER_B]),
             true,
@@ -1232,7 +1233,7 @@ async fn byte_identical_reput_succeeds_after_the_signer_lost_its_leaf() {
 
         // 5b refuses a NEW list from a signer without a leaf
         let error = db
-            .put_seat_list(
+            .put_seat_list_unchecked(
                 CHANNEL,
                 &submit(3, &[USER_A]),
                 true,
@@ -1245,7 +1246,7 @@ async fn byte_identical_reput_succeeds_after_the_signer_lost_its_leaf() {
 
         // ... but the lost-response retry of the stored list still succeeds
         let again = db
-            .put_seat_list(
+            .put_seat_list_unchecked(
                 CHANNEL,
                 &submit(2, &[USER_A, USER_B]),
                 true,
@@ -1360,7 +1361,7 @@ async fn handover_chain_is_append_only_and_capped() {
                 signature: signature(version),
             });
             let outcome = db
-                .put_seat_list(CHANNEL, &submission, true, at(0), Some(SEAT_PUT_REASON))
+                .put_seat_list_unchecked(CHANNEL, &submission, true, at(0), Some(SEAT_PUT_REASON))
                 .await
                 .unwrap();
             assert_eq!(outcome.list.handovers.len() as i64, version - 1);
@@ -1377,14 +1378,14 @@ async fn handover_chain_is_append_only_and_capped() {
             signature: signature(next),
         });
         let error = db
-            .put_seat_list(CHANNEL, &over, true, at(0), Some(SEAT_PUT_REASON))
+            .put_seat_list_unchecked(CHANNEL, &over, true, at(0), Some(SEAT_PUT_REASON))
             .await
             .unwrap_err();
         assert!(is_failed_validation(&error));
 
         // Without a handover the list still advances; the chain is kept
         let outcome = db
-            .put_seat_list(
+            .put_seat_list_unchecked(
                 CHANNEL,
                 &submit(next, &[USER_A]),
                 true,
@@ -1468,7 +1469,7 @@ async fn forced_release_releases_the_seat_and_adds_one_pending_removal() {
 
         // The owner's later unseat neither re-releases nor duplicates
         let outcome = db
-            .put_seat_list(
+            .put_seat_list_unchecked(
                 CHANNEL,
                 &submit(2, &[USER_A]),
                 true,
@@ -1753,7 +1754,7 @@ async fn text_group_create_never_binds_a_stale_seat_list() {
             let next = submit_in(&channel_id, 2, &[USER_A, USER_B]);
             let (created, put) = tokio::join!(
                 db.create_text_mls_group(&group, None),
-                db.put_seat_list(&channel_id, &next, true, at(0), Some(SEAT_PUT_REASON))
+                db.put_seat_list_unchecked(&channel_id, &next, true, at(0), Some(SEAT_PUT_REASON))
             );
             assert_eq!(
                 created.expect("create must not error"),
@@ -1788,7 +1789,7 @@ async fn lowering_the_slot_cap_never_skews_against_a_seat_claim() {
             let claim = submit_in(&channel_id, 2, &[USER_A, USER_B]);
             let (granted, put) = tokio::join!(
                 db.upsert_channel_entitlement(&lowered, at(0)),
-                db.put_seat_list(&channel_id, &claim, true, at(0), Some(SEAT_PUT_REASON))
+                db.put_seat_list_unchecked(&channel_id, &claim, true, at(0), Some(SEAT_PUT_REASON))
             );
 
             // Exactly one lands; the other sees it and hits the cap
@@ -1932,7 +1933,7 @@ async fn seat_put_lands_while_text_commits_stream_in() {
                     };
                     let submission = submit_in(&channel_id, version, seats);
                     results.push(
-                        db.put_seat_list(
+                        db.put_seat_list_unchecked(
                             &channel_id,
                             &submission,
                             true,
@@ -2043,7 +2044,7 @@ async fn genesis_reprotect_is_the_stored_success_and_writes_nothing() {
         assert!(is_invalid_operation(&error), "{error:?}");
 
         // Once the stored list is past version 1, the genesis retry is refused
-        db.put_seat_list(
+        db.put_seat_list_unchecked(
             CHANNEL,
             &submit(2, &[USER_A, USER_B]),
             true,
@@ -2086,7 +2087,7 @@ async fn seat_claims_need_the_growth_flag_but_retries_and_removals_do_not() {
 
         // Flag off: a new claim is refused and nothing is written
         let error = db
-            .put_seat_list(
+            .put_seat_list_unchecked(
                 CHANNEL,
                 &submit(2, &[USER_A, USER_B]),
                 false,
@@ -2105,7 +2106,7 @@ async fn seat_claims_need_the_growth_flag_but_retries_and_removals_do_not() {
         // Flag on: B and C are seated
         let seated = submit(2, &[USER_A, USER_B, USER_C]);
         let outcome = db
-            .put_seat_list(CHANNEL, &seated, true, at(0), Some(SEAT_PUT_REASON))
+            .put_seat_list_unchecked(CHANNEL, &seated, true, at(0), Some(SEAT_PUT_REASON))
             .await
             .unwrap();
         assert_eq!(outcome.claimed, vec![USER_B, USER_C]);
@@ -2118,7 +2119,7 @@ async fn seat_claims_need_the_growth_flag_but_retries_and_removals_do_not() {
         // Flag off: the byte-identical retry of the list that landed still
         // succeeds, although applying it again would reactivate C's seat
         let again = db
-            .put_seat_list(CHANNEL, &seated, false, at(1), Some(SEAT_PUT_REASON))
+            .put_seat_list_unchecked(CHANNEL, &seated, false, at(1), Some(SEAT_PUT_REASON))
             .await
             .unwrap();
         assert!(again.unchanged, "{again:?}");
@@ -2126,7 +2127,7 @@ async fn seat_claims_need_the_growth_flag_but_retries_and_removals_do_not() {
         // C1 (W2 audit): a list that still names C, whom the server removed
         // since v2, is refused before the flag is even looked at
         let error = db
-            .put_seat_list(
+            .put_seat_list_unchecked(
                 CHANNEL,
                 &submit(3, &[USER_A, USER_B, USER_C]),
                 false,
@@ -2139,7 +2140,7 @@ async fn seat_claims_need_the_growth_flag_but_retries_and_removals_do_not() {
 
         // Flag off: a removal-only list lands
         let outcome = db
-            .put_seat_list(
+            .put_seat_list_unchecked(
                 CHANNEL,
                 &submit(3, &[USER_A]),
                 false,
@@ -2154,7 +2155,7 @@ async fn seat_claims_need_the_growth_flag_but_retries_and_removals_do_not() {
         // Flag off: reactivating a cooling seat is a claim (B's, which the
         // owner's v3 released)
         let error = db
-            .put_seat_list(
+            .put_seat_list_unchecked(
                 CHANNEL,
                 &submit(4, &[USER_A, USER_B]),
                 false,
@@ -2185,7 +2186,7 @@ async fn seat_claims_need_the_growth_flag_but_retries_and_removals_do_not() {
             authority: None,
         };
         let outcome = db
-            .put_seat_list(CHANNEL, &capped, false, at(2), Some(SEAT_PUT_REASON))
+            .put_seat_list_unchecked(CHANNEL, &capped, false, at(2), Some(SEAT_PUT_REASON))
             .await
             .unwrap();
         assert!(!outcome.unchanged);
@@ -2278,7 +2279,7 @@ async fn protect_needs_the_owner_and_every_claim_needs_a_member() {
 
         // A PUT seating a non-member, or a member who has since left
         let error = db
-            .put_seat_list(
+            .put_seat_list_unchecked(
                 CHANNEL,
                 &submit(2, &[USER_A, USER_C, stranger.as_str()]),
                 true,
@@ -2295,7 +2296,7 @@ async fn protect_needs_the_owner_and_every_claim_needs_a_member() {
         .await
         .unwrap();
         let error = db
-            .put_seat_list(
+            .put_seat_list_unchecked(
                 CHANNEL,
                 &submit(2, &[USER_A, USER_B, USER_C]),
                 true,
@@ -2318,7 +2319,7 @@ async fn protect_needs_the_owner_and_every_claim_needs_a_member() {
         })
         .await
         .unwrap();
-        db.put_seat_list(
+        db.put_seat_list_unchecked(
             CHANNEL,
             &submit(2, &[USER_A, USER_C]),
             true,
@@ -2359,7 +2360,7 @@ async fn a_list_still_naming_a_removed_user_is_refused_until_one_without_them_la
 
         // The stored list's retry is still the stored success
         let again = db
-            .put_seat_list(
+            .put_seat_list_unchecked(
                 CHANNEL,
                 &submit(1, &[USER_A, USER_B]),
                 true,
@@ -2372,7 +2373,7 @@ async fn a_list_still_naming_a_removed_user_is_refused_until_one_without_them_la
 
         for allow_claims in [true, false] {
             let error = db
-                .put_seat_list(
+                .put_seat_list_unchecked(
                     CHANNEL,
                     &submit(2, &[USER_A, USER_B, USER_C]),
                     allow_claims,
@@ -2405,7 +2406,7 @@ async fn a_list_still_naming_a_removed_user_is_refused_until_one_without_them_la
 
         // The list without B lands
         let outcome = db
-            .put_seat_list(
+            .put_seat_list_unchecked(
                 CHANNEL,
                 &submit(2, &[USER_A, USER_C]),
                 true,
@@ -2420,7 +2421,7 @@ async fn a_list_still_naming_a_removed_user_is_refused_until_one_without_them_la
         // Only now is B's re-seat an ordinary claim: refused with the
         // growth flag off, landed with it on
         let error = db
-            .put_seat_list(
+            .put_seat_list_unchecked(
                 CHANNEL,
                 &submit(3, &[USER_A, USER_B, USER_C]),
                 false,
@@ -2431,7 +2432,7 @@ async fn a_list_still_naming_a_removed_user_is_refused_until_one_without_them_la
             .unwrap_err();
         assert!(is_growth_disabled(&error), "{error:?}");
         let outcome = db
-            .put_seat_list(
+            .put_seat_list_unchecked(
                 CHANNEL,
                 &submit(3, &[USER_A, USER_B, USER_C]),
                 true,
@@ -2475,7 +2476,7 @@ async fn only_a_server_removal_refuses_a_list_naming_the_user_again() {
 
         // The owner unseats B, then seats B again
         let outcome = db
-            .put_seat_list(
+            .put_seat_list_unchecked(
                 CHANNEL,
                 &submit(2, &[USER_A, USER_C]),
                 true,
@@ -2486,7 +2487,7 @@ async fn only_a_server_removal_refuses_a_list_naming_the_user_again() {
             .unwrap();
         assert_eq!(outcome.released, vec![USER_B]);
         let outcome = db
-            .put_seat_list(
+            .put_seat_list_unchecked(
                 CHANNEL,
                 &submit(3, &[USER_A, USER_B, USER_C]),
                 true,
@@ -2504,7 +2505,7 @@ async fn only_a_server_removal_refuses_a_list_naming_the_user_again() {
             .unwrap();
         let expired = at(3 + SEAT_COOLDOWN_DAYS + 1);
         let error = db
-            .put_seat_list(
+            .put_seat_list_unchecked(
                 CHANNEL,
                 &submit(4, &[USER_A, USER_B, USER_C]),
                 true,
@@ -2520,7 +2521,7 @@ async fn only_a_server_removal_refuses_a_list_naming_the_user_again() {
             .await
             .unwrap();
         let outcome = db
-            .put_seat_list(
+            .put_seat_list_unchecked(
                 CHANNEL,
                 &submit(4, &[USER_A, USER_B]),
                 true,
@@ -2563,6 +2564,7 @@ fn removed_users_are_read_from_the_rows_not_from_release_times() {
         handovers: vec![],
         updated_at: at(5),
         authority: None,
+        handover_floor: 0,
     };
     let seats = vec![
         row(USER_A, Some(1)),
@@ -2607,6 +2609,7 @@ fn a_listed_user_with_no_seat_row_is_reported_as_removed() {
         handovers: vec![],
         updated_at: at(5),
         authority: None,
+        handover_floor: 0,
     };
     let active = |user_id: &str| ChannelSeat {
         id: ChannelSeat::composite_id(CHANNEL, user_id),
@@ -2676,7 +2679,7 @@ async fn a_removed_user_whose_seat_row_is_gone_is_still_refused() {
             .all(|seat| seat.user_id != USER_B));
 
         let error = db
-            .put_seat_list(
+            .put_seat_list_unchecked(
                 CHANNEL,
                 &submit(2, &[USER_A, USER_B, USER_C]),
                 true,
@@ -2841,7 +2844,7 @@ async fn seat_puts_racing_a_kick_never_seat_a_non_member() {
                     let list = submit_in(&channel_id, version, seats);
                     let started = Instant::now();
                     let put = db
-                        .put_seat_list(&channel_id, &list, true, at(0), Some(SEAT_PUT_REASON))
+                        .put_seat_list_unchecked(&channel_id, &list, true, at(0), Some(SEAT_PUT_REASON))
                         .await;
                     if step % 2 == 0 {
                         tally.claims.push((started, Instant::now()));
@@ -4378,6 +4381,7 @@ fn vector_v2_row() -> SeatList {
             signature: sign_b64(OWNER_SEED, &authority),
             body: authority,
         }),
+        handover_floor: 0,
     }
 }
 
@@ -4944,6 +4948,7 @@ fn commit_ad_v1_rows_keep_the_s1_bytes_and_carry_no_authority() {
         }],
         updated_at: at(0),
         authority: None,
+        handover_floor: 0,
     };
     assert!(!row.is_v2());
     assert_eq!(
@@ -5129,6 +5134,7 @@ fn worst_case_commit_ad_v2_matches_the_5_8_vector() {
             signature: sign_b64(OWNER_SEED, &authority_body),
             body: authority_body,
         }),
+        handover_floor: 0,
     };
     let ad = row.commit_ad_v2().unwrap();
     assert_eq!(ad.len().to_string(), TV2_WORST_COMMIT_AD_V2_LEN);
@@ -5414,6 +5420,7 @@ fn stored_row(submission: &SeatListSubmission) -> SeatList {
         handovers: vec![],
         updated_at: at(0),
         authority: submission.authority.clone(),
+        handover_floor: 0,
     }
 }
 
@@ -5477,6 +5484,8 @@ fn plan_with_reason(
         wipe_history: None,
         text_group_users: &BTreeSet::new(),
         removal_reason,
+        recovery_signer_rule: true,
+        caller: None,
         now: at(1),
     })
 }
@@ -5676,6 +5685,7 @@ fn stored_with(authority: Option<&SignedAuthority>) -> SeatList {
         handovers: vec![],
         updated_at: at(0),
         authority: authority.cloned(),
+        handover_floor: 0,
     }
 }
 
@@ -6214,7 +6224,7 @@ async fn step4d_a_releasing_put_without_a_reason_writes_nothing() {
 
         let unseat = submit(2, &[USER_A]);
         let error = db
-            .put_seat_list(CHANNEL, &unseat, true, at(1), None)
+            .put_seat_list_unchecked(CHANNEL, &unseat, true, at(1), None)
             .await
             .unwrap_err();
         assert!(
@@ -6228,14 +6238,14 @@ async fn step4d_a_releasing_put_without_a_reason_writes_nothing() {
         );
 
         let outcome = db
-            .put_seat_list(CHANNEL, &unseat, true, at(1), Some("left the team"))
+            .put_seat_list_unchecked(CHANNEL, &unseat, true, at(1), Some("left the team"))
             .await
             .unwrap();
         assert!(!outcome.unchanged);
         assert_eq!(outcome.released, vec![USER_B.to_string()]);
 
         let retry = db
-            .put_seat_list(CHANNEL, &unseat, true, at(2), None)
+            .put_seat_list_unchecked(CHANNEL, &unseat, true, at(2), None)
             .await
             .unwrap();
         assert!(retry.unchanged);
@@ -6273,12 +6283,12 @@ fn recovery_authority(keeps_lost: bool) -> ChannelAuthorityBody {
 fn step7_nothing_to_resolve_without_signer_lost() {
     let list = body_naming(2, DEVICE_A2, None);
     assert_eq!(
-        resolve_signer_lost(None, &list, None, at(1)).unwrap(),
+        resolve_signer_lost(None, &list, None, false, at(1)).unwrap(),
         SignerLostResolution::NotLost
     );
     let group = text_group(0x07, &device(USER_A, DEVICE_A), 1);
     assert_eq!(
-        resolve_signer_lost(Some(&group), &list, None, at(1)).unwrap(),
+        resolve_signer_lost(Some(&group), &list, None, false, at(1)).unwrap(),
         SignerLostResolution::NotLost
     );
 }
@@ -6286,8 +6296,14 @@ fn step7_nothing_to_resolve_without_signer_lost() {
 #[test]
 fn step7_another_device_without_an_authority_change_is_refused() {
     let group = signer_lost_group(&[DEVICE_A, DEVICE_A2]);
-    let error = resolve_signer_lost(Some(&group), &body_naming(2, DEVICE_A2, None), None, at(1))
-        .unwrap_err();
+    let error = resolve_signer_lost(
+        Some(&group),
+        &body_naming(2, DEVICE_A2, None),
+        None,
+        false,
+        at(1),
+    )
+    .unwrap_err();
     assert!(is_resecuring(&error), "{error:?}");
 }
 
@@ -6298,6 +6314,7 @@ fn step7_an_authority_still_listing_the_lost_device_is_refused() {
         Some(&group),
         &body_naming(2, DEVICE_A2, None),
         Some(&recovery_authority(true)),
+        false,
         at(1),
     )
     .unwrap_err();
@@ -6311,6 +6328,7 @@ fn step7_a_list_by_the_lost_device_itself_is_refused() {
         Some(&group),
         &body_naming(2, DEVICE_A, None),
         Some(&recovery_authority(false)),
+        false,
         at(1),
     )
     .unwrap_err();
@@ -6325,6 +6343,7 @@ fn step7_a_qualifying_list_clears_and_queues_the_lost_leaf() {
             Some(&group),
             &body_naming(2, DEVICE_A2, None),
             Some(&recovery_authority(false)),
+            false,
             at(1),
         )
         .unwrap(),
@@ -6348,6 +6367,7 @@ fn step7_a_lost_device_without_a_leaf_is_only_cleared() {
             Some(&group),
             &body_naming(2, DEVICE_A2, None),
             Some(&recovery_authority(false)),
+            false,
             at(1),
         )
         .unwrap(),
@@ -6370,6 +6390,7 @@ fn step7_an_already_pending_lost_device_is_not_queued_twice() {
             Some(&group),
             &body_naming(2, DEVICE_A2, None),
             Some(&recovery_authority(false)),
+            false,
             at(1),
         )
         .unwrap(),
@@ -6675,7 +6696,7 @@ async fn release_channel_seat_is_a_compare_and_set_on_seated_at() {
 
         // The owner re-seats B (C1: a list without B lands first); a
         // reconcile that read the old seat now matches nothing
-        db.put_seat_list(
+        db.put_seat_list_unchecked(
             CHANNEL,
             &submit(2, &[USER_A]),
             true,
@@ -6684,7 +6705,7 @@ async fn release_channel_seat_is_a_compare_and_set_on_seated_at() {
         )
         .await
         .unwrap();
-        db.put_seat_list(
+        db.put_seat_list_unchecked(
             CHANNEL,
             &submit(3, &[USER_A, USER_B]),
             true,
@@ -6813,7 +6834,7 @@ async fn an_unused_seat_frees_its_slot_at_once_on_every_release_path() {
 
         // The owner's unseat; the slot is free at once (cap 2)
         let outcome = db
-            .put_seat_list(
+            .put_seat_list_unchecked(
                 CHANNEL,
                 &submit(2, &[USER_A]),
                 true,
@@ -6824,7 +6845,7 @@ async fn an_unused_seat_frees_its_slot_at_once_on_every_release_path() {
             .unwrap();
         assert_eq!(outcome.released, vec![USER_B]);
         assert_freed(seat_of(&db, CHANNEL, USER_B).await);
-        db.put_seat_list(
+        db.put_seat_list_unchecked(
             CHANNEL,
             &submit(3, &[USER_A, USER_C]),
             true,
@@ -6842,7 +6863,7 @@ async fn an_unused_seat_frees_its_slot_at_once_on_every_release_path() {
         assert_freed(seat_of(&db, CHANNEL, USER_C).await);
 
         // The forced release, with a Text group that never held B
-        db.put_seat_list(
+        db.put_seat_list_unchecked(
             CHANNEL,
             &submit(4, &[USER_A]),
             true,
@@ -6851,7 +6872,7 @@ async fn an_unused_seat_frees_its_slot_at_once_on_every_release_path() {
         )
         .await
         .unwrap();
-        db.put_seat_list(
+        db.put_seat_list_unchecked(
             CHANNEL,
             &submit(5, &[USER_A, USER_B]),
             true,
@@ -6924,7 +6945,7 @@ async fn a_used_seat_cools_on_every_release_path() {
         .await;
 
         let outcome = db
-            .put_seat_list(
+            .put_seat_list_unchecked(
                 CHANNEL,
                 &submit(2, &[user_d.as_str(), USER_A, USER_C]),
                 true,
@@ -7100,7 +7121,7 @@ async fn every_seat_list_write_drops_pending_device_entries_of_non_members() {
         })
         .await;
 
-        db.put_seat_list(
+        db.put_seat_list_unchecked(
             CHANNEL,
             &submit(2, &[USER_A, USER_B]),
             true,
@@ -7116,7 +7137,7 @@ async fn every_seat_list_write_drops_pending_device_entries_of_non_members() {
 
         // B's device leaves; the next write drops the last entry
         set_group_members(&db, &group_id, vec![device(USER_A, DEVICE_A)]).await;
-        db.put_seat_list(
+        db.put_seat_list_unchecked(
             CHANNEL,
             &submit(3, &[USER_A, USER_B]),
             true,
@@ -7196,10 +7217,15 @@ async fn a_successor_copies_signer_lost_and_starts_with_empty_pending_lists() {
 }
 
 /// 4.3 step 7 (#222): while the open group carries `signer_lost`, a list
-/// without an authority change omitting the lost device is
-/// `ProtectedChannelResecuring { owner_device_lost }` and writes nothing,
-/// whether another device or the lost one signed it; the byte-identical
-/// retry of the stored list still answers first. Control: drop the refusal.
+/// that does not resolve it is
+/// `ProtectedChannelResecuring { owner_device_lost }` and writes nothing:
+/// on a v1 channel a list signed by the lost device itself; on a v2 channel
+/// a list without an authority change omitting the lost device, whether
+/// another device or the lost one signed it. The byte-identical retry of
+/// the stored list still answers first. (A v1 list from ANOTHER device over
+/// a stored v1 list clears the mark instead:
+/// `a_v1_recovery_list_clears_signer_lost_through_both_drivers`.) Control:
+/// drop the refusal.
 #[tokio::test]
 async fn while_signer_lost_is_set_a_list_without_a_recovery_authority_is_refused() {
     database_test!(|db| async move {
@@ -7219,19 +7245,18 @@ async fn while_signer_lost_is_set_a_list_without_a_recovery_authority_is_refused
         .await;
         let before = open_group(&db, CHANNEL).await;
 
-        for signer_device in [DEVICE_A2, DEVICE_A] {
-            let error = db
-                .put_seat_list(
-                    CHANNEL,
-                    &submit_by(signer_device, 2, &[USER_A]),
-                    true,
-                    at(1),
-                    Some(SEAT_PUT_REASON),
-                )
-                .await
-                .unwrap_err();
-            assert!(is_resecuring(&error), "{signer_device}: {error:?}");
-        }
+        // v1: the lost device itself
+        let error = db
+            .put_seat_list_unchecked(
+                CHANNEL,
+                &submit_by(DEVICE_A, 2, &[USER_A]),
+                true,
+                at(1),
+                Some(SEAT_PUT_REASON),
+            )
+            .await
+            .unwrap_err();
+        assert!(is_resecuring(&error), "v1, the lost device: {error:?}");
         assert_eq!(
             db.fetch_seat_list(CHANNEL).await.unwrap().unwrap().version,
             1
@@ -7240,7 +7265,7 @@ async fn while_signer_lost_is_set_a_list_without_a_recovery_authority_is_refused
         assert_eq!(open_group(&db, CHANNEL).await, before);
 
         assert!(
-            db.put_seat_list(
+            db.put_seat_list_unchecked(
                 CHANNEL,
                 &submit(1, &[USER_A, USER_B]),
                 true,
@@ -7251,6 +7276,46 @@ async fn while_signer_lost_is_set_a_list_without_a_recovery_authority_is_refused
             .unwrap()
             .unchanged
         );
+
+        // v2 (the stored row is written directly, as in the test below):
+        // either device, carrying the stored authority unchanged
+        let first = signed_authority(&test_authority(1, DEVICE_A, None));
+        replace_seat_list(
+            &db,
+            &SeatList {
+                id: CHANNEL.to_string(),
+                version: 1,
+                body: v2_body_by(DEVICE_A, 1, &[USER_A, USER_B], lines_naming(&first)),
+                signer_user_id: USER_A.to_string(),
+                signer_device_id: DEVICE_A.to_string(),
+                signature: signature(1),
+                handovers: vec![],
+                updated_at: at(0),
+                authority: Some(first.clone()),
+                handover_floor: 0,
+            },
+        )
+        .await;
+        for signer_device in [DEVICE_A2, DEVICE_A] {
+            let submission = SeatListSubmission {
+                body: v2_body_by(signer_device, 2, &[USER_A], lines_naming(&first)),
+                signature: signature(2),
+                signer_device_id: signer_device.to_string(),
+                handover: None,
+                authority: Some(first.clone()),
+            };
+            let error = db
+                .put_seat_list_unchecked(CHANNEL, &submission, true, at(1), Some(SEAT_PUT_REASON))
+                .await
+                .unwrap_err();
+            assert!(is_resecuring(&error), "v2, {signer_device}: {error:?}");
+        }
+        assert_eq!(
+            db.fetch_seat_list(CHANNEL).await.unwrap().unwrap().version,
+            1
+        );
+        assert!(seat_of(&db, CHANNEL, USER_B).await.is_active());
+        assert_eq!(open_group(&db, CHANNEL).await, before);
     });
 }
 
@@ -7285,6 +7350,7 @@ async fn a_recovery_list_clears_signer_lost_and_queues_the_lost_leaf() {
                 handovers: vec![],
                 updated_at: at(0),
                 authority: Some(first.clone()),
+                handover_floor: 0,
             },
         )
         .await;
@@ -7307,7 +7373,7 @@ async fn a_recovery_list_clears_signer_lost_and_queues_the_lost_leaf() {
             authority: Some(recovery),
         };
         let outcome = db
-            .put_seat_list(CHANNEL, &submission, true, at(1), Some(SEAT_PUT_REASON))
+            .put_seat_list_unchecked(CHANNEL, &submission, true, at(1), Some(SEAT_PUT_REASON))
             .await
             .unwrap();
         assert!(outcome.signer_lost_cleared);
@@ -7414,7 +7480,7 @@ async fn protect_and_put_read_formats_v2_from_the_config() {
         replace_seat_list(&db, &stored_row(&v1)).await;
         let upgrade = submit_v2(2, &[USER_A], v2_lines(GROUP_SALT), None);
         let result = db
-            .put_seat_list(CHANNEL, &upgrade, true, at(1), Some(SEAT_PUT_REASON))
+            .put_seat_list_unchecked(CHANNEL, &upgrade, true, at(1), Some(SEAT_PUT_REASON))
             .await;
         if formats_v2 {
             assert!(result.unwrap().list.is_v2());
@@ -7443,7 +7509,7 @@ async fn a_reseat_while_cooling_keeps_the_slot_used_so_the_next_unseat_cools() {
         .await;
 
         let outcome = db
-            .put_seat_list(
+            .put_seat_list_unchecked(
                 CHANNEL,
                 &submit(2, &[USER_A]),
                 true,
@@ -7459,7 +7525,7 @@ async fn a_reseat_while_cooling_keeps_the_slot_used_so_the_next_unseat_cools() {
 
         // The re-seat reactivates the cooling row and keeps the stamp
         let outcome = db
-            .put_seat_list(
+            .put_seat_list_unchecked(
                 CHANNEL,
                 &submit(3, &[USER_A, USER_B]),
                 true,
@@ -7475,7 +7541,7 @@ async fn a_reseat_while_cooling_keeps_the_slot_used_so_the_next_unseat_cools() {
 
         // The second unseat cools from now; it is not `DeviceNeverJoined`
         let outcome = db
-            .put_seat_list(
+            .put_seat_list_unchecked(
                 CHANNEL,
                 &submit(4, &[USER_A]),
                 true,
@@ -7495,7 +7561,7 @@ async fn a_reseat_while_cooling_keeps_the_slot_used_so_the_next_unseat_cools() {
 
         // So the slot does not pass to C
         let error = db
-            .put_seat_list(
+            .put_seat_list_unchecked(
                 CHANNEL,
                 &submit(5, &[USER_A, USER_C]),
                 true,
@@ -7526,7 +7592,7 @@ async fn a_reseat_after_a_never_joined_release_still_frees_at_once() {
             assert_eq!(seat.cooldown_until, None);
         };
 
-        db.put_seat_list(
+        db.put_seat_list_unchecked(
             CHANNEL,
             &submit(2, &[USER_A]),
             true,
@@ -7538,7 +7604,7 @@ async fn a_reseat_after_a_never_joined_release_still_frees_at_once() {
         assert_freed(seat_of(&db, CHANNEL, USER_B).await);
 
         let outcome = db
-            .put_seat_list(
+            .put_seat_list_unchecked(
                 CHANNEL,
                 &submit(3, &[USER_A, USER_B]),
                 true,
@@ -7550,7 +7616,7 @@ async fn a_reseat_after_a_never_joined_release_still_frees_at_once() {
         assert_eq!(outcome.claimed, vec![USER_B]);
         assert_eq!(seat_of(&db, CHANNEL, USER_B).await.keys_received_at, None);
 
-        db.put_seat_list(
+        db.put_seat_list_unchecked(
             CHANNEL,
             &submit(4, &[USER_A]),
             true,
@@ -7582,7 +7648,7 @@ async fn a_reseat_after_the_cooldown_ended_starts_unstamped() {
         })
         .await;
 
-        db.put_seat_list(
+        db.put_seat_list_unchecked(
             CHANNEL,
             &submit(2, &[USER_A]),
             true,
@@ -7597,7 +7663,7 @@ async fn a_reseat_after_the_cooldown_ended_starts_unstamped() {
         let expired = at(1 + SEAT_COOLDOWN_DAYS + 1);
         assert!(!seat.is_cooling(expired));
         let outcome = db
-            .put_seat_list(
+            .put_seat_list_unchecked(
                 CHANNEL,
                 &submit(3, &[USER_A, USER_B]),
                 true,
@@ -7610,7 +7676,7 @@ async fn a_reseat_after_the_cooldown_ended_starts_unstamped() {
         assert_eq!(seat_of(&db, CHANNEL, USER_B).await.keys_received_at, None);
 
         let later = at(1 + SEAT_COOLDOWN_DAYS + 2);
-        db.put_seat_list(
+        db.put_seat_list_unchecked(
             CHANNEL,
             &submit(4, &[USER_A]),
             true,
@@ -7667,6 +7733,7 @@ fn stored_text_list() -> SeatList {
         handovers: vec![],
         updated_at: at(0),
         authority: None,
+        handover_floor: 0,
     }
 }
 
@@ -7677,7 +7744,7 @@ fn prepare_by(
     generation: u32,
     rule: &TextGroupCreator,
 ) -> revolt_result::Result<MlsGroup> {
-    prepare_text_group(&text_group(0x01, creator, generation), &stored_text_list(), rule)
+    prepare_text_group(&text_group(0x01, creator, generation), &stored_text_list(), rule, None)
 }
 
 /// S2-D33 (#204): one cap, 65535, on both the S1 and the v2 names; every
@@ -7824,12 +7891,14 @@ const AT0_MS: i64 = 1_790_812_800_000;
 const S4_ON: SeatListFlags = SeatListFlags {
     formats_v2: true,
     history_setting: true,
+    recovery_signer_rule: true,
 };
 
 /// `history_setting` turned back off on a v2 deployment (fix round F1)
 const S4_HISTORY_OFF: SeatListFlags = SeatListFlags {
     formats_v2: true,
     history_setting: false,
+    recovery_signer_rule: true,
 };
 
 tokio::task_local! {
@@ -7934,6 +8003,8 @@ fn plan_s4(
         wipe_history: None,
         text_group_users: &BTreeSet::new(),
         removal_reason: Some(SEAT_PUT_REASON),
+        recovery_signer_rule: true,
+        caller: None,
         now: at(1),
     })
 }
@@ -8573,7 +8644,8 @@ fn prepare_text_group_records_the_visibility_of_epoch_0() {
             expected,
             "{case}"
         );
-        let prepared = prepare_text_group(&group, &list, &TextGroupCreator::SignerDevice).unwrap();
+        let prepared = prepare_text_group(&group, &list, &TextGroupCreator::SignerDevice, None)
+            .unwrap();
         assert_eq!(prepared.history_visible_at_create, Some(expected), "{case}");
     }
 }
@@ -8961,6 +9033,7 @@ async fn s4_protect_refuses_every_other_genesis_on_a_busy_channel() {
                 SeatListFlags {
                     formats_v2: false,
                     history_setting: true,
+                    recovery_signer_rule: true,
                 },
                 async {
                     let error = db
@@ -8999,6 +9072,7 @@ async fn s4_protect_refuses_every_other_genesis_on_a_busy_channel() {
                 SeatListFlags {
                     formats_v2: true,
                     history_setting: false,
+                    recovery_signer_rule: true,
                 },
                 async {
                     let genesis = s4_submit(
@@ -9033,6 +9107,7 @@ async fn s4_seat_list_flags_come_from_the_configuration() {
         SeatListFlags {
             formats_v2: config.features.protected_channels.formats_v2,
             history_setting: config.features.protected_channels.history_setting,
+            recovery_signer_rule: config.features.protected_channels.recovery_signer_rule,
         }
     );
     assert_eq!(with_flags(S4_ON, SeatListFlags::read()).await, S4_ON);
@@ -9060,7 +9135,7 @@ async fn s4_a_seat_put_keeps_the_boundary_and_never_moves_pre_history() {
                 &[USER_A, USER_B],
                 s4_lines(Some(b), SeatListPreHistory::Kept),
             );
-            db.put_seat_list(CHANNEL, &grown, true, at(1), Some(SEAT_PUT_REASON))
+            db.put_seat_list_unchecked(CHANNEL, &grown, true, at(1), Some(SEAT_PUT_REASON))
                 .await
                 .unwrap();
 
@@ -9076,7 +9151,7 @@ async fn s4_a_seat_put_keeps_the_boundary_and_never_moves_pre_history() {
                 ),
             ] {
                 let error = db
-                    .put_seat_list(
+                    .put_seat_list_unchecked(
                         CHANNEL,
                         &s4_submit(3, &[USER_A, USER_B], lines),
                         true,
@@ -9116,7 +9191,7 @@ async fn s4_without_history_setting_a_boundary_channel_still_takes_seat_puts() {
             )
             .await
             .unwrap();
-            db.put_seat_list(
+            db.put_seat_list_unchecked(
                 CHANNEL,
                 &s4_submit(
                     2,
@@ -9133,7 +9208,7 @@ async fn s4_without_history_setting_a_boundary_channel_still_takes_seat_puts() {
             with_flags(S4_HISTORY_OFF, async {
                 let removal = s4_submit(3, &[USER_A], s4_lines(Some(b), SeatListPreHistory::Kept));
                 let outcome = db
-                    .put_seat_list(CHANNEL, &removal, true, at(2), Some(SEAT_PUT_REASON))
+                    .put_seat_list_unchecked(CHANNEL, &removal, true, at(2), Some(SEAT_PUT_REASON))
                     .await
                     .unwrap();
                 assert!(!outcome.unchanged);
@@ -9153,7 +9228,7 @@ async fn s4_without_history_setting_a_boundary_channel_still_takes_seat_puts() {
                     ("no boundary", v2_lines(GROUP_SALT)),
                 ] {
                     let error = db
-                        .put_seat_list(
+                        .put_seat_list_unchecked(
                             CHANNEL,
                             &s4_submit(4, &[USER_A], lines),
                             true,
@@ -9172,7 +9247,7 @@ async fn s4_without_history_setting_a_boundary_channel_still_takes_seat_puts() {
 
                 let wipe = s4_submit(4, &[USER_A], s4_lines(Some(b), SeatListPreHistory::Wiped));
                 let error = db
-                    .request_history_wipe(CHANNEL, &wipe, at(3))
+                    .request_history_wipe_unchecked(CHANNEL, &wipe, at(3))
                     .await
                     .unwrap_err();
                 assert!(is_failed_validation(&error), "the wipe write: {error:?}");
@@ -9201,7 +9276,7 @@ async fn s4_without_history_setting_a_wiped_channel_still_takes_seat_puts() {
             )
             .await
             .unwrap();
-            db.put_seat_list(
+            db.put_seat_list_unchecked(
                 CHANNEL,
                 &s4_submit(
                     2,
@@ -9218,7 +9293,7 @@ async fn s4_without_history_setting_a_wiped_channel_still_takes_seat_puts() {
             with_flags(S4_HISTORY_OFF, async {
                 let removal = s4_submit(3, &[USER_A], s4_lines(Some(b), SeatListPreHistory::Wiped));
                 let outcome = db
-                    .put_seat_list(CHANNEL, &removal, true, at(2), Some(SEAT_PUT_REASON))
+                    .put_seat_list_unchecked(CHANNEL, &removal, true, at(2), Some(SEAT_PUT_REASON))
                     .await
                     .unwrap();
                 assert!(!outcome.unchanged);
@@ -9228,7 +9303,7 @@ async fn s4_without_history_setting_a_wiped_channel_still_takes_seat_puts() {
 
                 let back = s4_submit(4, &[USER_A], s4_lines(Some(b), SeatListPreHistory::Kept));
                 let error = db
-                    .put_seat_list(CHANNEL, &back, true, at(3), Some(SEAT_PUT_REASON))
+                    .put_seat_list_unchecked(CHANNEL, &back, true, at(3), Some(SEAT_PUT_REASON))
                     .await
                     .unwrap_err();
                 assert!(is_failed_validation(&error), "wiped to kept: {error:?}");
@@ -9256,12 +9331,12 @@ async fn s4_a_wiped_channel_never_goes_back_to_kept() {
             .unwrap();
             let back = s4_submit(2, &[USER_A], s4_lines(Some(b), SeatListPreHistory::Kept));
             let error = db
-                .put_seat_list(CHANNEL, &back, true, at(1), Some(SEAT_PUT_REASON))
+                .put_seat_list_unchecked(CHANNEL, &back, true, at(1), Some(SEAT_PUT_REASON))
                 .await
                 .unwrap_err();
             assert!(is_failed_validation(&error), "{error:?}");
             let still = s4_submit(2, &[USER_A], s4_lines(Some(b), SeatListPreHistory::Wiped));
-            db.put_seat_list(CHANNEL, &still, true, at(1), Some(SEAT_PUT_REASON))
+            db.put_seat_list_unchecked(CHANNEL, &still, true, at(1), Some(SEAT_PUT_REASON))
                 .await
                 .unwrap();
             assert_eq!(protected_history_of(&db).await, Some(requested(b, at(0))));
@@ -9295,7 +9370,7 @@ async fn s4_the_wipe_write_updates_the_group_hash_and_requests_the_wipe_once() {
 
             let wipe = s4_submit(2, &[USER_A], s4_lines(Some(b), SeatListPreHistory::Wiped));
             let outcome = db
-                .request_history_wipe(CHANNEL, &wipe, at(1))
+                .request_history_wipe_unchecked(CHANNEL, &wipe, at(1))
                 .await
                 .unwrap();
             assert!(!outcome.unchanged);
@@ -9313,7 +9388,7 @@ async fn s4_the_wipe_write_updates_the_group_hash_and_requests_the_wipe_once() {
 
             // Idempotent: the same bytes are the stored success; nothing moves
             let again = db
-                .request_history_wipe(CHANNEL, &wipe, at(2))
+                .request_history_wipe_unchecked(CHANNEL, &wipe, at(2))
                 .await
                 .unwrap();
             assert!(again.unchanged);
@@ -9323,7 +9398,7 @@ async fn s4_the_wipe_write_updates_the_group_hash_and_requests_the_wipe_once() {
             // A further wipe list is refused (already wiped)
             let further = s4_submit(3, &[USER_A], s4_lines(Some(b), SeatListPreHistory::Wiped));
             let error = db
-                .request_history_wipe(CHANNEL, &further, at(2))
+                .request_history_wipe_unchecked(CHANNEL, &further, at(2))
                 .await
                 .unwrap_err();
             assert!(is_failed_validation(&error), "{error:?}");
@@ -9354,10 +9429,11 @@ async fn s4_the_wipe_write_needs_the_flag_and_never_rewrites_a_later_state() {
                 SeatListFlags {
                     formats_v2: true,
                     history_setting: false,
+                    recovery_signer_rule: true,
                 },
                 async {
                     let error = db
-                        .request_history_wipe(CHANNEL, &wipe, at(1))
+                        .request_history_wipe_unchecked(CHANNEL, &wipe, at(1))
                         .await
                         .unwrap_err();
                     assert!(is_failed_validation(&error), "{error:?}");
@@ -9386,7 +9462,7 @@ async fn s4_the_wipe_write_needs_the_flag_and_never_rewrites_a_later_state() {
             )
             .await
             .unwrap();
-            db.request_history_wipe(CHANNEL, &wipe, at(1))
+            db.request_history_wipe_unchecked(CHANNEL, &wipe, at(1))
                 .await
                 .unwrap();
             assert_eq!(
@@ -9605,7 +9681,7 @@ async fn s4_every_text_create_records_the_visibility_of_epoch_0() {
                 history: SeatListHistory::Hidden,
                 ..v2_lines(GROUP_SALT)
             };
-            db.put_seat_list(CHANNEL, &s4_submit(2, &[USER_A], hidden), true, at(1), None)
+            db.put_seat_list_unchecked(CHANNEL, &s4_submit(2, &[USER_A], hidden), true, at(1), None)
                 .await
                 .unwrap();
             let successor = text_group(0x62, &owner, 1);
@@ -9626,6 +9702,7 @@ async fn s4_every_text_create_records_the_visibility_of_epoch_0() {
                 SeatListFlags {
                     formats_v2: false,
                     history_setting: true,
+                    recovery_signer_rule: true,
                 },
                 db.protect_channel(&v1_channel, &submit_in(&v1_channel, 1, &[USER_A]), at(0)),
             )
@@ -10023,4 +10100,3099 @@ async fn s3_a_failed_delete_cascade_marks_no_blob() {
             assert_channel_deleted(&db, CHANNEL, &attached, "retry").await;
         }
     });
+}
+
+// ---------------------------------------------------------------------------
+// The signer continuity rule, the handover floor, the v1 clear of
+// `signer_lost` and the returning signer's own clear
+// ---------------------------------------------------------------------------
+
+use crate::{
+    handover_target_of, seat_list_signed_by_key, signer_continuity, E2EEIdentity, E2EESignedKey,
+    SeatListCaller, SeatListWriteOutcome,
+};
+
+/// One of A's devices with a real identity key, so the lists and statements
+/// it signs verify (every other fixture in this file signs with
+/// [`signature`], which verifies under no key)
+#[derive(Clone, Copy)]
+struct KeyedDevice {
+    id: &'static str,
+    seed: &'static str,
+}
+
+const KA: KeyedDevice = KeyedDevice {
+    id: DEVICE_A,
+    seed: OWNER_SEED,
+};
+const KA2: KeyedDevice = KeyedDevice {
+    id: DEVICE_A2,
+    seed: NEW_OWNER_SEED,
+};
+const KC: KeyedDevice = KeyedDevice {
+    id: DEVICE_C,
+    seed: EXTRA1_SEED,
+};
+/// `KA`'s device id registered again under another key
+const KA_REKEYED: KeyedDevice = KeyedDevice {
+    id: DEVICE_A,
+    seed: EXTRA2_SEED,
+};
+/// `KA2`'s device id registered again under another key
+const KA2_REKEYED: KeyedDevice = KeyedDevice {
+    id: DEVICE_A2,
+    seed: EXTRA2_SEED,
+};
+
+/// The seats of every list of the driver cases below: nobody is ever
+/// claimed or released by them
+const BOTH: &[&str] = &[USER_A, USER_B];
+
+impl KeyedDevice {
+    fn key(&self) -> String {
+        identity_key_of(self.seed)
+    }
+
+    fn signed(&self, body: String) -> SeatListSubmission {
+        SeatListSubmission {
+            signature: sign_b64(self.seed, &body),
+            body,
+            signer_device_id: self.id.to_string(),
+            handover: None,
+            authority: None,
+        }
+    }
+
+    /// A v1 list of `channel_id` signed by this device
+    fn list_in(&self, channel_id: &str, version: i64, seats: &[&str]) -> SeatListSubmission {
+        let mut body = SeatListBody::parse(&submit_in(channel_id, version, seats).body).unwrap();
+        body.signer_device_id = self.id.to_string();
+        self.signed(body.build().unwrap())
+    }
+
+    /// A v1 list of CHANNEL signed by this device
+    fn list(&self, version: i64, seats: &[&str]) -> SeatListSubmission {
+        self.list_in(CHANNEL, version, seats)
+    }
+
+    /// A v2 list of CHANNEL signed by this device, naming and carrying
+    /// `authority`
+    fn list_v2(
+        &self,
+        version: i64,
+        lines: SeatListV2Lines,
+        authority: Option<&SignedAuthority>,
+    ) -> SeatListSubmission {
+        let lines = SeatListV2Lines {
+            authority_sha256: authority.map(|authority| ChannelAuthority::sha256(&authority.body)),
+            ..lines
+        };
+        SeatListSubmission {
+            authority: authority.cloned(),
+            ..self.signed(v2_body_by(self.id, version, &[USER_A], lines))
+        }
+    }
+
+    /// This device's statement moving the ownership key of CHANNEL to `to`
+    fn handover(&self, to: &KeyedDevice) -> SignedHandover {
+        self.handover_in(CHANNEL, to)
+    }
+
+    /// This device's statement moving the ownership key of `channel_id` to
+    /// `to`
+    fn handover_in(&self, channel_id: &str, to: &KeyedDevice) -> SignedHandover {
+        let body = format!(
+            "sloga-owner-handover-v1\nv:1\nchannel_id:{channel_id}\nfrom_user_id:{USER_A}\nfrom_device_id:{}\nfrom_identity_key:{}\nto_user_id:{USER_A}\nto_device_id:{}\nto_identity_key:{}\nissued_at:1790812800000",
+            self.id,
+            self.key(),
+            to.id,
+            to.key()
+        );
+        SignedHandover {
+            signature: sign_b64(self.seed, &body),
+            body,
+        }
+    }
+
+    /// `list` carrying this device's statement to `to`
+    fn moving_to(&self, to: &KeyedDevice, mut list: SeatListSubmission) -> SeatListSubmission {
+        list.handover = Some(self.handover(to));
+        list
+    }
+
+    /// What the route reads from the directory for a request from this
+    /// device while `registered` are the account's registered devices
+    fn caller(&self, registered: &[KeyedDevice]) -> SeatListCaller {
+        SeatListCaller {
+            device_key: self.key(),
+            devices: registered
+                .iter()
+                .map(|device| (device.id.to_string(), device.key()))
+                .collect(),
+        }
+    }
+}
+
+/// An authority of CHANNEL signed by `signer`, listing `devices`
+fn authority_of(
+    version: i64,
+    signer: &KeyedDevice,
+    devices: &[KeyedDevice],
+    prev: Option<&SignedAuthority>,
+) -> SignedAuthority {
+    let mut authority = test_authority(
+        version,
+        signer.id,
+        prev.map(|prev| ChannelAuthority::sha256(&prev.body)),
+    );
+    let mut entries: Vec<(String, String)> = devices
+        .iter()
+        .map(|device| (device.id.to_string(), device.key()))
+        .collect();
+    entries.sort();
+    authority.owner_devices = entries
+        .iter()
+        .map(|(id, key)| owner_device(id, key))
+        .collect();
+    signed_authority(&authority)
+}
+
+fn is_not_owner(error: &revolt_result::Error) -> bool {
+    matches!(error.error_type, ErrorType::NotOwner)
+}
+
+/// The whole text of the refusal a list gets while its signer device holds
+/// no leaf in the open Text group. Clients match on this exact text, so it
+/// is compared in full here and may not be reworded.
+const NO_LEAF_REFUSAL: &str = "seat list signer device holds no leaf";
+
+/// [`assert_refused`] on the whole refusal text
+fn assert_refused_exactly<T: std::fmt::Debug>(
+    result: revolt_result::Result<T>,
+    text: &str,
+    case: &str,
+) {
+    match result {
+        Err(error) => match error.error_type {
+            ErrorType::FailedValidation { error } => {
+                assert_eq!(error, text, "{case}: the refusal text")
+            }
+            other => panic!("{case}: expected FailedValidation, got {other:?}"),
+        },
+        Ok(value) => panic!("{case}: expected a refusal, got {value:?}"),
+    }
+}
+
+/// The planner as a driver calls it for a write over `stored`: seats A only,
+/// `history_setting` on
+#[derive(Clone, Copy)]
+struct RuleRun<'a> {
+    kind: SeatListWriteKind,
+    stored: &'a SeatList,
+    text_group: Option<&'a MlsGroup>,
+    rule: bool,
+    formats_v2: bool,
+}
+
+/// A PUT over `stored` with the rule on, `formats_v2` on and no open group
+fn put_over(stored: &SeatList) -> RuleRun<'_> {
+    RuleRun {
+        kind: SeatListWriteKind::Put,
+        stored,
+        text_group: None,
+        rule: true,
+        formats_v2: true,
+    }
+}
+
+fn wipe_over(stored: &SeatList) -> RuleRun<'_> {
+    RuleRun {
+        kind: SeatListWriteKind::Wipe,
+        ..put_over(stored)
+    }
+}
+
+impl RuleRun<'_> {
+    fn plan(
+        &self,
+        submission: &SeatListSubmission,
+        caller: Option<&SeatListCaller>,
+    ) -> revolt_result::Result<SeatListWriteDecision> {
+        let entitlement = entitlement(100);
+        plan_seat_list_write(&SeatListWriteInput {
+            kind: self.kind,
+            channel_id: CHANNEL,
+            submission,
+            stored: Some(self.stored),
+            entitlement: Some(&entitlement),
+            seats: &active_seats(&[USER_A]),
+            text_group: self.text_group,
+            allow_claims: self.kind != SeatListWriteKind::Wipe,
+            formats_v2: self.formats_v2,
+            history_setting: true,
+            wipe_history: None,
+            text_group_users: &BTreeSet::new(),
+            removal_reason: Some(SEAT_PUT_REASON),
+            recovery_signer_rule: self.rule,
+            caller,
+            now: at(1),
+        })
+    }
+
+    fn lands(&self, submission: &SeatListSubmission, caller: &SeatListCaller) -> SeatListWritePlan {
+        applied(self.plan(submission, Some(caller)).unwrap())
+    }
+
+    fn refuses(&self, submission: &SeatListSubmission, caller: &SeatListCaller, case: &str) {
+        match self.plan(submission, Some(caller)) {
+            Err(error) => assert!(is_not_owner(&error), "{case}: {error:?}"),
+            Ok(decision) => panic!("{case}: expected NotOwner, got {decision:?}"),
+        }
+    }
+}
+
+/// An open Text group of CHANNEL holding A's `members`, whose `signer_lost`
+/// names A's `lost_device`
+fn marked_group(members: &[&str], lost_device: &str) -> MlsGroup {
+    let mut group = text_group(0x07, &device(USER_A, DEVICE_A), 0);
+    group.kind = MlsGroupKind::Text;
+    group.members = members.iter().map(|id| device(USER_A, id)).collect();
+    group.signer_lost = Some(lost(lost_device, 0));
+    group
+}
+
+/// The fixtures themselves: a statement built here parses, and a list is
+/// tied to the key that signed it and to no other
+#[test]
+fn a_stored_list_is_tied_to_the_key_its_signature_verifies_under() {
+    let statement = HandoverBody::parse(&KA.handover(&KA2).body).unwrap();
+    assert_eq!(statement.channel_id, CHANNEL);
+    assert_eq!(statement.from_device_id, DEVICE_A);
+    assert_eq!(statement.from_identity_key, OWNER_IDENTITY_KEY);
+    assert_eq!(statement.to_device_id, DEVICE_A2);
+    assert_eq!(statement.to_identity_key, NEW_OWNER_IDENTITY_KEY);
+
+    let stored = stored_row(&KA.list(1, &[USER_A]));
+    assert!(seat_list_signed_by_key(&stored, &KA.key()));
+    assert!(!seat_list_signed_by_key(&stored, &KA2.key()));
+    assert!(!seat_list_signed_by_key(&stored, ""));
+    assert!(!seat_list_signed_by_key(&stored, "not a key"));
+    // A signature that is 64 bytes of base64 but no signature
+    assert!(!seat_list_signed_by_key(
+        &stored_row(&submit(1, &[USER_A])),
+        &KA.key()
+    ));
+    // The same signature over other bytes
+    let mut edited = stored.clone();
+    edited.body = KA.list(2, &[USER_A]).body;
+    assert!(!seat_list_signed_by_key(&edited, &KA.key()));
+}
+
+/// Rule (a): the stored signer device lands the next list, matched by its
+/// device id AND by the key the stored list verifies under. The same device
+/// id registered under another key is refused, and it is not "lost" either,
+/// so the recovery gives it nothing. With the flag off it lands as before
+/// and the floor is still worked out. Control: match (a) by device id alone.
+#[test]
+fn continuity_a_admits_the_stored_signer_device_only_under_the_key_that_signed() {
+    let mut stored = stored_row(&KA.list(1, &[USER_A]));
+    // An earlier move from A2 to A left one statement in the chain
+    stored.handovers = vec![KA2.handover(&KA)];
+    let rekeyed = KA_REKEYED.caller(&[KA_REKEYED, KA2]);
+
+    for formats_v2 in [true, false] {
+        let run = RuleRun {
+            formats_v2,
+            ..put_over(&stored)
+        };
+        let plan = run.lands(&KA.list(2, &[USER_A]), &KA.caller(&[KA, KA2]));
+        assert_eq!(plan.row.handover_floor, 0, "the signer's own list");
+        assert_eq!(plan.row.handovers, stored.handovers);
+
+        run.refuses(
+            &KA_REKEYED.list(2, &[USER_A]),
+            &rekeyed,
+            "the signer's device id under another key",
+        );
+
+        let off = RuleRun { rule: false, ..run };
+        assert_eq!(
+            off.lands(&KA_REKEYED.list(2, &[USER_A]), &rekeyed)
+                .row
+                .handover_floor,
+            1,
+            "flag off: it lands, and the floor is still set"
+        );
+        assert_eq!(
+            off.lands(&KA.list(2, &[USER_A]), &KA.caller(&[KA]))
+                .row
+                .handover_floor,
+            0
+        );
+    }
+}
+
+/// Rule (b): a device the STORED authority lists lands, by id and key. The
+/// listed key under another device id, the listed id under another key, a
+/// key only the SUBMITTED authority lists and a handover target under a
+/// stored authority are all refused while the signer is alive. Controls:
+/// match (b) by key alone, by id alone, or read the submitted authority.
+#[test]
+fn continuity_b_admits_a_device_the_stored_authority_lists_by_id_and_key() {
+    let first = authority_of(1, &KA, &[KA, KA2], None);
+    let mut stored = stored_row(&KA.list_v2(1, v2_lines(GROUP_SALT), Some(&first)));
+    // Under an authority the chain admits nobody
+    stored.handovers = vec![KA.handover(&KC)];
+    let everyone = [KA, KA2, KC];
+
+    for formats_v2 in [true, false] {
+        let run = RuleRun {
+            formats_v2,
+            ..put_over(&stored)
+        };
+        let plan = run.lands(
+            &KA2.list_v2(2, v2_lines(GROUP_SALT), Some(&first)),
+            &KA2.caller(&everyone),
+        );
+        assert_eq!(plan.row.signer_device_id, DEVICE_A2);
+        assert_eq!(
+            plan.row.handover_floor, 1,
+            "a listed device's list sets the floor"
+        );
+
+        let borrowed = SeatListCaller {
+            device_key: KA2.key(),
+            ..KC.caller(&everyone)
+        };
+        run.refuses(
+            &KC.list_v2(2, v2_lines(GROUP_SALT), Some(&first)),
+            &borrowed,
+            "a listed key under another device id",
+        );
+        run.refuses(
+            &KA2_REKEYED.list_v2(2, v2_lines(GROUP_SALT), Some(&first)),
+            &KA2_REKEYED.caller(&[KA, KA2_REKEYED, KC]),
+            "a listed device id under another key",
+        );
+        let widened = authority_of(2, &KC, &[KA, KA2, KC], Some(&first));
+        run.refuses(
+            &KC.list_v2(2, v2_lines(GROUP_SALT), Some(&widened)),
+            &KC.caller(&everyone),
+            "a key only the submitted authority lists",
+        );
+        run.refuses(
+            &KC.list_v2(2, v2_lines(GROUP_SALT), Some(&first)),
+            &KC.caller(&everyone),
+            "a handover target under a stored authority",
+        );
+    }
+}
+
+/// Rule (c): with no stored authority, the device the LAST stored statement
+/// names lands its first list with no statement of its own, flag on and
+/// off, and also once the old signer is no longer registered (it is then
+/// still (c), tried before the recovery, so no floor is set). Only the id
+/// or only the key matching, the target of an earlier statement, a
+/// statement from a key the stored list does not verify under, one at or
+/// below the floor and one that does not parse are refused. Controls: read
+/// any statement of the chain; ignore the floor; match by id alone.
+#[test]
+fn continuity_c_admits_the_target_of_the_last_stored_handover() {
+    let mut stored = stored_row(&KA.list(1, &[USER_A]));
+    stored.handovers = vec![KA.handover(&KA2)];
+    let everyone = [KA, KA2, KC];
+
+    for formats_v2 in [true, false] {
+        for rule in [true, false] {
+            let run = RuleRun {
+                formats_v2,
+                rule,
+                ..put_over(&stored)
+            };
+            let plan = run.lands(&KA2.list(2, &[USER_A]), &KA2.caller(&everyone));
+            assert_eq!(plan.row.signer_device_id, DEVICE_A2);
+            assert_eq!(plan.row.handover_floor, 0, "the target's list sets no floor");
+            assert_eq!(plan.row.handovers, stored.handovers);
+
+            assert_eq!(
+                run.lands(&KA2.list(2, &[USER_A]), &KA2.caller(&[KA2]))
+                    .row
+                    .handover_floor,
+                0,
+                "the old signer is no longer registered: still the target, not a recovery"
+            );
+        }
+    }
+
+    let run = put_over(&stored);
+    run.refuses(
+        &KA2_REKEYED.list(2, &[USER_A]),
+        &KA2_REKEYED.caller(&[KA, KA2_REKEYED, KC]),
+        "the target's device id under another key",
+    );
+    let borrowed = SeatListCaller {
+        device_key: KA2.key(),
+        ..KC.caller(&everyone)
+    };
+    run.refuses(
+        &KC.list(2, &[USER_A]),
+        &borrowed,
+        "the target's key under another device id",
+    );
+    run.refuses(
+        &KC.list(2, &[USER_A]),
+        &KC.caller(&everyone),
+        "neither the signer nor the target",
+    );
+
+    let mut twice = stored.clone();
+    twice.handovers.push(KA.handover(&KC));
+    put_over(&twice).refuses(
+        &KA2.list(2, &[USER_A]),
+        &KA2.caller(&everyone),
+        "the target of an earlier statement",
+    );
+    put_over(&twice).lands(&KC.list(2, &[USER_A]), &KC.caller(&everyone));
+
+    let mut other_key = stored.clone();
+    other_key.handovers = vec![KA_REKEYED.handover(&KA2)];
+    put_over(&other_key).refuses(
+        &KA2.list(2, &[USER_A]),
+        &KA2.caller(&everyone),
+        "a statement from a key the stored list does not verify under",
+    );
+
+    let mut floored = stored.clone();
+    floored.handover_floor = 1;
+    put_over(&floored).refuses(
+        &KA2.list(2, &[USER_A]),
+        &KA2.caller(&everyone),
+        "a statement at the floor",
+    );
+
+    let mut unparsed = stored.clone();
+    unparsed.handovers = vec![SignedHandover {
+        body: "handover".to_string(),
+        signature: signature(1),
+    }];
+    put_over(&unparsed).refuses(
+        &KA2.list(2, &[USER_A]),
+        &KA2.caller(&everyone),
+        "a statement that does not parse",
+    );
+}
+
+/// Rule (d): another registered device of the account lands a list only
+/// while the stored signer is lost: not registered, or named by the open
+/// group's `signer_lost`. The signer registered and unmarked, registered
+/// under another key, or a mark naming some other device, is not lost. A
+/// recovery sets the floor to the stored chain's length. Controls: treat
+/// any mark as lost; treat a re-keyed signer id as lost; drop the refusal.
+#[test]
+fn continuity_d_admits_another_device_only_while_the_stored_signer_is_lost() {
+    let mut stored = stored_row(&KA.list(1, &[USER_A]));
+    stored.handovers = vec![KA2.handover(&KA)];
+
+    for formats_v2 in [true, false] {
+        let run = RuleRun {
+            formats_v2,
+            ..put_over(&stored)
+        };
+        run.refuses(
+            &KA2.list(2, &[USER_A]),
+            &KA2.caller(&[KA, KA2]),
+            "the signer is registered and unmarked",
+        );
+        run.refuses(
+            &KA2.list(2, &[USER_A]),
+            &KA2.caller(&[KA_REKEYED, KA2]),
+            "the signer's device id is registered under another key",
+        );
+
+        let plan = run.lands(&KA2.list(2, &[USER_A]), &KA2.caller(&[KA2]));
+        assert_eq!(plan.row.signer_device_id, DEVICE_A2);
+        assert_eq!(
+            plan.row.handover_floor, 1,
+            "a recovery sets the floor to the stored chain's length"
+        );
+        assert_eq!(plan.row.handovers, stored.handovers);
+    }
+
+    // Still registered, but the open group's mark names it
+    let marked = marked_group(&[DEVICE_A, DEVICE_A2], DEVICE_A);
+    let plan = RuleRun {
+        text_group: Some(&marked),
+        ..put_over(&stored)
+    }
+    .lands(&KA2.list(2, &[USER_A]), &KA2.caller(&[KA, KA2]));
+    assert!(plan.clear_signer_lost);
+    assert_eq!(plan.row.handover_floor, 1);
+
+    let other_mark = marked_group(&[DEVICE_A, DEVICE_A2], DEVICE_C);
+    RuleRun {
+        text_group: Some(&other_mark),
+        ..put_over(&stored)
+    }
+    .refuses(
+        &KA2.list(2, &[USER_A]),
+        &KA2.caller(&[KA, KA2]),
+        "a mark that names another device",
+    );
+}
+
+/// The byte-identical retry of the stored list is answered before the rule,
+/// whatever the caller's directory facts are, and whatever floor the row
+/// carries (the floor is no part of the comparison). Control: run the rule
+/// first.
+#[test]
+fn continuity_answers_the_byte_identical_retry_first() {
+    let list = KA.list(1, &[USER_A]);
+    let mut stored = stored_row(&list);
+    stored.handovers = vec![KA2.handover(&KA)];
+    stored.handover_floor = 1;
+    for caller in [
+        KA_REKEYED.caller(&[KA_REKEYED]),
+        KA.caller(&[]),
+        KC.caller(&[KA, KC]),
+    ] {
+        assert!(matches!(
+            put_over(&stored).plan(&list, Some(&caller)),
+            Ok(SeatListWriteDecision::Unchanged(_))
+        ));
+    }
+}
+
+/// The rule binds only the stored list's signer user: a list signed by
+/// another user (a new owner after an ownership transfer) lands as before,
+/// flag on and off, whatever the stored chain says. It sets the floor, so
+/// the old owner's statement admits nobody afterwards. Control: bind every
+/// caller.
+#[test]
+fn continuity_does_not_bind_a_new_owner() {
+    let mut stored = stored_row(&KA.list(1, &[USER_A]));
+    stored.handovers = vec![KA.handover(&KA2)];
+
+    let mut body =
+        SeatListBody::parse(&body_with(2, 1_790_812_800_000, &[USER_A, USER_B])).unwrap();
+    body.signer_user_id = USER_B.to_string();
+    body.signer_device_id = DEVICE_B.to_string();
+    let body = body.build().unwrap();
+    let list = SeatListSubmission {
+        signature: sign_b64(MEMBER_SEED, &body),
+        body,
+        signer_device_id: DEVICE_B.to_string(),
+        handover: None,
+        authority: None,
+    };
+    let caller = SeatListCaller {
+        device_key: identity_key_of(MEMBER_SEED),
+        devices: vec![(DEVICE_B.to_string(), identity_key_of(MEMBER_SEED))],
+    };
+
+    for rule in [true, false] {
+        let plan = RuleRun {
+            rule,
+            ..put_over(&stored)
+        }
+        .lands(&list, &caller);
+        assert_eq!(plan.row.signer_user_id, USER_B);
+        assert_eq!(plan.row.handover_floor, 1);
+    }
+
+    // Nothing of the rule holds for another user's device, even one that
+    // names the stored signer's device id and key
+    let continuity = signer_continuity(&stored, None, USER_B, DEVICE_A, &KA.caller(&[KA]));
+    assert!(!continuity.stored_signer && !continuity.listed && !continuity.handover_target);
+    assert!(!continuity.signer_lost && !continuity.admits_text_create());
+}
+
+/// On the wipe: the stored signer device (a), a listed device (b) and the
+/// target of the last handover (c) land it; the recovery (d) never does,
+/// though the same device lands a PUT. With the flag off the wipe lands as
+/// before. Control: admit (d) for every kind.
+#[test]
+fn continuity_on_the_wipe_admits_a_b_and_c_but_never_the_recovery() {
+    let b = TV4_BOUNDARY_MESSAGE_ID;
+    let kept = || s4_lines(Some(b), SeatListPreHistory::Kept);
+    let wiped = || s4_lines(Some(b), SeatListPreHistory::Wiped);
+    let everyone = [KA, KA2, KC];
+
+    let stored = stored_row(&KA.list_v2(1, kept(), None));
+    let plan = wipe_over(&stored).lands(&KA.list_v2(2, wiped(), None), &KA.caller(&everyone));
+    assert_eq!(plan.protected_history, Some(requested(b, at(1))));
+
+    let mut moved = stored.clone();
+    moved.handovers = vec![KA.handover(&KA2)];
+    wipe_over(&moved).lands(&KA2.list_v2(2, wiped(), None), &KA2.caller(&everyone));
+
+    let authority = authority_of(1, &KA, &[KA, KA2], None);
+    let listed = stored_row(&KA.list_v2(1, kept(), Some(&authority)));
+    wipe_over(&listed).lands(
+        &KA2.list_v2(2, wiped(), Some(&authority)),
+        &KA2.caller(&everyone),
+    );
+
+    // The signer is no longer registered: a recovery, which a wipe never is
+    let gone = KA2.caller(&[KA2]);
+    wipe_over(&stored).refuses(
+        &KA2.list_v2(2, wiped(), None),
+        &gone,
+        "a recovery by the wipe",
+    );
+    put_over(&stored).lands(&KA2.list_v2(2, kept(), None), &gone);
+    RuleRun {
+        rule: false,
+        ..wipe_over(&stored)
+    }
+    .lands(&KA2.list_v2(2, wiped(), None), &gone);
+}
+
+/// The closure of (d): while the stored authority lists a registered device
+/// of the account other than the lost signer, under its registered key,
+/// that device recovers through (b) and no unlisted device may. It opens
+/// when that device is removed, is not closed by the listed id registered
+/// under another key, and is never closed by the lost signer's own entry.
+/// Controls: drop the closure; close on the id alone; count the signer.
+#[test]
+fn the_recovery_is_closed_while_another_listed_device_is_registered() {
+    let first = authority_of(1, &KA, &[KA, KA2], None);
+    let stored = stored_row(&KA.list_v2(1, v2_lines(GROUP_SALT), Some(&first)));
+    let run = put_over(&stored);
+    // C recovers with an authority that lists only itself
+    let recovery = authority_of(2, &KC, &[KC], Some(&first));
+    let list = KC.list_v2(2, v2_lines(GROUP_SALT), Some(&recovery));
+
+    run.refuses(
+        &list,
+        &KC.caller(&[KA2, KC]),
+        "another listed device is registered",
+    );
+    run.lands(&list, &KC.caller(&[KC]));
+    run.lands(&list, &KC.caller(&[KA2_REKEYED, KC]));
+    // The listed device itself recovers
+    run.lands(
+        &KA2.list_v2(2, v2_lines(GROUP_SALT), Some(&first)),
+        &KA2.caller(&[KA2, KC]),
+    );
+
+    // The only listed device is the lost signer: nothing closes it, whether
+    // the signer is unregistered or registered and marked
+    let only_signer = authority_of(1, &KA, &[KA], None);
+    let stored = stored_row(&KA.list_v2(1, v2_lines(GROUP_SALT), Some(&only_signer)));
+    let recovery = authority_of(2, &KC, &[KC], Some(&only_signer));
+    let list = KC.list_v2(2, v2_lines(GROUP_SALT), Some(&recovery));
+    put_over(&stored).lands(&list, &KC.caller(&[KC]));
+    let marked = marked_group(&[DEVICE_A, DEVICE_C], DEVICE_A);
+    let plan = RuleRun {
+        text_group: Some(&marked),
+        ..put_over(&stored)
+    }
+    .lands(&list, &KC.caller(&[KA, KC]));
+    assert!(plan.clear_signer_lost);
+}
+
+/// While the open group carries `signer_lost`: a v1 list from another
+/// device over a stored v1 list clears it, flag on and off, and queues the
+/// lost leaf; a v1 list from the lost device itself is still refused; a v2
+/// list over the stored v1 list, and a v2 list over a v2 list, still need
+/// the authority change that omits the lost device. Controls: clear for a
+/// v2 list too; clear for the lost device.
+#[test]
+fn a_v1_list_from_another_device_clears_signer_lost_over_a_stored_v1_list() {
+    let stored = stored_row(&KA.list(1, &[USER_A]));
+    let group = marked_group(&[DEVICE_A, DEVICE_A2], DEVICE_A);
+    let registered = [KA, KA2];
+
+    for formats_v2 in [true, false] {
+        for rule in [true, false] {
+            let run = RuleRun {
+                formats_v2,
+                rule,
+                text_group: Some(&group),
+                ..put_over(&stored)
+            };
+            let plan = run.lands(&KA2.list(2, &[USER_A]), &KA2.caller(&registered));
+            assert!(plan.clear_signer_lost);
+            assert_eq!(
+                plan.pending_device_removals,
+                Some(vec![pending_device(USER_A, DEVICE_A, 1)])
+            );
+
+            let error = run
+                .plan(&KA.list(2, &[USER_A]), Some(&KA.caller(&registered)))
+                .unwrap_err();
+            assert!(is_resecuring(&error), "the lost device itself: {error:?}");
+        }
+    }
+
+    // The upgrade to v2 is not a v1 recovery
+    let run = RuleRun {
+        text_group: Some(&group),
+        ..put_over(&stored)
+    };
+    let error = run
+        .plan(
+            &KA2.list_v2(2, v2_lines(GROUP_SALT), None),
+            Some(&KA2.caller(&registered)),
+        )
+        .unwrap_err();
+    assert!(is_resecuring(&error), "v2 over v1, no authority: {error:?}");
+    let upgrade = authority_of(1, &KA2, &[KA2], None);
+    assert!(
+        run.lands(
+            &KA2.list_v2(2, v2_lines(GROUP_SALT), Some(&upgrade)),
+            &KA2.caller(&registered)
+        )
+        .clear_signer_lost
+    );
+
+    // v2 over v2 is unchanged
+    let first = authority_of(1, &KA, &[KA, KA2], None);
+    let stored = stored_row(&KA.list_v2(1, v2_lines(GROUP_SALT), Some(&first)));
+    let run = RuleRun {
+        text_group: Some(&group),
+        ..put_over(&stored)
+    };
+    let error = run
+        .plan(
+            &KA2.list_v2(2, v2_lines(GROUP_SALT), Some(&first)),
+            Some(&KA2.caller(&registered)),
+        )
+        .unwrap_err();
+    assert!(is_resecuring(&error), "v2, unchanged authority: {error:?}");
+    let recovery = authority_of(2, &KA2, &[KA2], Some(&first));
+    assert!(
+        run.lands(
+            &KA2.list_v2(2, v2_lines(GROUP_SALT), Some(&recovery)),
+            &KA2.caller(&registered)
+        )
+        .clear_signer_lost
+    );
+}
+
+/// The handover floor in the planner: a list that is neither the stored
+/// signer's nor the handover target's sets it to the length of the stored
+/// chain BEFORE its own statement is appended, so that statement stays
+/// usable; the same holds for a caller that read no directory (by device id
+/// alone) and with the flag off; every other write copies the stored floor.
+/// Controls: set it after the append; drop the copy.
+#[test]
+fn the_handover_floor_is_set_before_the_append_and_copied_by_every_other_write() {
+    // A handed over to A2, A2 published, A2 is lost: A recovers and hands
+    // over to C in the same list
+    let mut stored = stored_row(&KA2.list(3, &[USER_A]));
+    stored.handovers = vec![KA.handover(&KA2)];
+    let recovery = KA.moving_to(&KC, KA.list(4, &[USER_A]));
+
+    for rule in [true, false] {
+        let run = RuleRun {
+            rule,
+            ..put_over(&stored)
+        };
+        for caller in [Some(KA.caller(&[KA, KC])), None] {
+            let row = applied(run.plan(&recovery, caller.as_ref()).unwrap()).row;
+            assert_eq!(row.handover_floor, 1);
+            assert_eq!(row.handovers.len(), 2);
+            assert_eq!(
+                handover_target_of(&row).map(|statement| statement.to_device_id),
+                Some(DEVICE_C.to_string()),
+                "the statement the list carried is above the floor"
+            );
+        }
+    }
+
+    // Every later write of the signer copies it, with or without the facts
+    let mut recovered = stored_row(&KA.list(4, &[USER_A]));
+    recovered.handovers = stored.handovers.clone();
+    recovered.handover_floor = 1;
+    assert_eq!(handover_target_of(&recovered), None);
+    for rule in [true, false] {
+        let run = RuleRun {
+            rule,
+            ..put_over(&recovered)
+        };
+        for caller in [Some(KA.caller(&[KA, KA2])), None] {
+            let row = applied(run.plan(&KA.list(5, &[USER_A]), caller.as_ref()).unwrap()).row;
+            assert_eq!(row.handover_floor, 1, "copied forward");
+            assert_eq!(handover_target_of(&row), None);
+        }
+    }
+    put_over(&recovered).refuses(
+        &KA2.list(5, &[USER_A]),
+        &KA2.caller(&[KA, KA2]),
+        "the old target after the recovery",
+    );
+
+    // A list the rule admits through (c) while the signer is also lost sets
+    // no floor: (c) is tried before (d)
+    let mut moved = stored_row(&KA.list(2, &[USER_A]));
+    moved.handovers = vec![KA.handover(&KA2)];
+    assert_eq!(
+        put_over(&moved)
+            .lands(&KA2.list(3, &[USER_A]), &KA2.caller(&[KA2]))
+            .row
+            .handover_floor,
+        0
+    );
+}
+
+/// The floor is stored only when set (an older row reads as 0), is no part
+/// of what a commit is bound to, and is never served. Controls: serialize a
+/// zero; add it to the AD; map it in the bridge.
+#[test]
+fn the_handover_floor_is_stored_only_when_set_and_never_leaves_the_server() {
+    let old: SeatList = s1_round_trip(SEAT_LIST_S1);
+    assert_eq!(old.handover_floor, 0);
+
+    let mut row = stored_row(&KA.moving_to(&KA2, KA.list(1, &[USER_A])));
+    row.handovers = vec![KA.handover(&KA2)];
+    assert!(serde_json::to_value(&row)
+        .unwrap()
+        .get("handover_floor")
+        .is_none());
+    assert!(!bson::to_document(&row)
+        .unwrap()
+        .contains_key("handover_floor"));
+    let ad = row.commit_ad().unwrap();
+    let ad_sha256 = row.commit_ad_sha256().unwrap();
+
+    row.handover_floor = 1;
+    assert_eq!(serde_json::to_value(&row).unwrap()["handover_floor"], 1);
+    let document = bson::to_document(&row).unwrap();
+    assert!(document.contains_key("handover_floor"));
+    assert_eq!(bson::from_document::<SeatList>(document).unwrap(), row);
+    assert_eq!(row.commit_ad().unwrap(), ad);
+    assert_eq!(row.commit_ad_sha256().unwrap(), ad_sha256);
+
+    let served = serde_json::to_value(revolt_models::v0::ChannelSeatListInfo::from(row.clone()))
+        .unwrap();
+    assert!(served.get("handover_floor").is_none());
+    assert_eq!(served["handovers"].as_array().unwrap().len(), 1);
+    assert!(!served.to_string().contains("floor"));
+}
+
+/// Text group creation under the rule, on the same facts as the list write:
+/// the signer device only under the key that signed; another device only
+/// while the signer is lost, and then a listed device, or an unlisted one
+/// while no other listed device is registered. A handover target is no
+/// creator. Controls: admit the signer id under any key; drop the closure.
+#[test]
+fn a_text_create_follows_the_signer_continuity_rule() {
+    let create = |stored: &SeatList,
+                  mark: Option<&MlsSignerLost>,
+                  device: &KeyedDevice,
+                  registered: &[KeyedDevice]| {
+        signer_continuity(stored, mark, USER_A, device.id, &device.caller(registered))
+            .admits_text_create()
+    };
+    let mark = lost(DEVICE_A, 0);
+
+    let mut v1 = stored_row(&KA.list(1, &[USER_A]));
+    v1.handovers = vec![KA.handover(&KA2)];
+    assert!(create(&v1, None, &KA, &[KA]));
+    assert!(!create(&v1, None, &KA_REKEYED, &[KA_REKEYED, KA2]));
+    assert!(
+        !create(&v1, None, &KA2, &[KA, KA2]),
+        "a handover target while the signer is alive"
+    );
+    assert!(create(&v1, None, &KA2, &[KA2]));
+    assert!(create(&v1, Some(&mark), &KA2, &[KA, KA2]));
+    assert!(create(&v1, None, &KC, &[KC]));
+
+    let authority = authority_of(1, &KA, &[KA, KA2], None);
+    let v2 = stored_row(&KA.list_v2(1, v2_lines(GROUP_SALT), Some(&authority)));
+    assert!(create(&v2, None, &KA, &[KA, KA2, KC]));
+    assert!(
+        !create(&v2, None, &KA2, &[KA, KA2, KC]),
+        "a listed device while the signer is alive"
+    );
+    assert!(create(&v2, None, &KA2, &[KA2, KC]));
+    assert!(create(&v2, Some(&mark), &KA2, &[KA, KA2, KC]));
+    assert!(
+        !create(&v2, None, &KC, &[KA2, KC]),
+        "an unlisted device while a listed one is registered"
+    );
+    assert!(create(&v2, None, &KC, &[KC]));
+    assert!(create(&v2, None, &KC, &[KA2_REKEYED, KC]));
+    assert!(!create(&v2, None, &KA2_REKEYED, &[KA, KA2_REKEYED]));
+}
+
+/// `TextGroupCreator::SignerDeviceKey`, pure: the signer device creates
+/// only when the bound list verifies under the key the route named
+/// (`NotOwner` otherwise); another device is refused as under
+/// `SignerDevice`. Control: ignore the key.
+#[test]
+fn prepare_text_group_checks_the_signer_device_key_against_the_bound_list() {
+    let list = stored_row(&KA.list(1, &[USER_A, USER_B]));
+    let prepare = |creator: &MlsMemberDevice, generation: u32, key: String| {
+        prepare_text_group(
+            &text_group(0x01, creator, generation),
+            &list,
+            &TextGroupCreator::SignerDeviceKey { identity_key: key },
+            None,
+        )
+    };
+    let signer = device(USER_A, DEVICE_A);
+
+    for generation in [0, 1] {
+        let prepared = prepare(&signer, generation, KA.key()).unwrap();
+        assert_eq!(prepared.created_by, signer);
+        assert_eq!(prepared.kind, MlsGroupKind::Text);
+
+        let error = prepare(&signer, generation, KA_REKEYED.key()).unwrap_err();
+        assert!(is_not_owner(&error), "{error:?}");
+    }
+    let error = prepare(&device(USER_A, DEVICE_A2), 1, KA2.key()).unwrap_err();
+    assert!(is_failed_validation(&error), "{error:?}");
+    let error = prepare(&device(USER_B, DEVICE_B), 1, KA.key()).unwrap_err();
+    assert!(is_failed_validation(&error), "{error:?}");
+}
+
+// --- the same rules through both drivers -------------------------------------
+
+const RULE_ON: SeatListFlags = SeatListFlags {
+    formats_v2: false,
+    history_setting: false,
+    recovery_signer_rule: true,
+};
+const RULE_OFF: SeatListFlags = SeatListFlags {
+    formats_v2: false,
+    history_setting: false,
+    recovery_signer_rule: false,
+};
+const RULE_ON_FORMATS_V2: SeatListFlags = SeatListFlags {
+    formats_v2: true,
+    history_setting: false,
+    recovery_signer_rule: true,
+};
+
+/// CHANNEL protected by a genesis `KA` signed (seats A and B, cap 10)
+async fn protected_by_ka(db: &Database) {
+    setup(db, 10).await;
+    db.protect_channel(CHANNEL, &KA.list(1, BOTH), at(0))
+        .await
+        .unwrap();
+}
+
+/// The PUT of `list` as the route makes it for a request from `device`
+/// while `registered` are the account's registered devices
+async fn put_as(
+    db: &Database,
+    list: &SeatListSubmission,
+    device: &KeyedDevice,
+    registered: &[KeyedDevice],
+) -> revolt_result::Result<SeatListWriteOutcome> {
+    db.put_seat_list_as(
+        CHANNEL,
+        list,
+        true,
+        at(1),
+        Some(SEAT_PUT_REASON),
+        Some(&device.caller(registered)),
+    )
+    .await
+}
+
+async fn stored_list(db: &Database) -> SeatList {
+    db.fetch_seat_list(CHANNEL).await.unwrap().unwrap()
+}
+
+async fn assert_put_is_not_owner(
+    db: &Database,
+    list: &SeatListSubmission,
+    device: &KeyedDevice,
+    registered: &[KeyedDevice],
+    case: &str,
+) {
+    let before = stored_list(db).await;
+    match put_as(db, list, device, registered).await {
+        Err(error) => assert!(is_not_owner(&error), "{case}: {error:?}"),
+        Ok(outcome) => panic!("{case}: expected NotOwner, got {outcome:?}"),
+    }
+    assert_eq!(stored_list(db).await, before, "{case}: nothing is written");
+}
+
+/// A moves the ownership key to A2: A's list (version 2) with the
+/// statement, then A2's first list (version 3) with none
+async fn move_key_to_a2(db: &Database) {
+    let outcome = put_as(db, &KA.moving_to(&KA2, KA.list(2, BOTH)), &KA, &[KA, KA2])
+        .await
+        .unwrap();
+    assert_eq!(outcome.list.handovers.len(), 1);
+    assert_eq!(outcome.list.handover_floor, 0);
+
+    let outcome = put_as(db, &KA2.list(3, BOTH), &KA2, &[KA, KA2])
+        .await
+        .unwrap();
+    assert!(!outcome.unchanged);
+    assert_eq!(outcome.list.signer_device_id, DEVICE_A2);
+    assert_eq!(outcome.list.handovers.len(), 1);
+    assert_eq!(outcome.list.handover_floor, 0);
+}
+
+async fn moving_the_ownership_key_completes(db: &Database) {
+    protected_by_ka(db).await;
+    the_key_move_completes(db).await;
+}
+
+/// [`moving_the_ownership_key_completes`] on a channel that is already
+/// protected
+async fn the_key_move_completes(db: &Database) {
+    move_key_to_a2(db).await;
+    let stored = stored_list(db).await;
+    assert_eq!(stored.version, 3);
+    assert_eq!(stored.signer_device_id, DEVICE_A2);
+    assert_eq!(stored.handover_floor, 0);
+}
+
+/// Moving the ownership key still completes: A's list with the statement,
+/// then the target's first list with none, admitted as the target of the
+/// last stored handover. Control: drop rule (c).
+#[tokio::test]
+async fn moving_the_ownership_key_still_completes_through_the_last_handover() {
+    database_test!(|db| async move {
+        with_flags(RULE_ON, moving_the_ownership_key_completes(&db)).await;
+    });
+}
+
+/// The same with `recovery_signer_rule` off
+#[tokio::test]
+async fn moving_the_ownership_key_still_completes_with_the_signer_rule_off() {
+    database_test!(|db| async move {
+        with_flags(RULE_OFF, moving_the_ownership_key_completes(&db)).await;
+    });
+}
+
+/// The same with `formats_v2` on, on a channel protected before the flag
+/// was turned on (a genesis must be v2 once it is on), which stays v1
+#[tokio::test]
+async fn moving_the_ownership_key_still_completes_with_formats_v2_on() {
+    database_test!(|db| async move {
+        with_flags(RULE_ON, protected_by_ka(&db)).await;
+        with_flags(RULE_ON_FORMATS_V2, the_key_move_completes(&db)).await;
+    });
+}
+
+/// The target's first list is admitted through the handover after the old
+/// signer's session ended, and it is not a recovery: no floor is set.
+/// Only the target's id, or only its key, is refused. Controls: need the
+/// old signer registered; try the recovery before the handover.
+#[tokio::test]
+async fn a_moved_key_completes_after_the_old_signer_is_no_longer_registered() {
+    database_test!(|db| async move {
+        with_flags(RULE_ON, async {
+            protected_by_ka(&db).await;
+            put_as(&db, &KA.moving_to(&KA2, KA.list(2, BOTH)), &KA, &[KA, KA2])
+                .await
+                .unwrap();
+
+            // The signer is alive here, so nothing but the handover admits
+            assert_put_is_not_owner(
+                &db,
+                &KA2_REKEYED.list(3, BOTH),
+                &KA2_REKEYED,
+                &[KA, KA2_REKEYED],
+                "the target's id under another key",
+            )
+            .await;
+            assert_put_is_not_owner(
+                &db,
+                &KC.list(3, BOTH),
+                &KC,
+                &[KA, KA2, KC],
+                "another device than the target",
+            )
+            .await;
+
+            let outcome = put_as(&db, &KA2.list(3, BOTH), &KA2, &[KA2])
+                .await
+                .unwrap();
+            assert_eq!(outcome.list.signer_device_id, DEVICE_A2);
+            assert_eq!(
+                outcome.list.handover_floor, 0,
+                "admitted as the handover target, not as a recovery"
+            );
+        })
+        .await;
+    });
+}
+
+/// A handed over to A2 and A2 published (version 3); A2 is lost and A
+/// recovers with version 4, which sets the floor to the chain's length
+async fn recovered_after_a_move(db: &Database) {
+    protected_by_ka(db).await;
+    recovered_after_a_move_in(db).await;
+}
+
+/// [`recovered_after_a_move`] on a channel that is already protected
+async fn recovered_after_a_move_in(db: &Database) {
+    move_key_to_a2(db).await;
+    let outcome = put_as(db, &KA.list(4, BOTH), &KA, &[KA]).await.unwrap();
+    assert_eq!(outcome.list.signer_device_id, DEVICE_A);
+    assert_eq!(outcome.list.handovers.len(), 1);
+    assert_eq!(outcome.list.handover_floor, 1);
+    assert_eq!(stored_list(db).await.handover_floor, 1);
+}
+
+/// After the recovery the old statement "A hands over to A2" is still in
+/// the chain. A2 registers again and its list is refused; a new move from A
+/// to C then appends a statement above the floor, and C is admitted while
+/// A2 stays out.
+async fn the_stale_statement_admits_nobody(db: &Database) {
+    let everyone = [KA, KA2, KC];
+    assert_put_is_not_owner(
+        db,
+        &KA2.list(5, BOTH),
+        &KA2,
+        &[KA, KA2],
+        "the old target registers again",
+    )
+    .await;
+
+    let outcome = put_as(db, &KA.moving_to(&KC, KA.list(5, BOTH)), &KA, &everyone)
+        .await
+        .unwrap();
+    assert_eq!(outcome.list.handovers.len(), 2);
+    assert_eq!(outcome.list.handover_floor, 1, "the signer's own list");
+
+    assert_put_is_not_owner(
+        db,
+        &KA2.list(6, BOTH),
+        &KA2,
+        &everyone,
+        "the old target after the new move",
+    )
+    .await;
+    let outcome = put_as(db, &KC.list(6, BOTH), &KC, &everyone)
+        .await
+        .unwrap();
+    assert_eq!(outcome.list.signer_device_id, DEVICE_C);
+    assert_eq!(outcome.list.handover_floor, 1);
+}
+
+/// The stale note: A hands over to A2, A2 is lost, A recovers, then A2
+/// registers again and its list is refused, while a new move from A to C
+/// afterwards works. Controls: never set the floor; ignore it in (c).
+#[tokio::test]
+async fn the_stale_handover_no_longer_admits_its_target_after_a_recovery() {
+    database_test!(|db| async move {
+        with_flags(RULE_ON, async {
+            recovered_after_a_move(&db).await;
+            the_stale_statement_admits_nobody(&db).await;
+        })
+        .await;
+    });
+}
+
+/// The same with `formats_v2` on, on a channel protected before the flag
+/// was turned on, which stays v1
+#[tokio::test]
+async fn the_stale_handover_no_longer_admits_its_target_with_formats_v2_on() {
+    database_test!(|db| async move {
+        with_flags(RULE_ON, protected_by_ka(&db)).await;
+        with_flags(RULE_ON_FORMATS_V2, async {
+            recovered_after_a_move_in(&db).await;
+            the_stale_statement_admits_nobody(&db).await;
+        })
+        .await;
+    });
+}
+
+/// The floor is set whether or not the rule is on: a recovery that landed
+/// with `recovery_signer_rule` off, and one that landed through the write
+/// that reads no directory, still stop the old target once the rule is on.
+/// Control: set the floor only with the flag on.
+#[tokio::test]
+async fn a_recovery_made_with_the_signer_rule_off_still_sets_the_floor() {
+    database_test!(|db| async move {
+        with_flags(RULE_OFF, recovered_after_a_move(&db)).await;
+        with_flags(RULE_ON, the_stale_statement_admits_nobody(&db)).await;
+    });
+}
+
+#[tokio::test]
+async fn a_recovery_made_without_directory_facts_still_sets_the_floor() {
+    database_test!(|db| async move {
+        with_flags(RULE_ON, async {
+            protected_by_ka(&db).await;
+            move_key_to_a2(&db).await;
+            let outcome = db
+                .put_seat_list_unchecked(CHANNEL, &KA.list(4, BOTH), true, at(1), Some(SEAT_PUT_REASON))
+                .await
+                .unwrap();
+            assert_eq!(outcome.list.handover_floor, 1);
+            the_stale_statement_admits_nobody(&db).await;
+        })
+        .await;
+    });
+}
+
+/// The floor is carried forward by every later write, so the old target is
+/// STILL refused after the recovering device's next ordinary lists, with
+/// and without directory facts. Control: build the next row with floor 0.
+#[tokio::test]
+async fn the_handover_floor_is_carried_by_the_next_ordinary_list() {
+    database_test!(|db| async move {
+        with_flags(RULE_ON, async {
+            recovered_after_a_move(&db).await;
+
+            let outcome = put_as(&db, &KA.list(5, BOTH), &KA, &[KA, KA2])
+                .await
+                .unwrap();
+            assert_eq!(outcome.list.handover_floor, 1);
+            assert_eq!(stored_list(&db).await.handover_floor, 1);
+            assert_put_is_not_owner(
+                &db,
+                &KA2.list(6, BOTH),
+                &KA2,
+                &[KA, KA2],
+                "after the signer's next ordinary list",
+            )
+            .await;
+
+            db.put_seat_list_unchecked(CHANNEL, &KA.list(6, BOTH), true, at(1), Some(SEAT_PUT_REASON))
+                .await
+                .unwrap();
+            let stored = stored_list(&db).await;
+            assert_eq!(stored.handover_floor, 1);
+            assert_eq!(stored.handovers.len(), 1);
+            assert_put_is_not_owner(
+                &db,
+                &KA2.list(7, BOTH),
+                &KA2,
+                &[KA, KA2],
+                "after a list written without directory facts",
+            )
+            .await;
+        })
+        .await;
+    });
+}
+
+/// A floor-setting list that carries its own statement keeps that statement
+/// usable: the floor is the chain's length BEFORE the append. Control: set
+/// the floor after the append.
+#[tokio::test]
+async fn a_floor_setting_list_that_carries_its_own_statement_keeps_it_usable() {
+    database_test!(|db| async move {
+        with_flags(RULE_ON, async {
+            protected_by_ka(&db).await;
+            move_key_to_a2(&db).await;
+
+            // A2 is lost: A recovers and hands over to C in the same list
+            let outcome = put_as(&db, &KA.moving_to(&KC, KA.list(4, BOTH)), &KA, &[KA, KC])
+                .await
+                .unwrap();
+            assert_eq!(outcome.list.handovers.len(), 2);
+            assert_eq!(outcome.list.handover_floor, 1);
+
+            let outcome = put_as(&db, &KC.list(5, BOTH), &KC, &[KA, KC])
+                .await
+                .unwrap();
+            assert_eq!(outcome.list.signer_device_id, DEVICE_C);
+            assert_eq!(outcome.list.handover_floor, 1);
+        })
+        .await;
+    });
+}
+
+/// A hands over to A2 and then to C before A2 publishes: only the LAST
+/// statement counts, so C is admitted and A2 gets `NotOwner`, before and
+/// after C's list. Control: admit the target of any statement.
+#[tokio::test]
+async fn a_second_move_before_the_first_target_publishes_admits_only_the_later_target() {
+    database_test!(|db| async move {
+        with_flags(RULE_ON, async {
+            let everyone = [KA, KA2, KC];
+            protected_by_ka(&db).await;
+            put_as(&db, &KA.moving_to(&KA2, KA.list(2, BOTH)), &KA, &everyone)
+                .await
+                .unwrap();
+            let outcome = put_as(&db, &KA.moving_to(&KC, KA.list(3, BOTH)), &KA, &everyone)
+                .await
+                .unwrap();
+            assert_eq!(outcome.list.handovers.len(), 2);
+            assert_eq!(outcome.list.handover_floor, 0);
+
+            assert_put_is_not_owner(
+                &db,
+                &KA2.list(4, BOTH),
+                &KA2,
+                &everyone,
+                "the first target, before the later one published",
+            )
+            .await;
+            let outcome = put_as(&db, &KC.list(4, BOTH), &KC, &everyone)
+                .await
+                .unwrap();
+            assert_eq!(outcome.list.signer_device_id, DEVICE_C);
+            assert_put_is_not_owner(
+                &db,
+                &KA2.list(5, BOTH),
+                &KA2,
+                &everyone,
+                "the first target, after the later one published",
+            )
+            .await;
+        })
+        .await;
+    });
+}
+
+/// A write is decided on the row stored when it runs, not on what its
+/// request read earlier: A2 was the handover target when its request read
+/// the list, A then moved on to C, and A2's write, carrying the same
+/// directory facts, is refused. The two writes run one after the other
+/// here, on both drivers; the write racing INSIDE the other's transaction
+/// is `the_signer_rule_is_decided_on_the_row_the_write_reads`. Control:
+/// decide on a row the caller hands in.
+#[tokio::test]
+async fn a_handover_target_superseded_before_its_write_is_refused() {
+    database_test!(|db| async move {
+        with_flags(RULE_ON, async {
+            let everyone = [KA, KA2, KC];
+            protected_by_ka(&db).await;
+            put_as(&db, &KA.moving_to(&KA2, KA.list(2, BOTH)), &KA, &everyone)
+                .await
+                .unwrap();
+
+            let seen = stored_list(&db).await;
+            let facts = KA2.caller(&everyone);
+            assert!(
+                signer_continuity(&seen, None, USER_A, DEVICE_A2, &facts).handover_target,
+                "on the row the request read, A2 is the handover target"
+            );
+
+            put_as(&db, &KA.moving_to(&KC, KA.list(3, BOTH)), &KA, &everyone)
+                .await
+                .unwrap();
+            let before = stored_list(&db).await;
+
+            let error = db
+                .put_seat_list_as(
+                    CHANNEL,
+                    &KA2.list(4, BOTH),
+                    true,
+                    at(1),
+                    Some(SEAT_PUT_REASON),
+                    Some(&facts),
+                )
+                .await
+                .unwrap_err();
+            assert!(is_not_owner(&error), "{error:?}");
+            assert_eq!(stored_list(&db).await, before);
+        })
+        .await;
+    });
+}
+
+/// The direct write with no open Text group: with the signer no longer
+/// registered another device of the owner lands the next list, and only
+/// then. Control: need an open group for (d).
+#[tokio::test]
+async fn a_recovery_list_lands_with_no_open_text_group() {
+    database_test!(|db| async move {
+        with_flags(RULE_ON, async {
+            protected_by_ka(&db).await;
+            assert!(db
+                .fetch_seat_list_snapshot(CHANNEL)
+                .await
+                .unwrap()
+                .text_group
+                .is_none());
+
+            assert_put_is_not_owner(
+                &db,
+                &KA2.list(2, BOTH),
+                &KA2,
+                &[KA, KA2],
+                "the signer is registered",
+            )
+            .await;
+            let outcome = put_as(&db, &KA2.list(2, BOTH), &KA2, &[KA2])
+                .await
+                .unwrap();
+            assert_eq!(outcome.list.signer_device_id, DEVICE_A2);
+            assert!(!outcome.signer_lost_cleared);
+        })
+        .await;
+    });
+}
+
+/// The history wipe through the drivers: a recovery is never a wipe. The
+/// stored signer is no longer registered; another device's wipe list is
+/// `NotOwner` and writes nothing, and the signer's own wipe then lands.
+/// Control: admit (d) for the wipe.
+#[tokio::test]
+async fn a_wipe_by_another_device_is_refused_while_the_signer_is_lost() {
+    database_test!(|db| async move {
+        with_flags(S4_ON, async {
+            let ids = busy_setup(&db, &[-1_000]).await;
+            let b = &ids[0];
+            db.protect_channel(
+                CHANNEL,
+                &KA.list_v2(1, s4_lines(Some(b), SeatListPreHistory::Kept), None),
+                at(0),
+            )
+            .await
+            .unwrap();
+            let stored = stored_list(&db).await;
+            let history = protected_history_of(&db).await;
+
+            let wipe = KA2.list_v2(2, s4_lines(Some(b), SeatListPreHistory::Wiped), None);
+            let error = db
+                .request_history_wipe_as(CHANNEL, &wipe, at(1), Some(&KA2.caller(&[KA2])))
+                .await
+                .unwrap_err();
+            assert!(is_not_owner(&error), "{error:?}");
+            assert_eq!(stored_list(&db).await, stored);
+            assert_eq!(protected_history_of(&db).await, history);
+
+            let own = KA.list_v2(2, s4_lines(Some(b), SeatListPreHistory::Wiped), None);
+            let outcome = db
+                .request_history_wipe_as(CHANNEL, &own, at(1), Some(&KA.caller(&[KA])))
+                .await
+                .unwrap();
+            assert!(!outcome.unchanged);
+            assert_eq!(protected_history_of(&db).await, Some(requested(b, at(1))));
+        })
+        .await;
+    });
+}
+
+/// With `recovery_signer_rule` off the same wipe from another device lands,
+/// as it did before the rule existed
+#[tokio::test]
+async fn a_wipe_by_another_device_lands_with_the_signer_rule_off() {
+    database_test!(|db| async move {
+        let flags = SeatListFlags {
+            recovery_signer_rule: false,
+            ..S4_ON
+        };
+        with_flags(flags, async {
+            let ids = busy_setup(&db, &[-1_000]).await;
+            let b = &ids[0];
+            db.protect_channel(
+                CHANNEL,
+                &KA.list_v2(1, s4_lines(Some(b), SeatListPreHistory::Kept), None),
+                at(0),
+            )
+            .await
+            .unwrap();
+
+            let wipe = KA2.list_v2(2, s4_lines(Some(b), SeatListPreHistory::Wiped), None);
+            let outcome = db
+                .request_history_wipe_as(CHANNEL, &wipe, at(1), Some(&KA2.caller(&[KA2])))
+                .await
+                .unwrap();
+            assert!(!outcome.unchanged);
+            assert_eq!(outcome.list.signer_device_id, DEVICE_A2);
+        })
+        .await;
+    });
+}
+
+// --- v1: the mark clears with the recovery list ------------------------------
+
+/// CHANNEL protected by `KA`, with its generation-0 Text group (created by
+/// A's first device) holding A, A2 and B, marked lost for A's first device;
+/// returns the group id
+async fn marked_channel(db: &Database) -> String {
+    protected_by_ka(db).await;
+    let group = text_group(0xcc, &device(USER_A, DEVICE_A), 0);
+    db.create_text_mls_group(&group, None).await.unwrap();
+    set_group_members(
+        db,
+        &group.id,
+        vec![
+            device(USER_A, DEVICE_A),
+            device(USER_A, DEVICE_A2),
+            device(USER_B, DEVICE_B),
+        ],
+    )
+    .await;
+    edit_group(db, &group.id, |group| {
+        group.signer_lost = Some(lost(DEVICE_A, 0))
+    })
+    .await;
+    group.id
+}
+
+async fn a_v1_recovery_list_clears_signer_lost(db: &Database) {
+    marked_channel(db).await;
+    a_v1_recovery_list_clears_the_mark(db).await;
+}
+
+/// [`a_v1_recovery_list_clears_signer_lost`] on a channel that is already
+/// protected and marked ([`marked_channel`])
+async fn a_v1_recovery_list_clears_the_mark(db: &Database) {
+    let before = open_group(db, CHANNEL).await;
+
+    // The lost device itself is still refused, and writes nothing
+    let error = put_as(db, &KA.list(2, BOTH), &KA, &[KA, KA2])
+        .await
+        .unwrap_err();
+    assert!(is_resecuring(&error), "{error:?}");
+    assert_eq!(stored_list(db).await.version, 1);
+    assert_eq!(open_group(db, CHANNEL).await, before);
+
+    let outcome = put_as(db, &KA2.list(2, BOTH), &KA2, &[KA, KA2])
+        .await
+        .unwrap();
+    assert!(outcome.signer_lost_cleared);
+    assert_eq!(outcome.list.signer_device_id, DEVICE_A2);
+    let group = open_group(db, CHANNEL).await;
+    assert_eq!(group.signer_lost, None);
+    assert_eq!(
+        group.pending_device_removals,
+        vec![pending_device(USER_A, DEVICE_A, 1)]
+    );
+}
+
+/// On a v1 channel a v1 list from another device of the owner clears
+/// `signer_lost` in its own write and queues the lost leaf; the lost device
+/// itself is still refused. Control: keep the authority change as the only
+/// way to clear.
+#[tokio::test]
+async fn a_v1_recovery_list_clears_signer_lost_through_both_drivers() {
+    database_test!(|db| async move {
+        with_flags(RULE_ON, a_v1_recovery_list_clears_signer_lost(&db)).await;
+    });
+}
+
+/// The same with `recovery_signer_rule` off
+#[tokio::test]
+async fn a_v1_recovery_list_clears_signer_lost_with_the_signer_rule_off() {
+    database_test!(|db| async move {
+        with_flags(RULE_OFF, a_v1_recovery_list_clears_signer_lost(&db)).await;
+    });
+}
+
+/// The same with `formats_v2` on, on a channel protected before the flag
+/// was turned on, which stays v1
+#[tokio::test]
+async fn a_v1_recovery_list_clears_signer_lost_with_formats_v2_on() {
+    database_test!(|db| async move {
+        with_flags(RULE_ON, marked_channel(&db)).await;
+        with_flags(RULE_ON_FORMATS_V2, a_v1_recovery_list_clears_the_mark(&db)).await;
+    });
+}
+
+// --- Text group creation -----------------------------------------------------
+
+/// `TextGroupCreator::SignerDeviceKey` through both drivers: the signer
+/// device creates only under the key the stored list verifies under; under
+/// another key the create is `NotOwner` and writes nothing. Control: the
+/// drivers treat it as `SignerDevice`.
+#[tokio::test]
+async fn a_text_create_by_the_signer_device_needs_the_key_that_signed_the_list() {
+    database_test!(|db| async move {
+        protected_by_ka(&db).await;
+        let group = text_group(0xcc, &device(USER_A, DEVICE_A), 0);
+
+        let error = db
+            .create_text_mls_group_as(
+                &group,
+                None,
+                &TextGroupCreator::SignerDeviceKey {
+                    identity_key: KA_REKEYED.key(),
+                },
+            )
+            .await
+            .unwrap_err();
+        assert!(is_not_owner(&error), "{error:?}");
+        assert!(db
+            .fetch_seat_list_snapshot(CHANNEL)
+            .await
+            .unwrap()
+            .text_group
+            .is_none());
+
+        assert_eq!(
+            db.create_text_mls_group_as(
+                &group,
+                None,
+                &TextGroupCreator::SignerDeviceKey {
+                    identity_key: KA.key(),
+                },
+            )
+            .await
+            .unwrap(),
+            MlsGroupCreateOutcome::Created
+        );
+
+        let successor = text_group(0xdd, &device(USER_A, DEVICE_A2), 1);
+        let error = db
+            .create_text_mls_group_as(
+                &successor,
+                Some(&group.id),
+                &TextGroupCreator::SignerDeviceKey {
+                    identity_key: KA2.key(),
+                },
+            )
+            .await
+            .unwrap_err();
+        assert!(is_failed_validation(&error), "{error:?}");
+        assert_eq!(open_group(&db, CHANNEL).await.id, group.id);
+    });
+}
+
+// --- the returning signer clears its own mark --------------------------------
+
+/// Store the identity row of `device` of `user_id` under its key, in place
+/// of any row at its id: what a key publication leaves in the directory
+async fn register(db: &Database, user_id: &str, device: &KeyedDevice) {
+    db.delete_e2ee_device(user_id, device.id).await.unwrap();
+    db.insert_e2ee_identity(&E2EEIdentity {
+        id: E2EEIdentity::composite_id(user_id, device.id),
+        user_id: user_id.to_string(),
+        device_id: device.id.to_string(),
+        protocol_version: 1,
+        ed25519_key: device.key(),
+        curve25519_key: "curve25519".to_string(),
+        signature: "signature".to_string(),
+        fallback_key: E2EESignedKey {
+            key_id: "fallback0".to_string(),
+            key: "key".to_string(),
+            signature: "signature".to_string(),
+        },
+        previous_fallback_key: None,
+        created_at: at(0),
+        last_seen_at: at(0),
+        last_session_id: "session".to_string(),
+        features: 0,
+        features_signature: None,
+    })
+    .await
+    .unwrap();
+}
+
+/// Remove the identity row of `device` of `user_id`, which must exist
+async fn unregister(db: &Database, user_id: &str, device: &KeyedDevice) {
+    assert!(db.delete_e2ee_device(user_id, device.id).await.unwrap());
+}
+
+/// The clear alone, for A's `device` and its key, whatever the directory
+/// holds
+async fn clear_only(db: &Database, device: &KeyedDevice) -> Vec<String> {
+    db.clear_returned_signer_lost(USER_A, device.id, &device.key())
+        .await
+        .unwrap()
+}
+
+/// What a key publication by A's `device` does: its identity row is stored
+/// under its key, then the clear runs
+async fn clear_for(db: &Database, device: &KeyedDevice) -> Vec<String> {
+    register(db, USER_A, device).await;
+    clear_only(db, device).await
+}
+
+async fn the_returning_signer_clears_its_mark(db: &Database) {
+    let group_id = marked_channel(db).await;
+    let before = open_group(db, CHANNEL).await;
+
+    assert_eq!(clear_for(db, &KA).await, vec![CHANNEL.to_string()]);
+    let group = open_group(db, CHANNEL).await;
+    assert_eq!(group.signer_lost, None);
+    assert_eq!(
+        MlsGroup {
+            signer_lost: before.signer_lost.clone(),
+            ..group
+        },
+        before,
+        "nothing but the mark changed"
+    );
+    assert_eq!(stored_list(db).await.version, 1);
+
+    // Idempotent: with no marked group nothing is written
+    let counters = write_counters(db, &group_id).await;
+    assert!(clear_for(db, &KA).await.is_empty());
+    assert_eq!(write_counters(db, &group_id).await, counters);
+
+    // The signer writes its next list again
+    put_as(db, &KA.list(2, BOTH), &KA, &[KA, KA2]).await.unwrap();
+}
+
+/// The device that signed the channel's list signs back in: its own
+/// `signer_lost` is cleared, the group is otherwise untouched, a repeat
+/// writes nothing, and the signer's next list lands. Control: clear nothing.
+#[tokio::test]
+async fn the_returning_signer_clears_its_own_signer_lost() {
+    database_test!(|db| async move {
+        with_flags(RULE_ON, the_returning_signer_clears_its_mark(&db)).await;
+    });
+}
+
+/// The same with `recovery_signer_rule` off: the clear reads no flag
+#[tokio::test]
+async fn the_returning_signer_clears_its_own_signer_lost_with_the_signer_rule_off() {
+    database_test!(|db| async move {
+        with_flags(RULE_OFF, the_returning_signer_clears_its_mark(&db)).await;
+    });
+}
+
+/// Condition 1 failing alone: the mark names another device. Then the mark
+/// names this one and the clear happens. Control: clear any mark.
+#[tokio::test]
+async fn the_returning_signer_clears_nothing_when_the_mark_names_another_device() {
+    database_test!(|db| async move {
+        let group_id = marked_channel(&db).await;
+        edit_group(&db, &group_id, |group| {
+            group.signer_lost = Some(lost(DEVICE_A2, 0))
+        })
+        .await;
+
+        assert!(clear_for(&db, &KA).await.is_empty());
+        // The device the mark names did not sign the stored list
+        assert!(clear_for(&db, &KA2).await.is_empty());
+        assert_eq!(
+            open_group(&db, CHANNEL).await.signer_lost,
+            Some(lost(DEVICE_A2, 0))
+        );
+
+        edit_group(&db, &group_id, |group| {
+            group.signer_lost = Some(lost(DEVICE_A, 0))
+        })
+        .await;
+        assert_eq!(clear_for(&db, &KA).await, vec![CHANNEL.to_string()]);
+    });
+}
+
+/// Condition 2 failing alone: the published key is not the key the stored
+/// list verifies under (another device registered under the signer's id).
+/// Then the right key clears. Control: match the device id alone.
+#[tokio::test]
+async fn the_returning_signer_clears_nothing_under_another_key() {
+    database_test!(|db| async move {
+        marked_channel(&db).await;
+
+        assert!(clear_for(&db, &KA_REKEYED).await.is_empty());
+        assert_eq!(
+            open_group(&db, CHANNEL).await.signer_lost,
+            Some(lost(DEVICE_A, 0))
+        );
+
+        assert_eq!(clear_for(&db, &KA).await, vec![CHANNEL.to_string()]);
+    });
+}
+
+/// Condition 3 failing alone: the device holds no leaf in the marked group.
+/// Then it holds one and the clear happens. Control: drop the leaf check.
+#[tokio::test]
+async fn the_returning_signer_clears_nothing_without_a_leaf_in_the_marked_group() {
+    database_test!(|db| async move {
+        let group_id = marked_channel(&db).await;
+        set_group_members(
+            &db,
+            &group_id,
+            vec![device(USER_A, DEVICE_A2), device(USER_B, DEVICE_B)],
+        )
+        .await;
+
+        assert!(clear_for(&db, &KA).await.is_empty());
+        assert_eq!(
+            open_group(&db, CHANNEL).await.signer_lost,
+            Some(lost(DEVICE_A, 0))
+        );
+
+        set_group_members(
+            &db,
+            &group_id,
+            vec![device(USER_A, DEVICE_A), device(USER_B, DEVICE_B)],
+        )
+        .await;
+        assert_eq!(clear_for(&db, &KA).await, vec![CHANNEL.to_string()]);
+    });
+}
+
+/// Condition 4 failing alone: the mark came from releasing the signer's own
+/// seat, so the signer user holds no active seat. Then the seat is active
+/// again and the clear happens. Control: drop the seat check.
+#[tokio::test]
+async fn the_returning_signer_clears_nothing_when_its_seat_was_released() {
+    database_test!(|db| async move {
+        protected_by_ka(&db).await;
+        let group = text_group(0xcc, &device(USER_A, DEVICE_A), 0);
+        db.create_text_mls_group(&group, None).await.unwrap();
+        set_group_members(
+            &db,
+            &group.id,
+            vec![device(USER_A, DEVICE_A), device(USER_B, DEVICE_B)],
+        )
+        .await;
+        assert!(db
+            .release_channel_seat(CHANNEL, USER_A, at(0), SeatReleaseCause::AccessLost, at(1))
+            .await
+            .unwrap());
+        assert_eq!(
+            open_group(&db, CHANNEL).await.signer_lost,
+            Some(lost(DEVICE_A, 1))
+        );
+
+        assert!(clear_for(&db, &KA).await.is_empty());
+        assert_eq!(
+            open_group(&db, CHANNEL).await.signer_lost,
+            Some(lost(DEVICE_A, 1))
+        );
+
+        edit_seat(&db, CHANNEL, USER_A, |seat| {
+            seat.released_at = None;
+            seat.cooldown_until = None;
+            seat.release_cause = None;
+        })
+        .await;
+        assert_eq!(clear_for(&db, &KA).await, vec![CHANNEL.to_string()]);
+    });
+}
+
+/// Every channel the device signs is covered by one call, and no other:
+/// two channels it signed are cleared, a third whose list another device
+/// signed keeps its mark, and a user with no seat clears nothing. Control:
+/// stop after the first channel.
+#[tokio::test]
+async fn the_returning_signer_clears_every_channel_it_signs_and_no_other() {
+    database_test!(|db| async move {
+        server_ready(&db).await;
+        let channels: Vec<String> = (1..=3).map(race_channel).collect();
+        for (index, channel_id) in channels.iter().enumerate() {
+            protectable_in(&db, channel_id, SERVER, 10).await;
+            let signer = if index == 2 { KA2 } else { KA };
+            db.protect_channel(channel_id, &signer.list_in(channel_id, 1, &[USER_A]), at(0))
+                .await
+                .unwrap();
+            let mut group = text_group(0xa0 + index as u8, &device(USER_A, signer.id), 0);
+            group.channel_id = channel_id.clone();
+            db.create_text_mls_group(&group, None).await.unwrap();
+            set_group_members(
+                &db,
+                &group.id,
+                vec![device(USER_A, DEVICE_A), device(USER_A, DEVICE_A2)],
+            )
+            .await;
+            edit_group(&db, &group.id, |group| {
+                group.signer_lost = Some(lost(DEVICE_A, 0))
+            })
+            .await;
+        }
+
+        register(&db, USER_C, &KC).await;
+        assert!(db
+            .clear_returned_signer_lost(USER_C, DEVICE_C, &KC.key())
+            .await
+            .unwrap()
+            .is_empty());
+
+        assert_eq!(clear_for(&db, &KA).await, channels[..2].to_vec());
+        assert_eq!(open_group(&db, &channels[0]).await.signer_lost, None);
+        assert_eq!(open_group(&db, &channels[1]).await.signer_lost, None);
+        assert_eq!(
+            open_group(&db, &channels[2]).await.signer_lost,
+            Some(lost(DEVICE_A, 0))
+        );
+        assert!(clear_for(&db, &KA).await.is_empty());
+    });
+}
+
+/// A recovery another device started is left to finish: its replacement
+/// group does not hold the returning signer, so the mark stays there, and
+/// that device's recovery list then lands and clears it. Control: clear
+/// without the leaf.
+#[tokio::test]
+async fn the_returning_signer_leaves_a_recovery_in_progress_to_finish() {
+    database_test!(|db| async move {
+        with_flags(RULE_ON, async {
+            let first = marked_channel(&db).await;
+            let successor = text_group(0xdd, &device(USER_A, DEVICE_A2), 1);
+            db.create_text_mls_group_as(
+                &successor,
+                Some(&first),
+                &TextGroupCreator::SignerUserRecovery {
+                    lost_device_id: DEVICE_A.to_string(),
+                },
+            )
+            .await
+            .unwrap();
+
+            assert!(clear_for(&db, &KA).await.is_empty());
+            let group = open_group(&db, CHANNEL).await;
+            assert_eq!(group.id, successor.id);
+            assert_eq!(group.signer_lost, Some(lost(DEVICE_A, 0)));
+
+            let outcome = put_as(&db, &KA2.list(2, BOTH), &KA2, &[KA, KA2])
+                .await
+                .unwrap();
+            assert!(outcome.signer_lost_cleared);
+            assert_eq!(open_group(&db, CHANNEL).await.signer_lost, None);
+        })
+        .await;
+    });
+}
+
+/// A recovery another device started and left: the returning signer creates
+/// its own replacement group, the mark is carried into it, and its next
+/// publication clears it. The other device holds no place in that group, so
+/// its write is refused before and after the clear. Control: clear at the
+/// create.
+#[tokio::test]
+async fn the_returning_signer_takes_over_a_recovery_another_device_left() {
+    database_test!(|db| async move {
+        with_flags(RULE_ON, async {
+            let first = marked_channel(&db).await;
+            let abandoned = text_group(0xdd, &device(USER_A, DEVICE_A2), 1);
+            db.create_text_mls_group_as(
+                &abandoned,
+                Some(&first),
+                &TextGroupCreator::SignerUserRecovery {
+                    lost_device_id: DEVICE_A.to_string(),
+                },
+            )
+            .await
+            .unwrap();
+            assert!(clear_for(&db, &KA).await.is_empty());
+
+            let own = text_group(0xee, &device(USER_A, DEVICE_A), 2);
+            assert_eq!(
+                db.create_text_mls_group_as(
+                    &own,
+                    Some(&abandoned.id),
+                    &TextGroupCreator::SignerDeviceKey {
+                        identity_key: KA.key(),
+                    },
+                )
+                .await
+                .unwrap(),
+                MlsGroupCreateOutcome::Created
+            );
+            let group = open_group(&db, CHANNEL).await;
+            assert_eq!(group.id, own.id);
+            assert_eq!(group.signer_lost, Some(lost(DEVICE_A, 0)));
+
+            assert_refused_exactly(
+                put_as(&db, &KA2.list(2, BOTH), &KA2, &[KA, KA2]).await,
+                NO_LEAF_REFUSAL,
+                "the other device, before the clear",
+            );
+
+            assert_eq!(clear_for(&db, &KA).await, vec![CHANNEL.to_string()]);
+            assert_eq!(open_group(&db, CHANNEL).await.signer_lost, None);
+
+            assert_refused_exactly(
+                put_as(&db, &KA2.list(2, BOTH), &KA2, &[KA, KA2]).await,
+                NO_LEAF_REFUSAL,
+                "the other device, after the clear",
+            );
+            assert_eq!(stored_list(&db).await.version, 1);
+
+            put_as(&db, &KA.list(2, BOTH), &KA, &[KA, KA2])
+                .await
+                .unwrap();
+        })
+        .await;
+    });
+}
+
+// --- rule (d) is for another device id ----------------------------------------
+
+/// Rule (d) is for ANOTHER device than the stored signer's. A device
+/// registered under the signer's id with another key, while the open
+/// group's mark names that id, fails (a) and gets nothing from (d): the
+/// answer is `NotOwner`, for the list write and for the group create. The
+/// signer device under its own key passes the rule and is then refused as
+/// the lost device (`ProtectedChannelResecuring`), as before; so is the
+/// re-keyed one with the flag off. Control: drop the device id from (d).
+#[test]
+fn continuity_d_gives_nothing_to_the_signer_device_id_under_another_key() {
+    let stored = stored_row(&KA.list(1, &[USER_A]));
+    let marked = marked_group(&[DEVICE_A, DEVICE_A2], DEVICE_A);
+    let run = RuleRun {
+        text_group: Some(&marked),
+        ..put_over(&stored)
+    };
+    let rekeyed = KA_REKEYED.caller(&[KA_REKEYED, KA2]);
+
+    let continuity = signer_continuity(
+        &stored,
+        marked.signer_lost.as_ref(),
+        USER_A,
+        DEVICE_A,
+        &rekeyed,
+    );
+    assert!(continuity.signer_lost, "the mark names the stored signer");
+    assert!(!continuity.other_device);
+    assert!(!continuity.stored_signer && !continuity.recovery_closed);
+    assert!(!continuity.admits_write(SeatListWriteKind::Put));
+    assert!(!continuity.admits_write(SeatListWriteKind::Wipe));
+    assert!(!continuity.admits_text_create());
+
+    // Another device of the account is the one (d) is for
+    let other = signer_continuity(
+        &stored,
+        marked.signer_lost.as_ref(),
+        USER_A,
+        DEVICE_A2,
+        &KA2.caller(&[KA_REKEYED, KA2]),
+    );
+    assert!(other.other_device && other.signer_lost);
+    assert!(other.admits_write(SeatListWriteKind::Put));
+    assert!(other.admits_text_create());
+
+    for formats_v2 in [true, false] {
+        RuleRun { formats_v2, ..run }.refuses(
+            &KA_REKEYED.list(2, &[USER_A]),
+            &rekeyed,
+            "the signer's device id under another key, named by the mark",
+        );
+    }
+
+    let error = run
+        .plan(&KA.list(2, &[USER_A]), Some(&KA.caller(&[KA, KA2])))
+        .unwrap_err();
+    assert!(is_resecuring(&error), "the lost device itself: {error:?}");
+    let error = RuleRun { rule: false, ..run }
+        .plan(&KA_REKEYED.list(2, &[USER_A]), Some(&rekeyed))
+        .unwrap_err();
+    assert!(is_resecuring(&error), "with the flag off: {error:?}");
+}
+
+/// The same through both drivers: the exact answer is `NotOwner` and
+/// nothing is written; with `recovery_signer_rule` off the list is refused
+/// as the lost device's, as it was before the rule.
+#[tokio::test]
+async fn the_marked_signer_device_id_under_another_key_is_not_owner() {
+    database_test!(|db| async move {
+        with_flags(RULE_ON, async {
+            marked_channel(&db).await;
+            let before = open_group(&db, CHANNEL).await;
+            assert_put_is_not_owner(
+                &db,
+                &KA_REKEYED.list(2, BOTH),
+                &KA_REKEYED,
+                &[KA_REKEYED, KA2],
+                "the signer's device id under another key, named by the mark",
+            )
+            .await;
+            assert_eq!(open_group(&db, CHANNEL).await, before);
+        })
+        .await;
+        with_flags(RULE_OFF, async {
+            let error = put_as(
+                &db,
+                &KA_REKEYED.list(2, BOTH),
+                &KA_REKEYED,
+                &[KA_REKEYED, KA2],
+            )
+            .await
+            .unwrap_err();
+            assert!(is_resecuring(&error), "{error:?}");
+            assert_eq!(stored_list(&db).await.version, 1);
+        })
+        .await;
+    });
+}
+
+// --- the handover is tried before the recovery, through the drivers ------------
+
+/// Moving the ownership key still completes while the old signer is lost,
+/// here both named by the open group's mark and no longer registered: the
+/// target's first list is admitted as the handover target, which is tried
+/// BEFORE the recovery, so it sets no floor; on a v1 channel it clears the
+/// mark as any list from another device does. Control: try the recovery
+/// before the handover.
+#[tokio::test]
+async fn moving_the_ownership_key_still_completes_while_the_old_signer_is_lost() {
+    database_test!(|db| async move {
+        with_flags(RULE_ON, async {
+            protected_by_ka(&db).await;
+            let group = text_group(0xcc, &device(USER_A, DEVICE_A), 0);
+            db.create_text_mls_group(&group, None).await.unwrap();
+            set_group_members(
+                &db,
+                &group.id,
+                vec![
+                    device(USER_A, DEVICE_A),
+                    device(USER_A, DEVICE_A2),
+                    device(USER_B, DEVICE_B),
+                ],
+            )
+            .await;
+            put_as(&db, &KA.moving_to(&KA2, KA.list(2, BOTH)), &KA, &[KA, KA2])
+                .await
+                .unwrap();
+            edit_group(&db, &group.id, |group| {
+                group.signer_lost = Some(lost(DEVICE_A, 0))
+            })
+            .await;
+
+            let outcome = put_as(&db, &KA2.list(3, BOTH), &KA2, &[KA2]).await.unwrap();
+            assert_eq!(outcome.list.signer_device_id, DEVICE_A2);
+            assert_eq!(outcome.list.handovers.len(), 1);
+            assert_eq!(
+                outcome.list.handover_floor, 0,
+                "admitted as the handover target, not as a recovery"
+            );
+            assert!(outcome.signer_lost_cleared);
+            assert_eq!(stored_list(&db).await.handover_floor, 0);
+            assert_eq!(open_group(&db, CHANNEL).await.signer_lost, None);
+        })
+        .await;
+    });
+}
+
+// --- a new owner after an ownership transfer -----------------------------------
+
+/// B's device with a real identity key: the new owner's
+const KB: KeyedDevice = KeyedDevice {
+    id: DEVICE_B,
+    seed: MEMBER_SEED,
+};
+
+/// A v1 list of CHANNEL (seats A and B) signed by `user_id`'s `device`
+fn list_of_user(user_id: &str, device: &KeyedDevice, version: i64) -> SeatListSubmission {
+    let mut body = SeatListBody::parse(&body_with(version, 1_790_812_800_000, BOTH)).unwrap();
+    body.signer_user_id = user_id.to_string();
+    body.signer_device_id = device.id.to_string();
+    device.signed(body.build().unwrap())
+}
+
+/// A handed over to A2 (the statement is stored, A2 has not published),
+/// the server then changes hands by the raw owner write, and the new owner
+/// B writes the channel's next list and the one after it
+async fn a_new_owner_writes_the_next_lists(db: &Database) {
+    protected_by_ka(db).await;
+    put_as(db, &KA.moving_to(&KA2, KA.list(2, BOTH)), &KA, &[KA, KA2])
+        .await
+        .unwrap();
+    transfer_owner(db, SERVER, USER_B).await;
+
+    let outcome = put_as(db, &list_of_user(USER_B, &KB, 3), &KB, &[KB])
+        .await
+        .unwrap();
+    assert!(!outcome.unchanged);
+    assert_eq!(outcome.list.signer_user_id, USER_B);
+    assert_eq!(outcome.list.signer_device_id, DEVICE_B);
+    assert_eq!(outcome.list.handovers.len(), 1);
+    assert_eq!(
+        outcome.list.handover_floor, 1,
+        "the old owner's statement is at the floor"
+    );
+
+    let outcome = put_as(db, &list_of_user(USER_B, &KB, 4), &KB, &[KB])
+        .await
+        .unwrap();
+    assert_eq!(outcome.list.version, 4);
+    assert_eq!(outcome.list.handover_floor, 1);
+}
+
+/// The rule binds only the stored list's signer user: a new owner's first
+/// list after an ownership transfer lands as it did before the rule,
+/// through both drivers, though the new owner is no device of the stored
+/// signer, is listed nowhere and is named by no statement. From its own
+/// list on the rule binds the new owner: another of its devices is refused
+/// while its signer device is registered. Control: bind every caller.
+#[tokio::test]
+async fn a_new_owner_after_a_transfer_writes_the_next_list_as_before() {
+    database_test!(|db| async move {
+        with_flags(RULE_ON, async {
+            a_new_owner_writes_the_next_lists(&db).await;
+            assert_put_is_not_owner(
+                &db,
+                &list_of_user(USER_B, &KC, 5),
+                &KC,
+                &[KB, KC],
+                "another device of the new owner while its signer is registered",
+            )
+            .await;
+        })
+        .await;
+    });
+}
+
+/// The same with `recovery_signer_rule` off
+#[tokio::test]
+async fn a_new_owner_after_a_transfer_writes_the_next_list_with_the_signer_rule_off() {
+    database_test!(|db| async move {
+        with_flags(RULE_OFF, a_new_owner_writes_the_next_lists(&db)).await;
+    });
+}
+
+// --- the stale statement after a recovery that writes an authority -------------
+
+/// The stale note on a v2 channel that had no authority, where the recovery
+/// writes one (authority version 1, naming only the recovering device): A
+/// hands over to A2 and A2 publishes; A2 is lost and A recovers with the
+/// list that carries the new authority, which sets the floor; A2 registers
+/// again and its list is refused. A then lists C in the authority, C's list
+/// lands as a listed device, and A2 stays out. Controls: never set the
+/// floor and read the chain under an authority; admit an unlisted device
+/// while the signer is registered.
+#[tokio::test]
+async fn the_stale_handover_stays_out_after_a_recovery_that_writes_an_authority() {
+    database_test!(|db| async move {
+        with_flags(RULE_ON_FORMATS_V2, async {
+            let lines = || v2_lines(GROUP_SALT);
+            let everyone = [KA, KA2, KC];
+            setup(&db, 10).await;
+            db.protect_channel(CHANNEL, &KA.list_v2(1, lines(), None), at(0))
+                .await
+                .unwrap();
+            put_as(
+                &db,
+                &KA.moving_to(&KA2, KA.list_v2(2, lines(), None)),
+                &KA,
+                &[KA, KA2],
+            )
+            .await
+            .unwrap();
+            let outcome = put_as(&db, &KA2.list_v2(3, lines(), None), &KA2, &[KA, KA2])
+                .await
+                .unwrap();
+            assert_eq!(outcome.list.signer_device_id, DEVICE_A2);
+            assert_eq!(outcome.list.handovers.len(), 1);
+            assert_eq!(outcome.list.handover_floor, 0);
+
+            // A2 is lost: A recovers, and its list writes the first authority
+            let first = authority_of(1, &KA, &[KA], None);
+            let outcome = put_as(&db, &KA.list_v2(4, lines(), Some(&first)), &KA, &[KA])
+                .await
+                .unwrap();
+            assert_eq!(outcome.list.signer_device_id, DEVICE_A);
+            assert_eq!(outcome.list.authority, Some(first.clone()));
+            assert_eq!(outcome.list.handovers.len(), 1);
+            assert_eq!(outcome.list.handover_floor, 1);
+
+            assert_put_is_not_owner(
+                &db,
+                &KA2.list_v2(5, lines(), Some(&first)),
+                &KA2,
+                &[KA, KA2],
+                "the old target registers again",
+            )
+            .await;
+
+            // A lists C; C then writes as a listed device
+            let second = authority_of(2, &KA, &[KA, KC], Some(&first));
+            let outcome = put_as(&db, &KA.list_v2(5, lines(), Some(&second)), &KA, &everyone)
+                .await
+                .unwrap();
+            assert_eq!(outcome.list.handover_floor, 1, "the signer's own list");
+            let outcome = put_as(&db, &KC.list_v2(6, lines(), Some(&second)), &KC, &everyone)
+                .await
+                .unwrap();
+            assert_eq!(outcome.list.signer_device_id, DEVICE_C);
+            assert_eq!(outcome.list.handover_floor, 1);
+
+            assert_put_is_not_owner(
+                &db,
+                &KA2.list_v2(7, lines(), Some(&second)),
+                &KA2,
+                &everyone,
+                "the old target after the authority listed another device",
+            )
+            .await;
+        })
+        .await;
+    });
+}
+
+// --- a recovery create is decided again inside its transaction -----------------
+
+/// `TextGroupCreator::SignerUserRecoveryAs`, pure: the recovery create is
+/// decided again on the list and the superseded group handed in. It lands
+/// while that group's mark names the stored signer, or the signer is not
+/// registered; it is `NotOwner` once the mark is gone with the signer
+/// registered, when the mark names another device, when the superseded
+/// group is closed or absent, and for an unlisted device while the stored
+/// authority lists another registered one. The older checks still answer
+/// first, and plain `SignerUserRecovery` is not decided again. Control: skip
+/// the second decision.
+#[test]
+fn prepare_text_group_decides_a_recovery_create_on_the_superseded_mark() {
+    let list = stored_row(&KA.list(1, &[USER_A, USER_B]));
+    let marked = marked_group(&[DEVICE_A, DEVICE_A2], DEVICE_A);
+    let mut unmarked = marked.clone();
+    unmarked.signer_lost = None;
+    let mut closed = marked.clone();
+    closed.open = false;
+    let other_mark = marked_group(&[DEVICE_A, DEVICE_A2], DEVICE_C);
+
+    let prepare = |list: &SeatList,
+                   superseded: Option<&MlsGroup>,
+                   creator: &KeyedDevice,
+                   registered: &[KeyedDevice]| {
+        prepare_text_group(
+            &text_group(0x01, &device(USER_A, creator.id), 1),
+            list,
+            &TextGroupCreator::SignerUserRecoveryAs {
+                lost_device_id: DEVICE_A.to_string(),
+                caller: creator.caller(registered),
+            },
+            superseded,
+        )
+    };
+    let refused = |result: revolt_result::Result<MlsGroup>, case: &str| match result {
+        Err(error) => assert!(is_not_owner(&error), "{case}: {error:?}"),
+        Ok(_) => panic!("{case}: expected NotOwner"),
+    };
+
+    let prepared = prepare(&list, Some(&marked), &KA2, &[KA, KA2]).unwrap();
+    assert_eq!(prepared.created_by, device(USER_A, DEVICE_A2));
+    assert_eq!(prepared.kind, MlsGroupKind::Text);
+    prepare(&list, Some(&unmarked), &KA2, &[KA2]).unwrap();
+    prepare(&list, None, &KA2, &[KA2]).unwrap();
+
+    refused(
+        prepare(&list, Some(&unmarked), &KA2, &[KA, KA2]),
+        "the mark is gone and the signer is registered",
+    );
+    refused(
+        prepare(&list, Some(&other_mark), &KA2, &[KA, KA2]),
+        "the mark names another device",
+    );
+    refused(
+        prepare(&list, Some(&closed), &KA2, &[KA, KA2]),
+        "the superseded group is closed",
+    );
+    refused(
+        prepare(&list, None, &KA2, &[KA, KA2]),
+        "no superseded group",
+    );
+
+    let authority = authority_of(1, &KA, &[KA, KA2], None);
+    let listed = stored_row(&KA.list_v2(1, v2_lines(GROUP_SALT), Some(&authority)));
+    prepare(&listed, Some(&marked), &KA2, &[KA, KA2, KC]).unwrap();
+    refused(
+        prepare(&listed, Some(&marked), &KC, &[KA, KA2, KC]),
+        "an unlisted device while a listed one is registered",
+    );
+    prepare(&listed, Some(&marked), &KC, &[KA, KC]).unwrap();
+
+    // The older checks answer first
+    let error = prepare(&list, Some(&marked), &KA, &[KA, KA2]).unwrap_err();
+    assert!(is_failed_validation(&error), "the lost device: {error:?}");
+    let moved = stored_row(&KA2.list(2, &[USER_A, USER_B]));
+    let error = prepare(&moved, Some(&marked), &KC, &[KC]).unwrap_err();
+    assert!(is_failed_validation(&error), "another signer: {error:?}");
+
+    // Plain `SignerUserRecovery` carries no facts and is not decided again
+    prepare_text_group(
+        &text_group(0x01, &device(USER_A, DEVICE_A2), 1),
+        &list,
+        &TextGroupCreator::SignerUserRecovery {
+            lost_device_id: DEVICE_A.to_string(),
+        },
+        Some(&unmarked),
+    )
+    .unwrap();
+}
+
+/// The directory facts a recovery create carries were read while the mark
+/// stood (the signer registered, lost by its mark). The signer then signed
+/// back in and cleared the mark before the create's transaction: the
+/// create is `NotOwner` on both drivers and the open group stays open.
+/// Control: decide the create on the route's reads alone.
+#[tokio::test]
+async fn an_unlisted_device_cannot_create_the_successor_after_the_signer_came_back() {
+    database_test!(|db| async move {
+        with_flags(RULE_ON, async {
+            let first = marked_channel(&db).await;
+            register(&db, USER_A, &KA).await;
+            register(&db, USER_A, &KA2).await;
+            let creator = TextGroupCreator::SignerUserRecoveryAs {
+                lost_device_id: DEVICE_A.to_string(),
+                caller: KA2.caller(&[KA, KA2]),
+            };
+
+            assert_eq!(clear_for(&db, &KA).await, vec![CHANNEL.to_string()]);
+            let before = open_group(&db, CHANNEL).await;
+
+            let successor = text_group(0xdd, &device(USER_A, DEVICE_A2), 1);
+            let error = db
+                .create_text_mls_group_as(&successor, Some(&first), &creator)
+                .await
+                .unwrap_err();
+            assert!(is_not_owner(&error), "{error:?}");
+            let group = open_group(&db, CHANNEL).await;
+            assert_eq!(group.id, first);
+            assert_eq!(group, before, "nothing is written");
+        })
+        .await;
+    });
+}
+
+/// The same create while the mark still stands lands on both drivers and
+/// carries the mark into the successor.
+#[tokio::test]
+async fn a_recovery_create_lands_while_the_superseded_group_is_still_marked() {
+    database_test!(|db| async move {
+        with_flags(RULE_ON, async {
+            let first = marked_channel(&db).await;
+            // Both devices are registered: the signer is lost by its mark
+            register(&db, USER_A, &KA).await;
+            register(&db, USER_A, &KA2).await;
+            let successor = text_group(0xdd, &device(USER_A, DEVICE_A2), 1);
+            assert_eq!(
+                db.create_text_mls_group_as(
+                    &successor,
+                    Some(&first),
+                    &TextGroupCreator::SignerUserRecoveryAs {
+                        lost_device_id: DEVICE_A.to_string(),
+                        caller: KA2.caller(&[KA, KA2]),
+                    },
+                )
+                .await
+                .unwrap(),
+                MlsGroupCreateOutcome::Created
+            );
+            let group = open_group(&db, CHANNEL).await;
+            assert_eq!(group.id, successor.id);
+            assert_eq!(group.signer_lost, Some(lost(DEVICE_A, 0)));
+        })
+        .await;
+    });
+}
+
+/// A clear that fails writes nothing and leaves the mark for the next
+/// publication, which clears it. MONGODB only: the failure is a seat row of
+/// the user whose `channel_id` cannot be read, which Reference cannot hold,
+/// so under REFERENCE this test asserts nothing. Control: answer an
+/// unreadable row with an empty result.
+#[tokio::test]
+async fn a_failed_clear_leaves_the_mark_for_the_next_publication() {
+    database_test!(|db| async move {
+        #[cfg(feature = "mongodb")]
+        if let Database::MongoDb(mongo) = &db {
+            marked_channel(&db).await;
+            let before = open_group(&db, CHANNEL).await;
+            let seats = mongo.col::<bson::Document>("channel_seats");
+            seats
+                .insert_one(doc! { "_id": "unreadable", "user_id": USER_A, "channel_id": 5_i32 })
+                .await
+                .unwrap();
+
+            let error = db
+                .clear_returned_signer_lost(USER_A, DEVICE_A, &KA.key())
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(error.error_type, ErrorType::DatabaseError { .. }),
+                "{error:?}"
+            );
+            assert_eq!(open_group(&db, CHANNEL).await, before);
+
+            seats
+                .delete_one(doc! { "_id": "unreadable" })
+                .await
+                .unwrap();
+            assert_eq!(clear_for(&db, &KA).await, vec![CHANNEL.to_string()]);
+            assert_eq!(open_group(&db, CHANNEL).await.signer_lost, None);
+        }
+    });
+}
+
+// --- the stored row is read inside the write's transaction ---------------------
+
+/// What the Mongo seat-list write runs once an attempt has read the stored
+/// row (test-only, see `run_seat_list_read_hook`), one per channel id, so
+/// tests that set one for different channels never replace or clear each
+/// other's
+static SEAT_LIST_READ_HOOK: std::sync::Mutex<Vec<(String, TextCreateHook)>> =
+    std::sync::Mutex::new(Vec::new());
+
+/// Set (`Some`) or clear (`None`) the read hook of `channel_id`
+fn set_seat_list_read_hook(channel_id: &str, hook: Option<TextCreateHook>) {
+    let mut hooks = SEAT_LIST_READ_HOOK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    hooks.retain(|(id, _)| id != channel_id);
+    if let Some(hook) = hook {
+        hooks.push((channel_id.to_string(), hook));
+    }
+}
+
+/// Called by the Mongo seat-list write (`ops/mongodb.rs`, `#[cfg(test)]`
+/// only) inside every transaction attempt, once the attempt has read the
+/// stored row and before it decides and writes
+pub(super) async fn run_seat_list_read_hook(channel_id: &str) {
+    let hook = SEAT_LIST_READ_HOOK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .iter()
+        .find(|(id, _)| id == channel_id)
+        .map(|(_, hook)| hook.clone());
+    if let Some(hook) = hook {
+        hook().await;
+    }
+}
+
+/// The rule is decided on the row read INSIDE the write's transaction.
+/// MONGODB only (under REFERENCE the write holds every lock it needs at
+/// once, so nothing can change the row under it, and this test asserts
+/// nothing there). A2 is the handover target on the stored row. Its write's
+/// first attempt reads that row; the hook then raises the row's floor from
+/// outside the transaction, as a recovery landing in between would; the
+/// attempt, which admitted A2 on what it read, cannot write the row it
+/// read and is retried; the retry reads the changed row and answers
+/// `NotOwner`. Control: decide the rule once, before the transaction, and
+/// A2's list lands.
+#[tokio::test]
+async fn the_signer_rule_is_decided_on_the_row_the_write_reads() {
+    database_test!(|db| async move {
+        let Database::MongoDb(mongo) = &db else {
+            return;
+        };
+        with_flags(RULE_ON, async {
+            let everyone = [KA, KA2, KC];
+            let channel_id = race_channel(9_901);
+            server_ready(&db).await;
+            protectable_in(&db, &channel_id, SERVER, 10).await;
+            db.protect_channel(&channel_id, &KA.list_in(&channel_id, 1, BOTH), at(0))
+                .await
+                .unwrap();
+            let mut moving = KA.list_in(&channel_id, 2, BOTH);
+            moving.handover = Some(KA.handover_in(&channel_id, &KA2));
+            db.put_seat_list_as(
+                &channel_id,
+                &moving,
+                true,
+                at(1),
+                Some(SEAT_PUT_REASON),
+                Some(&KA.caller(&everyone)),
+            )
+            .await
+            .unwrap();
+
+            let seen = db.fetch_seat_list(&channel_id).await.unwrap().unwrap();
+            let facts = KA2.caller(&everyone);
+            assert!(
+                signer_continuity(&seen, None, USER_A, DEVICE_A2, &facts).handover_target,
+                "on the stored row, A2 is the handover target"
+            );
+
+            let fired = std::sync::Arc::new(AtomicI64::new(0));
+            let hook: TextCreateHook = {
+                let (mongo, channel_id, fired) = (mongo.clone(), channel_id.clone(), fired.clone());
+                std::sync::Arc::new(move || {
+                    let (mongo, channel_id, fired) =
+                        (mongo.clone(), channel_id.clone(), fired.clone());
+                    Box::pin(async move {
+                        if fired.fetch_add(1, SeqCst) == 0 {
+                            let result = mongo
+                                .col::<bson::Document>("channel_seat_lists")
+                                .update_one(
+                                    doc! { "_id": &channel_id },
+                                    doc! { "$set": { "handover_floor": 1_i64 } },
+                                )
+                                .await
+                                .unwrap();
+                            assert_eq!(result.modified_count, 1);
+                        }
+                    })
+                })
+            };
+            set_seat_list_read_hook(&channel_id, Some(hook));
+            let result = db
+                .put_seat_list_as(
+                    &channel_id,
+                    &KA2.list_in(&channel_id, 3, BOTH),
+                    true,
+                    at(1),
+                    Some(SEAT_PUT_REASON),
+                    Some(&facts),
+                )
+                .await;
+            set_seat_list_read_hook(&channel_id, None);
+
+            let fired = fired.load(SeqCst);
+            assert!(
+                fired >= 2,
+                "the attempt that read the row before the change was not retried \
+                 ({fired} attempts): the test proves nothing"
+            );
+            match result {
+                Err(error) => assert!(is_not_owner(&error), "{error:?}"),
+                Ok(outcome) => panic!(
+                    "the write landed on a row read before the change ({fired} attempts): \
+                     {outcome:?}"
+                ),
+            }
+            let stored = db.fetch_seat_list(&channel_id).await.unwrap().unwrap();
+            assert_eq!(stored.version, 2);
+            assert_eq!(stored.signer_device_id, DEVICE_A);
+            assert_eq!(stored.handover_floor, 1);
+        })
+        .await;
+    });
+}
+
+// --- the clear and the recovery create read the directory themselves -----------
+
+/// The clear is for a device that is registered under the key it published,
+/// read in the clear's own transaction: with no identity row, with a row at
+/// the device id under another key, and after the row was removed again
+/// (a session that ended while its publication was still running), nothing
+/// is cleared. With the row in place the mark clears; a removal after that
+/// marks the signer lost again. Control: clear without the registration
+/// check.
+#[tokio::test]
+async fn the_returning_signer_clears_nothing_unless_it_is_still_registered() {
+    database_test!(|db| async move {
+        marked_channel(&db).await;
+        let marked = Some(lost(DEVICE_A, 0));
+
+        assert!(clear_only(&db, &KA).await.is_empty(), "never registered");
+        assert_eq!(open_group(&db, CHANNEL).await.signer_lost, marked);
+
+        register(&db, USER_A, &KA_REKEYED).await;
+        assert!(
+            clear_only(&db, &KA).await.is_empty(),
+            "registered under another key"
+        );
+        assert_eq!(open_group(&db, CHANNEL).await.signer_lost, marked);
+
+        register(&db, USER_A, &KA).await;
+        unregister(&db, USER_A, &KA).await;
+        assert!(clear_only(&db, &KA).await.is_empty(), "removed again");
+        assert_eq!(open_group(&db, CHANNEL).await.signer_lost, marked);
+
+        register(&db, USER_A, &KA).await;
+        assert_eq!(clear_only(&db, &KA).await, vec![CHANNEL.to_string()]);
+        assert_eq!(open_group(&db, CHANNEL).await.signer_lost, None);
+
+        // A removal that lands after the clear: its marking step follows
+        // the delete and sets the mark again
+        unregister(&db, USER_A, &KA).await;
+        assert_eq!(
+            db.add_pending_device_removal(USER_A, DEVICE_A, at(2))
+                .await
+                .unwrap(),
+            vec![CHANNEL.to_string()]
+        );
+        assert_eq!(
+            open_group(&db, CHANNEL).await.signer_lost,
+            Some(lost(DEVICE_A, 2))
+        );
+    });
+}
+
+/// What the Mongo sign-in clear runs once an attempt has claimed its
+/// groups (its snapshot is fixed) and before it checks the device's
+/// registration (test-only, see `run_returned_signer_hook`), one per
+/// channel id
+static RETURNED_SIGNER_HOOK: std::sync::Mutex<Vec<(String, TextCreateHook)>> =
+    std::sync::Mutex::new(Vec::new());
+
+/// Set (`Some`) or clear (`None`) the clear hook of `channel_id`
+fn set_returned_signer_hook(channel_id: &str, hook: Option<TextCreateHook>) {
+    let mut hooks = RETURNED_SIGNER_HOOK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    hooks.retain(|(id, _)| id != channel_id);
+    if let Some(hook) = hook {
+        hooks.push((channel_id.to_string(), hook));
+    }
+}
+
+/// Called by the Mongo sign-in clear (`ops/mongodb.rs`, `#[cfg(test)]`
+/// only) inside every transaction attempt, for the channels the attempt
+/// was handed
+pub(super) async fn run_returned_signer_hook(channel_ids: &[String]) {
+    let hooks: Vec<TextCreateHook> = RETURNED_SIGNER_HOOK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .iter()
+        .filter(|(id, _)| channel_ids.contains(id))
+        .map(|(_, hook)| hook.clone())
+        .collect();
+    for hook in hooks {
+        hook().await;
+    }
+}
+
+/// A removal that races the clear. MONGODB only (under REFERENCE the clear
+/// holds the identity lock from its check to its write, so nothing can
+/// remove the row in between, and this test asserts nothing there). The
+/// clear's first attempt fixes its snapshot with the device registered; the
+/// hook then deletes the identity row from outside the transaction, as a
+/// session ending in between would. The attempt cannot write the row it
+/// saw and is retried; the retry finds no row and clears nothing, so the
+/// mark the removal relies on is still there. Control: check the
+/// registration with a read instead of a write, and the first attempt
+/// clears the mark of a device that is gone.
+#[tokio::test]
+async fn a_removal_racing_the_clear_never_ends_with_the_mark_cleared() {
+    database_test!(|db| async move {
+        let Database::MongoDb(mongo) = &db else {
+            return;
+        };
+        let channel_id = race_channel(9_902);
+        server_ready(&db).await;
+        protectable_in(&db, &channel_id, SERVER, 10).await;
+        db.protect_channel(&channel_id, &KA.list_in(&channel_id, 1, BOTH), at(0))
+            .await
+            .unwrap();
+        let mut group = text_group(0xce, &device(USER_A, DEVICE_A), 0);
+        group.channel_id = channel_id.clone();
+        db.create_text_mls_group(&group, None).await.unwrap();
+        set_group_members(
+            &db,
+            &group.id,
+            vec![device(USER_A, DEVICE_A), device(USER_B, DEVICE_B)],
+        )
+        .await;
+        edit_group(&db, &group.id, |group| {
+            group.signer_lost = Some(lost(DEVICE_A, 0))
+        })
+        .await;
+        register(&db, USER_A, &KA).await;
+
+        let fired = std::sync::Arc::new(AtomicI64::new(0));
+        let hook: TextCreateHook = {
+            let (mongo, fired) = (mongo.clone(), fired.clone());
+            std::sync::Arc::new(move || {
+                let (mongo, fired) = (mongo.clone(), fired.clone());
+                Box::pin(async move {
+                    if fired.fetch_add(1, SeqCst) == 0 {
+                        let result = mongo
+                            .col::<bson::Document>("e2ee_identity")
+                            .delete_one(doc! {
+                                "_id": E2EEIdentity::composite_id(USER_A, DEVICE_A)
+                            })
+                            .await
+                            .unwrap();
+                        assert_eq!(result.deleted_count, 1);
+                    }
+                })
+            })
+        };
+        set_returned_signer_hook(&channel_id, Some(hook));
+        let result = db
+            .clear_returned_signer_lost(USER_A, DEVICE_A, &KA.key())
+            .await;
+        set_returned_signer_hook(&channel_id, None);
+
+        let fired = fired.load(SeqCst);
+        assert_eq!(
+            open_group(&db, &channel_id).await.signer_lost,
+            Some(lost(DEVICE_A, 0)),
+            "the mark of a removed device was cleared ({fired} attempts)"
+        );
+        assert_eq!(result.unwrap(), Vec::<String>::new());
+        assert!(
+            fired >= 2,
+            "the attempt that saw the row before the removal was not retried \
+             ({fired} attempts): the test proves nothing"
+        );
+    });
+}
+
+/// A recovery create is decided on the creating user's devices as the
+/// create itself reads them, on both drivers, never on the list the route
+/// carried. The signer is lost by absence alone (no mark). The route read
+/// the directory while it was gone and it registered again before the
+/// create: `NotOwner`, nothing written. The other way round (the route
+/// still saw the signer, which is gone at the create) the create lands.
+/// Control: decide the create on the route's device list.
+#[tokio::test]
+async fn a_recovery_create_is_decided_on_the_devices_registered_at_the_create() {
+    database_test!(|db| async move {
+        with_flags(RULE_ON, async {
+            let first = marked_channel(&db).await;
+            edit_group(&db, &first, |group| group.signer_lost = None).await;
+            register(&db, USER_A, &KA2).await;
+            let successor = text_group(0xdd, &device(USER_A, DEVICE_A2), 1);
+            let recovery = |registered: &[KeyedDevice]| TextGroupCreator::SignerUserRecoveryAs {
+                lost_device_id: DEVICE_A.to_string(),
+                caller: KA2.caller(registered),
+            };
+
+            register(&db, USER_A, &KA).await;
+            let before = open_group(&db, CHANNEL).await;
+            let error = match db
+                .create_text_mls_group_as(&successor, Some(&first), &recovery(&[KA2]))
+                .await
+            {
+                Err(error) => error,
+                Ok(outcome) => panic!(
+                    "the create was decided on the device list the route carried: {outcome:?}"
+                ),
+            };
+            assert!(is_not_owner(&error), "{error:?}");
+            assert_eq!(open_group(&db, CHANNEL).await, before, "nothing is written");
+
+            unregister(&db, USER_A, &KA).await;
+            assert_eq!(
+                db.create_text_mls_group_as(&successor, Some(&first), &recovery(&[KA, KA2]))
+                    .await
+                    .unwrap(),
+                MlsGroupCreateOutcome::Created
+            );
+            assert_eq!(open_group(&db, CHANNEL).await.id, successor.id);
+        })
+        .await;
+    });
+}
+
+// --- no shipping code skips the rule -------------------------------------------
+
+/// The two seat-list writes that hand the driver no directory facts
+/// (`put_seat_list_unchecked`, `request_history_wipe_unchecked`) skip the
+/// signer continuity rule, so nothing that ships may use them. Across the
+/// workspace their names appear only in test code (a file that is a test
+/// module from its first line, or an inline `#[cfg(test)]` module) and at
+/// their definitions, which are compiled into no production build. The
+/// forms that take the facts are called, outside test code, by the two
+/// routes and by those definitions alone: a new caller is added to this
+/// list on purpose, and must hand over what it read from the directory.
+#[test]
+fn no_shipping_code_writes_a_seat_list_without_the_directory_facts() {
+    use std::collections::BTreeMap;
+    use std::path::{Path, PathBuf};
+
+    fn rust_sources(dir: &Path, out: &mut Vec<PathBuf>) {
+        for entry in std::fs::read_dir(dir).expect("readable directory") {
+            let path = entry.expect("directory entry").path();
+            let name = path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .unwrap_or_default()
+                .to_string();
+            if path.is_dir() {
+                if name != "target" && !name.starts_with('.') {
+                    rust_sources(&path, out);
+                }
+            } else if name.ends_with(".rs") {
+                out.push(path);
+            }
+        }
+    }
+
+    /// Whether byte `at` of `text` lies in an inline test module: one opens
+    /// before it under `#[cfg(test)]`, and no line that is `}` alone (the
+    /// end of a top-level item) comes in between
+    fn in_test_module(text: &str, at: usize) -> bool {
+        let before = &text[..at];
+        [
+            "#[cfg(test)]\nmod ",
+            "#[cfg(test)]\npub mod ",
+            "#[cfg(test)]\npub(crate) mod ",
+            "#[cfg(test)]\npub(super) mod ",
+        ]
+        .iter()
+        .filter_map(|open| before.rfind(open))
+        .max()
+        .is_some_and(|open| !before[open..].contains("\n}\n"))
+    }
+
+    /// How often `needle` occurs in `text` outside an inline test module
+    fn shipping_count(text: &str, needle: &str) -> usize {
+        text.match_indices(needle)
+            .filter(|(at, _)| !in_test_module(text, *at))
+            .count()
+    }
+
+    const UNCHECKED: [&str; 2] = ["put_seat_list_unchecked", "request_history_wipe_unchecked"];
+    const CHECKED: [&str; 2] = [".put_seat_list_as(", ".request_history_wipe_as("];
+    const OPS: &str = "core/database/src/models/protected_channels/ops.rs";
+    // Test code from the first line: the file, the file that declares it as
+    // a module, and that declaration
+    const TEST_FILES: [(&str, &str, &str); 3] = [
+        (
+            "core/database/src/models/protected_channels/tests.rs",
+            "core/database/src/models/protected_channels/mod.rs",
+            "#[cfg(test)]\nmod tests;",
+        ),
+        (
+            "core/database/src/models/mls/tests.rs",
+            "core/database/src/models/mls/mod.rs",
+            "#[cfg(test)]\nmod tests;",
+        ),
+        (
+            "delta/src/util/test.rs",
+            "delta/src/util/mod.rs",
+            "#[cfg(test)]\npub mod test;",
+        ),
+    ];
+
+    let crates_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let mut files = Vec::new();
+    rust_sources(&crates_dir, &mut files);
+    assert!(
+        files.len() > 300,
+        "suspiciously small workspace scan ({} files)",
+        files.len()
+    );
+    let mut texts: BTreeMap<String, String> = BTreeMap::new();
+    for path in &files {
+        let rel = path
+            .strip_prefix(&crates_dir)
+            .expect("scanned under crates/")
+            .to_string_lossy()
+            .replace('\\', "/");
+        let text = std::fs::read_to_string(path)
+            .expect("readable source")
+            .replace("\r\n", "\n");
+        texts.insert(rel, text);
+    }
+
+    for (file, module, declaration) in TEST_FILES {
+        assert!(texts.contains_key(file), "the scan did not reach {file}");
+        let module_text = texts
+            .get(module)
+            .unwrap_or_else(|| panic!("the scan did not reach {module}"));
+        assert!(
+            module_text.contains(declaration),
+            "{module} no longer declares {file} as test code"
+        );
+    }
+
+    // The definitions: spelled once each, behind the test-only gate
+    let ops = texts
+        .get(OPS)
+        .unwrap_or_else(|| panic!("the scan did not reach {OPS}"));
+    for name in UNCHECKED {
+        assert_eq!(
+            ops.matches(name).count(),
+            1,
+            "{name} is spelled once in {OPS}: at its definition"
+        );
+        let gated = format!("#[cfg(any(test, feature = \"test-teardown\"))]\n    async fn {name}(");
+        assert!(
+            ops.contains(&gated),
+            "{name} must stay out of every production build"
+        );
+    }
+
+    let mut unchecked_in_shipping = Vec::new();
+    let mut checked_callers: BTreeMap<String, Vec<usize>> = BTreeMap::new();
+    for (rel, text) in &texts {
+        if TEST_FILES.iter().any(|(file, _, _)| *file == rel.as_str()) {
+            continue;
+        }
+        if rel != OPS && UNCHECKED.iter().any(|name| shipping_count(text, name) > 0) {
+            unchecked_in_shipping.push(rel.clone());
+        }
+        let counts: Vec<usize> = CHECKED
+            .iter()
+            .map(|call| shipping_count(text, call))
+            .collect();
+        if counts.iter().any(|count| *count > 0) {
+            checked_callers.insert(rel.clone(), counts);
+        }
+    }
+
+    assert!(
+        unchecked_in_shipping.is_empty(),
+        "shipping code names a seat-list write that skips the signer rule: \
+         {unchecked_in_shipping:?}"
+    );
+    let expected: BTreeMap<String, Vec<usize>> = [
+        (OPS, vec![1, 1]),
+        ("delta/src/routes/channels/seats_put.rs", vec![1, 0]),
+        ("delta/src/routes/channels/history_wipe.rs", vec![0, 1]),
+    ]
+    .into_iter()
+    .map(|(file, counts)| (file.to_string(), counts))
+    .collect();
+    assert_eq!(
+        checked_callers, expected,
+        "the callers of the seat-list writes outside test code (put, wipe)"
+    );
+}
+
+/// The two test-only writes above are compiled in by the `test-teardown`
+/// feature (and by `cfg(test)`), so that feature must reach no production
+/// build. Across the workspace manifests it is named in exactly two kinds
+/// of place: its definition, and `[dev-dependencies]` tables, which no
+/// non-test build resolves. Named anywhere else (a `[dependencies]` table,
+/// a default feature list, another feature that turns it on) it would put
+/// those writes into a shipped binary, and this fails.
+#[test]
+fn no_production_build_turns_on_the_test_only_seat_list_writes() {
+    use std::path::{Path, PathBuf};
+
+    const FEATURE: &str = "test-teardown";
+    const DEFINED_IN: &str = "crates/core/database/Cargo.toml";
+
+    fn manifests(dir: &Path, out: &mut Vec<PathBuf>) {
+        for entry in std::fs::read_dir(dir).expect("readable directory") {
+            let path = entry.expect("directory entry").path();
+            let name = path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .unwrap_or_default()
+                .to_string();
+            if path.is_dir() {
+                if name != "target" && !name.starts_with('.') {
+                    manifests(&path, out);
+                }
+            } else if name == "Cargo.toml" {
+                out.push(path);
+            }
+        }
+    }
+
+    /// Whether `table` (a TOML table header) holds dev-dependencies only
+    fn is_dev_table(table: &str) -> bool {
+        table == "[dev-dependencies]"
+            || table.starts_with("[dev-dependencies.")
+            || (table.starts_with("[target.")
+                && (table.ends_with(".dev-dependencies]") || table.contains(".dev-dependencies.")))
+    }
+
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..");
+    let mut files = vec![root.join("Cargo.toml")];
+    manifests(&root.join("crates"), &mut files);
+    assert!(
+        files.len() > 10,
+        "suspiciously small manifest scan ({} files)",
+        files.len()
+    );
+
+    let mut definitions = 0;
+    let mut dev_uses = 0;
+    let mut elsewhere = Vec::new();
+    for path in &files {
+        let rel = path
+            .strip_prefix(&root)
+            .expect("scanned under the workspace root")
+            .to_string_lossy()
+            .replace('\\', "/");
+        let text = std::fs::read_to_string(path).expect("readable manifest");
+        let mut table = String::new();
+        for (index, line) in text.lines().enumerate() {
+            let line = line.trim();
+            if line.starts_with('#') {
+                continue;
+            }
+            // A table header, with or without a comment after it
+            let header = line.split('#').next().unwrap_or_default().trim();
+            if header.starts_with('[') && header.ends_with(']') {
+                table = header.to_string();
+            }
+            if !line.contains(FEATURE) {
+                continue;
+            }
+            if is_dev_table(&table) {
+                dev_uses += 1;
+            } else if rel == DEFINED_IN
+                && table == "[features]"
+                && line.starts_with("test-teardown = [")
+            {
+                definitions += 1;
+            } else {
+                elsewhere.push(format!("{rel}:{} {table} {line}", index + 1));
+            }
+        }
+    }
+
+    assert_eq!(
+        elsewhere,
+        Vec::<String>::new(),
+        "{FEATURE} is named outside its definition and the dev-dependencies"
+    );
+    assert_eq!(definitions, 1, "{FEATURE} is defined once, in {DEFINED_IN}");
+    assert!(
+        dev_uses >= 1,
+        "no dev-dependency turns {FEATURE} on: the scan reads the wrong files"
+    );
 }

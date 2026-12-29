@@ -2553,7 +2553,7 @@ mod tests {
     /// it on both drivers; test fixtures seed a history through it. No
     /// production path writes `protected_history` with `update_channel`:
     /// protect (`protect_channel_with_wipe`) and the wipe route
-    /// (`request_history_wipe`) write it inside the seat-list write's driver
+    /// (`request_history_wipe_as`) write it inside the seat-list write's driver
     /// transaction, and the job moves `wipe` to `Done` with
     /// `complete_history_wipe`. Runs on whichever driver `TEST_DB` names.
     ///

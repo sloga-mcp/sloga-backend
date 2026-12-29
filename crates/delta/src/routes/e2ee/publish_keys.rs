@@ -2,6 +2,7 @@ use iso8601_timestamp::Timestamp;
 use revolt_database::{
     e2ee_claim_lock, events::client::EventV1, is_valid_device_id, Database, E2EEIdentity,
     E2EEOneTimeKey, Session, User, ValidatedTicket, E2EE_PROTOCOL_VERSION,
+    PROTECTED_SCOPE_TEXT_GROUP,
 };
 use revolt_models::v0;
 use revolt_result::{create_error, Result};
@@ -21,6 +22,49 @@ fn check_signed_key(key: &v0::E2EESignedKey) -> Result<()> {
     }
 
     Ok(())
+}
+
+/// A device that signs back in clears its own `signer_lost`: for every
+/// protected channel whose stored seat list this device signed (the list's
+/// signature verifies under the key it just published) and whose open Text
+/// group still holds its leaf and carries a mark naming it, while the user
+/// holds an active seat there, the mark is cleared and the channel is told
+/// its Text group changed (`clear_returned_signer_lost` states the
+/// conditions; the driver decides them).
+///
+/// Run by every publication, first or not, once the identity row is stored
+/// and before the one-time keys are: the clear requires that row, so a
+/// device removed again in between clears nothing. A failure here never
+/// fails the publish and is repaired by the next publication.
+///
+/// Cost: a user with no seat pays one indexed read, and one with no group
+/// marked for this device one more. Only a marked group costs a
+/// transaction, normally one attempt; under lasting write conflicts on
+/// that group it is retried for at most the driver's retry budget (10 s,
+/// the bound every seat-list write has) before the publish goes on.
+async fn clear_returned_signer_lost(db: &Database, identity: &E2EEIdentity) {
+    match db
+        .clear_returned_signer_lost(
+            &identity.user_id,
+            &identity.device_id,
+            &identity.ed25519_key,
+        )
+        .await
+    {
+        Ok(cleared) => {
+            for channel_id in cleared {
+                EventV1::ProtectedChannelChanged {
+                    id: channel_id.clone(),
+                    scope: vec![PROTECTED_SCOPE_TEXT_GROUP.to_string()],
+                }
+                .p(channel_id)
+                .await;
+            }
+        }
+        Err(error) => {
+            revolt_config::capture_error(&error);
+        }
+    }
 }
 
 /// # Publish E2EE Keys
@@ -309,6 +353,11 @@ pub async fn publish_keys(
         .await;
     }
 
+    // Both branches end here with the identity row stored: a first
+    // publication and a republication alike clear this device's own
+    // `signer_lost` where it is the same device that signed the list
+    clear_returned_signer_lost(db, &identity).await;
+
     let current = db
         .count_e2ee_one_time_keys(&user.id, &identity.device_id)
         .await?;
@@ -336,4 +385,286 @@ pub async fn publish_keys(
         .await?;
 
     Ok(Json(v0::ResponsePublishE2EEKeys { one_time_key_count }))
+}
+
+#[cfg(test)]
+mod tests {
+    //! The returning signer's clear at key publication. Run under nextest
+    //! (one process per test).
+
+    use revolt_database::{
+        events::client::EventV1, Account, Database, MlsGroup, MlsSignerLost, MlsSignerLostCause,
+        Session, User, PROTECTED_SCOPE_TEXT_GROUP,
+    };
+    use rocket::http::{ContentType, Header, Status};
+
+    use crate::routes::e2ee::tests::{mfa_ticket, TestDevice};
+    use crate::util::test::{
+        without_comments, without_whitespace, ProtectedChannel, TestE2EEDevice, TestHarness,
+    };
+
+    /// A protected channel whose list the owner's device signed, with its
+    /// first Text group (the owner's device holds the only leaf)
+    struct World {
+        harness: TestHarness,
+        account: Account,
+        session: Session,
+        owner: User,
+        protected: ProtectedChannel,
+        group_id: String,
+    }
+
+    async fn world() -> World {
+        let harness = TestHarness::new().await;
+        let (account, session, owner) = harness.new_user().await;
+        let protected = harness.new_protected_channel(&owner, &session, &[]).await;
+        let group = harness
+            .new_text_group(&protected.channel, &protected.owner_device, 0, None)
+            .await;
+        World {
+            harness,
+            account,
+            session,
+            owner,
+            protected,
+            group_id: group.id,
+        }
+    }
+
+    async fn edit_group(db: &Database, group_id: &str, edit: impl FnOnce(&mut MlsGroup)) {
+        match db {
+            Database::Reference(reference) => {
+                edit(
+                    reference
+                        .mls_groups
+                        .lock()
+                        .await
+                        .get_mut(group_id)
+                        .expect("the group"),
+                );
+            }
+            Database::MongoDb(mongo) => {
+                use revolt_database::mongodb::bson::doc;
+
+                let collection = mongo.col::<MlsGroup>("mls_groups");
+                let mut group = collection
+                    .find_one(doc! { "_id": group_id })
+                    .await
+                    .expect("the group read")
+                    .expect("the group");
+                edit(&mut group);
+                let result = collection
+                    .replace_one(doc! { "_id": group_id }, &group)
+                    .await
+                    .expect("the group write");
+                assert_eq!(result.matched_count, 1, "the group");
+            }
+        }
+    }
+
+    impl World {
+        fn mark(&self) -> MlsSignerLost {
+            MlsSignerLost {
+                user_id: self.owner.id.clone(),
+                device_id: self.protected.owner_device.device_id.clone(),
+                cause: MlsSignerLostCause::DeviceRevoked,
+                at: iso8601_timestamp::Timestamp::UNIX_EPOCH,
+            }
+        }
+
+        /// Mark the open group as having lost the owner's signer device
+        async fn set_mark(&self) {
+            let mark = self.mark();
+            edit_group(&self.harness.db, &self.group_id, |group| {
+                group.signer_lost = Some(mark)
+            })
+            .await;
+        }
+
+        async fn stored_mark(&self) -> Option<MlsSignerLost> {
+            self.harness
+                .db
+                .fetch_mls_group(&self.group_id)
+                .await
+                .expect("the group")
+                .signer_lost
+        }
+
+        /// The signer device as the publish route sees it: its device id,
+        /// its signing key and its stored Curve25519 key
+        fn signer(&self) -> TestDevice {
+            Self::publisher(&self.protected.owner_device, &self.protected.owner_device)
+        }
+
+        /// A publisher with `keys`' identity keys under `id`'s device id
+        fn publisher(id: &TestE2EEDevice, keys: &TestE2EEDevice) -> TestDevice {
+            TestDevice {
+                signing_key: keys.signing_key.clone(),
+                device_id: id.device_id.clone(),
+                curve25519_key: keys.identity.curve25519_key.clone(),
+            }
+        }
+
+        /// `PUT /e2ee/keys` from the owner's session, with a ticket when
+        /// `first`
+        async fn publish(&self, device: &TestDevice, first: bool) -> Status {
+            let mut request = self
+                .harness
+                .client
+                .put("/e2ee/keys")
+                .header(ContentType::JSON)
+                .header(Header::new("x-session-token", self.session.token.clone()))
+                .body(serde_json::to_string(&device.bundle(1)).expect("JSON"));
+            if first {
+                let ticket = mfa_ticket(&self.harness, &self.account.id).await;
+                request = request.header(Header::new("X-MFA-Ticket", ticket));
+            }
+            request.dispatch().await.status()
+        }
+
+        async fn wait_for_text_group_change(&mut self) {
+            let channel_id = self.protected.channel.id().to_string();
+            self.harness
+                .wait_for_event(&channel_id, |event| {
+                    matches!(event, EventV1::ProtectedChannelChanged { id, scope }
+                        if id == &channel_id
+                            && *scope == vec![PROTECTED_SCOPE_TEXT_GROUP.to_string()])
+                })
+                .await;
+        }
+    }
+
+    /// A republication by the device that signed the list clears its own
+    /// mark and tells the channel its Text group changed. Control: drop the
+    /// step from the republication branch.
+    #[test]
+    fn a_republication_by_the_signer_device_clears_its_mark() {
+        crate::util::test::rt().block_on(Box::pin(async {
+            let mut world = world().await;
+            world.set_mark().await;
+
+            assert_eq!(world.publish(&world.signer(), false).await, Status::Ok);
+            assert_eq!(world.stored_mark().await, None);
+            world.wait_for_text_group_change().await;
+
+            // Again, with nothing to clear
+            assert_eq!(world.publish(&world.signer(), false).await, Status::Ok);
+            assert_eq!(world.stored_mark().await, None);
+        }))
+    }
+
+    /// The signer's session ended (its identity row is gone) and it signs in
+    /// again: its FIRST publication under the same key clears the mark and
+    /// tells the channel. Control: drop the step from the first-publication
+    /// branch.
+    #[test]
+    fn a_first_publication_by_the_returning_signer_clears_its_mark() {
+        crate::util::test::rt().block_on(Box::pin(async {
+            let mut world = world().await;
+            assert!(world
+                .harness
+                .db
+                .delete_e2ee_device(&world.owner.id, &world.protected.owner_device.device_id)
+                .await
+                .expect("the identity delete"));
+            world.set_mark().await;
+
+            assert_eq!(world.publish(&world.signer(), true).await, Status::Ok);
+            assert_eq!(world.stored_mark().await, None);
+            world.wait_for_text_group_change().await;
+        }))
+    }
+
+    /// Another device registering under the signer's device id with another
+    /// key is not the signer coming back: the mark stays. Control: match
+    /// the device id alone.
+    #[test]
+    fn a_first_publication_under_another_key_leaves_the_mark() {
+        crate::util::test::rt().block_on(Box::pin(async {
+            let world = world().await;
+            let signer = &world.protected.owner_device;
+            assert!(world
+                .harness
+                .db
+                .delete_e2ee_device(&world.owner.id, &signer.device_id)
+                .await
+                .expect("the identity delete"));
+            world.set_mark().await;
+
+            let other = TestE2EEDevice::new(&world.owner.id, &signer.device_id, 0x41, "");
+            assert_eq!(
+                world
+                    .publish(&World::publisher(signer, &other), true)
+                    .await,
+                Status::Ok
+            );
+            assert_eq!(world.stored_mark().await, Some(world.mark()));
+        }))
+    }
+
+    /// Both publication branches reach the step, after the identity row is
+    /// stored and after the removed-device refusal: one call, behind the
+    /// `if existing / else`, so a removed device id never gets there.
+    #[test]
+    fn the_clear_runs_once_for_both_branches_after_the_identity_is_stored() {
+        let source = include_str!("publish_keys.rs");
+        let route = &source[..source.find("#[cfg(test)]").expect("the test module")];
+        let code = without_whitespace(&without_comments(route));
+        let at = |needle: &str| {
+            assert_eq!(code.matches(needle).count(), 1, "{}", needle);
+            code.find(needle).expect("present")
+        };
+
+        // Spelled in two halves: other pins scan this whole file and count
+        // these statements, so the test module must not spell them itself
+        let replace = at(concat!("db.replace_e2ee_", "identity(&identity).await?;"));
+        let removed = at(concat!("returnErr(create_error!(", "E2EEDeviceRemoved));"));
+        let insert = at(concat!("db.insert_e2ee_", "identity(&identity).await?;"));
+        let clear = at(concat!("clear_returned_signer_", "lost(db,&identity).await;"));
+        let keys = at(concat!("db.insert_e2ee_one_time_", "keys(&one_time_keys).await?;"));
+        assert!(replace < removed && removed < insert && insert < clear && clear < keys);
+    }
+
+    /// A clear that fails does not fail the publish, whose keys are stored,
+    /// and the next publication repairs it. MONGODB only: the failure is a
+    /// seat row of the owner whose `channel_id` cannot be read, which the
+    /// reference driver cannot hold, so under REFERENCE this test asserts
+    /// nothing. Control: return the clear's error from the route.
+    #[test]
+    fn a_failed_clear_does_not_fail_the_publish_and_the_next_one_repairs_it() {
+        crate::util::test::rt().block_on(Box::pin(async {
+            use revolt_database::mongodb::bson::{doc, Document};
+
+            let mut world = world().await;
+            let mongo = match &world.harness.db {
+                Database::MongoDb(mongo) => mongo.clone(),
+                Database::Reference(_) => return,
+            };
+            let seats = mongo.col::<Document>("channel_seats");
+            world.set_mark().await;
+            seats
+                .insert_one(doc! {
+                    "_id": "unreadable",
+                    "user_id": &world.owner.id,
+                    "channel_id": 5_i32
+                })
+                .await
+                .expect("the unreadable seat row");
+
+            assert_eq!(world.publish(&world.signer(), false).await, Status::Ok);
+            assert_eq!(
+                world.stored_mark().await,
+                Some(world.mark()),
+                "the failed clear left the mark"
+            );
+
+            seats
+                .delete_one(doc! { "_id": "unreadable" })
+                .await
+                .expect("the row removed");
+            assert_eq!(world.publish(&world.signer(), false).await, Status::Ok);
+            assert_eq!(world.stored_mark().await, None);
+            world.wait_for_text_group_change().await;
+        }))
+    }
 }

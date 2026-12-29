@@ -909,6 +909,16 @@ certs_per_week = 45                 # most first certificates requested in seven
 # wiped list at protect, and the wipe route; flip it once every protected
 # device runs S4. ios = false keeps iPhone clients off protected channels
 # whatever enabled says (S8-O5; the client enforces it from the root advert).
+# recovery_signer_rule is ON by default: the seat-list write, the history
+# wipe and the replacement Text group create accept, from the account that
+# signed the stored list, only the stored signer device, a device the stored
+# authority lists, the device the last stored handover names, or (signer
+# lost) another registered device of the account. Off restores what the
+# three routes accepted before the rule; needs a delta restart.
+# owner_recovery is ON by default and only advertised: clients offer the
+# owner recovery flow while the root advert carries it true, and read an
+# absent value as off. Turning it off (and restarting delta) stops new
+# offers; no route reads it.
 # attachments (S3 channel files) is OFF by default and stays off under the
 # protected-channels HOLD; flip it only once every protected device carries
 # the envelope v2 decoder. channel_egress_bytes_per_day is the served-bytes
@@ -937,6 +947,8 @@ certs_per_week = 45                 # most first certificates requested in seven
 # history_link_user_cap_bytes = 13421772   # S4-RR-1: per writer user per holder group (64 MiB / 5)
 # history_wipe_batch = 1000                # S4-D22: rows per wipe batch; 0 is treated as 1
 # ios = false                              # S8-O5: iPhone-only server off switch for protected channels
+# recovery_signer_rule = true              # who may write the next list or create a replacement group; off = the rules before it
+# owner_recovery = true                    # root advert only: clients may offer the owner recovery flow
 # attachments = false                      # S3: channel files; OFF by default, held with the protected-channels HOLD
 # storage_per_slot_bytes = 5000000000      # S3 D-3: ciphertext bytes per paid slot (pool = this x slot cap + extra); > 0
 # storage_max_share_pct = 50               # S3 D-5: most of the pool one uploader's live files may hold; 1 to 100

@@ -48,11 +48,12 @@ use crate::{
     check_protect_genesis_history, check_text_first_generation, check_text_successor,
     is_genesis_reprotect, plan_device_removal_effect, plan_release_group_effect,
     plan_seat_list_write, prepare_text_group, report_signer_lost, seat_list_channel_server,
-    submitted_history_boundary, text_group_user_ids, Channel, ChannelEntitlement, ChannelSeat,
-    DeviceRemovalEffect, Member, MemberCompositeKey, MlsGroup, MlsGroupCreateOutcome, MlsGroupKind,
-    ReferenceDb, ReleaseGroupEffect, SeatList, SeatListBody, SeatListSnapshot, SeatListSubmission,
-    SeatListWriteDecision, SeatListWriteInput, SeatListWriteKind, SeatListWriteOutcome,
-    SeatReleaseCause, TextGroupCreator, MAX_CHANNEL_SLOT_CAP,
+    seat_list_signed_by_key, submitted_history_boundary, text_group_user_ids, Channel,
+    ChannelEntitlement, ChannelSeat, DeviceRemovalEffect, E2EEIdentity, Member, MemberCompositeKey,
+    MlsGroup, MlsGroupCreateOutcome, MlsGroupKind, ReferenceDb, ReleaseGroupEffect, SeatList,
+    SeatListBody, SeatListCaller, SeatListSnapshot, SeatListSubmission, SeatListWriteDecision,
+    SeatListWriteInput, SeatListWriteKind, SeatListWriteOutcome, SeatReleaseCause,
+    TextGroupCreator, MAX_CHANNEL_SLOT_CAP,
 };
 
 use super::{AbstractProtectedChannels, SeatListFlags};
@@ -182,6 +183,30 @@ fn stored_signer<'a>(
     seat_lists
         .get(channel_id)
         .map(|list| (list.signer_user_id.as_str(), list.signer_device_id.as_str()))
+}
+
+/// Whether `group`, an open Text group whose user holds an active seat in
+/// its channel, loses its `signer_lost` when the device `device_id` of
+/// `user_id` publishes `identity_key` (`clear_returned_signer_lost`; both
+/// drivers decide it here, on rows read under their lock or inside their
+/// transaction): the mark names the device, the stored list `list` names it
+/// as its signer and verifies under the published key, and the device still
+/// holds a leaf in the group
+pub(super) fn returned_signer_clears(
+    group: &MlsGroup,
+    list: &SeatList,
+    user_id: &str,
+    device_id: &str,
+    identity_key: &str,
+) -> bool {
+    group
+        .signer_lost
+        .as_ref()
+        .is_some_and(|lost| lost.user_id == user_id && lost.device_id == device_id)
+        && list.signer_user_id == user_id
+        && list.signer_device_id == device_id
+        && seat_list_signed_by_key(list, identity_key)
+        && group.has_member(user_id, device_id)
 }
 
 #[async_trait]
@@ -436,6 +461,9 @@ impl AbstractProtectedChannels for ReferenceDb {
             wipe_history,
             text_group_users: &text_group_users,
             removal_reason: None,
+            recovery_signer_rule: flags.recovery_signer_rule,
+            // A genesis has no stored list to follow from
+            caller: None,
             now,
         })?;
         check_members(&members, &server_id, &decision)?;
@@ -465,13 +493,14 @@ impl AbstractProtectedChannels for ReferenceDb {
         Ok(decision.outcome())
     }
 
-    async fn put_seat_list(
+    async fn put_seat_list_as(
         &self,
         channel_id: &str,
         submission: &SeatListSubmission,
         allow_claims: bool,
         now: Timestamp,
         removal_reason: Option<&str>,
+        caller: Option<&SeatListCaller>,
     ) -> Result<SeatListWriteOutcome> {
         let flags = SeatListFlags::read().await;
 
@@ -510,6 +539,8 @@ impl AbstractProtectedChannels for ReferenceDb {
             wipe_history: None,
             text_group_users: &text_group_users,
             removal_reason,
+            recovery_signer_rule: flags.recovery_signer_rule,
+            caller,
             now,
         })?;
         // Claims need an active entitlement (the planner refused
@@ -531,11 +562,12 @@ impl AbstractProtectedChannels for ReferenceDb {
         Ok(decision.outcome())
     }
 
-    async fn request_history_wipe(
+    async fn request_history_wipe_as(
         &self,
         channel_id: &str,
         submission: &SeatListSubmission,
         now: Timestamp,
+        caller: Option<&SeatListCaller>,
     ) -> Result<SeatListWriteOutcome> {
         let flags = SeatListFlags::read().await;
 
@@ -571,6 +603,8 @@ impl AbstractProtectedChannels for ReferenceDb {
             wipe_history: None,
             text_group_users: &text_group_users,
             removal_reason: None,
+            recovery_signer_rule: flags.recovery_signer_rule,
+            caller,
             now,
         })?;
         // The byte-identical retry (N3) writes nothing
@@ -615,6 +649,9 @@ impl AbstractProtectedChannels for ReferenceDb {
         // and queued envelopes (A6)
         let mut commits = self.mls_commits.lock().await;
         let mut intents = self.mls_join_intents.lock().await;
+        // Read only: a recovery create is decided on the creating user's
+        // devices as registered now
+        let identities = self.e2ee_identities.lock().await;
         let mut queue = self.e2ee_queue.lock().await;
 
         let list = seat_lists.get(&group.channel_id).ok_or_else(|| {
@@ -652,9 +689,25 @@ impl AbstractProtectedChannels for ReferenceDb {
             }
         }
 
-        let mut prepared = prepare_text_group(group, list, creator)?;
+        // The superseded group as this create reads it, under the locks: a
+        // recovery create is decided on its mark
+        let superseded = supersedes.and_then(|id| groups.get(id));
+        // The route's device list is older than these locks: a signer that
+        // registered again since is no longer lost
+        let creator = if creator.reads_registered_devices() {
+            creator.with_registered_devices(
+                identities
+                    .values()
+                    .filter(|identity| identity.user_id == group.created_by.user_id)
+                    .map(|identity| (identity.device_id.clone(), identity.ed25519_key.clone()))
+                    .collect(),
+            )
+        } else {
+            creator.clone()
+        };
+        let mut prepared = prepare_text_group(group, list, &creator, superseded)?;
         // #213: a successor carries `signer_lost` over
-        if let Some(superseded) = supersedes.and_then(|id| groups.get(id)) {
+        if let Some(superseded) = superseded {
             prepared.signer_lost = superseded.signer_lost.clone();
         }
 
@@ -816,6 +869,58 @@ impl AbstractProtectedChannels for ReferenceDb {
             }
         }
         Ok(touched.into_iter().collect())
+    }
+
+    async fn clear_returned_signer_lost(
+        &self,
+        user_id: &str,
+        device_id: &str,
+        identity_key: &str,
+    ) -> Result<Vec<String>> {
+        let seat_lists = self.channel_seat_lists.lock().await;
+        let seats = self.channel_seats.lock().await;
+        let mut groups = self.mls_groups.lock().await;
+        // Held until the marks are cleared. Removing a device deletes this
+        // row under the same lock and marks the signer lost again only
+        // after that delete, so the delete lands either before this check
+        // (nothing is cleared) or after the clear (the removal's marking
+        // step then finds no mark and sets one): a removed device never
+        // ends with its mark cleared. (That marking step runs while
+        // `formats_v2` is on; with it off a removal marks nothing, whether
+        // or not a clear ran.)
+        let identities = self.e2ee_identities.lock().await;
+        let registered = identities
+            .get(&E2EEIdentity::composite_id(user_id, device_id))
+            .is_some_and(|identity| identity.ed25519_key == identity_key);
+        if !registered {
+            return Ok(vec![]);
+        }
+
+        // From the user's ACTIVE seats: a mark set by releasing the
+        // signer's own seat is never undone here
+        let seated: BTreeSet<&str> = seats
+            .values()
+            .filter(|seat| seat.user_id == user_id && seat.is_active())
+            .map(|seat| seat.channel_id.as_str())
+            .collect();
+
+        let mut cleared = BTreeSet::new();
+        for group in groups.values_mut() {
+            if !(group.open
+                && group.kind == MlsGroupKind::Text
+                && seated.contains(group.channel_id.as_str()))
+            {
+                continue;
+            }
+            let Some(list) = seat_lists.get(&group.channel_id) else {
+                continue;
+            };
+            if returned_signer_clears(group, list, user_id, device_id, identity_key) {
+                group.signer_lost = None;
+                cleared.insert(group.channel_id.clone());
+            }
+        }
+        Ok(cleared.into_iter().collect())
     }
 
     async fn fetch_channels_with_active_seats(

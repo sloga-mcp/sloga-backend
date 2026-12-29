@@ -435,8 +435,9 @@ async fn check_protected_send(
 
     // 5. The list signer's device is not lost, then no removal is pending,
     // user or device (S2, 6.1). `owner_device_lost` answers first, as in the
-    // commit driver: only the owner's recovery list clears it, so waiting
-    // for a pending Remove to land would not let the send through.
+    // commit driver: a pending Remove that lands does not clear it (only the
+    // owner's next seat list, or the signer device signing back in, does),
+    // so waiting for the Remove would not let the send through.
     if group.signer_lost.is_some() {
         return Err(resecuring("owner_device_lost"));
     }

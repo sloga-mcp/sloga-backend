@@ -402,6 +402,9 @@ pub struct ProtectedChannelsFeature {
     /// false
     #[serde(skip_serializing_if = "Option::is_none")]
     pub attachments_per_message: Option<usize>,
+    /// Whether clients may offer the owner recovery flow. As configured;
+    /// a client reads an absent value (an older server) as false
+    pub owner_recovery: bool,
 }
 
 /// # E2EE Capabilities
@@ -857,6 +860,9 @@ pub fn root_config(config: Settings, passkeys_usable: bool) -> RevoltConfig {
                 attachment_max_size: protected_attachments.then_some(PROTECTED_ATTACHMENT_MAX_SIZE),
                 attachments_per_message: protected_attachments
                     .then_some(MAX_FILES_PER_PROTECTED_MESSAGE),
+                // As configured: the remote off switch of the client's
+                // recovery flow; no route reads it
+                owner_recovery: config.features.protected_channels.owner_recovery,
             },
             e2ee: E2EEFeature {
                 // A capability of this build, not a setting
@@ -1202,7 +1208,7 @@ mod test {
         let advert = fetch_protected_channels_advert().await;
 
         // `attachments` is always sent; its two limits only while it is true
-        assert_eq!(advert.len(), 6, "advert fields: {advert:?}");
+        assert_eq!(advert.len(), 7, "advert fields: {advert:?}");
         assert_eq!(
             advert["attachments"].as_bool(),
             Some(false),
@@ -1252,13 +1258,69 @@ mod test {
     fn protected_channels_advert_defaults_history_setting_and_ios_off() {
         crate::util::test::rt().block_on(async {
             let advert = fetch_protected_channels_advert().await;
-            assert_eq!(advert.len(), 6, "advert fields: {advert:?}");
+            assert_eq!(advert.len(), 7, "advert fields: {advert:?}");
             assert_eq!(
                 advert["history_setting"].as_bool(),
                 Some(false),
                 "advert: {advert:?}"
             );
             assert_eq!(advert["ios"].as_bool(), Some(false), "advert: {advert:?}");
+        })
+    }
+
+    /// The test config names no `owner_recovery`, so the advert carries the
+    /// default: on
+    #[test]
+    fn protected_channels_advert_defaults_owner_recovery_on() {
+        crate::util::test::rt().block_on(async {
+            let advert = fetch_protected_channels_advert().await;
+            assert_eq!(
+                advert["owner_recovery"].as_bool(),
+                Some(true),
+                "advert: {advert:?}"
+            );
+        })
+    }
+
+    /// `owner_recovery` is the configured flag: off is advertised as off,
+    /// and it moves nothing else in the advert
+    #[test]
+    fn protected_channels_advert_carries_owner_recovery_off() {
+        crate::util::test::rt().block_on(async {
+            revolt_config::overwrite_config(|settings| {
+                settings.features.protected_channels.owner_recovery = false;
+            })
+            .await;
+
+            let advert = fetch_protected_channels_advert().await;
+            assert_eq!(advert.len(), 7, "advert fields: {advert:?}");
+            assert_eq!(
+                advert["owner_recovery"].as_bool(),
+                Some(false),
+                "advert: {advert:?}"
+            );
+            assert_eq!(advert["enabled"].as_bool(), Some(true), "advert: {advert:?}");
+        })
+    }
+
+    /// `owner_recovery` is advertised as configured, not ANDed with growth
+    /// or E2EE: a recovery never grows a channel
+    #[test]
+    fn protected_channels_advert_carries_owner_recovery_with_growth_off() {
+        crate::util::test::rt().block_on(async {
+            revolt_config::overwrite_config(|settings| {
+                settings.features.e2ee_enabled = false;
+                settings.features.protected_channels.enabled = false;
+            })
+            .await;
+
+            let advert = fetch_protected_channels_advert().await;
+            assert_eq!(advert["enabled"].as_bool(), Some(false), "advert: {advert:?}");
+            assert_eq!(
+                advert["owner_recovery"].as_bool(),
+                Some(true),
+                "advert: {advert:?}"
+            );
         })
     }
 
@@ -1367,7 +1429,7 @@ mod test {
             !advert.contains_key("attachments_per_message"),
             "advert: {advert:?}"
         );
-        assert_eq!(advert.len(), 6, "advert fields: {advert:?}");
+        assert_eq!(advert.len(), 7, "advert fields: {advert:?}");
     }
 
     /// `attachments` true, and both limits on the wire
@@ -1387,7 +1449,7 @@ mod test {
             Some(5),
             "advert: {advert:?}"
         );
-        assert_eq!(advert.len(), 8, "advert fields: {advert:?}");
+        assert_eq!(advert.len(), 9, "advert fields: {advert:?}");
     }
 
     /// S3-B0: with the flag off the advert says so and names no limits

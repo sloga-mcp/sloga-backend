@@ -19,6 +19,12 @@ use super::{GroupDispatch, TextGate};
 /// 7.5 "S4"): at most once per this interval
 pub(crate) const CONTEST_EVENT_INTERVAL: Duration = Duration::from_secs(5 * 60);
 
+/// The most epochs of the superseded group a bridge link may pass over
+/// (from the epoch it names to that group's current one). Each of them is
+/// read to prove it visible, in one read no larger than a commit fetch
+/// page; a bridge from further back is refused.
+pub(crate) const MAX_BRIDGE_SKIPPED_EPOCHS: i64 = super::MAX_COMMITS_PER_FETCH;
+
 /// When each holder group last emitted the contest event. Per process: the
 /// event is a client-claimed hint (3.14.6), never security-bearing, so a
 /// second delta replica may emit one more
@@ -36,8 +42,10 @@ static CONTEST_EVENTS: Mutex<BTreeMap<String, Instant>> = Mutex::new(BTreeMap::n
 /// exactly like a group id the server does not know. Then, in the 6.1
 /// "S4" order: the caller checks, request validation, the available gate
 /// AND `history_setting`, the caller's seat, the writer, its membership,
-/// the holder epoch, the holder chain and its visibility, the signature
-/// under the writer's directory key, and the store's own refusals.
+/// the holder epoch, the holder chain and its visibility (for a bridge,
+/// every epoch of the superseded group after the one it names as well),
+/// the signature under the writer's directory key, and the store's own
+/// refusals.
 ///
 /// `?contest=true` (CLIENT-CLAIMED, never security-bearing) changes no
 /// rule: it only adds an AUDIT line and the rate-limited
@@ -303,7 +311,10 @@ fn check_writer_held_the_epoch(group: &MlsGroup, link: &v0::HistoryLinkWire) -> 
 ///   INTO e' - 1 are visible;
 /// - e' = 0 (a bridge): G is the channel's Text group at generation g - 1,
 ///   e <= current_epoch(G), the bridge transition is visible (G''s
-///   `history_visible_at_create`) and so is G's epoch e.
+///   `history_visible_at_create`), so is G's epoch e, and so is every
+///   epoch of G after e up to its current one
+///   ([`later_epochs_visible`]): a bridge never reaches behind a point
+///   where history was hidden.
 async fn check_holder_chain(
     db: &Database,
     group: &MlsGroup,
@@ -320,6 +331,7 @@ async fn check_holder_chain(
                 link.prev_epoch <= previous.current_epoch
                     && visibility(db, group, 0).await? == Some(true)
                     && visibility(db, &previous, link.prev_epoch).await? == Some(true)
+                    && later_epochs_visible(db, &previous, link.prev_epoch).await?
             }
             None => false,
         }
@@ -346,6 +358,51 @@ async fn visibility(db: &Database, group: &MlsGroup, epoch: i64) -> Result<Optio
         .into_iter()
         .find(|row| row.epoch == epoch)
         .and_then(|row| row.history_visible))
+}
+
+/// Whether every transition of `previous` AFTER `prev_epoch`, up to its
+/// current epoch, is provably visible: each of those epochs has its
+/// Text-marked commit row, and each row says `history_visible`.
+///
+/// Inside one group a link reaches back one epoch at a time, and each step
+/// needs both of its ends visible, so nobody is led behind an epoch that
+/// was hidden. A bridge names any epoch of the group it supersedes; without
+/// this check one from a creator device that stopped at an older epoch
+/// would step over a hidden epoch in between and open everything before
+/// it to members added later.
+///
+/// What cannot be proven is refused like what is hidden: a row that
+/// retention has pruned, a row written before the field existed, or more
+/// epochs in between than [`MAX_BRIDGE_SKIPPED_EPOCHS`]. The successor
+/// group then simply has no bridge: it works as any group does, and members
+/// added to it later cannot read what was sent before it. Members who were
+/// in the old group keep what they already hold.
+///
+/// Known limit: a refused bridge is final. Only the successor's creator
+/// may write one, it offers the newest epoch it holds, and after a refusal
+/// it does not offer another; nothing on the server repairs it later. Old
+/// history is lost to later members rather than risked.
+///
+/// `previous` is closed by the create of the group that holds the bridge,
+/// so its current epoch and rows no longer change, except that retention
+/// may prune rows (which only refuses more).
+async fn later_epochs_visible(db: &Database, previous: &MlsGroup, prev_epoch: i64) -> Result<bool> {
+    let skipped = previous.current_epoch - prev_epoch;
+    if skipped == 0 {
+        return Ok(true);
+    }
+    if !(1..=MAX_BRIDGE_SKIPPED_EPOCHS).contains(&skipped) {
+        return Ok(false);
+    }
+
+    let rows = db
+        .fetch_mls_text_commits_from(&previous.id, prev_epoch + 1, skipped)
+        .await?;
+    Ok(rows.len() as i64 == skipped
+        && rows
+            .iter()
+            .zip(prev_epoch + 1..)
+            .all(|(row, epoch)| row.epoch == epoch && row.history_visible == Some(true)))
 }
 
 /// The group `prev_group_id` names when it is `group`'s channel's Text
@@ -431,7 +488,10 @@ mod tests {
     use serde_json::{json, Value};
     use ulid::Ulid;
 
-    use super::{contest_event_due, fetch_history_links, put_history_link, CONTEST_EVENT_INTERVAL};
+    use super::{
+        contest_event_due, fetch_history_links, put_history_link, CONTEST_EVENT_INTERVAL,
+        MAX_BRIDGE_SKIPPED_EPOCHS,
+    };
     use crate::util::test::{TestE2EEDevice, TestHarness, MEMBER_DEVICE_SEED};
 
     const SECOND_DEVICE_SEED: u8 = 0x30;
@@ -1143,6 +1203,9 @@ mod tests {
             ("past G's current epoch", bridge(g0, 9)),
             ("G is the holder itself", bridge(g1, 0)),
             ("G is no group", bridge(&random_group_id(), 2)),
+            // Visible epochs of G with an epoch after them that is not
+            ("G hides a later epoch", bridge(g0, 2)),
+            ("a later row of G predates S4", bridge(g0, 5)),
         ] {
             assert_refused(owner.put(db, &wire).await, "InvalidOperation", case);
         }
@@ -1153,13 +1216,15 @@ mod tests {
         ] {
             set_visible_at_create(db, g1, visible).await;
             assert_refused(
-                owner.put(db, &bridge(g0, 2)).await,
+                owner.put(db, &bridge(g0, 8)).await,
                 "InvalidOperation",
                 case,
             );
         }
         set_visible_at_create(db, g1, Some(true)).await;
-        // G's epoch 0 is read from G
+        // G's epoch 0 is read from G (this G also hides a later epoch; the
+        // case that refuses for the epoch 0 alone is in
+        // `bridge_over_hidden_case`)
         set_visible_at_create(db, g0, Some(false)).await;
         assert_refused(
             owner.put(db, &bridge(g0, 0)).await,
@@ -1169,13 +1234,13 @@ mod tests {
         set_visible_at_create(db, g0, Some(true)).await;
         // Only the creator writes a bridge
         assert_refused(
-            member.put(db, &link(&member.device, g1, 0, g0, 2)).await,
+            member.put(db, &link(&member.device, g1, 0, g0, 8)).await,
             "InvalidOperation",
             "a member Added at epoch 1",
         );
         let joiner = &fixture.joiner;
         assert_refused(
-            joiner.put(db, &link(&joiner.device, g1, 0, g0, 2)).await,
+            joiner.put(db, &link(&joiner.device, g1, 0, g0, 8)).await,
             "ProtectedChannelResecuring",
             "not a member",
         );
@@ -1189,7 +1254,8 @@ mod tests {
         );
         assert!(stored(db, g1).await.is_empty());
 
-        let stored_bridge = bridge(g0, 2);
+        // G0's current epoch: visible, and no epoch comes after it
+        let stored_bridge = bridge(g0, 8);
         assert_stored(owner.put(db, &stored_bridge).await, "the bridge");
         assert_eq!(stored(db, g1).await, vec![(0, owner.user.id.clone())]);
         let page = member.get(db, g1, None, None).await.expect("the page");
@@ -1201,6 +1267,206 @@ mod tests {
             "a late link on the closed group",
         );
         assert_eq!(stored(db, g0).await, vec![(2, member.user.id.clone())]);
+    }
+
+    /// Set the `history_visible` of the Text commit row at `epoch` in the
+    /// store
+    async fn set_commit_visible(db: &Database, group_id: &str, epoch: i64, visible: Option<bool>) {
+        let row_id = MlsCommit::composite_id(group_id, epoch);
+        match db {
+            Database::Reference(reference) => {
+                let mut commits = reference.mls_commits.lock().await;
+                let mut rows = 0;
+                for row in commits.values_mut().filter(|row| row.id == row_id) {
+                    row.history_visible = visible;
+                    rows += 1;
+                }
+                assert_eq!(rows, 1, "one row at the id");
+            }
+            Database::MongoDb(mongo) => {
+                use revolt_database::mongodb::bson::{doc, Document};
+
+                let update = match visible {
+                    Some(visible) => doc! { "$set": { "history_visible": visible } },
+                    None => doc! { "$unset": { "history_visible": 1 } },
+                };
+                let result = mongo
+                    .col::<Document>("mls_commits")
+                    .update_one(doc! { "_id": &row_id }, update)
+                    .await
+                    .expect("the commit write");
+                assert_eq!(result.matched_count, 1, "the commit row");
+            }
+        }
+        let row = db
+            .fetch_mls_text_commits_from(group_id, epoch, 1)
+            .await
+            .expect("the commit rows")
+            .into_iter()
+            .find(|row| row.epoch == epoch)
+            .expect("the row");
+        assert_eq!(row.history_visible, visible);
+    }
+
+    /// A protected channel whose generation-0 Text group took `epochs`
+    /// commits by its creator, every transition visible, superseded by a
+    /// generation-1 group whose bridge transition is visible
+    struct Bridged {
+        harness: TestHarness,
+        owner: Caller,
+        g0: String,
+        g1: String,
+    }
+
+    async fn bridged(epochs: i64) -> Bridged {
+        let harness = Box::pin(TestHarness::new()).await;
+        let (_, session, user) = harness.new_user().await;
+        let protected = Box::pin(harness.new_protected_channel(&user, &session, &[])).await;
+        let db = &harness.db;
+        let g0 = harness
+            .new_text_group(&protected.channel, &protected.owner_device, 0, None)
+            .await;
+        let hash = g0
+            .seat_list_ad_sha256
+            .clone()
+            .expect("the group binds the genesis list");
+        let creator = leaf(&protected.owner_device);
+        for epoch in 1..=epochs {
+            assert_won(
+                db.insert_mls_text_commit(
+                    &commit(&g0.id, epoch, &creator, vec![], Some(true)),
+                    &hash,
+                    0,
+                )
+                .await,
+                &format!("the epoch {} commit", epoch),
+            );
+        }
+        set_visible_at_create(db, &g0.id, Some(true)).await;
+        let g1 = harness
+            .new_text_group(&protected.channel, &protected.owner_device, 1, Some(&g0.id))
+            .await;
+        set_visible_at_create(db, &g1.id, Some(true)).await;
+        assert_eq!(
+            db.fetch_mls_group(&g0.id).await.expect("G0").current_epoch,
+            epochs
+        );
+
+        Bridged {
+            g0: g0.id,
+            g1: g1.id,
+            owner: Caller {
+                user,
+                session,
+                device: protected.owner_device,
+            },
+            harness,
+        }
+    }
+
+    /// A bridge never reaches behind a point where history was hidden.
+    /// History is visible up to epoch 5 of G, hidden at epoch 6 and shown
+    /// again at epoch 7, G's current epoch. A creator device that stopped
+    /// at epoch 5 offers the bridge to epoch 5: refused, as is every older
+    /// epoch, although each of them is visible itself. The same answer
+    /// when the row of epoch 6 says nothing (written before the field) and
+    /// when retention has pruned it: what cannot be proven is refused. The
+    /// bridge to G's current epoch, which passes over nothing, is stored.
+    /// Control: check only the epoch the bridge names.
+    #[test]
+    fn a_bridge_never_passes_over_a_hidden_or_unproven_epoch() {
+        on_a_big_stack(|| {
+            crate::util::test::rt().block_on(async {
+                with_history(|_| {}).await;
+                Box::pin(bridge_over_hidden_case()).await
+            })
+        })
+    }
+
+    async fn bridge_over_hidden_case() {
+        let world = Box::pin(bridged(7)).await;
+        let db = &world.harness.db;
+        let (g0, g1, owner) = (world.g0.as_str(), world.g1.as_str(), &world.owner);
+        let bridge = |prev_epoch: i64| link(&owner.device, g1, 0, g0, prev_epoch);
+
+        // With every later epoch visible, G's own epoch 0 alone refuses
+        set_visible_at_create(db, g0, Some(false)).await;
+        assert_refused(
+            owner.put(db, &bridge(0)).await,
+            "InvalidOperation",
+            "G's epoch 0 is hidden and nothing after it is",
+        );
+        set_visible_at_create(db, g0, Some(true)).await;
+
+        set_commit_visible(db, g0, 6, Some(false)).await;
+        for (case, prev_epoch) in [
+            ("a hidden epoch after the linked one", 5),
+            ("a hidden epoch two after the linked one", 4),
+            ("a hidden epoch after G's epoch 0", 0),
+            ("the hidden epoch itself", 6),
+        ] {
+            assert_refused(
+                owner.put(db, &bridge(prev_epoch)).await,
+                "InvalidOperation",
+                case,
+            );
+        }
+
+        set_commit_visible(db, g0, 6, None).await;
+        assert_refused(
+            owner.put(db, &bridge(5)).await,
+            "InvalidOperation",
+            "a later row written before the field",
+        );
+
+        set_commit_visible(db, g0, 6, Some(true)).await;
+        prune_commit(db, g0, 6).await;
+        assert_refused(
+            owner.put(db, &bridge(5)).await,
+            "InvalidOperation",
+            "a later row pruned",
+        );
+        assert!(stored(db, g1).await.is_empty());
+
+        // G's current epoch passes over nothing: the pruned row is not read
+        assert_stored(
+            owner.put(db, &bridge(7)).await,
+            "the bridge to the current epoch",
+        );
+        assert_eq!(stored(db, g1).await, vec![(0, owner.user.id.clone())]);
+    }
+
+    /// A creator a little behind still bridges: with every later epoch
+    /// visible the bridge is stored, up to `MAX_BRIDGE_SKIPPED_EPOCHS`
+    /// epochs back and no further. Control: refuse every bridge to an
+    /// older epoch.
+    #[test]
+    fn a_bridge_passes_over_visible_epochs_up_to_the_cap() {
+        on_a_big_stack(|| {
+            crate::util::test::rt().block_on(async {
+                with_history(|_| {}).await;
+                Box::pin(bridge_cap_case()).await
+            })
+        })
+    }
+
+    async fn bridge_cap_case() {
+        let world = Box::pin(bridged(MAX_BRIDGE_SKIPPED_EPOCHS + 2)).await;
+        let db = &world.harness.db;
+        let (g0, g1, owner) = (world.g0.as_str(), world.g1.as_str(), &world.owner);
+        let bridge = |prev_epoch: i64| link(&owner.device, g1, 0, g0, prev_epoch);
+
+        assert_refused(
+            owner.put(db, &bridge(1)).await,
+            "InvalidOperation",
+            "one epoch more than the cap",
+        );
+        assert!(stored(db, g1).await.is_empty());
+        assert_stored(
+            owner.put(db, &bridge(2)).await,
+            "as many visible epochs as the cap",
+        );
+        assert_eq!(stored(db, g1).await, vec![(0, owner.user.id.clone())]);
     }
 
     /// A bridge's G must be THIS channel's Text group at generation g - 1

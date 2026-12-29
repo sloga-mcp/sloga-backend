@@ -22,6 +22,11 @@ use crate::routes::mls::{
 /// Publish the next owner-signed seat list of a protected channel. Only the
 /// server owner may publish, from the device that signed the list. A list
 /// that unseats anyone needs an `X-Audit-Log-Reason`.
+///
+/// The next list of a channel must come from the device that signed the
+/// stored one, a device its authority lists, or the device its last owner
+/// handover names; another device of the owner may publish only while the
+/// signing device is gone. Anything else is `NotOwner`.
 #[openapi(tag = "E2EE")]
 #[put("/<target>/seats", data = "<data>")]
 pub async fn put_seats(
@@ -70,13 +75,17 @@ pub async fn put_seats(
     // answers a byte-identical re-PUT and applies a list that claims nobody
     // (removals, a `device_cap` change); only a claim is refused
     let allow_claims = require_protected_growth().await.is_ok();
+
+    // The signer continuity rule is the driver's, decided on the stored row
+    // inside its transaction from the directory facts read above
     let outcome = db
-        .put_seat_list(
+        .put_seat_list_as(
             channel.id(),
             &validated.submission,
             allow_claims,
             Timestamp::now_utc(),
             reason.as_deref(),
+            Some(&validated.caller),
         )
         .await?;
 
@@ -2194,5 +2203,386 @@ mod test {
             .await;
             non_viewers_answer_as_a_missing_channel().await
         }))
+    }
+
+    // --- the signer continuity rule ------------------------------------------
+
+    /// The owner and the member who can view the channel, signed by `device`
+    /// at `version`. The blind member is left out: they lost ViewChannel, so
+    /// the first list that lands unseats them (with the reason
+    /// [`put_rule`] sends) instead of the reconcile after it releasing them
+    /// and every later list being refused for naming a removed user.
+    fn same_seats(world: &World, device: &TestE2EEDevice, version: i64) -> v0::DataSeatList {
+        let mut seats = vec![&world.owner.id, &world.member.id];
+        seats.sort();
+        device.seat_list(world.channel.id(), version, FIXTURE_DEVICE_CAP, &seats)
+    }
+
+    /// [`put`] with a removal reason, which the list that unseats the blind
+    /// member needs and every other list ignores
+    async fn put_rule(
+        harness: &TestHarness,
+        session: &Session,
+        channel_id: &str,
+        data: &v0::DataSeatList,
+    ) -> (Status, String) {
+        put_with_reason(harness, session, channel_id, data, Some("lost access")).await
+    }
+
+    #[track_caller]
+    fn assert_put_ok(answer: &(Status, String), case: &str) {
+        assert_eq!(answer.0, Status::Ok, "{}: {}", case, answer.1);
+    }
+
+    #[track_caller]
+    fn assert_put_not_owner(answer: &(Status, String), case: &str) {
+        assert_eq!(answer.0, Status::Forbidden, "{}: {}", case, answer.1);
+        let body: Value = serde_json::from_str(&answer.1).expect("a JSON error");
+        assert_eq!(body["type"], "NotOwner", "{}: {}", case, answer.1);
+    }
+
+    /// A second device of the owner, bound to the owner's session
+    async fn second_device(world: &World) -> TestE2EEDevice {
+        world
+            .harness
+            .new_e2ee_device(&world.owner, &world.owner_session.id, NEW_OWNER_DEVICE_SEED)
+            .await
+    }
+
+    /// The owner's list with the handover statement, then the target's
+    /// first list with none: versions 2 and 3
+    async fn move_key(world: &World, to: &TestE2EEDevice) {
+        let channel_id = world.channel.id();
+        let mut moving = same_seats(world, &world.owner_device, 2);
+        moving.handover = Some(world.owner_device.handover_to(channel_id, to));
+        assert_put_ok(
+            &put_rule(&world.harness, &world.owner_session, channel_id, &moving).await,
+            "the list carrying the statement",
+        );
+        assert_put_ok(
+            &put_rule(
+                &world.harness,
+                &world.owner_session,
+                channel_id,
+                &same_seats(world, to, 3),
+            )
+            .await,
+            "the target's first list",
+        );
+    }
+
+    /// The route passes the directory facts to the driver's rule: the PUT
+    /// calls `put_seat_list_as` with the caller the validation read, never
+    /// the form that reads no directory
+    #[test]
+    fn the_put_hands_the_directory_facts_to_the_driver() {
+        let source = include_str!("seats_put.rs");
+        let route = &source[..source.find("#[cfg(test)]").expect("the test module")];
+        assert_eq!(route.matches(".put_seat_list_as(").count(), 1);
+        assert_eq!(route.matches(".put_seat_list_unchecked(").count(), 0);
+        assert_eq!(route.matches("Some(&validated.caller)").count(), 1);
+    }
+
+    /// Moving the ownership key through the route: before the move another
+    /// device of the owner is refused; the owner's list with the statement
+    /// and then the target's first list with none both land; afterwards the
+    /// old signer device is the one refused. Control: drop rule (c).
+    #[test]
+    fn moving_the_ownership_key_completes_through_the_route() {
+        crate::util::test::rt().block_on(Box::pin(
+            moving_the_ownership_key_completes_through_the_route_case(),
+        ))
+    }
+
+    async fn moving_the_ownership_key_completes_through_the_route_case() {
+        let world = world().await;
+        let channel_id = world.channel.id();
+        let second = second_device(&world).await;
+
+        assert_put_not_owner(
+            &put_rule(
+                &world.harness,
+                &world.owner_session,
+                channel_id,
+                &same_seats(&world, &second, 2),
+            )
+            .await,
+            "another device, the signer registered",
+        );
+        assert_eq!(world.stored().await.version, 1);
+
+        move_key(&world, &second).await;
+        let stored = world.stored().await;
+        assert_eq!(stored.version, 3);
+        assert_eq!(stored.signer_device_id, second.device_id);
+        assert_eq!(stored.handovers.len(), 1);
+        assert_eq!(stored.handover_floor, 0);
+
+        assert_put_not_owner(
+            &put_rule(
+                &world.harness,
+                &world.owner_session,
+                channel_id,
+                &same_seats(&world, &world.owner_device, 4),
+            )
+            .await,
+            "the old signer device after the move",
+        );
+        assert_eq!(world.stored().await.version, 3);
+    }
+
+    /// The stale statement through the route: the owner hands over to a
+    /// second device, that device's session ends, the owner's first device
+    /// recovers (which sets the floor), and the second device, registered
+    /// again, is refused, also after the owner's next ordinary list.
+    /// Controls: never set the floor; do not carry it.
+    #[test]
+    fn a_handover_target_is_refused_after_the_owner_recovered() {
+        crate::util::test::rt().block_on(Box::pin(
+            a_handover_target_is_refused_after_the_owner_recovered_case(),
+        ))
+    }
+
+    async fn a_handover_target_is_refused_after_the_owner_recovered_case() {
+        let world = world().await;
+        let db = &world.harness.db;
+        let channel_id = world.channel.id();
+        let second = second_device(&world).await;
+        move_key(&world, &second).await;
+
+        assert!(db
+            .delete_e2ee_device(&world.owner.id, &second.device_id)
+            .await
+            .expect("the identity delete"));
+        assert_put_ok(
+            &put_rule(
+                &world.harness,
+                &world.owner_session,
+                channel_id,
+                &same_seats(&world, &world.owner_device, 4),
+            )
+            .await,
+            "the recovery",
+        );
+        let stored = world.stored().await;
+        assert_eq!(stored.signer_device_id, world.owner_device.device_id);
+        assert_eq!(stored.handovers.len(), 1);
+        assert_eq!(stored.handover_floor, 1);
+
+        db.insert_e2ee_identity(&second.identity)
+            .await
+            .expect("the device registers again");
+        assert_put_not_owner(
+            &put_rule(
+                &world.harness,
+                &world.owner_session,
+                channel_id,
+                &same_seats(&world, &second, 5),
+            )
+            .await,
+            "the old target, registered again",
+        );
+
+        assert_put_ok(
+            &put_rule(
+                &world.harness,
+                &world.owner_session,
+                channel_id,
+                &same_seats(&world, &world.owner_device, 5),
+            )
+            .await,
+            "the owner's next ordinary list",
+        );
+        assert_eq!(world.stored().await.handover_floor, 1);
+        assert_put_not_owner(
+            &put_rule(
+                &world.harness,
+                &world.owner_session,
+                channel_id,
+                &same_seats(&world, &second, 6),
+            )
+            .await,
+            "the old target, after the next ordinary list",
+        );
+        assert_eq!(world.stored().await.version, 5);
+    }
+
+    /// A device registered under the signer's device id with another key is
+    /// not the signer and not a recovering device: its correctly signed list
+    /// is refused. Control: match the stored signer by device id alone.
+    #[test]
+    fn the_signer_device_id_under_another_key_is_refused() {
+        crate::util::test::rt().block_on(Box::pin(
+            the_signer_device_id_under_another_key_is_refused_case(),
+        ))
+    }
+
+    async fn the_signer_device_id_under_another_key_is_refused_case() {
+        let world = world().await;
+        let db = &world.harness.db;
+        let channel_id = world.channel.id();
+
+        assert!(db
+            .delete_e2ee_device(&world.owner.id, &world.owner_device.device_id)
+            .await
+            .expect("the identity delete"));
+        let rekeyed = TestE2EEDevice::new(
+            &world.owner.id,
+            &world.owner_device.device_id,
+            0x41,
+            &world.owner_session.id,
+        );
+        db.insert_e2ee_identity(&rekeyed.identity)
+            .await
+            .expect("the re-keyed identity");
+
+        assert_put_not_owner(
+            &put_rule(
+                &world.harness,
+                &world.owner_session,
+                channel_id,
+                &same_seats(&world, &rekeyed, 2),
+            )
+            .await,
+            "the signer's device id under another key",
+        );
+        assert_eq!(world.stored().await.version, 1);
+    }
+
+    /// `recovery_signer_rule` off: another registered device of the owner
+    /// publishes the next list as it did before the rule, and the floor is
+    /// still written (here 0, the length of an empty chain)
+    #[test]
+    fn with_the_signer_rule_off_another_owner_device_publishes_as_before() {
+        crate::util::test::rt().block_on(Box::pin(async {
+            revolt_config::overwrite_config(|settings| {
+                settings.features.protected_channels.recovery_signer_rule = false;
+            })
+            .await;
+
+            let world = world().await;
+            let second = second_device(&world).await;
+            assert_put_ok(
+                &put_rule(
+                    &world.harness,
+                    &world.owner_session,
+                    world.channel.id(),
+                    &same_seats(&world, &second, 2),
+                )
+                .await,
+                "another device, rule off",
+            );
+            let stored = world.stored().await;
+            assert_eq!(stored.signer_device_id, second.device_id);
+            assert_eq!(stored.handover_floor, 0);
+        }))
+    }
+
+    /// A privileged (staff) account gets nothing from the rule: with the
+    /// owner made staff, another of its devices is refused while the signer
+    /// device is registered, exactly as for any owner, and the signer
+    /// device's own list then lands. Control: let a privileged caller past
+    /// the rule.
+    #[test]
+    fn a_privileged_owner_gets_nothing_from_the_signer_rule() {
+        crate::util::test::rt().block_on(Box::pin(
+            a_privileged_owner_gets_nothing_from_the_signer_rule_case(),
+        ))
+    }
+
+    async fn a_privileged_owner_gets_nothing_from_the_signer_rule_case() {
+        let world = world().await;
+        let db = &world.harness.db;
+        let channel_id = world.channel.id();
+        db.update_user(
+            &world.owner.id,
+            &PartialUser {
+                privileged: Some(true),
+                ..Default::default()
+            },
+            vec![],
+        )
+        .await
+        .expect("make the owner staff");
+        let second = second_device(&world).await;
+
+        assert_put_not_owner(
+            &put_rule(
+                &world.harness,
+                &world.owner_session,
+                channel_id,
+                &same_seats(&world, &second, 2),
+            )
+            .await,
+            "another device of a staff owner, the signer registered",
+        );
+        assert_eq!(world.stored().await.version, 1);
+
+        assert_put_ok(
+            &put_rule(
+                &world.harness,
+                &world.owner_session,
+                channel_id,
+                &same_seats(&world, &world.owner_device, 2),
+            )
+            .await,
+            "the signer device of a staff owner",
+        );
+        assert_eq!(world.stored().await.version, 2);
+    }
+
+    /// The closure of the recovery through the route, on a v2 channel whose
+    /// stored authority lists the signer device and a second device. The
+    /// signer device is no longer registered. A third, unlisted device of
+    /// the owner is refused while the listed device is registered (that
+    /// device recovers the channel itself); once the listed device is
+    /// removed from the account, the same list from the unlisted device
+    /// lands. Control: drop the closure.
+    #[test]
+    fn an_unlisted_device_recovers_only_once_the_listed_device_is_removed() {
+        crate::util::test::rt().block_on(Box::pin(async {
+            formats_v2_on().await;
+            an_unlisted_device_recovers_only_once_the_listed_device_is_removed_case().await
+        }))
+    }
+
+    async fn an_unlisted_device_recovers_only_once_the_listed_device_is_removed_case() {
+        let world = Box::pin(v2_world()).await;
+        let db = &world.harness.db;
+        let channel_id = world.channel.id();
+        let unlisted = world
+            .harness
+            .new_e2ee_device(&world.owner, &world.owner_session.id, MEMBER_DEVICE_SEED)
+            .await;
+        let recovery = world.growth(&unlisted, &world.first);
+
+        // The signer registered: no recovery at all
+        assert_put_not_owner(
+            &put_rule(&world.harness, &world.owner_session, channel_id, &recovery).await,
+            "an unlisted device, the signer registered",
+        );
+
+        assert!(db
+            .delete_e2ee_device(&world.owner.id, &world.owner_device.device_id)
+            .await
+            .expect("the signer's identity delete"));
+        assert_put_not_owner(
+            &put_rule(&world.harness, &world.owner_session, channel_id, &recovery).await,
+            "an unlisted device while the listed device is registered",
+        );
+        assert_eq!(world.stored().await.version, 1);
+
+        assert!(db
+            .delete_e2ee_device(&world.owner.id, &world.second_device.device_id)
+            .await
+            .expect("the listed device's identity delete"));
+        assert_put_ok(
+            &put_rule(&world.harness, &world.owner_session, channel_id, &recovery).await,
+            "the unlisted device once the listed device is removed",
+        );
+        let stored = world.stored().await;
+        assert_eq!(stored.version, 2);
+        assert_eq!(stored.signer_device_id, unlisted.device_id);
+        assert_eq!(stored.handover_floor, 0, "the stored chain is empty");
     }
 }

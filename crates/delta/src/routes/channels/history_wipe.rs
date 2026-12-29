@@ -4,7 +4,7 @@ use revolt_database::{
     events::client::EventV1,
     seat_list_channel_server,
     util::{protected_access::barred_privileged, reference::Reference},
-    AuditLogAction, AuditLogDraft, AuditLogEntry, Channel, Database, SeatListBody,
+    AuditLogAction, AuditLogDraft, AuditLogEntry, Channel, Database, SeatListBody, SeatListCaller,
     SeatListSubmission, Session, User, PROTECTED_SCOPE_SEATS,
 };
 use revolt_models::v0;
@@ -12,7 +12,7 @@ use revolt_result::{create_error, Error, ErrorType, Result};
 
 use rocket::{serde::json::Json, State};
 
-use super::seats_fetch::channel_seats_response;
+use super::{protected_seat_validation::seat_list_caller, seats_fetch::channel_seats_response};
 use crate::routes::mls::{require_channel_access, require_protected_available};
 
 /// # Request History Wipe
@@ -79,10 +79,18 @@ pub async fn wipe_history(
     }
 
     // 4.3 "S4": the route's steps, then the seat-list write as
-    // `SeatListWriteKind::Wipe`, which owns the rest in its transaction
-    let submission = validate_wipe_list(db, &channel, &user, &session, &data).await?;
+    // `SeatListWriteKind::Wipe`, which owns the rest in its transaction,
+    // the signer continuity rule included (a wipe is never a recovery: it
+    // lands only from the stored signer device, a listed device or the
+    // target of the last handover)
+    let (submission, caller) = validate_wipe_list(db, &channel, &user, &session, &data).await?;
     let outcome = db
-        .request_history_wipe(channel.id(), &submission, Timestamp::now_utc())
+        .request_history_wipe_as(
+            channel.id(),
+            &submission,
+            Timestamp::now_utc(),
+            Some(&caller),
+        )
         .await?;
 
     // 4.3 "S4", after the commit: the seat event and the audit entry (the
@@ -184,8 +192,10 @@ fn invalid(error: &str) -> Error {
 ///
 /// Everything else is the driver's, inside its transaction: the version
 /// rule with the byte-identical retry first, step 4c turned around
-/// (`check_seat_list_wipe_lines`), the removed-users refusal, 5b, no seat
-/// claimed or released, and the channel's boundary equal to the list's.
+/// (`check_seat_list_wipe_lines`), the removed-users refusal, 5b, the
+/// signer continuity rule (from the directory facts returned here with the
+/// submission), no seat claimed or released, and the channel's boundary
+/// equal to the list's.
 /// Steps 5 and 6 are not run: the list names exactly the stored list's
 /// seats and `device_cap`, which passed them when that list landed.
 async fn validate_wipe_list(
@@ -194,7 +204,7 @@ async fn validate_wipe_list(
     user: &User,
     session: &Session,
     data: &v0::DataSeatList,
-) -> Result<SeatListSubmission> {
+) -> Result<(SeatListSubmission, SeatListCaller)> {
     if data.handover.is_some() {
         return Err(invalid("the history wipe carries no handover"));
     }
@@ -238,7 +248,8 @@ async fn validate_wipe_list(
         return Err(invalid("the history wipe changes only pre_history"));
     }
 
-    Ok(submission)
+    let caller = seat_list_caller(db, &signer).await?;
+    Ok((submission, caller))
 }
 
 #[cfg(test)]
@@ -1520,6 +1531,94 @@ mod test {
             })
             .await;
             non_viewers_answer_as_a_missing_channel().await
+        }))
+    }
+
+    // --- the signer continuity rule ------------------------------------------
+
+    /// The route passes the directory facts to the driver's rule: the wipe
+    /// calls `request_history_wipe_as` with the caller the validation read
+    #[test]
+    fn the_wipe_hands_the_directory_facts_to_the_driver() {
+        let source = include_str!("history_wipe.rs");
+        let route = &source[..source.find("#[cfg(test)]").expect("the test module")];
+        assert_eq!(route.matches(".request_history_wipe_as(").count(), 1);
+        assert_eq!(route.matches(".request_history_wipe_unchecked(").count(), 0);
+        assert_eq!(route.matches("Some(&caller)").count(), 1);
+    }
+
+    /// A second device of the owner (bound to the owner's session) signs
+    /// the wipe list
+    async fn wipe_by_a_second_device(world: &World) -> v0::DataSeatList {
+        let second = world
+            .harness
+            .new_e2ee_device(&world.owner, &world.owner_session.id, NEW_OWNER_DEVICE_SEED)
+            .await;
+        history_list(
+            &second,
+            world.channel.id(),
+            2,
+            &[world.owner.id.as_str()],
+            Some(world.boundary.as_str()),
+            SeatListPreHistory::Wiped,
+        )
+    }
+
+    /// The wipe is never a recovery: another device of the owner is refused
+    /// while the signer device is registered, and still refused once the
+    /// signer's session has ended. Nothing is written either time. Control:
+    /// admit the recovery for the wipe.
+    #[test]
+    fn a_wipe_from_another_owner_device_is_refused() {
+        crate::util::test::rt().block_on(Box::pin(async {
+            history_on().await;
+            a_wipe_from_another_owner_device_is_refused_case().await
+        }))
+    }
+
+    async fn a_wipe_from_another_owner_device_is_refused_case() {
+        let world = Box::pin(world()).await;
+        let channel_id = world.channel.id();
+        let wipe = wipe_by_a_second_device(&world).await;
+
+        let answer = post(&world.harness, &world.owner_session, channel_id, &wipe).await;
+        assert_not_owner(&answer, "the signer is registered");
+        world.assert_untouched("the signer is registered").await;
+
+        assert!(world
+            .harness
+            .db
+            .delete_e2ee_device(&world.owner.id, &world.owner_device.device_id)
+            .await
+            .expect("the identity delete"));
+        let answer = post(&world.harness, &world.owner_session, channel_id, &wipe).await;
+        assert_not_owner(&answer, "the signer is gone");
+        world.assert_untouched("the signer is gone").await;
+    }
+
+    /// `recovery_signer_rule` off: the same wipe lands as it did before the
+    /// rule
+    #[test]
+    fn with_the_signer_rule_off_another_owner_device_wipes_as_before() {
+        crate::util::test::rt().block_on(Box::pin(async {
+            revolt_config::overwrite_config(|settings| {
+                settings.features.protected_channels.formats_v2 = true;
+                settings.features.protected_channels.history_setting = true;
+                settings.features.protected_channels.recovery_signer_rule = false;
+            })
+            .await;
+
+            let world = Box::pin(world()).await;
+            let wipe = wipe_by_a_second_device(&world).await;
+            let answer = post(
+                &world.harness,
+                &world.owner_session,
+                world.channel.id(),
+                &wipe,
+            )
+            .await;
+            let value = assert_ok(&answer, "another device, rule off");
+            assert_eq!(value["list"]["version"], 2, "{}", answer.1);
         }))
     }
 }
