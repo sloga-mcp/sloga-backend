@@ -3,13 +3,18 @@
 //! way (Phase 4 slice 2, OD-R5-12). The files themselves are autumn's
 //! (`protected_blobs.rs`); these routes answer its fetch route's refusals,
 //! in its order, so a caller who may not fetch a file learns nothing here.
+//!
+//! All channels of a Protected server share one storage (`PoolKey`). There
+//! the numbers are the server's, and only the owner sees them: a member who
+//! can't view one of the channels must not see its files come and go in a
+//! total.
 
 use revolt_config::ProtectedChannelFeatures;
 use revolt_database::{
     iso8601_timestamp::Timestamp,
     protected_storage_quota, release_day,
     util::{protected_access::seat_holder_lacks_access, reference::Reference},
-    ChannelEntitlement, Database, MlsGroupKind, ProtectedChannelStorage, Session, User,
+    ChannelEntitlement, Database, MlsGroupKind, PoolKey, ProtectedChannelStorage, Session, User,
 };
 use revolt_models::v0;
 use revolt_result::{create_error, Error, ErrorType, Result};
@@ -28,6 +33,10 @@ const MEMBERS_LIMIT: i64 = 100;
 /// 7.7.16): stored files, uploads under way, the allowance and the most one
 /// uploader may hold. Of the channel as a whole, never of one member.
 ///
+/// In a Protected server all channels share one storage. The owner gets its
+/// numbers; everyone else gets their own: `used` is what they hold, uploads
+/// under way included, and both limits are the most they may hold.
+///
 /// Seated members, from a device in the channel's text group: the checks
 /// and answers of the file routes. Every access miss is the same 404.
 #[openapi(tag = "E2EE")]
@@ -41,14 +50,21 @@ pub async fn fetch_protected_storage(
     let settings = files_gate().await?;
     let access = authorize(db, &user, &session, target.id, Caller::Seated).await?;
 
-    let storage = db.fetch_protected_storage(&access.channel_id).await?;
-    storage_reading(
+    let storage = db.fetch_protected_pool_storage(&access.place.pool).await?;
+    let reading = storage_reading(
         &storage,
         settings.storage_per_slot_bytes,
         access.entitlement.slot_cap,
         settings.storage_max_share_pct,
-    )
-    .map(Json)
+    )?;
+    if access.place.sees_the_whole() {
+        return Ok(Json(reading));
+    }
+
+    let own = db
+        .fetch_protected_pool_uploader_bytes(&access.place.pool, &user.id)
+        .await?;
+    own_reading(own, reading.share_limit).map(Json)
 }
 
 /// # Fetch Protected Storage By Member
@@ -57,7 +73,8 @@ pub async fn fetch_protected_storage(
 /// channel (design 7.7.16), largest first, at most 100 uploaders. Uploads
 /// under way are not in it (the share limit still counts them). Uploaders
 /// who lost their seat are listed too. Rows the server cannot trust are
-/// left out, and then `partial` is `true`.
+/// left out, and then `partial` is `true`. In a Protected server the list is
+/// of all its channels, and it is answered whatever the state of the grant.
 ///
 /// The server owner only, who must also pass the checks of the storage
 /// route. Anyone else gets its 404.
@@ -70,15 +87,18 @@ pub async fn fetch_protected_storage_members(
     target: Reference<'_>,
 ) -> Result<Json<v0::ResponseProtectedStorageMembers>> {
     files_gate().await?;
-    let access = authorize(db, &user, &session, target.id, Caller::Owner).await?;
+    let place = authorize_access(db, &user, &session, target.id, Caller::Owner).await?;
+    if let PoolKey::Channel(_) = &place.pool {
+        live_entitlement(db, &place).await?;
+    }
 
     let (rows, skipped) = db
-        .fetch_protected_storage_by_uploader(&access.channel_id, MEMBERS_LIMIT)
+        .fetch_protected_pool_storage_by_uploader(&place.pool, MEMBERS_LIMIT)
         .await?;
     if skipped > 0 {
         log::warn!(
             "PROTECTED_STORAGE_MEMBERS_SKIPPED channel={} skipped={skipped}",
-            access.channel_id
+            place.pool.counter_id()
         );
     }
     let members = rows
@@ -111,7 +131,8 @@ pub struct ResponseProtectedStorageReleased {
 /// The server owner only, who must also pass the access checks of the
 /// storage route. Anyone else gets its 404. Unlike the storage routes it
 /// answers on a frozen or deleted channel, or one with no entitlement:
-/// releasing only gives storage back.
+/// releasing only gives storage back. In a Protected server it stops the
+/// uploads in all its channels.
 #[openapi(tag = "E2EE")]
 #[post("/<target>/protected_storage/release_pending")]
 pub async fn release_pending_protected_uploads(
@@ -126,15 +147,18 @@ pub async fn release_pending_protected_uploads(
     // Steps 2 to 5 and the owner check, but not step 6 (the entitlement):
     // a release only gives bytes back, so the owner of a stopped channel
     // can still stop the uploads that hold its storage (wave-2 audit)
-    let channel_id = authorize_access(db, &user, &session, target.id, Caller::Owner).await?;
+    let place = authorize_access(db, &user, &session, target.id, Caller::Owner).await?;
 
     let released = db
-        .release_chunked_protected_reservations_for_channel(
-            &channel_id,
+        .release_chunked_protected_reservations_for_pool(
+            &place.pool,
             release_day(&Timestamp::now_utc()),
         )
         .await?;
-    log::info!("PROTECTED_STORAGE_RELEASE_PENDING channel={channel_id} released={released}");
+    log::info!(
+        "PROTECTED_STORAGE_RELEASE_PENDING channel={} released={released}",
+        place.pool.counter_id()
+    );
     Ok(Json(ResponseProtectedStorageReleased { released }))
 }
 
@@ -188,9 +212,29 @@ enum Caller {
     Owner,
 }
 
+/// The channel a caller passed the access checks of
+struct Place {
+    channel_id: String,
+    /// Whose storage it uses. From the server, so it is the same once the
+    /// entitlement is gone
+    pool: PoolKey,
+    /// Whether the caller owns the server, by id
+    is_owner: bool,
+}
+
+impl Place {
+    /// Whether the caller sees the numbers of the whole storage
+    fn sees_the_whole(&self) -> bool {
+        match self.pool {
+            PoolKey::Channel(_) => true,
+            PoolKey::Server(_) => self.is_owner,
+        }
+    }
+}
+
 /// A caller that passed every check
 struct Access {
-    channel_id: String,
+    place: Place,
     /// Active or Grace
     entitlement: ChannelEntitlement,
 }
@@ -204,33 +248,31 @@ async fn authorize(
     channel_id: &str,
     caller: Caller,
 ) -> Result<Access> {
-    let channel_id = authorize_access(db, user, session, channel_id, caller).await?;
+    let place = authorize_access(db, user, session, channel_id, caller).await?;
+    let entitlement = live_entitlement(db, &place).await?;
+    Ok(Access { place, entitlement })
+}
 
-    // 6. A missing entitlement refuses, unlike the send's gate
-    let entitlement = db
-        .fetch_channel_entitlement(&channel_id)
+/// Step 6. A missing entitlement refuses, unlike the send's gate
+async fn live_entitlement(db: &Database, place: &Place) -> Result<ChannelEntitlement> {
+    db.fetch_channel_entitlement(&place.channel_id)
         .await?
         .filter(|entitlement| entitlement.allows_text_traffic())
-        .ok_or_else(|| create_error!(ProtTankFrozen))?;
-
-    Ok(Access {
-        channel_id,
-        entitlement,
-    })
+        .ok_or_else(|| create_error!(ProtTankFrozen))
 }
 
 /// Steps 2 to 5 of the file routes' fetch, and the owner check after them;
-/// the channel's id. Steps 3 to 5 and the owner check all miss with the
-/// same `NotFound`: a protected server text channel, access to it (the seat
-/// reconciler's predicate: no bot, no staff), an active seat, and the
-/// calling device in the open Text group.
+/// the channel and its storage. Steps 3 to 5 and the owner check all miss
+/// with the same `NotFound`: a protected server text channel, access to it
+/// (the seat reconciler's predicate: no bot, no staff), an active seat, and
+/// the calling device in the open Text group.
 async fn authorize_access(
     db: &Database,
     user: &User,
     session: &Session,
     channel_id: &str,
     caller: Caller,
-) -> Result<String> {
+) -> Result<Place> {
     // 2
     let device_id = bound_device_id(db, user, session).await?;
 
@@ -267,11 +309,16 @@ async fn authorize_access(
 
     // The owner: the hard id check of the seat-list write (4.3 step 2),
     // never the permission calculus, which grants everything to staff
-    if caller == Caller::Owner && server.owner != user.id {
+    let is_owner = server.owner == user.id;
+    if caller == Caller::Owner && !is_owner {
         return Err(not_found());
     }
 
-    Ok(channel.id().to_string())
+    Ok(Place {
+        channel_id: channel.id().to_string(),
+        pool: PoolKey::of_channel(&server, channel.id()),
+        is_owner,
+    })
 }
 
 /// The limits of a reservation beside the counters it starts from. A value
@@ -302,6 +349,21 @@ fn storage_reading(
     })
 }
 
+/// What a member who is not the owner reads of a Protected server's storage:
+/// the numbers a refused upload of theirs names. The reservation counts
+/// uploads under way into them, so they are in `used` and `reserved` is 0.
+fn own_reading(own: i64, share_limit: i64) -> Result<v0::ResponseProtectedStorage> {
+    if own < 0 {
+        return Err(create_error!(InternalError));
+    }
+    Ok(v0::ResponseProtectedStorage {
+        used: own,
+        reserved: 0,
+        allowance: share_limit,
+        share_limit,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     //! Run under nextest (one process per test): every route test sets the
@@ -310,8 +372,9 @@ mod tests {
     use revolt_database::{
         iso8601_timestamp::{Duration, Timestamp},
         protected_slot_allowance, release_day, BotInformation, ChannelEntitlementState, Database,
-        MlsGroup, MlsMemberDevice, PartialChannel, PartialUser, ProtectedBlobDeletedReason,
-        ProtectedBlobState, ProtectedChannelBlob, ProtectedChannelStorage, Session, User,
+        MlsGroup, MlsMemberDevice, PartialChannel, PartialUser, PoolKey,
+        ProtectedBlobDeletedReason, ProtectedBlobState, ProtectedChannelBlob,
+        ProtectedChannelStorage, Session, User,
     };
     use revolt_models::v0;
     use revolt_permissions::{ChannelPermission, OverrideField};
@@ -320,7 +383,7 @@ mod tests {
     use serde_json::{json, Value};
     use ulid::Ulid;
 
-    use super::{storage_reading, MEMBERS_LIMIT};
+    use super::{own_reading, storage_reading, MEMBERS_LIMIT};
     use crate::routes::mls::text::text_group_id;
     use crate::util::test::{
         ProtectedChannel, TestE2EEDevice, TestHarness, FIXTURE_SLOT_CAP, MEMBER_DEVICE_SEED,
@@ -1820,5 +1883,304 @@ mod tests {
                 pct
             );
         }
+    }
+
+    // -----------------------------------------------------------------------
+    // One storage for all channels of a Protected server
+    // -----------------------------------------------------------------------
+
+    impl Fixture {
+        fn pool(&self) -> PoolKey {
+            PoolKey::Server(self.protected.server.id.clone())
+        }
+
+        /// Turn the fixture's server into a Protected one its channel
+        /// follows. Only a new server is made that way, so its rows are
+        /// written directly.
+        async fn protect_server(&self) {
+            let server_id = self.protected.server.id.as_str();
+            let channel_id = self.channel_id();
+            match &self.harness.db {
+                Database::Reference(reference) => {
+                    reference
+                        .servers
+                        .lock()
+                        .await
+                        .get_mut(server_id)
+                        .expect("the server")
+                        .protected_mode = true;
+                    reference
+                        .channel_entitlements
+                        .lock()
+                        .await
+                        .values_mut()
+                        .find(|entitlement| entitlement.channel_id == channel_id)
+                        .expect("the entitlement")
+                        .server_scope = true;
+                }
+                Database::MongoDb(mongo) => {
+                    use revolt_database::mongodb::bson::{doc, Document};
+
+                    for (collection, filter, field) in [
+                        ("servers", doc! { "_id": server_id }, "protected_mode"),
+                        (
+                            "channel_entitlements",
+                            doc! { "channel_id": channel_id },
+                            "server_scope",
+                        ),
+                    ] {
+                        let written = mongo
+                            .col::<Document>(collection)
+                            .update_one(filter, doc! { "$set": { field: true } })
+                            .await
+                            .expect("raw write");
+                        assert_eq!(written.matched_count, 1, "{collection}");
+                    }
+                }
+            }
+        }
+
+        /// Reserve in `channel_id` of the Protected server, as the upload
+        /// routes do there
+        async fn reserve_in(
+            &self,
+            channel_id: &str,
+            uploader: &str,
+            size: i64,
+            share_pct: u8,
+            chunked: bool,
+        ) -> Result<String> {
+            let row = if chunked {
+                self.chunked_blob(uploader, size)
+            } else {
+                self.blob(uploader, size)
+            };
+            let row = ProtectedChannelBlob {
+                path: ProtectedChannelBlob::object_path(channel_id, &row.id),
+                channel_id: channel_id.to_string(),
+                pool: self.pool().blob_pool(),
+                ..row
+            };
+            let allowance =
+                protected_slot_allowance(PER_SLOT, self.protected.entitlement.slot_cap)?;
+            self.harness
+                .db
+                .insert_protected_blob_reserved(&row, allowance, share_pct)
+                .await?;
+            Ok(row.id)
+        }
+
+        /// Reserve, upload and send in `channel_id` of the Protected server
+        async fn attach_in(&self, channel_id: &str, uploader: &str, size: i64) {
+            let id = self
+                .reserve_in(channel_id, uploader, size, 100, false)
+                .await
+                .expect("the reservation");
+            let db = &self.harness.db;
+            db.mark_protected_blob_uploaded(&id)
+                .await
+                .expect("the upload");
+            db.claim_protected_blobs(
+                channel_id,
+                uploader,
+                &self.member_device.device_id,
+                &Ulid::new().to_string(),
+                std::slice::from_ref(&id),
+            )
+            .await
+            .expect("the claim");
+        }
+    }
+
+    /// The owner reads the storage of the whole server, files of a channel
+    /// the member may not see included. The member reads what they hold in
+    /// all channels, uploads under way included, against their share: the two
+    /// numbers the refusal of a full storage names to them.
+    ///
+    /// Controls: `PoolKey::Channel` in `authorize_access`; answer everyone
+    /// the whole reading; read the member's bytes without their uploads under
+    /// way; `sees_the_whole` true for every seated member.
+    #[test]
+    fn the_owner_reads_the_whole_server_and_a_member_their_own() {
+        crate::util::test::rt().block_on(Box::pin(async {
+            configure(true, true, 50).await;
+            let fixture = Box::pin(fixture()).await;
+            // The channel's own counters are no longer used
+            fixture.store_counters(7, 7).await;
+            fixture.protect_server().await;
+            let (here, member) = (fixture.channel_id(), fixture.member.id.as_str());
+
+            assert_eq!(
+                fixture.reading(&fixture.member_session).await,
+                json!({ "used": 0, "reserved": 0, "allowance": 5_000, "share_limit": 5_000 })
+            );
+
+            fixture.attach_in(here, member, 300).await;
+            fixture
+                .attach_in(OTHER_CHANNEL, &fixture.owner.id, 1_000)
+                .await;
+            for (channel_id, uploader, size, chunked) in [
+                (OTHER_CHANNEL, member, 200, true),
+                (OTHER_CHANNEL, "01SOMEONEELSE0000000000000", 5_000, false),
+                (here, "01ANOTHERONE00000000000000", 3_400, false),
+            ] {
+                fixture
+                    .reserve_in(channel_id, uploader, size, 50, chunked)
+                    .await
+                    .expect("the reservation");
+            }
+
+            assert_eq!(
+                fixture.reading(&fixture.owner_session).await,
+                json!({
+                    "used": 1_300,
+                    "reserved": 8_600,
+                    "allowance": 10_000,
+                    "share_limit": 5_000,
+                })
+            );
+            let own = fixture.reading(&fixture.member_session).await;
+            assert_eq!(
+                own,
+                json!({ "used": 500, "reserved": 0, "allowance": 5_000, "share_limit": 5_000 })
+            );
+
+            // 100 bytes are left, for everyone
+            let full = fixture
+                .reserve_in(here, member, 101, 50, false)
+                .await
+                .expect_err("a full storage");
+            match full.error_type {
+                ErrorType::ProtectedStorageFull { used, allowance } => {
+                    assert_eq!(own["used"], used);
+                    assert_eq!(own["allowance"], allowance);
+                }
+                other => panic!("not the refusal of a full storage: {:?}", other),
+            }
+        }))
+    }
+
+    /// A member's own bytes that can't be right are not served. Control: drop
+    /// the check in `own_reading`.
+    #[test]
+    fn negative_own_bytes_are_not_served() {
+        assert!(own_reading(-1, 10).is_err());
+        let reading = own_reading(3, 10).expect("a reading");
+        assert_eq!(
+            (reading.used, reading.reserved, reading.allowance),
+            (3, 0, 10)
+        );
+        assert_eq!(reading.share_limit, 10);
+    }
+
+    /// The owner's list of uploaders covers every channel, and is still
+    /// answered once the channel's entitlement is gone, while the storage
+    /// route refuses. Nobody else gets it. Controls: the channel's method
+    /// instead of the pool's; ask `live_entitlement` of a server too.
+    #[test]
+    fn the_members_list_of_a_protected_server_adds_up_its_channels() {
+        crate::util::test::rt().block_on(Box::pin(async {
+            configure(true, true, 100).await;
+            let fixture = Box::pin(fixture()).await;
+            fixture.protect_server().await;
+            let member = fixture.member.id.as_str();
+            fixture.attach_in(fixture.channel_id(), member, 300).await;
+            fixture.attach_in(OTHER_CHANNEL, member, 200).await;
+            fixture
+                .attach_in(OTHER_CHANNEL, &fixture.owner.id, 50)
+                .await;
+            let expected = json!({ "members": [
+                { "user_id": member, "bytes": 500 },
+                { "user_id": fixture.owner.id, "bytes": 50 },
+            ] });
+
+            for entitled in [true, false] {
+                if !entitled {
+                    fixture.set_entitlement(None).await;
+                }
+                let answer = fixture
+                    .get(&fixture.owner_session, &fixture.members_path())
+                    .await;
+                assert_eq!(answer.0, Status::Ok, "{:?}", answer);
+                assert_eq!(body(&answer), expected);
+                assert_miss(
+                    &fixture
+                        .get(&fixture.member_session, &fixture.members_path())
+                        .await,
+                    "the member",
+                );
+            }
+            assert_eq!(
+                body(
+                    &fixture
+                        .get(&fixture.owner_session, &fixture.storage_path())
+                        .await
+                )["type"],
+                "ProtTankFrozen"
+            );
+        }))
+    }
+
+    /// The owner's release stops the large uploads in every channel, also
+    /// once the entitlement is gone, and charges them to the server's daily
+    /// counter of each uploader. Those of another server go on. Control: the
+    /// channel's method instead of the pool's.
+    #[test]
+    fn the_owner_releases_the_uploads_of_every_channel_of_the_server() {
+        crate::util::test::rt().block_on(Box::pin(async {
+            configure(true, true, 100).await;
+            let fixture = Box::pin(fixture()).await;
+            fixture.protect_server().await;
+            let member = fixture.member.id.as_str();
+            let mut chunked = Vec::new();
+            for (channel_id, size) in [(fixture.channel_id(), 100), (OTHER_CHANNEL, 200)] {
+                let id = fixture
+                    .reserve_in(channel_id, member, size, 100, true)
+                    .await
+                    .expect("the reservation");
+                chunked.push((channel_id, id));
+            }
+            let mut elsewhere = fixture.chunked_blob(member, 70);
+            elsewhere.server_id = Ulid::new().to_string();
+            elsewhere.channel_id = "01CHANNELOFANOTHERSERVER00".to_string();
+            fixture.put_blob(&elsewhere).await;
+            fixture.set_entitlement(None).await;
+            let day = release_day(&Timestamp::now_utc());
+
+            assert_miss(
+                &fixture
+                    .post(&fixture.member_session, &fixture.release_path())
+                    .await,
+                "the member",
+            );
+            let answer = fixture
+                .post(&fixture.owner_session, &fixture.release_path())
+                .await;
+            assert_eq!(answer.0, Status::Ok, "{:?}", answer);
+            assert_eq!(body(&answer), json!({ "released": 2 }));
+
+            for (channel_id, id) in &chunked {
+                let row = fixture.stored_blob(channel_id, id).await;
+                assert_eq!(row.state, ProtectedBlobState::Deleted, "{:?}", row);
+            }
+            let row = fixture
+                .stored_blob(&elsewhere.channel_id, &elsewhere.id)
+                .await;
+            assert_eq!(row.state, ProtectedBlobState::Reserved, "{:?}", row);
+
+            // The route charges the UTC day it ran on
+            let mut days = vec![day, release_day(&Timestamp::now_utc())];
+            days.dedup();
+            let mut released = 0;
+            for day in days {
+                released += fixture
+                    .harness
+                    .db
+                    .fetch_protected_pool_released_bytes(&fixture.pool(), member, day)
+                    .await
+                    .expect("the counter");
+            }
+            assert_eq!(released, 300);
+        }))
     }
 }

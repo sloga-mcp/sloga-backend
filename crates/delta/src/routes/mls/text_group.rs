@@ -1,15 +1,10 @@
-use std::collections::HashSet;
-
-use iso8601_timestamp::{Duration, Timestamp};
-use revolt_database::{
-    mls_text_rejoin_window_seconds, util::reference::Reference, Database, MlsGroup, MlsGroupKind,
-    Session, User,
-};
-use revolt_models::v0::{self, UserFlags};
-use revolt_result::{create_error, Error, ErrorType, Result};
+use revolt_database::{util::reference::Reference, Database, MlsGroupKind, Session, User};
+use revolt_models::v0;
+use revolt_result::{create_error, Error, Result};
 use rocket::{serde::json::Json, State};
 
 use super::TextGate;
+use crate::routes::servers::protected_state::{seated_users, text_group_answer};
 
 /// # Fetch Text Group
 ///
@@ -56,143 +51,11 @@ pub async fn fetch_text_group(
         .await?
         .ok_or_else(no_text_group)?;
 
-    // Seated = an ACTIVE seat in this channel, `require_seated`'s predicate
-    // (§2.3: a cooling seat is not a seat), read once for the caller and
-    // for the intent filter alike
-    let seated: HashSet<String> = db
-        .fetch_channel_seats(channel.id())
-        .await?
-        .into_iter()
-        .filter(|seat| seat.channel_id == channel.id() && seat.is_active())
-        .map(|seat| seat.user_id)
-        .collect();
-    let response = if seated.contains(&user.id) {
-        seated_response(db, &user, channel.id(), &seated, group).await?
-    } else {
-        group.into_text_group_response()
-    };
-
-    // A stored Text group always carries its generation. One without is
-    // corrupt, and a 404 would invite a fresh create over it.
-    response
-        .map(Json)
-        .ok_or_else(|| create_error!(InternalError))
-}
-
-/// The seated caller's body (§7.2): the stored join intents of SEATED users
-/// still inside the Text window (§6.3 "Async Text join"; the bridge keeps
-/// those of this group newer than the device's `member_added.at`), the
-/// pending device removals and `signer_lost`, relabelled
-/// `account_unavailable` while the signer user's account is unavailable
-/// (#222), or derived for the signer user when nothing is stored (#228)
-async fn seated_response(
-    db: &Database,
-    user: &User,
-    channel_id: &str,
-    seated: &HashSet<String>,
-    group: MlsGroup,
-) -> Result<Option<v0::ResponseTextGroup>> {
-    let window = mls_text_rejoin_window_seconds(
-        revolt_config::config()
-            .await
-            .features
-            .protected_channels
-            .text_rejoin_window_secs,
-    );
-    // The driver's rule-6 bound (`created_at >= start`). A window reaching
-    // before the epoch has no lower bound.
-    let window_start = Timestamp::now_utc().checked_sub(Duration::seconds(window));
-    let intents: Vec<_> = db
-        .fetch_mls_join_intents_for_group(&group.id)
-        .await?
-        .into_iter()
-        .filter(|intent| seated.contains(&intent.user_id))
-        .filter(|intent| window_start.is_none_or(|start| intent.created_at >= start))
-        .collect();
-
-    let signer_account_unavailable = match &group.signer_lost {
-        Some(lost) => signer_user_unavailable(db, &lost.user_id).await?,
-        None => false,
-    };
-
-    let Some(mut response) =
-        group.into_text_group_response_for_seated(intents, signer_account_unavailable)
-    else {
-        return Ok(None);
-    };
-    if response.signer_lost.is_none() {
-        response.signer_lost = derived_signer_lost(db, user, channel_id).await?;
-    }
-
-    Ok(Some(response))
-}
-
-/// Whether `user`'s account is unavailable at `now` (#222): Deleted,
-/// Banned, or SuspendedUntil while the suspension is in effect. An elapsed
-/// timed suspension keeps its flag until the next login, so its end time
-/// decides; one without an end time is indefinite.
-fn account_unavailable(user: &User, now: Timestamp) -> bool {
-    let flags = user.flags.unwrap_or_default();
-    if flags & (UserFlags::Deleted as i32 | UserFlags::Banned as i32) != 0 {
-        return true;
-    }
-
-    flags & UserFlags::SuspendedUntil as i32 != 0
-        && user
-            .suspended_until
-            .as_ref()
-            .is_none_or(|until| *until > now)
-}
-
-/// [`account_unavailable`] for the stored `signer_lost`'s user, read now.
-/// A signer user with no user row at all is unavailable too.
-async fn signer_user_unavailable(db: &Database, user_id: &str) -> Result<bool> {
-    match db.fetch_user(user_id).await {
-        Ok(signer) => Ok(account_unavailable(&signer, Timestamp::now_utc())),
-        Err(error) if matches!(error.error_type, ErrorType::NotFound) => Ok(true),
-        Err(error) => Err(error),
-    }
-}
-
-/// #228: for a caller who is the stored list's signer USER, a `signer_lost`
-/// derived at read time when none is stored but the list's signer device
-/// has no registered identity (the authority-less solo owner, a revocation
-/// with `formats_v2` off), so its UI can offer recovery. Never stored, and
-/// send gating still reads the stored flag only (§7.2). The cause follows
-/// #222; `at` is the list's `updated_at` (no loss time is recorded, and a
-/// fixed value keeps repeated reads equal).
-async fn derived_signer_lost(
-    db: &Database,
-    user: &User,
-    channel_id: &str,
-) -> Result<Option<v0::MlsSignerLostInfo>> {
-    let Some(list) = db.fetch_seat_list(channel_id).await? else {
-        return Ok(None);
-    };
-    if list.signer_user_id != user.id {
-        return Ok(None);
-    }
-
-    match db
-        .fetch_e2ee_identity(&list.signer_user_id, &list.signer_device_id)
+    // Read once for the caller and for the intent filter alike
+    let seated = seated_users(db, channel.id()).await?;
+    text_group_answer(db, &user, channel.id(), &seated, group)
         .await
-    {
-        Ok(_) => return Ok(None),
-        Err(error) if matches!(error.error_type, ErrorType::NotFound) => {}
-        Err(error) => return Err(error),
-    }
-
-    let cause = if account_unavailable(user, Timestamp::now_utc()) {
-        v0::MlsSignerLostCause::AccountUnavailable
-    } else {
-        v0::MlsSignerLostCause::DeviceRevoked
-    };
-    Ok(Some(v0::MlsSignerLostInfo {
-        user_id: list.signer_user_id,
-        device_id: list.signer_device_id,
-        cause,
-        at: list.updated_at,
-    }))
+        .map(Json)
 }
 
 /// The one `NotFound` this route answers, for a missing channel, a channel

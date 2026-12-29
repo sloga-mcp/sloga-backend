@@ -24,37 +24,47 @@
 //! claims always write a common document and one of them is retried, and
 //! then sees the other's result.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::result::Result as StdResult;
+use std::time::{Duration, SystemTime};
 
-use bson::{Bson, Document};
+use bson::{Bson, Document, RawDocumentBuf};
+use futures::TryStreamExt;
 use iso8601_timestamp::Timestamp;
 use mongodb::error::{TRANSIENT_TRANSACTION_ERROR, UNKNOWN_TRANSACTION_COMMIT_RESULT};
 use mongodb::options::{ReadConcern, WriteConcern};
 use mongodb::ClientSession;
 use revolt_result::Result;
 use serde::de::DeserializeOwned;
+use ulid::Ulid;
 
 use crate::{
     channel_seats_used, check_channel_protectable, check_channel_wipeable,
     check_protect_genesis_history, check_text_first_generation, check_text_successor,
-    is_genesis_reprotect, plan_seat_list_write, prepare_text_group, report_signer_lost,
-    seat_list_channel_server, seat_release_terms, submitted_history_boundary, Channel,
-    ChannelEntitlement, ChannelSeat, E2EEIdentity, HistoryWipe, MlsGroup, MlsGroupCreateOutcome,
-    MlsPendingDeviceRemoval, MlsSignerLost, MlsSignerLostCause, MongoDb, ProtectedHistory,
+    is_genesis_reprotect, mirrored_entitlement, plan_new_protected_channel, plan_seat_list_write,
+    prepare_text_group, report_signer_lost, seat_list_channel_server, seat_release_terms,
+    slot_releases, submitted_history_boundary, Channel, ChannelEntitlement, ChannelSeat,
+    E2EEIdentity, HistoryWipe, MlsGroup, MlsGroupCreateOutcome, MlsJoinIntent,
+    MlsPendingDeviceRemoval, MlsSignerLost, MlsSignerLostCause, MongoDb, NewProtectedChannel,
+    ProtServerLaunch, ProtectedChannelRows, ProtectedHistory, RatelimitEvent, RatelimitEventType,
     SeatList, SeatListBody, SeatListCaller, SeatListSnapshot, SeatListSubmission,
     SeatListWriteDecision, SeatListWriteInput, SeatListWriteKind, SeatListWriteOutcome,
-    SeatReleaseCause, TextGroupCreator, MAX_CHANNEL_SLOT_CAP,
+    SeatListWritePlan, SeatReleaseCause, ServerChannelLimits, ServerProtection, SlotRelease,
+    TextGroupCreator, UnreadableRow, MAX_CHANNEL_SLOT_CAP,
 };
 
-use super::reference::{is_derived_text_group_id, log_call_squat_evicted, returned_signer_clears};
+use super::reference::{
+    is_derived_text_group_id, limited_at, log_call_squat_evicted, returned_signer_clears,
+};
 use super::{AbstractProtectedChannels, SeatListFlags};
 
-const COL_CHANNELS: &str = "channels";
-const COL_SERVERS: &str = "servers";
-const COL_SERVER_MEMBERS: &str = "server_members";
-const COL_ENTITLEMENTS: &str = "channel_entitlements";
-const COL_SEATS: &str = "channel_seats";
-const COL_SEAT_LISTS: &str = "channel_seat_lists";
+pub(in crate::models) const COL_CHANNELS: &str = "channels";
+pub(in crate::models) const COL_SERVERS: &str = "servers";
+pub(in crate::models) const COL_PROTECTIONS: &str = "server_protections";
+pub(in crate::models) const COL_SERVER_MEMBERS: &str = "server_members";
+pub(in crate::models) const COL_ENTITLEMENTS: &str = "channel_entitlements";
+pub(in crate::models) const COL_SEATS: &str = "channel_seats";
+pub(in crate::models) const COL_SEAT_LISTS: &str = "channel_seat_lists";
 const COL_GROUPS: &str = "mls_groups";
 const COL_COMMITS: &str = "mls_commits";
 const COL_HISTORY_LINKS: &str = "mls_history_links";
@@ -67,6 +77,9 @@ const COL_E2EE_QUEUE: &str = "e2ee_queue";
 /// sign-in clear also bumps `txn_serial` on the returning device's row, and
 /// changes no identity field.
 const COL_E2EE_IDENTITY: &str = "e2ee_identity";
+/// Owned by the stored limits (`ratelimit_events/ops/mongodb.rs`); only read
+/// here
+const COL_RATELIMIT_EVENTS: &str = "ratelimit_events";
 
 // `txn_serial` is a serialization counter written by `MongoDb::touch`. It
 // exists only so a transaction that merely READS a document can still write
@@ -119,7 +132,7 @@ const RETRY_BACKOFF_BASE_MS: u64 = 20;
 const RETRY_BACKOFF_CAP_MS: u64 = 320;
 
 /// Why one transaction attempt stopped
-enum TxnFail {
+pub(in crate::models) enum TxnFail {
     /// A driver error. Retried when it carries `TransientTransactionError`.
     Mongo {
         error: mongodb::error::Error,
@@ -143,9 +156,9 @@ impl From<revolt_result::Error> for TxnFail {
     }
 }
 
-type Attempt<T> = std::result::Result<T, TxnFail>;
+pub(in crate::models) type Attempt<T> = std::result::Result<T, TxnFail>;
 
-fn db_err(
+pub(in crate::models) fn db_err(
     operation: &'static str,
     collection: &'static str,
 ) -> impl FnOnce(mongodb::error::Error) -> TxnFail {
@@ -158,7 +171,7 @@ fn db_err(
 
 /// A duplicate-key write error (code 11000) is a lost race on a unique
 /// index; inside a transaction it is retried as a conflict
-fn dup_or_db_err(
+pub(in crate::models) fn dup_or_db_err(
     operation: &'static str,
     collection: &'static str,
 ) -> impl FnOnce(mongodb::error::Error) -> TxnFail {
@@ -187,17 +200,23 @@ fn is_duplicate_key(error: &mongodb::error::Error) -> bool {
     )
 }
 
-fn is_transient(error: &mongodb::error::Error) -> bool {
+pub(in crate::models) fn is_transient(error: &mongodb::error::Error) -> bool {
     error.contains_label(TRANSIENT_TRANSACTION_ERROR)
 }
 
 /// Typed writes serialize `Timestamp` as Int64 unix milliseconds; every
 /// hand-built document must use the same encoding (see `mls/ops/mongodb.rs`)
-fn timestamp_bson(at: &Timestamp) -> Bson {
+pub(in crate::models) fn timestamp_bson(at: &Timestamp) -> Bson {
     Bson::Int64(
         at.duration_since(Timestamp::UNIX_EPOCH)
             .whole_milliseconds() as i64,
     )
+}
+
+/// The timestamp a projected field holds, `None` when it is not one
+fn timestamp_of(value: &Bson) -> Option<Timestamp> {
+    let millis = value.as_i64()?;
+    Timestamp::UNIX_EPOCH.checked_add(iso8601_timestamp::Duration::milliseconds(millis))
 }
 
 /// A hand-built `pending_device_removals` entry
@@ -211,7 +230,7 @@ fn pending_device_bson(pending: &MlsPendingDeviceRemoval) -> Document {
 
 /// A serde enum (`SeatReleaseCause`, `MlsSignerLostCause`) as its stored
 /// snake_case string
-fn enum_bson<T: serde::Serialize>(value: &T) -> Attempt<Bson> {
+pub(in crate::models) fn enum_bson<T: serde::Serialize>(value: &T) -> Attempt<Bson> {
     bson::to_bson(value).map_err(|_| TxnFail::Refuse(create_error!(InternalError)))
 }
 
@@ -265,7 +284,7 @@ type LostSigners = Vec<(String, MlsSignerLost)>;
 /// out lets the winner commit first. Exponential (20, 40, 80, 160, then
 /// 320 ms every time) with the upper half jittered, so a herd of losers
 /// does not retry in lockstep.
-async fn retry_backoff(attempt_no: u32) {
+pub(in crate::models) async fn retry_backoff(attempt_no: u32) {
     let ceiling =
         (RETRY_BACKOFF_BASE_MS << attempt_no.saturating_sub(1).min(4)).min(RETRY_BACKOFF_CAP_MS);
     let wait = {
@@ -278,12 +297,14 @@ async fn retry_backoff(attempt_no: u32) {
 /// Whether a failed attempt may be retried. The first attempt always gets
 /// one retry, however long it took: a lost race is answered by re-reading
 /// once. Later retries only inside the time budget and the attempt backstop.
-fn may_retry(attempt_no: u32, started: std::time::Instant) -> bool {
+pub(in crate::models) fn may_retry(attempt_no: u32, started: std::time::Instant) -> bool {
     attempt_no == 1
         || (attempt_no < MAX_TRANSACTION_ATTEMPTS && started.elapsed() < TRANSACTION_RETRY_BUDGET)
 }
 
-async fn commit_with_retry(session: &mut ClientSession) -> mongodb::error::Result<()> {
+pub(in crate::models) async fn commit_with_retry(
+    session: &mut ClientSession,
+) -> mongodb::error::Result<()> {
     let mut tries = 0;
     loop {
         tries += 1;
@@ -300,7 +321,7 @@ async fn commit_with_retry(session: &mut ClientSession) -> mongodb::error::Resul
     }
 }
 
-async fn find_all<T>(
+pub(in crate::models) async fn find_all<T>(
     collection: &mongodb::Collection<T>,
     filter: Document,
     session: &mut ClientSession,
@@ -390,6 +411,8 @@ macro_rules! run_transaction {
         }
     }};
 }
+
+pub(in crate::models) use run_transaction;
 
 impl MongoDb {
     /// A real write (`$inc` of `txn_serial`) to a document this
@@ -837,6 +860,43 @@ impl MongoDb {
         Ok(channel_ids.into_iter().collect())
     }
 
+    /// Every row of `collection` that `filter` finds, each with its string
+    /// `key` and its id (empty if that is no string). A row that can't be
+    /// decoded is `Err` and logged by its key; a failed read, and a row
+    /// without that key, fail it all.
+    pub(in crate::models) async fn find_told_apart<T: DeserializeOwned>(
+        &self,
+        collection: &'static str,
+        key: &str,
+        filter: Document,
+    ) -> Result<Vec<(String, String, StdResult<T, UnreadableRow>)>> {
+        let failed = |error: mongodb::error::Error| {
+            revolt_config::capture_internal_error!(error);
+            create_database_error!("find", collection)
+        };
+        let mut cursor = self
+            .col::<RawDocumentBuf>(collection)
+            .find(filter)
+            .await
+            .map_err(failed)?;
+
+        let mut rows = Vec::new();
+        while let Some(row) = cursor.try_next().await.map_err(failed)? {
+            let found = row
+                .get_str(key)
+                .map_err(|_| create_database_error!("decode", collection))?
+                .to_string();
+            let id = row.get_str("_id").unwrap_or_default().to_string();
+            // As the driver decodes a typed row
+            let row = bson::from_slice::<T>(row.as_bytes()).map_err(|_| {
+                log::error!("a row can't be decoded: collection={collection} {key}={found}");
+                UnreadableRow
+            });
+            rows.push((found, id, row));
+        }
+        Ok(rows)
+    }
+
     async fn snapshot_attempt(
         &self,
         session: &mut ClientSession,
@@ -873,6 +933,8 @@ impl MongoDb {
         // FIRST write: the open Text group whose hash and pending removals
         // this write updates (see `claim_groups_first`). Claim order
         // (decision 13 (W2)): groups -> servers -> server_members -> seats.
+        // In a Protected server: groups -> servers -> server_protections ->
+        // channel_entitlements -> server_members -> seats -> server_slots.
         self.claim_groups_first(
             session,
             doc! { "channel_id": channel_id, "open": true, "kind": KIND_TEXT },
@@ -959,6 +1021,17 @@ impl MongoDb {
         }
 
         let entitlement = self.find_entitlement(session, channel_id).await?;
+
+        // The slots of the channel's server, while it takes new people. The
+        // read is a projection and a server without a readable grant takes
+        // none, so a list that only removes people lands whatever it holds
+        let slot_cap = match &entitlement {
+            Some(entitlement) if entitlement.server_scope && kind == SeatListWriteKind::Put => {
+                self.active_slot_cap(session, &entitlement.server_id)
+                    .await?
+            }
+            _ => None,
+        };
         if let Some(server_id) = &protect_server {
             if !entitlement.as_ref().is_some_and(|entitlement| {
                 entitlement.is_active() && entitlement.server_id == *server_id
@@ -993,6 +1066,7 @@ impl MongoDb {
             seats: &seats,
             text_group: text_group.as_ref(),
             allow_claims,
+            server_slots: slot_cap.is_some(),
             formats_v2: flags.formats_v2,
             history_setting: flags.history_setting,
             wipe_history,
@@ -1029,6 +1103,20 @@ impl MongoDb {
                         .as_ref()
                         .map(|entitlement| entitlement.server_id.as_str()))
                     .ok_or_else(|| TxnFail::Refuse(create_error!(InvalidOperation)))?;
+                // In a Protected server its grant and the channel's row
+                // come before the members. The write of the grant is what
+                // two claims for the last slot meet on
+                if let Some(entitlement) = entitlement.as_ref().filter(|row| row.server_scope) {
+                    if slot_cap.is_some() {
+                        self.claim_active_grant(session, server_id).await?;
+                    }
+                    self.touch(
+                        session,
+                        COL_ENTITLEMENTS,
+                        doc! { "_id": &entitlement.id, "slot_cap": entitlement.slot_cap as i64 },
+                    )
+                    .await?;
+                }
                 self.claim_members(session, server_id, &plan.claimed)
                     .await?;
             }
@@ -1038,7 +1126,7 @@ impl MongoDb {
         // it too, so an admin grant that lowers `slot_cap` (which reads the
         // seats and writes the entitlement) conflicts instead of skewing
         if let (SeatListWriteDecision::Apply(plan), Some(entitlement)) = (&decision, &entitlement) {
-            if !plan.claimed.is_empty() {
+            if !plan.claimed.is_empty() && !entitlement.server_scope {
                 self.touch(
                     session,
                     COL_ENTITLEMENTS,
@@ -1055,6 +1143,13 @@ impl MongoDb {
             text_group.as_ref(),
         )
         .await?;
+
+        if let (SeatListWriteDecision::Apply(plan), Some(entitlement)) = (&decision, &entitlement) {
+            if entitlement.server_scope {
+                self.write_slots(session, &entitlement.server_id, plan, slot_cap, now)
+                    .await?;
+            }
+        }
 
         if kind == SeatListWriteKind::Protect {
             // No `last_message_id` filter (7.2 "S4"): the in-transaction
@@ -1117,6 +1212,151 @@ impl MongoDb {
         }
 
         Ok(decision.outcome())
+    }
+
+    /// `create_protected_channel`: the server, its grant, the reservation,
+    /// the channel's rows, the channel itself (already protected) and its
+    /// first list with every seat and slot, in one transaction
+    async fn create_protected_channel_attempt(
+        &self,
+        session: &mut ClientSession,
+        new: &NewProtectedChannel,
+        submission: &SeatListSubmission,
+        flags: SeatListFlags,
+        limits: ServerChannelLimits,
+        now: Timestamp,
+    ) -> Attempt<SeatListWriteOutcome> {
+        let channel_id = new.channel.id();
+
+        // The byte-identical retry of a create that landed, before anything
+        // that create made false (the reservation, the channel limit)
+        if let Some(stored) = self.find_channel(session, channel_id).await? {
+            if seat_list_channel_server(&stored) == Some(new.server_id.as_str()) {
+                if let Some(outcome) = self
+                    .genesis_reprotect_attempt(session, channel_id, submission)
+                    .await?
+                {
+                    return Ok(outcome);
+                }
+            }
+            return Err(TxnFail::Refuse(create_error!(InvalidOperation)));
+        }
+
+        // Every create in a server writes its row, so the counts below are
+        // exact at commit
+        let before = self
+            .col::<Document>(COL_SERVERS)
+            .find_one_and_update(
+                doc! { "_id": &new.server_id, "owner": &new.owner_id, "protected_mode": true },
+                doc! { "$push": { "channels": channel_id }, "$inc": { "txn_serial": 1_i64 } },
+            )
+            .projection(doc! { "channels": 1 })
+            .session(&mut *session)
+            .await
+            .map_err(db_err("find_one_and_update", COL_SERVERS))?;
+        let Some(before) = before else {
+            return Err(self
+                .refuse_server(session, &new.server_id, &new.owner_id)
+                .await?);
+        };
+        let total = before.get_array("channels").map_or(0, Vec::len);
+        let text = self
+            .col::<Document>(COL_CHANNELS)
+            .count_documents(doc! {
+                "server": &new.server_id,
+                "channel_type": "TextChannel",
+                "no_text": { "$ne": true }
+            })
+            .session(&mut *session)
+            .await
+            .map_err(db_err("count_documents", COL_CHANNELS))?;
+        limits.check(text as usize, total)?;
+
+        self.claim_active_grant(session, &new.server_id).await?;
+        let protection: ServerProtection = self
+            .col::<ServerProtection>(COL_PROTECTIONS)
+            .find_one(doc! { "_id": &new.server_id })
+            .session(&mut *session)
+            .await
+            .map_err(db_err("find_one", COL_PROTECTIONS))?
+            .ok_or_else(|| TxnFail::Refuse(create_error!(InvalidOperation)))?;
+
+        self.take_reservation(session, channel_id, &new.server_id, &new.owner_id, now)
+            .await?;
+
+        let entitlement = mirrored_entitlement(&protection, channel_id, now)?;
+        self.col::<ChannelEntitlement>(COL_ENTITLEMENTS)
+            .insert_one(&entitlement)
+            .session(&mut *session)
+            .await
+            .map_err(dup_or_db_err("insert_one", COL_ENTITLEMENTS))?;
+        self.col::<Channel>(COL_CHANNELS)
+            .insert_one(&new.channel)
+            .session(&mut *session)
+            .await
+            .map_err(dup_or_db_err("insert_one", COL_CHANNELS))?;
+
+        let decision = plan_seat_list_write(&SeatListWriteInput {
+            kind: SeatListWriteKind::Protect,
+            channel_id,
+            submission,
+            stored: None,
+            entitlement: Some(&entitlement),
+            seats: &[],
+            text_group: None,
+            allow_claims: true,
+            server_slots: true,
+            formats_v2: flags.formats_v2,
+            history_setting: flags.history_setting,
+            wipe_history: None,
+            text_group_users: &BTreeSet::new(),
+            removal_reason: None,
+            recovery_signer_rule: flags.recovery_signer_rule,
+            // A genesis has no stored list to follow from
+            caller: None,
+            now,
+        })?;
+        let SeatListWriteDecision::Apply(plan) = &decision else {
+            return Err(TxnFail::Refuse(create_error!(InternalError)));
+        };
+        self.claim_members(session, &new.server_id, &plan.claimed)
+            .await?;
+        self.apply_decision(session, &decision, None, None).await?;
+        self.write_slots(
+            session,
+            &new.server_id,
+            plan,
+            Some(entitlement.slot_cap),
+            now,
+        )
+        .await?;
+
+        Ok(decision.outcome())
+    }
+
+    /// What a list write does to its server's slots: the seats it claims,
+    /// then the ones it releases
+    async fn write_slots(
+        &self,
+        session: &mut ClientSession,
+        server_id: &str,
+        plan: &SeatListWritePlan,
+        slot_cap: Option<u32>,
+        now: Timestamp,
+    ) -> Attempt<()> {
+        if !plan.claimed.is_empty() {
+            self.claim_slots(
+                session,
+                server_id,
+                &plan.row.id,
+                &plan.claimed,
+                slot_cap.filter(|_| !plan.signer_returns),
+                now,
+            )
+            .await?;
+        }
+        let releases = slot_releases(plan.seat_rows.iter().filter(|seat| !seat.is_active()));
+        self.release_slots(session, server_id, &releases).await
     }
 
     /// M9: delete the Call squat at a Text create's id with its Call-plane
@@ -1333,20 +1573,88 @@ impl MongoDb {
         Ok((MlsGroupCreateOutcome::Created, evicted))
     }
 
-    /// The channel ids of every entitlement of `server_id`, read through a
-    /// `channel_id` projection. A scoped release runs on every join, kick,
-    /// leave and ban in the server, so decoding whole entitlement rows here
-    /// would let one undecodable row of an unrelated channel fail all of
+    /// The channel id of every entitlement `filter` matches, and the server
+    /// whose slots its seats count in (`None` for a channel granted on its
+    /// own), read through a projection. A scoped release runs on every join,
+    /// kick, leave and ban in the server, so decoding whole entitlement rows
+    /// here would let one undecodable row of an unrelated channel fail all of
     /// them (W2a audit WA#6). A row whose `channel_id` itself is not a
     /// string still fails the release: the scope cannot leave out a channel
     /// the user may hold a seat in.
-    async fn entitled_channel_ids(
+    async fn entitled_channels(
         &self,
         session: &mut ClientSession,
-        server_id: &str,
-    ) -> Attempt<Vec<String>> {
-        self.projected_channel_ids(session, COL_ENTITLEMENTS, doc! { "server_id": server_id })
+        filter: Document,
+    ) -> Attempt<BTreeMap<String, Option<String>>> {
+        let mut cursor = self
+            .col::<Document>(COL_ENTITLEMENTS)
+            .find(filter)
+            .projection(doc! { "channel_id": 1, "server_id": 1, "server_scope": 1 })
+            .session(&mut *session)
             .await
+            .map_err(db_err("find", COL_ENTITLEMENTS))?;
+
+        let mut channels = BTreeMap::new();
+        while let Some(row) = cursor.next(&mut *session).await {
+            let row = row.map_err(db_err("find", COL_ENTITLEMENTS))?;
+            let field = |name: &str| {
+                row.get_str(name)
+                    .map(str::to_string)
+                    .map_err(|_| create_database_error!("find", COL_ENTITLEMENTS))
+            };
+            let slots_of = match row.get_bool("server_scope") {
+                Ok(true) => Some(field("server_id")?),
+                _ => None,
+            };
+            channels.insert(field("channel_id")?, slots_of);
+        }
+        Ok(channels)
+    }
+
+    /// What deleting `channel_id` does to its server's slots: every active
+    /// seat is released on the normal terms, and a released one still holds
+    /// its cooldown. Seats are read through a projection, and one that does
+    /// not say whose it is is left out: deleting must go on
+    async fn deleted_seat_releases(
+        &self,
+        session: &mut ClientSession,
+        channel_id: &str,
+        now: Timestamp,
+    ) -> Attempt<Vec<SlotRelease>> {
+        let in_group = self.text_group_user_ids(session, channel_id).await?;
+        let mut cursor = self
+            .col::<Document>(COL_SEATS)
+            .find(doc! { "channel_id": channel_id })
+            .projection(doc! {
+                "user_id": 1,
+                "released_at": 1,
+                "cooldown_until": 1,
+                "keys_received_at": 1
+            })
+            .session(&mut *session)
+            .await
+            .map_err(db_err("find", COL_SEATS))?;
+
+        let mut releases = Vec::new();
+        while let Some(row) = cursor.next(&mut *session).await {
+            let row = row.map_err(db_err("find", COL_SEATS))?;
+            let Ok(user_id) = row.get_str("user_id") else {
+                continue;
+            };
+            let cooldown_until = if has_value(&row, "released_at") {
+                row.get("cooldown_until").and_then(timestamp_of)
+            } else {
+                let keys_received =
+                    has_value(&row, "keys_received_at") || in_group.contains(user_id);
+                seat_release_terms(keys_received, SeatReleaseCause::ServerRemoval, now)?.1
+            };
+            releases.push(SlotRelease {
+                user_id: user_id.to_string(),
+                channel_ids: vec![channel_id.to_string()],
+                cooldown_until,
+            });
+        }
+        Ok(releases)
     }
 
     /// The `channel_id` of every `collection` row matching `filter`, read
@@ -1527,10 +1835,16 @@ impl MongoDb {
         // first operation; scoped, it follows the one entitlement read.
         let mut claim = doc! { "open": true, "kind": KIND_TEXT, "members.user_id": user_id };
 
-        let scope: Option<Vec<String>> = match server_id {
-            Some(server_id) => Some(self.entitled_channel_ids(session, server_id).await?),
+        let entitled = match server_id {
+            Some(server_id) => Some(
+                self.entitled_channels(session, doc! { "server_id": server_id })
+                    .await?,
+            ),
             None => None,
         };
+        let scope: Option<Vec<String>> = entitled
+            .as_ref()
+            .map(|entitled| entitled.keys().cloned().collect());
         if let Some(scope) = &scope {
             claim.insert("channel_id", doc! { "$in": scope });
         }
@@ -1570,9 +1884,40 @@ impl MongoDb {
                 seat_channels.iter().cloned().partition(|channel_id| {
                     stamped.contains(channel_id) || in_group.contains(channel_id)
                 });
+
+            // The servers whose slots these seats count in. An unscoped
+            // release (an account being deleted) has read no entitlement yet
+            let entitled = match entitled {
+                Some(entitled) => entitled,
+                None => {
+                    self.entitled_channels(
+                        session,
+                        doc! { "channel_id": { "$in": &seat_channels }, "server_scope": true },
+                    )
+                    .await?
+                }
+            };
+            let mut slot_releases = BTreeMap::<String, SlotRelease>::new();
+
             for (channels, keys_received) in [(cool, true), (free, false)] {
                 if channels.is_empty() {
                     continue;
+                }
+                let (_, cooldown_until) =
+                    seat_release_terms(keys_received, SeatReleaseCause::ServerRemoval, now)?;
+                for channel_id in &channels {
+                    if let Some(Some(server_id)) = entitled.get(channel_id) {
+                        let release =
+                            slot_releases
+                                .entry(server_id.clone())
+                                .or_insert_with(|| SlotRelease {
+                                    user_id: user_id.to_string(),
+                                    channel_ids: Vec::new(),
+                                    cooldown_until: None,
+                                });
+                        release.channel_ids.push(channel_id.clone());
+                        release.cooldown_until = release.cooldown_until.max(cooldown_until);
+                    }
                 }
                 self.release_seats_matching(
                     session,
@@ -1586,6 +1931,9 @@ impl MongoDb {
                     now,
                 )
                 .await?;
+            }
+            for (server_id, release) in slot_releases {
+                self.release_slots(session, &server_id, &[release]).await?;
             }
         }
         affected.extend(seat_channels);
@@ -1714,6 +2062,19 @@ impl MongoDb {
                 operation: "update_many",
                 collection: COL_SEATS,
             });
+        }
+
+        // The seat's slot, when the channel follows its server
+        let entitled = self
+            .entitled_channels(session, doc! { "channel_id": channel_id })
+            .await?;
+        if let Some(Some(server_id)) = entitled.get(channel_id) {
+            let release = SlotRelease {
+                user_id: user_id.to_string(),
+                channel_ids: vec![channel_id.to_string()],
+                cooldown_until: seat_release_terms(keys_received, cause, now)?.1,
+            };
+            self.release_slots(session, server_id, &[release]).await?;
         }
 
         let open_member = doc! {
@@ -1984,13 +2345,31 @@ impl MongoDb {
         Ok(cleared.into_iter().collect())
     }
 
-    async fn delete_attempt(&self, session: &mut ClientSession, channel_id: &str) -> Attempt<()> {
+    async fn delete_attempt(
+        &self,
+        session: &mut ClientSession,
+        channel_id: &str,
+        now: Timestamp,
+    ) -> Attempt<()> {
         // FIRST operation: the Text groups this cascade deletes
         self.claim_groups_first(
             session,
             doc! { "channel_id": channel_id, "kind": KIND_TEXT },
         )
         .await?;
+
+        // The seats go, but not the cooldowns they would have left on their
+        // server's slots: read before anything is deleted, and written last
+        let entitled = self
+            .entitled_channels(session, doc! { "channel_id": channel_id })
+            .await?;
+        let slot_server = entitled.get(channel_id).cloned().flatten();
+        let mut slot_releases = Vec::new();
+        if let Some(server_id) = &slot_server {
+            slot_releases = self.deleted_seat_releases(session, channel_id, now).await?;
+            // If the server is ending, this can't be undone any more
+            self.mark_ending_final(session, server_id).await?;
+        }
 
         self.col::<Document>(COL_ENTITLEMENTS)
             .delete_many(doc! { "channel_id": channel_id })
@@ -2052,6 +2431,10 @@ impl MongoDb {
             .await
             .map_err(db_err("delete_one", COL_HISTORY_WIPE_LEASES))?;
 
+        if let Some(server_id) = &slot_server {
+            self.release_slots(session, server_id, &slot_releases)
+                .await?;
+        }
         Ok(())
     }
 }
@@ -2143,6 +2526,128 @@ impl AbstractProtectedChannels for MongoDb {
             .snapshot_attempt(&mut session, channel_id))
     }
 
+    async fn fetch_readable_channels(&self, ids: &[String]) -> Result<(Vec<Channel>, Vec<String>)> {
+        let mut channels = Vec::new();
+        let mut unreadable = Vec::new();
+        let filter = doc! { "_id": { "$in": ids } };
+        for (id, _, row) in self
+            .find_told_apart::<Channel>(COL_CHANNELS, "_id", filter)
+            .await?
+        {
+            match row {
+                Ok(channel) => channels.push(channel),
+                Err(UnreadableRow) => unreadable.push(id),
+            }
+        }
+        Ok((channels, unreadable))
+    }
+
+    async fn fetch_protected_channel_rows(
+        &self,
+        channel_ids: &[String],
+    ) -> Result<HashMap<String, ProtectedChannelRows>> {
+        let mut rows: HashMap<String, ProtectedChannelRows> = channel_ids
+            .iter()
+            .map(|id| (id.clone(), ProtectedChannelRows::none()))
+            .collect();
+        if rows.is_empty() {
+            return Ok(rows);
+        }
+
+        let filter = doc! { "_id": { "$in": channel_ids } };
+        for (channel_id, _, list) in self
+            .find_told_apart::<SeatList>(COL_SEAT_LISTS, "_id", filter)
+            .await?
+        {
+            if let Some(rows) = rows.get_mut(&channel_id) {
+                rows.list = list.map(Some);
+            }
+        }
+
+        let filter = doc! {
+            "channel_id": { "$in": channel_ids },
+            "open": true,
+            "kind": KIND_TEXT
+        };
+        for (channel_id, _, group) in self
+            .find_told_apart::<MlsGroup>(COL_GROUPS, "channel_id", filter)
+            .await?
+        {
+            let Some(rows) = rows.get_mut(&channel_id) else {
+                continue;
+            };
+            // A channel has one open group. The read may still meet it and
+            // its successor while one takes the other's place.
+            let is_older = matches!(
+                (&group, &rows.text_group),
+                (Ok(group), Ok(Some(met))) if group.generation < met.generation
+            );
+            if !is_older && rows.text_group.is_ok() {
+                rows.text_group = group.map(Some);
+            }
+        }
+
+        let channel_of: HashMap<String, String> = rows
+            .iter()
+            .filter_map(|(channel_id, rows)| match &rows.text_group {
+                Ok(Some(group)) => Some((group.id.clone(), channel_id.clone())),
+                _ => None,
+            })
+            .collect();
+        if !channel_of.is_empty() {
+            let group_ids: Vec<String> = channel_of.keys().cloned().collect();
+            let filter = doc! { "group_id": { "$in": group_ids } };
+            for (group_id, _, intent) in self
+                .find_told_apart::<MlsJoinIntent>(COL_JOIN_INTENTS, "group_id", filter)
+                .await?
+            {
+                let Some(channel_id) = channel_of.get(&group_id) else {
+                    continue;
+                };
+                if let Some(rows) = rows.get_mut(channel_id) {
+                    match (&mut rows.join_intents, intent) {
+                        (Ok(intents), Ok(intent)) => intents.push(intent),
+                        (intents, Err(unreadable)) => *intents = Err(unreadable),
+                        (Err(_), Ok(_)) => {}
+                    }
+                }
+            }
+        }
+
+        let filter = doc! { "channel_id": { "$in": channel_ids } };
+        for (channel_id, id, seat) in self
+            .find_told_apart::<ChannelSeat>(COL_SEATS, "channel_id", filter)
+            .await?
+        {
+            if let Some(rows) = rows.get_mut(&channel_id) {
+                match seat {
+                    Ok(seat) => rows.seats.push(seat),
+                    Err(UnreadableRow) => rows.unreadable_seats.push(id),
+                }
+            }
+        }
+        Ok(rows)
+    }
+
+    async fn fetch_last_limited_at(
+        &self,
+        target_id: &str,
+        kind: RatelimitEventType,
+        within: Duration,
+    ) -> Result<Option<SystemTime>> {
+        self.col::<RatelimitEvent>(COL_RATELIMIT_EVENTS)
+            .find_one(doc! {
+                "_id": { "$gte": Ulid::from_datetime(SystemTime::now() - within).to_string() },
+                "target_id": target_id,
+                "event_type": kind.to_string()
+            })
+            .sort(doc! { "_id": -1 })
+            .await
+            .map_err(|_| create_database_error!("find_one", COL_RATELIMIT_EVENTS))?
+            .map(|event| limited_at(&event.id))
+            .transpose()
+    }
+
     async fn protect_channel_with_wipe(
         &self,
         channel_id: &str,
@@ -2163,6 +2668,26 @@ impl AbstractProtectedChannels for MongoDb {
             None,
             // A genesis has no stored list to follow from
             None
+        ))
+    }
+
+    async fn create_protected_channel(
+        &self,
+        channel: &Channel,
+        submission: &SeatListSubmission,
+        launch: Option<&ProtServerLaunch>,
+        now: Timestamp,
+    ) -> Result<SeatListWriteOutcome> {
+        let new = plan_new_protected_channel(channel, submission, launch)?;
+        let flags = SeatListFlags::read().await;
+        let limits = ServerChannelLimits::read().await;
+        run_transaction!(self, |session| self.create_protected_channel_attempt(
+            &mut session,
+            &new,
+            submission,
+            flags,
+            limits,
+            now
         ))
     }
 
@@ -2397,8 +2922,11 @@ impl AbstractProtectedChannels for MongoDb {
     async fn delete_protected_channel_data(&self, channel_id: &str) -> Result<()> {
         use crate::{AbstractProtectedChannelBlobs, ProtectedBlobDeletedReason};
 
-        run_transaction!(self, |session| self
-            .delete_attempt(&mut session, channel_id))?;
+        run_transaction!(self, |session| self.delete_attempt(
+            &mut session,
+            channel_id,
+            Timestamp::now_utc()
+        ))?;
 
         // S3: only once the cascade is committed. A cascade that fails (a
         // Text group that does not decode, a spent retry budget) leaves the

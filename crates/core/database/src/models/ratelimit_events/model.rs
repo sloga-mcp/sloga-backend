@@ -23,6 +23,11 @@ auto_derived!(
         /// MLS KeyPackage claim, keyed per (claimer, target device) pair
         /// (media E2EE — plan §1.4 racing-admitter accounting)
         MlsKeyPackageClaim,
+        /// Asking for a seat in a Protected server, keyed per (server, person)
+        ServerSeatRequest,
+        /// Notifying the owner of a Protected server that someone asked,
+        /// keyed per server
+        ServerSeatRequestNotice,
     }
 );
 

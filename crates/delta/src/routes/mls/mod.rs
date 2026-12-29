@@ -1661,6 +1661,9 @@ mod call_outsiders {
             txn_serial: 0,
             created_at: Timestamp::now_utc(),
             ending_from: None,
+            ending_is_final: false,
+            ending_since: None,
+            termination: None,
         };
         match db {
             Database::Reference(reference) => {

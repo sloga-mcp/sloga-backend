@@ -524,6 +524,21 @@ impl Member {
             Self::publish_seat_release(second).await;
         }
 
+        // Someone who is gone no longer asks for a seat. Only a Protected
+        // server keeps such requests. A failure is logged, never handed
+        // back: the member is already removed.
+        if server.protected_mode {
+            if let Err(error) = db
+                .delete_server_seat_requests(&self.id.user, Some(&self.id.server))
+                .await
+            {
+                error!(
+                    "a removed member's seat request stayed in {}: {error}",
+                    self.id.server
+                );
+            }
+        }
+
         // Calendar cascade (slice F): drop the member's RSVP rows for this server so
         // they stop appearing as attendees/counts. Best-effort — a leave/kick/ban must
         // never fail on calendar cleanup; crond reminder + cancel delivery also

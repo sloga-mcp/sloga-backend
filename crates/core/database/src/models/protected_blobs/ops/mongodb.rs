@@ -12,6 +12,8 @@
 //! channel's storage document, so two of them on one channel always write a
 //! common document and one is retried and then reads the other's result:
 //! racing reservations cannot both pass the allowance or the share check.
+//! For a file in a Protected server's pool that document is the server's,
+//! so the same holds across all of its channels.
 //!
 //! A claim moves no bytes and does not write it: the blob rows are what a
 //! claim shares with a rival claim or delete of the same blob, and the
@@ -38,23 +40,26 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    Channel, ChannelEntitlement, Message, MongoDb, ProtectedBlobDeletedReason, ProtectedBlobState,
-    ProtectedChannelBlob, ProtectedChannelEgress, ProtectedChannelStorage, ProtectedUploadRelease,
-    ServerLegalHold,
+    BlobPool, Channel, ChannelEntitlement, Message, MongoDb, PoolKey, ProtectedBlobDeletedReason,
+    ProtectedBlobState, ProtectedChannelBlob, ProtectedChannelEgress, ProtectedChannelStorage,
+    ProtectedUploadRelease, ServerLegalHold,
 };
 
 use super::{
-    check_egress, check_quota, check_reservable, check_share_pct, claim_ids, egress_fits,
-    egress_fits_after, extends_past_now, is_corrupt, log_recount_healed, mark_page, recount_window,
-    release_charges, release_expires_at, releases, self_abort_charge, single_delete_verdict,
-    timestamp_millis, uploader_list, AbstractProtectedChannelBlobs, ProtectedRecount, Release,
-    UploaderSum, RECOUNT_ATTEMPTS,
+    check_egress, check_pool_quota, check_quota, check_reservable, check_share_pct, claim_ids,
+    egress_fits, egress_fits_after, extends_past_now, is_corrupt, log_recount_healed, mark_page,
+    recount_window, release_charges, release_expires_at, releases, self_abort_charge,
+    single_delete_verdict, timestamp_millis, uploader_list, AbstractProtectedChannelBlobs,
+    ProtectedRecount, Release, UploaderSum, RECOUNT_ATTEMPTS,
 };
 
 static BLOBS: &str = "protected_channel_blobs";
 static STORAGE: &str = "protected_channel_storage";
 static EGRESS: &str = "protected_channel_egress";
 static RELEASES: &str = "protected_upload_releases";
+static SERVER_STORAGE: &str = "protected_server_storage";
+static SERVER_EGRESS: &str = "protected_server_egress";
+static SERVERS: &str = "servers";
 
 // The collections the reconciler's reads name; each is its model's own
 static MESSAGES: &str = "messages";
@@ -241,11 +246,13 @@ fn date_bson(at: &Timestamp) -> Bson {
     Bson::DateTime(bson::DateTime::from_millis(timestamp_millis(at)))
 }
 
-/// Add `bytes` to the egress counter document `id` if it then stays
-/// `<= budget`; `false` with nothing changed otherwise. `on_insert` is
-/// what the document gets besides `bytes` when this add creates it.
+/// Add `bytes` to the counter document `id` of the egress collection
+/// `collection` if it then stays `<= budget`; `false` with nothing changed
+/// otherwise. `on_insert` is what the document gets besides `bytes` when
+/// this add creates it.
 async fn add_egress(
     db: &MongoDb,
+    collection: &'static str,
     id: Bson,
     on_insert: Document,
     bytes: i64,
@@ -264,7 +271,7 @@ async fn add_egress(
     // document, so it is tried once more; the document exists by then.
     for _ in 0..2 {
         let outcome = db
-            .col::<Document>(EGRESS)
+            .col::<Document>(collection)
             .update_one(
                 doc! { "_id": &id, "bytes": { "$lte": room } },
                 doc! {
@@ -277,7 +284,7 @@ async fn add_egress(
         match outcome {
             Ok(result) => return Ok(result.matched_count == 1 || result.upserted_id.is_some()),
             Err(error) if is_duplicate_key(&error) => continue,
-            Err(_) => return Err(create_database_error!("update_one", EGRESS)),
+            Err(_) => return Err(create_database_error!("update_one", collection)),
         }
     }
     Ok(false)
@@ -286,13 +293,13 @@ async fn add_egress(
 /// The bytes the egress counter `id` holds; one that is not stored holds
 /// none. Read as a plain document, never through the typed struct, whose
 /// `expires_at` does not decode the stored BSON date.
-async fn egress_bytes(db: &MongoDb, id: Bson) -> Result<i64> {
+async fn egress_bytes(db: &MongoDb, collection: &'static str, id: Bson) -> Result<i64> {
     let row = db
-        .col::<Document>(EGRESS)
+        .col::<Document>(collection)
         .find_one(doc! { "_id": id })
         .projection(doc! { "bytes": 1_i32 })
         .await
-        .map_err(|_| create_database_error!("find_one", EGRESS))?;
+        .map_err(|_| create_database_error!("find_one", collection))?;
     Ok(row.map_or(0, |row| bson_i64(row.get("bytes"))))
 }
 
@@ -306,6 +313,42 @@ fn user_egress_id(channel_id: &str, user_id: &str, day: i32) -> Bson {
         "user_id": user_id,
         "day": day
     })
+}
+
+/// `user_egress_id` for a server's counters
+fn user_server_egress_id(server_id: &str, user_id: &str, day: i32) -> Bson {
+    Bson::Document(doc! {
+        "server_id": server_id,
+        "user_id": user_id,
+        "day": day
+    })
+}
+
+/// The rows a pool's sums are taken of. In a server every row counts, also
+/// one without a `pool`
+fn pool_rows(pool: &PoolKey) -> Document {
+    match pool {
+        PoolKey::Channel(channel_id) => doc! { "channel_id": channel_id },
+        PoolKey::Server(server_id) => doc! { "server_id": server_id },
+    }
+}
+
+/// The rows a channel's own counters count: its rows without a `pool`. Any
+/// other row counts in its server's
+fn own_rows(channel_id: &str) -> Document {
+    // Matches a missing field too
+    doc! { "channel_id": channel_id, "pool": Bson::Null }
+}
+
+/// The pool a stored row counts in, read field by field as
+/// `PoolKey::of_blob` reads a typed one; `None` when the row does not name
+/// its channel, or its server where that is what counts
+fn stored_pool(row: &Document) -> Option<PoolKey> {
+    let field = |name: &str| row.get_str(name).ok().map(str::to_string);
+    match row.get("pool") {
+        None | Some(Bson::Null) => field("channel_id").map(PoolKey::Channel),
+        Some(_) => field("server_id").map(PoolKey::Server),
+    }
 }
 
 /// A unit enum as its stored string
@@ -453,35 +496,46 @@ async fn find_blobs(
     Ok(rows)
 }
 
+/// The storage document `id` of `collection`: a server's has the shape of a
+/// channel's
 async fn read_storage(
     db: &MongoDb,
     session: &mut ClientSession,
-    channel_id: &str,
+    collection: &'static str,
+    id: &str,
 ) -> Attempt<Option<ProtectedChannelStorage>> {
-    db.col::<ProtectedChannelStorage>(STORAGE)
-        .find_one(doc! { "_id": channel_id })
+    db.col::<ProtectedChannelStorage>(collection)
+        .find_one(doc! { "_id": id })
         .session(&mut *session)
         .await
-        .map_err(db_err("find_one", STORAGE))
+        .map_err(db_err("find_one", collection))
 }
 
-/// Bytes of the uploader's live blobs in the channel
+/// The bytes of one uploader's live rows in the pool. Crate-visible for the
+/// explain test
+pub(crate) fn uploader_live_pipeline(
+    pool: &PoolKey,
+    uploader_user_id: &str,
+) -> Result<Vec<Document>> {
+    let mut rows = pool_rows(pool);
+    rows.insert("uploader_user_id", uploader_user_id);
+    rows.insert("state", doc! { "$in": live_states()? });
+    Ok(vec![
+        doc! { "$match": rows },
+        doc! { "$group": { "_id": Bson::Null, "total": { "$sum": "$size" } } },
+    ])
+}
+
+/// Bytes of the uploader's live blobs in the pool
 async fn uploader_live_bytes(
     db: &MongoDb,
     session: &mut ClientSession,
-    channel_id: &str,
+    pool: &PoolKey,
     uploader_user_id: &str,
 ) -> Attempt<i64> {
     let mut cursor = db
         .col::<Document>(BLOBS)
-        .aggregate(vec![
-            doc! { "$match": {
-                "channel_id": channel_id,
-                "uploader_user_id": uploader_user_id,
-                "state": { "$in": live_states()? }
-            } },
-            doc! { "$group": { "_id": Bson::Null, "total": { "$sum": "$size" } } },
-        ])
+        .aggregate(uploader_live_pipeline(pool, uploader_user_id)?)
         .session(&mut *session)
         .await
         .map_err(db_err("aggregate", BLOBS))?;
@@ -499,14 +553,19 @@ async fn uploader_live_bytes(
 /// `uploader_list`'s, as in the Reference driver. Crate-visible for the
 /// explain test.
 pub(crate) fn uploader_bytes_pipeline(channel_id: &str) -> Result<Vec<Document>> {
-    let attached = enum_bson(&ProtectedBlobState::Attached)?;
+    pool_bytes_pipeline(doc! { "channel_id": channel_id })
+}
+
+/// `uploader_bytes_pipeline` over `rows`
+fn pool_bytes_pipeline(mut rows: Document) -> Result<Vec<Document>> {
+    rows.insert("state", enum_bson(&ProtectedBlobState::Attached)?);
     let countable = doc! { "$and": [
         { "$eq": [{ "$type": "$uploader_user_id" }, "string"] },
         { "$in": [{ "$type": "$size" }, ["int", "long"]] },
         { "$gte": ["$size", 0_i32] },
     ] };
     Ok(vec![
-        doc! { "$match": { "channel_id": channel_id, "state": attached } },
+        doc! { "$match": rows },
         doc! { "$group": {
             "_id": "$uploader_user_id",
             "total": { "$sum": { "$cond": [countable.clone(), "$size", 0_i32] } },
@@ -524,32 +583,71 @@ fn bson_count(value: Option<&Bson>) -> u64 {
 /// The owner's list's answer to a failed read: past `BY_UPLOADER_MAX_TIME`
 /// (`MaxTimeMSExpired`, code 50) `InternalError`, anything else the usual
 /// database error
-fn by_uploader_error(channel_id: &str, error: mongodb::error::Error) -> revolt_result::Error {
+fn by_uploader_error(pool: &PoolKey, error: mongodb::error::Error) -> revolt_result::Error {
     let timed_out = matches!(
         error.kind.as_ref(),
         mongodb::error::ErrorKind::Command(command) if command.code == 50
     );
     if timed_out {
-        log::warn!("PROTECTED_STORAGE_MEMBERS_TIMEOUT channel={channel_id}");
+        log::warn!(
+            "PROTECTED_STORAGE_MEMBERS_TIMEOUT channel={}",
+            pool.counter_id()
+        );
         return create_error!(InternalError);
     }
     create_database_error!("aggregate", BLOBS)
 }
 
-/// The true counters of a channel from its live rows
-async fn channel_live_totals(
+/// The owner's list of a pool's sent files
+async fn storage_by_uploader(
+    db: &MongoDb,
+    pool: &PoolKey,
+    limit: i64,
+) -> Result<(Vec<(String, i64)>, u64)> {
+    if limit <= 0 {
+        return Ok((Vec::new(), 0));
+    }
+    let fail = |error: mongodb::error::Error| by_uploader_error(pool, error);
+    let pipeline = match pool {
+        PoolKey::Channel(channel_id) => uploader_bytes_pipeline(channel_id)?,
+        PoolKey::Server(_) => pool_bytes_pipeline(pool_rows(pool))?,
+    };
+    let mut cursor = db
+        .col::<Document>(BLOBS)
+        .aggregate(pipeline)
+        .max_time(BY_UPLOADER_MAX_TIME)
+        .await
+        .map_err(fail)?;
+
+    let mut sums = Vec::new();
+    while cursor.advance().await.map_err(fail)? {
+        let row = cursor.deserialize_current().map_err(fail)?;
+        let user_id = match row.get("_id") {
+            Some(Bson::String(user_id)) => Some(user_id.clone()),
+            _ => None,
+        };
+        sums.push(UploaderSum {
+            user_id,
+            total: bson_i64(row.get("total")),
+            counted: bson_count(row.get("counted")),
+            skipped: bson_count(row.get("skipped")),
+        });
+    }
+    Ok(uploader_list(sums, limit))
+}
+
+/// The true counters of `rows` from the live ones among them
+async fn live_totals(
     db: &MongoDb,
     session: &mut ClientSession,
-    channel_id: &str,
+    mut rows: Document,
 ) -> Attempt<Release> {
     let reserved = enum_bson(&ProtectedBlobState::Reserved)?;
+    rows.insert("state", doc! { "$in": live_states()? });
     let mut cursor = db
         .col::<Document>(BLOBS)
         .aggregate(vec![
-            doc! { "$match": {
-                "channel_id": channel_id,
-                "state": { "$in": live_states()? }
-            } },
+            doc! { "$match": rows },
             doc! { "$group": { "_id": "$state", "total": { "$sum": "$size" } } },
         ])
         .session(&mut *session)
@@ -569,39 +667,368 @@ async fn channel_live_totals(
     Ok(totals)
 }
 
-/// Move bytes in a channel's counters and bump its version. Upserts, so
-/// every row move writes the storage document (a missing one is created
-/// with whatever the deltas say; the recount heals it).
+/// Move bytes in a pool's counters and bump its version. For a channel it
+/// upserts, so every row move writes the storage document (a missing one is
+/// created with whatever the deltas say; the recount heals it). A server's
+/// missing document stays missing: a release may come after the server is
+/// gone, and the next reservation counts the rows. The server itself is
+/// written then, for a count that runs at the same time (`touch_server`).
 async fn adjust_storage(
     db: &MongoDb,
     session: &mut ClientSession,
-    channel_id: &str,
+    pool: &PoolKey,
     used: i64,
     reserved: i64,
 ) -> Attempt<()> {
-    db.col::<Document>(STORAGE)
+    let (collection, upsert) = match pool {
+        PoolKey::Channel(_) => (STORAGE, true),
+        PoolKey::Server(_) => (SERVER_STORAGE, false),
+    };
+    let result = db
+        .col::<Document>(collection)
         .update_one(
-            doc! { "_id": channel_id },
+            doc! { "_id": pool.id() },
             doc! {
                 "$inc": { "used": used, "reserved": reserved, "version": 1_i64 },
                 "$setOnInsert": { "extra_bytes": 0_i64 }
             },
         )
+        .upsert(upsert)
+        .session(&mut *session)
+        .await
+        .map_err(dup_or_db_err("update_one", collection))?;
+    if let (PoolKey::Server(server_id), 0) = (pool, result.matched_count) {
+        touch_server(db, session, server_id).await?;
+    }
+    Ok(())
+}
+
+/// Write the server's own row, if it is still there. What a release and a
+/// transaction that makes the storage document from the rows meet on while
+/// there is no document: without it neither would see the other, and the new
+/// document would count a file that is gone
+async fn touch_server(db: &MongoDb, session: &mut ClientSession, server_id: &str) -> Attempt<()> {
+    db.col::<Document>(SERVERS)
+        .update_one(
+            doc! { "_id": server_id },
+            doc! { "$inc": { "txn_serial": 1_i64 } },
+        )
+        .session(&mut *session)
+        .await
+        .map_err(db_err("update_one", SERVERS))?;
+    Ok(())
+}
+
+/// Up to `limit` of the server's live rows without a pool, which a release
+/// from before pools wrote
+async fn find_unstamped(
+    db: &MongoDb,
+    session: &mut ClientSession,
+    server_id: &str,
+    limit: u32,
+) -> Attempt<Vec<LiveRow>> {
+    let filter = doc! {
+        "server_id": server_id,
+        "state": { "$in": live_states()? },
+        "pool": Bson::Null
+    };
+    find_live_rows(db, session, filter, limit).await
+}
+
+/// Give `rows` (`find_unstamped`) their server's pool
+async fn stamp_rows(db: &MongoDb, session: &mut ClientSession, rows: &[LiveRow]) -> Attempt<()> {
+    if rows.is_empty() {
+        return Ok(());
+    }
+    let ids: Vec<Bson> = rows.iter().map(|row| row.id.clone()).collect();
+    let result = db
+        .col::<Document>(BLOBS)
+        .update_many(
+            doc! { "_id": { "$in": ids }, "pool": Bson::Null },
+            doc! { "$set": { "pool": enum_bson(&BlobPool::Server)? } },
+        )
+        .session(&mut *session)
+        .await
+        .map_err(db_err("update_many", BLOBS))?;
+    if result.modified_count != rows.len() as u64 {
+        return Err(TxnFail::Retry {
+            operation: "update_many",
+            collection: BLOBS,
+        });
+    }
+    Ok(())
+}
+
+/// Stamp one page of a server's rows and add their bytes to its counters, as
+/// one transaction, so that a release right after it takes out what was put
+/// in. Without a document there is nothing to add to, and one that is
+/// negative or does not read is left as it is: either way the counters are
+/// taken from the rows next. How many were stamped
+async fn stamp_page(
+    db: &MongoDb,
+    session: &mut ClientSession,
+    server_id: &str,
+    page: u32,
+) -> Attempt<u64> {
+    let rows = find_unstamped(db, session, server_id, page).await?;
+    if rows.is_empty() {
+        return Ok(0);
+    }
+    stamp_rows(db, session, &rows).await?;
+
+    let stored = db
+        .col::<Document>(SERVER_STORAGE)
+        .find_one(doc! { "_id": server_id })
+        .session(&mut *session)
+        .await
+        .map_err(db_err("find_one", SERVER_STORAGE))?;
+    let trusted = stored.is_some_and(|stored| {
+        ["used", "reserved"]
+            .iter()
+            .all(|field| stored_counter(&stored, field).is_some_and(|bytes| bytes >= 0))
+            && stored_counter(&stored, "version").is_some()
+    });
+    if trusted {
+        let mut added = Release::default();
+        for (state, size) in rows.iter().filter_map(|row| row.held_bytes.as_ref()) {
+            if *state == ProtectedBlobState::Reserved {
+                added.reserved = added.reserved.saturating_add(*size);
+            } else {
+                added.used = added.used.saturating_add(*size);
+            }
+        }
+        let pool = PoolKey::Server(server_id.to_string());
+        adjust_storage(db, session, &pool, added.used, added.reserved).await?;
+    }
+    Ok(rows.len() as u64)
+}
+
+/// Stamp every row of a server that has no pool, at most `mark_page()` in a
+/// transaction, so that however many there are none runs into the time limit
+/// of one. It ends as `mark_deleted_paged` does: no page selects a stamped
+/// row
+async fn stamp_server_rows_paged(db: &MongoDb, server_id: &str) -> Result<()> {
+    let page = mark_page();
+    loop {
+        let stamped: u64 = run_transaction!(db, |session| async {
+            stamp_page(db, &mut session, server_id, page).await
+        })?;
+        if stamped < u64::from(page) {
+            return Ok(());
+        }
+    }
+}
+
+/// Insert a reservation's row. A taken id is refused, as in the Reference
+/// driver
+async fn insert_reserved(
+    db: &MongoDb,
+    session: &mut ClientSession,
+    blob: &ProtectedChannelBlob,
+) -> Attempt<()> {
+    db.col::<ProtectedChannelBlob>(BLOBS)
+        .insert_one(blob)
+        .session(&mut *session)
+        .await
+        .map_err(|error| {
+            if is_duplicate_key(&error) {
+                TxnFail::Refuse(create_error!(InvalidOperation))
+            } else {
+                db_err("insert_one", BLOBS)(error)
+            }
+        })?;
+    Ok(())
+}
+
+/// Reserve `blob` in its server's pool. Every reservation in the server
+/// writes the one storage document (or makes it, which only one can), so of
+/// two that race for the last bytes one is retried and reads the other's.
+/// The counters are taken from the rows when there is no document or a
+/// negative one, and the rows without a pool are given theirs then. `false`,
+/// with nothing written, when those are more than a page: the caller stamps
+/// them first (`stamp_server_rows_paged`) and tries again
+async fn reserve_in_server(
+    db: &MongoDb,
+    session: &mut ClientSession,
+    blob: &ProtectedChannelBlob,
+    allowance: i64,
+    max_share_pct: u8,
+) -> Attempt<bool> {
+    let pool = PoolKey::Server(blob.server_id.clone());
+    let stored = read_storage(db, session, SERVER_STORAGE, pool.id()).await?;
+    let mut counters = stored
+        .clone()
+        .unwrap_or_else(|| ProtectedChannelStorage::empty(pool.id()));
+    if is_corrupt(&counters) {
+        log::warn!(
+            "PROTECTED_STORAGE_NEGATIVE_COUNTER channel={} used={} reserved={}",
+            pool.counter_id(),
+            counters.used,
+            counters.reserved
+        );
+    }
+    let mut unstamped = Vec::new();
+    if stored.is_none() || is_corrupt(&counters) {
+        let page = mark_page();
+        unstamped = find_unstamped(db, session, pool.id(), page.saturating_add(1)).await?;
+        if unstamped.len() > page as usize {
+            return Ok(false);
+        }
+        let totals = live_totals(db, session, pool_rows(&pool)).await?;
+        counters.used = totals.used;
+        counters.reserved = totals.reserved;
+    }
+    let live = uploader_live_bytes(db, session, &pool, &blob.uploader_user_id).await?;
+    check_pool_quota(&pool, &counters, live, blob.size, allowance, max_share_pct)?;
+
+    counters.reserved = counters.reserved.saturating_add(blob.size);
+    match &stored {
+        Some(stored) => {
+            let result = db
+                .col::<Document>(SERVER_STORAGE)
+                .update_one(
+                    doc! { "_id": pool.id(), "version": stored.version },
+                    doc! {
+                        "$set": { "used": counters.used, "reserved": counters.reserved },
+                        "$inc": { "version": 1_i64 }
+                    },
+                )
+                .session(&mut *session)
+                .await
+                .map_err(db_err("update_one", SERVER_STORAGE))?;
+            if result.matched_count == 0 {
+                return Err(TxnFail::Retry {
+                    operation: "update_one",
+                    collection: SERVER_STORAGE,
+                });
+            }
+        }
+        None => {
+            counters.version = 1;
+            db.col::<ProtectedChannelStorage>(SERVER_STORAGE)
+                .insert_one(&counters)
+                .session(&mut *session)
+                .await
+                .map_err(dup_or_db_err("insert_one", SERVER_STORAGE))?;
+            touch_server(db, session, pool.id()).await?;
+        }
+    }
+    stamp_rows(db, session, &unstamped).await?;
+    insert_reserved(db, session, blob).await?;
+    Ok(true)
+}
+
+/// `recount_once` for a server's pool: the rows are counted and the document
+/// written in one transaction, with the last rows without a pool given
+/// theirs. The document is read as stored, so one that does not decode is
+/// repaired. `None`, with nothing written, when more than a page of rows has
+/// no pool: the caller stamps them first
+async fn recount_server(
+    db: &MongoDb,
+    session: &mut ClientSession,
+    server_id: &str,
+) -> Attempt<Option<(Recounted, Release)>> {
+    let server: Option<Document> = db
+        .col::<Document>(SERVERS)
+        .find_one(doc! { "_id": server_id })
+        .projection(doc! { "protected_mode": 1_i32 })
+        .session(&mut *session)
+        .await
+        .map_err(db_err("find_one", SERVERS))?;
+    let Some(server) = server else {
+        let deleted = db
+            .col::<Document>(SERVER_STORAGE)
+            .delete_one(doc! { "_id": server_id })
+            .session(&mut *session)
+            .await
+            .map_err(db_err("delete_one", SERVER_STORAGE))?;
+        let recounted = if deleted.deleted_count > 0 {
+            Recounted::Tidied
+        } else {
+            Recounted::Right
+        };
+        return Ok(Some((recounted, Release::default())));
+    };
+    if !server.get_bool("protected_mode").unwrap_or(false) {
+        return Err(TxnFail::Refuse(create_error!(InvalidOperation)));
+    }
+
+    let stored = db
+        .col::<Document>(SERVER_STORAGE)
+        .find_one(doc! { "_id": server_id })
+        .session(&mut *session)
+        .await
+        .map_err(db_err("find_one", SERVER_STORAGE))?;
+    let page = mark_page();
+    let unstamped = find_unstamped(db, session, server_id, page.saturating_add(1)).await?;
+    if unstamped.len() > page as usize {
+        return Ok(None);
+    }
+    let totals = live_totals(db, session, doc! { "server_id": server_id }).await?;
+
+    recount_window().await;
+
+    stamp_rows(db, session, &unstamped).await?;
+
+    let counter = |field: &str| match &stored {
+        Some(stored) => stored_counter(stored, field),
+        None => Some(0),
+    };
+    let (used, reserved, version, extra_bytes) = (
+        counter("used"),
+        counter("reserved"),
+        counter("version"),
+        counter("extra_bytes"),
+    );
+    if (used, reserved) == (Some(totals.used), Some(totals.reserved))
+        && version.is_some()
+        && extra_bytes.is_some()
+    {
+        let recounted = if unstamped.is_empty() {
+            Recounted::Right
+        } else {
+            Recounted::Tidied
+        };
+        return Ok(Some((recounted, totals)));
+    }
+    // A reservation or a release that wrote the document since the snapshot
+    // is a write conflict here, and this is retried. Without a document they
+    // write the server
+    db.col::<Document>(SERVER_STORAGE)
+        .update_one(
+            doc! { "_id": server_id },
+            doc! { "$set": {
+                "used": totals.used,
+                "reserved": totals.reserved,
+                "version": version.unwrap_or(0).saturating_add(1),
+                "extra_bytes": extra_bytes.unwrap_or(0)
+            } },
+        )
         .upsert(true)
         .session(&mut *session)
         .await
-        .map_err(dup_or_db_err("update_one", STORAGE))?;
-    Ok(())
+        .map_err(dup_or_db_err("update_one", SERVER_STORAGE))?;
+    let recounted = match (&stored, used, reserved, version, extra_bytes) {
+        (None, ..) => {
+            touch_server(db, session, server_id).await?;
+            Recounted::Written(None)
+        }
+        (Some(_), Some(used), Some(reserved), Some(_), Some(_)) => {
+            Recounted::Written(Some((used, reserved)))
+        }
+        _ => Recounted::Repaired,
+    };
+    Ok(Some((recounted, totals)))
 }
 
 /// What a bulk mark needs of a row
 struct LiveRow {
     /// As stored, whatever its type: the mark selects the row by it
     id: Bson,
-    /// The row's channel, where it names one
-    channel_id: Option<String>,
-    /// The bytes the row holds in that channel's counters; `None` when its
-    /// channel, state or size does not say
+    /// The pool the row counts in, where it names one
+    pool: Option<PoolKey>,
+    /// The bytes the row holds in that pool's counters; `None` when its
+    /// pool, state or size does not say
     held_bytes: Option<(ProtectedBlobState, i64)>,
 }
 
@@ -619,15 +1046,15 @@ fn bson_integer(value: Option<&Bson>) -> Option<i64> {
 /// the others and releases nothing, so a bad row never fails the delete that
 /// selects it. A size below zero is no size.
 fn live_row(row: &Document) -> LiveRow {
-    let channel_id = row.get_str("channel_id").ok().map(str::to_string);
+    let pool = stored_pool(row);
     let state = row
         .get("state")
         .and_then(|state| bson::from_bson::<ProtectedBlobState>(state.clone()).ok());
     let size = bson_integer(row.get("size")).filter(|size| *size >= 0);
     LiveRow {
         id: row.get("_id").cloned().unwrap_or(Bson::Null),
-        held_bytes: channel_id.as_ref().and(state).zip(size),
-        channel_id,
+        held_bytes: pool.as_ref().and(state).zip(size),
+        pool,
     }
 }
 
@@ -646,7 +1073,13 @@ async fn find_live_rows(
     let mut cursor = db
         .col::<Document>(BLOBS)
         .find(filter)
-        .projection(doc! { "channel_id": 1_i32, "state": 1_i32, "size": 1_i32 })
+        .projection(doc! {
+            "channel_id": 1_i32,
+            "server_id": 1_i32,
+            "pool": 1_i32,
+            "state": 1_i32,
+            "size": 1_i32
+        })
         .limit(i64::from(limit))
         .session(&mut *session)
         .await
@@ -657,6 +1090,11 @@ async fn find_live_rows(
         rows.push(live_row(&row.map_err(db_err("find", BLOBS))?));
     }
     Ok(rows)
+}
+
+/// A row's pool in the log
+fn pool_name(pool: Option<&PoolKey>) -> String {
+    pool.map_or_else(|| "(not a string)".to_string(), PoolKey::counter_id)
 }
 
 /// Mark at most `limit` of the unheld rows matching `filter` whose state is
@@ -717,24 +1155,24 @@ pub(crate) async fn mark_deleted_in_session(
 
     let mut released = releases(rows.iter().filter_map(|row| {
         let (state, size) = row.held_bytes.as_ref()?;
-        Some((row.channel_id.as_deref()?, state, *size))
+        Some((row.pool.clone()?, state, *size))
     }));
     for row in rows.iter().filter(|row| row.held_bytes.is_none()) {
         log::error!(
             "PROTECTED_BLOB_MARKED_UNREAD id={} channel={}: marked without a release, the \
              recount corrects the counters",
             row.id,
-            row.channel_id.as_deref().unwrap_or("(not a string)")
+            pool_name(row.pool.as_ref())
         );
-        if let Some(channel_id) = &row.channel_id {
-            released.entry(channel_id.clone()).or_default();
+        if let Some(pool) = &row.pool {
+            released.entry(pool.clone()).or_default();
         }
     }
-    for (channel_id, release) in released {
+    for (pool, release) in released {
         adjust_storage(
             db,
             session,
-            &channel_id,
+            &pool,
             release.used.saturating_neg(),
             release.reserved.saturating_neg(),
         )
@@ -787,7 +1225,7 @@ async fn mark_deleted_paged(
 struct ChunkedRow {
     /// As stored, whatever its type: the release selects the row by it
     id: Bson,
-    channel_id: Option<String>,
+    pool: Option<PoolKey>,
     uploader_user_id: Option<String>,
     /// `None` when the size is not an integer `>= 0`
     size: Option<i64>,
@@ -826,7 +1264,13 @@ async fn release_chunked_in_session(
     let mut cursor = db
         .col::<Document>(BLOBS)
         .find(filter.clone())
-        .projection(doc! { "channel_id": 1_i32, "uploader_user_id": 1_i32, "size": 1_i32 })
+        .projection(doc! {
+            "channel_id": 1_i32,
+            "server_id": 1_i32,
+            "pool": 1_i32,
+            "uploader_user_id": 1_i32,
+            "size": 1_i32
+        })
         .limit(i64::from(limit))
         .session(&mut *session)
         .await
@@ -836,7 +1280,7 @@ async fn release_chunked_in_session(
         let row = row.map_err(db_err("find", BLOBS))?;
         rows.push(ChunkedRow {
             id: row.get("_id").cloned().unwrap_or(Bson::Null),
-            channel_id: row.get_str("channel_id").ok().map(str::to_string),
+            pool: stored_pool(&row),
             uploader_user_id: row.get_str("uploader_user_id").ok().map(str::to_string),
             size: bson_integer(row.get("size")).filter(|size| *size >= 0),
         });
@@ -869,33 +1313,33 @@ async fn release_chunked_in_session(
         });
     }
 
-    let mut released: BTreeMap<String, i64> = BTreeMap::new();
+    let mut released: BTreeMap<PoolKey, i64> = BTreeMap::new();
     for row in &rows {
-        match (&row.channel_id, row.size) {
-            (Some(channel_id), Some(size)) => {
-                let entry = released.entry(channel_id.clone()).or_default();
+        match (&row.pool, row.size) {
+            (Some(pool), Some(size)) => {
+                let entry = released.entry(pool.clone()).or_default();
                 *entry = entry.saturating_add(size);
             }
-            (channel_id, _) => {
+            (pool, _) => {
                 log::error!(
                     "PROTECTED_BLOB_MARKED_UNREAD id={} channel={}: marked without a release, \
                      the recount corrects the counters",
                     row.id,
-                    channel_id.as_deref().unwrap_or("(not a string)")
+                    pool_name(pool.as_ref())
                 );
-                if let Some(channel_id) = channel_id {
-                    released.entry(channel_id.clone()).or_default();
+                if let Some(pool) = pool {
+                    released.entry(pool.clone()).or_default();
                 }
             }
         }
     }
-    for (channel_id, bytes) in released {
-        adjust_storage(db, session, &channel_id, 0, bytes.saturating_neg()).await?;
+    for (pool, bytes) in released {
+        adjust_storage(db, session, &pool, 0, bytes.saturating_neg()).await?;
     }
 
     let charges = release_charges(rows.iter().filter_map(|row| {
         Some((
-            row.channel_id.as_deref()?,
+            row.pool.clone()?,
             row.uploader_user_id.as_deref()?,
             row.size?,
         ))
@@ -998,15 +1442,21 @@ async fn self_abort_in_session(
     let row = db
         .col::<Document>(BLOBS)
         .find_one(filter.clone())
-        .projection(doc! { "channel_id": 1_i32, "uploader_user_id": 1_i32, "size": 1_i32 })
+        .projection(doc! {
+            "channel_id": 1_i32,
+            "server_id": 1_i32,
+            "pool": 1_i32,
+            "uploader_user_id": 1_i32,
+            "size": 1_i32
+        })
         .session(&mut *session)
         .await
         .map_err(db_err("find_one", BLOBS))?;
     let Some(row) = row else {
         return Ok(false);
     };
-    let (Some(channel_id), Some(user_id), Some(size)) = (
-        row.get_str("channel_id").ok(),
+    let (Some(pool), Some(user_id), Some(size)) = (
+        stored_pool(&row),
         row.get_str("uploader_user_id").ok(),
         bson_integer(row.get("size")).filter(|size| *size >= 0),
     ) else {
@@ -1035,9 +1485,10 @@ async fn self_abort_in_session(
             collection: BLOBS,
         });
     }
-    adjust_storage(db, session, channel_id, 0, size.saturating_neg()).await?;
+    adjust_storage(db, session, &pool, 0, size.saturating_neg()).await?;
 
-    let key = ProtectedUploadRelease::key(channel_id, user_id, day);
+    let counter_id = pool.counter_id();
+    let key = ProtectedUploadRelease::key(&counter_id, user_id, day);
     let counter = db
         .col::<Document>(RELEASES)
         .find_one(doc! { "_id": &key })
@@ -1058,7 +1509,7 @@ async fn self_abort_in_session(
             doc! {
                 "$inc": { "self_aborts": 1_i64, "bytes": charge },
                 "$setOnInsert": {
-                    "channel_id": channel_id,
+                    "channel_id": counter_id,
                     "user_id": user_id,
                     "day": day,
                     "expires_at": date_bson(expires_at)
@@ -1222,6 +1673,26 @@ enum Recounted {
     Written(Option<(i64, i64)>),
     /// The document had a counter that is not an integer and is rewritten
     Repaired,
+    /// A server's pool only: the counters were right but rows were given
+    /// their pool, or the document of a server that is gone was deleted
+    Tidied,
+}
+
+/// Report a recount once it is committed. `name` is the channel's id, or
+/// `PoolKey::counter_id` of a server
+fn report_recount(name: &str, recounted: Recounted, totals: Release) -> ProtectedRecount {
+    match recounted {
+        Recounted::Right => return ProtectedRecount::Unchanged,
+        Recounted::Tidied => {}
+        Recounted::Written(before) => log_recount_healed(name, before, totals),
+        Recounted::Repaired => log::error!(
+            "PROTECTED_STORAGE_DOCUMENT_REPAIRED channel={name}: a counter was not an \
+             integer; now: used={} reserved={}",
+            totals.used,
+            totals.reserved
+        ),
+    }
+    ProtectedRecount::Healed
 }
 
 /// One recount attempt: what it did once that is committed, `Ok(None)` when
@@ -1238,7 +1709,7 @@ async fn recount_once(db: &MongoDb, channel_id: &str) -> Result<Option<Protected
             .session(&mut session)
             .await
             .map_err(db_err("find_one", STORAGE))?;
-        let totals = channel_live_totals(db, &mut session, channel_id).await?;
+        let totals = live_totals(db, &mut session, own_rows(channel_id)).await?;
 
         recount_window().await;
 
@@ -1336,22 +1807,7 @@ async fn recount_once(db: &MongoDb, channel_id: &str) -> Result<Option<Protected
         }
     };
 
-    Ok(Some(match recounted {
-        Recounted::Right => ProtectedRecount::Unchanged,
-        Recounted::Written(before) => {
-            log_recount_healed(channel_id, before, totals);
-            ProtectedRecount::Healed
-        }
-        Recounted::Repaired => {
-            log::error!(
-                "PROTECTED_STORAGE_DOCUMENT_REPAIRED channel={channel_id}: a counter was not an \
-                 integer; now: used={} reserved={}",
-                totals.used,
-                totals.reserved
-            );
-            ProtectedRecount::Healed
-        }
-    }))
+    Ok(Some(report_recount(channel_id, recounted, totals)))
 }
 
 /// `find_one` for the reconciler: on the primary and with read concern
@@ -1517,8 +1973,21 @@ impl AbstractProtectedChannelBlobs for MongoDb {
         check_reservable(blob)?;
         check_share_pct(max_share_pct)?;
 
+        let pool = PoolKey::of_blob(blob);
+        if let PoolKey::Server(server_id) = &pool {
+            loop {
+                let reserved: bool = run_transaction!(self, |session| async {
+                    reserve_in_server(self, &mut session, blob, allowance, max_share_pct).await
+                })?;
+                if reserved {
+                    return Ok(());
+                }
+                stamp_server_rows_paged(self, server_id).await?;
+            }
+        }
+
         run_transaction!(self, |session| async {
-            let storage = read_storage(self, &mut session, &blob.channel_id).await?;
+            let storage = read_storage(self, &mut session, STORAGE, &blob.channel_id).await?;
             let mut counters = storage
                 .clone()
                 .unwrap_or_else(|| ProtectedChannelStorage::empty(&blob.channel_id));
@@ -1531,13 +2000,12 @@ impl AbstractProtectedChannelBlobs for MongoDb {
                     counters.used,
                     counters.reserved
                 );
-                let totals = channel_live_totals(self, &mut session, &blob.channel_id).await?;
+                let totals = live_totals(self, &mut session, own_rows(&blob.channel_id)).await?;
                 counters.used = totals.used;
                 counters.reserved = totals.reserved;
             }
             let live =
-                uploader_live_bytes(self, &mut session, &blob.channel_id, &blob.uploader_user_id)
-                    .await?;
+                uploader_live_bytes(self, &mut session, &pool, &blob.uploader_user_id).await?;
             check_quota(&counters, live, blob.size, allowance, max_share_pct)?;
 
             match storage {
@@ -1583,19 +2051,7 @@ impl AbstractProtectedChannelBlobs for MongoDb {
                 }
             }
 
-            // A taken id is refused, as in the Reference driver
-            self.col::<ProtectedChannelBlob>(BLOBS)
-                .insert_one(blob)
-                .session(&mut session)
-                .await
-                .map_err(|error| {
-                    if is_duplicate_key(&error) {
-                        TxnFail::Refuse(create_error!(InvalidOperation))
-                    } else {
-                        db_err("insert_one", BLOBS)(error)
-                    }
-                })?;
-            Ok(())
+            insert_reserved(self, &mut session, blob).await
         })
     }
 
@@ -1636,7 +2092,7 @@ impl AbstractProtectedChannelBlobs for MongoDb {
             adjust_storage(
                 self,
                 &mut session,
-                &row.channel_id,
+                &PoolKey::of_blob(&row),
                 row.size,
                 row.size.saturating_neg(),
             )
@@ -1858,32 +2314,7 @@ impl AbstractProtectedChannelBlobs for MongoDb {
         channel_id: &str,
         limit: i64,
     ) -> Result<(Vec<(String, i64)>, u64)> {
-        if limit <= 0 {
-            return Ok((Vec::new(), 0));
-        }
-        let fail = |error: mongodb::error::Error| by_uploader_error(channel_id, error);
-        let mut cursor = self
-            .col::<Document>(BLOBS)
-            .aggregate(uploader_bytes_pipeline(channel_id)?)
-            .max_time(BY_UPLOADER_MAX_TIME)
-            .await
-            .map_err(fail)?;
-
-        let mut sums = Vec::new();
-        while cursor.advance().await.map_err(fail)? {
-            let row = cursor.deserialize_current().map_err(fail)?;
-            let user_id = match row.get("_id") {
-                Some(Bson::String(user_id)) => Some(user_id.clone()),
-                _ => None,
-            };
-            sums.push(UploaderSum {
-                user_id,
-                total: bson_i64(row.get("total")),
-                counted: bson_count(row.get("counted")),
-                skipped: bson_count(row.get("skipped")),
-            });
-        }
-        Ok(uploader_list(sums, limit))
+        storage_by_uploader(self, &PoolKey::Channel(channel_id.to_string()), limit).await
     }
 
     async fn add_protected_channel_egress(
@@ -1897,6 +2328,7 @@ impl AbstractProtectedChannelBlobs for MongoDb {
         check_egress(day, bytes)?;
         add_egress(
             self,
+            EGRESS,
             Bson::String(ProtectedChannelEgress::key(channel_id, day)),
             doc! {
                 "channel_id": channel_id,
@@ -1930,6 +2362,7 @@ impl AbstractProtectedChannelBlobs for MongoDb {
         // keeps the user's charge.
         let charged = add_egress(
             self,
+            EGRESS,
             user_egress_id(channel_id, user_id, day),
             doc! {
                 "channel_id": channel_id,
@@ -1963,12 +2396,13 @@ impl AbstractProtectedChannelBlobs for MongoDb {
         }
 
         // The user's counter first, as the add does
-        let user = egress_bytes(self, user_egress_id(channel_id, user_id, day)).await?;
+        let user = egress_bytes(self, EGRESS, user_egress_id(channel_id, user_id, day)).await?;
         if !egress_fits_after(user, bytes, user_budget) {
             return Ok(false);
         }
         let channel = egress_bytes(
             self,
+            EGRESS,
             Bson::String(ProtectedChannelEgress::key(channel_id, day)),
         )
         .await?;
@@ -2110,15 +2544,9 @@ impl AbstractProtectedChannelBlobs for MongoDb {
         channel_id: &str,
         day: i32,
     ) -> Result<u64> {
-        let expires_at = release_expires_at(day)?;
-        release_chunked_paged(
-            self,
-            doc! { "channel_id": channel_id },
-            &ProtectedBlobDeletedReason::Aborted,
-            day,
-            &expires_at,
-        )
-        .await
+        let pool = PoolKey::Channel(channel_id.to_string());
+        self.release_chunked_protected_reservations_for_pool(&pool, day)
+            .await
     }
 
     async fn fetch_idle_chunked_reservations(
@@ -2185,5 +2613,230 @@ impl AbstractProtectedChannelBlobs for MongoDb {
             log::error!("PROTECTED_SELF_ABORTS_MALFORMED id={key}");
             create_error!(InternalError)
         })
+    }
+
+    async fn fetch_protected_pool_storage(
+        &self,
+        pool: &PoolKey,
+    ) -> Result<ProtectedChannelStorage> {
+        match pool {
+            PoolKey::Channel(channel_id) => self.fetch_protected_storage(channel_id).await,
+            PoolKey::Server(server_id) => Ok(self
+                .col::<ProtectedChannelStorage>(SERVER_STORAGE)
+                .find_one(doc! { "_id": server_id })
+                .await
+                .map_err(|_| create_database_error!("find_one", SERVER_STORAGE))?
+                .unwrap_or_else(|| ProtectedChannelStorage::empty(server_id))),
+        }
+    }
+
+    async fn fetch_protected_pool_uploader_bytes(
+        &self,
+        pool: &PoolKey,
+        user_id: &str,
+    ) -> Result<i64> {
+        let mut cursor = self
+            .col::<Document>(BLOBS)
+            .aggregate(uploader_live_pipeline(pool, user_id)?)
+            .await
+            .map_err(|_| create_database_error!("aggregate", BLOBS))?;
+        if !cursor
+            .advance()
+            .await
+            .map_err(|_| create_database_error!("aggregate", BLOBS))?
+        {
+            return Ok(0);
+        }
+        let row = cursor
+            .deserialize_current()
+            .map_err(|_| create_database_error!("aggregate", BLOBS))?;
+        Ok(bson_i64(row.get("total")))
+    }
+
+    async fn fetch_protected_pool_storage_by_uploader(
+        &self,
+        pool: &PoolKey,
+        limit: i64,
+    ) -> Result<(Vec<(String, i64)>, u64)> {
+        storage_by_uploader(self, pool, limit).await
+    }
+
+    async fn recount_protected_pool(&self, pool: &PoolKey) -> Result<ProtectedRecount> {
+        let server_id = match pool {
+            PoolKey::Channel(channel_id) => {
+                return self.recount_protected_storage(channel_id).await
+            }
+            PoolKey::Server(server_id) => server_id,
+        };
+        loop {
+            let done: Option<(Recounted, Release)> = run_transaction!(self, |session| async {
+                recount_server(self, &mut session, server_id).await
+            })?;
+            if let Some((recounted, totals)) = done {
+                return Ok(report_recount(&pool.counter_id(), recounted, totals));
+            }
+            stamp_server_rows_paged(self, server_id).await?;
+        }
+    }
+
+    async fn add_protected_pool_egress(
+        &self,
+        pool: &PoolKey,
+        day: i32,
+        bytes: i64,
+        budget: i64,
+        expires_at: Timestamp,
+    ) -> Result<bool> {
+        let server_id = match pool {
+            PoolKey::Channel(channel_id) => {
+                return self
+                    .add_protected_channel_egress(channel_id, day, bytes, budget, expires_at)
+                    .await
+            }
+            PoolKey::Server(server_id) => server_id,
+        };
+        check_egress(day, bytes)?;
+        add_egress(
+            self,
+            SERVER_EGRESS,
+            Bson::String(ProtectedChannelEgress::key(server_id, day)),
+            doc! {
+                "server_id": server_id,
+                "day": day,
+                "expires_at": date_bson(&expires_at)
+            },
+            bytes,
+            budget,
+        )
+        .await
+    }
+
+    async fn add_protected_pool_egress_for_user(
+        &self,
+        pool: &PoolKey,
+        user_id: &str,
+        day: i32,
+        bytes: i64,
+        user_budget: i64,
+        pool_budget: i64,
+        expires_at: Timestamp,
+    ) -> Result<bool> {
+        let server_id = match pool {
+            PoolKey::Channel(channel_id) => {
+                return self
+                    .add_protected_channel_egress_for_user(
+                        channel_id,
+                        user_id,
+                        day,
+                        bytes,
+                        user_budget,
+                        pool_budget,
+                        expires_at,
+                    )
+                    .await
+            }
+            PoolKey::Server(server_id) => server_id,
+        };
+        check_egress(day, bytes)?;
+        if !egress_fits(user_budget, bytes) || !egress_fits(pool_budget, bytes) {
+            return Ok(false);
+        }
+
+        // As for a channel: the user's counter first, and a refusal for the
+        // pool keeps the user's charge
+        let charged = add_egress(
+            self,
+            SERVER_EGRESS,
+            user_server_egress_id(server_id, user_id, day),
+            doc! {
+                "server_id": server_id,
+                "user_id": user_id,
+                "day": day,
+                "expires_at": date_bson(&expires_at)
+            },
+            bytes,
+            user_budget,
+        )
+        .await?;
+        if !charged {
+            return Ok(false);
+        }
+        self.add_protected_pool_egress(pool, day, bytes, pool_budget, expires_at)
+            .await
+    }
+
+    async fn protected_pool_egress_fits_for_user(
+        &self,
+        pool: &PoolKey,
+        user_id: &str,
+        day: i32,
+        bytes: i64,
+        user_budget: i64,
+        pool_budget: i64,
+    ) -> Result<bool> {
+        let server_id = match pool {
+            PoolKey::Channel(channel_id) => {
+                return self
+                    .protected_channel_egress_fits_for_user(
+                        channel_id,
+                        user_id,
+                        day,
+                        bytes,
+                        user_budget,
+                        pool_budget,
+                    )
+                    .await
+            }
+            PoolKey::Server(server_id) => server_id,
+        };
+        check_egress(day, bytes)?;
+        if !egress_fits(user_budget, bytes) || !egress_fits(pool_budget, bytes) {
+            return Ok(false);
+        }
+
+        let id = user_server_egress_id(server_id, user_id, day);
+        let user = egress_bytes(self, SERVER_EGRESS, id).await?;
+        if !egress_fits_after(user, bytes, user_budget) {
+            return Ok(false);
+        }
+        let id = Bson::String(ProtectedChannelEgress::key(server_id, day));
+        let total = egress_bytes(self, SERVER_EGRESS, id).await?;
+        Ok(egress_fits_after(total, bytes, pool_budget))
+    }
+
+    async fn release_chunked_protected_reservations_for_pool(
+        &self,
+        pool: &PoolKey,
+        day: i32,
+    ) -> Result<u64> {
+        let expires_at = release_expires_at(day)?;
+        release_chunked_paged(
+            self,
+            pool_rows(pool),
+            &ProtectedBlobDeletedReason::Aborted,
+            day,
+            &expires_at,
+        )
+        .await
+    }
+
+    async fn fetch_protected_pool_released_bytes(
+        &self,
+        pool: &PoolKey,
+        user_id: &str,
+        day: i32,
+    ) -> Result<i64> {
+        self.fetch_protected_upload_released_bytes(&pool.counter_id(), user_id, day)
+            .await
+    }
+
+    async fn fetch_protected_pool_self_aborts(
+        &self,
+        pool: &PoolKey,
+        user_id: &str,
+        day: i32,
+    ) -> Result<i64> {
+        self.fetch_protected_upload_self_aborts(&pool.counter_id(), user_id, day)
+            .await
     }
 }

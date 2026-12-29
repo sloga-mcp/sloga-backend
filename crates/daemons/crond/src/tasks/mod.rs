@@ -18,6 +18,7 @@ pub mod prot_goals;
 pub mod prot_store_reconcile;
 pub mod prot_tank_clock;
 pub mod protected_access_sweep;
+pub mod protected_server_repair;
 pub mod prune_audit_log;
 pub mod prune_dangling_files;
 pub mod prune_large_attachments;

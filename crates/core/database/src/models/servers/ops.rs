@@ -30,6 +30,11 @@ pub trait AbstractServers: Sync + Send {
         remove: Vec<FieldsServer>,
     ) -> Result<()>;
 
+    /// Add a channel to the end of a server's stored channel list, leaving
+    /// the rest of the list as it is stored. `NotFound` when the server is
+    /// gone.
+    async fn push_server_channel(&self, server_id: &str, channel_id: &str) -> Result<()>;
+
     /// Delete a server by its id
     async fn delete_server(&self, id: &str) -> Result<()>;
 

@@ -3,7 +3,7 @@ use revolt_models::v0;
 use revolt_result::{create_error, Result};
 use rocket::{serde::json::Json, State};
 
-use crate::util::guest;
+use crate::{routes::servers::protected_state::owner_is_staff, util::guest};
 
 /// # Fetch Invite
 ///
@@ -45,6 +45,14 @@ pub async fn fetch(db: &State<Database>, target: Reference<'_>) -> Result<Json<v
                     // server answered in place of an invite.
                     let guests_allowed = guest::guests_allowed(db, target.id, &server).await;
 
+                    // Asked for a Protected server only: absent, an app
+                    // can't tell and says that the owner may be staff
+                    let server_owner_staff = if server.protected_mode {
+                        owner_is_staff(db, &server).await?
+                    } else {
+                        None
+                    };
+
                     v0::InviteResponse::Server {
                         code: target.id.to_string(),
                         member_count: db.fetch_member_count(&server.id).await? as i64,
@@ -59,6 +67,8 @@ pub async fn fetch(db: &State<Database>, target: Reference<'_>) -> Result<Json<v
                         user_name: user.username,
                         user_avatar: user.avatar.map(|f| f.into()),
                         guests_allowed,
+                        server_protected: server.protected_mode,
+                        server_owner_staff,
                     }
                 }
                 _ => return Err(create_error!(NotFound)),
@@ -273,6 +283,109 @@ mod test {
             }
             _ => unreachable!(),
         };
+    }
+
+    /// An invite to a Protected server says so, and whether its owner has a
+    /// staff account, whoever made the invite. One to an ordinary server
+    /// names neither, also when staff own it. When the owner's account is
+    /// gone nothing is said about staff.
+    ///
+    /// Controls: the maker of the invite asked instead of the owner (the
+    /// invite of a staff member who is not the owner); `server_owner_staff`
+    /// left out when it is false; `protected_mode` not asked; `false` for an
+    /// owner without an account.
+    #[test]
+    fn an_invite_says_what_kind_of_server_it_leads_to() {
+        crate::util::test::rt().block_on(Box::pin(
+            an_invite_says_what_kind_of_server_it_leads_to_case(),
+        ))
+    }
+
+    async fn an_invite_says_what_kind_of_server_it_leads_to_case() {
+        use crate::routes::servers::protected_state::fixture::{forget_user, store_server};
+        use revolt_database::{Invite as StoredInvite, PartialUser, User};
+
+        let harness = TestHarness::new().await;
+        let (_, _, owner) = harness.new_user().await;
+        let (_, _, staff) = harness.new_user().await;
+        let privileged = PartialUser {
+            privileged: Some(true),
+            ..Default::default()
+        };
+        harness
+            .db
+            .update_user(&staff.id, &privileged, vec![])
+            .await
+            .expect("the staff flag");
+
+        // The keys of the answer that say so
+        let answer = |channel: Channel, maker: User| {
+            let harness = &harness;
+            async move {
+                let code = TestHarness::rand_string();
+                harness
+                    .db
+                    .insert_invite(&StoredInvite::Server {
+                        code: code.clone(),
+                        server: channel.server().expect("a server").to_string(),
+                        creator: maker.id,
+                        channel: channel.id().to_string(),
+                    })
+                    .await
+                    .expect("the invite");
+                let response = harness
+                    .client
+                    .get(format!("/invites/{}", code))
+                    .dispatch()
+                    .await;
+                assert_eq!(response.status(), Status::Ok);
+                let body: serde_json::Value = response.into_json().await.expect("JSON");
+                (
+                    body.get("server_protected").cloned(),
+                    body.get("server_owner_staff").cloned(),
+                )
+            }
+        };
+        let (yes, no) = (
+            Some(serde_json::json!(true)),
+            Some(serde_json::json!(false)),
+        );
+
+        let (_, lounge) = store_server(&harness, &owner).await;
+        for maker in [&owner, &staff] {
+            assert_eq!(
+                answer(lounge.clone(), maker.clone()).await,
+                (yes.clone(), no.clone()),
+                "owned by an ordinary account"
+            );
+        }
+
+        // An owner whose account is gone: nobody can tell
+        let (_, _, gone) = harness.new_user().await;
+        let (_, orphaned) = store_server(&harness, &gone).await;
+        forget_user(&harness.db, &gone.id).await;
+        assert_eq!(
+            answer(orphaned, staff.clone()).await,
+            (yes.clone(), None),
+            "owned by nobody any more"
+        );
+
+        let (_, lounge) = store_server(&harness, &staff).await;
+        for maker in [&owner, &staff] {
+            assert_eq!(
+                answer(lounge.clone(), maker.clone()).await,
+                (yes.clone(), yes.clone()),
+                "owned by a staff account"
+            );
+        }
+        for owner in [&owner, &staff] {
+            let (_, channels) = harness.new_server(owner).await;
+            assert_eq!(
+                answer(channels[0].clone(), owner.clone()).await,
+                (None, None),
+                "an ordinary server"
+            );
+        }
     }
 
     mod forum_and_thread {

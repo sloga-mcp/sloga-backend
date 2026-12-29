@@ -14,7 +14,9 @@ pub trait AbstractChannels: Sync + Send {
     /// (`Channel::fits_protected_server`); any other channel, a forum or a
     /// thread is `InvalidOperation`. A server that is not stored counts as an
     /// ordinary one, because an ordinary server's first channel is inserted
-    /// before its row; a server that cannot be read refuses the insert.
+    /// before its row; a server that cannot be read refuses the insert. A
+    /// channel without a text chat needs its server's row (`NotFound`): only
+    /// Protected servers have them, and theirs comes first.
     async fn insert_channel(&self, channel: &Channel) -> Result<()>;
 
     /// Fetch a channel from the database
@@ -876,6 +878,7 @@ mod tests {
 #[cfg(test)]
 mod protected_server_tests {
     use revolt_models::v0;
+    use revolt_permissions::ChannelPermission;
     use revolt_result::{ErrorType, Result};
     use serde_json::{json, Value};
 
@@ -1001,10 +1004,12 @@ mod protected_server_tests {
     }
 
     /// A Protected server takes a complete voice channel and nothing else.
-    /// An ordinary server, and one that is not stored yet, take every kind.
+    /// An ordinary server takes every kind, and so does one that is not
+    /// stored yet, but for a channel without a text chat: only Protected
+    /// servers have those, and one that is not stored is gone.
     ///
-    /// Control: the `fits_protected_server` refusal dropped from the
-    /// driver's `insert_channel` (each driver).
+    /// Controls (each driver): the `fits_protected_server` refusal dropped
+    /// from `insert_channel`; the `NotFound` dropped from it.
     #[tokio::test]
     async fn a_protected_server_takes_complete_voice_channels_only() {
         database_test!(|db| async move {
@@ -1022,6 +1027,12 @@ mod protected_server_tests {
                 for (place, server_id) in [("ORD", ORDINARY), ("NEW", NOT_STORED)] {
                     let id = format!("01PSRV{place}{n:017}");
                     let row = channel(&id, server_id, more.clone());
+                    if server_id == NOT_STORED && more["no_text"] == true {
+                        let result = db.insert_channel(&row).await;
+                        assert!(is_not_found(&result), "{kind}: {result:?}");
+                        assert!(is_not_found(&db.fetch_channel(&id).await), "{kind}");
+                        continue;
+                    }
                     db.insert_channel(&row)
                         .await
                         .unwrap_or_else(|error| panic!("{kind} in {place}: {error:?}"));
@@ -1034,6 +1045,10 @@ mod protected_server_tests {
                 .await
                 .expect("a complete voice channel");
             assert_eq!(db.fetch_channel(voice.id()).await.expect("fetch"), voice);
+            let stray = complete("01PSRVSTRAY000000000000000", NOT_STORED);
+            let result = db.insert_channel(&stray).await;
+            assert!(is_not_found(&result), "{result:?}");
+            assert!(is_not_found(&db.fetch_channel(stray.id()).await));
 
             // A channel of no server has nothing to ask
             let group: Channel = serde_json::from_value(json!({
@@ -1048,12 +1063,13 @@ mod protected_server_tests {
         });
     }
 
-    /// The calls that make channels are stopped by the insert, before
-    /// anything else is written: the server's channel list, its copy in hand
-    /// and the parent's threads stay as they were.
+    /// The calls that make any other channel than a voice channel are stopped
+    /// before anything is written: the server's channel list, its copy in
+    /// hand and the parent's threads stay as they were.
     ///
-    /// Control: the refusal dropped from the driver's `insert_channel` (each
-    /// driver).
+    /// Control for a thread and a forum post: the refusal dropped from the
+    /// driver's `insert_channel` (each driver). For `create_server_channel`
+    /// that and the one in `protected_server_voice`: either alone refuses.
     #[tokio::test]
     async fn the_create_calls_make_nothing_in_a_protected_server() {
         database_test!(|db| async move {
@@ -1066,7 +1082,6 @@ mod protected_server_tests {
             let before = copy.clone();
             for channel_type in [
                 v0::LegacyServerChannelType::Text,
-                v0::LegacyServerChannelType::Voice,
                 v0::LegacyServerChannelType::Forum,
             ] {
                 // As a request does, and as an import does
@@ -1121,6 +1136,117 @@ mod protected_server_tests {
                         .expect("threads"),
                     vec![]
                 );
+            }
+        });
+    }
+
+    /// A voice channel asked for in a Protected server is stored complete,
+    /// whatever the request says about its mode and also when it says
+    /// nothing: Encrypted only, no guests, no text chat, and no message or
+    /// file from anyone. In an ordinary server the same requests make what
+    /// they always did.
+    ///
+    /// Controls: the settings taken as they were asked for (the insert then
+    /// refuses); `no_text` or the override left out; `max_users` dropped
+    #[tokio::test]
+    async fn a_voice_channel_is_made_complete_in_a_protected_server() {
+        database_test!(|db| async move {
+            insert_servers(&db).await;
+            for asked in [
+                None,
+                Some(json!({})),
+                Some(json!({ "e2ee_mode": "Automatic", "allow_guests": false })),
+                Some(json!({ "e2ee_mode": "EncryptedOnly" })),
+                Some(json!({ "max_users": 5 })),
+                Some(json!({ "disabled": true })),
+            ] {
+                for server_id in [PROTECTED, ORDINARY] {
+                    let data = json!({ "type": "Voice", "name": "voice", "voice": asked });
+                    let data: v0::DataCreateServerChannel =
+                        serde_json::from_value(data).expect("a request");
+                    let max_users = data.voice.as_ref().and_then(|voice| voice.max_users);
+                    let mut copy = db.fetch_server(server_id).await.expect("`Server`");
+                    let made = Channel::create_server_channel(&db, &mut copy, data, true)
+                        .await
+                        .unwrap_or_else(|error| panic!("{asked:?}: {error:?}"));
+
+                    let row = db.fetch_channel(made.id()).await.expect("fetch");
+                    assert_eq!(row, made, "{asked:?}");
+                    let listed = db.fetch_server(server_id).await.expect("fetch").channels;
+                    assert_eq!(listed.last().map(String::as_str), Some(made.id()));
+                    assert_eq!(copy.channels, listed);
+
+                    let Channel::TextChannel {
+                        no_text,
+                        default_permissions,
+                        voice: Some(voice),
+                        ..
+                    } = row
+                    else {
+                        panic!("not a voice channel: {asked:?}");
+                    };
+                    assert_eq!(voice.max_users, max_users, "{asked:?}");
+                    if server_id == ORDINARY {
+                        assert!(!no_text, "{asked:?}");
+                        assert_eq!(default_permissions, None, "{asked:?}");
+                        continue;
+                    }
+                    assert!(no_text, "{asked:?}");
+                    assert_eq!(voice.e2ee_mode, Some(VoiceE2eeMode::EncryptedOnly));
+                    assert_eq!(voice.allow_guests, None, "{asked:?}");
+                    let denied = default_permissions.expect("an override");
+                    assert_eq!(denied.a, 0);
+                    assert_eq!(
+                        denied.d,
+                        ChannelPermission::SendMessage as i64
+                            | ChannelPermission::UploadFiles as i64
+                    );
+                }
+            }
+        });
+    }
+
+    /// A voice channel that asks for what a Protected server does not have is
+    /// refused, not turned into something else, and nothing is stored: Open
+    /// calls, guests, a mode not known here, announcements, and being the AFK
+    /// channel however that is said.
+    ///
+    /// Control: one of the conditions dropped from `protected_server_voice`
+    #[tokio::test]
+    async fn a_voice_channel_a_protected_server_cannot_have_is_refused() {
+        database_test!(|db| async move {
+            insert_servers(&db).await;
+            for more in [
+                json!({ "voice": { "e2ee_mode": "Open" } }),
+                json!({ "voice": { "e2ee_mode": "Open", "allow_guests": true } }),
+                json!({ "voice": { "allow_guests": true } }),
+                json!({ "voice": { "e2ee_mode": "EncryptedOnly", "allow_guests": true } }),
+                json!({ "voice": { "e2ee_mode": "SomethingNew" } }),
+                json!({ "announcement": true }),
+                json!({ "afk": true }),
+                json!({ "afk": true, "afk_timeout": 300 }),
+                json!({ "afk": true, "afk_timeout_never": true }),
+                json!({ "afk_timeout": 300 }),
+                json!({ "afk_timeout_never": true }),
+            ] {
+                let mut data = json!({ "type": "Voice", "name": "voice" });
+                for (key, value) in more.as_object().expect("an object") {
+                    data[key] = value.clone();
+                }
+                let data: v0::DataCreateServerChannel =
+                    serde_json::from_value(data).expect("a request");
+                assert!(
+                    is_invalid(&Channel::protected_server_voice(&data)),
+                    "{more}"
+                );
+
+                let mut copy = db.fetch_server(PROTECTED).await.expect("`Server`");
+                let result = Channel::create_server_channel(&db, &mut copy, data, true).await;
+                assert!(is_invalid(&result), "{more}: {result:?}");
+                assert_eq!(copy.channels, Vec::<String>::new(), "{more}");
+                assert_eq!(db.fetch_server(PROTECTED).await.expect("fetch"), copy);
+                let ids = db.fetch_channel_ids_by_server(PROTECTED).await;
+                assert_eq!(ids.expect("ids"), Vec::<String>::new(), "{more}");
             }
         });
     }

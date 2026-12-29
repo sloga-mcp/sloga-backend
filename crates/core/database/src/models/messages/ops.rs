@@ -1866,19 +1866,31 @@ mod no_text_tests {
     use revolt_result::ErrorType;
     use serde_json::{json, Value};
 
-    use crate::{Channel, EncryptedPayload, Message, SystemMessage};
+    use crate::{Channel, EncryptedPayload, Message, Server, SystemMessage};
 
+    const SERVER: &str = "01NTXTSERVER00000000000000";
     const NO_TEXT: &str = "01NTXTVOICE000000000000000";
     const ORDINARY: &str = "01NTXTORDINARY000000000000";
     const UNDER_NO_TEXT: &str = "01NTXTTHREAD00000000000001";
     const UNDER_ORDINARY: &str = "01NTXTTHREAD00000000000002";
     const USER: &str = "01NTXTUSER0000000000000000";
 
-    /// The server is not stored, so the insert takes every kind of channel
+    /// An ordinary server, so the insert takes every kind of channel
+    fn server() -> Server {
+        serde_json::from_value(json!({
+            "_id": SERVER,
+            "owner": USER,
+            "name": "server",
+            "channels": [],
+            "default_permissions": 0,
+        }))
+        .expect("server fixture")
+    }
+
     fn channel(id: &str, more: Value) -> Channel {
         let mut row = json!({
             "_id": id,
-            "server": "01NTXTSERVER00000000000000",
+            "server": SERVER,
             "name": "channel",
         });
         for (key, value) in more.as_object().expect("an object") {
@@ -1968,6 +1980,7 @@ mod no_text_tests {
     #[tokio::test]
     async fn a_channel_without_a_text_chat_takes_no_message() {
         database_test!(|db| async move {
+            db.insert_server(&server()).await.expect("insert");
             for row in [
                 voice(NO_TEXT, true),
                 voice(ORDINARY, false),

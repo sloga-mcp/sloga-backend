@@ -2,6 +2,7 @@ use std::{borrow::Cow, collections::BTreeMap, io::Cursor, sync::Arc};
 
 use crate::utils::{
     is_content_hidden, push_still_wanted, CallPushTtl, Consumer, PROTECTED_PUSH_TITLE,
+    SEAT_REQUEST_PUSH_BODY, SEAT_REQUEST_PUSH_TITLE,
 };
 use anyhow::Result;
 use async_trait::async_trait;
@@ -271,6 +272,64 @@ struct CalendarEventPayload<'a> {
 }
 
 impl<'a> PayloadLike for CalendarEventPayload<'a> {
+    fn get_device_token(&self) -> &'a str {
+        self.device_token
+    }
+    fn get_options(&self) -> &NotificationOptions<'a> {
+        &self.options
+    }
+}
+
+/// A seat request: fixed words, and the server id for apps that open the
+/// right page. The system shows the alert itself, so an app that does not
+/// know the id only opens
+#[derive(Serialize, Debug)]
+struct SeatRequestPayload<'a> {
+    aps: APS<'a>,
+    #[serde(skip_serializing)]
+    options: NotificationOptions<'a>,
+    #[serde(skip_serializing)]
+    device_token: &'a str,
+
+    server_id: &'a str,
+}
+
+impl<'a> SeatRequestPayload<'a> {
+    fn new(
+        alert: &'a ProtectedSeatRequestPayload,
+        device_token: &'a str,
+        options: NotificationOptions<'a>,
+        badge: Option<u32>,
+    ) -> Self {
+        Self {
+            aps: APS {
+                alert: Some(APSAlert::Default(DefaultAlert {
+                    title: Some(SEAT_REQUEST_PUSH_TITLE),
+                    subtitle: None,
+                    body: Some(SEAT_REQUEST_PUSH_BODY),
+                    title_loc_key: None,
+                    title_loc_args: None,
+                    action_loc_key: None,
+                    loc_key: None,
+                    loc_args: None,
+                    launch_image: None,
+                })),
+                badge,
+                sound: Some(APSSound::Sound("default")),
+                thread_id: None,
+                content_available: None,
+                category: None,
+                mutable_content: Some(1),
+                url_args: None,
+            },
+            options,
+            device_token,
+            server_id: &alert.server_id,
+        }
+    }
+}
+
+impl<'a> PayloadLike for SeatRequestPayload<'a> {
     fn get_device_token(&self) -> &'a str {
         self.device_token
     }
@@ -571,8 +630,17 @@ impl Consumer for ApnsOutboundConsumer {
                 self.client.send(apn_payload).await
             }
 
-            // Not sent on any transport
-            PayloadKind::ProtectedSeatRequest(_) => return Ok(()),
+            PayloadKind::ProtectedSeatRequest(alert) => {
+                let apn_payload = SeatRequestPayload::new(
+                    &alert,
+                    &payload.token,
+                    payload_options.clone(),
+                    self.get_badge_count(&payload.user_id).await,
+                );
+
+                debug!("Sending a seat request for user: {:}", &payload.user_id);
+                self.client.send(apn_payload).await
+            }
 
             PayloadKind::DmCallStartEnd(alert) => {
                 let ring_secs = revolt_config::effective_call_ring_secs(
@@ -1102,6 +1170,38 @@ mod tests {
             .split("#[cfg(test)]")
             .next()
             .expect("the code above the tests")
+    }
+
+    /// The push for a seat request carries fixed words and the server id, and
+    /// nothing that says who asked or which server it is by name.
+    ///
+    /// Control: any other field on `SeatRequestPayload`.
+    #[test]
+    fn a_seat_request_carries_fixed_words_and_the_server_id() {
+        let alert = ProtectedSeatRequestPayload {
+            server_id: SERVER_ID.to_string(),
+        };
+        let payload = SeatRequestPayload::new(
+            &alert,
+            "device-token",
+            NotificationOptions::default(),
+            Some(3),
+        );
+        assert_eq!(
+            serde_json::to_value(&payload).unwrap(),
+            json!({
+                "aps": {
+                    "alert": {
+                        "title": "Seat request",
+                        "body": "Someone asked for a seat in your Protected server."
+                    },
+                    "badge": 3,
+                    "sound": "default",
+                    "mutable-content": 1
+                },
+                "server_id": SERVER_ID
+            })
+        );
     }
 
     #[test]

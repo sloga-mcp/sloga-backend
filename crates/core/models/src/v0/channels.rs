@@ -836,6 +836,45 @@ auto_derived!(
         pub afk_timeout_never: Option<bool>,
     }
 
+    /// Create a protected text channel in a Protected server, under an id
+    /// reserved for it, together with its first seat list.
+    ///
+    /// Sending the same request again after no answer came is safe: once the
+    /// channel exists it answers the channel and sends its events again. It
+    /// writes nothing else, so the audit log has the create only if the
+    /// first request lived to write it: a second one can't know whether that
+    /// is still under way, and would log one create twice.
+    ///
+    /// As soon as a newer seat list was published for the channel, the
+    /// request is refused although the channel exists. An app that gets a
+    /// refusal for a request it sent before reads
+    /// `GET /servers/:id/protected_state`: a channel with that id was
+    /// created. Only when it is neither there nor in `unreadable_channels`
+    /// was it not, and a new id has to be reserved.
+    #[cfg_attr(feature = "validator", derive(validator::Validate))]
+    pub struct DataCreateProtectedChannel {
+        /// The reserved channel id
+        pub channel_id: String,
+        /// Channel name
+        #[cfg_attr(feature = "validator", validate(length(min = 1, max = 32)))]
+        pub name: String,
+        /// Channel description
+        #[cfg_attr(feature = "validator", validate(length(min = 0, max = 1024)))]
+        #[cfg_attr(
+            feature = "serde",
+            serde(default, skip_serializing_if = "Option::is_none")
+        )]
+        pub description: Option<String>,
+        /// Whether this channel is age restricted
+        #[cfg_attr(
+            feature = "serde",
+            serde(default, skip_serializing_if = "Option::is_none")
+        )]
+        pub nsfw: Option<bool>,
+        /// The first seat list. It brings no older history
+        pub protect: DataProtectChannel,
+    }
+
     /// New default permissions
     #[serde(untagged)]
     pub enum DataDefaultChannelPermissions {
@@ -1403,6 +1442,37 @@ mod protected_dto_tests {
             serde_json::to_string(&member).unwrap(),
             SEATS_EXAMPLE_MEMBER
         );
+    }
+
+    /// A create carries its first seat list; description and age
+    /// restriction may be left out
+    #[test]
+    fn create_protected_channel_round_trips() {
+        let wire = serde_json::json!({
+            "channel_id": "01CHANNEL",
+            "name": "general",
+            "protect": {
+                "seat_list": {
+                    "body": "body",
+                    "signature": "signature",
+                    "signer_device_id": "device"
+                }
+            }
+        });
+        let parsed: super::DataCreateProtectedChannel =
+            serde_json::from_value(wire.clone()).unwrap();
+        assert_eq!(parsed.description, None);
+        assert_eq!(parsed.nsfw, None);
+        assert_eq!(serde_json::to_value(&parsed).unwrap(), wire);
+
+        for required in ["channel_id", "name", "protect"] {
+            let mut missing = wire.clone();
+            missing.as_object_mut().unwrap().remove(required);
+            assert!(
+                serde_json::from_value::<super::DataCreateProtectedChannel>(missing).is_err(),
+                "{required}"
+            );
+        }
     }
 
     /// 7.7.16: exactly these four keys, all plain integers (the clients

@@ -170,6 +170,23 @@ const OTHERWISE: &[(&str, &[&str])] = &[
         ],
     ),
     (
+        "a Protected server's own routes that carry no words: an id reserved for \
+         a channel, asking for a seat, how many seats the server has, and ending \
+         it, where the reason given goes to the staff log only",
+        &[
+            "admin/server_terminate::terminate_server",
+            "servers/protected_channel_reserve::reserve_channel",
+            "servers/protected_grant::put_grant",
+            "servers/protected_seat_request::request_seat",
+        ],
+    ),
+    (
+        "makes a text channel that is protected from the start, with its first \
+         signed list; the channel's name and description are readable, as \
+         everywhere",
+        &["servers/protected_channel_create::create_channel"],
+    ),
+    (
         "a read with its arguments in a body; nothing is written",
         &[
             "channels/message_search::search",

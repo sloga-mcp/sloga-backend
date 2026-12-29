@@ -30,6 +30,15 @@ impl AbstractE2EE for ReferenceDb {
         Ok(result)
     }
 
+    async fn fetch_e2ee_devices_told_apart(
+        &self,
+        user_id: &str,
+    ) -> Result<(HashSet<String>, Vec<String>)> {
+        let identities = self.fetch_e2ee_identities(user_id).await?;
+        let device_ids = identities.into_iter().map(|identity| identity.device_id);
+        Ok((device_ids.collect(), Vec::new()))
+    }
+
     async fn fetch_e2ee_user_ids_with_identity(
         &self,
         user_ids: &[String],

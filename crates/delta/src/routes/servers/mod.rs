@@ -18,6 +18,13 @@ mod member_fetch_all;
 mod member_remove;
 mod permissions_set;
 mod permissions_set_default;
+mod protected_channel_create;
+mod protected_channel_reserve;
+mod protected_grant;
+mod protected_members;
+mod protected_seat_request;
+// Also what the Text group route answers with
+pub(crate) mod protected_state;
 mod roles_create;
 mod roles_delete;
 mod roles_edit;
@@ -59,6 +66,12 @@ pub fn routes() -> (Vec<Route>, OpenApi) {
         roles_edit_positions::edit_role_ranks,
         boost_add::boost_add,
         boost_remove::boost_remove,
-        boost_fetch::boost_fetch
+        boost_fetch::boost_fetch,
+        protected_state::fetch_state,
+        protected_members::fetch_members,
+        protected_seat_request::request_seat,
+        protected_grant::put_grant,
+        protected_channel_reserve::reserve_channel,
+        protected_channel_create::create_channel
     ]
 }

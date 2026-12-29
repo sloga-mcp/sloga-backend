@@ -1843,6 +1843,7 @@ impl User {
             .release_channel_seats_for_user(&self.id, None, Timestamp::now_utc())
             .await?;
         crate::Member::publish_seat_release(&released).await;
+        db.delete_server_seat_requests(&self.id, None).await?;
         // Calendar cascade (slice F): `clear_memberships` bypasses `Member::remove`,
         // so the per-server RSVP cascade never runs — drop every RSVP row the account
         // holds, or attendee lists would keep a ghost user id forever.

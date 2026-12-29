@@ -1,16 +1,16 @@
-//! Protected servers: what each content route refuses there.
+//! Protected servers: what each content route refuses there, and who may
+//! use the routes such a server has of its own.
 //!
 //! A Protected server holds protected text channels, whose own tests live
-//! with the routes, and voice channels without a text chat (`no_text`). No
-//! route can create such a server yet, so the rows are stored directly. A
-//! channel the driver would refuse in one is stored before the server's own
-//! row, the way a damaged database would hold it.
+//! with the routes, and voice channels without a text chat (`no_text`). Its
+//! rows are stored directly here, also those of a channel the driver would
+//! refuse in one, the way a damaged database would hold it.
 //!
 //! Every test runs on whichever driver `TEST_DB` names. "Control" says what
 //! has to be taken out of the code for the test to fail.
 
 use std::net::{Ipv4Addr, SocketAddr};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use iso8601_timestamp::Timestamp;
 use rand::Rng;
@@ -26,16 +26,20 @@ use revolt_database::{
         watch::{create_watch_session, fetch_watch_session},
         UserVoiceChannel,
     },
-    Account, Bot, CalendarEvent, Channel, ChannelFollow, DiscordImportJob, File, ImportStatus,
-    Interaction, InteractionKind, Invite, Message, MessageFilter, MessageQuery, MessageTimePeriod,
-    Metadata, PartialChannel, PartialServer, Server, Session, User, VoiceE2eeMode, Webhook,
+    Account, Bot, CalendarEvent, Channel, ChannelFollow, Database, DiscordImportJob, File,
+    ImportStatus, Interaction, InteractionKind, Invite, Message, MessageFilter, MessageQuery,
+    MessageTimePeriod, Metadata, MlsHistoryLink, PartialChannel, PartialMessage, PartialServer,
+    Server, ServerProtectionState, Session, User, VoiceE2eeMode, Webhook,
 };
 use revolt_models::v0;
 use revolt_permissions::DEFAULT_WEBHOOK_PERMISSIONS;
 use rocket::http::{ContentType, Header, Method, Status};
+use rocket::tokio::time::timeout;
 use serde_json::{json, Value};
 use ulid::Ulid;
 
+use super::servers::protected_state::fixture;
+use crate::util::prot_gate::closed_by_staff;
 use crate::util::test::{guests_on, rt, TestHarness};
 
 /// 32 zero bytes, unpadded standard base64
@@ -107,9 +111,27 @@ fn voice_row(server_id: &str) -> Channel {
     )
 }
 
+/// Put a channel's row in the store without what `insert_channel` asks
+async fn store_directly(db: &Database, channel: &Channel) {
+    match db {
+        Database::Reference(reference) => {
+            let id = channel.id().to_string();
+            let mut channels = reference.channels.lock().await;
+            assert!(channels.insert(id, channel.clone()).is_none());
+        }
+        Database::MongoDb(mongo) => {
+            mongo
+                .col::<Channel>("channels")
+                .insert_one(channel)
+                .await
+                .expect("the raw insert");
+        }
+    }
+}
+
 /// Store a Protected server: a copy of `like`'s settings under a new id,
 /// owned by `owner`, with one voice channel. `damaged` are channels no
-/// driver would store in it, put in before the server's row.
+/// driver would store in it, so their rows are written directly.
 async fn store_protected_server(
     harness: &TestHarness,
     like: &Server,
@@ -117,14 +139,6 @@ async fn store_protected_server(
     server_id: String,
     damaged: &[&Channel],
 ) -> (Server, Channel) {
-    for channel in damaged {
-        harness
-            .db
-            .insert_channel(channel)
-            .await
-            .expect("a channel stored before its server");
-    }
-
     let voice = voice_row(&server_id);
     let server = Server {
         id: server_id,
@@ -137,6 +151,9 @@ async fn store_protected_server(
     };
     harness.db.insert_server(&server).await.expect("`Server`");
     harness.db.insert_channel(&voice).await.expect("`Channel`");
+    for channel in damaged {
+        store_directly(&harness.db, channel).await;
+    }
 
     let server = harness.db.fetch_server(&server.id).await.expect("`Server`");
     assert!(
@@ -1733,12 +1750,13 @@ async fn an_edit_keeps_it_an_encrypted_voice_channel_case() {
     }
 }
 
-/// Asking for a Protected server is refused with nothing written: no
-/// server, no membership. It is never answered with an ordinary server.
-/// Saying no, or nothing, makes an ordinary one.
+/// While Protected servers can't be made, as the test config has it, asking
+/// for one is refused with nothing written: no server, no membership. It is
+/// never answered with an ordinary server. Saying no, or nothing, makes an
+/// ordinary one.
 ///
-/// Control: the check dropped from `create_server` (an ordinary server is
-/// made and answered).
+/// Control: the checks dropped from `create_server` and `Server::create`
+/// (a server is made and answered). Either alone refuses.
 #[test]
 fn a_protected_server_cannot_be_created() {
     rt().block_on(Box::pin(a_protected_server_cannot_be_created_case()))
@@ -1764,7 +1782,7 @@ async fn a_protected_server_cannot_be_created_case() {
             &json!({ "name": "Server", "protected_mode": true }),
         )
         .await;
-    assert_refused(&answer, "InvalidOperation", "a Protected server");
+    assert_refused(&answer, "FeatureDisabled", "a Protected server");
     assert_eq!(memberships(world.stranger.user.id.clone()).await, 0);
 
     for body in [
@@ -1782,14 +1800,13 @@ async fn a_protected_server_cannot_be_created_case() {
     assert_eq!(memberships(world.stranger.user.id.clone()).await, 2);
 }
 
-/// No channel is added to a Protected server, whatever its kind, by an old
-/// app's request or as the AFK channel; the server stays as it was. Someone
+/// While Protected servers can't be made, as the test config has it, no
+/// channel is added to one that is there, whatever its kind, by an old app's
+/// request or as the AFK channel; the server stays as it was. Someone
 /// without the permission is told only that.
 ///
-/// Control: the check dropped from `create_server_channel`. The case that
-/// names a mode shows it: past the check it meets the switched-off mode
-/// feature. The others end at the drivers' own refusal with the same error,
-/// so for them the scan in `protected_server_scan_tests` is the control.
+/// Control: the check of the switch dropped from `create_server_channel`
+/// (the voice channels are made).
 #[test]
 fn no_channel_is_added_to_a_protected_server() {
     rt().block_on(Box::pin(no_channel_is_added_to_a_protected_server_case()))
@@ -1807,11 +1824,16 @@ async fn no_channel_is_added_to_a_protected_server_case() {
     ];
     let path = |server: &Server| format!("/servers/{}/channels", server.id);
 
-    for body in bodies.iter() {
+    for (index, body) in bodies.iter().enumerate() {
+        // The voice channels it could have are held back by the switch alone
+        let error = match index {
+            1 | 3 => "FeatureDisabled",
+            _ => "InvalidOperation",
+        };
         let answer = world
             .ask(&world.owner, Method::Post, &path(&world.protected), body)
             .await;
-        assert_refused(&answer, "InvalidOperation", &body.to_string());
+        assert_refused(&answer, error, &body.to_string());
     }
     let answer = world
         .ask(
@@ -2177,5 +2199,502 @@ async fn no_sticker_import_into_a_protected_server_case() {
                 .is_some(),
             allowed
         );
+    }
+}
+
+/// One of a Protected server's own routes, `/servers/<server>/<path>`: what
+/// a member, a member with a seat, a staff member and the owner get. `None`
+/// goes through.
+struct OwnRoute {
+    method: Method,
+    path: &'static str,
+    body: Value,
+    answers: [Option<&'static str>; 4],
+    /// Works in an ordinary server too
+    ordinary: bool,
+}
+
+/// Every route a Protected server has of its own, by who asks. Someone
+/// outside the server, staff or not, gets byte for byte what they get for a
+/// server that does not exist. The owner's routes take the owner only, also
+/// from staff and from people with a seat. An ordinary server is refused by
+/// all but the one that says what kind of server it is.
+///
+/// The staff route that ends a server is not here: who may use it has
+/// nothing to do with the server, see `admin/server_terminate.rs`.
+///
+/// Controls: the 404 of a non-member replaced by `NotOwner` in
+/// `server_as_member` or `owned_protected_server`; the owner asked by
+/// `user.privileged` in any owner route (staff gets in); `protected_mode`
+/// not asked in any of the five that refuse; the caller's seat not asked in
+/// `request_seat` (the driver then still refuses with the same error).
+#[test]
+fn a_protected_servers_own_routes_by_who_asks() {
+    rt().block_on(Box::pin(a_protected_servers_own_routes_by_who_asks_case()))
+}
+
+async fn a_protected_servers_own_routes_by_who_asks_case() {
+    const NOT_OWNER: Option<&str> = Some("NotOwner");
+    const REFUSED: Option<&str> = Some("InvalidOperation");
+
+    fixture::switches_on(|_| {}).await;
+    let world = fixture::world(fixture::Lists::Second).await;
+    let db = world.db();
+    let new_id = db
+        .reserve_channel(&world.server.id, &world.owner.user.id, Timestamp::now_utc())
+        .await
+        .expect("a reservation")
+        .id;
+    let first_list = fixture::first_list(
+        world.lists,
+        &world.owner_device,
+        &new_id,
+        &[&world.owner.user],
+    );
+
+    let owner_only = [NOT_OWNER, NOT_OWNER, NOT_OWNER, None];
+    let route = |method, path, body, answers, ordinary| OwnRoute {
+        method,
+        path,
+        body,
+        answers,
+        ordinary,
+    };
+    let routes = [
+        route(Method::Get, "protected_state", Value::Null, [None; 4], true),
+        route(
+            Method::Get,
+            "protected_members",
+            Value::Null,
+            owner_only,
+            false,
+        ),
+        route(
+            Method::Post,
+            "seat_request",
+            Value::Null,
+            // Staff can't be given a seat, so they don't ask for one
+            [None, REFUSED, REFUSED, REFUSED],
+            false,
+        ),
+        route(
+            Method::Put,
+            "protected_entitlement",
+            json!({ "seats": fixture::SEATS }),
+            owner_only,
+            false,
+        ),
+        route(
+            Method::Post,
+            "protected_channels/reserve",
+            Value::Null,
+            owner_only,
+            false,
+        ),
+        route(
+            Method::Post,
+            "protected_channels",
+            json!({
+                "channel_id": new_id,
+                "name": "plans",
+                "protect": { "seat_list": first_list },
+            }),
+            owner_only,
+            false,
+        ),
+    ];
+
+    let (ordinary, _) = world.harness.new_server(&world.owner.user).await;
+    world
+        .harness
+        .join_server(&ordinary, &world.owner.user)
+        .await;
+    let missing = Ulid::new().to_string();
+
+    for route in &routes {
+        let path = |server_id: &str| format!("/servers/{}/{}", server_id, route.path);
+        let here = path(&world.server.id);
+
+        for (person, who) in [
+            (&world.stranger, "a stranger"),
+            (&world.staff_stranger, "staff outside the server"),
+        ] {
+            let case = format!("{} as {}", route.path, who);
+            let answer = world.ask(person, route.method, &here, &route.body).await;
+            assert_eq!(answer.0, Status::NotFound, "{}: {:?}", case, answer);
+            assert_refused(&answer, "NotFound", &case);
+            let none = world
+                .ask(person, route.method, &path(&missing), &route.body)
+                .await;
+            assert_eq!(answer, none, "{}: not as a missing server", case);
+        }
+
+        for ((person, who), expected) in [
+            (&world.member, "a member"),
+            (&world.seated, "a member with a seat"),
+            (&world.staff, "a staff member"),
+            (&world.owner, "the owner"),
+        ]
+        .iter()
+        .zip(route.answers.iter())
+        {
+            let case = format!("{} as {}", route.path, who);
+            // A list is signed on the device the login belongs to
+            let answer = if *who == "the owner" {
+                world
+                    .ask_as(&person.session, route.method, &here, &route.body)
+                    .await
+            } else {
+                world.ask(person, route.method, &here, &route.body).await
+            };
+            match expected {
+                Some(error) => assert_refused(&answer, error, &case),
+                None => assert_accepted(&answer, &case),
+            }
+        }
+
+        let answer = world
+            .ask(&world.owner, route.method, &path(&ordinary.id), &route.body)
+            .await;
+        let case = format!("{} in an ordinary server", route.path);
+        if route.ordinary {
+            assert_accepted(&answer, &case);
+        } else {
+            assert_refused(&answer, "InvalidOperation", &case);
+        }
+    }
+}
+
+/// With every switch on, a staff account makes a Protected server, gives it
+/// its seats, adds a voice channel with an old app's request and a protected
+/// one, each step through its route and seen in what the next one answers.
+/// Once it was ended nothing more is added. Someone who isn't staff makes
+/// none.
+///
+/// Controls: `NotPrivileged` dropped from `Server::refuse_protected_create`;
+/// `no_text` not stamped on the voice channel; the new channel left out of
+/// the server's list.
+#[test]
+fn a_protected_server_from_nothing_to_its_end() {
+    rt().block_on(Box::pin(a_protected_server_from_nothing_to_its_end_case()))
+}
+
+async fn a_protected_server_from_nothing_to_its_end_case() {
+    fixture::switches_on(|_| {}).await;
+    let world = fixture::world(fixture::Lists::Second).await;
+    let (post, get) = (Method::Post, Method::Get);
+    let ask = {
+        let world = &world;
+        // The owner's own login: a list is signed on the device it belongs to
+        move |method: Method, path: String, body: Value| async move {
+            world
+                .ask_as(&world.owner.session, method, &path, &body)
+                .await
+        }
+    };
+
+    let create = json!({ "name": "Server", "protected_mode": true });
+    let answer = world
+        .ask(&world.member, post, "/servers/create", &create)
+        .await;
+    assert_refused(&answer, "NotPrivileged", "an ordinary account");
+
+    let (_, made) = ask(post, "/servers/create".to_string(), create).await;
+    assert_eq!(made["server"]["protected_mode"], true, "{}", made);
+    let id = made["server"]["_id"].as_str().expect("an id").to_string();
+    let lounge = made["channels"][0]["_id"].as_str().expect("an id");
+    assert_eq!(made["channels"].as_array().map(Vec::len), Some(1));
+
+    let state = format!("/servers/{}/protected_state", id);
+    let (_, before) = ask(get, state.clone(), Value::Null).await;
+    assert_eq!(
+        before,
+        json!({
+            "server_id": id,
+            "mode": "protected",
+            "slot_cap": 0,
+            "slots_used": 0,
+            "self_seated": false,
+            "owner_staff": true,
+        })
+    );
+    let answer = ask(
+        Method::Put,
+        format!("/servers/{}/protected_entitlement", id),
+        json!({ "seats": 25 }),
+    )
+    .await;
+    assert_accepted(&answer, "the grant");
+
+    let answer = ask(
+        post,
+        format!("/servers/{}/channels", id),
+        json!({ "type": "Voice", "name": "Games" }),
+    )
+    .await;
+    assert_accepted(&answer, "a voice channel");
+    let games = answer.1["_id"].as_str().expect("an id");
+    let stored = world.db().fetch_channel(games).await.expect("`Channel`");
+    assert!(stored.refuse_no_text().is_err(), "{:?}", stored);
+
+    let (_, held) = ask(
+        post,
+        format!("/servers/{}/protected_channels/reserve", id),
+        Value::Null,
+    )
+    .await;
+    let plans = held["channel_id"].as_str().expect("an id");
+    let list = fixture::first_list(
+        world.lists,
+        &world.owner_device,
+        plans,
+        &[&world.owner.user],
+    );
+    let answer = ask(
+        post,
+        format!("/servers/{}/protected_channels", id),
+        json!({ "channel_id": plans, "name": "plans", "protect": { "seat_list": list } }),
+    )
+    .await;
+    assert_accepted(&answer, "a protected channel");
+
+    let server = world.db().fetch_server(&id).await.expect("`Server`");
+    assert_eq!(server.channels, [lounge, games, plans]);
+    let (_, after) = ask(get, state.clone(), Value::Null).await;
+    assert_eq!(after["slot_cap"], 25);
+    assert_eq!(after["slots_used"], 1);
+    assert_eq!(after["self_seated"], true);
+    assert_eq!(after["channels"][0]["channel_id"], plans);
+    assert_eq!(after["channels"].as_array().map(Vec::len), Some(1));
+
+    world
+        .db()
+        .terminate_server_protection(&id, &world.staff.user.id, "abuse", Timestamp::now_utc())
+        .await
+        .expect("ended");
+    let (_, ended) = ask(get, state, Value::Null).await;
+    assert_eq!(ended["state"], "terminated");
+    let answer = ask(
+        post,
+        format!("/servers/{}/protected_channels/reserve", id),
+        Value::Null,
+    )
+    .await;
+    assert_refused(&answer, "InvalidOperation", "a channel after the end");
+}
+
+/// What `person` gets from each route that hands out messages of
+/// `world.shown`: the history without and with its authors, the message
+/// `message_id`, and the pinned messages
+async fn read_messages(
+    world: &fixture::World,
+    person: &fixture::Person,
+    message_id: &str,
+) -> [(Status, Value); 4] {
+    let path = format!("/channels/{}", world.shown.id());
+    let get =
+        |path: String| async move { world.ask(person, Method::Get, &path, &Value::Null).await };
+    [
+        get(format!("{path}/messages")).await,
+        get(format!("{path}/messages?include_users=true")).await,
+        get(format!("{path}/messages/{message_id}")).await,
+        world
+            .ask(
+                person,
+                Method::Post,
+                &format!("{path}/search"),
+                &json!({ "pinned": true }),
+            )
+            .await,
+    ]
+}
+
+/// From the moment staff ends a server nobody is handed what its
+/// protected channels hold, seated or not, the owner and staff included,
+/// and that stays so while the server is being deleted. The answers are
+/// those of an empty channel and of a message that is not there. Nothing
+/// is deleted by that. A server that only expired reads as before.
+///
+/// Control, one each: `closed_by_staff` dropped from `message_query`,
+/// `message_search`, `message_fetch` or `history_links`; an expired
+/// server counted as well; the state `Ending` not looked behind
+#[test]
+fn nobody_reads_in_a_server_closed_by_staff() {
+    rt().block_on(Box::pin(nobody_reads_in_a_server_closed_by_staff_case()))
+}
+
+async fn nobody_reads_in_a_server_closed_by_staff_case() {
+    let world = fixture::world(fixture::Lists::First).await;
+    let (db, server_id) = (world.db(), &world.server.id);
+    let device = &world.owner_device;
+    let group = world
+        .harness
+        .new_text_group(&world.shown, device, 0, None)
+        .await;
+    let message = world
+        .harness
+        .new_encrypted_message(&world.shown, device, &group)
+        .await;
+    // One pinned and one not: a driver may take the filter the other way
+    // round, and lists something either way
+    let pinned = world
+        .harness
+        .new_encrypted_message(&world.shown, device, &group)
+        .await;
+    db.update_message(
+        &pinned.id,
+        &PartialMessage {
+            pinned: Some(true),
+            ..Default::default()
+        },
+        vec![],
+    )
+    .await
+    .expect("pinned");
+    db.insert_mls_history_link(&MlsHistoryLink {
+        id: MlsHistoryLink::composite_id(&group.id, 0, &device.user_id),
+        group_id: group.id.clone(),
+        epoch: 0,
+        prev_group_id: group.id.clone(),
+        prev_epoch: 0,
+        // Base64 of zeros: 24, 17 and 64 bytes
+        nonce: "A".repeat(32),
+        ciphertext: "A".repeat(23),
+        writer_user_id: device.user_id.clone(),
+        writer_device_id: device.device_id.clone(),
+        signature: "A".repeat(86),
+        size: 17,
+        created_at: Timestamp::now_utc(),
+    })
+    .await
+    .expect("a history link");
+    let links = || async {
+        let path = format!("/mls/groups/{}/history_links", group.id);
+        world
+            .ask_as(&world.owner.session, Method::Get, &path, &Value::Null)
+            .await
+    };
+    let people = [&world.owner, &world.seated, &world.member, &world.staff];
+
+    let now = Timestamp::now_utc();
+    for expired in [false, true] {
+        if expired {
+            let (from, to) = (
+                ServerProtectionState::Active,
+                ServerProtectionState::Expired,
+            );
+            assert!(db
+                .set_server_protection_state(server_id, from, to, now)
+                .await
+                .expect("expired"));
+        }
+        for person in people {
+            let [history, users, one, pins] = read_messages(&world, person, &message.id).await;
+            assert_eq!(history.1.as_array().map(Vec::len), Some(2), "{history:?}");
+            let messages = users.1["messages"].as_array().map(Vec::len);
+            assert_eq!(messages, Some(2), "{users:?}");
+            assert_eq!(one.1["_id"], json!(message.id), "{one:?}");
+            assert_eq!(pins.1.as_array().map(Vec::len), Some(1), "{pins:?}");
+        }
+        let answer = links().await;
+        assert_eq!(answer.1["links"].as_array().map(Vec::len), Some(1));
+    }
+
+    db.terminate_server_protection(server_id, &world.staff.user.id, "abuse", now)
+        .await
+        .expect("ended");
+    for deleting in [false, true] {
+        if deleting {
+            db.begin_server_ending(server_id, now)
+                .await
+                .expect("ending");
+        }
+        for person in people {
+            let [history, users, one, pins] = read_messages(&world, person, &message.id).await;
+            assert_eq!(history, (Status::Ok, json!([])));
+            assert_eq!(
+                users,
+                (
+                    Status::Ok,
+                    json!({ "messages": [], "users": [], "members": [] })
+                )
+            );
+            assert_eq!(one.0, Status::NotFound, "{one:?}");
+            assert_eq!(one.1["type"], "NotFound", "{one:?}");
+            assert_eq!(pins, (Status::Ok, json!([])));
+        }
+        assert_eq!(links().await, (Status::Ok, json!({ "links": [] })));
+    }
+    for id in [&message.id, &pinned.id] {
+        db.fetch_message(id).await.expect("still stored");
+    }
+}
+
+/// An ordinary channel is answered without looking at any server's
+/// protection, so it costs nothing there. A protected one is not
+/// answered without it: what can't be read is no answer. A thread counts
+/// as its parent does.
+///
+/// Control, one each: the row read before asking whether a channel is
+/// protected; a failed read taken for a server that is open; only
+/// `channel` asked
+#[test]
+fn only_a_protected_channel_costs_a_read() {
+    rt().block_on(Box::pin(only_a_protected_channel_costs_a_read_case()))
+}
+
+async fn only_a_protected_channel_costs_a_read_case() {
+    const LONG: Duration = Duration::from_secs(5);
+
+    let world = fixture::world(fixture::Lists::First).await;
+    let (db, shown) = (world.db(), &world.shown);
+    // In the closed server itself, where a read would say yes
+    let ordinary: Channel = serde_json::from_value(json!({
+        "channel_type": "TextChannel",
+        "_id": Ulid::new().to_string(),
+        "server": world.server.id,
+        "name": "general",
+    }))
+    .expect("`Channel`");
+    assert!(!closed_by_staff(db, shown, shown).await.expect("open"));
+
+    db.terminate_server_protection(&world.server.id, "staff", "abuse", Timestamp::now_utc())
+        .await
+        .expect("ended");
+    assert!(closed_by_staff(db, shown, shown).await.expect("closed"));
+    assert!(closed_by_staff(db, &ordinary, shown).await.expect("closed"));
+    assert!(!closed_by_staff(db, &ordinary, &ordinary)
+        .await
+        .expect("no server asked"));
+
+    match db {
+        Database::Reference(reference) => {
+            // Nobody reads the rows while they are held here
+            let _held = reference.server_protections.lock().await;
+            let answer = timeout(LONG, closed_by_staff(db, &ordinary, &ordinary)).await;
+            assert!(!answer.expect("without a read").expect("no server asked"));
+            let waits = Duration::from_millis(200);
+            timeout(waits, closed_by_staff(db, shown, shown))
+                .await
+                .expect_err("a read");
+        }
+        Database::MongoDb(mongo) => {
+            use revolt_database::mongodb::bson::{doc, Document};
+
+            let broken = mongo
+                .col::<Document>("server_protections")
+                .update_one(
+                    doc! { "_id": &world.server.id },
+                    doc! { "$set": { "slot_cap": "many" } },
+                )
+                .await
+                .expect("the raw write");
+            assert_eq!(broken.matched_count, 1);
+            let answer = closed_by_staff(db, &ordinary, &ordinary).await;
+            assert!(!answer.expect("no server asked"));
+            closed_by_staff(db, shown, shown)
+                .await
+                .expect_err("a row that can't be read");
+        }
     }
 }

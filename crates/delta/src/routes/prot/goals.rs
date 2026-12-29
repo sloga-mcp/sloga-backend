@@ -572,4 +572,78 @@ mod tests {
         assert_eq!(after.daily_cost, 40);
         assert_eq!(balance(h, &prot_tank_account(&w.tank.id)).await, TARGET);
     }
+
+    /// Make the server Protected or ordinary; no driver method does
+    async fn set_protected(w: &World, protected: bool) {
+        use revolt_database::{mongodb::bson::doc, Database, Server};
+
+        match &w.harness.db {
+            Database::Reference(reference) => {
+                reference
+                    .servers
+                    .lock()
+                    .await
+                    .get_mut(&w.server.id)
+                    .expect("the server")
+                    .protected_mode = protected;
+            }
+            Database::MongoDb(mongo) => {
+                let written = mongo
+                    .col::<Server>("servers")
+                    .update_one(
+                        doc! { "_id": &w.server.id },
+                        doc! { "$set": { "protected_mode": protected } },
+                    )
+                    .await
+                    .expect("the raw write");
+                assert_eq!(written.matched_count, 1);
+            }
+        }
+    }
+
+    /// A Protected server is paid for as a whole: none of its channels gets
+    /// a bigger tank or a launch, and it gets no launch goal. The same
+    /// requests go through once the server is an ordinary one, so nothing
+    /// else refused them. A pledge there is refused too, which the engine's
+    /// own test holds.
+    ///
+    /// Control: `refuse_protected_server` dropped from
+    /// `create_prot_upgrade_goal` or `launch_prot_goal` of the engine. For
+    /// the new launch goal the open one would answer `ProtGoalClosed`.
+    #[test]
+    fn a_protected_server_takes_no_goal_for_one_channel() {
+        crate::util::test::rt().block_on(Box::pin(
+            a_protected_server_takes_no_goal_for_one_channel_case(),
+        ))
+    }
+
+    async fn a_protected_server_takes_no_goal_for_one_channel_case() {
+        launch_flags(true, false).await;
+        let w = World::new().await;
+        let h = &w.harness;
+        let created = new_launch_goal(h, &w.server, &w.owner.user, 10).await;
+        db_pledge(h, &w.member.user.id, &created.id, TARGET).await;
+        let nonce = || Ulid::new().to_string();
+        let upgrade = format!("/prot/channels/{}/goals", w.channel.id());
+        let bigger = json!({ "slots": 25, "nonce": nonce() });
+        let launch = format!("/prot/goals/{}/launch", created.id);
+        let onto = json!({ "channel_id": w.empty.id() });
+        let another = json!({ "slots": 10, "days": 30, "nonce": nonce() });
+
+        set_protected(&w, true).await;
+        for (path, body) in [
+            (&upgrade, &bigger),
+            (&launch, &onto),
+            (&w.server_path("goals"), &another),
+        ] {
+            let response = call(h, &w.owner, Method::Post, path, Some(body.clone())).await;
+            refused(response, Status::BadRequest, "InvalidOperation").await;
+        }
+        assert_eq!(goal(h, &created.id).await.state, v0::ProtGoalState::Funded);
+
+        set_protected(&w, false).await;
+        for (path, body) in [(&upgrade, &bigger), (&launch, &onto)] {
+            ok_json(call(h, &w.owner, Method::Post, path, Some(body.clone())).await).await;
+        }
+    }
 }

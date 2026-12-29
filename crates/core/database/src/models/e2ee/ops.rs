@@ -86,6 +86,14 @@ pub trait AbstractE2EE: Sync + Send {
     /// Fetch all device identities for a user
     async fn fetch_e2ee_identities(&self, user_id: &str) -> Result<Vec<E2EEIdentity>>;
 
+    /// The ids of a user's devices, and the row ids
+    /// (`{user_id}:{device_id}`) of those that are stored but can't be
+    /// decoded, which `fetch_e2ee_identities` may leave out. One read.
+    async fn fetch_e2ee_devices_told_apart(
+        &self,
+        user_id: &str,
+    ) -> Result<(HashSet<String>, Vec<String>)>;
+
     /// The subset of `user_ids` that has at least one device identity.
     /// One query; an empty slice gives an empty set.
     async fn fetch_e2ee_user_ids_with_identity(

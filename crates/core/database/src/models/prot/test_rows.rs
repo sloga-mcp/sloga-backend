@@ -1,5 +1,5 @@
-//! Raw row writes for tests: rows of a Protected server, which no driver
-//! method of this release writes
+//! Raw row writes for tests, past the checks of the driver methods: a server
+//! made Protected, a channel's row made to follow it, tanks and goals
 
 use crate::{Database, ProtGoal, ProtTank};
 

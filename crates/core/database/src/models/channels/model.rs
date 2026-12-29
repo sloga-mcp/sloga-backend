@@ -5,7 +5,7 @@ use iso8601_timestamp::Timestamp;
 use redis_kiss::get_connection;
 use revolt_config::{config, E2EEFeatures};
 use revolt_models::v0::{self, MessageAuthor};
-use revolt_permissions::OverrideField;
+use revolt_permissions::{ChannelPermission, OverrideField};
 use revolt_result::{ErrorType, Result};
 use serde::{Deserialize, Serialize};
 use ulid::Ulid;
@@ -13,8 +13,8 @@ use ulid::Ulid;
 use crate::{
     events::client::EventV1,
     util::e2ee_only::{self, E2EE_GROUP_MAX, SIDE_MEMBER, SIDE_RECIPIENT, SIDE_SENDER},
-    Database, E2EEIdentity, File, Message, PartialMessage, PartialServer, Server, SystemMessage,
-    User, VoiceExpectation, AMQP,
+    Database, E2EEIdentity, File, Message, PartialMessage, Server, SystemMessage, User,
+    VoiceExpectation, AMQP,
 };
 
 #[cfg(feature = "mongodb")]
@@ -630,9 +630,61 @@ impl Channel {
         Ok(())
     }*/
 
+    /// The voice settings a new channel of a Protected server is stored
+    /// with, or the refusal of one that server does not take
+    /// (`InvalidOperation`).
+    ///
+    /// Only a voice channel is taken, and never as the AFK channel: idle
+    /// people are moved there in whatever app they have open. No mode, or
+    /// Automatic, becomes Encrypted only, as an app that does not know the
+    /// mode sends neither. A mode asked for and not possible here (Open, one
+    /// this build does not know) is refused, and so are guests.
+    pub fn protected_server_voice(data: &v0::DataCreateServerChannel) -> Result<VoiceInformation> {
+        let asks_for_afk = data.afk == Some(true)
+            || data.afk_timeout.is_some()
+            || data.afk_timeout_never == Some(true);
+        if !matches!(data.channel_type, v0::LegacyServerChannelType::Voice)
+            || data.announcement == Some(true)
+            || asks_for_afk
+        {
+            return Err(create_error!(InvalidOperation));
+        }
+
+        let asked = data.voice.clone().unwrap_or_default();
+        let asked =
+            crate::normalize_new_voice(&asked).map_err(|_| create_error!(InvalidOperation))?;
+        if asked.mode() == VoiceE2eeMode::Open {
+            return Err(create_error!(InvalidOperation));
+        }
+
+        Ok(VoiceInformation {
+            max_users: asked.max_users,
+            disabled: asked.disabled,
+            e2ee_mode: Some(VoiceE2eeMode::EncryptedOnly),
+            allow_guests: None,
+        })
+    }
+
+    /// Refuse a new voice channel in a Protected server that is not active
+    /// (`InvalidOperation`). One that was never granted anything takes them.
+    async fn refuse_inactive_server(db: &Database, server_id: &str) -> Result<()> {
+        match db.fetch_server_protection(server_id).await? {
+            Some(protection) if protection.state != crate::ServerProtectionState::Active => {
+                Err(create_error!(InvalidOperation))
+            }
+            _ => Ok(()),
+        }
+    }
+
     /// Create a new server channel
     ///
-    /// Stores the voice settings it is handed unchecked; the create route validates them.
+    /// Stores the voice settings it is handed unchecked; the create route
+    /// validates them. In a Protected server they are always the ones of
+    /// `protected_server_voice`: a voice channel without a text chat, where
+    /// nobody may send messages or files.
+    ///
+    /// With `update_server` the channel is added to the stored list and to
+    /// the list of the copy in hand, and announced.
     pub async fn create_server_channel(
         db: &Database,
         server: &mut Server,
@@ -645,6 +697,21 @@ impl Channel {
                 max: config.features.limits.global.server_channels,
             }));
         };
+
+        let protected_voice = if server.protected_mode {
+            let voice = Self::protected_server_voice(&data)?;
+            Self::refuse_inactive_server(db, &server.id).await?;
+            Some(voice)
+        } else {
+            None
+        };
+        // A channel without a text chat says so to older apps as well, which
+        // hide the message box when neither can be sent
+        let no_text = protected_voice.is_some();
+        let default_permissions = no_text.then(|| OverrideField {
+            a: 0,
+            d: ChannelPermission::SendMessage as i64 | ChannelPermission::UploadFiles as i64,
+        });
 
         let id = ulid::Ulid::new().to_string();
         let channel = match data.channel_type {
@@ -673,16 +740,18 @@ impl Channel {
                 description: data.description,
                 icon: None,
                 last_message_id: None,
-                default_permissions: None,
+                default_permissions,
                 role_permissions: HashMap::new(),
                 nsfw: data.nsfw.unwrap_or(false),
                 spoiler: data.spoiler.unwrap_or(false),
-                voice: Some(data.voice.unwrap_or_default().into()),
+                voice: Some(
+                    protected_voice.unwrap_or_else(|| data.voice.unwrap_or_default().into()),
+                ),
                 slowmode: None,
                 announcement: None,
                 protected: false,
                 protected_history: None,
-                no_text: false,
+                no_text,
             },
             v0::LegacyServerChannelType::Forum => Channel::Forum {
                 id: id.clone(),
@@ -707,20 +776,28 @@ impl Channel {
         db.insert_channel(&channel).await?;
 
         if update_server {
-            server
-                .update(
-                    db,
-                    PartialServer {
-                        channels: Some([server.channels.clone(), [id].into()].concat()),
-                        ..Default::default()
-                    },
-                    vec![],
-                )
-                .await?;
+            // Only this channel is added to the stored list, so one that is
+            // created at the same moment stays in it
+            if let Err(error) = Server::push_channel(db, &server.id, &id).await {
+                // In no list, most likely because the server was deleted
+                // meanwhile: nothing would ever delete the row
+                if let Err(cleanup) = db.delete_channel(&channel).await {
+                    error!("channel {id} is in no server's list and stays: {cleanup}");
+                }
+                return Err(error);
+            }
+            server.channels.push(id.clone());
 
-            EventV1::ChannelCreate(channel.clone().into())
-                .p(server.id.clone())
-                .await;
+            // The channel exists from here on, so an announcement that
+            // fails is logged and not handed back
+            if let Err(error) = Server::publish_stored_channels(db, &server.id).await {
+                error!("the channels of {} were not announced: {error}", server.id);
+            }
+
+            let event = EventV1::ChannelCreate(channel.clone().into());
+            #[cfg(test)]
+            crate::server_steps::record(&server.id, &event);
+            event.p(server.id.clone()).await;
         }
 
         Ok(channel)
@@ -2180,9 +2257,10 @@ impl Channel {
         // designated; the helper no-ops unless the pointer is this channel.
         //
         // Deliberately ABOVE the driver split: Reference::delete_channel does
-        // almost none of MongoDb::delete_channel's cleanup (it does not even
-        // pull the id out of Server.channels), so a driver-level clear would
-        // pass under TEST_DB=MONGODB and silently do nothing under REFERENCE.
+        // almost none of MongoDb::delete_channel's cleanup (it only purges
+        // the unreads and pulls the id out of Server.channels), so a
+        // driver-level clear would pass under TEST_DB=MONGODB and silently do
+        // nothing under REFERENCE.
         //
         // Runs before the ChannelDelete broadcast and before db.delete_channel,
         // like the cascades above, so a failure aborts the deletion without
@@ -3677,6 +3755,10 @@ mod tests {
     /// `CHANNEL_PASSWORD_PREFIX`, in this file's shipping code. Every other
     /// file, test code included, goes through the predicate or the constants.
     /// A second spelling is a second copy of the client contract to drift.
+    ///
+    /// Shipping code goes up to the first test module: a single line of it
+    /// can be test-only as well. Control: cut at the first `#[cfg(test)]`
+    /// (the last shipping item is then not in it).
     #[test]
     fn the_password_marker_is_spelled_only_here() {
         use crate::CHANNEL_PASSWORD_PREFIX;
@@ -3724,9 +3806,13 @@ mod tests {
             if rel == THIS_FILE {
                 seen_this_file = true;
                 let shipping = text
-                    .split("#[cfg(test)]")
+                    .split("\n#[cfg(test)]\nmod ")
                     .next()
                     .expect("text before the test module");
+                assert!(
+                    shipping.contains("impl IntoDocumentPath for FieldsChannel"),
+                    "the scan stops before the last shipping item"
+                );
                 assert_eq!(
                     shipping.matches(CHANNEL_PASSWORD_PREFIX).count(),
                     1,

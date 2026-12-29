@@ -1127,7 +1127,8 @@ pub enum EventV1 {
 
     /// Something about a Protected server changed: fetch its state again.
     /// Published ONLY on the server's own topic, never on `global`, and it
-    /// never says what changed. Nothing sends it yet.
+    /// never says what changed. Sent when its grant, its size or its state
+    /// changes; a change of seats has the channel's own event.
     ServerProtectionChanged { server_id: String },
 }
 

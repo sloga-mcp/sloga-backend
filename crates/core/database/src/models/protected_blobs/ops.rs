@@ -4,7 +4,7 @@ use iso8601_timestamp::Timestamp;
 use revolt_result::Result;
 
 use crate::{
-    Channel, ChannelEntitlement, Message, ProtectedBlobDeletedReason, ProtectedBlobState,
+    Channel, ChannelEntitlement, Message, PoolKey, ProtectedBlobDeletedReason, ProtectedBlobState,
     ProtectedChannelBlob, ProtectedChannelStorage, ServerLegalHold,
 };
 
@@ -64,6 +64,14 @@ pub(super) fn mark_page() -> u32 {
 /// a row whose channel or size cannot be read is marked like the others and
 /// releases nothing: the counters keep its bytes until the next recount.
 ///
+/// A file of a Protected server counts in the server's one pool, never in
+/// its channel's (`PoolKey`, from the row's own `pool`): every method that
+/// moves bytes picks the counter from the row. The methods whose name says
+/// `pool` read or write the limits of either kind; for a channel's pool they
+/// answer as the method of that channel does. A release of a server's file
+/// never makes the server's storage document, so one that comes after the
+/// server is gone leaves nothing behind.
+///
 /// Rows with `held` set (legal hold, S9) are never moved, swept or listed
 /// for the reconciler.
 ///
@@ -98,6 +106,16 @@ pub trait AbstractProtectedChannelBlobs: Sync + Send {
     /// from the channel's live rows inside the same transaction (or lock),
     /// the decision uses the recounted values, and an accepted reservation
     /// writes them back.
+    ///
+    /// A file with `pool: Server` counts against its server instead: the
+    /// storage document, the uploader's live bytes and the share are the
+    /// server's. There a `ProtectedStorageFull` carries the uploader's own
+    /// live bytes and share, never the totals: those tell of channels the
+    /// uploader may not see. Its counters are taken from the rows when there
+    /// is no storage document yet, or a negative one, and rows without a
+    /// `pool` are given one: on Mongo in pages of `MARK_PAGE` rows before
+    /// that transaction when there are more, which stay done when the
+    /// reservation is then refused.
     ///
     /// A row that is not a fresh reservation (state, message, held,
     /// non-positive size, empty `server_id`, a path other than
@@ -480,6 +498,98 @@ pub trait AbstractProtectedChannelBlobs: Sync + Send {
         user_id: &str,
         day: i32,
     ) -> Result<i64>;
+
+    // -----------------------------------------------------------------------
+    // The shared limits by pool. For `PoolKey::Channel` each of these is the
+    // method it is named after.
+    // -----------------------------------------------------------------------
+
+    /// `fetch_protected_storage` of a pool. `id` is the channel's or the
+    /// server's
+    async fn fetch_protected_pool_storage(&self, pool: &PoolKey)
+        -> Result<ProtectedChannelStorage>;
+
+    /// The bytes `user_id` holds in a pool: `Reserved`, `Uploaded` and
+    /// `Attached`, the sum the share check of a reservation uses
+    async fn fetch_protected_pool_uploader_bytes(
+        &self,
+        pool: &PoolKey,
+        user_id: &str,
+    ) -> Result<i64>;
+
+    /// `fetch_protected_storage_by_uploader` over a pool
+    async fn fetch_protected_pool_storage_by_uploader(
+        &self,
+        pool: &PoolKey,
+        limit: i64,
+    ) -> Result<(Vec<(String, i64)>, u64)>;
+
+    /// `recount_protected_storage` of a pool. For a server it also gives
+    /// `pool: Server` to the live rows that have none (a release from before
+    /// pools wrote them), in pages first when there are many. Count and
+    /// write are one transaction, so it never gives up: it retries, or
+    /// answers an error. The storage document of a server
+    /// that is gone is deleted (`Healed`). An ordinary server is
+    /// `InvalidOperation`.
+    async fn recount_protected_pool(&self, pool: &PoolKey) -> Result<ProtectedRecount>;
+
+    /// `add_protected_channel_egress` for a pool
+    async fn add_protected_pool_egress(
+        &self,
+        pool: &PoolKey,
+        day: i32,
+        bytes: i64,
+        budget: i64,
+        expires_at: Timestamp,
+    ) -> Result<bool>;
+
+    /// `add_protected_channel_egress_for_user` for a pool
+    #[allow(clippy::too_many_arguments)]
+    async fn add_protected_pool_egress_for_user(
+        &self,
+        pool: &PoolKey,
+        user_id: &str,
+        day: i32,
+        bytes: i64,
+        user_budget: i64,
+        pool_budget: i64,
+        expires_at: Timestamp,
+    ) -> Result<bool>;
+
+    /// `protected_channel_egress_fits_for_user` for a pool
+    async fn protected_pool_egress_fits_for_user(
+        &self,
+        pool: &PoolKey,
+        user_id: &str,
+        day: i32,
+        bytes: i64,
+        user_budget: i64,
+        pool_budget: i64,
+    ) -> Result<bool>;
+
+    /// `release_chunked_protected_reservations_for_channel` for a pool: a
+    /// server's covers every channel of it
+    async fn release_chunked_protected_reservations_for_pool(
+        &self,
+        pool: &PoolKey,
+        day: i32,
+    ) -> Result<u64>;
+
+    /// `fetch_protected_upload_released_bytes` for a pool
+    async fn fetch_protected_pool_released_bytes(
+        &self,
+        pool: &PoolKey,
+        user_id: &str,
+        day: i32,
+    ) -> Result<i64>;
+
+    /// `fetch_protected_upload_self_aborts` for a pool
+    async fn fetch_protected_pool_self_aborts(
+        &self,
+        pool: &PoolKey,
+        user_id: &str,
+        day: i32,
+    ) -> Result<i64>;
 }
 
 /// A timestamp at the precision the rows are stored with. Both drivers
@@ -568,18 +678,19 @@ fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
     era * 146_097 + day_of_era - 719_468
 }
 
-/// What a set of chunked releases charges: bytes per (channel, uploader),
-/// from rows that each name both; a size `<= 0` charges nothing
+/// What a set of chunked releases charges: bytes per (pool, uploader), the
+/// pool as `PoolKey::counter_id`, from rows that each name both; a size `<=
+/// 0` charges nothing
 pub(super) fn release_charges<'a>(
-    rows: impl IntoIterator<Item = (&'a str, &'a str, i64)>,
+    rows: impl IntoIterator<Item = (PoolKey, &'a str, i64)>,
 ) -> BTreeMap<(String, String), i64> {
     let mut charges: BTreeMap<(String, String), i64> = BTreeMap::new();
-    for (channel_id, user_id, size) in rows {
+    for (pool, user_id, size) in rows {
         if size <= 0 {
             continue;
         }
         let entry = charges
-            .entry((channel_id.to_string(), user_id.to_string()))
+            .entry((pool.counter_id(), user_id.to_string()))
             .or_default();
         *entry = entry.saturating_add(size);
     }
@@ -761,6 +872,35 @@ pub(super) fn check_quota(
     Ok(())
 }
 
+/// `check_quota` for a file of `pool`. In a server's pool a refusal for the
+/// whole pool names only what is the uploader's: their live bytes and their
+/// share, as the share refusal does
+pub(super) fn check_pool_quota(
+    pool: &PoolKey,
+    storage: &ProtectedChannelStorage,
+    uploader_live: i64,
+    size: i64,
+    allowance: i64,
+    max_share_pct: u8,
+) -> Result<()> {
+    let checked = check_quota(storage, uploader_live, size, allowance, max_share_pct);
+    match (pool, checked) {
+        (PoolKey::Server(_), Err(error))
+            if matches!(
+                error.error_type,
+                revolt_result::ErrorType::ProtectedStorageFull { .. }
+            ) =>
+        {
+            Err(create_error!(ProtectedStorageFull {
+                used: uploader_live,
+                allowance: total_allowance_of(allowance, storage)
+                    .map_or(i64::MAX, |total| max_share_of(total, max_share_pct))
+            }))
+        }
+        (_, checked) => checked,
+    }
+}
+
 /// Refuse an egress add that is not positive bytes on a `yyyymmdd` day
 pub(super) fn check_egress(day: i32, bytes: i64) -> Result<()> {
     let (month, day_of_month) = ((day / 100) % 100, day % 100);
@@ -834,21 +974,21 @@ pub(super) fn single_delete_verdict(blob: &ProtectedChannelBlob) -> Result<bool>
     }
 }
 
-/// Bytes a release takes out of one channel's counters
+/// Bytes a release takes out of one pool's counters
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub(super) struct Release {
     pub used: i64,
     pub reserved: i64,
 }
 
-/// What releasing `rows` (all live; channel id, state and size of each)
-/// takes out of each channel's counters
+/// What releasing `rows` (all live; pool, state and size of each) takes out
+/// of each pool's counters
 pub(super) fn releases<'a>(
-    rows: impl IntoIterator<Item = (&'a str, &'a ProtectedBlobState, i64)>,
-) -> BTreeMap<String, Release> {
-    let mut by_channel: BTreeMap<String, Release> = BTreeMap::new();
-    for (channel_id, state, size) in rows {
-        let entry = by_channel.entry(channel_id.to_string()).or_default();
+    rows: impl IntoIterator<Item = (PoolKey, &'a ProtectedBlobState, i64)>,
+) -> BTreeMap<PoolKey, Release> {
+    let mut by_pool: BTreeMap<PoolKey, Release> = BTreeMap::new();
+    for (pool, state, size) in rows {
+        let entry = by_pool.entry(pool).or_default();
         match state {
             ProtectedBlobState::Reserved => entry.reserved = entry.reserved.saturating_add(size),
             ProtectedBlobState::Uploaded | ProtectedBlobState::Attached => {
@@ -857,7 +997,7 @@ pub(super) fn releases<'a>(
             ProtectedBlobState::Deleted => {}
         }
     }
-    by_channel
+    by_pool
 }
 
 /// The true counters of one channel from its rows

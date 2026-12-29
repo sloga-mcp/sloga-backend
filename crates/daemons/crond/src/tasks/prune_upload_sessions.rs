@@ -22,13 +22,15 @@
 //!   between never leaves a blob row whose object is gone (MINOR 3).
 //! - `ProtectedChannel`: `Pending`/`Aborted` abort the multipart upload,
 //!   then release the reservation (`Aborted`, charged to the day's release
-//!   counter). A `Completing` session is owned iff its row is `Uploaded`,
-//!   `Attached` or held. An unowned one has its upload aborted and its
-//!   reservation released; its object is NEVER deleted here (M5): arm (c)
-//!   of the reconciler deletes `e2ee_pc/` objects, with their rows and under
-//!   the legal hold. A live session whose row is gone (`Deleted` by the idle
-//!   pass, the access pass or the owner, or already swept) is taken at once
-//!   rather than at its expiry (MINOR 2, MINOR 4).
+//!   counter; for a Protected server's file both the bytes and the charge
+//!   are the server's, which the driver reads from the row). A `Completing`
+//!   session is owned iff its row is `Uploaded`, `Attached` or held. An
+//!   unowned one has its upload aborted and its reservation released; its
+//!   object is NEVER deleted here (M5): arm (c) of the reconciler deletes
+//!   `e2ee_pc/` objects, with their rows and under the legal hold. A live
+//!   session whose row is gone (`Deleted` by the idle pass, the access pass
+//!   or the owner, or already swept) is taken at once rather than at its
+//!   expiry (MINOR 2, MINOR 4).
 //! - `Completed`: the row is dropped at expiry.
 //!
 //! The reaper deletes an object only at the path its session's kind and id
@@ -720,6 +722,7 @@ mod tests {
     use revolt_config::TransferMode;
     use revolt_database::{
         mongodb::bson::doc, test_teardown::TestDatabaseGuard, DatabaseInfo, E2EEBlobRecipient,
+        PoolKey,
     };
     use revolt_files::{
         complete_multipart_in_s3, create_multipart_in_s3, upload_part_to_s3,
@@ -2463,5 +2466,78 @@ mod tests {
             assert_eq!(tally(&counts), (1, 1, 0, 0));
             assert_eq!(fake.calls_of("abort"), vec![format!("{key}#orphan")]);
         }
+    }
+
+    /// An expired chunked upload into a Protected server gives its bytes back
+    /// to the server's pool and is charged to the server's daily counter,
+    /// also when the channel and its entitlement are already gone, as they
+    /// are in this test.
+    ///
+    /// Control: a driver release that takes the counter from the row's
+    /// channel (`PoolKey::Channel` in `PoolKey::of_blob`): the pool stays
+    /// full.
+    #[tokio::test]
+    async fn an_expired_upload_is_released_into_the_servers_pool() {
+        let (db, _guard) = test_db().await;
+        let fake = Fake::new(&db);
+
+        let row = chunked_row(ProtectedBlobState::Reserved);
+        let pool = PoolKey::Server(row.server_id.clone());
+        let row = ProtectedChannelBlob {
+            pool: pool.blob_pool(),
+            ..row
+        };
+        let server: revolt_database::Server = serde_json::from_value(serde_json::json!({
+            "_id": row.server_id,
+            "owner": USER,
+            "name": "protected",
+            "channels": [],
+            "default_permissions": 0,
+            "protected_mode": true,
+        }))
+        .unwrap();
+        db.insert_server(&server).await.unwrap();
+        db.insert_protected_blob_reserved(&row, 1_000_000_000, 100)
+            .await
+            .unwrap();
+        assert_eq!(
+            db.fetch_protected_pool_storage(&pool)
+                .await
+                .unwrap()
+                .reserved,
+            row.size
+        );
+
+        let session = pc_session(&row, UploadSessionState::Pending, ago(Duration::minutes(1)));
+        fake.upload(
+            &session.path,
+            &session.s3_upload_id,
+            Some(Duration::hours(49)),
+        );
+        db.insert_upload_session(&session).await.unwrap();
+        let day = release_day(&fake.now());
+        let counts = reap_sessions(&fake, GRACE).await.unwrap();
+        assert_eq!((counts.removed, counts.failed), (1, 0));
+
+        assert_eq!(shape(&db, &row.id).await, aborted_shape());
+        assert_eq!(
+            db.fetch_protected_pool_storage(&pool)
+                .await
+                .unwrap()
+                .reserved,
+            0
+        );
+        assert_eq!(
+            db.fetch_protected_pool_released_bytes(&pool, USER, day)
+                .await
+                .unwrap(),
+            row.size
+        );
+        assert_eq!(
+            db.fetch_protected_upload_released_bytes(&row.channel_id, USER, day)
+                .await
+                .unwrap(),
+            0
+        );
     }
 }

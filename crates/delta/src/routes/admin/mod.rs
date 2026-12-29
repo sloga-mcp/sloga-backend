@@ -18,6 +18,7 @@ mod prot_adjust;
 mod prot_orders;
 mod prot_store;
 mod prot_terminate;
+mod server_terminate;
 mod takedown_common;
 mod takedown_holds;
 mod takedown_queue;
@@ -31,6 +32,7 @@ pub fn routes() -> (Vec<Route>, OpenApi) {
         prot_orders::fetch_prot_order,
         prot_adjust::adjust_prot,
         prot_terminate::terminate_prot_tank,
+        server_terminate::terminate_server,
         prot_store::fetch_prot_store_purchase,
         prot_store::list_prot_store_needs_action,
         prot_store::assign_prot_store_purchase,

@@ -24,7 +24,7 @@ const NEXT_DAY: i32 = 2026_11_29;
 /// Plenty, where a test is not about the allowance or the share
 const LOTS: i64 = 1_000_000;
 
-type Hook = Arc<dyn Fn() -> Pin<Box<dyn Future<Output = ()> + Send>> + Send + Sync>;
+pub(super) type Hook = Arc<dyn Fn() -> Pin<Box<dyn Future<Output = ()> + Send>> + Send + Sync>;
 
 tokio::task_local! {
     /// What `recount_window` runs inside `with_recount_hook`
@@ -42,7 +42,7 @@ pub(super) fn recount_hook() -> Option<Hook> {
 
 /// Run `test` with `hook` called between every recount read and its
 /// compare-and-set (task-local, so other tests are unaffected)
-async fn with_recount_hook<F: Future>(hook: Hook, test: F) -> F::Output {
+pub(super) async fn with_recount_hook<F: Future>(hook: Hook, test: F) -> F::Output {
     RECOUNT_HOOK.scope(hook, test).await
 }
 
@@ -55,7 +55,7 @@ pub(super) fn mark_page_override() -> Option<u32> {
 /// Run `test` with `page` rows per transaction in the Mongo bulk marks
 /// (task-local, so other tests are unaffected)
 #[cfg(feature = "mongodb")]
-async fn with_mark_page<F: Future>(page: u32, test: F) -> F::Output {
+pub(super) async fn with_mark_page<F: Future>(page: u32, test: F) -> F::Output {
     MARK_PAGE_OVERRIDE.scope(page, test).await
 }
 
@@ -2401,7 +2401,7 @@ fn uploader_list_leaves_out_and_counts() {
 /// Every scan of an explained `winningPlan`: `COLLSCAN`, or
 /// `<stage>:<index name>` for an index scan
 #[cfg(feature = "mongodb")]
-fn winning_scans(value: &bson::Bson, winning: bool, out: &mut Vec<String>) {
+pub(super) fn winning_scans(value: &bson::Bson, winning: bool, out: &mut Vec<String>) {
     match value {
         bson::Bson::Document(document) => {
             if let (true, Ok(stage)) = (winning, document.get_str("stage")) {

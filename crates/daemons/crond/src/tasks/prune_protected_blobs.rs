@@ -47,12 +47,22 @@
 //!   hold on the row's server, or a failed read of it, deletes nothing of
 //!   that server; it is read again for every page, and again right before an
 //!   object delete once the answer is `Limits::hold_age` old.
-//! - (d) recount: the storage counters are rebuilt from the rows. A channel
-//!   whose recount lost every compare-and-set is counted apart (`busy`), and
-//!   raises an alert when that happens on two walks in a row.
+//! - (d) recount: the storage counters of the channels are rebuilt from the
+//!   rows. A file of a Protected server counts in its server's pool, which
+//!   `protected_server_repair` recounts; here such a channel's own counters
+//!   only ever come out as nothing. A channel whose recount lost every
+//!   compare-and-set is counted apart (`busy`), and raises an alert when that
+//!   happens on two walks in a row.
 //!
 //! Held rows (S9) are skipped by every arm: the driver never lists them, and
 //! the sweep reads each row again before it deletes the object.
+//!
+//! Every release here is of one row or of a message's rows, and the driver
+//! takes the counter from the row itself (`PoolKey::of_blob`): the bytes and
+//! the uploader's daily charge of a Protected server's file go to the
+//! server's pool, also when its channel or its entitlement is gone. (A file
+//! stored before servers had a pool counts as its channel's until the repair
+//! gives it one.)
 //!
 //! Why the grace is enough for (b): a send inserts its message and claims its
 //! files in ONE transaction, on a channel whose entitlement and `protected`
@@ -95,8 +105,9 @@ use log::{debug, error, info, warn};
 use revolt_config::ProtectedChannelFeatures;
 use revolt_database::{
     release_day, util::protected_access::chunked_uploader_keeps_access, Channel,
-    ChannelEntitlement, ChannelEntitlementState, Database, Message, ProtectedBlobDeletedReason,
-    ProtectedBlobState, ProtectedChannelBlob, ProtectedRecount, ServerLegalHold, AMQP,
+    ChannelEntitlement, ChannelEntitlementState, Database, Message, PoolKey,
+    ProtectedBlobDeletedReason, ProtectedBlobState, ProtectedChannelBlob, ProtectedRecount,
+    ServerLegalHold, AMQP,
 };
 use revolt_files::delete_from_s3;
 use revolt_result::{create_error, Error, ErrorType, Result};
@@ -487,7 +498,9 @@ pub(super) trait Backend {
     }
 
     async fn recount(&self, channel_id: &str) -> Result<ProtectedRecount> {
-        self.db().recount_protected_storage(channel_id).await
+        self.db()
+            .recount_protected_pool(&PoolKey::Channel(channel_id.to_string()))
+            .await
     }
 }
 
@@ -4479,5 +4492,140 @@ mod tests {
                 Some(ProtectedBlobDeletedReason::Aborted)
             );
         }
+    }
+
+    // -----------------------------------------------------------------
+    // Files of a Protected server
+    // -----------------------------------------------------------------
+
+    fn server_pool() -> PoolKey {
+        PoolKey::Server(SERVER.to_string())
+    }
+
+    /// `SERVER` as a Protected server with two protected channels
+    async fn protected_server(db: &Database) {
+        for channel_id in [CHANNEL, OTHER_CHANNEL] {
+            channel(db, channel_id).await;
+            entitlement(db, channel_id, ChannelEntitlementState::Active).await;
+        }
+        // Last: a stored Protected server takes no such channel
+        let server: revolt_database::Server = serde_json::from_value(serde_json::json!({
+            "_id": SERVER,
+            "owner": OTHER_USER,
+            "name": "protected",
+            "channels": [CHANNEL, OTHER_CHANNEL],
+            "default_permissions": 0,
+            "protected_mode": true,
+        }))
+        .expect("server");
+        db.insert_server(&server).await.expect("server");
+    }
+
+    /// `row` as an upload into a Protected server reserves it
+    fn pooled(channel_id: &str, row: ProtectedChannelBlob) -> ProtectedChannelBlob {
+        ProtectedChannelBlob {
+            path: ProtectedChannelBlob::object_path(channel_id, &row.id),
+            channel_id: channel_id.to_string(),
+            pool: server_pool().blob_pool(),
+            ..row
+        }
+    }
+
+    /// `(used, reserved)` of the pool of `SERVER`
+    async fn pool_counters(db: &Database) -> (i64, i64) {
+        let storage = db
+            .fetch_protected_pool_storage(&server_pool())
+            .await
+            .expect("storage");
+        (storage.used, storage.reserved)
+    }
+
+    async fn pool_released(db: &Database, now: Timestamp) -> i64 {
+        db.fetch_protected_pool_released_bytes(&server_pool(), USER, release_day(&now))
+            .await
+            .expect("released")
+    }
+
+    /// Every arm that lets a file go gives its bytes back to the server's
+    /// pool, once: an orphan, an idle chunked upload, one whose uploader lost
+    /// access and a file whose message is gone, in either channel. The two
+    /// chunked releases are charged to the server's daily counter. The
+    /// channels' own counters are never written, and the recount arm leaves
+    /// the pool alone.
+    ///
+    /// Control: a driver release that takes the counter from the row's
+    /// channel (`PoolKey::Channel` in `PoolKey::of_blob`): the pool keeps
+    /// all its bytes.
+    #[tokio::test]
+    async fn every_arm_releases_into_the_servers_pool() {
+        let (db, _guard) = test_db().await;
+        protected_server(&db).await;
+
+        let idle = pooled(CHANNEL, chunked(0, in_minutes(-1)));
+        let lost = pooled(OTHER_CHANNEL, chunked(0, in_minutes(60)));
+        let kept = pooled(CHANNEL, blob(CHANNEL, ProtectedBlobState::Reserved, 0));
+        for row in [&idle, &lost, &kept] {
+            reserve(&db, row).await;
+        }
+        assert_eq!(pool_counters(&db).await, (0, 30));
+
+        // Old enough for their arms, and counted
+        let orphan = pooled(
+            OTHER_CHANNEL,
+            blob(CHANNEL, ProtectedBlobState::Uploaded, OLD),
+        );
+        let gone = pooled(OTHER_CHANNEL, attached(CHANNEL, &new_id(), OLD));
+        for row in [&orphan, &gone] {
+            put(&db, row).await;
+        }
+        assert_eq!(
+            db.recount_protected_pool(&server_pool())
+                .await
+                .expect("recount"),
+            ProtectedRecount::Healed
+        );
+        assert_eq!(pool_counters(&db).await, (20, 30));
+
+        let fake = idle_fake(&db);
+        fake.access.borrow_mut().insert(lost.id.clone(), false);
+        let mut cursors = Cursors::default();
+        let report = fake.tick_from(&WIDE, &mut cursors).await;
+        assert_eq!(
+            (
+                report.orphans.done,
+                report.idle.done,
+                report.access.done,
+                report.attached.done
+            ),
+            (1, 1, 0, 1)
+        );
+        assert_eq!(pool_counters(&db).await, (0, 20));
+
+        fake.later(ACCESS_SUSPECT_GAP);
+        let report = fake.tick_from(&WIDE, &mut cursors).await;
+        assert_eq!(report.access.done, 1);
+        assert_eq!(pool_counters(&db).await, (0, 10));
+
+        for row in [&idle, &lost, &orphan, &gone] {
+            assert_eq!(
+                state(&db, row).await,
+                Some(ProtectedBlobState::Deleted),
+                "{}",
+                row.id
+            );
+        }
+        assert_eq!(state(&db, &kept).await, Some(ProtectedBlobState::Reserved));
+        // Two releases of ten bytes, unless midnight came between the ticks
+        let (first, second) = (Timestamp::now_utc(), fake.now());
+        let charged = if release_day(&first) == release_day(&second) {
+            pool_released(&db, first).await
+        } else {
+            pool_released(&db, first).await + pool_released(&db, second).await
+        };
+        assert_eq!(charged, 20);
+        for channel_id in [CHANNEL, OTHER_CHANNEL] {
+            assert_eq!(counters(&db, channel_id).await, (0, 0), "{channel_id}");
+        }
+        assert_eq!(released_today(&db, USER, Timestamp::now_utc()).await, 0);
     }
 }

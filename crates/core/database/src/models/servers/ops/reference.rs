@@ -73,6 +73,16 @@ impl AbstractServers for ReferenceDb {
         }
     }
 
+    /// Add a channel to the end of a server's stored channel list
+    async fn push_server_channel(&self, server_id: &str, channel_id: &str) -> Result<()> {
+        let mut servers = self.servers.lock().await;
+        let server = servers
+            .get_mut(server_id)
+            .ok_or_else(|| create_error!(NotFound))?;
+        server.channels.push(channel_id.to_string());
+        Ok(())
+    }
+
     /// Delete a server by its id
     ///
     /// Unlike the MongoDb driver, this deliberately cascades NOTHING (no

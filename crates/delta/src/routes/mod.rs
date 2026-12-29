@@ -46,6 +46,8 @@ mod guest_scan_tests;
 #[cfg(test)]
 mod guest_walk_tests;
 #[cfg(test)]
+mod protected_server_load_tests;
+#[cfg(test)]
 mod protected_server_scan_tests;
 #[cfg(test)]
 mod protected_server_tests;

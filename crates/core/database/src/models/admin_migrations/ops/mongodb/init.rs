@@ -2,10 +2,11 @@ use super::scripts::{
     create_e2ee_retention_indexes, create_guest_indexes, create_payment_indexes,
     create_prot_indexes, create_prot_store_indexes, create_prot_tank_indexes,
     create_protected_blob_indexes, create_protected_egress_indexes,
-    create_protected_upload_release_indexes, create_tv_indexes, create_upload_session_indexes,
-    seed_cipher_numbers_table, E2EE_DAY_COUNTERS_COLLECTION, LATEST_REVISION, PAYMENT_COLLECTIONS,
-    PROTECTED_BLOB_COLLECTIONS, PROTECTED_UPLOAD_RELEASES_COLLECTION, PROT_COLLECTIONS,
-    PROT_STORE_COLLECTIONS, PROT_TANK_COLLECTIONS, TV_COLLECTIONS,
+    create_protected_server_indexes, create_protected_upload_release_indexes, create_tv_indexes,
+    create_upload_session_indexes, seed_cipher_numbers_table, E2EE_DAY_COUNTERS_COLLECTION,
+    LATEST_REVISION, PAYMENT_COLLECTIONS, PROTECTED_BLOB_COLLECTIONS, PROTECTED_SERVER_COLLECTIONS,
+    PROTECTED_UPLOAD_RELEASES_COLLECTION, PROT_COLLECTIONS, PROT_STORE_COLLECTIONS,
+    PROT_TANK_COLLECTIONS, TV_COLLECTIONS,
 };
 
 use crate::mongodb::bson::doc;
@@ -524,6 +525,12 @@ pub async fn create_database(db: &MongoDb) {
     db.create_collection(E2EE_DAY_COUNTERS_COLLECTION)
         .await
         .expect("Failed to create e2ee_day_counters collection.");
+    // Protected servers (revision 92).
+    for collection in PROTECTED_SERVER_COLLECTIONS {
+        db.create_collection(collection)
+            .await
+            .unwrap_or_else(|error| panic!("Failed to create {collection} collection: {error}"));
+    }
     // Sloga TV (revision 91).
     for collection in TV_COLLECTIONS {
         db.create_collection(collection)
@@ -1753,6 +1760,11 @@ pub async fn create_database(db: &MongoDb) {
     create_guest_indexes(&db)
         .await
         .expect("Failed to create guest indexes.");
+
+    // Protected servers (revision 92). The same helper the migration runs.
+    create_protected_server_indexes(&db)
+        .await
+        .expect("Failed to create Protected server indexes.");
 
     // Sloga TV (revision 91). The same helper the migration runs.
     create_tv_indexes(&db)

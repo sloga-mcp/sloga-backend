@@ -195,6 +195,27 @@ impl AbstractE2EE for MongoDb {
         )
     }
 
+    async fn fetch_e2ee_devices_told_apart(
+        &self,
+        user_id: &str,
+    ) -> Result<(HashSet<String>, Vec<String>)> {
+        let mut device_ids = HashSet::new();
+        let mut unreadable = Vec::new();
+        let filter = doc! { "user_id": user_id };
+        for (_, id, row) in self
+            .find_told_apart::<E2EEIdentity>(COL_IDENTITY, "user_id", filter)
+            .await?
+        {
+            match row {
+                Ok(identity) => {
+                    device_ids.insert(identity.device_id);
+                }
+                Err(_) => unreadable.push(id),
+            }
+        }
+        Ok((device_ids, unreadable))
+    }
+
     async fn fetch_e2ee_user_ids_with_identity(
         &self,
         user_ids: &[String],

@@ -24,9 +24,13 @@ impl AbstractChannels for ReferenceDb {
                 .lock()
                 .await
                 .get(server_id)
-                .is_some_and(|server| server.protected_mode);
-            if protected_server && !channel.fits_protected_server() {
+                .map(|server| server.protected_mode);
+            if protected_server == Some(true) && !channel.fits_protected_server() {
                 return Err(create_error!(InvalidOperation));
+            }
+            // Only a Protected server has these, and its row comes first
+            if protected_server.is_none() && channel.refuse_no_text().is_err() {
+                return Err(create_error!(NotFound));
             }
         }
 
@@ -365,6 +369,13 @@ impl AbstractChannels for ReferenceDb {
             // Mirrors Mongo's unread purge; lock order is channels, then channel_unreads.
             let mut unreads = self.channel_unreads.lock().await;
             unreads.retain(|key, _| key.channel != channel.id());
+            // Mirrors Mongo's removal from the server's channel list; a
+            // server that is gone has none
+            if let Channel::TextChannel { server, .. } | Channel::Forum { server, .. } = channel {
+                if let Some(server) = self.servers.lock().await.get_mut(server) {
+                    server.channels.retain(|id| id != channel.id());
+                }
+            }
             Ok(())
         } else {
             Err(create_error!(NotFound))

@@ -5,7 +5,7 @@
 //! The server is not the trust anchor; it validates so garbage never reaches
 //! clients. This module owns the 4.3 steps the database layer does not:
 //! 1 (parse, route channel), 2 (authorization, bound session), 3 (signature),
-//! 5 (seating eligibility), 6 (`device_cap` ceiling) and 8 (the handover
+//! 5 (seating eligibility), 6 (`device_cap`) and 8 (the handover
 //! statement itself). The driver re-parses the body and owns step 4 (the
 //! version rule and the byte-identical retry), 5b (signer leaf), 7 (claims,
 //! releases, slot cap, the membership claim of newly claimed users) and the
@@ -22,6 +22,10 @@
 //! planned releases. [`after_seat_list_write`] is the post-claim step both
 //! routes share (reconcile, event, audit).
 //!
+//! A channel of a Protected server is created together with its first list
+//! (`servers/protected_channel_create.rs`), so that route hands in the
+//! entitlement it is about to write ([`EntitlementSource`]).
+//!
 //! The signer continuity rule (who may land the next list of a channel the
 //! caller already signed for) is the planner's too: it is decided on the
 //! stored row read inside the write's transaction. The route only reads
@@ -36,9 +40,9 @@ use revolt_database::{
     is_genesis_reprotect, seat_list_channel_server, seat_list_removed_users,
     util::protected_access::{barred_privileged, reconcile_channel, seat_holder_lacks_access},
     AuditLogAction, AuditLogChange, AuditLogDraft, AuditLogEntry, AuditValue, Channel,
-    ChannelAuthorityChange, Database, E2EEIdentity, HandoverBody, SeatListBody, SeatListCaller,
-    SeatListSubmission, SeatListWriteKind, SeatListWriteOutcome, Server, Session, SignedAuthority,
-    User, PROTECTED_SCOPE_SEATS,
+    ChannelAuthorityChange, ChannelEntitlement, Database, E2EEIdentity, HandoverBody, SeatListBody,
+    SeatListCaller, SeatListPreHistory, SeatListSubmission, SeatListWriteKind,
+    SeatListWriteOutcome, Server, Session, SignedAuthority, User, PROTECTED_SCOPE_SEATS,
 };
 use revolt_models::v0;
 use revolt_result::{create_error, ErrorType, Result};
@@ -61,13 +65,40 @@ pub(crate) struct ValidatedSeatList {
     pub(crate) retry: bool,
 }
 
+/// Where [`validate_protect`] takes the channel's entitlement from
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum EntitlementSource<'a> {
+    /// The stored row of a channel that exists
+    Stored,
+    /// The row that will be written with the channel, which does not exist
+    /// yet: nobody is seated in it
+    Prospective(&'a ChannelEntitlement),
+}
+
+/// What everything that adds a channel or a person to a Protected server
+/// needs. Never asked for anything else there: such a server keeps working
+/// while it is off
+pub(crate) async fn require_protected_server_growth() -> Result<()> {
+    if !revolt_config::config()
+        .await
+        .features
+        .can_create_protected_servers()
+    {
+        return Err(create_error!(FeatureDisabled {
+            feature: "protected_servers".to_string()
+        }));
+    }
+    Ok(())
+}
+
 fn invalid(error: &str) -> revolt_result::Error {
     create_error!(FailedValidation {
         error: error.to_string()
     })
 }
 
-/// Validate the genesis list of `PUT /channels/:id/protect`
+/// Validate the genesis list of `PUT /channels/:id/protect`, or of a channel
+/// about to be created with it
 pub(crate) async fn validate_protect(
     db: &Database,
     channel: &Channel,
@@ -75,6 +106,7 @@ pub(crate) async fn validate_protect(
     user: &User,
     session: &Session,
     data: &v0::DataProtectChannel,
+    entitlement: EntitlementSource<'_>,
 ) -> Result<ValidatedSeatList> {
     validate(
         db,
@@ -84,6 +116,7 @@ pub(crate) async fn validate_protect(
         session,
         &data.seat_list,
         SeatListWriteKind::Protect,
+        entitlement,
     )
     .await
 }
@@ -105,10 +138,12 @@ pub(crate) async fn validate_seat_list_put(
         session,
         data,
         SeatListWriteKind::Put,
+        EntitlementSource::Stored,
     )
     .await
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn validate(
     db: &Database,
     channel: &Channel,
@@ -117,6 +152,7 @@ async fn validate(
     session: &Session,
     data: &v0::DataSeatList,
     kind: SeatListWriteKind,
+    source: EntitlementSource<'_>,
 ) -> Result<ValidatedSeatList> {
     if seat_list_channel_server(channel) != Some(server.id.as_str()) {
         return Err(create_error!(InvalidOperation));
@@ -237,17 +273,24 @@ async fn validate(
     }
 
     // Step 5 and decision 6 (W2)
-    check_seat_eligibility(db, channel, server, &body.seats).await?;
+    check_seat_eligibility(db, channel, server, &body.seats, source).await?;
 
     // Step 6 (W0-fix4): at most the effective entitlement cap; `0`
     // (unlimited) only when that cap is itself `0`
-    let entitlement = db
-        .fetch_channel_entitlement(channel.id())
-        .await?
-        .ok_or_else(|| create_error!(InvalidOperation))?;
+    let entitlement = match source {
+        EntitlementSource::Stored => db
+            .fetch_channel_entitlement(channel.id())
+            .await?
+            .ok_or_else(|| create_error!(InvalidOperation))?,
+        EntitlementSource::Prospective(row) => row.clone(),
+    };
     let ceiling = effective_device_cap(&entitlement, &config.features.protected_channels);
     if ceiling != 0 && (body.device_cap == 0 || body.device_cap > ceiling) {
         return Err(invalid("seat list device_cap exceeds the entitlement"));
+    }
+    // A Protected server has one device cap, the same in all its channels
+    if entitlement.server_scope && body.device_cap != ceiling {
+        return Err(invalid("seat list device_cap is not the server's"));
     }
 
     // Step 8: the statement itself (the driver appends it and bounds the
@@ -334,12 +377,14 @@ async fn registered_device(
 /// the post-claim reconcile releases it (S2-D12).
 ///
 /// Each rule runs over the whole list before the next, so the answer does
-/// not depend on the order of the seats.
+/// not depend on the order of the seats. Of a channel that does not exist yet
+/// no seat is read: everyone on its first list is newly claimed.
 async fn check_seat_eligibility(
     db: &Database,
     channel: &Channel,
     server: &Server,
     seats: &[String],
+    source: EntitlementSource<'_>,
 ) -> Result<()> {
     let requested: BTreeSet<&str> = seats.iter().map(String::as_str).collect();
 
@@ -368,13 +413,16 @@ async fn check_seat_eligibility(
         return Err(invalid("seat list names a user who is not a server member"));
     }
 
-    let seated: BTreeSet<String> = db
-        .fetch_channel_seats(channel.id())
-        .await?
-        .into_iter()
-        .filter(|seat| seat.is_active())
-        .map(|seat| seat.user_id)
-        .collect();
+    let seated: BTreeSet<String> = match source {
+        EntitlementSource::Stored => db
+            .fetch_channel_seats(channel.id())
+            .await?
+            .into_iter()
+            .filter(|seat| seat.is_active())
+            .map(|seat| seat.user_id)
+            .collect(),
+        EntitlementSource::Prospective(_) => BTreeSet::new(),
+    };
 
     for user in &users {
         if seated.contains(&user.id) {
@@ -516,6 +564,41 @@ pub(crate) fn seats_update_audit(
     }
 }
 
+/// Whether the signed genesis asks for the wipe (`pre_history:wiped`)
+pub(crate) fn signs_wiped(body: &SeatListBody) -> bool {
+    body.v2
+        .as_ref()
+        .is_some_and(|lines| lines.pre_history == SeatListPreHistory::Wiped)
+}
+
+/// The `ChannelProtect` entry (7.5 "S4"; the mapping on
+/// `AuditLogAction::ChannelProtect`): the owner as the actor, the channel,
+/// the signed boundary (no `new` without one) and whether the genesis wipes
+pub(crate) fn protect_audit(
+    server_id: &str,
+    channel_id: &str,
+    actor_id: &str,
+    body: &SeatListBody,
+) -> AuditLogDraft {
+    let boundary = body
+        .v2
+        .as_ref()
+        .and_then(|lines| lines.history_boundary.clone());
+    AuditLogDraft {
+        server: server_id.to_string(),
+        actor: Some(actor_id.to_string()),
+        action: AuditLogAction::ChannelProtect,
+        target: None,
+        channel: Some(channel_id.to_string()),
+        changes: vec![
+            AuditLogChange::new("boundary", None, boundary.map(AuditValue::String)),
+            AuditLogChange::new("wiped", None, Some(AuditValue::Bool(signs_wiped(body)))),
+        ],
+        count: None,
+        reason: None,
+    }
+}
+
 #[cfg(test)]
 pub(crate) mod v2_fixtures {
     //! v2 seat lists and channel authorities (4.1.1, 4.10) for the tests of
@@ -625,10 +708,20 @@ pub(crate) mod v2_fixtures {
             boundary: Option<&str>,
             pre_history: SeatListPreHistory,
         ) -> v0::DataSeatList {
+            self.signed_with(5, boundary, pre_history)
+        }
+
+        /// [`Self::signed_with_history`] with `device_cap`
+        pub(crate) fn signed_with(
+            &self,
+            device_cap: u32,
+            boundary: Option<&str>,
+            pre_history: SeatListPreHistory,
+        ) -> v0::DataSeatList {
             let body = SeatListBody {
                 channel_id: self.channel_id.to_string(),
                 version: self.version,
-                device_cap: 5,
+                device_cap,
                 issued_at: ISSUED_AT,
                 signer_user_id: self.signer_user_id.to_string(),
                 signer_device_id: self.signer_device_id.to_string(),
@@ -741,7 +834,7 @@ mod tests {
     use super::v2_fixtures::{
         authority, boundary_before_issue, store_history_genesis_raw, V2List, OTHER_SALT, SALT,
     };
-    use super::{validate_protect, validate_seat_list_put, ValidatedSeatList};
+    use super::{validate_protect, validate_seat_list_put, EntitlementSource, ValidatedSeatList};
     use crate::util::test::TestHarness;
 
     // Section 5.1 inputs
@@ -1140,6 +1233,7 @@ mod tests {
                 seat_list: data.clone(),
                 wipe_history: None,
             },
+            EntitlementSource::Stored,
         )
         .await
     }

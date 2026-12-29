@@ -460,7 +460,6 @@ impl AMQP {
 
     /// # Protected server seat request notification
     /// Enqueue a push telling `payload.user` that someone asked for a seat.
-    /// Nothing calls this yet, and the push daemon sends nothing for it.
     pub async fn protected_seat_request_notify(
         &self,
         payload: &InternalProtectedSeatRequestPayload,

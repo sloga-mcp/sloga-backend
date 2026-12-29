@@ -3,16 +3,17 @@ use revolt_database::{
     events::client::EventV1,
     seat_list_channel_server,
     util::{protected_access::barred_privileged, reference::Reference},
-    AuditLogAction, AuditLogChange, AuditLogDraft, AuditLogEntry, AuditValue, Channel,
-    ChannelEntitlementSource, Database, Poll, ScheduledMessage, SeatListBody, SeatListPreHistory,
-    Session, SoftResSheet, User,
+    AuditLogEntry, Channel, ChannelEntitlementSource, Database, Poll, ScheduledMessage, Session,
+    SoftResSheet, User,
 };
 use revolt_models::v0;
 use revolt_result::{create_error, Error, ErrorType, Result};
 use rocket::{serde::json::Json, State};
 
 use super::poll_fetch::poll_is_servable;
-use super::protected_seat_validation::{after_seat_list_write, validate_protect};
+use super::protected_seat_validation::{
+    after_seat_list_write, protect_audit, signs_wiped, validate_protect, EntitlementSource,
+};
 use crate::routes::mls::{
     require_channel_access, require_protected_available, require_protected_growth,
 };
@@ -64,7 +65,16 @@ pub async fn protect_channel(
     // S2: a v2 genesis only while `formats_v2` is on and a v1 genesis only
     // while it is off (step 1, #218), and the first authority of a v2
     // genesis is verified under the signer device's directory key (3b).
-    let validated = validate_protect(db, &channel, &server, &user, &session, &data).await?;
+    let validated = validate_protect(
+        db,
+        &channel,
+        &server,
+        &user,
+        &session,
+        &data,
+        EntitlementSource::Stored,
+    )
+    .await?;
 
     // Decision 4 (W2): a retry runs before the staff-owner refusal and the
     // growth gate (#128), so it still gets the stored success after state
@@ -181,13 +191,6 @@ fn no_channel() -> Error {
     create_error!(NotFound)
 }
 
-/// Whether the signed genesis asks for the wipe (`pre_history:wiped`)
-fn signs_wiped(body: &SeatListBody) -> bool {
-    body.v2
-        .as_ref()
-        .is_some_and(|lines| lines.pre_history == SeatListPreHistory::Wiped)
-}
-
 /// The stored `protected_history` of `channel`, in its wire form
 fn wire_protected_history(channel: &Channel) -> Option<Box<v0::ProtectedHistory>> {
     match channel {
@@ -271,34 +274,6 @@ async fn poll_is_publishable(db: &Database, poll: &Poll) -> Result<bool> {
     let channel = db.fetch_channel(&poll.channel).await?;
     let permission_channel = channel.permission_target(db).await?.into_owned();
     poll_is_servable(db, &channel, &permission_channel, poll).await
-}
-
-/// The `ChannelProtect` entry (7.5 "S4"; the mapping on
-/// `AuditLogAction::ChannelProtect`): the owner as the actor, the channel,
-/// the signed boundary (no `new` without one) and whether the genesis wipes
-fn protect_audit(
-    server_id: &str,
-    channel_id: &str,
-    actor_id: &str,
-    body: &SeatListBody,
-) -> AuditLogDraft {
-    let boundary = body
-        .v2
-        .as_ref()
-        .and_then(|lines| lines.history_boundary.clone());
-    AuditLogDraft {
-        server: server_id.to_string(),
-        actor: Some(actor_id.to_string()),
-        action: AuditLogAction::ChannelProtect,
-        target: None,
-        channel: Some(channel_id.to_string()),
-        changes: vec![
-            AuditLogChange::new("boundary", None, boundary.map(AuditValue::String)),
-            AuditLogChange::new("wiped", None, Some(AuditValue::Bool(signs_wiped(body)))),
-        ],
-        count: None,
-        reason: None,
-    }
 }
 
 #[cfg(test)]

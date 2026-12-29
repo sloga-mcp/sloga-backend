@@ -191,7 +191,8 @@ pub enum VoiceModeRefusal {
 /// any other channel nothing is read and nothing is refused. There, the
 /// stored mode must be Encrypted-only (with any other mode nobody is let
 /// in), the person must be a member of the server and not a staff account
-/// that [`barred_privileged`] bars, and the server must not be terminated
+/// that [`barred_privileged`] bars, and the server must not be terminated or
+/// past the point where its deletion can be undone
 /// (`ServerProtection::calls_stopped`).
 ///
 /// As in `voice_mode_gate`: `Ok(Err(refusal))` is a refusal, `Err` a failed
@@ -2602,8 +2603,9 @@ mod tests {
     }
 
     /// Of the server's states only `Terminated` stops calls, also while the
-    /// server is being deleted afterwards; no row at all does not. Control:
-    /// the protection read dropped
+    /// server is being deleted afterwards, and so does a deletion that is
+    /// final; no row at all does not. Controls: the protection read dropped;
+    /// `ending_is_final` not asked
     #[tokio::test]
     async fn calls_are_over_in_a_terminated_server() {
         use ServerProtectionState::*;
@@ -2614,29 +2616,28 @@ mod tests {
             let member = person(MEMBER, false);
             assert_eq!(asked(&db, &member, &channel).await, Ok(()));
 
-            for (state, ending_from, expected) in [
-                (Active, None, Ok(())),
-                (Grace, None, Ok(())),
-                (Frozen, None, Ok(())),
-                (Expired, None, Ok(())),
-                (Ending, None, Ok(())),
-                (Ending, Some(Active), Ok(())),
-                (Terminated, None, Err(VoiceModeRefusal::CallOutsider)),
-                (
-                    Ending,
-                    Some(Terminated),
-                    Err(VoiceModeRefusal::CallOutsider),
-                ),
+            let over = || Err(VoiceModeRefusal::CallOutsider);
+            for (state, ending_from, ending_is_final, expected) in [
+                (Active, None, false, Ok(())),
+                (Grace, None, false, Ok(())),
+                (Frozen, None, false, Ok(())),
+                (Expired, None, false, Ok(())),
+                (Ending, None, false, Ok(())),
+                (Ending, Some(Active), false, Ok(())),
+                (Ending, Some(Active), true, over()),
+                (Terminated, None, false, over()),
+                (Ending, Some(Terminated), false, over()),
             ] {
                 let row = ServerProtection {
                     ending_from,
+                    ending_is_final,
                     ..protection("S", state)
                 };
                 put_protection(&db, &row).await;
                 assert_eq!(
                     asked(&db, &member, &channel).await,
                     expected,
-                    "{state:?} from {ending_from:?}"
+                    "{state:?} from {ending_from:?}, final: {ending_is_final}"
                 );
             }
         });

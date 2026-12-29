@@ -16151,6 +16151,38 @@ pub async fn end_voice_channel_call(
     Ok(())
 }
 
+/// Ends the calls in these channels of a server, whether or not anybody is
+/// recorded in them. One that cannot be ended does not keep the others
+/// running: it is reported with its channel and its node, and the first such
+/// error is returned once every channel was tried. Safe to run again.
+pub async fn end_server_calls(
+    db: &Database,
+    voice_client: &VoiceClient,
+    server_id: &str,
+    channel_ids: &[String],
+) -> Result<()> {
+    let mut failed = None;
+    for id in channel_ids {
+        let channel = UserVoiceChannel {
+            id: id.clone(),
+            server_id: Some(server_id.to_string()),
+        };
+        if let Err(error) = end_voice_channel_call(db, voice_client, &channel).await {
+            // Still recorded: the voice state is cleared last
+            let node = get_channel_node(id).await.ok().flatten();
+            let message = format!(
+                "call not ended: server={server_id} channel={id} node={} error={:?}",
+                node.as_deref().unwrap_or("unknown"),
+                error.error_type
+            );
+            log::error!("{message}");
+            revolt_config::capture_message(&message, revolt_config::Level::Error);
+            failed.get_or_insert(error);
+        }
+    }
+    failed.map_or(Ok(()), Err)
+}
+
 /// Removes every guest seated in this channel (the recorded roster and one
 /// SFU listing together). Safe to run again.
 ///
@@ -24031,6 +24063,263 @@ mod tests {
         assert!(!after_still_up.2, "the group is closed first");
     }
 
+    /// An SFU whose every room is there with `users` in it, and deletes it.
+    fn sfu_with(users: &[&str]) -> stub::Stub {
+        let listed: Vec<(&str, &str)> = users.iter().map(|user| (*user, "")).collect();
+        stub::Stub::serve(stub::routes(vec![
+            (
+                stub::LIST,
+                stub::ok(stub::list_participants_response(&listed)),
+            ),
+            (stub::DELETE_ROOM, stub::ok(Vec::new())),
+        ]))
+    }
+
+    /// A node no client of these tests has.
+    const NO_SUCH_NODE: &str = "end-server-calls-no-such-node";
+
+    /// Ending the calls of a server goes through every channel. The first
+    /// can't be ended, as its node is not known: its error is the answer and
+    /// its state stays, and the ones after it are ended, the one with a room
+    /// nobody is recorded in as well as the one with a roster. A channel
+    /// without a call asks the SFU nothing.
+    ///
+    /// Controls: a return at the first error; the error dropped; a channel
+    /// without a roster passed over.
+    #[test]
+    fn the_calls_of_a_server_are_ended_past_one_that_cannot_be() {
+        rt().block_on(the_calls_of_a_server_are_ended_case())
+    }
+
+    async fn the_calls_of_a_server_are_ended_case() {
+        let db = Database::Reference(Default::default());
+        let (stuck, user, server) = connection_case_ids("SRVA");
+        let of_server = |tag: &str| UserVoiceChannel {
+            id: connection_case_ids(tag).0.id,
+            server_id: Some(server.clone()),
+        };
+        let [unrecorded, recorded, idle] = ["SRVB", "SRVC", "SRVD"].map(of_server);
+        for (channel, node) in [
+            (&stuck, NO_SUCH_NODE),
+            (&unrecorded, stub::NODE),
+            (&recorded, stub::NODE),
+        ] {
+            set_channel_node(&channel.id, node).await.unwrap();
+        }
+        for channel in [&stuck, &recorded] {
+            create_voice_state(channel, &user, Timestamp::now_utc())
+                .await
+                .unwrap();
+        }
+
+        let sfu = sfu_with(&[&user]);
+        let ids = [&stuck, &unrecorded, &recorded, &idle].map(|channel| channel.id.clone());
+        let ended = end_server_calls(&db, &stub::voice_client(sfu.url()), &server, &ids).await;
+        let seen = sfu.finish();
+
+        let mut left = Vec::new();
+        for channel in [&stuck, &unrecorded, &recorded] {
+            left.push((
+                get_voice_channel_members(channel).await.unwrap(),
+                get_channel_node(&channel.id).await.unwrap(),
+            ));
+        }
+        delete_channel_voice_state(&stuck, &[user.clone()])
+            .await
+            .expect("cleanup");
+        delete_channel_node(&stuck.id).await.expect("cleanup");
+
+        let error = ended.expect_err("one call could not be ended");
+        assert!(
+            matches!(error.error_type, revolt_result::ErrorType::UnknownNode),
+            "{error:?}"
+        );
+        assert_eq!(
+            left,
+            [
+                (Some(vec![user]), Some(NO_SUCH_NODE.to_string())),
+                (None, None),
+                (None, None),
+            ]
+        );
+        assert_eq!(requested(&seen, stub::LIST).len(), 2, "{seen:?}");
+        assert_eq!(requested(&seen, stub::DELETE_ROOM).len(), 2, "{seen:?}");
+    }
+
+    /// A Protected server of a staff account that is a member of it, with
+    /// `channels` voice channels.
+    async fn protected_server_with_calls(
+        db: &Database,
+        channels: usize,
+    ) -> (crate::User, Server, Vec<Channel>) {
+        let owner = crate::User {
+            id: ulid::Ulid::new().to_string(),
+            username: "Owner".to_string(),
+            privileged: true,
+            ..Default::default()
+        };
+        let data = v0::DataCreateServer {
+            name: "Protected".to_string(),
+            protected_mode: Some(true),
+            ..Default::default()
+        };
+        let (mut server, mut made) = Server::create_with_growth(db, data, &owner, true, true)
+            .await
+            .expect("a Protected server");
+        while made.len() < channels {
+            let data = v0::DataCreateServerChannel {
+                channel_type: v0::LegacyServerChannelType::Voice,
+                name: "voice".to_string(),
+                ..Default::default()
+            };
+            let channel = Channel::create_server_channel(db, &mut server, data, true)
+                .await
+                .expect("a voice channel");
+            made.push(channel);
+        }
+        db.insert_or_merge_member(&crate::Member {
+            id: crate::MemberCompositeKey {
+                server: server.id.clone(),
+                user: owner.id.clone(),
+            },
+            ..Default::default()
+        })
+        .await
+        .expect("the owner's membership");
+        (owner, server, made)
+    }
+
+    /// Someone joins again after a server's calls were ended and before its
+    /// deletion is final: that call is ended too, once the row is gone. From
+    /// the final mark on nobody is let in. The first call has nobody recorded
+    /// in it, and is ended all the same.
+    ///
+    /// Controls: the second ending of the calls dropped from
+    /// `Server::delete` (the roster stays, and one room is deleted);
+    /// `ending_is_final` not asked in `calls_stopped` (still let in).
+    #[test]
+    fn a_call_joined_while_its_server_is_deleted_is_ended() {
+        rt().block_on(Box::pin(async {
+            database_test!(|db| async move { a_call_joined_during_a_delete_case(db).await });
+        }))
+    }
+
+    async fn a_call_joined_during_a_delete_case(db: Database) {
+        use crate::{server_steps, ServerStep};
+        use std::sync::{Arc, Mutex};
+
+        let (owner, server, channels) = protected_server_with_calls(&db, 1).await;
+        let call = UserVoiceChannel::from_channel(&channels[0]);
+        set_channel_node(&call.id, stub::NODE).await.unwrap();
+
+        let admitted = Arc::new(Mutex::new(Vec::new()));
+        let (hook_db, person, channel) = (db.clone(), owner.clone(), channels[0].clone());
+        let (hook_call, note) = (call.clone(), admitted.clone());
+        let hook: server_steps::Hook = Arc::new(
+            move |step: ServerStep| -> futures::future::BoxFuture<'static, Result<()>> {
+                let (db, person, channel) = (hook_db.clone(), person.clone(), channel.clone());
+                let (call, note) = (hook_call.clone(), note.clone());
+                Box::pin(async move {
+                    // Right after the calls were ended, and after the mark
+                    if !matches!(step, ServerStep::Settle | ServerStep::Cascades) {
+                        return Ok(());
+                    }
+                    let let_in = refuse_call_outsider(&db, &person, &channel).await?.is_ok();
+                    let roster = get_voice_channel_members(&call).await?;
+                    note.lock().unwrap().push((step, let_in, roster));
+                    if let_in {
+                        create_voice_state(&call, &person.id, Timestamp::now_utc()).await?;
+                        set_channel_node(&call.id, stub::NODE).await?;
+                    }
+                    Ok(())
+                })
+            },
+        );
+
+        let sfu = sfu_with(&[&owner.id]);
+        let client = Arc::new(stub::voice_client(sfu.url()));
+        let delete = server_steps::with_voice_client(client, server.clone().delete(&db));
+        let (deleted, _) = server_steps::watch(hook, delete).await;
+        let seen = sfu.finish();
+        let left = get_voice_channel_members(&call).await.unwrap();
+        let node = get_channel_node(&call.id).await.unwrap();
+        delete_channel_voice_state(&call, &[owner.id.clone()])
+            .await
+            .expect("cleanup");
+        delete_channel_node(&call.id).await.expect("cleanup");
+
+        deleted.expect("the delete");
+        assert_eq!(
+            *admitted.lock().unwrap(),
+            [
+                (ServerStep::Settle, true, None),
+                (ServerStep::Cascades, false, Some(vec![owner.id.clone()])),
+            ]
+        );
+        assert_eq!((left, node), (None, None), "the second call goes too");
+        assert_eq!(requested(&seen, stub::DELETE_ROOM).len(), 2, "{seen:?}");
+        assert!(db.fetch_server(&server.id).await.is_err());
+    }
+
+    /// A call that can't be ended stops the delete of its server before
+    /// anything is gone; the calls after it are ended all the same. Deleting
+    /// again once it can be ended finishes.
+    ///
+    /// Controls: a return at the first error in `end_server_calls` (the
+    /// second roster stays); its error dropped (the server goes).
+    #[test]
+    fn a_delete_stopped_by_one_call_ends_the_others() {
+        rt().block_on(Box::pin(async {
+            database_test!(|db| async move { a_delete_stopped_by_one_call_case(db).await });
+        }))
+    }
+
+    async fn a_delete_stopped_by_one_call_case(db: Database) {
+        use crate::server_steps;
+
+        let (owner, server, mut channels) = protected_server_with_calls(&db, 2).await;
+        // In the order they are ended in
+        channels.sort_by(|a, b| a.id().cmp(b.id()));
+        let calls: Vec<UserVoiceChannel> = channels
+            .iter()
+            .map(UserVoiceChannel::from_channel)
+            .collect();
+        for (call, node) in calls.iter().zip([NO_SUCH_NODE, stub::NODE]) {
+            create_voice_state(call, &owner.id, Timestamp::now_utc())
+                .await
+                .unwrap();
+            set_channel_node(&call.id, node).await.unwrap();
+        }
+
+        let sfu = sfu_with(&[&owner.id]);
+        let client = std::sync::Arc::new(stub::voice_client(sfu.url()));
+        let stopped =
+            server_steps::with_voice_client(client.clone(), server.clone().delete(&db)).await;
+        let kept = db.fetch_server(&server.id).await;
+        let row = db.fetch_server_protection(&server.id).await;
+        let rosters = [
+            get_voice_channel_members(&calls[0]).await.unwrap(),
+            get_voice_channel_members(&calls[1]).await.unwrap(),
+        ];
+        delete_channel_voice_state(&calls[0], &[owner.id.clone()])
+            .await
+            .expect("cleanup");
+        delete_channel_node(&calls[0].id).await.expect("cleanup");
+        let again = server_steps::with_voice_client(client, server.clone().delete(&db)).await;
+        sfu.finish();
+
+        let error = stopped.expect_err("a call could not be ended");
+        assert!(
+            matches!(error.error_type, revolt_result::ErrorType::UnknownNode),
+            "{error:?}"
+        );
+        assert_eq!(kept.expect("the server stays"), server);
+        assert_eq!(row.expect("a read"), None, "the state is put back");
+        assert_eq!(rosters, [Some(vec![owner.id.clone()]), None]);
+        again.expect("deleted");
+        assert!(db.fetch_server(&server.id).await.is_err());
+    }
+
     /// Removing the guests of a call: the recorded roster and ONE listing
     /// name who is seated, and only the guests among them are removed. A
     /// guest the roster does not name is reached through the listing; a
@@ -24164,9 +24453,9 @@ mod tests {
     }
 
     /// Store a Protected server with `channels`, created and owned by
-    /// `owner`, whose members are `owner` and `members`. Every channel is
-    /// stored ahead of the server's row, so one that such a server could not
-    /// be given can be tested too.
+    /// `owner`, whose members are `owner` and `members`. The channels' rows are
+    /// written directly, so one that such a server could not be given can be
+    /// tested too.
     async fn store_calls_server(
         db: &Database,
         server_id: &str,
@@ -24177,7 +24466,21 @@ mod tests {
         use crate::{Member, MemberCompositeKey};
 
         for channel in channels {
-            db.insert_channel(channel).await.expect("`Channel`");
+            match db {
+                Database::Reference(reference) => {
+                    let id = channel.id().to_string();
+                    let mut stored = reference.channels.lock().await;
+                    assert!(stored.insert(id, (*channel).clone()).is_none());
+                }
+                #[cfg(feature = "mongodb")]
+                Database::MongoDb(mongo) => {
+                    mongo
+                        .col::<Channel>("channels")
+                        .insert_one(*channel)
+                        .await
+                        .expect("the raw insert");
+                }
+            }
         }
         let (ordinary, _, _) = mode_server(db, &server_id[server_id.len() - 8..]).await;
         let server = Server {

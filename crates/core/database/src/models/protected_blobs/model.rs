@@ -1,5 +1,7 @@
 use iso8601_timestamp::Timestamp;
 
+use crate::{ChannelEntitlement, Server};
+
 auto_derived!(
     /// Lifecycle of a protected-channel blob (S3 plan 2.2).
     /// `Reserved`, `Uploaded` and `Attached` are live: their bytes count
@@ -40,7 +42,8 @@ auto_derived!(
     pub enum BlobPool {
         /// The one pool of the blob's server
         Server,
-        /// A pool this build does not know. The row still reads
+        /// A pool this build does not know. The row still reads, and counts
+        /// as the server's
         #[serde(other)]
         Unknown,
     }
@@ -178,6 +181,84 @@ auto_derived!(
         pub expires_at: Timestamp,
     }
 );
+
+/// Whose shared limits a file counts against: storage, one uploader's
+/// share, and the daily downloads and upload releases. A channel's own, or
+/// those of its whole Protected server, so that ten channels don't get ten
+/// times the limits
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum PoolKey {
+    /// The channel with this id
+    Channel(String),
+    /// The Protected server with this id
+    Server(String),
+}
+
+impl PoolKey {
+    /// Where the bytes of a stored file are counted, for moving or releasing
+    /// them and for nothing else. Read from its own row, never from the
+    /// channel's entitlement: deleting a channel removes that first.
+    ///
+    /// A file of a Protected server that a release from before pools wrote
+    /// names no pool and is its channel's here until it is given one, so
+    /// what a person may upload or download is decided by `of_channel`.
+    ///
+    /// A pool this build does not know counts as the server's, as in every
+    /// sum over the server's files: its bytes are never missing there
+    pub fn of_blob(blob: &ProtectedChannelBlob) -> PoolKey {
+        match blob.pool {
+            Some(BlobPool::Server) | Some(BlobPool::Unknown) => {
+                PoolKey::Server(blob.server_id.clone())
+            }
+            None => PoolKey::Channel(blob.channel_id.clone()),
+        }
+    }
+
+    /// Whose limits apply in a channel of `server`: for a reservation, a
+    /// download, the daily cap on releases and the storage meter. It asks
+    /// the server and not the channel's entitlement, so it answers the same
+    /// once that is gone
+    pub fn of_channel(server: &Server, channel_id: &str) -> PoolKey {
+        if server.protected_mode {
+            PoolKey::Server(server.id.clone())
+        } else {
+            PoolKey::Channel(channel_id.to_string())
+        }
+    }
+
+    /// `of_channel` from the channel's entitlement, while it has one
+    pub fn of_entitlement(entitlement: &ChannelEntitlement) -> PoolKey {
+        if entitlement.server_scope {
+            PoolKey::Server(entitlement.server_id.clone())
+        } else {
+            PoolKey::Channel(entitlement.channel_id.clone())
+        }
+    }
+
+    /// The channel's or server's id
+    pub fn id(&self) -> &str {
+        match self {
+            PoolKey::Channel(id) | PoolKey::Server(id) => id,
+        }
+    }
+
+    /// The `pool` a new file's row carries for this pool
+    pub fn blob_pool(&self) -> Option<BlobPool> {
+        match self {
+            PoolKey::Channel(_) => None,
+            PoolKey::Server(_) => Some(BlobPool::Server),
+        }
+    }
+
+    /// The name this pool has in the daily release counters and in the log:
+    /// the channel's id, or `server:` and the server's
+    pub fn counter_id(&self) -> String {
+        match self {
+            PoolKey::Channel(id) => id.clone(),
+            PoolKey::Server(id) => format!("server:{id}"),
+        }
+    }
+}
 
 impl ProtectedBlobState {
     /// Whether the blob's bytes count against the allowance

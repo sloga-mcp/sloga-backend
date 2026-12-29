@@ -4,7 +4,7 @@ use iso8601_timestamp::Timestamp;
 use revolt_database::{
     seat_list_channel_server,
     util::{audit_reason::AuditLogReason, reference::Reference},
-    Database, SeatList, SeatListSubmission, Session, User,
+    Database, SeatList, SeatListBody, SeatListSubmission, Server, Session, User,
 };
 use revolt_models::v0;
 use revolt_result::{create_error, Error, ErrorType, Result};
@@ -20,7 +20,9 @@ use rocket::{
 };
 
 use super::{
-    protected_seat_validation::{after_seat_list_write, validate_seat_list_put},
+    protected_seat_validation::{
+        after_seat_list_write, require_protected_server_growth, validate_seat_list_put,
+    },
     seats_fetch::channel_seats_response,
 };
 use crate::routes::mls::{
@@ -67,8 +69,10 @@ impl OpenApiFromRequest<'_> for ProtectedServerAware {
 /// handover names; another device of the owner may publish only while the
 /// signing device is gone. Anything else is `NotOwner`.
 ///
-/// In a Protected server a list adds nobody, and one that changes the owner's
-/// devices needs the header `X-Protected-Server: 1`.
+/// In a Protected server a list that adds someone needs a free seat of the
+/// server and is refused while Protected servers are switched off
+/// (`FeatureDisabled` for `protected_servers`), and one that changes the
+/// owner's devices needs the header `X-Protected-Server: 1`.
 #[openapi(tag = "E2EE")]
 #[put("/<target>/seats", data = "<data>")]
 pub async fn put_seats(
@@ -113,14 +117,22 @@ pub async fn put_seats(
     // refused at step 5 with `InvalidOperation` (`barred_privileged`, S1
     // amendment 2026-11 "staff owner")
     let validated = validate_seat_list_put(db, &channel, &server, &user, &session, &data).await?;
-    if !aware.0 {
+    let in_protected_server = follows_its_server(db, &server, channel.id()).await?;
+    if in_protected_server && !aware.0 {
         refuse_unaware_device_change(db, channel.id(), &validated.submission).await?;
     }
 
     // Decisions 4 and 5 (W2): with the growth flag off the driver still
     // answers a byte-identical re-PUT and applies a list that claims nobody
-    // (removals, a `device_cap` change); only a claim is refused
-    let allow_claims = require_protected_growth().await.is_ok();
+    // (removals, a `device_cap` change); only a claim is refused. In a
+    // Protected server the switch is that of Protected servers, which needs
+    // the growth flag too, and it binds only a list that adds someone.
+    let allow_claims = if in_protected_server {
+        require_protected_server_growth().await.is_ok()
+            || adds_nobody(db, channel.id(), &validated.body).await?
+    } else {
+        require_protected_growth().await.is_ok()
+    };
 
     // The signer continuity rule is the driver's, decided on the stored row
     // inside its transaction from the directory facts read above
@@ -133,7 +145,17 @@ pub async fn put_seats(
             reason.as_deref(),
             Some(&validated.caller),
         )
-        .await?;
+        .await
+        .map_err(|error| match error.error_type {
+            // The driver is told only that nobody may be added, and names
+            // the switch of protected channels
+            ErrorType::FeatureDisabled { .. } if in_protected_server => {
+                create_error!(FeatureDisabled {
+                    feature: "protected_servers".to_string()
+                })
+            }
+            _ => error,
+        })?;
 
     // 4.3 "After the claim commits" (S2-D12, 7.5): the access recheck, then
     // the event and the audit entry when the list changed. A failed recheck
@@ -145,25 +167,41 @@ pub async fn put_seats(
     channel_seats_response(db, &channel, &user).await.map(Json)
 }
 
+/// Whether the channel is one of a Protected server. Asked of the server and
+/// of the channel's entitlement: either is enough
+async fn follows_its_server(db: &Database, server: &Server, channel_id: &str) -> Result<bool> {
+    Ok(server.protected_mode
+        || db
+            .fetch_channel_entitlement(channel_id)
+            .await?
+            .is_some_and(|entitlement| entitlement.server_scope))
+}
+
+/// Whether everyone on the list is on the stored one. The driver may still
+/// have to give such a list a seat back: the signer's own, without which the
+/// owner could publish nothing, not even a removal. It refuses anyone else
+/// whose seat was released, and this list if a newer one landed since.
+async fn adds_nobody(db: &Database, channel_id: &str, body: &SeatListBody) -> Result<bool> {
+    let Some(stored) = db.fetch_seat_list(channel_id).await? else {
+        return Ok(false);
+    };
+    let stored = SeatListBody::parse(&stored.body)?;
+    Ok(body.seats.iter().all(|user| stored.seats.contains(user)))
+}
+
 /// `InvalidOperation` for a list without `X-Protected-Server: 1` that changes
 /// the owner's devices in a channel of a Protected server, or hands its
 /// signing over to another device: an app that does not know such servers
 /// would do it in this channel alone. A list that carries what is stored as
-/// it is, a retry of the stored list included, always passes. Both reads can only be overtaken by a newer list,
-/// over which the driver refuses this one as stale.
+/// it is, a retry of the stored list included, always passes. The read can
+/// only be overtaken by a newer list, over which the driver refuses this one
+/// as stale.
 async fn refuse_unaware_device_change(
     db: &Database,
     channel_id: &str,
     submission: &SeatListSubmission,
 ) -> Result<()> {
     if submission.authority.is_none() && submission.handover.is_none() {
-        return Ok(());
-    }
-    let server_scope = db
-        .fetch_channel_entitlement(channel_id)
-        .await?
-        .is_some_and(|entitlement| entitlement.server_scope);
-    if !server_scope {
         return Ok(());
     }
     if changes_owner_devices(submission, db.fetch_seat_list(channel_id).await?.as_ref()) {
@@ -199,10 +237,10 @@ mod test {
     use iso8601_timestamp::Timestamp;
     use revolt_database::{
         events::client::EventV1, AuditLogAction, AuditLogEntry, AuditValue, BotInformation,
-        Channel, Database, HistoryWipe, MemberCompositeKey, PartialChannel, PartialMember,
-        PartialUser, ProtectedHistory, RemovalIntention, SeatList, SeatListPreHistory,
-        SeatListSubmission, SeatReleaseCause, Server, Session, SignedHandover, User,
-        PROTECTED_SCOPE_SEATS,
+        Channel, ChannelSeat, Database, HistoryWipe, MemberCompositeKey, PartialChannel,
+        PartialMember, PartialUser, ProtectedHistory, RemovalIntention, SeatList,
+        SeatListPreHistory, SeatListSubmission, SeatReleaseCause, Server, Session, SignedHandover,
+        User, PROTECTED_SCOPE_SEATS,
     };
     use revolt_models::v0;
     use revolt_permissions::{ChannelPermission, OverrideField};
@@ -2899,6 +2937,494 @@ mod test {
                 "changed devices in an ordinary channel",
             );
             assert_eq!(world.stored().await.version, 2);
+        }))
+    }
+
+    // -----------------------------------------------------------------------
+    // The switch of Protected servers
+    // -----------------------------------------------------------------------
+
+    /// What `can_create_protected_servers` needs, besides good settings
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum Switch {
+        Servers,
+        Enabled,
+        FormatsV2,
+        HistorySetting,
+        E2ee,
+        MediaE2ee,
+    }
+
+    /// Every switch on except `off`
+    async fn all_on_but(off: Option<Switch>) {
+        revolt_config::overwrite_config(|settings| {
+            let on = |switch| off != Some(switch);
+            settings.features.e2ee_enabled = on(Switch::E2ee);
+            settings.features.media_e2ee_enabled = on(Switch::MediaE2ee);
+            let protected = &mut settings.features.protected_channels;
+            protected.servers = on(Switch::Servers);
+            protected.enabled = on(Switch::Enabled);
+            protected.formats_v2 = on(Switch::FormatsV2);
+            protected.history_setting = on(Switch::HistorySetting);
+        })
+        .await;
+        let features = revolt_config::config().await.features;
+        assert_eq!(features.can_create_protected_servers(), off.is_none());
+    }
+
+    /// An ordinary protected channel seating the owner and `member`, with v2
+    /// lists or (while `formats_v2` is off, which takes no v2 channel) v1
+    /// ones. `newcomer` and `late` have joined.
+    struct Switched {
+        harness: TestHarness,
+        server: Server,
+        channel: Channel,
+        owner: User,
+        session: Session,
+        device: TestE2EEDevice,
+        member: User,
+        newcomer: User,
+        late: User,
+        /// The authority of the v2 lists: both devices of the owner
+        first: Option<v0::SignedAuthority>,
+    }
+
+    async fn switched(v2: bool) -> Switched {
+        let harness = TestHarness::new().await;
+        let (_, session, owner) = harness.new_user().await;
+        let (_, _, member) = harness.new_user().await;
+        let (_, _, newcomer) = harness.new_user().await;
+        let (_, _, late) = harness.new_user().await;
+        let (server, channel) = harness.new_protectable_channel(&owner).await;
+        harness
+            .grant_entitlement(&channel, FIXTURE_SLOT_CAP, None)
+            .await;
+        for user in [&member, &newcomer, &late] {
+            harness.join_server(&server, user).await;
+        }
+        let device = harness
+            .new_e2ee_device(&owner, &session.id, OWNER_DEVICE_SEED)
+            .await;
+        let second_device = harness
+            .new_e2ee_device(&owner, &session.id, NEW_OWNER_DEVICE_SEED)
+            .await;
+        let first = v2.then(|| {
+            authority(
+                channel.id(),
+                &owner.id,
+                &device.device_id,
+                &[
+                    (device.device_id.as_str(), &device.signing_key),
+                    (second_device.device_id.as_str(), &second_device.signing_key),
+                ],
+                None,
+                &device.signing_key,
+            )
+        });
+
+        let mut world = Switched {
+            harness,
+            server,
+            channel,
+            owner,
+            session,
+            device,
+            member,
+            newcomer,
+            late,
+            first,
+        };
+        let genesis = world.list(1, &[&world.member], FIXTURE_DEVICE_CAP);
+        world
+            .harness
+            .protect_with_db(
+                &world.channel,
+                &v0::DataProtectChannel {
+                    seat_list: genesis,
+                    wipe_history: None,
+                },
+            )
+            .await;
+        world.channel = world
+            .harness
+            .db
+            .fetch_channel(world.channel.id())
+            .await
+            .expect("the channel");
+        world
+    }
+
+    impl Switched {
+        /// The owner device's list of the owner and `more`
+        fn list(&self, version: i64, more: &[&User], device_cap: u32) -> v0::DataSeatList {
+            self.list_with(version, more, device_cap, self.first.as_ref())
+        }
+
+        fn list_with(
+            &self,
+            version: i64,
+            more: &[&User],
+            device_cap: u32,
+            authority: Option<&v0::SignedAuthority>,
+        ) -> v0::DataSeatList {
+            let mut seats = vec![self.owner.id.as_str()];
+            seats.extend(more.iter().map(|user| user.id.as_str()));
+            match authority {
+                Some(authority) => V2List {
+                    channel_id: self.channel.id(),
+                    version,
+                    signer_user_id: &self.owner.id,
+                    signer_device_id: &self.device.device_id,
+                    key: &self.device.signing_key,
+                    seats: &seats,
+                    salt: SALT,
+                    authority,
+                }
+                .signed_with(device_cap, None, SeatListPreHistory::Kept),
+                None => self
+                    .device
+                    .seat_list(self.channel.id(), version, device_cap, &seats),
+            }
+        }
+
+        /// The next authority: only the signing device is left
+        fn one_device(&self) -> v0::SignedAuthority {
+            authority(
+                self.channel.id(),
+                &self.owner.id,
+                &self.device.device_id,
+                &[(self.device.device_id.as_str(), &self.device.signing_key)],
+                self.first.as_ref(),
+                &self.device.signing_key,
+            )
+        }
+
+        /// PUT `data` from an app that knows Protected servers, with a
+        /// removal reason
+        async fn put(&self, data: &v0::DataSeatList) -> (Status, String) {
+            let response = self
+                .harness
+                .client
+                .put(format!("/channels/{}/seats", self.channel.id()))
+                .header(ContentType::JSON)
+                .header(Header::new("x-session-token", self.session.token.clone()))
+                .header(Header::new("X-Audit-Log-Reason", "left the team"))
+                .header(Header::new("X-Protected-Server", "1"))
+                .body(serde_json::to_string(data).expect("JSON"))
+                .dispatch()
+                .await;
+            let status = response.status();
+            (status, response.into_string().await.unwrap_or_default())
+        }
+
+        async fn stored(&self) -> SeatList {
+            self.harness
+                .db
+                .fetch_seat_list(self.channel.id())
+                .await
+                .expect("read")
+                .expect("a stored list")
+        }
+
+        async fn seat(&self, user: &User) -> Option<ChannelSeat> {
+            self.harness
+                .db
+                .fetch_channel_seats(self.channel.id())
+                .await
+                .expect("read")
+                .into_iter()
+                .find(|seat| seat.user_id == user.id)
+        }
+
+        async fn is_seated(&self, user: &User) -> bool {
+            self.seat(user).await.is_some_and(|seat| seat.is_active())
+        }
+
+        /// Turn the server into a Protected one the channel follows, with
+        /// room for ten people. Only a new server is made that way, so its
+        /// rows are written directly.
+        async fn protect_server(&self) {
+            self.protect_server_with(None).await
+        }
+
+        /// [`Switched::protect_server`], where the channel's entitlement
+        /// names `device_cap` devices per person; without it the config
+        /// decides
+        async fn protect_server_with(&self, device_cap: Option<u32>) {
+            let server_id = self.server.id.as_str();
+            let channel_id = self.channel.id();
+            match &self.harness.db {
+                Database::Reference(reference) => {
+                    reference
+                        .servers
+                        .lock()
+                        .await
+                        .get_mut(server_id)
+                        .expect("the server")
+                        .protected_mode = true;
+                    let mut entitlements = reference.channel_entitlements.lock().await;
+                    let entitlement = entitlements
+                        .values_mut()
+                        .find(|entitlement| entitlement.channel_id == channel_id)
+                        .expect("the entitlement");
+                    entitlement.server_scope = true;
+                    entitlement.device_cap = device_cap;
+                }
+                Database::MongoDb(mongo) => {
+                    use revolt_database::mongodb::bson::{doc, Document};
+
+                    let mut scope = doc! { "server_scope": true };
+                    if let Some(device_cap) = device_cap {
+                        scope.insert("device_cap", i64::from(device_cap));
+                    }
+                    for (collection, filter, fields) in [
+                        (
+                            "servers",
+                            doc! { "_id": server_id },
+                            doc! { "protected_mode": true },
+                        ),
+                        (
+                            "channel_entitlements",
+                            doc! { "channel_id": channel_id },
+                            scope,
+                        ),
+                    ] {
+                        let written = mongo
+                            .col::<Document>(collection)
+                            .update_one(filter, doc! { "$set": fields })
+                            .await
+                            .expect("raw write");
+                        assert_eq!(written.matched_count, 1, "{collection}");
+                    }
+                }
+            }
+            self.harness
+                .db
+                .upsert_server_grant(
+                    server_id,
+                    10,
+                    device_cap.unwrap_or(4),
+                    "staff",
+                    Timestamp::now_utc(),
+                )
+                .await
+                .expect("the grant");
+        }
+
+        /// Release the owner's own seat, which no route does
+        async fn release_the_owner(&self) {
+            let mut seat = self.seat(&self.owner).await.expect("the owner's seat");
+            seat.released_at = Some(Timestamp::now_utc());
+            match &self.harness.db {
+                Database::Reference(reference) => {
+                    reference
+                        .channel_seats
+                        .lock()
+                        .await
+                        .insert(seat.id.clone(), seat);
+                }
+                Database::MongoDb(mongo) => {
+                    use revolt_database::mongodb::bson::doc;
+
+                    let written = mongo
+                        .col::<ChannelSeat>("channel_seats")
+                        .replace_one(doc! { "_id": &seat.id }, &seat)
+                        .await
+                        .expect("raw write");
+                    assert_eq!(written.matched_count, 1);
+                }
+            }
+            assert!(!self.is_seated(&self.owner).await);
+        }
+    }
+
+    /// With `off` switched off: an ordinary protected channel behaves as it
+    /// did before Protected servers. In a Protected server a list that adds
+    /// someone is refused; the retry of the stored list, a change of the
+    /// owner's devices and a removal land. E2EE itself is another matter: off,
+    /// it stops every list everywhere, as before.
+    async fn with_a_switch_off(off: Switch) {
+        all_on_but(Some(off)).await;
+        let world = switched(off != Switch::FormatsV2).await;
+        let (member, newcomer, late) = (&world.member, &world.newcomer, &world.late);
+
+        // The ordinary channel
+        let added = world.list(2, &[member, newcomer], FIXTURE_DEVICE_CAP);
+        let answer = world.put(&added).await;
+        let ordinary = match off {
+            Switch::E2ee => Some("e2ee"),
+            Switch::Enabled => Some("protected_channels"),
+            _ => None,
+        };
+        match ordinary {
+            Some(feature) => assert_feature_disabled(&answer, feature, "ordinary"),
+            None => assert_put_ok(&answer, "ordinary"),
+        }
+        assert_eq!(world.is_seated(newcomer).await, ordinary.is_none());
+
+        world.protect_server().await;
+        let before = world.stored().await;
+        let seated: Vec<&User> = if ordinary.is_none() {
+            vec![member, newcomer]
+        } else {
+            vec![member]
+        };
+        let mut version = before.version + 1;
+
+        let mut more = seated.clone();
+        more.push(late);
+        let answer = world
+            .put(&world.list(version, &more, FIXTURE_DEVICE_CAP))
+            .await;
+        let refusal = if off == Switch::E2ee {
+            "e2ee"
+        } else {
+            "protected_servers"
+        };
+        assert_feature_disabled(&answer, refusal, "a list that adds someone");
+        // Someone else going does not make room for it
+        let answer = world
+            .put(&world.list(version, &[late], FIXTURE_DEVICE_CAP))
+            .await;
+        assert_feature_disabled(&answer, refusal, "one person for another");
+        assert_eq!(world.stored().await, before);
+        assert!(!world.is_seated(late).await);
+        assert!(world.is_seated(member).await);
+
+        let retry = world.list(before.version, &seated, FIXTURE_DEVICE_CAP);
+        assert_eq!(retry.body, before.body);
+        if off == Switch::E2ee {
+            assert_feature_disabled(&world.put(&retry).await, "e2ee", "a retry");
+            return;
+        }
+        assert_put_ok(&world.put(&retry).await, "the stored list again");
+        assert_eq!(world.stored().await, before);
+
+        let mut devices = world.first.clone();
+        if world.first.is_some() {
+            devices = Some(world.one_device());
+            let repair = world.list_with(version, &seated, FIXTURE_DEVICE_CAP, devices.as_ref());
+            assert_put_ok(&world.put(&repair).await, "the owner's devices");
+            version += 1;
+        }
+        let removal = world.list_with(version, &[], FIXTURE_DEVICE_CAP, devices.as_ref());
+        assert_put_ok(&world.put(&removal).await, "a removal");
+        assert_eq!(world.stored().await.version, version);
+        assert!(!world.is_seated(member).await);
+    }
+
+    // Controls of the six tests below: ask only `require_protected_growth`
+    // for a Protected server (all but the `enabled` and `e2ee` cases land a
+    // list that adds someone); ask the new switch in every channel (their
+    // ordinary channel is refused); refuse in the route whatever the list
+    // does (retry, devices and removal are refused); hand on the driver's own
+    // answer (it names `protected_channels`).
+
+    #[test]
+    fn with_servers_off_no_list_adds_anyone_to_a_protected_server() {
+        crate::util::test::rt().block_on(Box::pin(with_a_switch_off(Switch::Servers)))
+    }
+
+    #[test]
+    fn with_enabled_off_no_list_adds_anyone_to_a_protected_server() {
+        crate::util::test::rt().block_on(Box::pin(with_a_switch_off(Switch::Enabled)))
+    }
+
+    #[test]
+    fn with_formats_v2_off_no_list_adds_anyone_to_a_protected_server() {
+        crate::util::test::rt().block_on(Box::pin(with_a_switch_off(Switch::FormatsV2)))
+    }
+
+    #[test]
+    fn with_history_setting_off_no_list_adds_anyone_to_a_protected_server() {
+        crate::util::test::rt().block_on(Box::pin(with_a_switch_off(Switch::HistorySetting)))
+    }
+
+    #[test]
+    fn with_e2ee_off_no_list_lands_anywhere() {
+        crate::util::test::rt().block_on(Box::pin(with_a_switch_off(Switch::E2ee)))
+    }
+
+    #[test]
+    fn with_media_e2ee_off_no_list_adds_anyone_to_a_protected_server() {
+        crate::util::test::rt().block_on(Box::pin(with_a_switch_off(Switch::MediaE2ee)))
+    }
+
+    /// Everything on: a list adds someone, who takes a seat of the server.
+    /// Its device cap must be the server's, not the one of the config: a
+    /// lower one is refused there, and still taken in an ordinary channel.
+    /// Controls: `allow_claims` always `false`; drop the `device_cap`
+    /// equality; ask for it in every channel; take the config's cap instead
+    /// of the entitlement's.
+    #[test]
+    fn with_everything_on_a_list_adds_someone_under_the_servers_device_cap() {
+        crate::util::test::rt().block_on(Box::pin(async {
+            const SERVERS_CAP: u32 = 3;
+
+            all_on_but(None).await;
+            let world = switched(true).await;
+            let (member, newcomer) = (&world.member, &world.newcomer);
+            let default = revolt_config::config()
+                .await
+                .features
+                .protected_channels
+                .default_device_cap;
+            assert_ne!(default, SERVERS_CAP);
+
+            assert_put_ok(
+                &world.put(&world.list(2, &[member], SERVERS_CAP - 1)).await,
+                "a lower cap in an ordinary channel",
+            );
+            world.protect_server_with(Some(SERVERS_CAP)).await;
+            for device_cap in [SERVERS_CAP - 1, SERVERS_CAP + 1, default, 0] {
+                let answer = world
+                    .put(&world.list(3, &[member, newcomer], device_cap))
+                    .await;
+                assert_eq!(answer.0, Status::BadRequest, "{device_cap}: {}", answer.1);
+                assert_error(&answer, "FailedValidation", "another cap");
+            }
+            assert_eq!(world.stored().await.version, 2);
+
+            assert_put_ok(
+                &world
+                    .put(&world.list(3, &[member, newcomer], SERVERS_CAP))
+                    .await,
+                "the server's cap",
+            );
+            assert!(world.is_seated(newcomer).await);
+            let slots = world
+                .harness
+                .db
+                .fetch_server_slots(&world.server.id)
+                .await
+                .expect("the slots");
+            assert!(slots.iter().any(|slot| slot.user_id == newcomer.id));
+        }))
+    }
+
+    /// The owner's own seat comes back with the owner's next list while the
+    /// switch is off: it adds nobody, and no removal could land without it.
+    /// Control: drop `adds_nobody`.
+    #[test]
+    fn with_the_switch_off_a_removal_still_gives_the_owner_their_seat_back() {
+        crate::util::test::rt().block_on(Box::pin(async {
+            all_on_but(Some(Switch::Servers)).await;
+            let world = switched(true).await;
+            world.protect_server().await;
+            world.release_the_owner().await;
+
+            let answer = world
+                .put(&world.list(2, &[&world.member, &world.late], FIXTURE_DEVICE_CAP))
+                .await;
+            assert_feature_disabled(&answer, "protected_servers", "with someone new");
+            assert!(!world.is_seated(&world.owner).await);
+
+            assert_put_ok(
+                &world.put(&world.list(2, &[], FIXTURE_DEVICE_CAP)).await,
+                "a removal",
+            );
+            assert!(world.is_seated(&world.owner).await);
+            assert!(!world.is_seated(&world.member).await);
         }))
     }
 }

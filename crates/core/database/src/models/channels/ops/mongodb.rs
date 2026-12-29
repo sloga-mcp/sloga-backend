@@ -5,7 +5,7 @@ use futures::{StreamExt, TryStreamExt};
 use iso8601_timestamp::Timestamp;
 use mongodb::options::{ReadConcern, ReturnDocument};
 use revolt_permissions::OverrideField;
-use revolt_result::Result;
+use revolt_result::{ErrorType, Result};
 
 static COL: &str = "channels";
 static COL_SERVERS: &str = "servers";
@@ -19,6 +19,10 @@ impl AbstractChannels for MongoDb {
         if let Some(server_id) = channel.server() {
             if self.server_is_protected(server_id).await? && !channel.fits_protected_server() {
                 return Err(create_error!(InvalidOperation));
+            }
+            // Only a Protected server has these, and its row comes first
+            if channel.refuse_no_text().is_err() && !self.server_is_stored(server_id).await? {
+                return Err(create_error!(NotFound));
             }
         }
 
@@ -476,9 +480,16 @@ impl AbstractChannels for MongoDb {
         })
         .await?;
 
-        // Remove from server object.
-        if let Some(server) = server_id {
-            let server = self.fetch_server(server).await?;
+        // Remove from server object. A server that is gone has no list.
+        let server = match server_id {
+            Some(server) => match self.fetch_server(server).await {
+                Ok(server) => Some(server),
+                Err(error) if matches!(error.error_type, ErrorType::NotFound) => None,
+                Err(error) => return Err(error),
+            },
+            None => None,
+        };
+        if let Some(server) = server {
             let mut update = doc! {
                 "$pull": {
                     "channels": &id
@@ -722,6 +733,20 @@ impl MongoDb {
             Some(Bson::Boolean(protected)) => Ok(*protected),
             Some(_) => Err(create_database_error!("find_one", COL_SERVERS)),
         }
+    }
+
+    /// Whether the server has a row, whatever is in it
+    async fn server_is_stored(&self, server_id: &str) -> Result<bool> {
+        let server = self
+            .col::<Document>(COL_SERVERS)
+            .find_one(doc! { "_id": server_id })
+            .projection(doc! { "_id": 1_i32 })
+            .await
+            .map_err(|error| {
+                revolt_config::capture_internal_error!(error);
+                create_database_error!("find_one", COL_SERVERS)
+            })?;
+        Ok(server.is_some())
     }
 
     pub async fn delete_associated_channel_objects(&self, id: Bson) -> Result<()> {

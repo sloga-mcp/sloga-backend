@@ -61,6 +61,10 @@ const TICKET_ROUTES: &[(&str, &str)] = &[
     ),
     ("admin/prot_store.rs", "foreign_ticket_admin_prot_store"),
     (
+        "admin/server_terminate.rs",
+        "foreign_ticket_admin_server_terminate",
+    ),
+    (
         "admin/takedown_common.rs",
         "takedown_ticket_is_spent_by_one_action",
     ),
@@ -1486,6 +1490,46 @@ async fn foreign_ticket_admin_prot_terminate_case() {
     assert_eq!(status, Status::Forbidden, "admin_prot_terminate");
     pair.assert_unchanged("admin_prot_terminate", &before).await;
     pair.assert_ticket_kept("admin_prot_terminate").await;
+}
+
+#[test]
+fn foreign_ticket_admin_server_terminate() {
+    rt().block_on(foreign_ticket_admin_server_terminate_case())
+}
+
+/// POST /admin/servers/:id/terminate would end a Protected server as the
+/// victim. With the binding gone the handler answers 404 for this unknown
+/// id; the guard must refuse first.
+async fn foreign_ticket_admin_server_terminate_case() {
+    let mut pair = pair().await;
+    pair.victim_user
+        .update(
+            &pair.harness.db,
+            PartialUser {
+                privileged: Some(true),
+                ..Default::default()
+            },
+            vec![],
+        )
+        .await
+        .expect("promote the victim");
+    let before = victim_state(&pair).await;
+
+    let status = pair
+        .forged(
+            pair.harness
+                .client
+                .post(format!("/admin/servers/{}/terminate", ulid::Ulid::new()))
+                .header(Header::new("X-Audit-Log-Reason", "abuse")),
+        )
+        .dispatch()
+        .await
+        .status();
+
+    assert_eq!(status, Status::Forbidden, "admin_server_terminate");
+    pair.assert_unchanged("admin_server_terminate", &before)
+        .await;
+    pair.assert_ticket_kept("admin_server_terminate").await;
 }
 
 #[test]
