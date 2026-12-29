@@ -242,7 +242,7 @@ mod tests {
     }
 
     async fn session(db: &Database, id: &str, user_id: &str, sub: WebPushSubscription) {
-        db.save_session(&Session {
+        db.insert_session(&Session {
             id: id.to_string(),
             user_id: user_id.to_string(),
             token: format!("session-{id}"),

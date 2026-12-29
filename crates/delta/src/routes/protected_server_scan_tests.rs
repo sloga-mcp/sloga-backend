@@ -328,7 +328,6 @@ const OTHERWISE: &[(&str, &[&str])] = &[
         &[
             "e2ee/dm_marks::clear_dm_mark",
             "onboard/complete::complete",
-            "passkey/signup::signup_finish",
             "session/logout::logout",
         ],
     ),

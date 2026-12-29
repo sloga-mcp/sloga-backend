@@ -41,7 +41,8 @@ pub async fn refuse_if_tank_frozen(
 /// The protected one of `channel` and its permission target, if there is one
 fn protected_one<'a>(channel: &'a Channel, permission_channel: &'a Channel) -> Option<&'a Channel> {
     [channel, permission_channel]
-        .into_iter()
+        .iter()
+        .copied()
         .find(|channel| channel.is_protected())
 }
 
