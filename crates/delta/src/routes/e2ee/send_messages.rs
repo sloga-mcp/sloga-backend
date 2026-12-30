@@ -410,7 +410,7 @@ async fn relay(
             if let Some(recipient) = recipient_users.get(&recipient_user_id) {
                 amqp.generic_message(
                     recipient,
-                    "Acutest".to_string(),
+                    "Sloga".to_string(),
                     "New message".to_string(),
                     None,
                 )
