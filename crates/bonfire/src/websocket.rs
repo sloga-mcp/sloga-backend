@@ -1860,22 +1860,26 @@ async fn fetch_user_slowmodes(user_id: &str) -> Option<Vec<v0::ChannelSlowmode>>
         return Some(vec![]);
     }
 
-    // Bulk fetch all TTLs in one round trip
+    // Bulk fetch every TTL and value in one round trip. The value is the wait
+    // the slot was taken for (see `util/slowmode.rs` in delta).
     let mut pipe = redis_kiss::redis::pipe();
     for channel_id in &channel_ids {
-        pipe.ttl(format!("slowmode:{}:{}", user_id, channel_id));
+        let key = format!("slowmode:{}:{}", user_id, channel_id);
+        pipe.ttl(&key).get(&key);
     }
-    let ttls: Vec<i64> = pipe.query_async(&mut conn).await.unwrap_or_default();
+    let slots: Vec<(i64, Option<u64>)> = pipe.query_async(&mut conn).await.unwrap_or_default();
 
     // Partition into alive/expired in one pass
     let mut slowmodes = vec![];
     let mut expired = vec![];
-    for (channel_id, ttl) in channel_ids.iter().zip(ttls.iter()) {
+    for (channel_id, (ttl, held)) in channel_ids.iter().zip(slots.iter()) {
         if *ttl > 0 {
+            let retry_after = *ttl as u64;
             slowmodes.push(v0::ChannelSlowmode {
                 channel_id: channel_id.clone(),
-                duration: *ttl as u64,
-                retry_after: *ttl as u64,
+                // A slot taken before the wait was stored holds `1`
+                duration: held.unwrap_or(0).max(retry_after),
+                retry_after,
             });
         } else {
             expired.push(channel_id.as_str());
@@ -1975,6 +1979,36 @@ mod tests {
 
     fn authenticate() -> Message {
         Message::Text(r#"{"type":"Authenticate","token":"abc"}"#.to_string())
+    }
+
+    /// The length of a wait comes from the slot; a slot taken before it was
+    /// stored holds `1` and reports the seconds left
+    #[tokio::test]
+    async fn slowmodes_report_the_length_the_slot_was_taken_for() {
+        let user = ulid::Ulid::new().to_string();
+        let idx = format!("slowmode_idx:{user}");
+        let slot = |channel: &str| format!("slowmode:{user}:{channel}");
+        let mut conn = super::get_connection().await.expect("redis").into_inner();
+        for (channel, value, ttl) in [("new", 21600, 21300), ("old", 1, 300)] {
+            conn.set_ex::<_, _, ()>(slot(channel), value, ttl).await.unwrap();
+            conn.sadd::<_, _, ()>(&idx, channel).await.unwrap();
+        }
+        conn.sadd::<_, _, ()>(&idx, "gone").await.unwrap();
+
+        let mut found = super::fetch_user_slowmodes(&user).await.unwrap();
+        let listed: Vec<String> = conn.smembers(&idx).await.unwrap();
+        conn.del::<_, ()>(vec![idx.clone(), slot("new"), slot("old")])
+            .await
+            .unwrap();
+
+        found.sort_by(|a, b| a.channel_id.cmp(&b.channel_id));
+        assert_eq!(found.len(), 2);
+        assert_eq!(found[0].channel_id, "new");
+        assert_eq!(found[0].duration, 21600);
+        assert!((21298..=21300).contains(&found[0].retry_after));
+        assert_eq!(found[1].channel_id, "old");
+        assert_eq!(found[1].duration, found[1].retry_after);
+        assert!(!listed.contains(&"gone".to_string()));
     }
 
     #[tokio::test]
